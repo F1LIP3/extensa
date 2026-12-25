@@ -27,7 +27,7 @@
 
 ### 1. Install Extensa & download model weights
 
-Grab a prebuilt Linux binary from [Releases](https://github.com/dialectmaterial/extensa/releases/latest) (unpacked as `./extensa`; ships `sm_89` for RTX 40 / Ada with CUDA 12.8 + driver 570+ and `sm_120a` for RTX 50 / consumer Blackwell with CUDA 13.1 + driver 580+, requiring glibc 2.39+ / Ubuntu 24.04+, `liburing`, PCRE2, and an installed CUDA runtime with cuBLAS — RTX 30 and older must build from source), or build from source in three lines (produces `./build/extensa`):
+Grab a prebuilt Linux binary from [Releases](https://github.com/dialectmaterial/extensa/releases/latest) (unpacked as `./extensa`; look for `sm_86` for RTX 30 / Ampere or `sm_89` for RTX 40 / Ada with CUDA 12.8 + driver 570+ and `sm_120a` for RTX 50 / consumer Blackwell with CUDA 13.1 + driver 580+, requiring glibc 2.39+ / Ubuntu 24.04+, `liburing`, PCRE2, and an installed CUDA runtime with cuBLAS — for RTX 30, use a tag with an `sm_86` asset or build from source), or build from source in three lines (produces `./build/extensa`):
 
 ```bash
 git clone https://github.com/dialectmaterial/extensa.git && cd extensa

@@ -15,11 +15,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - arch: '86'
+            cuda: '12.8.0'
+            gpu: 'NVIDIA RTX 30 series / Ampere (compute capability 8.6 only)'
+            driver: '570'
+            cublas: 'libcudart.so.12 and libcublas.so.12/libcublasLt.so.12'
           - arch: '89'
             cuda: '12.8.0'
             gpu: 'NVIDIA RTX 40 series / Ada (compute capability 8.9 only)'
             driver: '570'
             cublas: 'libcudart.so.12 and libcublas.so.12/libcublasLt.so.12'
+          # Jimver v0.2.36 validates Linux network installs against its local list
+          # (through 13.2.2). For EXTENSA_L2_HINTS, upgrade to a pin accepting
+          # 13.4+ and use cccl-13-4 instead of cuda-cccl-13-4 on Ubuntu 24.04.
           - arch: '120a'
             cuda: '13.1.0'
             gpu: 'NVIDIA RTX 50 series / consumer Blackwell (compute capability 12.0 only)'
@@ -85,8 +93,7 @@ jobs:
             - x86_64 CPU with AVX2, FMA and F16C
             - glibc 2.39 or newer (built on Ubuntu 24.04; Ubuntu 22.04 and Debian 12 cannot run it),
               liburing and PCRE2
-          The sm_89 archive is for RTX 40 (CUDA 12.8, driver 570+); the sm_120a archive is for RTX 50
-          (CUDA 13.1, driver 580+). Neither runs on RTX 30 or older.
+          Use sm_86 for RTX 30, sm_89 for RTX 40 and sm_120a for RTX 50.
 
           EOF
           if [ "$EVENT" = push ]; then
@@ -147,13 +154,13 @@ jobs:
           pattern: extensa-linux-x86_64-sm_*
           merge-multiple: true
 
-      - name: Verify both builds and create a draft release
+      - name: Verify all builds and create a draft release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          files=(extensa-linux-x86_64-sm_{89,120a}.tar.gz extensa-linux-x86_64-sm_{89,120a}.tar.gz.sha256)
-          sha256sum -c extensa-linux-x86_64-sm_{89,120a}.tar.gz.sha256
+          files=(extensa-linux-x86_64-sm_{86,89,120a}.tar.gz extensa-linux-x86_64-sm_{86,89,120a}.tar.gz.sha256)
+          sha256sum -c extensa-linux-x86_64-sm_{86,89,120a}.tar.gz.sha256
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::a release for $GITHUB_REF_NAME already exists; delete it (if it is an unwanted draft) and rerun, or attach the run artifacts by hand. Published files are never overwritten."
             exit 1
@@ -162,5 +169,5 @@ jobs:
           case "$GITHUB_REF_NAME" in *-*) prerelease=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Extensa $GITHUB_REF_NAME" "${prerelease[@]}" \
-            --notes 'Linux x86_64 builds (Ubuntu 24.04, glibc 2.39 or newer). Both require an x86_64 CPU with AVX2/FMA/F16C, liburing, PCRE2 and a dynamically linked CUDA runtime plus cuBLAS. sm_89: NVIDIA RTX 40 / Ada only (CUDA 12.8 runtime and cuBLAS, driver 570+). sm_120a: NVIDIA RTX 50 / consumer Blackwell only (CUDA 13.1 runtime and cuBLAS, driver 580+). Neither runs on RTX 30 or older. Verify with sha256sum -c and see README-RELEASE.txt inside each archive, which also downloads the DFlash2 drafter.' \
+            --notes 'Linux x86_64 builds (Ubuntu 24.04, glibc 2.39 or newer). All require an x86_64 CPU with AVX2/FMA/F16C, liburing, PCRE2 and a dynamically linked CUDA runtime plus cuBLAS. sm_86 for RTX 30 / Ampere and sm_89 for RTX 40 / Ada (CUDA 12.8 runtime and cuBLAS, driver 570+). sm_120a: NVIDIA RTX 50 / consumer Blackwell only (CUDA 13.1 runtime and cuBLAS, driver 580+). Verify with sha256sum -c and see README-RELEASE.txt inside each archive, which also downloads the DFlash2 drafter.' \
             "${files[@]}"

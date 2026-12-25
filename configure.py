@@ -479,6 +479,8 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
 
     cuda_inc = f"{args.cuda_path}/include"
     cuda_lib = f"{args.cuda_path}/lib64"
+    # Portable binaries rely on the system loader or LD_LIBRARY_PATH.
+    rpath = "" if args.portable else f" -Wl,-rpath,{cuda_lib}"
     nvcc = f"{args.cuda_path}/bin/nvcc"
     gencode = f"arch=compute_{args.cuda_arch},code=sm_{args.cuda_arch}"
 
@@ -490,7 +492,7 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
         f"nvcc = {nvcc}",
         f"cxxflags = -std=c++20 {opt_cxx}{harden_cxx}{san_cxx}{lto_cxx} -Wall -Wextra -Wno-unused-parameter -fno-rtti -Iinclude -I{cuda_inc} {def_flags}",
         f"nvccflags = -std=c++20 {opt_cu} -gencode {gencode} --expt-relaxed-constexpr -Iinclude -I{cuda_inc} {def_flags}",
-        f"ldflags = {san_ld}{harden_ld}{lto_ld}-L{cuda_lib} -Wl,-rpath,{cuda_lib} -lcudart -lcublas -lcublasLt -luring -lpcre2-8 -lpthread -ldl -lm",
+        f"ldflags = {san_ld}{harden_ld}{lto_ld}-L{cuda_lib}{rpath} -lcudart -lcublas -lcublasLt -luring -lpcre2-8 -lpthread -ldl -lm",
         "",
         "rule cxx",
         "  depfile = $out.d",
