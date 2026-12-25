@@ -79,12 +79,12 @@ All numbers below are measured with `--spec-relaxed` strictly OFF and cold promp
 | **2-Turn Code Edit (`EXTENSA_SUFFIX_CACHE=1`)** | `[TBD: FINAL_5060_2TURN_EDIT_TOKS]` tok/s | `[TBD: FINAL_5090_2TURN_EDIT_TOKS]` tok/s |
 | **Cold Prefill** | `[TBD: FINAL_5060_PREFILL_TOKS]` tok/s (`[TBD: FINAL_5060_PREFILL_CTX]`) | `[TBD: FINAL_5090_PREFILL_TOKS]` tok/s (`[TBD: FINAL_5090_PREFILL_CTX]`) |
 | **Long-Context NIAH (3/3 passkeys)** | `[TBD: FINAL_5060_NIAH_RESULT]` | `[TBD: FINAL_5090_NIAH_RESULT]` |
-| **Decode KLD vs BF16 + INT8 KV Gold (`<= 0.025`)** | INT8 `[TBD: FINAL_5060_KLD_DECODE_INT8]` · INT4 `[TBD: FINAL_5060_KLD_DECODE_INT4]` | `[TBD: FINAL_5090_KLD_DECODE]` (`[TBD: FINAL_5090_KLD_P95_MAX]`) |
+| **Decode KLD vs BF16-dense + INT8 KV Gold (`<= 0.025`)** | `EXTENSA_DENSE_BF16=1` on `Qwen4-35B-A3B-NVFP4` (routed experts remain NVFP4); INT8 `[TBD: FINAL_5060_KLD_DECODE_INT8]` · INT4 `[TBD: FINAL_5060_KLD_DECODE_INT4]` | `[TBD: FINAL_5090_KLD_DECODE]` (`[TBD: FINAL_5090_KLD_P95_MAX]`) |
 | **Idle VRAM (`--lazy-start` / `--idle-sleep`)** | `0 MiB` (wake `[TBD: FINAL_5060_SLEEP_WAKE_SECS]` s) | `0 MiB` (wake `[TBD: FINAL_5090_SLEEP_WAKE_SECS]` s) |
 
 ## Reproducibility
 
-Anyone with an NVIDIA GPU and local weights can reproduce plain decode, DFlash2 speed, KLD vs BF16 gold, and 0 MiB sleep/wake with:
+Anyone with an NVIDIA GPU and local weights can reproduce plain decode, DFlash2 speed, KLD vs BF16-dense + INT8 KV gold (`EXTENSA_DENSE_BF16=1` on `Qwen4-35B-A3B-NVFP4`; routed experts remain NVFP4), and 0 MiB sleep/wake with:
 
 ```bash
 ./scripts/reproduce_v1.sh --bin ./extensa --model ~/.local/share/extensa/base --dflash ~/.local/share/extensa/dflash2

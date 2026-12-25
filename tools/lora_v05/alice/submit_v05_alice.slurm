@@ -17,11 +17,12 @@
 #   J2=$(STAGE=grpo  sbatch --parsable --dependency=afterok:$J0 submit_v05_alice.slurm)
 #   J3=$(STAGE=soup  sbatch --parsable --dependency=afterok:$J1:$J2 submit_v05_alice.slurm)
 #
-# Upgraded arms (A OPSD, B DAPO, C QAT), run as separate 2xA100 stages:
-#   A=$(STAGE=opsd sbatch --parsable submit_v05_alice.slurm)
-#   B=$(STAGE=dapo sbatch --parsable --dependency=afterok:$A submit_v05_alice.slurm)
-#   C=$(STAGE=qat  sbatch --parsable --dependency=afterok:$B submit_v05_alice.slurm)
-#   STAGE=bundle sbatch --dependency=afterok:$C submit_v05_alice.slurm
+# 3 parallel arms after a mandatory 5-min real-GPU Gate-0 job:
+#   G0=$(STAGE=gate0 sbatch --parsable --time=00:15:00 submit_v05_alice.slurm)
+#   A=$(STAGE=opsd sbatch --parsable --dependency=afterok:$G0 submit_v05_alice.slurm)
+#   B=$(STAGE=dapo sbatch --parsable --dependency=afterok:$G0 submit_v05_alice.slurm)
+#   C=$(STAGE=dpo  sbatch --parsable --dependency=afterok:$G0 submit_v05_alice.slurm)
+#   STAGE=bundle sbatch --dependency=afterok:$A:$B:$C submit_v05_alice.slurm
 #
 # Acknowledgment: Uses Leiden University ALICE HPC compute resources.
 
@@ -98,35 +99,39 @@ run_trainer() {
 
 case "$STAGE" in
     gate0)
-        echo "[alice-v05] Gate 0: validate 40-pair attention-only spec & dry-run plans"
+        echo "[alice-v05] Gate 0: validate 40-pair attention-only spec & 3-arm dry-run plans"
         run_trainer python3 "$SCRIPT_DIR/train_entropo_dpo.py" \
             --data "$DATA_DIR/dpo_pairs.jsonl" \
             --out-dir "$OUT_DIR/gate0_dpo" \
+            --global-batch 16 --max-seq-len "${MAX_SEQ_LEN:-16384}" \
+            --kl-chunk "${KL_CHUNK_TOKENS:-128}" \
             --max-pairs 16 --dry-run
         run_trainer python3 "$SCRIPT_DIR/train_drgrpo_challenger.py" \
             --data "$DATA_DIR/grpo_groups.jsonl" \
-            --out-dir "$OUT_DIR/gate0_grpo" \
+            --out-dir "$OUT_DIR/gate0_dapo" \
+            --global-batch 24 --max-seq-len "${MAX_SEQ_LEN:-16384}" \
+            --kl-chunk "${KL_CHUNK_TOKENS:-128}" \
             --max-groups 4 --dry-run
         run_trainer python3 "$SCRIPT_DIR/train_opsd.py" \
             --data "${OPSD_DATA:-$DATA_DIR/opsd_reflections.jsonl}" \
-            --out-dir "$OUT_DIR/gate0_opsd" --dry-run-vram
-        run_trainer python3 "$SCRIPT_DIR/train_qat_distill.py" \
-            --data "$DATA_DIR/grpo_groups.jsonl" --out-dir "$OUT_DIR/gate0_qat" --dry-run
-        run_trainer python3 "$SCRIPT_DIR/train_qat_distill.py" \
-            --data "$DATA_DIR/grpo_groups.jsonl" --ddp-smoke-test
+            --out-dir "$OUT_DIR/gate0_opsd" \
+            --vocab-size 248320 --max-seq-len "${MAX_SEQ_LEN:-16384}" \
+            --kl-chunk-tokens "${KL_CHUNK_TOKENS:-128}" --dry-run-vram
         echo "[alice-v05] Gate 0: trainer rendering must match the server's prompt tokens on 4 real rollouts"
         python3 "$SCRIPT_DIR/chat_encoding.py" --model-dir "$MODEL_DIR" \
             --trajectories "$DATA_DIR/trajectories.jsonl" -n 4
         ;;
     dpo)
-        echo "[alice-v05] PRIMARY: 40-pair attention-only Iterative EntroPO-DPO + RPO"
+        echo "[alice-v05] ARM C: 40-pair attention-only Iterative EntroPO-DPO + RPO"
         run_trainer python3 "$SCRIPT_DIR/train_entropo_dpo.py" \
             --data "$DATA_DIR/dpo_pairs.jsonl" \
             --model-dir "$MODEL_DIR" \
             --out-dir "$OUT_DIR/v05_entropo_dpo" \
             --beta-dpo 4.0 --alpha-rpo 0.25 --lambda-h 0.01 \
             --lr 1.5e-5 --target-kl 0.006 --kl-ceiling 0.010 \
-            --global-batch 16 --epochs 1.5 --max-seq-len 28672
+            --global-batch 16 --epochs 1.5 \
+            --max-seq-len "${MAX_SEQ_LEN:-16384}" \
+            --kl-chunk "${KL_CHUNK_TOKENS:-128}"
         python3 "$SCRIPT_DIR/sanitize_adapter.py" --fix "$OUT_DIR/v05_entropo_dpo"
         ;;
     grpo)
@@ -138,7 +143,8 @@ case "$STAGE" in
             --eps-low 0.20 --eps-high 0.28 --l-const 4096 \
             --thinking-lambda 0.0001 \
             --lr 2.0e-5 --target-kl 0.006 --kl-ceiling 0.010 \
-            --global-batch 32 --max-seq-len 28672
+            --global-batch 24 --max-seq-len "${MAX_SEQ_LEN:-16384}" \
+            --kl-chunk "${KL_CHUNK_TOKENS:-128}"
         python3 "$SCRIPT_DIR/sanitize_adapter.py" --fix "$OUT_DIR/v05_drgrpo_1ep"
         ;;
     opsd)
@@ -146,7 +152,9 @@ case "$STAGE" in
         run_trainer python3 "$SCRIPT_DIR/train_opsd.py" \
             --data "${OPSD_DATA:-$DATA_DIR/opsd_reflections.jsonl}" \
             --model-dir "$MODEL_DIR" --out-dir "$OUT_DIR/v05_opsd" \
-            --tau "${OPSD_TAU:-5.0}" --kl-chunk-tokens "${KL_CHUNK_TOKENS:-128}"
+            --tau "${OPSD_TAU:-5.0}" --kl-chunk-tokens "${KL_CHUNK_TOKENS:-128}" \
+            --vocab-size 248320 --max-seq-len "${MAX_SEQ_LEN:-16384}"
+        python3 "$SCRIPT_DIR/sanitize_adapter.py" --fix "$OUT_DIR/v05_opsd"
         ;;
     dapo)
         echo "[alice-v05] ARM B: DAPO token normalization and thinking-token shaping"
@@ -157,25 +165,33 @@ case "$STAGE" in
             --thinking-target-budget "${THINKING_TARGET_BUDGET:-0}" \
             --thinking-cap "${THINKING_TOKEN_CAP:-0}" \
             --lr 2.0e-5 --target-kl 0.006 --kl-ceiling 0.010 \
-            --global-batch 32 --max-seq-len 28672
+            --global-batch 24 --max-seq-len "${MAX_SEQ_LEN:-16384}" \
+            --kl-chunk "${KL_CHUNK_TOKENS:-128}"
         python3 "$SCRIPT_DIR/sanitize_adapter.py" --fix "$OUT_DIR/v05_dapo"
         ;;
     qat)
-        echo "[alice-v05] ARM C: deployment-aligned QAT distillation"
+        echo "[alice-v05] CONDITIONAL post-winner polish only (swapped out of 3-arm sweep)"
         run_trainer python3 "$SCRIPT_DIR/train_qat_distill.py" \
             --data "$DATA_DIR/grpo_groups.jsonl" --model-dir "$MODEL_DIR" \
-            --out-dir "$OUT_DIR/v05_qat" --coef "${QAT_COEF:-0.5}" \
+            --out-dir "$OUT_DIR/v05_qat" --coef "${QAT_COEF:-1.0}" \
             --temperature "${QAT_TEMPERATURE:-1.0}" \
             --kl-chunk-tokens "${KL_CHUNK_TOKENS:-128}"
         python3 "$SCRIPT_DIR/sanitize_adapter.py" --fix "$OUT_DIR/v05_qat"
         ;;
     bundle)
-        echo "[alice-v05] Preflight chunked OPSD VRAM estimate and QAT two-shard DDP smoke test before packaging"
+        echo "[alice-v05] Preflight 3-arm plans (OPSD, DAPO, EntroPO-DPO+RPO) before packaging"
         run_trainer python3 "$SCRIPT_DIR/train_opsd.py" \
             --data "${OPSD_DATA:-$DATA_DIR/opsd_reflections.jsonl}" \
-            --out-dir "$OUT_DIR/bundle_preflight_opsd" --dry-run-vram
-        run_trainer python3 "$SCRIPT_DIR/train_qat_distill.py" \
-            --data "$DATA_DIR/grpo_groups.jsonl" --ddp-smoke-test
+            --out-dir "$OUT_DIR/bundle_preflight_opsd" \
+            --vocab-size 248320 --max-seq-len "${MAX_SEQ_LEN:-16384}" --dry-run-vram
+        run_trainer python3 "$SCRIPT_DIR/train_drgrpo_challenger.py" \
+            --data "$DATA_DIR/grpo_groups.jsonl" \
+            --out-dir "$OUT_DIR/bundle_preflight_dapo" \
+            --global-batch 24 --max-seq-len "${MAX_SEQ_LEN:-16384}" --dry-run
+        run_trainer python3 "$SCRIPT_DIR/train_entropo_dpo.py" \
+            --data "$DATA_DIR/dpo_pairs.jsonl" \
+            --out-dir "$OUT_DIR/bundle_preflight_dpo" \
+            --global-batch 16 --max-seq-len "${MAX_SEQ_LEN:-16384}" --dry-run
         mkdir -p "$OUT_DIR"
         tar -czf "$OUT_DIR/alice_v05_ready.tar.gz" \
             -C "$ALICE_WORKDIR" tools/lora_v05/alice tools/lora_v05/alice_3arm

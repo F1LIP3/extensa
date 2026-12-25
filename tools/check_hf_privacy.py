@@ -16,7 +16,10 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-TEXT_SUFFIXES = frozenset({".json", ".jsonl", ".md", ".markdown", ".yaml", ".yml", ".txt", ".toml", ".cfg", ".ini"})
+TEXT_SUFFIXES = frozenset({
+    ".json", ".jsonl", ".md", ".markdown", ".yaml", ".yml", ".txt", ".toml", ".cfg", ".ini",
+    ".py", ".sh", ".slurm", ".cpp", ".hpp",
+})
 BINARY_HEADER_SUFFIXES = frozenset({".safetensors"})
 SKIP_DIRS = frozenset({".git", "__pycache__"})
 MAX_HEADER_BYTES = 64 * 1024 * 1024

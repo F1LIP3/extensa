@@ -16,7 +16,7 @@
   <a href="docs/STABILITY.md"><img src="https://img.shields.io/badge/runtime-zero%20Python-222222?style=flat-square" alt="Zero Python Runtime"></a>
 </p>
 
-**Extensa** is a single-binary C++20/CUDA inference engine for **Qwen4-35B-A3B** (~36 GB of weights) that loads raw Hugging Face safetensors directly, with zero Python at runtime. It runs on a single NVIDIA GPU from **8 GB laptop cards** (hybrid VRAM + host RAM + NVMe `io_uring` per-layer embeddings) up to **24–32 GB desktop GPUs** (all 10,240 experts resident in VRAM with whole-step CUDA graphs), and serves OpenAI and Anthropic HTTP APIs for local coding agents.
+**Extensa** is a single-binary C++20/CUDA inference engine for **Qwen4-35B-A3B** (about **44 GB of raw safetensors on disk**) that loads Hugging Face weights directly, with zero Python at runtime. It runs on a single NVIDIA GPU from **8 GB laptop cards** (hybrid VRAM + host RAM + NVMe `io_uring` per-layer embeddings) up to **24–32 GB desktop GPUs** (all 10,240 experts resident in VRAM with whole-step CUDA graphs), and serves OpenAI and Anthropic HTTP APIs for local coding agents.
 
 **Scope of `v1.0.0` (read first):**
 - **Single-client local inference (`c=1`).** Concurrent HTTP requests queue and run one at a time. For multi-user batched serving, use vLLM or SGLang.
@@ -47,10 +47,10 @@ bash install.sh --binary-only
 To install the 3-part coding stack (base NVFP4 + `v05` attention-only LoRA + matched `B=8` DFlash2 drafter):
 
 ```bash
-EXTENSA_LORA_REPO=dialectmaterial/Qwen4-35B-A3B-Extensa-Coding-LoRA \
-EXTENSA_DRAFT_REPO=dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2 \
-  bash install.sh --preset coding
+bash install.sh --preset coding
 ```
+
+The coding preset defaults to the published Extensa LoRA and matched DFlash2 repositories. To use the `pi-adapted` fallback adapter instead, set `EXTENSA_LORA_REPO=harness-hub/Qwen4-35B-A3B-pi-adapted`.
 
 ### 2. Check your system with `extensa doctor`
 
@@ -102,7 +102,7 @@ export OPENAI_BASE_URL="http://127.0.0.1:8087/v1"  OPENAI_API_KEY="local-extensa
 | **`v05` Coding LoRA** | `dialectmaterial/Qwen4-35B-A3B-Extensa-Coding-LoRA` | 40-pair full-attention-only PEFT (`r=32, alpha=64`, `13.1 MiB` BF16) | **0 MiB** (merged into BF16 dense weights on load) | Apache-2.0 |
 | **Matched Drafter** | `dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2` | Drop-in `B=8` NVFP4 4/6 QAT (`81` BF16 tensors, `[TBD: FINAL_DFLASH_FILE_BYTES]`) | `154 MiB` on 8 GB RTX 5060 | Apache-2.0 |
 
-- **Why attention-only LoRA (`v05`)?** Touching only the 40 full-attention projections (`layers.{3,7,11,15,19,23,27,31,35,39}.self_attn.{q,k,v,o}_proj`) leaves Qwen4's 30 recurrent Gated DeltaNet layers and all 40 shared/routed MoE blocks untouched, keeping policy KL tight (`<= 0.010` nats target) and preserving DFlash2 draft acceptance. If the final release gate does not beat the Apache-2.0 baseline, `--preset coding` falls back to `harness-hub/Qwen4-35B-A3B-pi-adapted`.
+- **Why attention-only LoRA (`v05`)?** Touching only the 40 full-attention projections (`layers.{3,7,11,15,19,23,27,31,35,39}.self_attn.{q,k,v,o}_proj`) leaves Qwen4's 30 recurrent Gated DeltaNet layers and all 40 shared/routed MoE blocks untouched, keeping policy KL tight (`<= 0.010` nats target) and preserving DFlash2 draft acceptance. The published coding preset selects the Extensa adapter; operators can explicitly choose `harness-hub/Qwen4-35B-A3B-pi-adapted` with `EXTENSA_LORA_REPO` as a fallback.
 - **Why matched `B=8` DFlash2?** DFlash2 proposes blocks of up to 8 tokens and Extensa verifies every proposal against exact target probabilities (`--spec-relaxed` strictly OFF by default, 0% TVD bias). Distilling on Extensa's live NVFP4+LoRA hidden taps (`EXTENSA_PREFILL_FP4_TC=0`, parity-verified against decode) keeps acceptance aligned after quantization and LoRA merging.
 
 ---
@@ -132,7 +132,7 @@ All headline cells below are reserved for verified `v1.0.0` release-binary recei
 | **2-Turn Code Edit (separate track)** | Persistent `serve`, `EXTENSA_SUFFIX_CACHE=1` | `[TBD: FINAL_5090_2TURN_EDIT_TOKS]` tok/s |
 | **Cold Prefill** | Prompt `[TBD: FINAL_5090_PREFILL_CTX]` tok, W4A4 grouped MoE | `[TBD: FINAL_5090_PREFILL_TOKS]` tok/s |
 | **Long-Context NIAH** | `tools/niah_gen.py`, 3/3 passkeys | `[TBD: FINAL_5090_NIAH_RESULT]` |
-| **Decode KLD vs BF16 + INT8 KV Gold** | `tools/eval_kld.py`, gate `<= 0.025` | `[TBD: FINAL_5090_KLD_DECODE]` (`[TBD: FINAL_5090_KLD_P95_MAX]`) |
+| **Decode KLD vs BF16-dense + INT8 KV Gold** | `EXTENSA_DENSE_BF16=1` on `Qwen4-35B-A3B-NVFP4`; routed experts remain NVFP4; gate `<= 0.025` | `[TBD: FINAL_5090_KLD_DECODE]` (`[TBD: FINAL_5090_KLD_P95_MAX]`) |
 | **Idle VRAM (`--lazy-start` / `--idle-sleep`)** | `nvidia-smi` compute-apps check | `0 MiB` (wake `[TBD: FINAL_5090_SLEEP_WAKE_SECS]` s) |
 
 ### RTX 5060 Laptop (8 GB, `sm_120a`, Hybrid VRAM + RAM)
@@ -145,12 +145,12 @@ All headline cells below are reserved for verified `v1.0.0` release-binary recei
 | **2-Turn Code Edit (separate track)** | Persistent `serve`, `EXTENSA_SUFFIX_CACHE=1` | `[TBD: FINAL_5060_2TURN_EDIT_TOKS]` tok/s |
 | **Cold Prefill** | Prompt `[TBD: FINAL_5060_PREFILL_CTX]` tok, hybrid GPU+CPU | `[TBD: FINAL_5060_PREFILL_TOKS]` tok/s |
 | **Long-Context NIAH** | `tools/niah_gen.py`, `--kv-mode int4`, 3/3 passkeys | `[TBD: FINAL_5060_NIAH_RESULT]` |
-| **Decode KLD vs BF16 + INT8 KV Gold** | `tools/eval_kld.py`, gate `<= 0.025` | INT8 `[TBD: FINAL_5060_KLD_DECODE_INT8]` · INT4 `[TBD: FINAL_5060_KLD_DECODE_INT4]` (`[TBD: FINAL_5060_KLD_P95_MAX]`) |
+| **Decode KLD vs BF16-dense + INT8 KV Gold** | `EXTENSA_DENSE_BF16=1` on `Qwen4-35B-A3B-NVFP4`; routed experts remain NVFP4; gate `<= 0.025` | INT8 `[TBD: FINAL_5060_KLD_DECODE_INT8]` · INT4 `[TBD: FINAL_5060_KLD_DECODE_INT4]` (`[TBD: FINAL_5060_KLD_P95_MAX]`) |
 | **Idle VRAM (`--lazy-start` / `--idle-sleep`)** | `nvidia-smi` compute-apps check | `0 MiB` (wake `[TBD: FINAL_5060_SLEEP_WAKE_SECS]` s) |
 
 ### Verify On Your Own GPU
 
-Run the standalone zero-dependency bash verifier to check plain decode, DFlash2 speed, KLD against BF16 + INT8 KV gold, and 0 MiB sleep/wake on your machine:
+Run the standalone zero-dependency bash verifier to check plain decode, DFlash2 speed, KLD against BF16-dense + INT8 KV gold (`EXTENSA_DENSE_BF16=1` on `Qwen4-35B-A3B-NVFP4`; routed experts remain NVFP4), and 0 MiB sleep/wake on your machine:
 
 ```bash
 ./scripts/reproduce_v1.sh \
@@ -173,6 +173,7 @@ python3 tools/verify_v1.py --dry-run --out /tmp/plan
 - **Three-tier memory layout:** On 8 GB cards, packs dense weights (`Q6_32`), KV pages, DFlash2, and hot NVFP4 routed experts into VRAM; holds all 10,240 experts in pinned host RAM (or Linux `mmap` on 16 GB hosts); and reads the 19.1 GiB per-layer embedding (PLE) table from NVMe via `io_uring` (falling back to synchronous `pread()` when containers block `io_uring`, or IOCP on Windows). On `>= 24 GB` cards, keeps all 10,240 experts in VRAM, frees the host expert arena, and captures whole-step CUDA graphs.
 - **Overlapped hybrid decode:** On hybrid GPUs, VRAM-resident routed experts run on CUDA Tensor Cores while AVX2/AVX-VNNI CPU workers evaluate cold misses in parallel and merge results inline.
 - **Elastic paged KV & NVMe prefix cache:** Allocates 1,024-token INT4 or INT8 KV pages on demand without reserving static context VRAM upfront, spilling cold pages to host RAM and NVMe when needed. Shared system and multi-turn prefixes persist in a content-addressed lazy NVMe radix cache (zero SSD writes during active turns; flushed on idle, sleep, or shutdown).
+- **Lossless prompt/output suffix reuse:** The prompt-and-output suffix automaton and shadow-view SAM reuse exact suffix matches as draft proposals, then verify them against the target. `V=16` is greedy `T=0` only; sampled `T>0` remains at `V<=8`. This implementation includes Apache-2.0 `qwengine 2.0` attribution.
 - **HTTP server:** Implements `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/metrics`, and `/health`, with streaming tool calls, `<think>` separation, effort mapping, and JSON Schema grammar constraints.
 
 ---

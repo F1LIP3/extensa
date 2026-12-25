@@ -10,7 +10,8 @@ import tempfile
 
 PUBLIC_BASE = "Qwen/Qwen4-35B-A3B"
 PRIVATE = re.compile(
-    r"[/\\](?:home|users)[/\\]|s4225872|(?<![a-z])(?:dima|electra|holo)(?![a-z])"
+    r"[/\\](?:home|users)[/\\]|\bs\d{7}\b"
+    r"|\b[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.(?:internal|local|lan|cluster)\b"
     r"|[\w.+%-]{1,64}@[\w.-]+\.[a-z]{2,}"
     r"|(?:hf_|gh[pousr]_|github_pat_|sk-)[\w-]{6,}"
     r"|\bbearer\s+\S+|\b(?:access[_-]?token|api[_-]?key|password|token)[\"']?\s*[:=]\s*[\"']?[\w.-]{6,}",

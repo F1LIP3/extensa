@@ -34,11 +34,17 @@ public:
     static constexpr int32_t kSentinel = -1;
     static constexpr size_t kSets = 16384u;      // 16384 sets x 4 ways x 16 B = 1 MiB / table
     static constexpr size_t kWays = 4u;
+    static constexpr uint64_t kMinOccSeparation = 8ull;  // distinct occurrence spacing for top-4 retention
     static constexpr size_t kMatchFloor = 8u;
     static constexpr size_t kMatchLimit = 128u;
     static constexpr double kDecay = 0.9;
     static constexpr double kPriorHits = 1.0;
     static constexpr double kPriorMisses = 4.0;
+    // Prompt/tool-observation matches of >=8 tokens on coding edits have high cold-start precision;
+    // keep conservative output prior (1.0, 4.0, floor=8) while preventing T>0 prompt starvation.
+    static constexpr size_t kPromptMatchFloor = 5u;
+    static constexpr double kPromptPriorHits = 3.0;
+    static constexpr double kPromptPriorMisses = 1.5;
     static constexpr double kMinProb = 0.01;
     static constexpr double kMaxProb = 0.97;
 
@@ -297,12 +303,16 @@ private:
 
         void insert_prealloc(uint64_t key, uint64_t end) noexcept {
             const size_t base = static_cast<size_t>(key & (kSets - 1u)) * kWays;
+            const uint64_t new_end1 = end + 1ull;
             size_t victim = base;
             uint64_t min_end1 = slots[base].end1;
             for (size_t w = 0u; w < kWays; ++w) {
                 Slot& s = slots[base + w];
-                if (s.end1 != 0ull && s.key == key) {
-                    s.end1 = end + 1ull;
+                if (s.end1 != 0ull && s.key == key &&
+                    (new_end1 <= s.end1 || (new_end1 - s.end1) <= kMinOccSeparation)) {
+                    // Collapse near-duplicate adjacent repeats in-place so repeated tokens
+                    // cannot crowd out distinct earlier occurrences in the 4-way set.
+                    s.end1 = new_end1;
                     return;
                 }
                 if (s.end1 < min_end1) {
@@ -310,17 +320,21 @@ private:
                     victim = base + w;
                 }
             }
-            slots[victim] = Slot{key, end + 1ull};
+            // Retain up to kWays (4) distinct occurrences per set via LRU replacement.
+            slots[victim] = Slot{key, new_end1};
         }
 
-        uint64_t find(uint64_t key) const noexcept {
-            if (slots.empty()) return 0ull;
+        size_t find_all(uint64_t key, std::array<uint64_t, kWays>& out_end1) const noexcept {
+            if (slots.empty()) return 0u;
             const size_t base = static_cast<size_t>(key & (kSets - 1u)) * kWays;
+            size_t n = 0u;
             for (size_t w = 0u; w < kWays; ++w) {
                 const Slot& s = slots[base + w];
-                if (s.end1 != 0ull && s.key == key) return s.end1;
+                if (s.end1 != 0ull && s.key == key) {
+                    out_end1[n++] = s.end1;
+                }
             }
-            return 0ull;
+            return n;
         }
 
         size_t memory_bytes() const noexcept {
@@ -353,19 +367,30 @@ private:
         return hash;
     }
 
-    static double compute_probability(double hits, double misses, size_t match) noexcept {
-        const double matched = static_cast<double>(match > kMatchFloor ? (match - kMatchFloor) : 0u);
-        const double prob = (hits + kPriorHits + matched) /
-                            (hits + misses + kPriorHits + kPriorMisses + matched);
+    static double compute_probability(double hits,
+                                      double misses,
+                                      size_t match,
+                                      double prior_hits = kPriorHits,
+                                      double prior_misses = kPriorMisses,
+                                      size_t match_floor = kMatchFloor) noexcept {
+        const double matched = static_cast<double>(match > match_floor ? (match - match_floor) : 0u);
+        const double prob = (hits + prior_hits + matched) /
+                            (hits + misses + prior_hits + prior_misses + matched);
         return std::clamp(prob, kMinProb, kMaxProb);
     }
 
     struct Store {
+        double prior_hits{kPriorHits};
+        double prior_misses{kPriorMisses};
+        size_t match_floor{kMatchFloor};
         std::vector<int32_t> ring;
         uint64_t pos{0ull};
         std::array<HistoryTable, kWindows.size()> tables{};
         std::array<Estimate, kWindows.size()> estimates{};
         uint64_t total_recorded{0ull};
+
+        constexpr Store(double ph = kPriorHits, double pm = kPriorMisses, size_t mf = kMatchFloor) noexcept
+            : prior_hits(ph), prior_misses(pm), match_floor(mf) {}
 
         bool empty() const noexcept {
             return pos == 0ull || ring.empty();
@@ -433,27 +458,47 @@ private:
             if (length < size) return false;
             const uint64_t hist_min = (pos > kCapacity) ? (pos - kCapacity) : 0ull;
             const int32_t* suffix = context + length - size;
-            const uint64_t end1 = tables[w].find(window_hash(suffix, size));
-            if (end1 == 0ull) return false;
-            const uint64_t end = end1 - 1ull;
-            if (end + 1ull < size || (end + 1ull - size) < hist_min) return false;
-            if (end + 1ull >= pos) return false;
-            if (ring[(end + 1ull) & kMask] == kSentinel) return false;
+            std::array<uint64_t, kWays> cand_end1{};
+            const size_t n_cand = tables[w].find_all(window_hash(suffix, size), cand_end1);
+            if (n_cand == 0u) return false;
 
-            for (uint32_t i = 0u; i < size; ++i) {
-                if (ring[(end + 1ull - size + i) & kMask] != suffix[i]) {
-                    return false;
+            uint64_t best_end1 = 0ull;
+            size_t best_match = 0u;
+            for (size_t c = 0u; c < n_cand; ++c) {
+                const uint64_t end1 = cand_end1[c];
+                const uint64_t end = end1 - 1ull;
+                if (end + 1ull < size || (end + 1ull - size) < hist_min) continue;
+                if (end + 1ull >= pos) continue;
+                const int32_t first_next = ring[(end + 1ull) & kMask];
+                if (first_next == kSentinel || first_next < 0) continue;
+                if ((eos_id >= 0 && first_next == eos_id) || (eot_id >= 0 && first_next == eot_id)) continue;
+
+                bool exact = true;
+                for (uint32_t i = 0u; i < size; ++i) {
+                    if (ring[(end + 1ull - size + i) & kMask] != suffix[i]) {
+                        exact = false;
+                        break;
+                    }
+                }
+                if (!exact) continue;
+
+                size_t match = size;
+                while (match < kMatchLimit && end >= match && (end - match) >= hist_min &&
+                       length - 1u >= match) {
+                    const int32_t ht = ring[(end - match) & kMask];
+                    if (ht == kSentinel || ht != context[length - 1u - match]) break;
+                    ++match;
+                }
+
+                // Prefer longest backward context match; break ties by recency (largest end1).
+                if (best_end1 == 0ull || match > best_match || (match == best_match && end1 > best_end1)) {
+                    best_end1 = end1;
+                    best_match = match;
                 }
             }
+            if (best_end1 == 0ull) return false;
 
-            size_t match = size;
-            while (match < kMatchLimit && end >= match && (end - match) >= hist_min &&
-                   length - 1u >= match) {
-                const int32_t ht = ring[(end - match) & kMask];
-                if (ht == kSentinel || ht != context[length - 1u - match]) break;
-                ++match;
-            }
-
+            const uint64_t end = best_end1 - 1ull;
             uint32_t count = 0u;
             while (count < max_out && end + 1ull + count < pos) {
                 const int32_t tok = ring[(end + 1ull + count) & kMask];
@@ -463,9 +508,10 @@ private:
             }
             if (count == 0u) return false;
 
-            const double prob = compute_probability(estimates[w].hits, estimates[w].misses, match);
+            const double prob = compute_probability(
+                estimates[w].hits, estimates[w].misses, best_match, prior_hits, prior_misses, match_floor);
             out_prop.count = count;
-            out_prop.match_len = static_cast<uint32_t>(match);
+            out_prop.match_len = static_cast<uint32_t>(best_match);
             out_prop.window_idx = static_cast<int32_t>(w);
             out_prop.token_prob = static_cast<float>(prob);
             out_prop.expected_accepted = static_cast<float>(expected_accepted_for(prob, count));
@@ -504,8 +550,8 @@ private:
     int env_mode_{-1};
     int64_t prompt_max_tokens_override_{-1};
     int64_t env_prompt_max_tokens_{-1};
-    Store output_store_{};
-    Store prompt_store_{};
+    Store output_store_{kPriorHits, kPriorMisses, kMatchFloor};
+    Store prompt_store_{kPromptPriorHits, kPromptPriorMisses, kPromptMatchFloor};
     std::vector<int32_t> last_proposal_;
     int32_t last_window_{-1};
     bool last_from_prompt_{false};

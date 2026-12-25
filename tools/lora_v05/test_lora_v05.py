@@ -9,7 +9,9 @@ import copy
 import importlib.util
 import os
 import json
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -259,8 +261,216 @@ class TestV05UpgradeFeatures(unittest.TestCase):
             self.assertNotIn("secret", trace["observation"]["content"])
             self.assertTrue(trace["reference_fix_used"])
             self.assertEqual(trace["reference_fix"]["verified"], True)
+            self.assertEqual(trace["effort"], "high")
+            self.assertEqual(trace["tools"], schemas.get_tool_schemas(schema))
         self.assertIsNone(failure_reflection.build_reflection_trace(dict(row, canary=True)))
         self.assertIsNone(failure_reflection.build_reflection_trace(dict(row, split="heldout")))
+
+    def test_b5_default_off_prefix_tools_rollout_spread_and_inspector(self) -> None:
+        async def exercise(diversify: bool, sample_idx: int):
+            requests = []
+
+            def fake_completion(_url, payload, _key):
+                requests.append(payload)
+                return {
+                    "choices": [{"message": {"content": "done", "reasoning_content": "checked"}}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 2 if (diversify and len(requests) == 1) else 25},
+                }
+
+            real_completion = generate_rollouts._chat_completion_sync
+            real_hydrate = generate_rollouts._hydrate_workspace
+            try:
+                generate_rollouts._chat_completion_sync = fake_completion
+                generate_rollouts._hydrate_workspace = lambda *_args: None
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    (root / "task-pi" / "workspace").mkdir(parents=True)
+                    record = await generate_rollouts.run_live_rollout(
+                        task={
+                            "task_id": "task-pi", "source": "bubblewrap_native", "harness": "pi",
+                            "effort": "low", "prompt": "Fix the bug.", "verify_cmd": "true",
+                            "max_turns": 1,
+                        },
+                        sample_idx=sample_idx, base_url="http://localhost", model="fixture", api_key="",
+                        temperature=0.7, top_p=0.95, max_tokens=64, sandbox_backend="subprocess",
+                        semaphore=asyncio.Semaphore(1), hydrated_root=root, allow_host=True,
+                        group_size=6, first_token_diversify=diversify, diversify_tokens=2, seed=42,
+                    )
+                return requests, record
+            finally:
+                generate_rollouts._chat_completion_sync = real_completion
+                generate_rollouts._hydrate_workspace = real_hydrate
+
+        # Opt-in diversify MUST pass 'tools' in prefix_payload so Gate-0 prompt tokens match.
+        div_reqs, div_rec = asyncio.run(exercise(True, 1))
+        self.assertEqual(len(div_reqs), 2)
+        self.assertEqual(div_reqs[0]["tools"], schemas.get_tool_schemas("pi"))
+        self.assertEqual(div_reqs[1]["tools"], schemas.get_tool_schemas("pi"))
+        self.assertTrue(generate_rollouts.is_b5_corrupted_record(div_rec)[0])
+
+        # Default OFF (first_token_diversify=False): no prefix turn, per-rollout temp/seed spread.
+        reqs_0, rec_0 = asyncio.run(exercise(False, 0))
+        reqs_5, rec_5 = asyncio.run(exercise(False, 5))
+        self.assertEqual(len(reqs_0), 1)
+        self.assertEqual(len(reqs_5), 1)
+        self.assertNotEqual(reqs_0[0]["temperature"], reqs_5[0]["temperature"])
+        self.assertNotEqual(reqs_0[0]["seed"], reqs_5[0]["seed"])
+        self.assertEqual(rec_0["diversify_tokens"], 0)
+        self.assertFalse(generate_rollouts.is_b5_corrupted_record(rec_0)[0])
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "trajectories.jsonl"
+            generate_rollouts.write_jsonl(p, [div_rec, rec_0, rec_5])
+            report = generate_rollouts.inspect_b5_trajectories(p)
+            self.assertEqual(report["total"], 3)
+            self.assertEqual(report["b5_corrupted"], 1)
+            self.assertEqual(report["clean"], 2)
+            self.assertFalse(report["passed"])
+
+            clean_p = Path(td) / "clean.jsonl"
+            generate_rollouts.write_jsonl(clean_p, [rec_0, rec_5])
+            clean_report = generate_rollouts.inspect_b5_trajectories(clean_p)
+            self.assertTrue(clean_report["passed"])
+            self.assertEqual(clean_report["b5_corrupted"], 0)
+
+    def test_b6_opsd_reflections_preserve_tools_effort_and_use_ref_diff_plus_sdpo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Task A has a hydrated workspace + reference diff; Task B has only an SDPO passing sibling.
+            t_ref = root / "task-ref"
+            (t_ref / "workspace").mkdir(parents=True)
+            (t_ref / "reference").mkdir(parents=True)
+            (t_ref / "workspace" / "app.py").write_text("def f(x):\n    return x - 1\n", encoding="utf-8")
+            (t_ref / "reference" / "app.py").write_text("def f(x):\n    return x + 1\n", encoding="utf-8")
+
+            pi_tools = schemas.get_tool_schemas("pi")
+            codex_tools = schemas.get_tool_schemas("codex")
+            records = [
+                {
+                    "task_id": "task-ref", "source": "bubblewrap_native", "harness": "pi",
+                    "effort": "xhigh", "tools": pi_tools, "task_prompt": "Fix f(x).",
+                    "v_exec": 0, "reward": 0.0, "output_tokens": 120,
+                    "messages": [
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": "Fix f(x)."},
+                        {"role": "assistant", "content": "tried"},
+                    ],
+                    "verification_diagnostic": "AssertionError: expected 2",
+                },
+                {
+                    "task_id": "task-sdpo", "source": "bubblewrap_native", "harness": "codex",
+                    "effort": "low", "tools": codex_tools, "task_prompt": "Fix g(x).",
+                    "v_exec": 0, "reward": 0.0, "output_tokens": 200,
+                    "messages": [
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": "Fix g(x)."},
+                        {"role": "assistant", "content": "failed attempt"},
+                    ],
+                },
+                {
+                    "task_id": "task-sdpo", "source": "bubblewrap_native", "harness": "codex",
+                    "effort": "low", "tools": codex_tools, "task_prompt": "Fix g(x).",
+                    "v_exec": 1, "reward": 1.05, "output_tokens": 90,
+                    "messages": [
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": "Fix g(x)."},
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "shell", "arguments": "{\"command\": \"pytest\"}"}}],
+                        },
+                        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                        {"role": "assistant", "content": "Fixed g(x) by adding 1."},
+                    ],
+                },
+                {
+                    "task_id": "canary-001", "source": "canary", "canary": True, "harness": "pi",
+                    "effort": "low", "tools": pi_tools, "v_exec": 0,
+                    "messages": [{"role": "user", "content": "impossible"}, {"role": "assistant", "content": "no"}],
+                },
+            ]
+            opsd_rows = failure_reflection.build_opsd_reflections(records, hydrated_root=root)
+            self.assertEqual(len(opsd_rows), 2)
+            by_id = {r["task_id"]: r for r in opsd_rows}
+            self.assertEqual(by_id["task-ref"]["teacher_source"], "reference_diff")
+            self.assertEqual(by_id["task-ref"]["effort"], "xhigh")
+            self.assertEqual(by_id["task-ref"]["tools"], pi_tools)
+            self.assertIn("+    return x + 1", by_id["task-ref"]["reference_fix"]["content"])
+
+            self.assertEqual(by_id["task-sdpo"]["teacher_source"], "sdpo_passing_rollout")
+            self.assertEqual(by_id["task-sdpo"]["effort"], "low")
+            self.assertEqual(by_id["task-sdpo"]["tools"], codex_tools)
+            self.assertIn("Fixed g(x)", by_id["task-sdpo"]["reference_fix"]["content"])
+
+            # Verify train_opsd._read_examples accepts every generated row.
+            opsd_path = root / "opsd_reflections.jsonl"
+            generate_rollouts.write_jsonl(opsd_path, opsd_rows)
+            loaded = train_opsd._read_examples(opsd_path)
+            self.assertEqual(len(loaded), 2)
+
+    def test_b9_uniform_anchor_interleaving_and_moderate_first_ordering(self) -> None:
+        groups_raw: dict[str, list[dict]] = {}
+        harnesses = ("pi", "claude_code", "codex")
+        efforts = ("off", "low", "high", "xhigh")
+        # 20 anchors named "anchor-..." (would all sort first alphabetically!)
+        for i in range(20):
+            tid = f"anchor-{i:03d}"
+            groups_raw[tid] = [
+                {"task_id": tid, "source": "code_math_anchor", "harness": "plain", "effort": efforts[i % 4],
+                 "v_exec": 1 if k < 3 else 0, "reward": 1.0 if k < 3 else 0.0, "messages": [{"role": "assistant", "content": "x"}], "output_tokens": 100}
+                for k in range(6)
+            ]
+        # 120 coding groups: 60 moderate (3/6 pass) and 60 extreme (1/6 pass)
+        for i in range(120):
+            tid = f"repo-{i:03d}"
+            n_pass = 3 if i >= 60 else 1  # Give extreme tasks earlier alphabetical IDs
+            groups_raw[tid] = [
+                {"task_id": tid, "source": "bubblewrap_native", "harness": harnesses[i % 3], "effort": efforts[i % 4],
+                 "v_exec": 1 if k < n_pass else 0, "reward": 1.0 if k < n_pass else 0.0, "messages": [{"role": "assistant", "content": "x"}], "output_tokens": 100}
+                for k in range(6)
+            ]
+        ordered = generate_rollouts.order_task_groups(groups_raw)
+        self.assertEqual(len(ordered), 140)
+        anchor_positions = [idx for idx, (_tid, tr) in enumerate(ordered) if tr[0]["source"] == "code_math_anchor"]
+        self.assertEqual(len(anchor_positions), 20)
+        # Anchors must be uniformly spread across the 140 groups (no clump at front/end, no adjacent anchors).
+        self.assertGreater(anchor_positions[0], 0)
+        self.assertLess(anchor_positions[-1], 139)
+        gaps = [b - a for a, b in zip(anchor_positions, anchor_positions[1:])]
+        self.assertTrue(all(5 <= g <= 8 for g in gaps), gaps)
+        # Moderate-difficulty coding groups (3/6) must all precede extreme coding groups (1/6).
+        coding_pass_counts = [
+            sum(t["v_exec"] for t in tr)
+            for _tid, tr in ordered
+            if tr[0]["source"] != "code_math_anchor"
+        ]
+        self.assertEqual(coding_pass_counts[:60], [3] * 60)
+        self.assertEqual(coding_pass_counts[60:], [1] * 60)
+
+    def test_b8_alice_3arm_orchestrator_parallel_gate0_and_bf16_export(self) -> None:
+        # Run alice_3arm/run.py --self-test (tests parallel Gate-0 submit.sh without PI_ADAPTER,
+        # latest ckpt-XXXXX selection, canonical BF16 13.1 MiB export, and sanitize_adapter integration).
+        proc = subprocess.run(
+            [sys.executable, str(HERE / "alice_3arm" / "run.py"), "--self-test"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("CPU self-test passed", proc.stdout)
+        # Verify submit_v05_alice.slurm & job.slurm B7/B8 invariants.
+        slurm_main = (ALICE_DIR / "submit_v05_alice.slurm").read_text(encoding="utf-8")
+        slurm_3arm = (HERE / "alice_3arm" / "job.slurm").read_text(encoding="utf-8")
+        submit_3arm = (HERE / "alice_3arm" / "submit.sh").read_text(encoding="utf-8")
+        for text in (slurm_main, slurm_3arm):
+            self.assertIn("#SBATCH --signal=B:USR1@180", text)
+            self.assertIn("PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True", text)
+            self.assertIn("conda activate", text)
+        self.assertIn('sanitize_adapter.py" --fix "$OUT_DIR/v05_opsd"', slurm_main)
+        self.assertIn('sanitize_adapter.py" --fix "$OUT_DIR/v05_entropo_dpo"', slurm_main)
+        self.assertIn("--global-batch 16", slurm_main)
+        self.assertIn("gate0", submit_3arm)
+        self.assertNotIn("qat", submit_3arm)
+        self.assertEqual(submit_3arm.count('--dependency=afterok:"$gate0"'), 3)
 
     def test_opsd_chunked_clipped_kl_matches_full_vocab_and_allows_negative(self) -> None:
         rng = np.random.default_rng(7)
@@ -675,8 +885,8 @@ class TestAliceGeometrySoupAndSanitizer(unittest.TestCase):
                 )
 
     def test_sanitizer_catches_leaks_and_fixes_adapter_config(self) -> None:
-        # Build synthetic leak strings dynamically so this test file contains zero literal user paths.
-        leaked_user = "s" + "4225872"
+        # Use synthetic cluster-ID fixture matching s[0-9]{7} without embedding any real ID.
+        leaked_user = "s0000001"
         leaked_path = "/home/" + leaked_user + "/extensa-lora/models/Qwen4-35B-A3B"
         with tempfile.TemporaryDirectory() as td:
             adir = Path(td) / "adapter"
@@ -789,14 +999,14 @@ class TestDay6KillSwitch(unittest.TestCase):
         self.assertIn("gate5_cross_harness_and_general", r5["failed_gates"])
 
     def test_no_personal_paths_in_lora_v05(self) -> None:
-        token_a = "s" + "4225872"
-        token_b = "/home/" + "dima"
+        real_cluster_id = re.compile(r"\bs(?!0000001\b)[0-9]{7}\b")
+        real_home_path = re.compile(r"/home/(?!user/|s0000001/)[A-Za-z0-9._-]+/")
         for p in sorted(HERE.rglob("*")):
             if not p.is_file() or "__pycache__" in p.parts:
                 continue
             txt = p.read_text(encoding="utf-8", errors="ignore")
-            self.assertNotIn(token_a, txt, f"found private ID in {p}")
-            self.assertNotIn(token_b, txt, f"found private home path in {p}")
+            self.assertIsNone(real_cluster_id.search(txt), f"found real cluster ID in {p}")
+            self.assertIsNone(real_home_path.search(txt), f"found real home path in {p}")
 
 
 if __name__ == "__main__":

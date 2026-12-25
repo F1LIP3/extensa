@@ -1,6 +1,6 @@
 # Extensa
 
-> Native C++20 + CUDA inference engine running Qwen4-35B-A3B (~36 GB weights) on an 8 GB NVIDIA laptop GPU at 200+ tok/s, straight from raw Hugging Face safetensors with zero Python at runtime.
+> Native C++20 + CUDA inference engine running Qwen4-35B-A3B from about 44 GB of raw Hugging Face safetensors on disk, with zero Python at runtime.
 
 ## Supported Hardware & OS
 - GPUs: NVIDIA Blackwell (`sm_120a`), Ada/Ampere (`sm_89`/`sm_86`), Turing (`sm_75`), Pascal (`sm_61` via `__dp4a`, CUDA 12.x); >= 8 GB VRAM (>= 24 GB holds all experts in VRAM).
@@ -8,7 +8,7 @@
 - Host RAM: 32 GB recommended for 8–16 GB GPUs; `--expert-store mmap` fallback on 16 GB Linux hosts.
 
 ## Model Checkpoints (Raw Hugging Face Safetensors)
-- Target (~44 GB on disk): `RadixArk/Qwen4-35B-A3B-NVFP4`
+- Target (~44 GB raw safetensors on disk): `RadixArk/Qwen4-35B-A3B-NVFP4`
 - Drafter (~2 GB, recommended): `RadixArk/Qwen4-35B-A3B-Dflash2`
 
 ## Install & Build
@@ -18,7 +18,9 @@
 - CLI probe: `./build/extensa --help` and `./build/extensa --version` (both exit 0)
 
 ## Serve & Connect Coding Agents
-- Start server: `./build/extensa serve <model_dir> --dflash <dflash_dir> --ctx 131072 --idle-sleep 300`
+- Start server: `./build/extensa serve <model_dir> --dflash <dflash_dir> --ctx 131072 --lazy-start --idle-sleep 300`
+- Configure a coding agent: `./build/extensa setup --list`, then `./build/extensa setup claude-code --ctx 131072 --apply`
+- Install the published coding preset: `bash install.sh --preset coding` (Extensa LoRA + matched DFlash2 defaults); override with `EXTENSA_LORA_REPO=harness-hub/Qwen4-35B-A3B-pi-adapted` for the fallback adapter.
   - Binds `http://127.0.0.1:8087`, advertises model `qwen4-35b-a3b`, auto-selects `--kv-mode int4` on <= 10 GiB GPUs.
 - Wire coding agents automatically (dry-run default, atomic `0600` writes, refuses to overwrite conflicting non-Extensa URLs unless `--force`):
   - `./build/extensa setup --list`
@@ -35,4 +37,4 @@
 - Unit tests: `./build/extensa-test` (`--cpu-only` for GPU-less CI)
 - CI: Linux CUDA 12.8 `sm_89`, CUDA 13.1 `sm_120a`, ASan/UBSan, and Vulkan iGPU compile coverage; 3 Windows MSVC configs. No GPU CI runner.
 - Benchmarks & KLD: `tools/bench_suite.py`, `tools/bench_ab.py`, `tools/eval_kld.py`, `tools/lora_eval_gate.py`, `tools/suites/chat_6prompt.json`
-- Docs: `README.md`, `AGENTS.md`, `docs/STABILITY.md`, `docs/ENV.md`, `docs/HISTORY.md`, `docs/SM61_DP4A_REPORT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE` (Apache-2.0)
+- Docs: `README.md`, `README.v1.0.0.md`, `AGENTS.md`, `docs/STABILITY.md`, `docs/ENV.md`, `docs/HISTORY.md`, `docs/SM61_DP4A_REPORT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE` (Apache-2.0)

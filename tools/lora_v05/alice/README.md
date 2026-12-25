@@ -19,10 +19,10 @@
 
 | File | Role |
 |---|---|
-| `train_entropo_dpo.py` | **PRIMARY:** Iterative EntroPO-DPO + RPO + forward-KL (`~45 GiB/A100` two-pass backward) |
+| `train_entropo_dpo.py` | **ARM C:** Iterative EntroPO-DPO + RPO + forward-KL (`global_batch=16`, `--max-seq-len 16384`, chunked VJP) |
 | `train_drgrpo_challenger.py` | **ARM B:** Dr.GRPO + DAPO per-token normalization, Clip-Higher (`0.20/0.28`), and thinking-token reward shaping |
 | `train_opsd.py` | **ARM A:** On-policy self-distillation, frozen step-0 teacher, forward KL only, pointwise-clipped at configurable `tau` |
-| `train_qat_distill.py` | **ARM C:** Shared adapter-off teacher, student-only fake NVFP4 quantization, exact CE + forward-KL objective |
+| `train_qat_distill.py` | **CONDITIONAL (post-winner only):** Optional polish if winning Deploy KLD > `0.022` (swapped out of the 3-arm sweep) |
 | `distillation.py` | CPU-testable loss math, chunked KL projection, expert immutability guard, and two-shard gradient smoke test |
 | `svd_soup.py` | Zero-cost intra-basin SVD-denoised `r=32` souping (rejects cross-family orthogonal soups) |
 | `sanitize_adapter.py` | Pins `base_model_name_or_path` to `Qwen/Qwen4-35B-A3B` and fails non-zero on leaks |
@@ -39,28 +39,24 @@
   group. The configurable reward is `pass_reward - thinking_lambda * charged_thinking_tokens`;
   `--thinking-target-budget` and `--thinking-cap` are optional. Metrics include raw/shaped
   reward, thinking-token count, and token-normalized loss.
-- **C — QAT:** The teacher uses the same model with adapters and fake quantization disabled
-  under `no_grad`; the student uses LoRA plus groupwise NVFP4 E2M1 fake quantization on the
-  40 target attention projections. Loss is exactly
-  `(1-coef)*CE + coef*forward_KL(p_T || p_S)` (default `coef=0.5`, `T=1`, no `T^2`).
-  Frozen BF16 expert tensors are checksummed before training and rechecked bitwise after
-  every teacher pass. CPU preflight compares two-step single-process and two-shard gradients.
-- Before creating `alice_v05_ready.tar.gz`, the `bundle` stage runs OPSD `--dry-run-vram`
-  and QAT `--ddp-smoke-test`. The VRAM preflight reports CUDA peak allocation when available
-  and otherwise reports the bounded synthetic chunk-logit estimate.
+- **C — EntroPO-DPO+RPO:** Length-normalized DPO + RPO + forward-KL (`global_batch=16`,
+  `--max-seq-len 16384`, chunked `lm_head` projection). Replaces QAT in the 3-arm sweep.
+- Before creating `alice_v05_ready.tar.gz`, the `bundle` stage runs dry-run preflights for
+  all 3 active arms (`opsd`, `dapo`, `dpo`).
 
-OPSD input is a decontaminated `opsd_reflections.jsonl` containing rollout messages and a
-`reference_fix` object marked `"verified": true`; set `OPSD_DATA` if it is stored elsewhere.
-QAT and DAPO consume the rollout `grpo_groups.jsonl`.
+OPSD input is a decontaminated `opsd_reflections.jsonl` built from verified
+`<task_id>/reference/` diffs and SDPO passing-rollout self-teachers (preserving `tools`
+and `effort`); set `OPSD_DATA` if it is stored elsewhere. DAPO consumes `grpo_groups.jsonl`
+and EntroPO-DPO+RPO consumes `dpo_pairs.jsonl`.
 
 ## Manual Upload & Slurm Submission Workflow
 
 No automated SSH polling loops are used anywhere. Run each transfer and submission manually:
 
 ```bash
-# 1. Upload scripts and filtered Electra rollout JSONL manually:
+# 1. Upload scripts and filtered local rollout JSONL manually:
 scp -r tools/lora_v05/alice alice:"\$ALICE_WORKDIR/tools/lora_v05/"
-scp rollouts_v05/dpo_pairs.jsonl rollouts_v05/grpo_groups.jsonl alice:"\$ALICE_WORKDIR/rollouts_v05/"
+scp rollouts_v05/dpo_pairs.jsonl rollouts_v05/grpo_groups.jsonl rollouts_v05/opsd_reflections.jsonl alice:"\$ALICE_WORKDIR/rollouts_v05/"
 
 # 2. On ALICE login node, export paths and chain jobs with --dependency=afterok:
 export ALICE_WORKDIR="/path/to/your/extensa-v05"
@@ -83,19 +79,20 @@ scp -r alice:"\$ALICE_WORKDIR/runs/v05_soup_r32" ./v05_soup_r32
 python3 tools/lora_v05/alice/sanitize_adapter.py ./v05_soup_r32
 ```
 
-## Upgraded ARM Submission
+## Parallel 3-Arm Submission (After Mandatory Gate-0)
 
-For the OPSD arm, provide verified fix records separately from ordinary rollouts:
-`$DATA_DIR/opsd_reflections.jsonl`. Run stages manually; each stage uses both allocated
-A100s and Slurm `afterok` dependencies:
+For the OPSD arm, provide verified fix/SDPO records in `$DATA_DIR/opsd_reflections.jsonl`.
+Run a mandatory 5-min real-GPU Gate-0 job first, then launch all 3 independent arms in
+parallel via `--dependency=afterok:$G0` (so an isolated failure in one arm never cancels
+the other two):
 
 ```bash
-A=$(STAGE=opsd sbatch --parsable submit_v05_alice.slurm)
-B=$(STAGE=dapo sbatch --parsable --dependency=afterok:$A submit_v05_alice.slurm)
-C=$(STAGE=qat  sbatch --parsable --dependency=afterok:$B submit_v05_alice.slurm)
-STAGE=bundle sbatch --parsable --dependency=afterok:$C submit_v05_alice.slurm
+G0=$(STAGE=gate0 sbatch --parsable --time=00:15:00 submit_v05_alice.slurm)
+A=$(STAGE=opsd sbatch --parsable --dependency=afterok:$G0 submit_v05_alice.slurm)
+B=$(STAGE=dapo sbatch --parsable --dependency=afterok:$G0 submit_v05_alice.slurm)
+C=$(STAGE=dpo  sbatch --parsable --dependency=afterok:$G0 submit_v05_alice.slurm)
+STAGE=bundle sbatch --parsable --dependency=afterok:$A:$B:$C submit_v05_alice.slurm
 ```
 
-The `bundle` stage re-runs the OPSD chunked-memory estimate and QAT two-shard gradient smoke
-test before writing `$OUT_DIR/alice_v05_ready.tar.gz`. It does not transfer files or submit
-jobs automatically.
+The `bundle` stage re-runs the 3-arm preflights before writing
+`$OUT_DIR/alice_v05_ready.tar.gz`. It does not transfer files or submit jobs automatically.
