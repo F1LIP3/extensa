@@ -569,6 +569,96 @@ __global__ void gemv_bf16_batch_block_kernel(const uint16_t* __restrict__ w_bf16
     }
 }
 
+// Small-Blackwell / hybrid PDL variant of gemv_bf16_batch_block_kernel<B> for the [256, 2048] BF16 router
+// (cols == 2048 -> exactly two 8-BF16 chunks per thread and row). The router sits on the hybrid critical path
+// (router -> top-8 -> mapped publish -> host CPU misses), so:
+//   - every constant weight load of the CTA is issued before pdl_wait() (overlapping the predecessor hc.up
+//     epilogue and the launch gap); activations are read with coherent loads afterwards;
+//   - each CTA owns R rows and reuses every activation float4 across them (the legacy 1-row CTAs re-read the
+//     whole [B, 2048] FP32 activation block 256 times: 16 MiB of L1/L2 traffic at B=8).
+// Per (row, b) the FMA order (chunk tid, then tid + 128), the warp_sum tree and the cross-warp reduction are
+// identical to gemv_bf16_batch_block_kernel<B>, so the logits are bit-exact.
+template <int B, int R>
+__global__ void __launch_bounds__(128)
+gemv_bf16_batch_block_pdl_kernel(const uint16_t* __restrict__ w_bf16,
+                                 const float* __restrict__ x,
+                                 float* __restrict__ y,
+                                 uint32_t rows) {
+    constexpr uint32_t kCols = 2048u;
+    const uint32_t row0 = blockIdx.x * R;
+    const uint32_t tid = threadIdx.x;
+    uint4 w[R][2];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const uint4* w_vec = reinterpret_cast<const uint4*>(w_bf16 + static_cast<size_t>(row0 + r) * kCols);
+        w[r][0] = w_vec[tid];
+        w[r][1] = w_vec[tid + 128u];
+    }
+    ::extensa::pdl_wait();
+    asm volatile("" ::: "memory");
+
+    float acc[R][B];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int b = 0; b < B; ++b) acc[r][b] = 0.0f;
+    }
+#pragma unroll
+    for (uint32_t ci = 0; ci < 2u; ++ci) {
+        const uint32_t xoff = (tid + ci * 128u) * 8u;
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float* xb = x + static_cast<size_t>(b) * kCols + xoff;
+            const float4 x0 = ld_coherent_f4(xb);
+            const float4 x1 = ld_coherent_f4(xb + 4u);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint4 wb = w[r][ci];
+                const float2 a0 = bf16x2_to_f32x2(wb.x);
+                const float2 a1 = bf16x2_to_f32x2(wb.y);
+                const float2 a2 = bf16x2_to_f32x2(wb.z);
+                const float2 a3 = bf16x2_to_f32x2(wb.w);
+                float s = acc[r][b];
+                s = fmaf(a0.x, x0.x, s);
+                s = fmaf(a0.y, x0.y, s);
+                s = fmaf(a1.x, x0.z, s);
+                s = fmaf(a1.y, x0.w, s);
+                s = fmaf(a2.x, x1.x, s);
+                s = fmaf(a2.y, x1.y, s);
+                s = fmaf(a3.x, x1.z, s);
+                s = fmaf(a3.y, x1.w, s);
+                acc[r][b] = s;
+            }
+        }
+    }
+
+    // Early trigger: the dependent grid (router top-8 plan / publish) still blocks in pdl_wait() until this grid
+    // completes and its stores are visible; only its launch latency is hidden.
+    ::extensa::pdl_trigger();
+
+    __shared__ float smem[R][B][4];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float s = warp_sum(acc[r][b]);
+            if ((tid & 31u) == 0) smem[r][b][tid >> 5] = s;
+        }
+    }
+    __syncthreads();
+    if (tid < 32u) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                float total = (tid < 4u) ? smem[r][b][tid] : 0.0f;
+                total = warp_sum(total);
+                if (tid == 0) y[static_cast<size_t>(b) * rows + row0 + r] = total;
+            }
+        }
+    }
+}
+
 // Non-atomic paired BF16 GEMV for dual small-row matrices (e.g. gdn_in_a + gdn_in_b [32, 2048] -> 64 CTAs).
 // blockIdx.x in [0, rows) computes w_a -> y_a; blockIdx.x in [rows, 2*rows) computes w_b -> y_b.
 template <int B>
@@ -2700,6 +2790,28 @@ bool hc_read_fused_fp8_batch(const Fp8Matrix& down,
     return true;
 }
 
+namespace {
+std::atomic<int> g_small_bw_router_pdl_override{-1};
+}  // namespace
+
+bool small_bw_router_pdl_enabled() {
+    const int ov = g_small_bw_router_pdl_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* v = std::getenv("EXTENSA_SMALL_BW_ROUTER_PDL");
+        return !(v && v[0] != '\0' && std::atoi(v) == 0);
+    }();
+    return env_on;
+}
+
+void small_bw_router_pdl_set_override(int mode) {
+    g_small_bw_router_pdl_override.store(mode, std::memory_order_relaxed);
+}
+
+int small_bw_router_pdl_get_override() {
+    return g_small_bw_router_pdl_override.load(std::memory_order_relaxed);
+}
+
 bool gemv_bf16(const uint16_t* w_bf16_dev,
                const float* x_dev,
                float* y_dev,
@@ -2743,6 +2855,9 @@ bool gemv_bf16_batch(const uint16_t* w_bf16_dev,
     }
     auto cs = static_cast<cudaStream_t>(stream);
     const bool use_splitk = (rows <= 32u && cols >= 2048u);
+    // Small Blackwell / hybrid (< 128 SMs): PDL weight-preload variant for cols == 2048 (the router).
+    const bool use_pdl_block = !use_splitk && cols == 2048u && small_bw_router_pdl_active(pdl_v2_enabled(),
+                                                                                          large_blackwell_decode());
     const uint32_t split_k = (rows <= 4u) ? 16u : 4u;
     if (use_splitk) {
         cudaError_t ze = cudaMemsetAsync(y_dev, 0, static_cast<size_t>(batch) * rows * sizeof(float), cs);
@@ -2769,6 +2884,29 @@ bool gemv_bf16_batch(const uint16_t* w_bf16_dev,
                 case 8: gemv_bf16_batch_splitk_kernel<8><<<grid, 128u, 0, cs>>>(w_bf16_dev, xb, yb, rows, cols, split_k); break;
                 default: break;
             }
+        } else if (use_pdl_block && b >= 2u) {
+            // R = rows per CTA: 2 for B >= 5 (activation reuse wins once the [B, 2048] block is >= 40 KB),
+            // 1 for B <= 4 (256 CTAs keep more weight bytes in flight). Measured on the 26-SM RTX 5060 Laptop.
+            const int rsel = small_bw_router_rows_per_cta(b);
+            auto launch_r = [&](auto r_tag) -> bool {
+                constexpr int RR = decltype(r_tag)::value;
+                auto launch = [&](auto kernel) {
+                    return ::extensa::pdl_launch("gemv_bf16_batch_block_pdl", err, kernel, dim3(rows / RR), dim3(128u),
+                                                 0, cs, w_bf16_dev, xb, yb, rows);
+                };
+                switch (b) {
+                    case 2: return launch(gemv_bf16_batch_block_pdl_kernel<2, RR>);
+                    case 3: return launch(gemv_bf16_batch_block_pdl_kernel<3, RR>);
+                    case 4: return launch(gemv_bf16_batch_block_pdl_kernel<4, RR>);
+                    case 5: return launch(gemv_bf16_batch_block_pdl_kernel<5, RR>);
+                    case 6: return launch(gemv_bf16_batch_block_pdl_kernel<6, RR>);
+                    case 7: return launch(gemv_bf16_batch_block_pdl_kernel<7, RR>);
+                    default: return launch(gemv_bf16_batch_block_pdl_kernel<8, RR>);
+                }
+            };
+            const bool ok = rsel == 2 ? launch_r(std::integral_constant<int, 2>{})
+                                      : launch_r(std::integral_constant<int, 1>{});
+            if (!ok) return false;
         } else {
             switch (b) {
                 case 1:

@@ -166,6 +166,18 @@ void cache_decode_grid_hint();
 bool large_blackwell_decode();
 // EXTENSA_LB_BATCH_RETILE (default off): large-Blackwell B=2..8 HalfTile hc and wide shared-MXFP8 grids.
 bool lb_batch_retile_enabled();
+// EXTENSA_SMALL_BW_ROUTER_PDL (default on, read once): on small Blackwell / hybrid GPUs (< 128 SMs) with PDL v2,
+// gemv_bf16_batch launches the B=2..8 cols==2048 BF16 router through a PDL kernel that issues the row's weights
+// before pdl_wait(). Bit-exact with gemv_bf16_batch_block_kernel. Never alters large Blackwell.
+// Override: -1 = env/default, 0 = off, 1 = on (tests and A/B).
+bool small_bw_router_pdl_enabled();
+void small_bw_router_pdl_set_override(int mode);
+int small_bw_router_pdl_get_override();
+inline bool small_bw_router_pdl_active(bool pdl_v2, bool large_blackwell) {
+    return pdl_v2 && !large_blackwell && small_bw_router_pdl_enabled();
+}
+// Rows per CTA of the PDL router kernel (pure; unit-tested): 2 for batch >= 5, else 1.
+inline constexpr int small_bw_router_rows_per_cta(uint32_t batch) { return batch >= 5u ? 2 : 1; }
 bool moe_stream8_enabled();
 bool fused_moe_epilogue_enabled();
 void set_fused_moe_epilogue_override(int mode);
