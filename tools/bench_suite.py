@@ -21,6 +21,7 @@ overwrite the profile, see a replaced source, or share a disk prefix cache.
 to --frozen-profile only and a value never passes for an option.
 """
 import argparse
+from functools import partial
 import hashlib
 import json
 import os
@@ -208,8 +209,10 @@ def isolate_profile(cmd):
     return cmd, run_dir
 
 
-def measure(cmd, path):
+def measure(cmd, path, suffix_cache=True):
     env = {k: v for k, v in os.environ.items() if not k.startswith("EXTENSA_")}
+    if not suffix_cache:
+        env["EXTENSA_SUFFIX_CACHE"] = "0"
     cmd, run_dir = isolate_profile(cmd)
     try:
         proc = subprocess.run([*cmd, "--prompt-file", str(path)], env=env, stdout=subprocess.DEVNULL,
@@ -486,7 +489,8 @@ def main():
                               args.baseline_quant, baseline_flags, *hardware, frozen_profile=frozen)
         primary = engine(args.bin, args.model, args.version, args.quant, flags, *hardware, frozen_profile=frozen)
         long = args.long_file.read_text(encoding="utf-8") if args.long_file else LONG
-        report = suite(chat_entries + [dict(name="long", prompt=long, seed=None)], primary, baseline)
+        runner = partial(measure, suffix_cache=not manifest or manifest.get("suffix_cache") is not False)
+        report = suite(chat_entries + [dict(name="long", prompt=long, seed=None)], primary, baseline, runner)
         if frozen and hashlib.sha256(frozen.read_bytes()).hexdigest() != frozen_sha:
             raise RuntimeError("frozen profile snapshot changed during the suite")
     except (OSError, ValueError, RuntimeError) as exc:

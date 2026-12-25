@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import hashlib
 import json
 import math
 import os
@@ -240,6 +241,14 @@ def inspect_shards_provenance(
 
     lora_path = manifest.get("lora_path") or manifest.get("lora")
     lora_sha256 = manifest.get("lora_sha256")
+    if expected_lora_sha256 is not None and lora_sha256 is None and manifest.get("lora_dir"):
+        adapter = Path(manifest["lora_dir"]) / "adapter_model.safetensors"
+        if adapter.is_file():
+            digest = hashlib.sha256()
+            with adapter.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    digest.update(chunk)
+            lora_sha256 = digest.hexdigest()
     if expected_lora_sha256 is not None:
         if lora_sha256 is None:
             raise ValueError(

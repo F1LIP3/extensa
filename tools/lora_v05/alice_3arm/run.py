@@ -21,6 +21,7 @@ sys.path.insert(0, str(TRAIN))
 import common
 import sanitize_adapter
 from chat_encoding import encode_trajectory, load_tokenizer
+from distillation import build_cpu_ple_device_map
 
 ARMS = ("opsd", "dapo", "dpo")
 ALPHAS = (32, 48, 64, 80)
@@ -567,8 +568,8 @@ def sweep(model_dir, probes, out):
     base = AutoModelForCausalLM.from_pretrained(
         model_dir,
         torch_dtype=torch.bfloat16,
-        device_map="balanced",
-        max_memory={0: "72GiB", 1: "72GiB", "cpu": "140GiB"},
+        device_map=build_cpu_ple_device_map(model_dir),
+        low_cpu_mem_usage=True,
     )
     batches = []
     for p in probes:

@@ -2461,7 +2461,10 @@ bool Qwen4Engine::release_kv_pages(std::string& err, bool reclaim_host_pool) {
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
     if (!cuda_stream_sync(stream_, err)) return false;
     // Captured decode/verify graphs bake in d_idx_scores_ and the expert-slot residency; both are about to be reset.
-    if (d_idx_scores_ != d_idx_scores_static_ || (w_ != nullptr && active_expert_slots_ != w_->expert_cache_slots)) {
+    // Same boundary as KvGraphResidencyGuard: carving slots that leaves every expert resident keeps graphs valid.
+    const bool residency_changes = w_ != nullptr && active_expert_slots_ < Qwen4A3BShape::kTotalExperts &&
+                                   w_->expert_cache_slots >= Qwen4A3BShape::kTotalExperts;
+    if (d_idx_scores_ != d_idx_scores_static_ || residency_changes) {
         decode_graphs_.invalidate_graphs();
     }
     for (uint32_t i = 0; i < allocated_kv_pages_; ++i) {

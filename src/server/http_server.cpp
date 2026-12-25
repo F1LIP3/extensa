@@ -2550,6 +2550,20 @@ void handle_openai_responses(InferenceSocket fd,
                 }
                 if (const auto* ov = item.get("output"); ov && ov->is_string()) {
                     tm.content = ov->as_string();
+                } else if (ov && ov->is_array()) {
+                    for (const auto& part : ov->as_array()) {
+                        const auto* pt = part.is_object() ? part.get("type") : nullptr;
+                        const std::string ptype = pt ? pt->as_string_or("") : "";
+                        const auto* txt = part.is_object() ? part.get("text") : nullptr;
+                        if ((ptype != "input_text" && ptype != "output_text" && ptype != "text") ||
+                            !txt || !txt->is_string()) {
+                            send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
+                                                "function_call_output.output array supports only text parts",
+                                                cfg.cors_origin);
+                            return;
+                        }
+                        tm.content += txt->as_string();
+                    }
                 }
                 gen.messages.push_back(std::move(tm));
             } else if (itype == "reasoning") {

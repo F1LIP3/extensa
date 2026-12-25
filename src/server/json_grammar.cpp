@@ -563,7 +563,7 @@ bool JsonSchemaGrammar::step_byte_impl(State& st, uint8_t ch) const {
             const auto& ps = node.props[f.prop_idx];
             if (f.sub_idx == 0u) {
                 if (is_ws(ch)) return true;
-                if (!ps.required && ch == '}') return finish_value(st);
+                if (!ps.required && f.prop_idx == 0u && ch == '}') return finish_value(st);
                 if (f.literal.empty()) {
                     f.literal = "\"" + json_escape_key(ps.name) + "\":";
                 }
