@@ -31,7 +31,7 @@ __device__ __forceinline__ float4 sf_unpack_f16x4_u2_f32x4(uint2 u) {
     return make_float4(lo.x, lo.y, hi.x, hi.y);
 }
 __device__ __forceinline__ uint2 sf_pack_f32x4_f16x4_u2(float4 v) {
-    return make_uint2(pack_f32x2_f16x2_u32(v.x, v.y), pack_f32x2_f16x2_u32(v.z, v.w));
+    return make_uint2(pack_f32x2_f16x2_sat_u32(v.x, v.y), pack_f32x2_f16x2_sat_u32(v.z, v.w));
 }
 __device__ __forceinline__ float sf_reduce4_halfwarp(float p0, float p1, float p2, float p3, uint32_t l16) {
     const bool hi8 = (l16 & 8u) != 0u;

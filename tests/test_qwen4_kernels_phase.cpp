@@ -2424,7 +2424,8 @@ void test_stage3_serial_gpu_kernels() {
     const uint64_t screen = ops::gemv_q6_lmhead_screen_scratch_bytes(248320, 2048, 8);
     // Wave 5B Gate-1 B2: the W5A F6 fused chain added two a256(4) counters (done_ctr + rescore
     // retirement) to gemv_q6_lmhead_screen_scratch_bytes: +512 B over the pre-Wave-5 values.
-    EXTENSA_ASSERT(screen == (large ? 6406144ull : 5441024ull));
+    // Wave 2B: large-Blackwell lmhead_screen_ctas() is 340 (was 336): +4 CTAs x 8 x 64 x 8 B + 4 x 8 x 8 B.
+    EXTENSA_ASSERT(screen == (large ? 6422784ull : 5441024ull));
     EXTENSA_ASSERT(screen <= 8ull * 248320 * sizeof(float));
     EXTENSA_ASSERT(ops::draft_lmhead_scratch_floats(8) <=
                    dflash2_kernels::topk_logprobs_scratch_floats(8, 248320, 64));

@@ -734,8 +734,9 @@ __device__ __forceinline__ float4 unpack_f16x4_u2_f32x4(uint2 u) {
     return make_float4(lo.x, lo.y, hi.x, hi.y);
 }
 
+// FP16 GDN state / normalized q,k store: saturating (see pack_f32x2_f16x2_sat_u32).
 __device__ __forceinline__ uint2 pack_f32x4_f16x4_u2(float4 v) {
-    return make_uint2(pack_f32x2_f16x2_u32(v.x, v.y), pack_f32x2_f16x2_u32(v.z, v.w));
+    return make_uint2(pack_f32x2_f16x2_sat_u32(v.x, v.y), pack_f32x2_f16x2_sat_u32(v.z, v.w));
 }
 
 // 5-SHFL half-warp reduce-scatter: reduces 4 independent row partials (p0..p3) across 16 lanes (l16=lane&15)
@@ -2987,6 +2988,17 @@ bool gdn_preprocess_window(float* qkv_dev,
                       qkv_stride, key_dim, h_k, h_v, head_dim, eps);
 }
 
+// Astra Wave 2B P1: every recurrent kernel maps value head h to key head h / (h_v / h_k) and reads a
+// 128-wide key segment per key head. Reject geometry where that ratio is zero/non-integral or the key
+// layout is not 128 wide, instead of dividing by zero or reading past the K segment.
+static bool gdn_recurrent_geometry_ok(const char* who, uint32_t key_dim, uint32_t h_k, uint32_t h_v, std::string& err) {
+    if (h_k == 0u || h_v < h_k || (h_v % h_k) != 0u || key_dim != h_k * 128u) {
+        err = std::string(who) + ": requires h_k > 0, h_v % h_k == 0 and key_dim == 128 * h_k";
+        return false;
+    }
+    return true;
+}
+
 bool gdn_recurrent_window(float* state_dev,
                           const float* qkv_dev,
                           const float* gate_dev,
@@ -3007,6 +3019,7 @@ bool gdn_recurrent_window(float* state_dev,
                           uint32_t branch_split,
                           TreeSpecDesc tree) {
     if (batch == 0) return true;
+    if (!gdn_recurrent_geometry_ok("gdn_recurrent_window", key_dim, h_k, h_v, err)) return false;
     auto cs = static_cast<cudaStream_t>(stream);
     if (raw_out_scratch_dev != nullptr && out_dev != nullptr) {
         const bool fuse_norm_gate = (z_dev != nullptr && gamma_dev != nullptr);
@@ -3071,6 +3084,7 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
                               uint32_t branch_split,
                               TreeSpecDesc tree) {
     if (batch == 0u || h_v == 0u) return true;
+    if (!gdn_recurrent_geometry_ok("gdn_recurrent_window_f16", key_dim, h_k, h_v, err)) return false;
     auto cs = static_cast<cudaStream_t>(stream);
     const bool apply_norm_gate = (out_dev != nullptr && z_dev != nullptr && gamma_dev != nullptr);
     if (apply_norm_gate && out_dev == z_dev && raw_out_scratch_dev == nullptr) {

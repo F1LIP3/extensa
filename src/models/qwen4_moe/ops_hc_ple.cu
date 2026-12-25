@@ -639,7 +639,8 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
                                                 float eps,
                                                 bool vectorized,
                                                 bool early_trigger,
-                                                uint32_t splitk_stride = 0u) {
+                                                uint32_t splitk_stride = 0u,
+                                                const float* __restrict__ splitk_row_scales = nullptr) {
     const uint32_t c = blockIdx.x;
     const uint32_t b = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -670,6 +671,12 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
     }
     const float gate = ld_coherent_f32(pdl_coherent(inject + static_cast<size_t>(b) * hc + c));
     const float w = 2.0f * sigmoidf(gate / static_cast<float>(hc));
+    // SplitK4: immutable Q6 row scales, applied once after the cross-split sum.
+    float4 rs0 = make_float4(1.0f, 1.0f, 1.0f, 1.0f), rs1 = rs0;
+    if constexpr (SplitK4) {
+        rs0 = ld_coherent_f4(splitk_row_scales + d0);
+        rs1 = ld_coherent_f4(splitk_row_scales + d1);
+    }
 
     pdl_wait();
     if (early_trigger) pdl_trigger();
@@ -681,15 +688,15 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
             const size_t s1 = static_cast<size_t>(splitk_stride);
             const size_t s2 = s1 * 2u;
             const size_t s3 = s1 * 3u;
-            auto sum4 = [](float4 a, float4 b, float4 c4, float4 d4) {
-                return make_float4((a.x + b.x) + (c4.x + d4.x),
-                                   (a.y + b.y) + (c4.y + d4.y),
-                                   (a.z + b.z) + (c4.z + d4.z),
-                                   (a.w + b.w) + (c4.w + d4.w));
+            auto sum4 = [](float4 a, float4 b, float4 c4, float4 d4, float4 s) {
+                return make_float4(((a.x + b.x) + (c4.x + d4.x)) * s.x,
+                                   ((a.y + b.y) + (c4.y + d4.y)) * s.y,
+                                   ((a.z + b.z) + (c4.z + d4.z)) * s.z,
+                                   ((a.w + b.w) + (c4.w + d4.w)) * s.w);
             };
-            bo0 = sum4(ld_coherent_f4(bo), ld_coherent_f4(bo + s1), ld_coherent_f4(bo + s2), ld_coherent_f4(bo + s3));
+            bo0 = sum4(ld_coherent_f4(bo), ld_coherent_f4(bo + s1), ld_coherent_f4(bo + s2), ld_coherent_f4(bo + s3), rs0);
             const float* bo_hi = bo + 1024;
-            bo1 = sum4(ld_coherent_f4(bo_hi), ld_coherent_f4(bo_hi + s1), ld_coherent_f4(bo_hi + s2), ld_coherent_f4(bo_hi + s3));
+            bo1 = sum4(ld_coherent_f4(bo_hi), ld_coherent_f4(bo_hi + s1), ld_coherent_f4(bo_hi + s2), ld_coherent_f4(bo_hi + s3), rs1);
         } else {
             bo0 = ld_coherent_f4(bo);
             bo1 = ld_coherent_f4(bo + 1024);
@@ -3996,17 +4003,22 @@ bool gr_post_residual_rmsnorm(float* R_dev, const float* block_out_dev, const fl
     return pdl_launch("gr_post_residual_rmsnorm", err, kernel,
                       dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                       R_dev, block_out_dev, inject_dev, next_gamma_dev, xn_out_dev, xn_bf16_out_dev, hidden, hc, eps, vectorized,
-                      ::extensa::ops::pdl_early_trigger_enabled(), 0u);
+                      ::extensa::ops::pdl_early_trigger_enabled(), 0u, static_cast<const float*>(nullptr));
 }
 
-bool gr_post_residual_rmsnorm_splitk4(float* R_dev, const float* partial_dev, const float* inject_dev,
-                                      const float* next_gamma_dev, float* xn_out_dev,
+bool gr_post_residual_rmsnorm_splitk4(float* R_dev, const float* partial_dev, const float* row_scales_dev,
+                                      const float* inject_dev, const float* next_gamma_dev, float* xn_out_dev,
                                       uint32_t hidden, uint32_t hc, float eps, void* stream, std::string& err, uint32_t batch) {
     if (batch == 0u || hidden != 2048u) {
         err = "gr_post_residual_rmsnorm_splitk4 requires batch >= 1 and hidden == 2048";
         return false;
     }
+    if (row_scales_dev == nullptr) {
+        err = "gr_post_residual_rmsnorm_splitk4 requires the Q6 row scales of the unscaled partials";
+        return false;
+    }
     const uintptr_t addresses = reinterpret_cast<uintptr_t>(R_dev) | reinterpret_cast<uintptr_t>(partial_dev) |
+                                reinterpret_cast<uintptr_t>(row_scales_dev) |
                                 reinterpret_cast<uintptr_t>(next_gamma_dev) | reinterpret_cast<uintptr_t>(xn_out_dev);
     if ((addresses & 15u) != 0u) {
         err = "gr_post_residual_rmsnorm_splitk4 requires 16-byte aligned pointers";
@@ -4017,7 +4029,7 @@ bool gr_post_residual_rmsnorm_splitk4(float* R_dev, const float* partial_dev, co
     return pdl_launch("gr_post_residual_rmsnorm_splitk4", err, kernel,
                       dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                       R_dev, partial_dev, inject_dev, next_gamma_dev, xn_out_dev, static_cast<uint16_t*>(nullptr),
-                      hidden, hc, eps, true, ::extensa::ops::pdl_early_trigger_enabled(), stride);
+                      hidden, hc, eps, true, ::extensa::ops::pdl_early_trigger_enabled(), stride, row_scales_dev);
 }
 
 bool ple_dequant_fp8(const uint8_t* raw_fp8_dev, float weight_scale, float* out_f32_dev,

@@ -786,23 +786,13 @@ __device__ __forceinline__ float q6_bp_dot16_h2_f32(uint2 hi4, uint32_t lo2,
     const float2 w5 = uq(hi4.y >> 4,  lo2 >> 10);
     const float2 w6 = uq(hi4.y >> 8,  lo2 >> 12);
     const float2 w7 = uq(hi4.y >> 12, lo2 >> 14);
-    float acc = w0.x * x0.x;
-    acc = fmaf(w0.y, x0.y, acc);
-    acc = fmaf(w1.x, x0.z, acc);
-    acc = fmaf(w1.y, x0.w, acc);
-    acc = fmaf(w2.x, x1.x, acc);
-    acc = fmaf(w2.y, x1.y, acc);
-    acc = fmaf(w3.x, x1.z, acc);
-    acc = fmaf(w3.y, x1.w, acc);
-    acc = fmaf(w4.x, x2.x, acc);
-    acc = fmaf(w4.y, x2.y, acc);
-    acc = fmaf(w5.x, x2.z, acc);
-    acc = fmaf(w5.y, x2.w, acc);
-    acc = fmaf(w6.x, x3.x, acc);
-    acc = fmaf(w6.y, x3.y, acc);
-    acc = fmaf(w7.x, x3.z, acc);
-    acc = fmaf(w7.y, x3.w, acc);
-    return acc;
+    // Same grouping as dot4_bp in gemv_q6_bp_warp_kernel: each group of 4 is a reverse FMA chain
+    // fmaf(q0,x, fmaf(q1,y, fmaf(q2,z, q3*w))) and groups are summed left to right (Astra Wave 2B P1:
+    // a single forward FMA chain is not 0-ULP, e.g. x=[2^24, 1, -2^24, 0] gives 0 vs 1).
+    auto g4 = [](float2 a, float2 b, float4 xv) -> float {
+        return fmaf(a.x, xv.x, fmaf(a.y, xv.y, fmaf(b.x, xv.z, b.y * xv.w)));
+    };
+    return ((g4(w0, w1, x0) + g4(w2, w3, x1)) + g4(w4, w5, x2)) + g4(w6, w7, x3);
 }
 
 // Fast vector FP16x2 -> FP32 dot16 for Plane-0 hi4-only screening pass (exact (hi4*4 - 32) * x_f16).

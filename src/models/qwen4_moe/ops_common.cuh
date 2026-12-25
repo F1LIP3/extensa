@@ -210,6 +210,16 @@ __device__ __forceinline__ uint32_t pack_f32x2_f16x2_u32(float a, float b) {
     return *reinterpret_cast<const uint32_t*>(&h2);
 }
 
+// Range-safe FP16 pack for recurrent GDN state (Astra Wave 2B P1): finite values beyond the FP16 range
+// saturate to +/-65504 instead of storing Inf that poisons every later step; NaN still propagates so
+// genuine corruption is not masked. Identical to pack_f32x2_f16x2_u32 for |v| <= 65504.
+__device__ __forceinline__ float f16_range_sat(float v) {
+    return isnan(v) ? v : fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
+__device__ __forceinline__ uint32_t pack_f32x2_f16x2_sat_u32(float a, float b) {
+    return pack_f32x2_f16x2_u32(f16_range_sat(a), f16_range_sat(b));
+}
+
 // Exact 100%-lossless 4-bit sign-magnitude (bit3=sign, bits0..2=|q| in 0..7) -> FP8-E4M3!
 // 6 hardware instructions (__byte_perm + sign-bit scatter) for 4 elements; zero memory traffic.
 __device__ __forceinline__ uint32_t int4x4_to_fp8x4(uint32_t nibs16) {

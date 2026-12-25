@@ -545,6 +545,52 @@ inline void run_w100_wave2b_b1_gpu_parity_tests() {
             EXTENSA_ASSERT_MSG(h_ir[k] == h_if[k], "B1-ROUTER top-8 ID mismatch");
             EXTENSA_ASSERT(std::fabs(h_wr[k] - h_wf[k]) <= 1e-6f);
         }
+        // Full device route plan must match the scan256 reference layout (ascending expert ids).
+        {
+            std::vector<const uint8_t*> us_r(nu_r), us_f(nu_r);
+            std::vector<uint32_t> uo_r(nu_r), uo_f(nu_r), uc_r(nu_r), uc_f(nu_r);
+            std::vector<uint32_t> pt_r(8), pt_f(8);
+            std::vector<float> pw_r(8), pw_f(8);
+            if (nu_r > 0u) {
+                EXTENSA_ASSERT(cudaMemcpy(us_r.data(), d_us_r, nu_r * sizeof(void*), cudaMemcpyDeviceToHost) == cudaSuccess);
+                EXTENSA_ASSERT(cudaMemcpy(us_f.data(), d_us_f, nu_r * sizeof(void*), cudaMemcpyDeviceToHost) == cudaSuccess);
+                EXTENSA_ASSERT(cudaMemcpy(uo_r.data(), d_uo_r, nu_r * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+                EXTENSA_ASSERT(cudaMemcpy(uo_f.data(), d_uo_f, nu_r * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+                EXTENSA_ASSERT(cudaMemcpy(uc_r.data(), d_uc_r, nu_r * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+                EXTENSA_ASSERT(cudaMemcpy(uc_f.data(), d_uc_f, nu_r * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+                EXTENSA_ASSERT(cudaMemcpy(pt_r.data(), d_pt_r, nu_r * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+                EXTENSA_ASSERT(cudaMemcpy(pt_f.data(), d_pt_f, nu_r * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+                EXTENSA_ASSERT(cudaMemcpy(pw_r.data(), d_pw_r, nu_r * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+                EXTENSA_ASSERT(cudaMemcpy(pw_f.data(), d_pw_f, nu_r * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+            }
+            for (uint32_t u = 0; u < nu_r; ++u) {
+                EXTENSA_ASSERT_MSG(us_r[u] == us_f[u], "B1-ROUTER plan slot order must match the scan256 reference");
+                EXTENSA_ASSERT(uo_r[u] == uo_f[u] && uc_r[u] == uc_f[u] && pt_r[u] == pt_f[u]);
+                EXTENSA_ASSERT(std::isfinite(pw_f[u]) && std::fabs(pw_r[u] - pw_f[u]) <= 1e-6f);
+            }
+        }
+        // Infinity policy (Astra Wave 2B P1): a +Inf router logit is clamped to FLT_MAX, so that expert
+        // wins with weight 1 and every emitted weight stays finite (no expf(Inf - Inf) NaN).
+        {
+            constexpr uint32_t kHot = 5u;
+            std::vector<uint16_t> h_w_inf = h_w;
+            for (uint32_t e = 0; e < E; ++e) h_w_inf[static_cast<size_t>(e) * C] = f32_to_bf16_trunc(e == kHot ? 2.0f : 0.0f);
+            std::vector<float> h_x_inf = h_x;
+            h_x_inf[0] = 3.0e38f;  // 2 * 3e38 overflows FP32 -> +Inf logit for expert kHot only
+            EXTENSA_ASSERT(cudaMemcpy(d_w, h_w_inf.data(), h_w_inf.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(d_x, h_x_inf.data(), C * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+            EXTENSA_ASSERT(moe_router_bf16_top8_plan_b1(
+                d_w, d_x, d_lf, d_if, d_wf, d_map, fake_base, kSlotBytes, d_done,
+                d_us_f, d_uo_f, d_uc_f, d_pt_f, d_pw_f, d_nu_f, stream, err));
+            EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+            std::vector<float> wf(8);
+            std::vector<int32_t> idf(8);
+            EXTENSA_ASSERT(cudaMemcpy(wf.data(), d_wf, 8 * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(idf.data(), d_if, 8 * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXTENSA_ASSERT_MSG(idf[0] == static_cast<int32_t>(kHot), "B1-ROUTER +Inf logit must rank first");
+            for (uint32_t k = 0; k < 8u; ++k) EXTENSA_ASSERT_MSG(std::isfinite(wf[k]), "B1-ROUTER emitted a non-finite weight");
+            EXTENSA_ASSERT(wf[0] == 1.0f);
+        }
     }
 
     // =========================================================================
@@ -755,21 +801,34 @@ inline void run_w100_wave2b_b1_gpu_parity_tests() {
             EXTENSA_ASSERT_MSG(id_ref == id_scr, "B1-LMHEAD vector screened argmax must be bit-exact");
         }
 
-        // Full bit-plane warp GEMV parity (vector h2 vs legacy dot4_bp)
-        q6_b1_vec_set_override(0);
-        EXTENSA_ASSERT(gemv_q6(lmh, d_x, d_yr, stream, err));
-        q6_b1_vec_set_override(1);
-        EXTENSA_ASSERT(gemv_q6(lmh, d_x, d_yv, stream, err));
-        EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
-        std::vector<float> h_yr(V), h_yv(V);
-        EXTENSA_ASSERT(cudaMemcpy(h_yr.data(), d_yr, V * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
-        EXTENSA_ASSERT(cudaMemcpy(h_yv.data(), d_yv, V * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
-        float max_bp_diff = 0.0f;
-        for (uint32_t i = 0; i < V; ++i) {
-            EXTENSA_ASSERT(std::isfinite(h_yv[i]));
-            max_bp_diff = std::max(max_bp_diff, std::fabs(h_yr[i] - h_yv[i]));
+        // Full bit-plane warp GEMV parity (vector h2 vs legacy dot4_bp): must be bit-exact.
+        // Trial 1 is Astra's Wave 2B P1 cancellation probe ([2^24, 1, -2^24, 0, ...] repeated per
+        // 16-col group), which a forward FMA chain rounds differently from the reference grouping.
+        for (int bp_trial = 0; bp_trial < 2; ++bp_trial) {
+            if (bp_trial == 1) {
+                std::vector<float> h_x(C, 0.0f);
+                for (uint32_t k = 0; k + 3u < C; k += 16u) {
+                    h_x[k] = 16777216.0f;
+                    h_x[k + 1u] = 1.0f;
+                    h_x[k + 2u] = -16777216.0f;
+                }
+                EXTENSA_ASSERT(cudaMemcpy(d_x, h_x.data(), C * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+            }
+            q6_b1_vec_set_override(0);
+            EXTENSA_ASSERT(gemv_q6(lmh, d_x, d_yr, stream, err));
+            q6_b1_vec_set_override(1);
+            EXTENSA_ASSERT(gemv_q6(lmh, d_x, d_yv, stream, err));
+            EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+            std::vector<float> h_yr(V), h_yv(V);
+            EXTENSA_ASSERT(cudaMemcpy(h_yr.data(), d_yr, V * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(h_yv.data(), d_yv, V * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+            for (uint32_t i = 0; i < V; ++i) {
+                EXTENSA_ASSERT(std::isfinite(h_yr[i]) && std::isfinite(h_yv[i]));
+                EXTENSA_ASSERT_MSG(std::memcmp(&h_yr[i], &h_yv[i], sizeof(float)) == 0,
+                                   "gemv_q6_bp_warp_pdl_vec must be bit-exact to gemv_q6_bp_warp_kernel");
+            }
         }
-        EXTENSA_ASSERT_MSG(max_bp_diff <= 1e-4f, "gemv_q6_bp_warp_pdl_vec parity mismatch");
+        q6_b1_vec_set_override(-1);
 
         q6_unregister_bitplane(lmh.blocks);
     }

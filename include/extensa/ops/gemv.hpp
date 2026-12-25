@@ -114,7 +114,7 @@ bool gemv_q6_gather_batch(const Q6Matrix& w,
 
 // Large-Blackwell B=2..8 SplitK=4 full-tile (16 rows/CTA) Q6_32 GEMV for [2048, 4096] attention/GDN out_proj:
 // 128 row-tiles x 4 K-splits = 512 CTAs (3.01 CTAs/SM on 170 SMs), 100% pre-wait weight preload with evict_first,
-// emits FP32 partials [4, batch, rows] into partial_out_dev (reduced in-place by gr_post_residual_rmsnorm_splitk4).
+// emits UNSCALED FP32 partials [4, batch, rows] into partial_out_dev (reduced in-place by gr_post_residual_rmsnorm_splitk4).
 bool gemv_q6_splitk4_batch(const Q6Matrix& w,
                            const float* x_dev,
                            float* partial_out_dev,

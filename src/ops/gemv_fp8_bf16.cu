@@ -2562,7 +2562,8 @@ moe_router_bf16_top8_plan_batch_kernel(const uint16_t* __restrict__ w_bf16,
 #pragma unroll
         for (uint32_t i = 0u; i < 8u; ++i) {
             float v = __ldcg(lr + lane + i * 32u);
-            if (isnan(v)) v = -FLT_MAX;
+            // Finite clamp (Astra Wave 2B P1): no expf(Inf - Inf) on a +Inf winner; NaN ranks last.
+            v = isnan(v) ? -FLT_MAX : fminf(fmaxf(v, -FLT_MAX), FLT_MAX);
             keys[i] = w5_router_f32_id_order_key(v, lane + i * 32u);
             if (keys[i] > lane_best) lane_best = keys[i];
         }
@@ -2755,7 +2756,9 @@ moe_router_bf16_top8_plan_b1_kernel(const uint16_t* __restrict__ w_bf16,
 #pragma unroll
         for (uint32_t i = 0u; i < 8u; ++i) {
             float v = __ldcg(logits_out + lane + i * 32u);
-            if (isnan(v)) v = -FLT_MAX;
+            // Astra Wave 2B P1: clamp to finite so a +Inf winner or all -Inf logits cannot reach
+            // expf(Inf - Inf) = NaN below; NaN ranks last.
+            v = isnan(v) ? -FLT_MAX : fminf(fmaxf(v, -FLT_MAX), FLT_MAX);
             keys[i] = w5_router_f32_id_order_key(v, lane + i * 32u);
             if (keys[i] > lane_best) lane_best = keys[i];
         }
@@ -2798,8 +2801,15 @@ moe_router_bf16_top8_plan_b1_kernel(const uint16_t* __restrict__ w_bf16,
         if (lane < 8u) weights[lane] = wn;
 
         const uint32_t hit_mask = __ballot_sync(0xffffffffu, lane < 8u && slot >= 0);
+        // Emit unique slots in ascending expert-id order, the same plan layout as the Wave 2C
+        // moe_plan_claim_scan256 planners (the 8 selected ids are distinct, so the rank is exact).
+        uint32_t u = 0u;
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const int32_t other = __shfl_sync(0xffffffffu, my_id, static_cast<int>(j), 32);
+            if (((hit_mask >> j) & 1u) != 0u && other < my_id) ++u;
+        }
         if (lane < 8u && slot >= 0) {
-            const uint32_t u = __popc(hit_mask & ((1u << lane) - 1u));
             out_unique_slots[u] = cache_base + static_cast<uint64_t>(slot) * slot_bytes;
             out_unique_off[u] = u;
             out_unique_cnt[u] = 1u;
@@ -3337,10 +3347,11 @@ bool moe_router_bf16_top8_plan_b1(const uint16_t* router_gate_bf16_dev,
                                   std::string& err) {
     if (router_gate_bf16_dev == nullptr || x_dev == nullptr || logits_out_dev == nullptr ||
         ids_dev == nullptr || weights_dev == nullptr || layer_expert_to_slot_dev == nullptr ||
+        cache_base == nullptr || slot_bytes == 0u ||
         done_cnt_dev == nullptr || out_unique_slots_dev == nullptr || out_unique_off_dev == nullptr ||
         out_unique_cnt_dev == nullptr || out_pair_tok_dev == nullptr || out_pair_w_dev == nullptr ||
         out_num_unique_hits_dev == nullptr) {
-        err = "moe_router_bf16_top8_plan_b1: null pointer argument";
+        err = "moe_router_bf16_top8_plan_b1: null pointer argument (cache_base/slot_bytes required for hits)";
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);

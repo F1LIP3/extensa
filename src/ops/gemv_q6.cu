@@ -545,7 +545,7 @@ __device__ __forceinline__ void gemv_q6_tc_batch8_tile_body(const uint8_t* __res
 // Large-Blackwell B=2..8 SplitK=4 Full-Tile (16 rows/CTA) Q6_32 GEMV for [2048, 4096] attention/GDN out_proj:
 // Grid: (rows / 16) * 4 = 512 CTAs (3.01 CTAs/SM on 170 SMs), Block: 128 (4 warps/CTA).
 // Each CTA owns 1 Q6Block1024Pod (cols = 1024) and preloads BOTH p=warp and p=warp+4 (100% of weights!)
-// BEFORE pdl_wait() with L2::evict_first. Emits coalesced FP32 partials [4, batch, rows] into partial_out
+// BEFORE pdl_wait() with L2::evict_first. Emits coalesced UNSCALED FP32 partials [4, batch, rows] into partial_out
 // (reduced in-place by gr_post_residual_rmsnorm_splitk4 with zero extra kernel launches or VRAM).
 template <bool StreamHints, bool PdlV2>
 __global__ void __launch_bounds__(128, 6)
@@ -663,13 +663,17 @@ gemv_q6_splitk4_tc_batch8_kernel(const uint8_t* __restrict__ blocks,
     const uint32_t b = tid >> 4;
     const uint32_t r = tid & 15u;
     if (b < batch) {
-        const float v = (s_red[0][r][b] + s_red[1][r][b] + s_red[2][r][b] + s_red[3][r][b]) * r_scales[row0 + r];
+        // Unscaled: the reducer sums the 4 splits first and applies r_scales once (Astra Wave 2A P1 --
+        // scaling each 1024-col partial can overflow to +/-Inf on finite inputs whose sum cancels).
+        const float v = s_red[0][r][b] + s_red[1][r][b] + s_red[2][r][b] + s_red[3][r][b];
         partial_out[(static_cast<size_t>(sk) * batch + b) * rows + row0 + r] = v;
     }
 }
 
+// StreamHints (large-Blackwell only) carries a 64-bit L2 evict policy: 5 CTAs/SM (102 regs) keeps it spill-free;
+// on 170 SMs every B<=8 grid still fits in one wave. StreamHints=false (all smaller GPUs) keeps 6 CTAs/SM.
 template <bool UseXF16, bool StreamHints, bool PdlV2, bool HalfTile = false, bool Router = false>
-__global__ void __launch_bounds__(Router ? 512 : 128, Router ? 1 : 6)
+__global__ void __launch_bounds__(Router ? 512 : 128, Router ? 1 : (StreamHints ? 5 : 6))
 gemv_q6_tc_batch8_small_kernel(const uint8_t* __restrict__ blocks,
                                const float* __restrict__ r_scales,
                                const float* __restrict__ x,
@@ -688,7 +692,7 @@ gemv_q6_tc_batch8_small_kernel(const uint8_t* __restrict__ blocks,
 // =============================================================================
 // GDN: fuses gdn_qkv (Q6) + gdn_z (Q6) + gdn_in_a/b (BF16 tail CTAs, 4 rows/CTA = 1 warp/row, 0 barriers!)
 template <bool UseXF16, bool StreamHints, bool PdlV2>
-__global__ void __launch_bounds__(128, 6)
+__global__ void __launch_bounds__(128, StreamHints ? 5 : 6)
 gemv_q6_gdn_inputs_fused_kernel(const uint8_t* __restrict__ qkv_blocks,
                                 const float* __restrict__ qkv_scales,
                                 uint32_t qkv_rows,
@@ -794,7 +798,7 @@ gemv_q6_gdn_inputs_fused_kernel(const uint8_t* __restrict__ qkv_blocks,
 
 // QSA: fuses qsa_q + qsa_k + qsa_v + idx_qk (all Q6_32) into 1 launch (-30 launches/round, eliminates 32/40-CTA tail waves!).
 template <bool UseXF16, bool StreamHints, bool PdlV2>
-__global__ void __launch_bounds__(128, 6)
+__global__ void __launch_bounds__(128, StreamHints ? 5 : 6)
 gemv_q6_qsa_inputs_fused_kernel(const uint8_t* __restrict__ q_blocks,
                                 const float* __restrict__ q_scales,
                                 uint32_t q_rows,
@@ -3622,6 +3626,10 @@ bool gemv_q6_gdn_out_norm_gate_b1(const Q6Matrix& w,
     // predecessor does not write z, which attn_dev != z_dev guarantees (the predecessor
     // writes the attn buffer only). Mirrors gdn_out_norm_gate_v2's preload_z =
     // (raw_dst != z_dev) condition.
+    if (attn_dev == nullptr || z_dev == nullptr || gamma_dev == nullptr || y_dev == nullptr) {
+        err = "gemv_q6_gdn_out_norm_gate_b1: null pointer argument";
+        return false;
+    }
     if (attn_dev == z_dev) {
         err = "gemv_q6_gdn_out_norm_gate_b1: attn_dev and z_dev must not alias (pre-wait z preload would race)";
         return false;
@@ -3676,7 +3684,10 @@ bool gemv_q6_gdn_out_norm_gate_res_b1(const Q6Matrix& w,
         err = "gemv_q6_gdn_out_norm_gate_res_b1 requires packed Q6_32 weights";
         return false;
     }
-    if (attn_dev == z_dev || R_dev == nullptr || inject_dev == nullptr ||
+    // Astra Wave 2B P1: attn/z/gdn_gamma are dereferenced unconditionally by the kernel; reject null
+    // (attn == z == nullptr previously passed the alias and alignment checks).
+    if (attn_dev == nullptr || z_dev == nullptr || gdn_gamma_dev == nullptr ||
+        attn_dev == z_dev || R_dev == nullptr || inject_dev == nullptr ||
         next_gamma_dev == nullptr || xn_out_dev == nullptr ||
         tile_ss_scratch_dev == nullptr || retire_ctr_dev == nullptr) {
         err = "gemv_q6_gdn_out_norm_gate_res_b1: invalid pointers or aliased attn/z";

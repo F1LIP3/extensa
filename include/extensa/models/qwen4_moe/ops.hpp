@@ -150,10 +150,12 @@ bool gr_post_residual_rmsnorm(float* R_dev,
                               uint32_t batch = 1,
                               uint16_t* xn_bf16_out_dev = nullptr);
 
-// SplitK=4 variant of gr_post_residual_rmsnorm: reduces partial_dev [4, batch, hidden] FP32
-// in fixed order ((p0 + p1) + (p2 + p3)) directly inside the residual + RMSNorm kernel (0 extra launches).
+// SplitK=4 variant of gr_post_residual_rmsnorm: reduces UNSCALED partial_dev [4, batch, hidden] FP32
+// in fixed order ((p0 + p1) + (p2 + p3)), then applies row_scales_dev [hidden] once, directly inside the
+// residual + RMSNorm kernel (0 extra launches).
 bool gr_post_residual_rmsnorm_splitk4(float* R_dev,
                                       const float* partial_dev,
+                                      const float* row_scales_dev,
                                       const float* inject_dev,
                                       const float* next_gamma_dev,
                                       float* xn_out_dev,

@@ -471,7 +471,7 @@ inline void run_w100_wave2a_b8_verify_gpu_parity_tests() {
                 ScopedLargeBwOverride on(1);
                 EXTENSA_ASSERT_MSG(ops::gemv_q6_splitk4_batch(w, d_x, d_part, B, stream, err), err.c_str());
                 EXTENSA_ASSERT_MSG(qops::gr_post_residual_rmsnorm_splitk4(
-                    d_R_sk, d_part, d_inj, d_gamma, d_xn_sk, R, HC, eps, stream, err, B), err.c_str());
+                    d_R_sk, d_part, w.row_scales, d_inj, d_gamma, d_xn_sk, R, HC, eps, stream, err, B), err.c_str());
             }
             EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
 
@@ -499,7 +499,7 @@ inline void run_w100_wave2a_b8_verify_gpu_parity_tests() {
                 EXTENSA_ASSERT(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
                 EXTENSA_ASSERT_MSG(ops::gemv_q6_splitk4_batch(w, d_x, d_part, B, stream, err), err.c_str());
                 EXTENSA_ASSERT_MSG(qops::gr_post_residual_rmsnorm_splitk4(
-                    d_R_sk, d_part, d_inj, d_gamma, d_xn_sk, R, HC, eps, stream, err, B), err.c_str());
+                    d_R_sk, d_part, w.row_scales, d_inj, d_gamma, d_xn_sk, R, HC, eps, stream, err, B), err.c_str());
                 EXTENSA_ASSERT(cudaStreamEndCapture(stream, &graph) == cudaSuccess);
                 EXTENSA_ASSERT(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess);
                 EXTENSA_ASSERT(cudaGraphLaunch(exec, stream) == cudaSuccess);
@@ -521,6 +521,65 @@ inline void run_w100_wave2a_b8_verify_gpu_parity_tests() {
         cudaFree(d_x); cudaFree(d_bo); cudaFree(d_part);
         cudaFree(d_R_ref); cudaFree(d_R_sk); cudaFree(d_xn_ref); cudaFree(d_xn_sk);
         cudaFree(d_gamma); cudaFree(d_inj);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 3b (Astra Wave 2A P1): SplitK4 cancellation. Every row is BF16
+    // [+2^120 x1024, -2^120 x1024, 0 x2048] with all-one activations: each scaled
+    // 1024-col partial is ~±2^130 (FP32 overflow), but the exact row sum is 0. The
+    // reducer must sum the unscaled partials first, so R stays R0 and xn finite.
+    // -------------------------------------------------------------------------
+    {
+        constexpr uint32_t R = 2048u, C = 4096u, HC = 4u, B = 2u;
+        const float eps = 1e-6f;
+        const float big = std::ldexp(1.0f, 120);
+        std::vector<uint16_t> h_w(static_cast<size_t>(R) * C);
+        for (uint32_t r = 0; r < R; ++r) {
+            for (uint32_t c = 0; c < C; ++c) {
+                const float v = (c < 1024u) ? big : ((c < 2048u) ? -big : 0.0f);
+                h_w[static_cast<size_t>(r) * C + c] = f32_to_bf16(v);
+            }
+        }
+        uint16_t* d_w_bf16 = nullptr;
+        EXTENSA_ASSERT(cudaMalloc(&d_w_bf16, h_w.size() * 2u) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_w_bf16, h_w.data(), h_w.size() * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+        ops::Q6Matrix w{};
+        w.rows = R; w.cols = C;
+        EXTENSA_ASSERT(cudaMalloc(&w.blocks, w.data_bytes()) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&w.row_scales, w.row_scale_bytes()) == cudaSuccess);
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_q6_32(d_w_bf16, w.blocks, w.row_scales, R, C, err), err.c_str());
+
+        float *d_x = nullptr, *d_part = nullptr, *d_R = nullptr, *d_xn = nullptr, *d_gamma = nullptr, *d_inj = nullptr;
+        EXTENSA_ASSERT(cudaMalloc(&d_x, B * C * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_part, 4u * B * R * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_R, B * HC * R * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_xn, B * HC * R * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_gamma, HC * R * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_inj, B * HC * sizeof(float)) == cudaSuccess);
+        std::vector<float> h_x(B * C, 1.0f), h_R0(B * HC * R), h_gamma(HC * R, 1.0f), h_inj(B * HC, 0.0f);
+        for (float& v : h_R0) v = dist(rng);
+        EXTENSA_ASSERT(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_R, h_R0.data(), h_R0.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_gamma, h_gamma.data(), h_gamma.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_inj, h_inj.data(), h_inj.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        {
+            ScopedLargeBwOverride on(1);
+            EXTENSA_ASSERT_MSG(ops::gemv_q6_splitk4_batch(w, d_x, d_part, B, stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(qops::gr_post_residual_rmsnorm_splitk4(
+                d_R, d_part, w.row_scales, d_inj, d_gamma, d_xn, R, HC, eps, stream, err, B), err.c_str());
+        }
+        EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+        std::vector<float> r_out(B * HC * R), xn_out(B * HC * R);
+        EXTENSA_ASSERT(cudaMemcpy(r_out.data(), d_R, r_out.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(xn_out.data(), d_xn, xn_out.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+        for (size_t i = 0; i < r_out.size(); ++i) {
+            EXTENSA_ASSERT_MSG(std::isfinite(r_out[i]) && std::isfinite(xn_out[i]),
+                               "SplitK4 cancellation produced a non-finite residual/RMSNorm output");
+            EXTENSA_ASSERT_MSG(r_out[i] == h_R0[i], "SplitK4 cancellation: cancelled row must leave R unchanged");
+        }
+        std::printf("[PASS] wave2a_b8_attn_out_splitk4_cancellation_gpu (±2^120 blocks cancel, R/xn finite)\n");
+        cudaFree(d_w_bf16); cudaFree(w.blocks); cudaFree(w.row_scales);
+        cudaFree(d_x); cudaFree(d_part); cudaFree(d_R); cudaFree(d_xn); cudaFree(d_gamma); cudaFree(d_inj);
     }
 
     cudaStreamDestroy(stream);

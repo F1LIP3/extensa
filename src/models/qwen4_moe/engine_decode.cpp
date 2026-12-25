@@ -2826,7 +2826,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             }
         } else {
             if (use_splitk4_out) {
-                if (!kernels::gr_post_residual_rmsnorm_splitk4(d_b_R_, d_b_hc_gate_, d_b_hc_inject_, lw.mlp_hc.hc_norm,
+                const ops::Q6Matrix& out_w = lw.is_qsa ? lw.qsa_o : lw.gdn_out;
+                if (!kernels::gr_post_residual_rmsnorm_splitk4(d_b_R_, d_b_hc_gate_, out_w.row_scales,
+                                                               d_b_hc_inject_, lw.mlp_hc.hc_norm,
                                                                d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, rerr, batch))
                     return false;
             } else {
