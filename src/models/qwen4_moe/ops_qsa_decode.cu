@@ -2769,6 +2769,8 @@ __global__ void qsa_sparse_splitkv_reduce_kernel(const float* __restrict__ split
     const uint32_t tid = threadIdx.x;
 
     __shared__ float s_fac[MaxSplits];
+    __shared__ uint16_t s_active_sp[MaxSplits];
+    __shared__ uint32_t s_n_active;
     __shared__ float s_inv_gl;
 
     // Preload q_full output gate + sigmoid BEFORE pdl_wait() (written 3+ kernels earlier!).
@@ -2795,23 +2797,34 @@ __global__ void qsa_sparse_splitkv_reduce_kernel(const float* __restrict__ split
         }
         const float gm = warp_max(local_max);
         float local_sum = 0.0f;
+        uint32_t n_act = 0u;
 #pragma unroll
         for (uint32_t i = 0; i < stripes; ++i) {
-            const float f = l[i] > 0.0f ? exp2f(m[i] - gm) : 0.0f;
-            s_fac[tid + 32u * i] = f;
+            const uint32_t sp = tid + 32u * i;
+            const float f = (sp < n_splits && l[i] > 0.0f) ? exp2f(m[i] - gm) : 0.0f;
+            const bool active = (f > 0.0f);
+            const uint32_t mask = __ballot_sync(0xffffffffu, active);
+            if (active) {
+                const uint32_t pos = n_act + static_cast<uint32_t>(__popc(mask & ((1u << tid) - 1u)));
+                s_active_sp[pos] = static_cast<uint16_t>(sp);
+                s_fac[pos] = f;
+            }
+            n_act += static_cast<uint32_t>(__popc(mask));
             local_sum += l[i] * f;
         }
         const float gl = warp_sum(local_sum);
-        if (tid == 0u) s_inv_gl = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+        if (tid == 0u) {
+            s_inv_gl = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+            s_n_active = n_act;
+        }
     }
     __syncthreads();
 
+    const uint32_t n_act = s_n_active;
     float go = 0.0f;
-    for (uint32_t sp = 0u; sp < n_splits; ++sp) {
-        const float fac = s_fac[sp];
-        if (fac > 0.0f) {
-            go = fmaf(base[static_cast<size_t>(sp) * 258u + 2u + tid], fac, go);
-        }
+    for (uint32_t ai = 0u; ai < n_act; ++ai) {
+        const uint32_t sp = static_cast<uint32_t>(s_active_sp[ai]);
+        go = fmaf(base[static_cast<size_t>(sp) * 258u + 2u + tid], s_fac[ai], go);
     }
     const float attn_d = go * s_inv_gl;
     out_all[(static_cast<size_t>(step) * h_q + qh) * head_dim + tid] = attn_d * gate_sig;

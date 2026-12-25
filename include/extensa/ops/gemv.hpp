@@ -204,10 +204,33 @@ constexpr bool moe_l2_hints_dispatch_active(bool large_blackwell,
     if (override_val >= 0) return override_val != 0;
     return env_val > 0;
 }
+// b1_moe_vec: dedicated B=1 warp-vector NVFP4 gate_up (1024 CTAs, 0 SMEM) + 512-CTA down/fused-epilogue.
+// Default ON on large Blackwell (>= 128 SMs, non-sm_61), strictly OFF on small/8 GB GPUs.
+constexpr bool b1_moe_vec_dispatch_active(bool large_blackwell, bool sm61, int env_val, int override_val) {
+    if (sm61 || !large_blackwell) return false;
+    if (override_val >= 0) return override_val != 0;
+    return env_val != 0;
+}
+// b1_fusions: large-Blackwell B=1 single-token decode fusions (256-CTA 4-warp BF16 router+plan,
+// fused gdn_out/qsa_o post-residual+RMSNorm, 512-CTA 0-SMEM GDN recurrence, 680-CTA vector screened
+// lm_head, QSA prep+idx_append, Embed+L0/PLE-1/2). Strictly OFF on small/8 GB GPUs and B>1.
+constexpr bool b1_fusions_dispatch_active(bool large_blackwell, bool sm61, int env_val, int override_val) {
+    if (sm61 || !large_blackwell) return false;
+    if (override_val >= 0) return override_val != 0;
+    return env_val != 0;
+}
 
 bool q6_b1_vec_enabled();
 void q6_b1_vec_set_override(int mode);
 int q6_b1_vec_get_override();
+
+bool b1_moe_vec_enabled();
+void set_b1_moe_vec_override(int mode);
+int get_b1_moe_vec_override();
+
+bool b1_fusions_enabled();
+void set_b1_fusions_override(int mode);
+int get_b1_fusions_override();
 
 bool moe_l2_hints_compiled_support();
 bool moe_l2_hints_enabled();
@@ -215,7 +238,7 @@ void set_moe_l2_hints_override(int mode);
 int moe_l2_hints_get_override();
 
 inline uint32_t lmhead_screen_ctas() {
-    return large_blackwell_decode() ? 336u : 104u;
+    return large_blackwell_decode() ? 340u : 104u;
 }
 
 // Each finalizer warp merges two 16-lane lists. All eight lists need equal trip counts.
@@ -351,6 +374,40 @@ bool gemv_q6_gdn_out_norm_gate_b1(const Q6Matrix& w,
                                   void* stream,
                                   std::string& err);
 
+// Large-Blackwell B=1 fused GDN output RMSNorm * sigmoid(z) + gdn_out Q6 GEMV +
+// 4-stream HC post-residual write + next-layer per-stream RMSNorm in ONE 512-CTA launch (3 -> 1).
+// Eliminates gdn_out_norm_gate_v2 + d_b_block_out_ round-trip + 4-CTA gr_post_residual_rmsnorm.
+// tile_ss_scratch_dev needs rows floats (reuses free d_b_block_out_); retire_ctr_dev must be 0
+// on entry and self-resets to 0 on exit (CUDA-graph-replay safe).
+bool gemv_q6_gdn_out_norm_gate_res_b1(const Q6Matrix& w,
+                                      const float* attn_dev,
+                                      const float* z_dev,
+                                      const float* gdn_gamma_dev,
+                                      float* R_dev,
+                                      const float* inject_dev,
+                                      const float* next_gamma_dev,
+                                      float* xn_out_dev,
+                                      float* tile_ss_scratch_dev,
+                                      uint32_t* retire_ctr_dev,
+                                      float eps,
+                                      void* stream,
+                                      std::string& err);
+
+// Large-Blackwell B=1 fused QSA o_proj Q6 GEMV + 4-stream HC post-residual write +
+// next-layer per-stream RMSNorm in ONE 512-CTA launch (2 -> 1).
+// Eliminates d_b_block_out_ round-trip + 4-CTA gr_post_residual_rmsnorm.
+bool gemv_q6_post_residual_rmsnorm_b1(const Q6Matrix& w,
+                                      const float* x_dev,
+                                      float* R_dev,
+                                      const float* inject_dev,
+                                      const float* next_gamma_dev,
+                                      float* xn_out_dev,
+                                      float* tile_ss_scratch_dev,
+                                      uint32_t* retire_ctr_dev,
+                                      float eps,
+                                      void* stream,
+                                      std::string& err);
+
 // Wave 5B F6-PLE1 (w5a-q6-fusions): fused ple_dequant_fp8 (in-SMEM 2 KB raw FP8 dequant) +
 // ple_key_proj [8192,2048] + ple_val_proj [2048,2048] Q6 GEMVs in ONE heterogeneous PDL-v2
 // launch (3 -> 1). cols must be 2048 and rows % 4 == 0 for both projections.
@@ -423,6 +480,27 @@ bool moe_router_bf16_top8_plan_batch(const uint16_t* router_gate_bf16_dev,
                                      uint32_t* out_num_unique_hits_dev,
                                      void* stream,
                                      std::string& err);
+
+// Dedicated large-Blackwell B=1 fused BF16 router GEMV + top-8 + device route plan:
+// 256 CTAs x 128 threads (all 4 warps active on K=2048 -> 2x uint4/thread + streaming loads),
+// 1-warp ballot route planner (0 SMEM atomics, self-resetting done_cnt, CUDA-graph-replay safe).
+bool moe_router_bf16_top8_plan_b1(const uint16_t* router_gate_bf16_dev,
+                                  const float* x_dev,
+                                  float* logits_out_dev,
+                                  int32_t* ids_dev,
+                                  float* weights_dev,
+                                  const int32_t* layer_expert_to_slot_dev,
+                                  const uint8_t* cache_base,
+                                  uint64_t slot_bytes,
+                                  uint32_t* done_cnt_dev,
+                                  const uint8_t** out_unique_slots_dev,
+                                  uint32_t* out_unique_off_dev,
+                                  uint32_t* out_unique_cnt_dev,
+                                  uint32_t* out_pair_tok_dev,
+                                  float* out_pair_w_dev,
+                                  uint32_t* out_num_unique_hits_dev,
+                                  void* stream,
+                                  std::string& err);
 
 // Fused top-K NVFP4 routed experts (ModelOpt raw safetensors packed slot layout):
 //   inter_dev[k, r] = silu(gate_k[r] @ x) * (up_k[r] @ x)    for k=0..topk-1, r=0..inter_dim-1

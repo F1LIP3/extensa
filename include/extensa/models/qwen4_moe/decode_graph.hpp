@@ -69,6 +69,9 @@ struct DecodeGraphKey {
     uint8_t b1_lmhead_mode{0};
     // all_vram large-Blackwell fused MoE down + shared + 4-stream residual epilogue active in captured graph.
     bool fused_moe_epilogue{false};
+    // Large-Blackwell B=1 vector MoE and B=1 plain-decode fusions active in captured graph.
+    bool b1_moe_vec{false};
+    bool b1_fusions{false};
 
     bool operator==(const DecodeGraphKey& o) const {
         return batch == o.batch && q4_kv == o.q4_kv && gdn_fp16 == o.gdn_fp16 &&
@@ -80,7 +83,8 @@ struct DecodeGraphKey {
                use_gpu_q8_f16 == o.use_gpu_q8_f16 && verify_mode == o.verify_mode &&
                dense_only == o.dense_only && branch_split == o.branch_split && tree_bytes == o.tree_bytes &&
                single_segment == o.single_segment && b1_lmhead_mode == o.b1_lmhead_mode &&
-               fused_moe_epilogue == o.fused_moe_epilogue;
+               fused_moe_epilogue == o.fused_moe_epilogue &&
+               b1_moe_vec == o.b1_moe_vec && b1_fusions == o.b1_fusions;
     }
 };
 

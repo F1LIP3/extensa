@@ -23,6 +23,7 @@
 #include "test_w2_prefill.hpp"
 #include "test_w5c_unified_spec.hpp"
 #include "test_fused_moe_epilogue.hpp"
+#include "test_w100_wave2b_b1.hpp"
 #include "test_dump_hidden.hpp"
 #endif
 
@@ -1673,6 +1674,7 @@ int main(int argc, char** argv) {
     extensa::tests::test_w5a_adaptive_v();
     extensa::tests::test_w5c_unified_spec_cpu();
     extensa::tests::test_fused_moe_epilogue_cpu();
+    extensa::tests::test_w100_wave2b_b1_cpu();
     extensa::tests::test_dump_hidden_cpu();
 #endif
 
@@ -1704,6 +1706,7 @@ int main(int argc, char** argv) {
     test_w5_spec_fold_parity();
     test_w5_tail_ple_parity();
     test_fused_moe_epilogue_gpu_parity();
+    test_w100_wave2b_b1_gpu_parity();
     test_stage6_sam_v16_and_vram_idx_pool();
 #ifdef ENABLE_EXPERIMENTAL_VK_IGPU
     test_top3_vk_igpu_nvfp4_parity();
