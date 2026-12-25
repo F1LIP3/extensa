@@ -160,6 +160,57 @@ def prepare(data, target):
 
 
 def train(stage, model, pairs, groups, out, pi, dry):
+    if stage in {"opsd", "dapo", "qat"}:
+        if stage == "opsd":
+            script = "train_opsd.py"
+            data = Path(os.environ.get("OPSD_DATA", str(pairs.parent / "opsd_reflections.jsonl")))
+            cmd = [sys.executable, TRAIN / script, "--data", data, "--model-dir", model,
+                   "--out-dir", out / "opsd", "--kl-chunk-tokens", "128"]
+            if dry:
+                cmd += ["--dry-run-vram"]
+        elif stage == "qat":
+            script = "train_qat_distill.py"
+            data = Path(os.environ.get("QAT_DATA", str(groups)))
+            cmd = [sys.executable, TRAIN / script, "--data", data, "--model-dir", model,
+                   "--out-dir", out / "qat", "--coef", "0.5", "--temperature", "1.0",
+                   "--kl-chunk-tokens", "128"]
+            if dry:
+                cmd += ["--dry-run"]
+        else:
+            script = "train_drgrpo_challenger.py"
+            data = groups
+            cmd = [sys.executable, TRAIN / script, "--data", data, "--model-dir", model,
+                   "--out-dir", out / "dapo", "--fail-on-stop", "--max-seq-len", "4096",
+                   "--global-batch", "8", "--thinking-lambda", "0.0001",
+                   "--target-kl", "0.006", "--kl-ceiling", "0.010"]
+            if dry:
+                cmd += ["--dry-run"]
+        if dry:
+            output = subprocess.check_output(cmd, text=True)
+            if stage == "opsd":
+                plan, offset = json.JSONDecoder().raw_decode(output)
+                vram = json.loads(output[offset:])
+                require(plan["teacher_generates"] is False and vram["memory_check"] == "PASS", "bad OPSD preflight")
+            elif stage == "qat":
+                plan = json.loads(output)
+                require(plan["temperature_squared_multiplier"] is False and plan["ddp_smoke_test"]["steps"] == 2,
+                        "bad QAT preflight")
+            else:
+                plan = json.loads(output)
+                require(plan["thinking_lambda"] == 0.0001, "bad DAPO plan")
+            print(stage, "validated")
+            return
+        (out / stage).mkdir(parents=True)
+        if stage == "qat":
+            subprocess.run([sys.executable, TRAIN / "train_qat_distill.py", "--data", data,
+                            "--model-dir", model, "--out-dir", out / "qat", "--ddp-smoke-test"], check=True)
+        subprocess.run(cmd, check=True)
+        if stage in {"opsd", "qat"}:
+            adapter_dir = out / stage / f"ckpt-{0:05d}"
+            if adapter_dir.exists():
+                sanitize_adapter.scan_path(adapter_dir, fix=False, check_lora_spec=True)
+        return
+
     rl = stage == "rlvr"
     warm = stage == "warm"
     script = "train_drgrpo_challenger.py" if rl else "train_entropo_dpo.py"
@@ -196,6 +247,8 @@ def train(stage, model, pairs, groups, out, pi, dry):
         cmd += ["--epochs", "1"]
     if warm:
         cmd += ["--init-adapter", pi]
+    if rl:
+        cmd += ["--thinking-lambda", "0.0001"]
     if dry:
         plan = json.loads(subprocess.check_output(cmd + ["--dry-run"]))
         common.validate_adapter_config(plan["peft_config"])
@@ -388,6 +441,9 @@ def execute(stage=None):
             )
             for name in ("dpo", "rlvr", "warm"):
                 train(name, model, pairs, groups, out, pi, True)
+            train("opsd", model, pairs, groups, out, pi, True)
+            train("dapo", model, pairs, groups, out, pi, True)
+            train("qat", model, pairs, groups, out, pi, True)
         elif stage == "sweep":
             sweep(model, probes, out)
         else:
@@ -435,6 +491,11 @@ def self_test():
                 dict(sample, trajectories=[dict(sample, v_exec=r) for r in (0, 1)])
             )
         )
+        (root / "opsd_reflections.jsonl").write_text(json.dumps(dict(
+            sample,
+            reference_fix={"verified": True, "content": "fixed"},
+        )) + "\n")
+        (root / "trajectories.jsonl").write_text(json.dumps(sample) + "\n")
         (root / "probes.jsonl").write_text(json.dumps(dict(sample, task_id="probe")))
         # Exercise the actual submitter using a local sbatch stand-in.
         fake = root / "sbatch"
@@ -449,12 +510,12 @@ echo "$(wc -l < "$OUT_DIR/calls");test"
             MODEL_DIR=tmp,
             PI_ADAPTER=str(pi),
             OUT_DIR=tmp,
-            PATH=tmp + os.pathsep + os.environ["PATH"],
+            PATH=tmp + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
         )
         subprocess.run(["bash", HERE / "submit.sh"], env=env, check=True)
         calls = (root / "calls").read_text().splitlines()
         require(
-            len(calls) == 4
+            len(calls) == 3
             and all(
                 call.endswith(" " + name)
                 and (
@@ -463,7 +524,7 @@ echo "$(wc -l < "$OUT_DIR/calls");test"
                     else "--dependency" not in call
                 )
                 for i, (name, call) in enumerate(
-                    zip(("dpo", "rlvr", "warm", "sweep"), calls)
+                zip(("opsd", "dapo", "qat"), calls)
                 )
             ),
             "bad Slurm chain",
@@ -495,10 +556,12 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--self-test", action="store_true")
-    mode.add_argument("--stage", choices=("dpo", "rlvr", "warm", "sweep"))
+    mode.add_argument("--stage", choices=("dpo", "rlvr", "warm", "sweep", "opsd", "dapo", "qat"))
+    mode.add_argument("--arm", choices=("opsd", "dapo", "qat"),
+                      help="Run one upgraded training arm; equivalent to --stage")
     args = parser.parse_args()
     check_bundle()
     if args.self_test:
         self_test()
     else:
-        execute(args.stage)
+        execute(args.arm or args.stage)

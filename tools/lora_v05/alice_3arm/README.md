@@ -1,9 +1,10 @@
 # ALICE three-arm run
 
-The bundle uses one process with balanced BF16 model parallelism on two A100s.
-It inherits the v05 kit's partition and four-hour job budget. Check site
-availability, account and memory class before submission. The generic A100
-resource name assumes an 80 GB allocation. Slurm sends END and FAIL alerts.
+The three upgraded training arms use one process with balanced BF16 model
+parallelism on two A100s. They inherit the v05 kit's partition and four-hour
+job budget. Check site availability, account and memory class before submission.
+The generic A100 resource name assumes an 80 GB allocation. Slurm sends END
+and FAIL alerts. The local preflights and DDP smoke test use CPU only.
 
 From the repo root, with NumPy and Bash available, exercise the CPU fixtures
 and the mock scheduler.
@@ -14,18 +15,20 @@ uv run --no-project --with numpy python tools/lora_v05/alice_3arm/run.py --self-
 
 For a live run activate the cluster environment first. Both login and batch
 shells must resolve the same Python with NumPy, PyTorch, Accelerate, PEFT,
-safetensors, a Transformers build supporting Qwen4 and TRL exposing
-`trl.trainer.utils.selective_log_softmax`. The two existing v05 trainers
-implement the losses. The RLVR step uses TRL for frozen token log probabilities.
-Stage all inputs on shared storage. Batch jobs run offline.
+safetensors and a Transformers build supporting Qwen4. Stage all inputs on
+shared storage. Batch jobs run offline. OPSD consumes verified fixes separately
+from standard GRPO data.
 
 ```bash
 export MODEL_DIR="$PWD/models/Qwen4-35B-A3B"
 export PI_ADAPTER="$PWD/models/Qwen4-35B-A3B-pi-adapted"
 export DATA_DIR="$PWD/rollouts_v05"
+export OPSD_DATA="$DATA_DIR/opsd_reflections.jsonl"
 export OUT_DIR="$PWD/runs/three-arm-01"
 python3 tools/lora_v05/alice_3arm/run.py --dry-run
-bash tools/lora_v05/alice_3arm/submit.sh
+python3 tools/lora_v05/alice_3arm/run.py --arm opsd
+python3 tools/lora_v05/alice_3arm/run.py --arm dapo
+python3 tools/lora_v05/alice_3arm/run.py --arm qat
 ```
 
 Use the unquantized base with its matching `tokenizer-compat/` and the
@@ -37,22 +40,25 @@ Use fresh output directories. Provide live `dpo_pairs.jsonl` and
 and optional tools. The bundled four short smoke probes allow a wiring check.
 Use representative probes for model selection and reserve Showdown for evaluation.
 
-The submitter runs preflight and chains four jobs with afterok. A failed
-training gate or interruption blocks subsequent jobs. All training uses
-40 attention projections, rank 32, alpha 64, batch 8, 4096 tokens and one epoch.
+`submit.sh` runs preflight and chains OPSD, DAPO and QAT with `afterok`. A failed
+training gate or interruption blocks subsequent jobs.
 
-| Job | Starting weights | Objective | Learning rate | KL ceiling |
-|---|---|---|---|---|
-| A dpo | fresh base | EntroPO-DPO | 1.5e-5 | 0.010 |
-| A rlvr | A dpo final | Dr.GRPO with centered binary verifier rewards on mixed groups | 5e-6 | 0.010 |
-| B warm | pi-adapted | EntroPO-DPO | 3e-6 | 0.008 |
-| C sweep | A rlvr and B warm | evaluate alpha 32, 48, 64, 80 | — | per arm |
+| Arm | Objective and mandatory guard |
+|---|---|
+| A — OPSD | Step-0 frozen teacher; forward KL only (`beta=0`), pointwise clipped at `tau`, hidden-state projection in `--kl-chunk-tokens` chunks |
+| B — DAPO | Per-token normalized surrogate; `pass_reward - thinking_lambda * thinking_tokens`, with optional budget/cap |
+| C — QAT | `(1-coef)*CE + coef*forward_KL`, `T=1` by default and no `T^2`; shared adapter-off teacher, student-only fake NVFP4 |
 
-The KL anchor is the frozen base throughout. Training gates use batch mean
-KL. C rechecks each exported candidate using assistant-token forward KL
-on probes and measures greedy generation throughput including prompt time.
-See `$OUT_DIR/sweep/comparison.csv` and its sibling adapter directories.
-Only eligible rows should enter the separate 60-case Pi, Claude Code and
-Codex Showdown. HF throughput is a screening metric. Recheck speed on
-Extensa and gate task success separately. The CPU test validates the adapter
-file contract and mock CSV logic. It does not measure drift or speed.
+QAT checks frozen BF16 expert tensors before and after the teacher forward pass.
+The two-step CPU smoke test compares single-process accumulated gradients with
+two simulated DDP shards. Before packaging `alice_v05_ready.tar.gz`, run:
+
+```bash
+python3 tools/lora_v05/alice/train_opsd.py \
+  --data "$OPSD_DATA" --dry-run-vram
+python3 tools/lora_v05/alice/train_qat_distill.py \
+  --data "$DATA_DIR/grpo_groups.jsonl" --ddp-smoke-test
+```
+
+The smoke test checks implementation equivalence, not real two-GPU NCCL
+behavior or model quality. No local GPU training is performed by these tests.

@@ -49,6 +49,10 @@ from common import (  # noqa: E402
     compute_equal_effort_weights,
     expected_target_module_names,
 )
+from distillation import (  # noqa: E402
+    count_trajectory_thinking_tokens,
+    shape_thinking_reward,
+)
 
 EPS_LOW = 0.20
 EPS_HIGH = 0.28
@@ -72,6 +76,14 @@ def drgrpo_token_surrogate(
     clipped = clipped_rho * advantage
     was_clipped = clipped < unclipped
     return -min(unclipped, clipped), rho, was_clipped
+
+
+def dapo_per_token_loss(token_loss_sums: list[float], active_tokens: list[int]) -> float:
+    """DAPO normalization: normalize the summed token losses by active tokens."""
+    denominator = sum(active_tokens)
+    if len(token_loss_sums) != len(active_tokens) or denominator <= 0:
+        raise ValueError("loss sums and positive active-token counts must align")
+    return sum(token_loss_sums) / denominator
 
 
 def _load_groups(path: Path, limit: int = 0) -> list[dict[str, Any]]:
@@ -119,6 +131,9 @@ def build_training_plan(args: argparse.Namespace) -> dict[str, Any]:
         "eps_low": args.eps_low,
         "eps_high": args.eps_high,
         "l_const": args.l_const,
+        "thinking_lambda": getattr(args, "thinking_lambda", 0.0001),
+        "thinking_target_budget": getattr(args, "thinking_target_budget", 0),
+        "thinking_cap": getattr(args, "thinking_cap", 0),
         "lr": args.lr,
         "target_kl": args.target_kl,
         "kl_ceiling": args.kl_ceiling,
@@ -245,11 +260,17 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
     kl_accum = 0.0
     loss_accum = 0.0
     clip_accum = 0.0
+    thinking_accum = 0.0
+    raw_reward_accum = 0.0
+    shaped_reward_accum = 0.0
+    token_loss_accum = 0.0
+    active_token_accum = 0
     t_start = time.monotonic()
     optimizer.zero_grad(set_to_none=True)
 
     def _flush_step() -> bool:
         nonlocal global_step, accum, weight_accum, kl_accum, loss_accum, clip_accum
+        nonlocal thinking_accum, raw_reward_accum, shaped_reward_accum, token_loss_accum, active_token_accum
         if accum <= 0:
             return False
         # Normalize accumulated gradients accurately for both full and trailing partial batches.
@@ -273,6 +294,10 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
             "loss": round(mean_loss, 6),
             "kl": round(mean_kl, 6),
             "clip_frac": round(clip_frac, 4),
+            "mean_thinking_tokens": round(thinking_accum / denom, 3),
+            "raw_reward": round(raw_reward_accum / denom, 6),
+            "shaped_reward": round(shaped_reward_accum / denom, 6),
+            "per_token_loss": round(token_loss_accum / max(1, active_token_accum), 6),
             "beta_kl": round(new_beta, 4),
             "elapsed_s": round(time.monotonic() - t_start, 2),
         }
@@ -284,6 +309,11 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
         kl_accum = 0.0
         loss_accum = 0.0
         clip_accum = 0.0
+        thinking_accum = 0.0
+        raw_reward_accum = 0.0
+        shaped_reward_accum = 0.0
+        token_loss_accum = 0.0
+        active_token_accum = 0
         if global_step % args.save_every == 0:
             _save_atomic_checkpoint(model, optimizer, beta_ctrl, global_step, args.out_dir)
         if mean_kl > args.kl_ceiling or clip_frac > 0.25:
@@ -296,12 +326,38 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
         if stop_flag["requested"]:
             break
         trajs = group["trajectories"]
+        encoded_group = [
+            _encode_traj(
+                traj["messages"], traj.get("tools", group.get("tools")),
+                str(traj.get("effort", group["effort"])),
+            )
+            for traj in trajs
+        ]
+        thinking_counts = [count_trajectory_thinking_tokens(t["messages"]) for t in trajs]
+        raw_rewards = [float(t.get("v_exec", 0)) for t in trajs]
+        shaped_rewards = [
+            shape_thinking_reward(
+                raw, thinking, args.thinking_lambda,
+                args.thinking_target_budget, args.thinking_cap,
+            )
+            for raw, thinking in zip(raw_rewards, thinking_counts)
+        ]
+        mean_shaped_reward = sum(shaped_rewards) / max(1, len(shaped_rewards))
+        shaped_advantages = [
+            max(-1.5, min(1.5, reward - mean_shaped_reward)) for reward in shaped_rewards
+        ]
+        group_active_tokens = 0
+        for _ids, group_labels in encoded_group:
+            group_active_tokens += int((group_labels[:, 1:] != -100).sum().item())
+        if group_active_tokens <= 0:
+            raise ValueError("GRPO group has no supervised assistant tokens")
         scale = w_eff / max(1, args.global_batch)
-        for traj in trajs:
+        for traj, encoded, thinking_tokens, raw_reward, shaped_reward, adv in zip(
+            trajs, encoded_group, thinking_counts, raw_rewards, shaped_rewards, shaped_advantages
+        ):
             if stop_flag["requested"]:
                 break
-            adv = max(-1.5, min(1.5, float(traj["advantage"])))
-            ids, lbl = _encode_traj(traj["messages"], traj.get("tools", group.get("tools")), str(traj.get("effort", group["effort"])))
+            ids, lbl = encoded
             logits = model(input_ids=ids).logits[:, :-1, :]
             # Under device_map="balanced" on 2xA100, embeddings live on cuda:0 while lm_head (logits)
             # lives on cuda:1; align labels and reference logits explicitly to logits.device.
@@ -344,7 +400,10 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
                 n_clipped += int((surr2 < surr1).sum().item())
                 kl_sum = kl_sum + (blsm.exp() * (blsm - lsm)).sum(dim=-1).sum()
 
-            pg_loss = pg_sum / float(args.l_const)
+            # Sum token losses over a group, then divide by all active group tokens.
+            # The trajectory-count multiplier preserves the existing group weighting
+            # while removing per-sequence length bias.
+            pg_loss = pg_sum * (len(trajs) / float(group_active_tokens))
             kl_loss = kl_sum / float(n_tok)
             total = (pg_loss + beta_ctrl.beta * kl_loss) * scale
             total.backward()
@@ -354,6 +413,11 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
             kl_accum += w_eff * float(kl_loss.item())
             loss_accum += w_eff * float((pg_loss + beta_ctrl.beta * kl_loss).item())
             clip_accum += w_eff * (n_clipped / float(n_tok))
+            thinking_accum += w_eff * thinking_tokens
+            raw_reward_accum += w_eff * raw_reward
+            shaped_reward_accum += w_eff * shaped_reward
+            token_loss_accum += float(pg_sum.detach().item())
+            active_token_accum += n_tok
 
             if accum >= args.global_batch:
                 if _flush_step():
@@ -378,6 +442,11 @@ def main() -> int:
     ap.add_argument("--eps-low", type=float, default=EPS_LOW)
     ap.add_argument("--eps-high", type=float, default=EPS_HIGH)
     ap.add_argument("--l-const", type=int, default=L_CONST)
+    ap.add_argument("--thinking-lambda", type=float, default=0.0001)
+    ap.add_argument("--thinking-target-budget", type=int, default=0,
+                    help="Optional free thinking-token budget before shaping begins")
+    ap.add_argument("--thinking-cap", type=int, default=0,
+                    help="Optional cap on charged thinking tokens (0 disables the cap)")
     ap.add_argument("--lr", type=float, default=2.0e-5)
     ap.add_argument("--target-kl", type=float, default=TARGET_KL)
     ap.add_argument("--kl-ceiling", type=float, default=KL_CEILING)
@@ -392,6 +461,8 @@ def main() -> int:
     ap.add_argument("--trl-logps", action="store_true", help="Use TRL selective log probabilities for the frozen reference")
     ap.add_argument("--fail-on-stop", action="store_true", help="Block dependent jobs on interruption or early stop")
     args = ap.parse_args()
+    if args.thinking_lambda < 0 or args.thinking_target_budget < 0 or args.thinking_cap < 0:
+        ap.error("thinking lambda, target budget, and cap must be nonnegative")
 
     plan = build_training_plan(args)
     if args.dry_run:

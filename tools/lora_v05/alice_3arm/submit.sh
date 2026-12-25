@@ -11,11 +11,9 @@ job() {
     printf '%s\n' "$id"
 }
 script=$bundle/job.slurm
-a=$(job "$script" dpo)
-echo "A DPO $a"
-r=$(job --dependency=afterok:"$a" "$script" rlvr)
-echo "A RLVR $r"
-b=$(job --dependency=afterok:"$r" "$script" warm)
-echo "B warm $b"
-c=$(job --dependency=afterok:"$b" "$script" sweep)
-echo "C sweep $c"
+a=$(job "$script" opsd)
+echo "A OPSD $a"
+b=$(job --dependency=afterok:"$a" "$script" dapo)
+echo "B DAPO $b"
+c=$(job --dependency=afterok:"$b" "$script" qat)
+echo "C QAT $c"
