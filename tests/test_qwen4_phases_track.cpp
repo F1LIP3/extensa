@@ -2063,4 +2063,295 @@ void test_dflash2_host_fallback_d2h_gpu() {
                 zero_bug_mismatches);
 }
 
+void test_pillar3_suffix_prompt_lookup_cpu() {
+    using namespace extensa::models::qwen4_moe;
+    struct ScopedEnvRestore {
+        std::string key;
+        bool had_prev{false};
+        std::string prev;
+        explicit ScopedEnvRestore(const char* k) : key(k) {
+            if (const char* v = std::getenv(k)) {
+                had_prev = true;
+                prev = v;
+            }
+        }
+        ~ScopedEnvRestore() {
+            if (had_prev) {
+                extensa::compat::set_env(key.c_str(), prev.c_str());
+            } else {
+                extensa::compat::unset_env(key.c_str());
+            }
+        }
+    };
+
+    // 1. Immediate Turn-1 prompt / tool-observation multi-token hit BEFORE any prior output exists.
+    {
+        CrossRequestSuffixCache sc;
+        sc.set_enabled_override(1);
+        sc.set_prompt_max_tokens_override(-1);
+        EXTENSA_ASSERT(sc.memory_bytes() == 0u);
+        EXTENSA_ASSERT(sc.output_recorded() == 0ull && sc.prompt_recorded() == 0ull);
+
+        // Simulated coding-agent Turn-1 prompt containing a file read + diff hunk (both int32_t and uint32_t paths).
+        const std::vector<int32_t> file_read_prompt = {
+            1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008,  // file path + header
+            2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008,  // symbol/signature
+            3001, 3002, 3003, 3004, 3005, 3006, 3007, 3008,  // diff hunk body
+            4001, 4002, 4003, 4004                           // trailing edit prompt
+        };
+        sc.record_prompt(file_read_prompt);
+        EXTENSA_ASSERT(sc.output_recorded() == 0ull);
+        EXTENSA_ASSERT(sc.prompt_recorded() == file_read_prompt.size());
+        // Only the prompt store is allocated (output store remains lazily unallocated).
+        const size_t prompt_only_bytes = sc.memory_bytes();
+        EXTENSA_ASSERT(prompt_only_bytes > 0u && prompt_only_bytes <= (3u << 20));
+
+        // First edit turn matches an 8-token symbol/signature prefix from the prompt before any record_output().
+        int32_t out[16]{};
+        const int32_t ctx_edit[10] = {1007, 1008, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008};
+        const auto p1 = sc.propose(ctx_edit, 10u, out, 8u, /*eos_id=*/248044, /*eot_id=*/248046);
+        EXTENSA_ASSERT(p1.count == 8u && p1.from_prompt && p1.window_idx == 0 && p1.match_len == 10u);
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            EXTENSA_ASSERT(out[k] == 3001 + static_cast<int32_t>(k));
+        }
+        sc.observe(out, 8u);
+        EXTENSA_ASSERT(sc.prompt_proposals() == 1ull && sc.output_proposals() == 0ull);
+        EXTENSA_ASSERT(sc.prompt_accepted() == 8ull && sc.output_accepted() == 0ull);
+        EXTENSA_ASSERT(sc.total_accepted() == 8ull);
+
+        // uint32_t overload (including out-of-range sentinel guard) + sentinel isolation between prompts.
+        const std::vector<uint32_t> tool_obs_u32 = {
+            5001u, 5002u, 5003u, 5004u, 5005u, 5006u, 5007u, 5008u,
+            6001u, 6002u, 6003u, 6004u, 6005u
+        };
+        sc.record_prompt(tool_obs_u32.data(), tool_obs_u32.size());
+        const int32_t q_u32[8] = {5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008};
+        const auto pu = sc.propose(q_u32, 8u, out, 8u);
+        EXTENSA_ASSERT(pu.count == 5u && pu.from_prompt && pu.window_idx == 0 && pu.match_len == 8u);
+        EXTENSA_ASSERT(out[0] == 6001 && out[4] == 6005);
+
+        // Sentinel isolation: end of file_read_prompt must NEVER bleed into tool_obs_u32.
+        const int32_t q_bleed[4] = {4001, 4002, 4003, 4004};
+        EXTENSA_ASSERT(sc.propose(q_bleed, 4u, out, 8u).count == 0u);
+    }
+
+    // 2. Output-recency priority & zero output eviction under heavy prompt flooding.
+    {
+        CrossRequestSuffixCache sc;
+        sc.set_enabled_override(1);
+        sc.set_prompt_max_tokens_override(16384);
+
+        const std::vector<int32_t> shared_out = {
+            7001, 7002, 7003, 7004, 7005, 7006, 7007, 7008,  // shared 8-token prefix
+            8001, 8002, 8003, 8004, 8005, 8006               // output continuation
+        };
+        const std::vector<int32_t> w4_out = {
+            9001, 9002, 9003, 9004,                          // 4-token suffix only
+            9101, 9102, 9103, 9104
+        };
+        sc.record_output(shared_out);
+        sc.record_output(w4_out);
+
+        // Conflicting prompt continuation for the same 8-token prefix + 80K flood tokens wrapping the prompt ring.
+        const std::vector<int32_t> conflicting_prompt = {
+            7001, 7002, 7003, 7004, 7005, 7006, 7007, 7008,
+            8901, 8902, 8903, 8904, 8905, 8906
+        };
+        sc.record_prompt(conflicting_prompt);
+
+        std::vector<int32_t> flood(16384u);
+        for (uint32_t b = 0u; b < 5u; ++b) {
+            for (size_t i = 0u; i < flood.size(); ++i) {
+                flood[i] = static_cast<int32_t>(50000u + b * 20000u + i);
+            }
+            sc.record_prompt(flood);
+        }
+        // Re-record conflicting prompt so it is even fresher in prompt_store_ than output_store_.
+        sc.record_prompt(conflicting_prompt);
+
+        // Window-8 tie: output_store_ MUST win and remain un-evicted despite 80K+ prompt tokens!
+        int32_t out[16]{};
+        const int32_t q_shared[8] = {7001, 7002, 7003, 7004, 7005, 7006, 7007, 7008};
+        const auto p_out = sc.propose(q_shared, 8u, out, 8u);
+        EXTENSA_ASSERT(p_out.count == 6u && !p_out.from_prompt && p_out.window_idx == 0);
+        EXTENSA_ASSERT(out[0] == 8001 && out[5] == 8006);
+
+        // Window-8 prompt match MUST beat a shorter window-4 output coincidence (higher match precision).
+        const std::vector<int32_t> w8_prompt = {
+            9901, 9902, 9903, 9904, 9001, 9002, 9003, 9004,  // ends with w4_out's 4-gram, but full 8-gram match!
+            9201, 9202, 9203, 9204
+        };
+        sc.record_prompt(w8_prompt);
+        const int32_t q_w8p[8] = {9901, 9902, 9903, 9904, 9001, 9002, 9003, 9004};
+        const auto p_w8p = sc.propose(q_w8p, 8u, out, 8u);
+        EXTENSA_ASSERT(p_w8p.count == 4u && p_w8p.from_prompt && p_w8p.window_idx == 0);
+        EXTENSA_ASSERT(out[0] == 9201 && out[3] == 9204);
+
+        // Window-4 tie (only 4-token context): output_store_ wins over prompt_store_.
+        const int32_t q_w4[4] = {9001, 9002, 9003, 9004};
+        const auto p_w4 = sc.propose(q_w4, 4u, out, 8u);
+        EXTENSA_ASSERT(p_w4.count == 4u && !p_w4.from_prompt && p_w4.window_idx == 1);
+        EXTENSA_ASSERT(out[0] == 9101 && out[3] == 9104);
+    }
+
+    // 3. Large prompts (64K & 128K tokens) stay bounded in time and memory via EXTENSA_SUFFIX_PROMPT_MAX_TOKENS.
+    double rec_16k_ms = 0.0;
+    double rec_128k_ms = 0.0;
+    double propose_hit_ns = 0.0;
+    double propose_miss_ns = 0.0;
+    {
+        ScopedEnvRestore guard_en("EXTENSA_SUFFIX_CACHE");
+        ScopedEnvRestore guard_cap("EXTENSA_SUFFIX_PROMPT_MAX_TOKENS");
+        extensa::compat::unset_env("EXTENSA_SUFFIX_CACHE");
+        extensa::compat::unset_env("EXTENSA_SUFFIX_PROMPT_MAX_TOKENS");
+
+        EXTENSA_ASSERT(CrossRequestSuffixCache::env_enabled());
+        EXTENSA_ASSERT(CrossRequestSuffixCache::env_prompt_max_tokens() ==
+                       CrossRequestSuffixCache::kDefaultPromptMaxTokens);
+
+        // Env parser edge cases: valid, 0 (disable prompt indexing), clamp > capacity, invalid fallback.
+        extensa::compat::set_env("EXTENSA_SUFFIX_PROMPT_MAX_TOKENS", "4096");
+        EXTENSA_ASSERT(CrossRequestSuffixCache::env_prompt_max_tokens() == 4096u);
+        extensa::compat::set_env("EXTENSA_SUFFIX_PROMPT_MAX_TOKENS", "0");
+        EXTENSA_ASSERT(CrossRequestSuffixCache::env_prompt_max_tokens() == 0u);
+        extensa::compat::set_env("EXTENSA_SUFFIX_PROMPT_MAX_TOKENS", "999999");
+        EXTENSA_ASSERT(CrossRequestSuffixCache::env_prompt_max_tokens() == CrossRequestSuffixCache::kPromptCapacity);
+        extensa::compat::set_env("EXTENSA_SUFFIX_PROMPT_MAX_TOKENS", "-5");
+        EXTENSA_ASSERT(CrossRequestSuffixCache::env_prompt_max_tokens() ==
+                       CrossRequestSuffixCache::kDefaultPromptMaxTokens);
+        extensa::compat::set_env("EXTENSA_SUFFIX_PROMPT_MAX_TOKENS", "not_a_number");
+        EXTENSA_ASSERT(CrossRequestSuffixCache::env_prompt_max_tokens() ==
+                       CrossRequestSuffixCache::kDefaultPromptMaxTokens);
+        extensa::compat::unset_env("EXTENSA_SUFFIX_PROMPT_MAX_TOKENS");
+
+        CrossRequestSuffixCache sc;
+        sc.cache_env_setting();
+        EXTENSA_ASSERT(sc.is_enabled());
+        EXTENSA_ASSERT(sc.prompt_max_tokens() == 16384u);
+
+        // Build a 131,072-token prompt with unique token IDs.
+        constexpr size_t kBigLen = 131072u;
+        std::vector<int32_t> big_prompt(kBigLen);
+        for (size_t i = 0u; i < kBigLen; ++i) {
+            big_prompt[i] = static_cast<int32_t>(100000u + i);
+        }
+
+        // Warm allocation on 16K slice, then time 16K and 128K tail-capped calls.
+        sc.record_prompt(big_prompt.data() + (kBigLen - 16384u), 16384u);
+        sc.clear();
+
+        const auto t0 = std::chrono::steady_clock::now();
+        sc.record_prompt(big_prompt.data() + (kBigLen - 16384u), 16384u);
+        const auto t1 = std::chrono::steady_clock::now();
+        rec_16k_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        sc.clear();
+        const auto t2 = std::chrono::steady_clock::now();
+        sc.record_prompt(big_prompt);
+        const auto t3 = std::chrono::steady_clock::now();
+        rec_128k_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+
+        // Only the trailing 16,384 tokens were indexed; early prefix was skipped cleanly.
+        EXTENSA_ASSERT(sc.prompt_recorded() == 16384ull);
+        EXTENSA_ASSERT(sc.memory_bytes() <= (3u << 20));  // ~2.25 MiB prompt store only
+
+        int32_t out[16]{};
+        // Early prefix (token 100000..100007) MUST miss because it is outside the 16K tail window.
+        EXTENSA_ASSERT(sc.propose(big_prompt.data(), 8u, out, 8u).count == 0u);
+        // Tail region (last 16K) MUST hit cleanly.
+        const size_t tail_probe = kBigLen - 1024u;
+        const auto p_tail = sc.propose(big_prompt.data() + tail_probe, 8u, out, 8u);
+        EXTENSA_ASSERT(p_tail.count == 8u && p_tail.from_prompt && out[0] == big_prompt[tail_probe + 8u]);
+
+        // Microbenchmark O(1) propose latency (hit & miss).
+        constexpr uint32_t kIters = 20000u;
+        const int32_t miss_q[8] = {7, 6, 5, 4, 3, 2, 1, 0};
+        uint64_t sink = 0ull;
+        const auto th0 = std::chrono::steady_clock::now();
+        for (uint32_t it = 0u; it < kIters; ++it) {
+            sink += sc.propose(big_prompt.data() + tail_probe, 8u, out, 8u).count;
+        }
+        const auto th1 = std::chrono::steady_clock::now();
+        propose_hit_ns = std::chrono::duration<double, std::nano>(th1 - th0).count() / static_cast<double>(kIters);
+
+        const auto tm0 = std::chrono::steady_clock::now();
+        for (uint32_t it = 0u; it < kIters; ++it) {
+            sink += sc.propose(miss_q, 8u, out, 8u).count;
+        }
+        const auto tm1 = std::chrono::steady_clock::now();
+        propose_miss_ns = std::chrono::duration<double, std::nano>(tm1 - tm0).count() / static_cast<double>(kIters);
+        EXTENSA_ASSERT(sink == static_cast<uint64_t>(kIters) * 8ull);
+
+        // Prompt cap = 0 disables prompt indexing while keeping output lookup working.
+        sc.clear();
+        sc.set_prompt_max_tokens_override(0);
+        sc.record_prompt(big_prompt);
+        EXTENSA_ASSERT(sc.prompt_recorded() == 0ull && sc.memory_bytes() == 0u);
+        const std::vector<int32_t> out_seq = {31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42};
+        sc.record_output(out_seq);
+        const auto po = sc.propose(out_seq.data(), 8u, out, 4u);
+        EXTENSA_ASSERT(po.count == 4u && !po.from_prompt && out[0] == 39);
+    }
+
+    // 4. EXTENSA_SUFFIX_CACHE=0 cleanly disables BOTH prompt and output lookup (zero allocation).
+    {
+        ScopedEnvRestore guard_en("EXTENSA_SUFFIX_CACHE");
+        extensa::compat::set_env("EXTENSA_SUFFIX_CACHE", "0");
+        EXTENSA_ASSERT(!CrossRequestSuffixCache::env_enabled());
+
+        CrossRequestSuffixCache sc;
+        sc.cache_env_setting();
+        EXTENSA_ASSERT(!sc.is_enabled());
+
+        const std::vector<int32_t> seq = {11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22};
+        sc.record_prompt(seq);
+        sc.record_output(seq);
+        EXTENSA_ASSERT(sc.prompt_recorded() == 0ull && sc.output_recorded() == 0ull);
+        EXTENSA_ASSERT(sc.memory_bytes() == 0u);
+
+        int32_t out[8]{};
+        EXTENSA_ASSERT(sc.propose(seq.data(), 8u, out, 4u).count == 0u);
+
+        // Even if tokens were already recorded while enabled, disabling stops all proposals cleanly.
+        sc.set_enabled_override(1);
+        sc.record_prompt(seq);
+        EXTENSA_ASSERT(sc.propose(seq.data(), 8u, out, 4u).count == 4u);
+        sc.set_enabled_override(0);
+        EXTENSA_ASSERT(sc.propose(seq.data(), 8u, out, 4u).count == 0u);
+    }
+
+    // 5. Concurrent thread-safety stress test across record_prompt, record_output, propose, and observe.
+    {
+        CrossRequestSuffixCache sc;
+        sc.set_enabled_override(1);
+        sc.set_prompt_max_tokens_override(4096);
+        std::vector<std::thread> ths;
+        for (int t = 0; t < 4; ++t) {
+            ths.emplace_back([&sc, t]() {
+                std::vector<int32_t> seq(64u);
+                int32_t local_out[8]{};
+                for (int it = 0; it < 60; ++it) {
+                    for (uint32_t i = 0u; i < 64u; ++i) {
+                        seq[i] = t * 100000 + it * 100 + static_cast<int32_t>(i);
+                    }
+                    if ((it & 1) == 0) {
+                        sc.record_prompt(seq);
+                    } else {
+                        sc.record_output(seq);
+                    }
+                    const auto pr = sc.propose(seq.data(), 8u, local_out, 4u);
+                    if (pr.count > 0u) sc.observe(local_out, pr.count);
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+        EXTENSA_ASSERT(sc.prompt_recorded() > 0ull && sc.output_recorded() > 0ull);
+        EXTENSA_ASSERT(sc.memory_bytes() <= (5u << 20));  // <= ~4.5 MiB total for both stores
+    }
+
+    std::printf("[PASS] pillar3_suffix_prompt_lookup_cpu (record_16k=%.3fms record_128k_capped=%.3fms "
+                "propose_hit=%.1fns propose_miss=%.1fns)\n",
+                rec_16k_ms, rec_128k_ms, propose_hit_ns, propose_miss_ns);
+}
+
 #endif  // EXTENSA_MODEL_QWEN4_MOE
