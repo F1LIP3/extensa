@@ -235,36 +235,85 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
             torch.tensor([labels], dtype=torch.long, device=model.device),
         )
 
+    group_weights = compute_equal_effort_weights([str(g["effort"]) for g in groups], max_weight=3.0)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+
     global_step = 0
     accum = 0
+    weight_accum = 0.0
     kl_accum = 0.0
     loss_accum = 0.0
     clip_accum = 0.0
-    scale = 1.0 / max(1, args.global_batch)
     t_start = time.monotonic()
     optimizer.zero_grad(set_to_none=True)
 
+    def _flush_step() -> bool:
+        nonlocal global_step, accum, weight_accum, kl_accum, loss_accum, clip_accum
+        if accum <= 0:
+            return False
+        # Normalize accumulated gradients accurately for both full and trailing partial batches.
+        renorm = float(args.global_batch) / max(1e-9, weight_accum)
+        if abs(renorm - 1.0) > 1e-6:
+            for p in trainable_params:
+                if p.grad is not None:
+                    p.grad.mul_(renorm)
+        torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        global_step += 1
+        denom = max(1e-9, weight_accum)
+        mean_kl = kl_accum / denom
+        mean_loss = loss_accum / denom
+        clip_frac = clip_accum / denom
+        new_beta = beta_ctrl.update(mean_kl)
+        rec = {
+            "step": global_step,
+            "accum_trajs": accum,
+            "loss": round(mean_loss, 6),
+            "kl": round(mean_kl, 6),
+            "clip_frac": round(clip_frac, 4),
+            "beta_kl": round(new_beta, 4),
+            "elapsed_s": round(time.monotonic() - t_start, 2),
+        }
+        with metrics_path.open("a", encoding="utf-8") as mf:
+            mf.write(json.dumps(rec) + "\n")
+        print(json.dumps(rec), flush=True)
+        accum = 0
+        weight_accum = 0.0
+        kl_accum = 0.0
+        loss_accum = 0.0
+        clip_accum = 0.0
+        if global_step % args.save_every == 0:
+            _save_atomic_checkpoint(model, optimizer, beta_ctrl, global_step, args.out_dir)
+        if mean_kl > args.kl_ceiling or clip_frac > 0.25:
+            print(f"[early-stop] kl={mean_kl:.5f} clip_frac={clip_frac:.3f}", flush=True)
+            return True
+        return False
+
     print(f"[drgrpo] starting 1-epoch run ({EXPECTED_PAIR_COUNT} attn pairs, eps={args.eps_low}/{args.eps_high})", flush=True)
-    for group in groups:
+    for group, w_eff in zip(groups, group_weights):
         if stop_flag["requested"]:
             break
         trajs = group["trajectories"]
+        scale = w_eff / max(1, args.global_batch)
         for traj in trajs:
             if stop_flag["requested"]:
                 break
             adv = max(-1.5, min(1.5, float(traj["advantage"])))
             ids, lbl = _encode_traj(traj["messages"])
             logits = model(input_ids=ids).logits[:, :-1, :]
-            shift_labels = lbl[:, 1:]
+            # Under device_map="balanced" on 2xA100, embeddings live on cuda:0 while lm_head (logits)
+            # lives on cuda:1; align labels and reference logits explicitly to logits.device.
+            shift_labels = lbl[:, 1:].to(logits.device)
             valid_pos = (shift_labels[0] != -100).nonzero(as_tuple=False).squeeze(-1)
             n_tok = max(1, int(valid_pos.numel()))
 
             with torch.no_grad(), model.disable_adapter():
-                base_logits = model(input_ids=ids).logits[:, :-1, :]
+                base_logits = model(input_ids=ids).logits[:, :-1, :].to(logits.device)
             if has_ref_old:
                 model.set_adapter("ref_old")
                 with torch.no_grad():
-                    old_logits = model(input_ids=ids).logits[:, :-1, :]
+                    old_logits = model(input_ids=ids).logits[:, :-1, :].to(logits.device)
                 model.set_adapter("default")
             else:
                 old_logits = base_logits
@@ -297,40 +346,19 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
             total.backward()
 
             accum += 1
-            kl_accum += float(kl_loss.item())
-            loss_accum += float((pg_loss + beta_ctrl.beta * kl_loss).item())
-            clip_accum += n_clipped / float(n_tok)
+            weight_accum += w_eff
+            kl_accum += w_eff * float(kl_loss.item())
+            loss_accum += w_eff * float((pg_loss + beta_ctrl.beta * kl_loss).item())
+            clip_accum += w_eff * (n_clipped / float(n_tok))
 
             if accum >= args.global_batch:
-                torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-                global_step += 1
-                mean_kl = kl_accum / accum
-                mean_loss = loss_accum / accum
-                clip_frac = clip_accum / accum
-                new_beta = beta_ctrl.update(mean_kl)
-                rec = {
-                    "step": global_step,
-                    "loss": round(mean_loss, 6),
-                    "kl": round(mean_kl, 6),
-                    "clip_frac": round(clip_frac, 4),
-                    "beta_kl": round(new_beta, 4),
-                    "elapsed_s": round(time.monotonic() - t_start, 2),
-                }
-                with metrics_path.open("a", encoding="utf-8") as mf:
-                    mf.write(json.dumps(rec) + "\n")
-                print(json.dumps(rec), flush=True)
-                accum = 0
-                kl_accum = 0.0
-                loss_accum = 0.0
-                clip_accum = 0.0
-                if global_step % args.save_every == 0:
-                    _save_atomic_checkpoint(model, optimizer, beta_ctrl, global_step, args.out_dir)
-                if mean_kl > args.kl_ceiling or clip_frac > 0.25:
-                    print(f"[early-stop] kl={mean_kl:.5f} clip_frac={clip_frac:.3f}", flush=True)
+                if _flush_step():
                     stop_flag["requested"] = True
                     break
+
+    # Flush any trailing partial accumulation batch before saving the final checkpoint.
+    if accum > 0 and not stop_flag["requested"]:
+        _flush_step()
 
     final_dir = _save_atomic_checkpoint(model, optimizer, beta_ctrl, global_step, args.out_dir)
     print(f"[drgrpo] saved final checkpoint to {final_dir}", flush=True)

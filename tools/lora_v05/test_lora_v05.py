@@ -211,6 +211,20 @@ class TestAliceGeometrySoupAndSanitizer(unittest.TestCase):
         self.assertTrue(clipped)
         self.assertAlmostEqual(loss_t, -1.28, places=6)
 
+        # Ensure GPU training loops align labels/ref logits to logits.device, apply equal-effort
+        # weights, and flush trailing partial accumulation batches before saving the final ckpt.
+        for script_path, expected_calls in (
+            (ALICE_DIR / "train_entropo_dpo.py", ("ref_logits = model(input_ids=input_ids).logits[:, :-1, :].to(logits.device)", "pair_weights = compute_equal_effort_weights(")),
+            (ALICE_DIR / "train_drgrpo_challenger.py", ("base_logits = model(input_ids=ids).logits[:, :-1, :].to(logits.device)", "old_logits = model(input_ids=ids).logits[:, :-1, :].to(logits.device)", "group_weights = compute_equal_effort_weights(")),
+        ):
+            src = script_path.read_text(encoding="utf-8")
+            self.assertIn("shift_labels = labels[:, 1:].to(logits.device)" if "entropo" in script_path.name else "shift_labels = lbl[:, 1:].to(logits.device)", src)
+            self.assertIn("scale = w_eff / max(1, args.global_batch)", src)
+            self.assertIn("if accum > 0 and not stop_flag[\"requested\"]:", src)
+            self.assertIn("_flush_step(", src)
+            for snippet in expected_calls:
+                self.assertIn(snippet, src, (script_path.name, snippet))
+
     def _write_synthetic_adapter(self, out_dir: Path, rng: np.random.Generator, base_deltas: dict[str, np.ndarray] | None = None, noise: float = 0.0) -> dict[str, np.ndarray]:
         out_dir.mkdir(parents=True, exist_ok=True)
         tensors: dict[str, np.ndarray] = {}

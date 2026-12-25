@@ -267,13 +267,15 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
     def _chunked_stats(input_ids: torch.Tensor, labels: torch.Tensor, with_ref: bool = False):
         """Compute token-sum logp, chunked full-vocab forward-KL vs base, and policy entropy."""
         logits = model(input_ids=input_ids).logits[:, :-1, :]
-        shift_labels = labels[:, 1:]
+        # Under device_map="balanced" on 2xA100, embeddings live on cuda:0 while lm_head (logits)
+        # lives on cuda:1; align labels and reference logits explicitly to logits.device.
+        shift_labels = labels[:, 1:].to(logits.device)
         mask = shift_labels != -100
         valid_pos = mask[0].nonzero(as_tuple=False).squeeze(-1)
         n_tok = max(1, int(valid_pos.numel()))
         if with_ref:
             with torch.no_grad(), model.disable_adapter():
-                ref_logits = model(input_ids=input_ids).logits[:, :-1, :]
+                ref_logits = model(input_ids=input_ids).logits[:, :-1, :].to(logits.device)
         logp_sum = logits.new_zeros((), dtype=torch.float32)
         kl_sum = logits.new_zeros((), dtype=torch.float32)
         ent_sum = logits.new_zeros((), dtype=torch.float32)
@@ -294,17 +296,64 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
                 kl_sum = kl_sum + (rprobs * (rlsm - lsm)).sum(dim=-1).sum()
         return logp_sum, ref_logp_sum, kl_sum / n_tok, ent_sum / n_tok, n_tok
 
+    pair_weights = compute_equal_effort_weights([str(p["effort"]) for p in pairs], max_weight=3.0)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+
     global_step = 0
     accum = 0
+    weight_accum = 0.0
     kl_accum = 0.0
     loss_accum = 0.0
     total_steps = plan["total_optimizer_steps"]
     optimizer.zero_grad(set_to_none=True)
     t_start = time.monotonic()
 
+    def _flush_step(epoch_idx: int) -> bool:
+        nonlocal global_step, accum, weight_accum, kl_accum, loss_accum
+        if accum <= 0:
+            return False
+        # Normalize accumulated gradients accurately for both full and trailing partial batches.
+        renorm = float(args.global_batch) / max(1e-9, weight_accum)
+        if abs(renorm - 1.0) > 1e-6:
+            for p in trainable_params:
+                if p.grad is not None:
+                    p.grad.mul_(renorm)
+        torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        global_step += 1
+        denom = max(1e-9, weight_accum)
+        mean_kl = kl_accum / denom
+        mean_loss = loss_accum / denom
+        new_beta = beta_ctrl.update(mean_kl)
+        rec = {
+            "step": global_step,
+            "epoch": epoch_idx,
+            "accum_pairs": accum,
+            "loss": round(mean_loss, 6),
+            "kl": round(mean_kl, 6),
+            "beta_kl": round(new_beta, 4),
+            "elapsed_s": round(time.monotonic() - t_start, 2),
+        }
+        with metrics_path.open("a", encoding="utf-8") as mf:
+            mf.write(json.dumps(rec) + "\n")
+        print(json.dumps(rec), flush=True)
+        accum = 0
+        weight_accum = 0.0
+        kl_accum = 0.0
+        loss_accum = 0.0
+        if global_step % args.save_every == 0:
+            _save_atomic_checkpoint(model, optimizer, beta_ctrl, global_step, args.out_dir)
+        if mean_kl > args.kl_ceiling:
+            print(f"[early-stop] mean KL {mean_kl:.5f} exceeded ceiling {args.kl_ceiling:.5f}", flush=True)
+            return True
+        return False
+
+    last_epoch = 0
     print(f"[entropo-dpo] starting {total_steps} steps ({EXPECTED_PAIR_COUNT} attn pairs, r={LORA_R}, alpha={LORA_ALPHA})", flush=True)
     for epoch in range(math.ceil(args.epochs)):
-        for pair in pairs:
+        last_epoch = epoch
+        for pair, w_eff in zip(pairs, pair_weights):
             if global_step >= total_steps or stop_flag["requested"]:
                 break
             ids_w, lbl_w = _encode_pair_side(pair["chosen"])
@@ -322,7 +371,7 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
                     args.beta_dpo, args.alpha_rpo, kl_pair, beta_ctrl.beta, ent_pair, args.lambda_h,
                 )
 
-            scale = 1.0 / max(1, args.global_batch)
+            scale = w_eff / max(1, args.global_batch)
             # Pass 2a: chosen sequence backward
             lp_w, _, kl_w, ent_w, nw = _chunked_stats(ids_w, lbl_w, with_ref=True)
             surr_w = (
@@ -342,39 +391,20 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
             surr_l.backward()
 
             accum += 1
-            kl_accum += kl_pair
-            loss_accum += scalars["total_loss"]
+            weight_accum += w_eff
+            kl_accum += w_eff * kl_pair
+            loss_accum += w_eff * scalars["total_loss"]
 
             if accum >= args.global_batch:
-                torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-                global_step += 1
-                mean_kl = kl_accum / accum
-                mean_loss = loss_accum / accum
-                new_beta = beta_ctrl.update(mean_kl)
-                rec = {
-                    "step": global_step,
-                    "epoch": epoch,
-                    "loss": round(mean_loss, 6),
-                    "kl": round(mean_kl, 6),
-                    "beta_kl": round(new_beta, 4),
-                    "elapsed_s": round(time.monotonic() - t_start, 2),
-                }
-                with metrics_path.open("a", encoding="utf-8") as mf:
-                    mf.write(json.dumps(rec) + "\n")
-                print(json.dumps(rec), flush=True)
-                accum = 0
-                kl_accum = 0.0
-                loss_accum = 0.0
-                if global_step % args.save_every == 0:
-                    _save_atomic_checkpoint(model, optimizer, beta_ctrl, global_step, args.out_dir)
-                if mean_kl > args.kl_ceiling:
-                    print(f"[early-stop] mean KL {mean_kl:.5f} exceeded ceiling {args.kl_ceiling:.5f}", flush=True)
+                if _flush_step(epoch):
                     stop_flag["requested"] = True
                     break
         if global_step >= total_steps or stop_flag["requested"]:
             break
+
+    # Flush any trailing partial accumulation batch before saving the final checkpoint.
+    if accum > 0 and not stop_flag["requested"]:
+        _flush_step(last_epoch)
 
     final_dir = _save_atomic_checkpoint(model, optimizer, beta_ctrl, global_step, args.out_dir)
     print(f"[entropo-dpo] saved final checkpoint to {final_dir}", flush=True)
