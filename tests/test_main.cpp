@@ -20,6 +20,7 @@
 #include "test_w2_lmhead.hpp"
 #include "test_w2_prefill.hpp"
 #include "test_w5c_unified_spec.hpp"
+#include "test_fused_moe_epilogue.hpp"
 #endif
 
 #include <cstring>
@@ -1662,6 +1663,7 @@ int main(int argc, char** argv) {
     test_dflash2_bounds_cpu();
     extensa::tests::test_w5a_adaptive_v();
     extensa::tests::test_w5c_unified_spec_cpu();
+    extensa::tests::test_fused_moe_epilogue_cpu();
 #endif
 
     if (cpu_only) {
@@ -1691,6 +1693,7 @@ int main(int argc, char** argv) {
     test_w5_gdn_qsa_parity();
     test_w5_spec_fold_parity();
     test_w5_tail_ple_parity();
+    test_fused_moe_epilogue_gpu_parity();
     test_stage6_sam_v16_and_vram_idx_pool();
 #ifdef ENABLE_EXPERIMENTAL_VK_IGPU
     test_top3_vk_igpu_nvfp4_parity();
