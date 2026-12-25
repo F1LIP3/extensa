@@ -161,7 +161,7 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
     try:
         import torch
         import torch.nn.functional as F
-        from peft import LoraConfig, get_peft_model
+        from peft import LoraConfig, PeftModel, get_peft_model
         from transformers import AutoModelForCausalLM, AutoTokenizer
     except ImportError as exc:
         print(f"ERROR: GPU training requires torch, transformers, and peft ({exc})", file=sys.stderr)
@@ -176,6 +176,9 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
 
     signal.signal(signal.SIGUSR1, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
+
+    if args.trl_logps:
+        from trl.trainer.utils import selective_log_softmax
 
     model_path = args.model_dir or os.environ.get("MODEL_DIR", BASE_MODEL_ID)
     # tokenizer-compat + its chat template, loaded explicitly (same rendering as extensa serve).
@@ -199,7 +202,12 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
         use_rslora=False,
         target_modules=TARGET_MODULES_REGEX,
     )
-    model = get_peft_model(model, lora_cfg)
+    if args.init_adapter:
+        validate_lora_export(args.init_adapter)
+        model = PeftModel.from_pretrained(model, str(args.init_adapter), is_trainable=True)
+    else:
+        model = get_peft_model(model, lora_cfg)
+    model.train()
     trainable_names = [n for n, p in model.named_parameters() if p.requires_grad]
     assert_attention_only_40_pairs(trainable_names)
 
@@ -299,7 +307,9 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
             # lives on cuda:1; align labels and reference logits explicitly to logits.device.
             shift_labels = lbl[:, 1:].to(logits.device)
             valid_pos = (shift_labels[0] != -100).nonzero(as_tuple=False).squeeze(-1)
-            n_tok = max(1, int(valid_pos.numel()))
+            n_tok = int(valid_pos.numel())
+            if not n_tok:
+                raise ValueError("no supervised tokens remain after truncation")
 
             with torch.no_grad(), model.disable_adapter():
                 base_logits = model(input_ids=ids).logits[:, :-1, :].to(logits.device)
@@ -324,7 +334,8 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
                 blsm = F.log_softmax(bl, dim=-1)
                 olsm = blsm if not has_ref_old else F.log_softmax(ol, dim=-1)
                 cur_lp = lsm.gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
-                old_lp = olsm.gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
+                old_lp = (selective_log_softmax(ol, tgt) if args.trl_logps else
+                          olsm.gather(-1, tgt.unsqueeze(-1)).squeeze(-1))
                 rho = torch.exp(torch.clamp(cur_lp - old_lp, -20.0, 20.0))
                 rho_clip = torch.clamp(rho, 1.0 - args.eps_low, 1.0 + args.eps_high)
                 surr1 = rho * adv
@@ -351,11 +362,11 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
 
     # Flush any trailing partial accumulation batch before saving the final checkpoint.
     if accum > 0 and not stop_flag["requested"]:
-        _flush_step()
+        stop_flag["requested"] = _flush_step()
 
     final_dir = _save_atomic_checkpoint(model, optimizer, beta_ctrl, global_step, args.out_dir)
     print(f"[drgrpo] saved final checkpoint to {final_dir}", flush=True)
-    return 0
+    return 1 if args.fail_on_stop and stop_flag["requested"] else 0
 
 
 def main() -> int:
@@ -377,6 +388,9 @@ def main() -> int:
     ap.add_argument("--save-every", type=int, default=20)
     ap.add_argument("--max-groups", type=int, default=0)
     ap.add_argument("--dry-run", "--validate-only", dest="dry_run", action="store_true")
+    ap.add_argument("--init-adapter", type=Path, help="Train this adapter with the original base as KL reference")
+    ap.add_argument("--trl-logps", action="store_true", help="Use TRL selective log probabilities for the frozen reference")
+    ap.add_argument("--fail-on-stop", action="store_true", help="Block dependent jobs on interruption or early stop")
     args = ap.parse_args()
 
     plan = build_training_plan(args)
