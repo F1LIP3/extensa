@@ -13,6 +13,7 @@
 #endif
 #include "test_fp16_scalar.hpp"
 #include "test_w100_t1d_hc_shared.hpp"
+#include "test_w100_q6_b1_cpu.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "extensa/models/qwen4_moe/lora.hpp"
 #include "test_w1_cpu.hpp"
@@ -1660,6 +1661,7 @@ int main(int argc, char** argv) {
     test_track_a_security_and_protocols();
     EXTENSA_ASSERT(extensa::tests::test_fp16_scalar_rounding());
     extensa::tests::test_w100_t1d_hc_shared_5090_cpu();
+    extensa::tests::test_w100_q6_b1_and_l2_hints_cpu();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_dflash2_bounds_cpu();
     extensa::tests::test_w5a_adaptive_v();

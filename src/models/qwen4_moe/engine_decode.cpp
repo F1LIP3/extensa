@@ -3007,9 +3007,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             }
         } else if (verify_topk_ids_dev != nullptr && verify_topk_vals_dev != nullptr &&
                    verify_topk_k > 0u && verify_topk_k <= 64u && batch <= kMaxLogitsRows) {
-            // d_b_tmp8192_ holds >= 262,144 floats (1 MiB): covers the 336- and 240-CTA grids for all V*k <= 512.
+            // d_b_tmp8192_ holds >= 1 MiB (8 GB / 104-CTA) and >= 1.36 MiB on large Blackwell (340-CTA for all V*k <= 512).
             EXTENSA_ASSERT(ops::gemv_q6_lmhead_topk_scratch_bytes(w_->lm_head.cols, batch, verify_topk_k) <=
-                           262144ull * sizeof(float));
+                           d_b_tmp8192_bytes_);
             if (!ops::gemv_q6_lmhead_topk_batch(w_->lm_head, d_b_mixed_, batch, verify_topk_k, d_b_tmp8192_,
                                                 verify_topk_ids_dev, verify_topk_vals_dev, stream_, err)) {
                 return false;
