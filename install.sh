@@ -7,11 +7,12 @@ die() { printf 'extensa: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
 Usage: ./install.sh [--preset coding] [--binary-only]
+       ./install.sh --fetch base|lora|dflash2-b8    (curl only, no binary or GPU probe)
 Installs ~/.local/bin/extensa and the base model under ~/.local/share/extensa.
 Select a release containing your GPU build (sm_86, sm_89 or sm_120a).
 Override the model directory with EXTENSA_MODEL_DIR and tag with EXTENSA_TAG.
 The coding preset adds the Extensa LoRA and matched DFlash2 drafter.
-Set EXTENSA_LORA_REPO to the published owner/Qwen4-35B-A3B-Extensa ID.
+Override the coding adapter with EXTENSA_LORA_REPO.
 Override the base and drafter with EXTENSA_BASE_REPO and EXTENSA_DRAFT_REPO.
 --binary-only (or EXTENSA_SKIP_WEIGHTS=1) installs only the binary.
 Weights download with `hf` (huggingface_hub) when present, else with plain curl,
@@ -19,11 +20,13 @@ so no Python is needed. Set HF_TOKEN for gated repositories.
 HELP
 }
 
+artifact=
 coding=0
 binary_only=0
 [[ ${EXTENSA_SKIP_WEIGHTS:-0} == 1 ]] && binary_only=1
 while (( $# )); do
     case $1 in
+        --fetch) artifact=${2:?missing artifact}; shift 2 ;;
         --help) usage; exit 0 ;;
         --preset)
             [[ ${2:-} == coding ]] || { usage >&2; exit 2; }
@@ -35,15 +38,42 @@ while (( $# )); do
 done
 
 base=${EXTENSA_BASE_REPO:-RadixArk/Qwen4-35B-A3B-NVFP4}
-draft=${EXTENSA_DRAFT_REPO:-RadixArk/Qwen4-35B-A3B-Dflash2}
-lora=${EXTENSA_LORA_REPO:-}
+draft=${EXTENSA_DRAFT_REPO:-dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2}
+lora=${EXTENSA_LORA_REPO:-dialectmaterial/Qwen4-35B-A3B-Extensa-Coding-LoRA}
+# Python-free download of one Hugging Face repository with curl (resumable, -C -).
+curl_download() {
+    local repo=$1 dest=$2 auth=() files file
+    [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "Invalid repository ID $repo."
+    [[ -n ${HF_TOKEN:-} ]] && auth=(-H "Authorization: Bearer $HF_TOKEN")
+    files=$(curl -fsSL --proto '=https' --retry 2 "${auth[@]}" "https://huggingface.co/api/models/$repo" |
+        grep -o '"rfilename":"[^"]*"' | sed 's/^"rfilename":"//; s/"$//') ||
+        return 1
+    [[ -n $files ]] || return 1
+    mkdir -p "$dest"
+    while IFS= read -r file; do
+        [[ $file == .gitattributes || $file == */.gitattributes ]] && continue
+        # Refuse absolute paths and parent traversal from the listing.
+        [[ $file != /* && $file != *..* ]] || die "Refusing unsafe file name in $repo."
+        mkdir -p "$dest/$(dirname "$file")"
+        printf 'Downloading %s/%s\n' "$repo" "$file"
+        curl -fL --proto '=https' --retry 3 -C - "${auth[@]}" -o "$dest/$file" \
+            "https://huggingface.co/$repo/resolve/main/$file" || return 1
+    done <<< "$files"
+}
+if [[ -n $artifact ]]; then
+    case $artifact in
+        base) repo=$base ;;
+        lora) repo=$lora ;;
+        dflash2-b8) repo=$draft ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    curl_download "$repo" "${EXTENSA_MODEL_DIR:-$HOME/.local/share/extensa}/$artifact" ||
+        die "Cannot fetch $repo. Check publication/access or supply a local checkpoint."
+    exit 0
+fi
 if (( coding && binary_only )); then
     die '--preset coding downloads weights; drop --binary-only or the preset.'
 fi
-if (( coding )) && [[ -z $lora ]]; then
-    die 'Set EXTENSA_LORA_REPO to the published owner/Qwen4-35B-A3B-Extensa ID (owner is a placeholder).'
-fi
-
 [[ $(uname -sm) == 'Linux x86_64' ]] || die 'Prebuilt releases require Linux x86_64.'
 for tool in nvidia-smi getconf awk df curl tar gzip sha256sum mv grep sed; do
     command -v "$tool" >/dev/null || die "Missing $tool. Install it first."
@@ -125,26 +155,6 @@ trap 'rm -rf "$tmp"' EXIT
         die 'Check the library error above. Install liburing2, libpcre2-8-0 and matching CUDA runtime and cuBLAS.'
 )
 
-# Python-free download of one Hugging Face repository with curl (resumable, -C -).
-curl_download() {
-    local repo=$1 dest=$2 auth=() files file
-    [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "Invalid repository ID $repo."
-    [[ -n ${HF_TOKEN:-} ]] && auth=(-H "Authorization: Bearer $HF_TOKEN")
-    files=$(curl -fsSL --proto '=https' --retry 2 "${auth[@]}" "https://huggingface.co/api/models/$repo" |
-        grep -o '"rfilename":"[^"]*"' | sed 's/^"rfilename":"//; s/"$//') ||
-        return 1
-    [[ -n $files ]] || return 1
-    mkdir -p "$dest"
-    while IFS= read -r file; do
-        [[ $file == .gitattributes || $file == */.gitattributes ]] && continue
-        # Refuse absolute paths and parent traversal from the listing.
-        [[ $file != /* && $file != *..* ]] || die "Refusing unsafe file name in $repo."
-        mkdir -p "$dest/$(dirname "$file")"
-        printf 'Downloading %s/%s\n' "$repo" "$file"
-        curl -fL --proto '=https' --retry 3 -C - "${auth[@]}" -o "$dest/$file" \
-            "https://huggingface.co/$repo/resolve/main/$file" || return 1
-    done <<< "$files"
-}
 fetch() {
     if (( use_hf )); then
         hf download "$1" --local-dir "$2"
@@ -166,8 +176,8 @@ serve=("$bin/extensa" serve "$models/base")
 if (( mmap )); then serve+=(--expert-store mmap); fi
 if (( coding )); then
     fetch "$lora" "$models/lora"
-    fetch "$draft" "$models/dflash2"
-    serve+=(--lora "$models/lora" --dflash "$models/dflash2")
+    fetch "$draft" "$models/dflash2-b8"
+    serve+=(--lora "$models/lora" --dflash "$models/dflash2-b8")
 fi
 fetch "$base" "$models/base"
 mv -fT "$tmp/$pkg/extensa" "$bin/extensa"

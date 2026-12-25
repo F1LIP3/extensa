@@ -15,6 +15,7 @@ Conventions:
 
 | Key | Default | Effect | Source |
 |---|---|---|---|
+| `EXTENSA_MODEL_DIR` | `~/.local/share/extensa` | Root for `up` and installer checkpoints. | `src/core/up.cpp` |
 | `EXTENSA_VRAM_RECLAIM` | on | Boolean. VRAM reclaim policy with FP8 dense weights: INT8 DFlash2 drafter KV ring and the matching workspace/memory plan. Required by `EXTENSA_VRAM_RECLAIM_WEIGHTS`. | `include/extensa/models/qwen4_moe/config.hpp` |
 | `EXTENSA_VRAM_RECLAIM_WEIGHTS` | off | Boolean. When `EXTENSA_VRAM_RECLAIM` is on (and `EXTENSA_DENSE_BF16` is off), compresses router gate BF16 to Q6_32 and (if both `EXTENSA_HC_NVFP4` and `EXTENSA_HC_UP_NVFP4` are off) `hc.up` FP8 to Q6_256. Off by default because it changes routing numerics. | `include/extensa/models/qwen4_moe/config.hpp` |
 | `EXTENSA_SC6_SCALES` | auto (on for constrained VRAM, off on 24+ GB GPUs where all 10,240 8-bit experts + surplus fit) | Boolean. Lossless 6-bit packed UE4M3 scales for routed NVFP4 experts (saves 48 KiB per expert). Not used with `--expert-store mmap`. | `include/extensa/models/qwen4_moe/config.hpp` |
@@ -95,7 +96,7 @@ The graph threshold is separate from host memory release. Releasing the host exp
 
 | Key | Default | Effect | Source |
 |---|---|---|---|
-| `EXTENSA_EXPERT_STORE` | `ram` | Expert store mode, `ram` or `mmap` (Linux only). `--expert-store` overrides it. | `src/core/expert_store.cpp` |
+| `EXTENSA_EXPERT_STORE` | `ram` | Expert store mode, `ram` or `mmap` (Linux only). `--expert-store` overrides it. | `src/core/expert_store.cpp`, `src/core/up.cpp` |
 | `EXTENSA_EXPERT_STORE_PATH` | auto | Backing file for the mmap expert store. `--expert-store-path` overrides it. | `src/core/expert_store.cpp` |
 | `EXTENSA_EXPERT_STORE_MADV` | `random` | `madvise` hint for the mmap expert store: `random`, `normal` or `sequential`. Any other value is an error. | `src/models/qwen4_moe/weights.cpp` |
 | `EXTENSA_FAST_LOAD` | on | Boolean. Fast model load and warm reuse of host expert memory. | `src/models/qwen4_moe/weights.cpp`, `src/main.cpp` |

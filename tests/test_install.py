@@ -55,6 +55,14 @@ class InstallTest(unittest.TestCase):
             "CAP": cap, "DRIVER": driver, "EXTENSA_TAG": "fixture",
         })
 
+    def test_fetch_only(self):
+        for name in ("base", "lora", "dflash2-b8"):
+            result = self.install("", "", "89", args=("--fetch", name))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((self.root / ".local/share/extensa" / name / "config.json").exists())
+        self.assertFalse(self.binary.exists())
+        self.assertFalse((self.root / "downloaded").exists())
+
     def test_select_and_verify(self):
         for cap, driver, arch in (("8.6", "570", "86"), ("8.9", "570", "89"), ("12.0", "580", "120a")):
             with self.subTest(cap=cap):
