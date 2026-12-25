@@ -175,6 +175,35 @@ class TestVerifyV1(unittest.TestCase):
                 # Confirm --spec-relaxed never appears in any planned command.
                 self.assertNotIn("--spec-relaxed", json.dumps(rep["plan"]))
 
+    def test_runtime_residency_parse_and_live_guards(self) -> None:
+        line = ("[extensa] ready: dense=1.00s, experts=2.00s, vram_cache=120/320 slots (warm=0 in 0.00s) "
+                "[KV=INT4] [LoRA ON]\n")
+        rt = verify_v1.parse_runtime_residency(line)
+        self.assertEqual(rt, {"vram_cache_slots": 120, "total_experts": 320, "all_vram": False, "kv_mode": "int4"})
+        self.assertTrue(verify_v1.parse_runtime_residency(line.replace("120/320", "320/320"))["all_vram"])
+        self.assertIsNone(verify_v1.parse_runtime_residency("no ready line"))
+        with tempfile.TemporaryDirectory() as td:
+            proc = subprocess.run(
+                [sys.executable, str(TOOLS_DIR / "verify_v1.py"), "--mock-vram-mib", "32768",
+                 "--out", str(Path(td) / "live")],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("only allowed with --dry-run", proc.stderr)
+
+    def test_dry_run_receipt_is_path_free(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            rep = self._run_dry(tmp, 32768)
+            dumped = json.dumps(rep)
+            for raw in ("/models/base", "/models/dflash2", "/models/lora", str(tmp), str(TOOLS_DIR)):
+                self.assertNotIn(raw, dumped)
+            self.assertIn("<model>", dumped)
+            self.assertEqual(rep["status"], "plan")
+            t3 = {t["id"]: t for t in rep["plan"]}["two_turn_code_edit_warm_suffix"]
+            self.assertIn("serve", t3["command"])
+            self.assertEqual(len(t3["turns"]), 2)
+
     def test_rejects_forbidden_extra_args(self) -> None:
         bad_cases = (
             ("--spec-relaxed 0.5", "forbidden"),
@@ -236,10 +265,17 @@ class TestVerifyV1(unittest.TestCase):
                         )
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-                with mock.patch("subprocess.run", side_effect=fake_run):
+                fake_session = {"status": "ok", "turn1_s": 1.0, "turn2_s": 0.4, "turn2_prompt_tokens": 300,
+                                "turn2_cached_tokens": 240, "turn2_cache_reuse": 0.8, "runtime": None}
+                with mock.patch("subprocess.run", side_effect=fake_run), \
+                        mock.patch.object(verify_v1, "run_two_turn_session", return_value=fake_session) as sess:
                     res = verify_v1.execute_tracks(args, plan, tier, tmp)
+                sess.assert_called_once()
 
                 by_id = {r["id"]: r for r in res}
+                self.assertEqual(by_id["two_turn_code_edit_warm_suffix"]["turn2_cached_tokens"], 240)
+                self.assertIn("deployed_kv_kld", by_id["exactness_kld_and_lora_gate"])
+                self.assertEqual(by_id["exactness_kld_and_lora_gate"]["gold_kv"], "int8")
                 self.assertEqual(by_id["fresh_sampled_coding"]["status"], "ok")
                 self.assertEqual(by_id["exactness_kld_and_lora_gate"]["status"], "ok")
 
@@ -292,6 +328,24 @@ class TestCheckHfPrivacy(unittest.TestCase):
 
             rc = check_hf_privacy.main([str(tmp)])
             self.assertNotEqual(rc, 0)
+            # Findings never carry the matched secret or absolute paths.
+            dumped = json.dumps(findings)
+            self.assertNotIn("s4225872", dumped)
+            self.assertNotIn("dev@example.org", dumped)
+            self.assertNotIn(str(tmp), dumped)
+
+    def test_escaped_windows_path_and_empty_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / "cfg.json").write_text(json.dumps({"p": "C:" + "\\" + "Users" + "\\" + "bob" + "\\" + "x"}),
+                                          encoding="utf-8")
+            (tmp / "run.json").write_text(json.dumps({"p": "/data/" + "jdoe" + "/runs"}), encoding="utf-8")
+            _, findings = check_hf_privacy.scan_path(tmp)
+            rules = {f["rule"] for f in findings}
+            self.assertIn("windows_user_path", rules)
+            self.assertIn("cluster_user_path", rules)
+            (tmp / "empty").mkdir()
+            self.assertNotEqual(check_hf_privacy.main([str(tmp / "empty")]), 0)
 
     def test_repo_docs_and_hf_cards_clean(self) -> None:
         targets = [

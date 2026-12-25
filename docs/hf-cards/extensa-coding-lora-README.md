@@ -17,6 +17,8 @@ tags:
 datasets:
   - "[TBD — list exact public dataset repo IDs and licenses before upload]"
 ---
+<!-- DRAFT: do not publish. Placeholders must be replaced with measured verify_v1.py receipt values, provenance and license review before upload. -->
+
 
 # Qwen4-35B-A3B-Extensa-Coding-LoRA
 

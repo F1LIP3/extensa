@@ -15,11 +15,16 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shlex
+import socket
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -124,6 +129,51 @@ def classify_gpu_tier(vram_mib: int) -> Dict[str, Any]:
     }
 
 
+RE_READY = re.compile(r"\[extensa\] ready: .*?vram_cache=(\d+)/(\d+) slots.*?\[KV=(INT4|INT8)\]")
+
+
+def parse_runtime_residency(stderr: str) -> Optional[Dict[str, Any]]:
+    """Read the residency and KV mode the engine actually chose from its `ready:` line."""
+    m = RE_READY.search(stderr or "")
+    if not m:
+        return None
+    slots, total = int(m.group(1)), int(m.group(2))
+    return {"vram_cache_slots": slots, "total_experts": total, "all_vram": slots >= total,
+            "kv_mode": m.group(3).lower()}
+
+
+def make_redactor(args: argparse.Namespace, out_dir: Path):
+    """Return a function mapping host-specific paths in strings to stable labels."""
+    pairs: List[Tuple[str, str]] = []
+    for value, label in ((args.model, "<model>"), (args.dflash, "<dflash>"), (args.lora, "<lora>"),
+                         (getattr(args, "lora_manifest", ""), "<lora-manifest>"), (args.bin, "<extensa>"),
+                         (str(out_dir), "<work>"), (str(getattr(args, "fresh_suite", "")), "<fresh-suite>"),
+                         (str(SCRIPT_DIR), "<tools>"), (sys.executable, "python3"), (str(Path.home()), "~")):
+        if value and value not in ("MODEL_DIR",):
+            pairs.append((str(value), label))
+            try:
+                resolved = str(Path(value).resolve())
+                if resolved != str(value):
+                    pairs.append((resolved, label))
+            except OSError:
+                pass
+    pairs.sort(key=lambda kv: len(kv[0]), reverse=True)
+
+    def redact(obj: Any) -> Any:
+        if isinstance(obj, str):
+            for raw, label in pairs:
+                if raw and raw in obj:
+                    obj = obj.replace(raw, label)
+            return obj
+        if isinstance(obj, list):
+            return [redact(v) for v in obj]
+        if isinstance(obj, dict):
+            return {k: redact(v) for k, v in obj.items()}
+        return obj
+
+    return redact
+
+
 def sha256_if_exists(path: Path) -> Optional[str]:
     if not path.is_file():
         return None
@@ -146,10 +196,10 @@ def collect_provenance(args: argparse.Namespace, gpu: Dict[str, Any], tier: Dict
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "platform": platform.platform(),
         "python": platform.python_version(),
-        "bin": args.bin,
-        "model": args.model,
-        "dflash": args.dflash or None,
-        "lora": args.lora or None,
+        "bin": Path(args.bin).name,
+        "model": Path(args.model).name,
+        "dflash": Path(args.dflash).name if args.dflash else None,
+        "lora": Path(args.lora).name if args.lora else None,
         "suite": args.suite,
         "gpu": gpu,
         "tier": tier,
@@ -209,12 +259,13 @@ def build_plan(args: argparse.Namespace, tier: Dict[str, Any], out_dir: Path) ->
     ]
 
     # Track 3: Separate 2-turn code-edit track (EXTENSA_SUFFIX_CACHE=1) — never mixed into Track 2.
+    # Two requests in ONE persistent `extensa serve` session: turn 2 carries turn 1's answer, so the
+    # receipt records real second-turn cache reuse and timing.
     t3_cmd = [
-        args.bin, "generate", args.model, *dflash_args, *lora_args,
-        "--prompt-file", str(out_dir / "two_turn_edit_prompt.txt"),
-        "--kv-mode", kv_mode, "--ctx", str(ctx),
-        "--effort", "off", "--temp", "0.0", "--max-tokens", "256", "--seed", "42",
-        "--prefix-cache-disk-mib", "0", *extra,
+        args.bin, "serve", args.model, *dflash_args, *lora_args,
+        "--host", "127.0.0.1", "--port", "{port}",
+        "--kv-mode", kv_mode, "--ctx", str(min(ctx, 32_768)),
+        "--temp", "0.0", "--prefix-cache-disk-mib", "0", *extra,
     ]
 
     # Track 4: Greedy coding (T=0.0, paired ABBA via bench_ab.py, EXTENSA_SUFFIX_CACHE=0, disk prefix cache 0).
@@ -264,6 +315,16 @@ def build_plan(args: argparse.Namespace, tier: Dict[str, Any], out_dir: Path) ->
         sys.executable, str(SCRIPT_DIR / "eval_kld.py"),
         str(out_dir / "kld_gold.f32"), str(out_dir / "kld_decode.f32"), "--limit", "0.025",
     ]
+    # Deployed KV mode (auto: INT4 on 8 GB hybrid) measured separately against the same BF16/INT8 gold.
+    t6_dep = [
+        args.bin, "dump-logits", args.model, *lora_args,
+        "--prompt-file", str(DEFAULT_KLD_CORPUS), "--kv-mode", kv_mode,
+        "--out", str(out_dir / "kld_deployed.f32"),
+    ]
+    t6_eval_dep = [
+        sys.executable, str(SCRIPT_DIR / "eval_kld.py"),
+        str(out_dir / "kld_gold.f32"), str(out_dir / "kld_deployed.f32"), "--limit", "0.025",
+    ]
     t6_pf_a = [
         args.bin, "dump-logits", args.model, *lora_args,
         "--prompt-file", str(DEFAULT_KLD_CORPUS), "--kv-mode", "int8",
@@ -311,7 +372,8 @@ def build_plan(args: argparse.Namespace, tier: Dict[str, Any], out_dir: Path) ->
             "env": {"EXTENSA_SUFFIX_CACHE": "1"},
             "suffix_cache": True,
             "spec_relaxed": False,
-            "note": "Reported strictly separately from Track 2 fresh coding.",
+            "note": "Two chat requests in one persistent serve session; reported strictly separately from Track 2.",
+            "turns": list(TWO_TURN_EDIT_PROMPTS),
             "command": t3_cmd,
         },
         {
@@ -349,6 +411,8 @@ def build_plan(args: argparse.Namespace, tier: Dict[str, Any], out_dir: Path) ->
                 "gold": t6_gold,
                 "decode": t6_dec,
                 "eval_decode": t6_eval_dec,
+                "deployed_kv": t6_dep,
+                "eval_deployed_kv": t6_eval_dep,
                 "prefill_1": t6_pf_a if tier["all_vram_mode"] else None,
                 "prefill_2": t6_pf_b if tier["all_vram_mode"] else None,
                 "eval_prefill_repeatability": t6_eval_pf_rep if tier["all_vram_mode"] else None,
@@ -364,6 +428,77 @@ def _run_extensa(cmd: List[str], env_overrides: Dict[str, str]) -> subprocess.Co
     return subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
 
 
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sk:
+        sk.bind(("127.0.0.1", 0))
+        return int(sk.getsockname()[1])
+
+
+def _post_chat(url: str, messages: List[Dict[str, str]], timeout_s: int = 600) -> Tuple[Dict[str, Any], float]:
+    body = json.dumps({"model": "extensa", "messages": messages, "temperature": 0.0, "max_tokens": 256,
+                       "reasoning_effort": "off", "stream": False}).encode("utf-8")
+    req = urllib.request.Request(url + "/v1/chat/completions", data=body,
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    t0 = time.monotonic()
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    return payload, time.monotonic() - t0
+
+
+def run_two_turn_session(item: Dict[str, Any], load_timeout_s: int = 900) -> Dict[str, Any]:
+    """Start one `extensa serve`, send turn 1, feed its answer into turn 2, record reuse and timing."""
+    port = _free_port()
+    cmd = [c.replace("{port}", str(port)) for c in item["command"]]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("EXTENSA_")}
+    env.update(item["env"])
+    url = f"http://127.0.0.1:{port}"
+    log = tempfile.TemporaryFile(mode="w+")
+    proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.monotonic() + load_timeout_s
+        while True:
+            if proc.poll() is not None:
+                raise RuntimeError(f"serve exited early with code {proc.returncode}")
+            try:
+                with urllib.request.urlopen(url + "/health", timeout=2):
+                    break
+            except (urllib.error.URLError, OSError):
+                if time.monotonic() > deadline:
+                    raise RuntimeError("serve did not become healthy in time")
+                time.sleep(1.0)
+        turns = item["turns"]
+        messages: List[Dict[str, str]] = [{"role": "user", "content": turns[0]}]
+        r1, t1 = _post_chat(url, messages)
+        answer = str(((r1.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+        if not answer.strip():
+            raise RuntimeError("turn 1 returned an empty answer")
+        messages += [{"role": "assistant", "content": answer}, {"role": "user", "content": turns[1]}]
+        r2, t2 = _post_chat(url, messages)
+        u1, u2 = r1.get("usage") or {}, r2.get("usage") or {}
+        p2 = int(u2.get("prompt_tokens") or 0)
+        c2 = int((u2.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+        log.seek(0)
+        runtime = parse_runtime_residency(log.read())
+        return {
+            "status": "ok",
+            "turn1_s": round(t1, 3), "turn2_s": round(t2, 3),
+            "turn1_prompt_tokens": int(u1.get("prompt_tokens") or 0),
+            "turn1_completion_tokens": int(u1.get("completion_tokens") or 0),
+            "turn2_prompt_tokens": p2,
+            "turn2_cached_tokens": c2,
+            "turn2_cache_reuse": round(c2 / p2, 4) if p2 else 0.0,
+            "turn2_completion_tokens": int(u2.get("completion_tokens") or 0),
+            "runtime": runtime,
+        }
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        log.close()
+
+
 def execute_tracks(args: argparse.Namespace, plan: List[Dict[str, Any]], tier: Dict[str, Any], out_dir: Path) -> List[Dict[str, Any]]:
     """Run all 6 tracks live and collect structured metrics."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -374,15 +509,23 @@ def execute_tracks(args: argparse.Namespace, plan: List[Dict[str, Any]], tier: D
     (out_dir / "two_turn_edit_prompt.txt").write_text("\n\n".join(TWO_TURN_EDIT_PROMPTS), encoding="utf-8")
 
     results: List[Dict[str, Any]] = []
+    runtime: Optional[Dict[str, Any]] = None
     for item in plan:
         tid = item["id"]
-        if tid in ("plain_b1_decode", "two_turn_code_edit_warm_suffix"):
+        if tid == "plain_b1_decode":
             proc = _run_extensa(item["command"], item["env"])
             metrics = bench_ab.parse_extensa_output(proc.stderr, label=tid)
+            runtime = parse_runtime_residency(proc.stderr)
             results.append({"id": tid, "track": item["track"], "status": "ok" if proc.returncode == 0 else "fail",
                             "returncode": proc.returncode, "decode_tok_s": metrics.decode_tok_s,
                             "prefill_tok_s": metrics.prefill_tok_s, "al_tok_per_round": metrics.al_tok_per_round,
-                            "suffix_cache": item["suffix_cache"]})
+                            "suffix_cache": item["suffix_cache"], "runtime": runtime})
+        elif tid == "two_turn_code_edit_warm_suffix":
+            try:
+                sess = run_two_turn_session(item)
+            except (RuntimeError, OSError, ValueError, urllib.error.URLError) as exc:
+                sess = {"status": "fail", "error": type(exc).__name__ + ": " + str(exc)[:200]}
+            results.append({"id": tid, "track": item["track"], "suffix_cache": True, **sess})
         elif tid == "fresh_sampled_coding":
             flags = bench_suite.resolve_manifest_flags(
                 shlex.join([*(["--dflash", args.dflash] if args.dflash else []),
@@ -437,12 +580,28 @@ def execute_tracks(args: argparse.Namespace, plan: List[Dict[str, Any]], tier: D
             kld_out: Optional[Dict[str, Any]] = None
             rep_out: Optional[Dict[str, Any]] = None
             ok = p_gold.returncode == 0 and p_dec.returncode == 0
+            dep_out: Optional[Dict[str, Any]] = None
+            # Repeatability follows the residency the engine actually chose (Track 1), not VRAM capacity.
+            rep_required = bool(runtime["all_vram"]) if runtime else bool(item.get("prefill_repeatability_required"))
             if ok:
                 p_ev = subprocess.run(cmds["eval_decode"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 ok = ok and p_ev.returncode == 0
                 if p_ev.stdout.strip():
                     kld_out = json.loads(p_ev.stdout)
-                if item.get("prefill_repeatability_required"):
+                p_dep = _run_extensa(cmds["deployed_kv"], item["env_candidate"])
+                dep_runtime = parse_runtime_residency(p_dep.stderr)
+                if p_dep.returncode == 0:
+                    p_dev = subprocess.run(cmds["eval_deployed_kv"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           text=True)
+                    dep_out = json.loads(p_dev.stdout) if p_dev.stdout.strip() else {}
+                    dep_out["within_limit"] = p_dev.returncode == 0
+                else:
+                    dep_out = {"status": "fail", "returncode": p_dep.returncode}
+                dep_out["runtime"] = dep_runtime
+                if rep_required and not cmds.get("prefill_1"):
+                    ok = False
+                    rep_out = {"status": "fail", "reason": "runtime is all-VRAM but no repeatability commands were planned"}
+                elif rep_required:
                     p_pf1 = _run_extensa(cmds["prefill_1"], item["env_candidate"])
                     p_pf2 = _run_extensa(cmds["prefill_2"], item["env_candidate"])
                     if p_pf1.returncode == 0 and p_pf2.returncode == 0:
@@ -464,7 +623,8 @@ def execute_tracks(args: argparse.Namespace, plan: List[Dict[str, Any]], tier: D
                 lora_rc = p_lg.returncode
                 ok = ok and lora_rc == 0
             results.append({"id": tid, "track": item["track"], "status": "ok" if ok else "fail",
-                            "decode_kld": kld_out, "prefill_repeatability": rep_out, "lora_gate_rc": lora_rc})
+                            "gold_kv": "int8", "decode_kld": kld_out, "deployed_kv_kld": dep_out,
+                            "prefill_repeatability": rep_out, "lora_gate_rc": lora_rc})
     return results
 
 
@@ -477,6 +637,9 @@ def render_markdown(receipt: Dict[str, Any]) -> str:
         "",
         f"- **GPU:** {gpu.get('name')} (`compute {gpu.get('compute_cap')}`, `{gpu.get('vram_mib')} MiB` VRAM, driver `{gpu.get('driver_version')}`)",
         f"- **Tier:** `{tier['tier']}` (`all_vram_mode={tier['all_vram_mode']}`, `--kv-mode {tier['kv_mode']}`, expected `{tier['expected_kv_mode']}`, `--ctx {tier['ctx']}`)",
+        f"- **Receipt status:** `{receipt.get('status', 'plan')}`"
+        + (f" (skipped: {', '.join(receipt.get('incomplete_tracks') or [])})" if receipt.get("incomplete_tracks") else "")
+        + (" · **release proof**" if receipt.get("release_proof") else ""),
         f"- **Suite:** `{prov['suite']}` · **Lossless:** `--spec-relaxed` strictly OFF",
         f"- **Suffix cache isolation:** Track 2 fresh coding `EXTENSA_SUFFIX_CACHE=0` · Track 3 2-turn edit `EXTENSA_SUFFIX_CACHE=1` (separate)",
         "",
@@ -509,10 +672,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--out", type=Path, default=Path("verify-v1-receipt"), help="Output stem for .json and .md")
     ap.add_argument("--dry-run", "--plan-only", dest="dry_run", action="store_true",
                     help="Emit execution plan and tiering without running inference")
+    ap.add_argument("--allow-incomplete", action="store_true",
+                    help="Exit 0 even when a track was skipped (receipt is still marked incomplete)")
     args = ap.parse_args(argv)
 
     if args.abba_pairs < 1:
         ap.error("--abba-pairs must be >= 1")
+    if args.mock_vram_mib is not None and not args.dry_run:
+        ap.error("--mock-vram-mib is only allowed with --dry-run (live receipts must use detected hardware)")
     gpu = detect_gpu_info(args.mock_vram_mib)
     tier = classify_gpu_tier(int(gpu.get("vram_mib") or 0))
     out_dir = args.out.parent / f".{args.out.name}-work"
@@ -540,13 +707,41 @@ def main(argv: Optional[List[str]] = None) -> int:
             if tmp_created and not any(r.get("status") == "fail" for r in receipt["results"]):
                 shutil.rmtree(run_dir, ignore_errors=True)
 
+    failed = any(r.get("status") == "fail" for r in receipt["results"])
+    skipped = [r["id"] for r in receipt["results"] if r.get("status") == "skipped"]
+    if args.dry_run:
+        receipt["status"] = "plan"
+    else:
+        receipt["status"] = "failed" if failed else ("incomplete" if skipped else "complete")
+        receipt["incomplete_tracks"] = skipped
+        # Release proof requires every advertised track to run and pass.
+        receipt["release_proof"] = (not failed) and (not skipped) and len(receipt["results"]) == len(plan)
+        if runtime_mismatch(receipt):
+            receipt["tier_runtime_mismatch"] = runtime_mismatch(receipt)
+
+    receipt = make_redactor(args, out_dir)(receipt)
     md = render_markdown(receipt)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.with_suffix(".json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     args.out.with_suffix(".md").write_text(md, encoding="utf-8")
     print(md, end="")
-    failed = any(r.get("status") == "fail" for r in receipt["results"])
-    return 1 if failed else 0
+    if failed:
+        return 1
+    if skipped and not args.allow_incomplete:
+        print(f"INCOMPLETE: skipped tracks {skipped}; not a release proof", file=sys.stderr)
+        return 3
+    return 0
+
+
+def runtime_mismatch(receipt: Dict[str, Any]) -> Optional[str]:
+    tier = receipt["provenance"]["tier"]
+    for r in receipt.get("results", []):
+        rt = r.get("runtime")
+        if r.get("id") == "plain_b1_decode" and rt:
+            if bool(rt["all_vram"]) != bool(tier["all_vram_mode"]) or rt["kv_mode"] != tier["expected_kv_mode"]:
+                return (f"runtime all_vram={rt['all_vram']} kv={rt['kv_mode']} vs tier "
+                        f"all_vram={tier['all_vram_mode']} kv={tier['expected_kv_mode']}")
+    return None
 
 
 if __name__ == "__main__":
