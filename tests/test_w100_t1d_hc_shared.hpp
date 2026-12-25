@@ -167,6 +167,27 @@ inline void test_w100_t1d_hc_shared_5090_cpu() {
             EXTENSA_ASSERT(p5090_bn.partial_bytes <= 32768u);
         }
 
+        // EXTENSA_LB_BATCH_RETILE=0: B>1 keeps the pre-retile split8 shape (128 + 4 down, 128 up full tiles);
+        // B=1 and the shared-expert B=1 wide grid are unchanged.
+        for (uint32_t b = 2u; b <= 16u; ++b) {
+            const auto p = plan_hc_read_q6_fp8_grid(true, b, true, true, true, false);
+            EXTENSA_ASSERT(p.split_k == 8u && p.down_q6_ctas == 128u && p.down_grid == 132u);
+            EXTENSA_ASSERT(!p.down_uses_b1_warp && !p.down_half_tile);
+            EXTENSA_ASSERT(p.up_grid == 128u && p.up_dims_per_cta == 16u && !p.up_half_tile && !p.up_uses_b1_mix);
+            EXTENSA_ASSERT(!plan_shared_mxfp8_grid(true, b, 512u, 2048u, false).use_wide);
+        }
+        {
+            const auto p = plan_hc_read_q6_fp8_grid(true, 1u, true, true, true, false);
+            EXTENSA_ASSERT(p.down_grid == 516u && p.up_grid == 512u && p.up_uses_b1_mix);
+            const auto pn = plan_hc_read_q6_fp8_grid(true, 1u, true, true, false, false);
+            EXTENSA_ASSERT(pn.up_grid == 256u && pn.up_half_tile);  // no PDL v2: same as the default plan
+            EXTENSA_ASSERT(plan_shared_mxfp8_grid(true, 1u, 512u, 2048u, false).use_wide);
+            for (uint32_t b = 1u; b <= 8u; ++b) {
+                const auto q = plan_hc_read_q6_fp8_grid(false, b, true, true, true, false);
+                EXTENSA_ASSERT(q.down_grid == 68u && q.up_grid == 64u);  // RTX 5060 ignores the knob
+            }
+        }
+
         // RTX 5060 (<128 SMs) HC B=1..8: exact legacy SplitK=4 (68 down CTAs, 64 up CTAs), zero regression.
         for (uint32_t b = 1u; b <= 8u; ++b) {
             const auto p5060 = plan_hc_read_q6_fp8_grid(false, b, true, true, true);

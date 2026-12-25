@@ -3081,7 +3081,8 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
                 if (!launch("f32_to_f16_vec", f32_to_f16_vec_pdl_kernel<PDL>, dim3((total_x + 1023u) / 1024u), dim3(256u),
                             x_dev, x_f16_dev, total_x)) return false;
             }
-            const auto splan = detail::plan_shared_mxfp8_grid(large_bw, batch, gate_w.rows, down_w.rows);
+            const auto splan = detail::plan_shared_mxfp8_grid(large_bw, batch, gate_w.rows, down_w.rows,
+                                                             lb_batch_retile_enabled());
             if (splan.use_wide) {
                 auto launch_wide = [&](auto max_b_tag) -> bool {
                     constexpr uint32_t MaxB = decltype(max_b_tag)::value;

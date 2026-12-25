@@ -21,18 +21,25 @@ inline constexpr HcReadGridPlan plan_hc_read_q6_fp8_grid(bool large_blackwell,
                                                          uint32_t batch,
                                                          bool packed_q6_fp8,
                                                          bool has_inject,
-                                                         bool use_pdl_v2) {
+                                                         bool use_pdl_v2,
+                                                         bool batch_retile = true) {
     HcReadGridPlan p{};
     const bool split8 = large_blackwell && packed_q6_fp8;
+    // batch_retile=false keeps B=2..8 on the pre-retile split8 shape (128 full-tile CTAs for hc.down and hc.up).
+    const bool half_tile_batch = split8 && (batch == 1u || batch_retile);
     p.split_k = split8 ? 8u : 4u;
     if (split8 && batch == 1u) {
         p.down_q6_ctas = 512u;
         p.down_uses_b1_warp = true;
         p.down_half_tile = false;
-    } else if (split8) {
+    } else if (half_tile_batch) {
         p.down_q6_ctas = 256u;
         p.down_uses_b1_warp = false;
         p.down_half_tile = true;
+    } else if (split8) {
+        p.down_q6_ctas = 128u;
+        p.down_uses_b1_warp = false;
+        p.down_half_tile = false;
     } else {
         p.down_q6_ctas = 64u;
         p.down_uses_b1_warp = false;
@@ -44,7 +51,7 @@ inline constexpr HcReadGridPlan plan_hc_read_q6_fp8_grid(bool large_blackwell,
         p.up_dims_per_cta = 4u;
         p.up_uses_b1_mix = true;
         p.up_half_tile = false;
-    } else if (split8) {
+    } else if (half_tile_batch) {
         p.up_grid = 256u;
         p.up_dims_per_cta = 8u;
         p.up_uses_b1_mix = false;
@@ -78,9 +85,10 @@ struct SharedMxFp8GridPlan {
 inline constexpr SharedMxFp8GridPlan plan_shared_mxfp8_grid(bool large_blackwell,
                                                             uint32_t batch,
                                                             uint32_t inter_size,
-                                                            uint32_t hidden_size) {
+                                                            uint32_t hidden_size,
+                                                            bool batch_retile = true) {
     SharedMxFp8GridPlan p{};
-    p.use_wide = large_blackwell && (batch <= 8u);
+    p.use_wide = large_blackwell && (batch == 1u || (batch_retile && batch <= 8u));
     if (p.use_wide) {
         p.gu_blocks = inter_size;
         p.gu_block_threads = 128u;

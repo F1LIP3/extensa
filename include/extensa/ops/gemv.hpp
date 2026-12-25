@@ -164,6 +164,8 @@ bool screened_lmhead_enabled();
 // Prime the per-device grid hint at model load. Unprimed devices use the small grids.
 void cache_decode_grid_hint();
 bool large_blackwell_decode();
+// EXTENSA_LB_BATCH_RETILE (default off): large-Blackwell B=2..8 HalfTile hc and wide shared-MXFP8 grids.
+bool lb_batch_retile_enabled();
 bool moe_stream8_enabled();
 bool fused_moe_epilogue_enabled();
 void set_fused_moe_epilogue_override(int mode);

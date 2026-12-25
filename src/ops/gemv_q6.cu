@@ -2854,6 +2854,16 @@ void pdl_early_trigger_set_override(int mode) {
     g_pdl_early_trigger_override.store(mode, std::memory_order_relaxed);
 }
 
+bool lb_batch_retile_enabled() {
+    // EXTENSA_LB_BATCH_RETILE (default off): B=2..8 HalfTile hc.down/hc.up and wide shared-MXFP8 grids on large Blackwell.
+    static const bool on = [] {
+        const char* v = std::getenv("EXTENSA_LB_BATCH_RETILE");
+        // Off by default: on the RTX 5090 the B=2..8 retile slows DFlash2 verify rounds by ~0.2 ms.
+        return v && v[0] != '\0' ? std::atoi(v) != 0 : false;
+    }();
+    return on;
+}
+
 bool q6_b1_vec_enabled() {
     static const int env_val = [] {
         const char* env_v = std::getenv("EXTENSA_Q6_B1_VEC");
@@ -2909,7 +2919,8 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     const bool packed_q6_fp8 = !down.is_nvfp4() && !up.is_nvfp4() && !up.is_q6_256();
     const bool split8 = large_bw && packed_q6_fp8;
     const bool has_inject = (block_inject_bf16 != nullptr && inject_out_dev != nullptr);
-    const auto plan = detail::plan_hc_read_q6_fp8_grid(large_bw, batch, packed_q6_fp8, has_inject, use_pdl_v2);
+    const auto plan = detail::plan_hc_read_q6_fp8_grid(large_bw, batch, packed_q6_fp8, has_inject, use_pdl_v2,
+                                                       lb_batch_retile_enabled());
     if (down.is_nvfp4()) {
         if (!detail::launch_hc_down_splitk_nvfp4(
                 down.as_nvfp4(), xn_dev, partial_dev, batch, cs, err, block_inject_bf16, inject_out_dev, use_pdl_v2)) {
@@ -2939,6 +2950,7 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
         // Hybrid / small Blackwell (e.g. RTX 5060): SplitK=4, HalfTile=false (64 + 4 = 68 CTAs).
         if (use_pdl_v2) {
             const auto kernel = plan.down_half_tile ? hc_down_splitk_q6_tc_kernel<true, true, 8u, true>
+                              : split8              ? hc_down_splitk_q6_tc_kernel<false, true, 8u, false>
                                                     : hc_down_splitk_q6_tc_kernel<false, true, 4u, false>;
             if (!::extensa::pdl_launch("hc_down_splitk_q6", err, kernel,
                                        dim3(plan.down_grid), dim3(128u), 0, cs,
@@ -2950,6 +2962,7 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
             }
         } else {
             const auto kernel = plan.down_half_tile ? hc_down_splitk_q6_tc_kernel<true, false, 8u, true>
+                              : split8              ? hc_down_splitk_q6_tc_kernel<false, false, 8u, false>
                                                     : hc_down_splitk_q6_tc_kernel<false, false, 4u, false>;
             kernel<<<plan.down_grid, 128u, 0, cs>>>(
                 down.blocks, down.row_scales, xn_dev, partial_dev, batch, block_inject_bf16, inject_out_dev,
@@ -2977,11 +2990,13 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                                      up.data, up.row_scales, static_cast<const float*>(partial_dev),
                                      static_cast<const float*>(xn_dev), mixed_dev, mixed_f16_dev);
     }
-    // Large Blackwell B=2..8 (split8): one 8-dim HalfTile per CTA (256 CTAs over 170 SMs) + evict_first.
+    // Large Blackwell B=2..8 (split8): one 8-dim HalfTile per CTA (256 CTAs over 170 SMs) + evict_first, or with
+    // EXTENSA_LB_BATCH_RETILE=0 one 16-dim SplitK=8 tile per CTA (128 CTAs, the pre-retile shape).
     // Large Blackwell non-split8: one 16-dim tile per CTA (128 CTAs). Small/hybrid GPUs: 2 x 16-dim tiles (64 CTAs).
     const uint32_t early_trig = pdl_early_trigger_enabled() ? 1u : 0u;
     if (use_pdl_v2) {
         const auto kernel = plan.up_half_tile ? hc_up_silu_mix_fp8_tc_kernel<true, true, true, 8u, true>
+                          : split8            ? hc_up_silu_mix_fp8_tc_kernel<false, true, true, 8u, false>
                           : large_bw          ? hc_up_silu_mix_fp8_tc_kernel<false, true, true, 4u, false>
                                               : hc_up_silu_mix_fp8_tc_kernel<false, true, false, 4u, false>;
         return ::extensa::pdl_launch("hc_up_silu_mix_fp8", err, kernel, dim3(plan.up_grid), dim3(128u), 0, cs,
@@ -2989,6 +3004,7 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                                      early_trig);
     }
     const auto kernel = plan.up_half_tile ? hc_up_silu_mix_fp8_tc_kernel<true, false, true, 8u, true>
+                      : split8            ? hc_up_silu_mix_fp8_tc_kernel<false, false, true, 8u, false>
                       : large_bw          ? hc_up_silu_mix_fp8_tc_kernel<false, false, true, 4u, false>
                                           : hc_up_silu_mix_fp8_tc_kernel<false, false, false, 4u, false>;
     kernel<<<plan.up_grid, 128u, 0, cs>>>(
