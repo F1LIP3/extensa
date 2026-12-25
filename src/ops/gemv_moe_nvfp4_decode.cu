@@ -7,6 +7,7 @@
 #include "gemv_moe_nvfp4_internal.cuh"
 
 #include <atomic>
+#include <cstdio>
 
 namespace extensa::ops {
 using namespace detail;
@@ -175,7 +176,7 @@ __global__ void nvfp4_down_reduce_kernel(const uint8_t* const* __restrict__ slot
 
 template <bool StreamHints>
 __device__ __forceinline__ uint4 stream8_ld_w_v4(const void* p, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(CUDART_VERSION) && CUDART_VERSION >= 13040
+#if EXTENSA_L2_HINTS
     if constexpr (StreamHints) {
         uint4 v;
         asm volatile("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
@@ -2229,6 +2230,7 @@ bool nvfp4_experts_topk(const uint8_t* const* slot_ptrs_dev,
 
 namespace {
 std::atomic<int> g_moe_stream8_override{-1};
+std::atomic<int> g_moe_l2_hints_override{-1};
 
 // Wave 5A P6: EXTENSA_PDL_EARLY_TRIGGER (default 1) moves nvfp4_grouped_gate_up_stream8's
 // pdl_trigger() from after the SwiGLU global stores to immediately before the SwiGLU store
@@ -2256,6 +2258,44 @@ bool moe_stream8_enabled() {
         return env && env[0] != '\0' ? int(std::atoi(env) != 0) : -1;
     }();
     return env_mode >= 0 ? env_mode != 0 : is_ada_or_newer_gpu_cached();
+}
+
+bool moe_l2_hints_compiled_support() {
+    return l2::compiled_support();
+}
+
+void set_moe_l2_hints_override(int mode) {
+    g_moe_l2_hints_override.store(mode, std::memory_order_relaxed);
+}
+
+int moe_l2_hints_get_override() {
+    return g_moe_l2_hints_override.load(std::memory_order_relaxed);
+}
+
+bool moe_l2_hints_enabled() {
+    static const int env_val = [] {
+        const char* env = std::getenv("EXTENSA_MOE_L2_HINTS");
+        return (env && env[0] != '\0') ? std::atoi(env) : 0;
+    }();
+    const int ov = g_moe_l2_hints_override.load(std::memory_order_relaxed);
+    const bool requested = (ov >= 0) ? (ov != 0) : (env_val > 0);
+    if (requested && !l2::compiled_support()) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr,
+                         "[extensa] EXTENSA_MOE_L2_HINTS requested, but binary was compiled with "
+                         "CUDART_VERSION=%d (< 13040 / CUDA 13.4+ required for safe Blackwell L2::cache_hint); "
+                         "running as a safe no-op with StreamHints=false.\n",
+#ifdef CUDART_VERSION
+                         static_cast<int>(CUDART_VERSION)
+#else
+                         0
+#endif
+            );
+        }
+        return false;
+    }
+    return moe_l2_hints_dispatch_active(large_blackwell_decode(), l2::compiled_support(), env_val, ov);
 }
 
 bool moe_router_top8_fast(const float* logits_dev,
@@ -2311,13 +2351,15 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                     const bool down_r8 = false;
                     const dim3 grid_d_s8(down_r8 ? (hidden_size + 7u) / 8u : (hidden_size + 15u) / 16u);
                     const bool use_pdl_v2 = pdl_v2_enabled();
-                    auto launch_down = [&](auto pdl_tag) -> bool {
+                    const bool use_l2_hints = moe_l2_hints_enabled();
+                    auto launch_down = [&](auto pdl_tag, auto hints_tag) -> bool {
                         constexpr bool PDL = decltype(pdl_tag)::value;
+                        constexpr bool HINTS = decltype(hints_tag)::value;
                         constexpr uint32_t DownPar = 4u;
                         constexpr uint32_t kDownThr = 4u * DownPar * 32u;
                         if (down_r8) {
-                            const auto kernel = zero_out ? nvfp4_grouped_down_stream8_r8_kernel<true, false, PDL, Sc6>
-                                                         : nvfp4_grouped_down_stream8_r8_kernel<false, false, PDL, Sc6>;
+                            const auto kernel = zero_out ? nvfp4_grouped_down_stream8_r8_kernel<true, HINTS, PDL, Sc6>
+                                                         : nvfp4_grouped_down_stream8_r8_kernel<false, HINTS, PDL, Sc6>;
                             if constexpr (PDL) {
                                 return ::extensa::pdl_launch("nvfp4_grouped_down_stream8_r8", err, kernel,
                                                              grid_d_s8, dim3(kDownThr), 0, cs,
@@ -2340,14 +2382,14 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                         if constexpr (PDL) {
                             if (zero_out) {
                                 return ::extensa::pdl_launch("nvfp4_grouped_down_stream8", err,
-                                                             nvfp4_grouped_down_stream8_kernel<true, DownPar, false, true, Sc6>,
+                                                             nvfp4_grouped_down_stream8_kernel<true, DownPar, HINTS, true, Sc6>,
                                                              grid_d_s8, dim3(kDownThr), 0, cs,
                                                              unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
                                                              inter_f16, out_dev, batch, hidden_size, inter_size,
                                                              down_data_off, down_scale_off, meta_off, num_unique_dev);
                             } else {
                                 return ::extensa::pdl_launch("nvfp4_grouped_down_stream8", err,
-                                                             nvfp4_grouped_down_stream8_kernel<false, DownPar, false, true, Sc6>,
+                                                             nvfp4_grouped_down_stream8_kernel<false, DownPar, HINTS, true, Sc6>,
                                                              grid_d_s8, dim3(kDownThr), 0, cs,
                                                              unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
                                                              inter_f16, out_dev, batch, hidden_size, inter_size,
@@ -2355,12 +2397,12 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                             }
                         } else {
                             if (zero_out) {
-                                nvfp4_grouped_down_stream8_kernel<true, DownPar, false, false, Sc6><<<grid_d_s8, kDownThr, 0, cs>>>(
+                                nvfp4_grouped_down_stream8_kernel<true, DownPar, HINTS, false, Sc6><<<grid_d_s8, kDownThr, 0, cs>>>(
                                     unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
                                     inter_f16, out_dev, batch, hidden_size, inter_size,
                                     down_data_off, down_scale_off, meta_off, num_unique_dev);
                             } else {
-                                nvfp4_grouped_down_stream8_kernel<false, DownPar, false, false, Sc6><<<grid_d_s8, kDownThr, 0, cs>>>(
+                                nvfp4_grouped_down_stream8_kernel<false, DownPar, HINTS, false, Sc6><<<grid_d_s8, kDownThr, 0, cs>>>(
                                     unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
                                     inter_f16, out_dev, batch, hidden_size, inter_size,
                                     down_data_off, down_scale_off, meta_off, num_unique_dev);
@@ -2373,14 +2415,15 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                             return true;
                         }
                     };
-                    auto launch_s8 = [&](auto pdl_tag) -> bool {
+                    auto launch_s8 = [&](auto pdl_tag, auto hints_tag) -> bool {
                         constexpr bool PDL = decltype(pdl_tag)::value;
+                        constexpr bool HINTS = decltype(hints_tag)::value;
                         // Wave 5A P6: early-trigger gate (EXTENSA_PDL_EARLY_TRIGGER, default 1).
                         const bool early_trig = pdl_early_trigger_enabled();
                         if constexpr (PDL) {
                             if (has_softcap) {
                                 if (!::extensa::pdl_launch("nvfp4_grouped_gate_up_stream8", err,
-                                                           nvfp4_grouped_gate_up_stream8_kernel<true, false, true, Sc6>,
+                                                           nvfp4_grouped_gate_up_stream8_kernel<true, HINTS, true, Sc6>,
                                                            grid_gu_s8, dim3(128u), 0, cs,
                                                            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                                            x_f16_dev, inter_f16, hidden_size, inter_size,
@@ -2388,7 +2431,7 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                                                            num_unique_dev, gate_softcap, up_softcap, early_trig)) return false;
                             } else {
                                 if (!::extensa::pdl_launch("nvfp4_grouped_gate_up_stream8", err,
-                                                           nvfp4_grouped_gate_up_stream8_kernel<false, false, true, Sc6>,
+                                                           nvfp4_grouped_gate_up_stream8_kernel<false, HINTS, true, Sc6>,
                                                            grid_gu_s8, dim3(128u), 0, cs,
                                                            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                                            x_f16_dev, inter_f16, hidden_size, inter_size,
@@ -2397,13 +2440,13 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                             }
                         } else {
                             if (has_softcap) {
-                                nvfp4_grouped_gate_up_stream8_kernel<true, false, false, Sc6><<<grid_gu_s8, 128u, 0, cs>>>(
+                                nvfp4_grouped_gate_up_stream8_kernel<true, HINTS, false, Sc6><<<grid_gu_s8, 128u, 0, cs>>>(
                                     unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                     x_f16_dev, inter_f16, hidden_size, inter_size,
                                     gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev,
                                     gate_softcap, up_softcap, early_trig);
                             } else {
-                                nvfp4_grouped_gate_up_stream8_kernel<false, false, false, Sc6><<<grid_gu_s8, 128u, 0, cs>>>(
+                                nvfp4_grouped_gate_up_stream8_kernel<false, HINTS, false, Sc6><<<grid_gu_s8, 128u, 0, cs>>>(
                                     unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                     x_f16_dev, inter_f16, hidden_size, inter_size,
                                     gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev,
@@ -2415,10 +2458,14 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                                 return false;
                             }
                         }
-                        return launch_down(pdl_tag);
+                        return launch_down(pdl_tag, hints_tag);
                     };
-                    if (use_pdl_v2) return launch_s8(std::true_type{});
-                    return launch_s8(std::false_type{});
+                    if (use_l2_hints) {
+                        return use_pdl_v2 ? launch_s8(std::true_type{}, std::true_type{})
+                                          : launch_s8(std::false_type{}, std::true_type{});
+                    }
+                    return use_pdl_v2 ? launch_s8(std::true_type{}, std::false_type{})
+                                      : launch_s8(std::false_type{}, std::false_type{});
 }
 
 template <bool Sc6>

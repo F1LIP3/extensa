@@ -123,8 +123,19 @@ bool gemv_q6_lmhead_argmax_batch(const Q6Matrix& w,
                                  std::string& err);
 
 // Persistent fused Q6_32 lm_head + exact top-K (1 <= batch <= 8, 1 <= top_k <= 64).
-// Full-grid workspace: 104 CTAs, or on large Blackwell 336 for K <= 32 and batch*K <= 256,
-// 240 otherwise. Small vocabularies launch at most ceil(rows / 16) CTAs.
+// Full-grid workspace: 104 CTAs on small/8 GB GPUs (<= 448 KiB <= 1 MiB), or 340 CTAs on large Blackwell
+// (exact 2 waves on 170-SM RTX 5090; <= 1.36 MiB). Small vocabularies launch at most ceil(rows / 16) CTAs.
+constexpr uint32_t lmhead_topk_ctas_for_tier(bool large_blackwell, uint32_t /*batch*/, uint32_t /*top_k*/) {
+    return large_blackwell ? 340u : 104u;
+}
+constexpr uint64_t lmhead_topk_scratch_bytes_for_tier(bool large_blackwell,
+                                                      uint32_t cols,
+                                                      uint32_t batch,
+                                                      uint32_t top_k) {
+    const uint64_t x_bytes = (static_cast<uint64_t>(batch) * cols * sizeof(uint16_t) + 255ull) & ~255ull;
+    return x_bytes +
+           sizeof(uint64_t) * lmhead_topk_ctas_for_tier(large_blackwell, batch, top_k) * batch * top_k;
+}
 uint64_t gemv_q6_lmhead_topk_scratch_bytes(uint32_t cols, uint32_t batch, uint32_t top_k);
 bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
                                const float* x_dev,
@@ -154,6 +165,33 @@ bool screened_lmhead_enabled();
 void cache_decode_grid_hint();
 bool large_blackwell_decode();
 bool moe_stream8_enabled();
+
+// Pure-CPU dispatch predicates shared between runtime launchers and CPU-only unit tests.
+// q6_b1_vec: default ON on large Blackwell (>= 128 SMs, non-sm_61), strictly OFF on small/8 GB GPUs.
+// env_val: -1 (unset) or non-zero -> ON; 0 -> OFF. override_val: -1 -> auto/env, 0 -> OFF, >0 -> ON.
+constexpr bool q6_b1_vec_dispatch_active(bool large_blackwell, bool sm61, int env_val, int override_val) {
+    if (sm61 || !large_blackwell) return false;
+    if (override_val >= 0) return override_val != 0;
+    return env_val != 0;
+}
+// moe_l2_hints: default OFF on all GPUs; opt-in via EXTENSA_MOE_L2_HINTS=1 on large Blackwell with CUDA >= 13.4.
+constexpr bool moe_l2_hints_dispatch_active(bool large_blackwell,
+                                            bool compiled_support,
+                                            int env_val,
+                                            int override_val) {
+    if (!large_blackwell || !compiled_support) return false;
+    if (override_val >= 0) return override_val != 0;
+    return env_val > 0;
+}
+
+bool q6_b1_vec_enabled();
+void q6_b1_vec_set_override(int mode);
+int q6_b1_vec_get_override();
+
+bool moe_l2_hints_compiled_support();
+bool moe_l2_hints_enabled();
+void set_moe_l2_hints_override(int mode);
+int moe_l2_hints_get_override();
 
 inline uint32_t lmhead_screen_ctas() {
     return large_blackwell_decode() ? 336u : 104u;

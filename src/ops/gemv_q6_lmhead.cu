@@ -3044,21 +3044,26 @@ constexpr uint64_t topk_x_bytes(uint32_t cols, uint32_t batch) {
     return (static_cast<uint64_t>(batch) * cols * sizeof(uint16_t) + 255ull) & ~255ull;
 }
 
-// Bound serial finalizer work for wide lists and keep Qwen4 verify scratch within 1 MiB.
+// Large Blackwell (>= 128 SMs): 340 CTAs = exact 2 waves on 170-SM RTX 5090 for all batch/top_k.
+// Small / 8 GB GPUs (RTX 5060) stay at 104 CTAs (exact 4 waves on 26 SMs, scratch <= 448 KiB <= 1 MiB).
 constexpr uint32_t topk_ctas(bool large, uint32_t batch, uint32_t top_k) {
-    if (!large) return 104u;
-    return top_k <= 32u && batch * top_k <= 256u ? 336u : 240u;
+    return lmhead_topk_ctas_for_tier(large, batch, top_k);
 }
 
 constexpr uint64_t topk_bytes(bool large, uint32_t cols, uint32_t batch, uint32_t top_k) {
-    return topk_x_bytes(cols, batch) + sizeof(uint64_t) * topk_ctas(large, batch, top_k) * batch * top_k;
+    return lmhead_topk_scratch_bytes_for_tier(large, cols, batch, top_k);
 }
 
-static_assert(topk_ctas(true, 8, 20) == 336u);
-static_assert(topk_ctas(true, 8, 32) == 336u);
-static_assert(topk_ctas(true, 1, 33) == 240u);
+static_assert(topk_ctas(false, 8, 64) == 104u);
+static_assert(topk_ctas(true, 8, 20) == 340u);
+static_assert(topk_ctas(true, 8, 32) == 340u);
+static_assert(topk_ctas(true, 1, 33) == 340u);
+static_assert(topk_ctas(true, 8, 64) == 340u);
+static_assert(topk_bytes(false, 2048, 8, 64) <= (1u << 20));
 static_assert(topk_bytes(true, 2048, 8, 32) <= (1u << 20));
-static_assert(topk_bytes(true, 2048, 8, 64) <= (1u << 20));
+static_assert(topk_bytes(true, 2048, 8, 40) <= (1u << 20));
+static_assert(topk_bytes(true, 2048, 8, 64) == 1425408ull);
+static_assert(topk_bytes(true, 2048, 8, 64) <= (3u << 19));  // <= 1.5 MiB on large Blackwell
 }  // namespace
 
 uint64_t gemv_q6_lmhead_topk_scratch_bytes(uint32_t cols, uint32_t batch, uint32_t top_k) {

@@ -520,6 +520,7 @@ void Qwen4Engine::release() {
     d_b_mixed_ = nullptr;
     d_b_block_out_ = nullptr;
     d_b_tmp8192_ = nullptr;
+    d_b_tmp8192_bytes_ = 0;
     d_b_tmp4096_ = nullptr;
     d_b_tmp2048_ = nullptr;
     d_b_tmp512_ = nullptr;
@@ -592,6 +593,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     (void) ops::moe_stream8_enabled();
     (void) ops::pdl_early_trigger_enabled();
     (void) ops::lmhead_topk_pipe_enabled();
+    (void) ops::q6_b1_vec_enabled();
+    (void) ops::moe_l2_hints_enabled();
     if (!cuda_event_create(ev_router_, err)) return false;
     if (!cuda_event_create(ev_a_, err)) return false;
     if (!cuda_event_create(ev_b_, err)) return false;
@@ -769,7 +772,22 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
              ? (align_up(static_cast<uint64_t>(sizeof(kernels::VerifyAcceptParams)), 256) +
                 align_up(static_cast<uint64_t>(S::kNumQsaLayers) * sizeof(kernels::QsaLayerCommitDesc), 256))
              : 0ull);
-    const uint64_t scratch_bytes = base_scratch_bytes + idx_scores_bytes + verify_extra_bytes + w5_scratch_bytes;
+    // Sampled lm_head top-K on large Blackwell uses 340 CTAs (exact 2 waves on 170-SM RTX 5090),
+    // which needs ~1.36 MiB at V=8, k=64. Small/8 GB GPUs keep the exact 1 MiB (262,144 floats) buffer (0 B delta).
+    const uint64_t base_tmp8192_floats =
+        std::max<uint64_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim, 262144ull);
+    const uint64_t topk_large_scratch_bytes =
+        ops::large_blackwell_decode()
+            ? ops::gemv_q6_lmhead_topk_scratch_bytes(S::kHiddenSize, kMaxLogitsRows, 64u)
+            : 0ull;
+    const uint64_t tmp8192_floats =
+        std::max<uint64_t>(base_tmp8192_floats, (topk_large_scratch_bytes + sizeof(float) - 1u) / sizeof(float));
+    const uint64_t tmp8192_extra_bytes =
+        (tmp8192_floats > base_tmp8192_floats)
+            ? align_up((tmp8192_floats - base_tmp8192_floats) * sizeof(float), 256)
+            : 0ull;
+    const uint64_t scratch_bytes =
+        base_scratch_bytes + tmp8192_extra_bytes + idx_scores_bytes + verify_extra_bytes + w5_scratch_bytes;
     const uint64_t total_runtime = total_state_bytes + scratch_bytes;
 
     if (!runtime_vram_.init(total_runtime, err)) return false;
@@ -1072,8 +1090,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     }
     d_b_mixed_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
     d_b_block_out_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
-    // Keep >= 1 MiB for gemv_q6_lmhead_argmax_batch (970 KB) and topk_batch_f32 (256 KB)!
-    d_b_tmp8192_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim, 262144ull));
+    // Keep >= 1 MiB for gemv_q6_lmhead_argmax_batch (970 KB) and topk_batch_f32 (256 KB);
+    // widened on large Blackwell to fit 340-CTA lm_head top-K (V <= 8, k <= 64, ~1.36 MiB).
+    d_b_tmp8192_ = alloc_f32(tmp8192_floats);
+    d_b_tmp8192_bytes_ = static_cast<size_t>(tmp8192_floats * sizeof(float));
     d_b_tmp4096_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kGdnValDim);
     d_b_tmp2048_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
     // Keep >= 16,384 floats (64 KB) each for GPU repetition penalty scratch!

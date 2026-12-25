@@ -719,9 +719,9 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const uint32_t greedy_rel_k = 20u;
     const uint32_t lmhead_topk_k = use_greedy_relaxed ? greedy_rel_k : eff_k_cfg;
     const bool use_fused_lmhead_argmax = !constrained_active && is_greedy && !use_greedy_relaxed && (V <= kMaxVerifyWindow);
-    // Fused sampled verify for every 1 <= V <= 8, 1 <= k <= 64: on large Blackwell gemv_q6_lmhead_topk_batch drops
-    // to its 240-CTA grid when V * k > 256 (scratch <= 1 MiB of d_b_tmp8192_), so T > 0 chat (top_k 40/64) skips the
-    // full 7.58 MiB d_logits_ write + 2-launch topk_batch_f32.
+    // Fused sampled verify for every 1 <= V <= 8, 1 <= k <= 64: on large Blackwell gemv_q6_lmhead_topk_batch uses
+    // its 340-CTA grid (exact 2 waves on 170 SMs; fits widened d_b_tmp8192_), while 8 GB GPUs stay on 104 CTAs (<= 1 MiB),
+    // so T > 0 chat (top_k 40/64) skips the full 7.58 MiB d_logits_ write + 2-launch topk_batch_f32.
     const bool use_fused_lmhead_topk =
         !constrained_active && !has_rep_pen && (V <= kMaxLogitsRows) &&
         ((!is_greedy && params.temperature > 0.0f && eff_k_cfg <= 64u) || use_greedy_relaxed) &&

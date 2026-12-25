@@ -2400,9 +2400,9 @@ void test_stage3_serial_gpu_kernels() {
     for (uint32_t b = 1; b <= 8; ++b) {
         for (uint32_t k = 1; k <= 64; ++k) {
             const uint64_t bytes = ops::gemv_q6_lmhead_topk_scratch_bytes(2048, b, k);
-            const uint32_t ctas = !large ? 104u : (k <= 32u && b * k <= 256u ? 336u : 240u);
+            const uint32_t ctas = large ? 340u : 104u;
             EXTENSA_ASSERT(bytes == b * 4096ull + ctas * b * k * sizeof(uint64_t));
-            EXTENSA_ASSERT(bytes <= (1ull << 20));
+            EXTENSA_ASSERT(bytes <= (large ? (3ull << 19) : (1ull << 20)));
         }
     }
     const uint64_t screen = ops::gemv_q6_lmhead_screen_scratch_bytes(248320, 2048, 8);

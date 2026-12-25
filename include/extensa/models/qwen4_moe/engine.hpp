@@ -1132,7 +1132,8 @@ private:
     float* d_b_w5_f1_inj_{nullptr};        // 8 x kHcCount
     float* d_b_mixed_{nullptr};            // 32 x 2048
     float* d_b_block_out_{nullptr};        // 32 x 2048
-    float* d_b_tmp8192_{nullptr};          // 32 x 8192 (reused for ple_key/query/gated/norm, gdn_qkv, qsa_qfull)
+    float* d_b_tmp8192_{nullptr};          // >= 32 x 8192 (widened to >= 1.36 MiB on large Blackwell for 340-CTA lm_head topk)
+    size_t d_b_tmp8192_bytes_{0};          // Allocated byte size of d_b_tmp8192_ (1 MiB on 8 GB GPUs; ~1.36 MiB on large Blackwell)
     float* d_b_tmp4096_{nullptr};          // 32 x 4096 (reused for gdn_z, gdn_attn, gdn_out, qsa_attn)
     float* d_b_tmp2048_{nullptr};          // 32 x 2048 (reused for ple_emb, ple_val, shared_out, cpu_moe_out)
     float* d_b_tmp512_{nullptr};           // 32 x 640  (reused for qsa_k, qsa_v, idx_qk, shared_gate/up/inter)

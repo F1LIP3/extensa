@@ -22,7 +22,21 @@
 #endif
 #endif
 
+// Host-visible compile-time CUDA toolkit check for Blackwell PTX L2::cache_hint support (CUDA >= 13.4).
+// Device code additionally requires __CUDA_ARCH__ >= 1200 via EXTENSA_L2_HINTS above.
+#ifndef EXTENSA_L2_HINTS_COMPILED
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13040
+#define EXTENSA_L2_HINTS_COMPILED 1
+#else
+#define EXTENSA_L2_HINTS_COMPILED 0
+#endif
+#endif
+
 namespace extensa::ops::l2 {
+
+inline constexpr bool compiled_support() {
+    return EXTENSA_L2_HINTS_COMPILED != 0;
+}
 
 enum class Evict { none, first, normal, last };
 
