@@ -26,6 +26,7 @@
 #include "test_fused_moe_epilogue.hpp"
 #include "test_w100_wave2b_b1.hpp"
 #include "test_dump_hidden.hpp"
+#include "test_kv_prefetch_3l.hpp"
 #endif
 
 #include <cstring>
@@ -1621,6 +1622,7 @@ int main(int argc, char** argv) {
     bool cpu_only = false;
     bool real_compact_only = false;
     bool real_dump_parity_only = false;
+    std::string filter;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cpu-only") == 0) {
             cpu_only = true;
@@ -1628,7 +1630,32 @@ int main(int argc, char** argv) {
             real_compact_only = true;
         } else if (std::strcmp(argv[i], "--real-dump-parity") == 0) {
             real_dump_parity_only = true;
+        } else if (std::strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
+            filter = argv[++i];
+        } else if (std::strncmp(argv[i], "--filter=", 9) == 0) {
+            filter = argv[i] + 9;
         }
+    }
+    if (!filter.empty()) {
+        uint32_t matched = 0u;
+        auto run_if = [&](const char* name, auto&& fn) {
+            if (std::string(name).find(filter) != std::string::npos) {
+                ++matched;
+                fn();
+            }
+        };
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        run_if("kv_prefetch_3l_cpu", []() { extensa::tests::test_kv_prefetch_3l_cpu(); });
+        if (!cpu_only) {
+            run_if("kv_prefetch_3l_gpu_parity", []() { extensa::tests::test_kv_prefetch_3l_gpu_parity(); });
+        }
+#endif
+        if (matched == 0u) {
+            std::fprintf(stderr, "No filtered tests matched --filter '%s'\n", filter.c_str());
+            return 1;
+        }
+        std::printf("ALL %u FILTERED EXTENSA TESTS PASSED (--filter '%s')!\n", matched, filter.c_str());
+        return 0;
     }
     if (real_dump_parity_only) {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -1690,6 +1717,7 @@ int main(int argc, char** argv) {
     extensa::tests::test_fused_moe_epilogue_cpu();
     extensa::tests::test_w100_wave2b_b1_cpu();
     extensa::tests::test_dump_hidden_cpu();
+    extensa::tests::test_kv_prefetch_3l_cpu();
 #endif
 
     if (cpu_only) {
@@ -1733,6 +1761,7 @@ int main(int argc, char** argv) {
     test_dflash2_host_fallback_d2h_gpu();
     test_phase6_kernels();
     test_phase8_elastic_paged_kv();
+    extensa::tests::test_kv_prefetch_3l_gpu_parity();
     test_phase9_draft_gather_and_gpu_selector();
     test_phase9b_microkernels();
     test_phase10_indexer_128k();

@@ -269,6 +269,10 @@ void Qwen4Engine::release() {
         std::string ignore_err;
         (void) cuda_stream_sync(commit_stream_, ignore_err);
     }
+    if (kv_prefetch_stream_) {
+        std::string ignore_err;
+        (void) cuda_stream_sync(kv_prefetch_stream_, ignore_err);
+    }
     if (stream_) {
         std::string ignore_err;
         (void) cuda_stream_sync(stream_, ignore_err);
@@ -331,6 +335,19 @@ void Qwen4Engine::release() {
         if (ps.ev_done) { cuda_event_destroy(ps.ev_done); ps.ev_done = nullptr; }
         ps.active = false;
     }
+    for (auto& ev : ev_kv_prefetch_ready_) {
+        if (ev) { cuda_event_destroy(ev); ev = nullptr; }
+    }
+    for (auto& ev : ev_kv_prefetch_consumed_) {
+        if (ev) { cuda_event_destroy(ev); ev = nullptr; }
+    }
+    for (auto& ev : ev_kv_idx_ready_) {
+        if (ev) { cuda_event_destroy(ev); ev = nullptr; }
+    }
+    for (auto& ev : ev_kv_cells_d2h_done_) {
+        if (ev) { cuda_event_destroy(ev); ev = nullptr; }
+    }
+    if (kv_prefetch_stream_) { cuda_stream_destroy(kv_prefetch_stream_); kv_prefetch_stream_ = nullptr; }
     if (moe_aux_stream_) { cuda_stream_destroy(moe_aux_stream_); moe_aux_stream_ = nullptr; }
     if (commit_stream_) { cuda_stream_destroy(commit_stream_); commit_stream_ = nullptr; }
     if (copy_stream_) { cuda_stream_destroy(copy_stream_); copy_stream_ = nullptr; }
@@ -338,6 +355,27 @@ void Qwen4Engine::release() {
         cuda_stream_destroy(stream_);
         stream_ = nullptr;
     }
+    if (h_kv_prefetch_pinned_) {
+        cuda_free_pinned_small(h_kv_prefetch_pinned_);
+        h_kv_prefetch_pinned_ = nullptr;
+    }
+    h_kv_prefetch_ptrs_.fill(nullptr);
+    h_kv_prefetch_cells_.fill(nullptr);
+    d_kv_prefetch_ptrs_.fill(nullptr);
+    d_kv_prefetch_base_ = nullptr;
+    kv_prefetch_vram_.release();
+    kv_prefetch_slots_per_buf_ = 0u;
+    kv_prefetch_borrowed_slots_ = 0u;
+    kv_prefetch_layer_stride_ = 0ull;
+    kv_prefetch_staging_oom_ = false;
+    kv_prefetch_buf_valid_.fill(false);
+    kv_prefetch_buf_qsa_.fill(0u);
+    kv_prefetch_buf_in_flight_.fill(false);
+    kv_prefetch_buf_consumed_.fill(false);
+    kv_prefetch_cells_pending_.fill(false);
+    kv_prefetch_cells_count_.fill(0u);
+    kv_prefetch_last_d2h_qsa_ = -1;
+    kv_prefetch_hot_count_.fill(0u);
     if (h_pinned_block_) {
         cuda_free_pinned_small(h_pinned_block_);
         h_pinned_block_ = nullptr;
@@ -586,6 +624,21 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     if (!cuda_stream_create(stream_, err)) return false;
     if (!cuda_stream_create(copy_stream_, err)) return false;
     if (!cuda_stream_create(commit_stream_, err)) return false;
+    kv_prefetch_3l_enabled_ = read_kv_prefetch_3l_env();
+    kv_prefetch_staging_oom_ = false;
+    if (!cuda_stream_create(kv_prefetch_stream_, err)) return false;
+    for (auto& ev : ev_kv_prefetch_ready_) {
+        if (!cuda_event_create_disable_timing(ev, err)) return false;
+    }
+    for (auto& ev : ev_kv_prefetch_consumed_) {
+        if (!cuda_event_create_disable_timing(ev, err)) return false;
+    }
+    for (auto& ev : ev_kv_idx_ready_) {
+        if (!cuda_event_create_disable_timing(ev, err)) return false;
+    }
+    for (auto& ev : ev_kv_cells_d2h_done_) {
+        if (!cuda_event_create_disable_timing(ev, err)) return false;
+    }
     // Prime the per-device large-Blackwell grid hint unconditionally (the drafter and screened lm_head paths also
     // prime it, but no-drafter + unscreened runs would otherwise keep the small HC grid on RTX 5090-class GPUs).
     ops::cache_decode_grid_hint();
@@ -1823,6 +1876,7 @@ bool Qwen4Engine::read_live_kv_page(uint32_t page_idx, uint8_t* dst, std::string
 bool Qwen4Engine::write_live_kv_page(uint32_t page_idx, const uint8_t* src, std::string& err) {
     using S = Qwen4A3BShape;
     EXTENSA_ASSERT(page_idx < allocated_kv_pages_);
+    if (!sync_and_reset_kv_prefetch(err, /*release_staging=*/false)) return false;
     const uint64_t page_bytes = kv_page_bytes();
     const uint64_t layer_stride = kv_layer_stride();
     const uint64_t idx_pool_off = kv_idx_pool_off();
@@ -1925,8 +1979,9 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
         }
     } kv_graph_guard{this, active_expert_slots_, d_idx_scores_};
 
-    // Drain any in-flight overlapped state commit & LRFU promotions before mutating KV pages or tail expert slots!
+    // Drain any in-flight overlapped state commit, async KV prefetch, & LRFU promotions before mutating KV pages or tail expert slots!
     if (!sync_commit_stream(err)) return false;
+    if (!sync_and_reset_kv_prefetch(err, /*release_staging=*/false)) return false;
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
     if (!cuda_stream_sync(copy_stream_, err)) return false;
     for (auto& ps : promo_ring_) {
@@ -2313,9 +2368,11 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
 bool Qwen4Engine::release_kv_pages(std::string& err, bool reclaim_host_pool) {
     const bool has_work = (allocated_kv_pages_ > 0u) || (nvme_spilled_pages_ > 0u) ||
                           (d_idx_scores_ != d_idx_scores_static_) ||
+                          (kv_prefetch_slots_per_buf_ > 0u) ||
                           (reclaim_host_pool && (!free_host_kv_pool_.empty() || !nvme_stage_chunks_.empty()));
     if (!has_work) return true;
     if (!sync_commit_stream(err)) return false;
+    if (!sync_and_reset_kv_prefetch(err, /*release_staging=*/true)) return false;
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
     if (!cuda_stream_sync(stream_, err)) return false;
     // Captured decode/verify graphs bake in d_idx_scores_ and the expert-slot residency; both are about to be reset.
@@ -2368,8 +2425,288 @@ bool Qwen4Engine::release_kv_pages(std::string& err, bool reclaim_host_pool) {
     if (w_ != nullptr) {
         active_expert_slots_ = w_->expert_cache_slots;
     }
+    kv_prefetch_staging_oom_ = false;
     device_expert_map_dirty_ = true;
     heap_rebuild();
+    return true;
+}
+
+bool Qwen4Engine::sync_and_reset_kv_prefetch(std::string& err, bool release_staging) {
+    if (kv_prefetch_stream_ != nullptr) {
+        if (!cuda_stream_sync(kv_prefetch_stream_, err)) return false;
+    }
+    kv_prefetch_buf_valid_.fill(false);
+    kv_prefetch_buf_qsa_.fill(0u);
+    kv_prefetch_buf_in_flight_.fill(false);
+    kv_prefetch_buf_consumed_.fill(false);
+    kv_prefetch_cells_pending_.fill(false);
+    kv_prefetch_cells_count_.fill(0u);
+    kv_prefetch_last_d2h_qsa_ = -1;
+    kv_prefetch_hot_count_.fill(0u);
+    if (release_staging) {
+        kv_prefetch_slots_per_buf_ = 0u;
+        kv_prefetch_borrowed_slots_ = 0u;
+        kv_prefetch_layer_stride_ = 0ull;
+        d_kv_prefetch_base_ = nullptr;
+        d_kv_prefetch_ptrs_.fill(nullptr);
+        kv_prefetch_vram_.release();
+    }
+    return true;
+}
+
+bool Qwen4Engine::ensure_kv_prefetch_staging(std::string& err) {
+    using S = Qwen4A3BShape;
+    if (!kv_prefetch_3l_enabled_ || host_kv_pages_ == 0u || kv_prefetch_slots_per_buf_ > 0u ||
+        kv_prefetch_staging_oom_ || kv_prefetch_stream_ == nullptr || max_kv_pages_ == 0u) {
+        return true;
+    }
+
+    const uint64_t layer_stride = kv_layer_stride();
+    const uint64_t slot_bytes = (w_ != nullptr) ? w_->expert_layout.slot_bytes : S::kExpertSlotBytes;
+    uint8_t* cache_base = (w_ != nullptr) ? w_->expert_cache_vram.base() : nullptr;
+
+    // Respect the hostless all-VRAM resident expert + prefill scratch floor.
+    const uint32_t expert_floor =
+        (w_ != nullptr && w_->pinned_experts.host_base() == nullptr &&
+         w_->expert_cache_slots >= S::kTotalExperts)
+            ? std::min<uint32_t>(w_->expert_cache_slots, S::kTotalExperts + all_vram_prefill_reserve_slots())
+            : 0u;
+    const uint32_t min_keep = (w_ != nullptr && w_->expert_cache_slots >= 2600u) ? 2400u : 64u;
+
+    KvPrefetchPlan plan{};
+    bool use_borrowed_slots = false;
+    if (cache_base != nullptr) {
+        plan = plan_kv_prefetch_slots_per_buf(layer_stride, max_kv_pages_, slot_bytes,
+                                              active_expert_slots_, expert_floor, min_keep,
+                                              kKvPrefetchMaxSlotsPerBuf);
+        use_borrowed_slots = (plan.slots_per_buf > 0u);
+    }
+
+    // Lazily allocate the small pinned host block (~96 KiB for 2x1024 ptr tables + 10x2048 feedback cells).
+    const uint64_t h_ptrs_each = align_up(static_cast<uint64_t>(max_kv_pages_) * sizeof(uint8_t*), 256ull);
+    const uint64_t h_cells_each = align_up(static_cast<uint64_t>(kKvPrefetchFeedbackCells) * sizeof(int32_t), 256ull);
+    const uint64_t h_total = kKvPrefetchBuffers * h_ptrs_each + S::kNumQsaLayers * h_cells_each;
+    if (h_kv_prefetch_pinned_ == nullptr) {
+        std::string herr;
+        bool oom = false;
+        if (!cuda_alloc_pinned_small(h_kv_prefetch_pinned_, h_total, herr, &oom)) {
+            if (oom) {
+                kv_prefetch_staging_oom_ = true;
+                return true;
+            }
+            err = herr;
+            return false;
+        }
+        auto* hb = static_cast<uint8_t*>(h_kv_prefetch_pinned_);
+        for (uint32_t b = 0u; b < kKvPrefetchBuffers; ++b) {
+            h_kv_prefetch_ptrs_[b] = reinterpret_cast<uint8_t**>(hb + static_cast<size_t>(b) * h_ptrs_each);
+        }
+        uint8_t* cb = hb + static_cast<size_t>(kKvPrefetchBuffers) * h_ptrs_each;
+        for (uint32_t q = 0u; q < S::kNumQsaLayers; ++q) {
+            h_kv_prefetch_cells_[q] = reinterpret_cast<int32_t*>(cb + static_cast<size_t>(q) * h_cells_each);
+        }
+    }
+
+    if (use_borrowed_slots) {
+        if (!sync_commit_stream(err)) return false;
+        if (!drain_round_promotions(/*blocking=*/true, err)) return false;
+        if (!cuda_stream_sync(copy_stream_, err)) return false;
+        if (!cuda_stream_sync(stream_, err)) return false;
+        for (auto& ps : promo_ring_) {
+            if (ps.active) {
+                if (ps.vram_slot < active_expert_slots_) {
+                    slot_to_expert_[ps.vram_slot] = static_cast<int32_t>(ps.expert_gid);
+                    expert_to_slot_[ps.expert_gid] = static_cast<int32_t>(ps.vram_slot);
+                    heap_push(ps.vram_slot);
+                }
+                ps.active = false;
+            }
+        }
+        const uint32_t slots_before = active_expert_slots_;
+        const uint32_t new_active = active_expert_slots_ - plan.borrowed_expert_slots;
+        for (uint32_t s = new_active; s < active_expert_slots_; ++s) {
+            heap_remove(s);
+            const int32_t old_gid = slot_to_expert_[s];
+            if (old_gid >= 0) {
+                expert_to_slot_[old_gid] = -1;
+                slot_to_expert_[s] = -1;
+                device_expert_map_dirty_ = true;
+            }
+        }
+        active_expert_slots_ = new_active;
+        if (free_slot_cursor_ > active_expert_slots_) free_slot_cursor_ = active_expert_slots_;
+        if (deferred_active_slots_ != 0xFFFFFFFFu && deferred_active_slots_ >= active_expert_slots_) {
+            deferred_active_slots_ = 0xFFFFFFFFu;
+        }
+        if (slots_before >= S::kTotalExperts && active_expert_slots_ < S::kTotalExperts) {
+            decode_graphs_.invalidate_graphs();
+        }
+        d_kv_prefetch_base_ = cache_base + static_cast<uint64_t>(new_active) * slot_bytes;
+        kv_prefetch_borrowed_slots_ = plan.borrowed_expert_slots;
+    } else {
+        // Standalone fallback only when ample free VRAM exists above headroom (never risks OOM on 8 GB cards).
+        uint64_t free_b = 0ull, total_b = 0ull;
+        std::string qerr;
+        if (!query_vram_usage(free_b, total_b, qerr)) {
+            kv_prefetch_staging_oom_ = true;
+            return true;
+        }
+        for (uint32_t s = kKvPrefetchMaxSlotsPerBuf; s >= 1u; s >>= 1u) {
+            const KvPrefetchPlan cand = compute_kv_prefetch_layout(layer_stride, max_kv_pages_, s);
+            if (free_b >= cand.total_vram_bytes + (96ull << 20)) {
+                std::string aerr;
+                if (kv_prefetch_vram_.init(cand.total_vram_bytes, aerr)) {
+                    plan = cand;
+                    d_kv_prefetch_base_ = kv_prefetch_vram_.base();
+                    kv_prefetch_borrowed_slots_ = 0u;
+                    break;
+                }
+            }
+            if (s == 1u) break;
+        }
+        if (plan.slots_per_buf == 0u) {
+            kv_prefetch_staging_oom_ = true;
+            return true;
+        }
+    }
+
+    kv_prefetch_slots_per_buf_ = plan.slots_per_buf;
+    kv_prefetch_layer_stride_ = layer_stride;
+    for (uint32_t b = 0u; b < kKvPrefetchBuffers; ++b) {
+        d_kv_prefetch_ptrs_[b] = reinterpret_cast<uint8_t**>(
+            d_kv_prefetch_base_ + plan.data_bytes + static_cast<uint64_t>(b) * plan.ptr_table_bytes);
+    }
+    return true;
+}
+
+bool Qwen4Engine::maybe_launch_kv_prefetch_3l(uint32_t layer_idx, uint32_t write_start_pos, std::string& err) {
+    using KV = kernels::QsaKvView;
+    if (!kv_prefetch_3l_enabled_ || kv_prefetch_slots_per_buf_ == 0u || host_kv_pages_ == 0u ||
+        d_kv_prefetch_base_ == nullptr || kv_prefetch_stream_ == nullptr) {
+        return true;
+    }
+    const int32_t target = kv_prefetch_target_qsa_for_layer(layer_idx);
+    if (target < 0) return true;
+    const uint32_t qsa = static_cast<uint32_t>(target);
+    const uint32_t buf = qsa & 1u;
+    const uint32_t write_start_page =
+        std::min<uint32_t>(allocated_kv_pages_, write_start_pos >> KV::kPageShift);
+    if (write_start_page == 0u) {
+        kv_prefetch_buf_valid_[buf] = false;
+        return true;
+    }
+
+    auto is_cold_host_page = [&](uint32_t pid) -> bool {
+        if (pid >= allocated_kv_pages_) return false;
+        const auto& pm = kv_pages_[pid];
+        return !pm.in_vram && pm.host_ptr != nullptr && pm.nvme_slot < 0;
+    };
+
+    const int32_t* feedback_cells = nullptr;
+    uint32_t feedback_count = 0u;
+    if (kv_prefetch_cells_pending_[qsa] && cuda_event_query_ready(ev_kv_cells_d2h_done_[qsa])) {
+        feedback_cells = h_kv_prefetch_cells_[qsa];
+        feedback_count = kv_prefetch_cells_count_[qsa];
+        kv_prefetch_cells_pending_[qsa] = false;
+    }
+
+    std::array<uint32_t, kKvPrefetchMaxSlotsPerBuf> selected{};
+    const uint32_t n_pf = select_kv_prefetch_pages<kMaxKvPages>(
+        feedback_cells, feedback_count,
+        kv_prefetch_hot_pages_[qsa].data(), kv_prefetch_hot_count_[qsa],
+        write_start_page, kv_prefetch_slots_per_buf_,
+        is_cold_host_page, selected.data());
+
+    kv_prefetch_hot_count_[qsa] = n_pf;
+    for (uint32_t i = 0u; i < n_pf; ++i) kv_prefetch_hot_pages_[qsa][i] = selected[i];
+
+    if (n_pf == 0u) {
+        kv_prefetch_buf_valid_[buf] = false;
+        return true;
+    }
+
+    // Fence CPU reuse of h_kv_prefetch_ptrs_[buf] (previous use was 8 layers earlier -> already ready in steady state).
+    if (kv_prefetch_buf_in_flight_[buf]) {
+        if (!cuda_event_sync(ev_kv_prefetch_ready_[buf], err)) return false;
+        kv_prefetch_buf_in_flight_[buf] = false;
+    }
+    // Fence GPU overwrite of VRAM staging buffer `buf` until previous QSA consumer on stream_ finished reading it.
+    if (kv_prefetch_buf_consumed_[buf]) {
+        if (!cuda_stream_wait_event(kv_prefetch_stream_, ev_kv_prefetch_consumed_[buf], err)) return false;
+        kv_prefetch_buf_consumed_[buf] = false;
+    }
+
+    std::memset(h_kv_prefetch_ptrs_[buf], 0, static_cast<size_t>(allocated_kv_pages_) * sizeof(uint8_t*));
+    uint8_t* buf_base = d_kv_prefetch_base_ +
+                        static_cast<uint64_t>(buf) * kv_prefetch_slots_per_buf_ * kv_prefetch_layer_stride_;
+    for (uint32_t s = 0u; s < n_pf; ++s) {
+        const uint32_t pid = selected[s];
+        const uint8_t* src_host = static_cast<const uint8_t*>(kv_pages_[pid].host_ptr) +
+                                  static_cast<uint64_t>(qsa) * kv_prefetch_layer_stride_;
+        uint8_t* dst_dev = buf_base + static_cast<uint64_t>(s) * kv_prefetch_layer_stride_;
+        if (!cuda_copy_h2d_async(dst_dev, src_host, kv_prefetch_layer_stride_, kv_prefetch_stream_, err)) {
+            return false;
+        }
+        h_kv_prefetch_ptrs_[buf][pid] = dst_dev;
+    }
+    if (!cuda_copy_h2d_async(d_kv_prefetch_ptrs_[buf], h_kv_prefetch_ptrs_[buf],
+                             static_cast<uint64_t>(allocated_kv_pages_) * sizeof(uint8_t*),
+                             kv_prefetch_stream_, err)) {
+        return false;
+    }
+    if (!cuda_event_record(ev_kv_prefetch_ready_[buf], kv_prefetch_stream_, err)) return false;
+    kv_prefetch_buf_valid_[buf] = true;
+    kv_prefetch_buf_qsa_[buf] = qsa;
+    kv_prefetch_buf_in_flight_[buf] = true;
+    ++stats_.kv_prefetch_launches;
+    stats_.kv_prefetch_pages += n_pf;
+    return true;
+}
+
+bool Qwen4Engine::wait_kv_cells_d2h_before_select(std::string& err) {
+    if (kv_prefetch_last_d2h_qsa_ >= 0) {
+        if (!cuda_stream_wait_event(stream_, ev_kv_cells_d2h_done_[static_cast<size_t>(kv_prefetch_last_d2h_qsa_)], err)) {
+            return false;
+        }
+        kv_prefetch_last_d2h_qsa_ = -1;
+    }
+    return true;
+}
+
+bool Qwen4Engine::bind_kv_prefetch_for_qsa(uint32_t qsa_idx, kernels::QsaKvView& kv_attn, std::string& err) {
+    const uint32_t buf = qsa_idx & 1u;
+    if (kv_prefetch_buf_valid_[buf] && kv_prefetch_buf_qsa_[buf] == qsa_idx && d_kv_prefetch_ptrs_[buf] != nullptr) {
+        if (!cuda_stream_wait_event(stream_, ev_kv_prefetch_ready_[buf], err)) return false;
+        kv_attn.prefetch_layer_pages = d_kv_prefetch_ptrs_[buf];
+    }
+    return true;
+}
+
+bool Qwen4Engine::finish_kv_prefetch_for_qsa(uint32_t qsa_idx,
+                                             const int32_t* d_sel_cells,
+                                             uint32_t n_cells,
+                                             std::string& err) {
+    const uint32_t buf = qsa_idx & 1u;
+    if (kv_prefetch_buf_valid_[buf] && kv_prefetch_buf_qsa_[buf] == qsa_idx) {
+        if (!cuda_event_record(ev_kv_prefetch_consumed_[buf], stream_, err)) return false;
+        kv_prefetch_buf_consumed_[buf] = true;
+        kv_prefetch_buf_valid_[buf] = false;
+    }
+    if (kv_prefetch_3l_enabled_ && kv_prefetch_slots_per_buf_ > 0u && host_kv_pages_ > 0u &&
+        d_sel_cells != nullptr && n_cells > 0u && h_kv_prefetch_cells_[qsa_idx] != nullptr) {
+        const uint32_t copy_n = std::min<uint32_t>(n_cells, kKvPrefetchFeedbackCells);
+        if (!cuda_event_record(ev_kv_idx_ready_[qsa_idx], stream_, err)) return false;
+        if (!cuda_stream_wait_event(kv_prefetch_stream_, ev_kv_idx_ready_[qsa_idx], err)) return false;
+        if (!cuda_copy_d2h_async(h_kv_prefetch_cells_[qsa_idx], d_sel_cells,
+                                 static_cast<uint64_t>(copy_n) * sizeof(int32_t),
+                                 kv_prefetch_stream_, err)) {
+            return false;
+        }
+        if (!cuda_event_record(ev_kv_cells_d2h_done_[qsa_idx], kv_prefetch_stream_, err)) return false;
+        kv_prefetch_cells_pending_[qsa_idx] = true;
+        kv_prefetch_cells_count_[qsa_idx] = copy_n;
+        kv_prefetch_last_d2h_qsa_ = static_cast<int32_t>(qsa_idx);
+    }
     return true;
 }
 

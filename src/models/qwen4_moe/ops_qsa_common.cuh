@@ -146,6 +146,10 @@ __device__ __forceinline__ void quantize_256_i4_group32(const float val,
 }
 
 __device__ __forceinline__ const uint8_t* kv_layer_page_ro(QsaKvView kv, uint32_t page_id) {
+    if (kv.prefetch_layer_pages != nullptr) {
+        const uint8_t* pp = kv.prefetch_layer_pages[page_id];
+        if (pp != nullptr) return pp;
+    }
     return kv.pages[page_id] + static_cast<size_t>(kv.layer_idx) * kv.layer_stride();
 }
 __device__ __forceinline__ uint8_t* kv_layer_page_rw(QsaKvView kv, uint32_t page_id) {

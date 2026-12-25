@@ -6,6 +6,7 @@
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/hidden_dump.hpp"
+#include "extensa/models/qwen4_moe/kv_prefetch.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
 #include "extensa/models/qwen4_moe/suffix_cache.hpp"
@@ -68,6 +69,8 @@ struct EngineStats {
     uint64_t ple_ssd_reads{0};
     uint64_t nvme_kv_page_spills{0};
     uint64_t nvme_kv_page_reads{0};
+    uint64_t kv_prefetch_launches{0};
+    uint64_t kv_prefetch_pages{0};
     double ple_io_ms{0.0};
     double miss_h2d_ms{0.0};
     // Optional fine-grained GPU profile breakdown (populated when set_profile(true))
@@ -606,6 +609,8 @@ public:
     uint32_t free_host_kv_pool_pages() const { return static_cast<uint32_t>(free_host_kv_pool_.size()); }
     uint32_t nvme_spilled_pages() const { return nvme_spilled_pages_; }
     uint32_t nvme_stage_slot_count() const { return static_cast<uint32_t>(nvme_stage_slots_.size()); }
+    bool kv_prefetch_3l_enabled() const { return kv_prefetch_3l_enabled_; }
+    uint32_t kv_prefetch_slots_per_buf() const { return kv_prefetch_slots_per_buf_; }
     uint64_t runtime_vram_bytes() const { return runtime_vram_.capacity(); }
     uint64_t idx_scores_cap_blocks() const { return d_idx_scores_cap_blocks_; }
     bool has_nvme_spilled_kv() const { return nvme_spilled_pages_ > 0u; }
@@ -790,6 +795,15 @@ private:
     bool read_live_kv_page(uint32_t page_idx, uint8_t* dst, std::string& err);
     bool write_live_kv_page(uint32_t page_idx, const uint8_t* src, std::string& err);
 
+    // 3-layer-ahead async sparse KV prefetch (EXTENSA_KV_PREFETCH_3L):
+    // Hides PCIe DMA latency for host-offloaded KV pages behind the 3 GDN+MoE layers preceding each QSA layer.
+    bool ensure_kv_prefetch_staging(std::string& err);
+    bool sync_and_reset_kv_prefetch(std::string& err, bool release_staging = false);
+    bool maybe_launch_kv_prefetch_3l(uint32_t layer_idx, uint32_t write_start_pos, std::string& err);
+    bool wait_kv_cells_d2h_before_select(std::string& err);
+    bool bind_kv_prefetch_for_qsa(uint32_t qsa_idx, kernels::QsaKvView& kv_attn, std::string& err);
+    bool finish_kv_prefetch_for_qsa(uint32_t qsa_idx, const int32_t* d_sel_cells, uint32_t n_cells, std::string& err);
+
     // Multi-branch deduplicated Radix Tree prefix cache (shares immutable 1,024-token KV pages across branches!)
     bool save_checkpoint_entry(std::string& err, bool force_streaming_flush = false, bool* out_stream_saved = nullptr,
                                RadixPrefixCache::Role role = RadixPrefixCache::Role::Optional,
@@ -851,6 +865,7 @@ private:
     void* stream_{nullptr};
     void* copy_stream_{nullptr};
     void* commit_stream_{nullptr};
+    void* kv_prefetch_stream_{nullptr};
     void* ev_router_{nullptr};
     void* ev_a_{nullptr};
     void* ev_b_{nullptr};
@@ -995,6 +1010,35 @@ private:
     uint64_t d_idx_scores_cap_blocks_{0};
     uint32_t d_idx_scores_borrowed_slots_{0};
     VramArena idx_scores_dyn_vram_;
+
+    // 3-layer-ahead async sparse KV prefetch state (zero VRAM cost when host_kv_pages_ == 0)
+    static constexpr uint32_t kKvPrefetchBuffers = 2u;
+    static constexpr uint32_t kKvPrefetchMaxSlotsPerBuf = 8u;
+    static constexpr uint32_t kKvPrefetchFeedbackCells = Qwen4A3BShape::kIdxBudget;
+    bool kv_prefetch_3l_enabled_{true};
+    bool kv_prefetch_staging_oom_{false};
+    std::array<void*, kKvPrefetchBuffers> ev_kv_prefetch_ready_{};
+    std::array<void*, kKvPrefetchBuffers> ev_kv_prefetch_consumed_{};
+    std::array<void*, Qwen4A3BShape::kNumQsaLayers> ev_kv_idx_ready_{};
+    std::array<void*, Qwen4A3BShape::kNumQsaLayers> ev_kv_cells_d2h_done_{};
+    uint8_t* d_kv_prefetch_base_{nullptr};
+    VramArena kv_prefetch_vram_;
+    uint32_t kv_prefetch_slots_per_buf_{0u};
+    uint32_t kv_prefetch_borrowed_slots_{0u};
+    uint64_t kv_prefetch_layer_stride_{0ull};
+    std::array<uint8_t**, kKvPrefetchBuffers> d_kv_prefetch_ptrs_{};
+    void* h_kv_prefetch_pinned_{nullptr};
+    std::array<uint8_t**, kKvPrefetchBuffers> h_kv_prefetch_ptrs_{};
+    std::array<int32_t*, Qwen4A3BShape::kNumQsaLayers> h_kv_prefetch_cells_{};
+    std::array<bool, kKvPrefetchBuffers> kv_prefetch_buf_valid_{};
+    std::array<uint32_t, kKvPrefetchBuffers> kv_prefetch_buf_qsa_{};
+    std::array<bool, kKvPrefetchBuffers> kv_prefetch_buf_in_flight_{};
+    std::array<bool, kKvPrefetchBuffers> kv_prefetch_buf_consumed_{};
+    std::array<bool, Qwen4A3BShape::kNumQsaLayers> kv_prefetch_cells_pending_{};
+    std::array<uint32_t, Qwen4A3BShape::kNumQsaLayers> kv_prefetch_cells_count_{};
+    int32_t kv_prefetch_last_d2h_qsa_{-1};
+    std::array<std::array<uint32_t, kKvPrefetchMaxSlotsPerBuf>, Qwen4A3BShape::kNumQsaLayers> kv_prefetch_hot_pages_{};
+    std::array<uint32_t, Qwen4A3BShape::kNumQsaLayers> kv_prefetch_hot_count_{};
 
     // Scratch activation buffers
     uint16_t* d_emb_bf16_{nullptr};
