@@ -692,6 +692,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         if (!drafter_->flush_pending_commit(stream_, err)) return false;
     }
     if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + 1u, err)) return false;
+    if (!ensure_kv_prefetch_staging(err)) return false;
 
     const float eps = w_->config.rms_norm_eps;
 
@@ -745,6 +746,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
 
     for (uint32_t l = 0; l < S::kNumLayers; ++l) {
         const auto& lw = w_->layers[l];
+        if (!maybe_launch_kv_prefetch_3l(l, static_cast<uint32_t>(pos_), err)) return false;
 
         // Layer 1 PLE block runs in-place on R BEFORE layer 1's attn_hyper_connection.
         if (l == S::kPleLayerIndex) {
@@ -870,6 +872,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
             const int32_t* sel_ptr = nullptr;
             int32_t n_cells = seq_len;
             if (seq_len > budget) {
+                if (!wait_kv_cells_d2h_before_select(err)) return false;
                 if (!kernels::qsa_indexer_select(d_idx_qk_, lw.idx_q_ln, nullptr,
                                                  d_idx_scores_, d_idx_cells_, pos_, budget,
                                                  S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
@@ -887,12 +890,17 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
                                            false, static_cast<uint32_t>(pos_), err)) {
                 return false;
             }
+            auto kv_attn = kv;
+            if (!bind_kv_prefetch_for_qsa(qsa_idx, kv_attn, err)) return false;
             const uint32_t single_split_floats = static_cast<uint32_t>(
                 std::max<uint64_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim, 262144ull));
             if (!kernels::qsa_gqa_decode_i8_gated(d_qsa_q_, nullptr, nullptr, nullptr, nullptr,
                                                   d_qsa_qfull_, sel_ptr, d_qsa_attn_, n_cells,
-                                                  S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, stream_, err, kv,
+                                                  S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, stream_, err, kv_attn,
                                                   d_b_tmp8192_, single_split_floats)) {
+                return false;
+            }
+            if (!finish_kv_prefetch_for_qsa(qsa_idx, sel_ptr, sel_ptr ? static_cast<uint32_t>(n_cells) : 0u, err)) {
                 return false;
             }
             if (!ops::gemv_q6(lw.qsa_o, d_qsa_attn_, d_block_out_, stream_, err)) return false;
@@ -2241,6 +2249,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     // Normally leave unfinished round copies in flight until the next poll.
     if (!drain_round_promotions(/*blocking=*/deterministic_promotions_, err)) return false;
     if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + batch, err)) return false;
+    if (!ensure_kv_prefetch_staging(err)) return false;
     // Freeze the expert map only after publishing all outstanding ring copies.
     const bool freeze_map = (verify_mode || tl_b1_graph_redirect || free_slot_cursor_ >= S::kTotalExperts) &&
                             (free_slot_cursor_ >= active_expert_slots_ || free_slot_cursor_ >= S::kTotalExperts) &&
@@ -3350,6 +3359,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             }
         } else {
 
+        // 3-layer-ahead async sparse KV prefetch on dedicated copy stream (hides PCIe latency behind 3 GDN+MoE layers).
+        if (!maybe_launch_kv_prefetch_3l(l, static_cast<uint32_t>(base_pos), err)) return false;
+
         // Layer 1 PLE block (fully batched; fuses 4 norm/gate launches into 1)
         if (l == S::kPleLayerIndex) {
             if (!ensure_ple_batch_ready()) return false;
@@ -3580,13 +3592,16 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                static_cast<uint32_t>(base_pos + static_cast<int32_t>(batch) - 1), err)) {
                     return false;
                 }
+                auto kv_attn = kv;
+                if (!bind_kv_prefetch_for_qsa(qsa_idx, kv_attn, err)) return false;
                 if (!kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, nullptr, nullptr, nullptr, nullptr,
                                                              d_b_tmp8192_, d_b_tmp4096_,
                                                              base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
-                                                             S::kQsaHeadDim, stream_, err, nullptr, 0, kv,
+                                                             S::kQsaHeadDim, stream_, err, nullptr, 0, kv_attn,
                                                              qsa_split_buf, branch_split, chunk_split_floats, tree)) {
                     return false;
                 }
+                if (!finish_kv_prefetch_for_qsa(qsa_idx, nullptr, 0u, err)) return false;
             } else if (batch <= kMaxVerifyWindow) {
                 // Fast batched sparse QSA (> 2048 context): 26-SM FP8-TC indexer + multi-CTA radix + TC Split-KV!
                 const uint32_t scores_stride = (static_cast<uint32_t>(base_pos) + batch) / S::kIdxCompressRatio + 16u;
@@ -3594,6 +3609,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                      kernels::qsa_radix_par_scratch_bytes(8u))
                                         ? static_cast<void*>(qsa_split_buf)
                                         : nullptr;
+                if (!wait_kv_cells_d2h_before_select(err)) return false;
                 if (!kernels::qsa_indexer_select_window(d_b_tmp512_, S::kIdxProjOut, lw.idx_q_ln, nullptr,
                                                         d_idx_scores_, scores_stride, d_idx_cells_,
                                                         base_pos, batch, budget,
@@ -3606,12 +3622,17 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                false, static_cast<uint32_t>(base_pos + static_cast<int32_t>(batch) - 1), err)) {
                     return false;
                 }
+                auto kv_attn = kv;
+                if (!bind_kv_prefetch_for_qsa(qsa_idx, kv_attn, err)) return false;
                 if (!kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, nullptr, nullptr, nullptr, nullptr,
                                                              d_b_tmp8192_, d_b_tmp4096_,
                                                              base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
                                                              S::kQsaHeadDim, stream_, err,
-                                                             d_idx_cells_, budget, kv,
+                                                             d_idx_cells_, budget, kv_attn,
                                                              qsa_split_buf, branch_split, chunk_split_floats, tree)) {
+                    return false;
+                }
+                if (!finish_kv_prefetch_for_qsa(qsa_idx, d_idx_cells_, static_cast<uint32_t>(budget), err)) {
                     return false;
                 }
             } else {
@@ -3620,6 +3641,10 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                      kernels::qsa_radix_par_scratch_bytes(1u))
                                         ? static_cast<void*>(qsa_split_buf)
                                         : nullptr;
+                auto kv_attn = kv;
+                if (!bind_kv_prefetch_for_qsa(qsa_idx, kv_attn, err)) return false;
+                const int32_t* last_sel_ptr = nullptr;
+                uint32_t last_n_cells = 0u;
                 for (uint32_t t = 0; t < batch; ++t) {
                     const int32_t cur_pos = base_pos + static_cast<int32_t>(t);
                     const int32_t seq_len = cur_pos + 1;
@@ -3629,6 +3654,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                     const int32_t* sel_ptr = nullptr;
                     int32_t n_cells = seq_len;
                     if (seq_len > budget) {
+                        if (!wait_kv_cells_d2h_before_select(err)) return false;
                         if (!kernels::qsa_indexer_select(idx_t, lw.idx_q_ln, nullptr,
                                                          d_idx_scores_, d_idx_cells_, cur_pos, budget,
                                                          S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
@@ -3639,6 +3665,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                         const int32_t need_blocks = (budget - tail_len) >> 2;
                         n_cells = (need_blocks << 2) + tail_len;
                         sel_ptr = d_idx_cells_;
+                        last_sel_ptr = sel_ptr;
+                        last_n_cells = static_cast<uint32_t>(n_cells);
                     }
                     if (!maybe_stage_nvme_kv_pages(this, qsa_idx, sel_ptr,
                                                    sel_ptr ? static_cast<uint32_t>(n_cells) : 0u,
@@ -3646,10 +3674,11 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                         return false;
                     if (!kernels::qsa_gqa_decode_i8_gated(q_t, nullptr, nullptr, nullptr, nullptr,
                                                           qfull_t, sel_ptr, d_b_tmp4096_ + t * S::kQsaQDim, n_cells,
-                                                          S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, stream_, err, kv,
+                                                          S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, stream_, err, kv_attn,
                                                           qsa_split_buf, chunk_split_floats))
                         return false;
                 }
+                if (!finish_kv_prefetch_for_qsa(qsa_idx, last_sel_ptr, last_n_cells, err)) return false;
             }
             if (!q6_proj(lw.qsa_o, d_b_tmp4096_, d_b_block_out_)) return false;
             prof_end(stats_.prof_qsa_ms);

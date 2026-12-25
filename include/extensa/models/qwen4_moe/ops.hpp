@@ -846,6 +846,10 @@ struct QsaKvView {
     uint8_t* const* idx_pages{nullptr};  // Non-null entry -> compact VRAM pooled-k page for spilled host KV page!
     bool q4_kv{false};                   // True -> Sign-Magnitude Group-32 INT4 KV (4 expert slots/1K page)
     bool idx_fp8{false};                 // True -> Group-4 FP8-E4M3 + FP16 scale K_idx (~0.32 MiB/1K page)
+    // Optional read-only per-layer prefetched VRAM page pointers (EXTENSA_KV_PREFETCH_3L):
+    // When non-null and prefetch_layer_pages[page_id] != nullptr, points directly to layer `layer_idx`'s
+    // prefetched VRAM slice (already offset to layer_idx, no layer_stride add). Writes always use `pages`.
+    uint8_t* const* prefetch_layer_pages{nullptr};
 };
 #undef EXTENSA_QSA_HD
 
