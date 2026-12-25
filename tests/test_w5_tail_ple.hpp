@@ -142,10 +142,14 @@ inline void test_fused_screened_lmhead_replays() {
     // scratch (must mirror gemv_q6_lmhead_screened_argmax_batch's layout exactly; the
     // per-batch delta is added below since slot sizes scale with the chunk batch B).
     const uint32_t nctas = std::min((R + 15u) / 16u, ops::lmhead_screen_ctas());
+    const bool large_bw = (dev.cc_major >= 12 && dev.sm_count >= 128);
     auto done_ctr_off = [&](uint32_t b) {
+        const bool b1_vec = (b == 1u && C <= 2048u && large_bw);
+        const uint32_t b1_ctas = std::min((R + 7u) / 8u, 680u);
+        const uint32_t cand_ctas = b1_vec ? std::max(nctas, b1_ctas) : nctas;
         return a256(static_cast<uint64_t>(b) * C * 2ull) +                    // x_f16
                a256(static_cast<uint64_t>(b) * (C >> 5) * 4ull) * 2ull +      // x_gsum + x_gabs
-               a256(static_cast<uint64_t>(nctas) * b * 8ull) * 2ull +         // cta_cand + cta_lb
+               a256(static_cast<uint64_t>(cand_ctas) * b * 8ull) * 2ull +     // cta_cand + cta_lb
                a256(static_cast<uint64_t>(b) * 4ull) +                        // seed_ids slot
                a256(8ull * sizeof(float)) + a256(sizeof(uint32_t));           // thr_f32 + n_union
     };
