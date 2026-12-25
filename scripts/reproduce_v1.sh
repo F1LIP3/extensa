@@ -29,6 +29,8 @@ DRY_RUN=0
 KEEP_WORKDIR=0
 WORK_DIR=""
 SERVER_PID=""
+PEAK_VRAM_MIB=0
+PREFILL_TOKS="n/a"
 
 usage() {
     cat <<'HELP'
@@ -56,8 +58,44 @@ Options:
   --skip-sleep             Skip Track 4 (0 MiB sleep/wake check)
   --keep-workdir           Keep temporary logs and logit dumps on exit
   --dry-run                Print exact commands and exit 0 without touching GPU or weights
+  --print-receipt-sample   Print a Markdown receipt with unmeasured sample fields and exit
   -h, --help               Show this help text
 HELP
+}
+
+print_receipt() {
+    local model_name=$1 spec_mode=$2 prefill=$3 plain_decode=$4 dflash_decode=$5 accepted=$6
+    local peak_vram=$7 idle_vram=$8 sleep_vram=$9 gate=${10}
+    printf '\n| %-30s | %-74s |\n' "Field" "Result"
+    printf '|%s|%s|\n' '--------------------------------' '----------------------------------------------------------------------------'
+    printf '| %-30s | %-74s |\n' "GPU / VRAM" "$GPU_LINE"
+    printf '| %-30s | %-74s |\n' "CUDA / Driver" "$CUDA_VERSION / $DRIVER_VERSION"
+    printf '| %-30s | %-74s |\n' "Extensa / Git SHA" "$EXTENSA_VERSION / $GIT_SHA"
+    printf '| %-30s | %-74s |\n' "Model / KV / Speculative" "$model_name / $KV_MODE / $spec_mode"
+    printf '| %-30s | %-74s |\n' "Prefill" "$prefill tok/s"
+    printf '| %-30s | %-74s |\n' "Decode (B=1)" "$plain_decode tok/s"
+    printf '| %-30s | %-74s |\n' "Decode (DFlash2)" "$dflash_decode tok/s"
+    printf '| %-30s | %-74s |\n' "Mean accepted tokens/round" "$accepted"
+    printf '| %-30s | %-74s |\n' "Peak VRAM" "$peak_vram MiB"
+    printf '| %-30s | %-74s |\n' "Lazy-start / idle-sleep VRAM" "$idle_vram / $sleep_vram MiB"
+    printf '| %-30s | %-74s |\n' "Parity / gate" "$gate"
+}
+
+# Sample this Extensa process's peak VRAM while a benchmark command runs.
+run_capture() {
+    local stdout_path=$1 stderr_path=$2
+    shift 2
+    local child_pid current_vram
+    "$@" > "$stdout_path" 2> "$stderr_path" &
+    child_pid=$!
+    while kill -0 "$child_pid" 2>/dev/null; do
+        if (( NVIDIA_SMI_AVAILABLE )); then
+            current_vram=$(pid_vram_mib "$child_pid")
+            (( current_vram > PEAK_VRAM_MIB )) && PEAK_VRAM_MIB=$current_vram
+        fi
+        sleep 0.2
+    done
+    wait "$child_pid"
 }
 
 die() {
@@ -105,6 +143,7 @@ while (( $# > 0 )); do
         --skip-sleep)      SKIP_SLEEP=1; shift ;;
         --keep-workdir)    KEEP_WORKDIR=1; shift ;;
         --dry-run)         DRY_RUN=1; shift ;;
+        --print-receipt-sample) DRY_RUN=1; shift ;;
         -h|--help)         usage; exit 0 ;;
         *)                 die "unknown argument: $1 (try --help)" ;;
     esac
@@ -136,7 +175,7 @@ if [[ -z "$EXTENSA_BIN" ]]; then
 fi
 
 if (( DRY_RUN )); then
-    [[ -n "$MODEL_DIR" ]] || MODEL_DIR="<MODEL_DIR>"
+    [[ -n "$MODEL_DIR" ]] || MODEL_DIR="MODEL_DIR"
 else
     [[ -n "$MODEL_DIR" ]] || die "--model DIR is required (or pass --dry-run)"
     [[ -x "$EXTENSA_BIN" ]] || die "extensa binary is not executable: $EXTENSA_BIN"
@@ -147,9 +186,36 @@ else
     if [[ -n "$LORA_DIR" && ! -d "$LORA_DIR" ]]; then
         die "lora directory not found: $LORA_DIR"
     fi
-    for tool in awk curl grep mktemp nvidia-smi sed; do
+    for tool in awk curl grep mktemp sed; do
         need_cmd "$tool"
     done
+fi
+
+MODEL_NAME=${MODEL_DIR%/}
+MODEL_NAME=${MODEL_NAME##*/}
+GPU_LINE="unavailable (nvidia-smi not found)"
+CUDA_VERSION="n/a"
+DRIVER_VERSION="n/a"
+NVIDIA_SMI_AVAILABLE=0
+if command -v nvidia-smi >/dev/null 2>&1; then
+    GPU_META=$(nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>/dev/null | head -n 1 || true)
+    if [[ -n "$GPU_META" ]]; then
+        NVIDIA_SMI_AVAILABLE=1
+        GPU_NAME=$(awk -F',' '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); print $1}' <<< "$GPU_META")
+        GPU_VRAM=$(awk -F',' '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2}' <<< "$GPU_META")
+        DRIVER_VERSION=$(awk -F',' '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $3); print $3}' <<< "$GPU_META")
+        GPU_LINE="$GPU_NAME / $GPU_VRAM"
+        CUDA_VERSION=$(nvidia-smi 2>/dev/null | sed -n \
+            -e 's/.*CUDA Version: \([^, ]*\).*/\1/p' \
+            -e 's/.*CUDA UMD Version: \([^, ]*\).*/\1/p' | head -n 1 || true)
+        [[ -n "$CUDA_VERSION" ]] || CUDA_VERSION="n/a"
+    fi
+fi
+GIT_SHA=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || printf 'n/a')
+if (( DRY_RUN )); then
+    EXTENSA_VERSION="not captured (dry-run)"
+else
+    EXTENSA_VERSION=$("$EXTENSA_BIN" --version 2>/dev/null | head -n 1 || printf 'unknown')
 fi
 
 LORA_ARGS=()
@@ -186,6 +252,21 @@ parse_decode_toks() {
     ' "$logfile"
 }
 
+# Extract prefill tok/s from an extensa generate stderr log.
+parse_prefill_toks() {
+    local logfile=$1
+    awk '
+        /\[extensa\] prefill:/ {
+            if (match($0, /\([0-9]+(\.[0-9]+)? tok\/s/)) {
+                s = substr($0, RSTART + 1, RLENGTH - 1)
+                sub(/ tok\/s$/, "", s)
+                val = s
+            }
+        }
+        END { print (val != "" ? val : "n/a") }
+    ' "$logfile"
+}
+
 # Extract dflash2 tok/round and acceptance % from stderr log.
 parse_dflash_stats() {
     local logfile=$1
@@ -199,10 +280,27 @@ parse_dflash_stats() {
     ' "$logfile"
 }
 
+# Return the mean accepted tokens per speculative round from a decode log.
+parse_mean_accepted() {
+    local logfile=$1
+    awk '
+        /\[extensa\] decode:/ {
+            if (match($0, /dflash2=[0-9]+(\.[0-9]+)? tok\/round/)) {
+                val = substr($0, RSTART + 8, RLENGTH - 18)
+            }
+        }
+        END { print (val != "" ? val : "n/a") }
+    ' "$logfile"
+}
+
 # Query VRAM MiB currently held by one compute PID via nvidia-smi.
 pid_vram_mib() {
     local pid=$1
     local out
+    if ! command -v nvidia-smi >/dev/null 2>&1; then
+        printf 'n/a\n'
+        return 0
+    fi
     out=$(nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits 2>/dev/null || true)
     awk -F',' -v p="$pid" '
         {
@@ -475,6 +573,10 @@ if (( DRY_RUN )); then
     else
         printf 'Track 4 (sleep/wake):     SKIPPED (--skip-sleep)\n'
     fi
+    print_receipt "$MODEL_NAME" \
+        "$([[ -n "$DFLASH_DIR" ]] && printf 'DFlash2; Suffix Cache off' || printf 'off; Suffix Cache off')" \
+        "not measured" "not measured" "not measured" "not measured" \
+        "not measured" "not measured" "not measured" "NOT RUN (dry-run)"
     exit 0
 fi
 
@@ -483,15 +585,15 @@ fi
 # ---------------------------------------------------------------------------
 note "=== Track 0: System & GPU Snapshot ==="
 "$EXTENSA_BIN" doctor || true
-GPU_LINE=$(nvidia-smi --query-gpu=name,compute_cap,memory.total,driver_version,power.limit --format=csv,noheader 2>/dev/null | head -n 1 || printf 'unknown')
-note "nvidia-smi: $GPU_LINE"
+note "GPU snapshot: $GPU_LINE (CUDA $CUDA_VERSION, driver $DRIVER_VERSION)"
 
 # ---------------------------------------------------------------------------
 # Track 1: Plain B=1 decode (no drafter, cold)
 # ---------------------------------------------------------------------------
 note "=== Track 1: Plain B=1 Decode (no drafter, cold, T=0.0) ==="
 PLAIN_LOG="$WORK_DIR/track1_plain.stderr"
-EXTENSA_SUFFIX_CACHE=0 "${CMD_PLAIN[@]}" > "$WORK_DIR/track1_plain.stdout" 2> "$PLAIN_LOG"
+run_capture "$WORK_DIR/track1_plain.stdout" "$PLAIN_LOG" env EXTENSA_SUFFIX_CACHE=0 "${CMD_PLAIN[@]}"
+PREFILL_TOKS=$(parse_prefill_toks "$PLAIN_LOG")
 PLAIN_TOKS=$(parse_decode_toks "$PLAIN_LOG")
 note "plain B=1 decode: ${PLAIN_TOKS} tok/s"
 
@@ -507,16 +609,17 @@ DFLASH_SPEEDUP="n/a"
 if [[ -n "$DFLASH_DIR" ]]; then
     note "=== Track 2: Lossless DFlash2 Decode (--spec-relaxed OFF, cold) ==="
     DF_G_LOG="$WORK_DIR/track2_dflash_greedy.stderr"
-    EXTENSA_SUFFIX_CACHE=0 "${CMD_DFLASH_GREEDY[@]}" > "$WORK_DIR/track2_dflash_greedy.stdout" 2> "$DF_G_LOG"
+    run_capture "$WORK_DIR/track2_dflash_greedy.stdout" "$DF_G_LOG" env EXTENSA_SUFFIX_CACHE=0 "${CMD_DFLASH_GREEDY[@]}"
     DFLASH_GREEDY_TOKS=$(parse_decode_toks "$DF_G_LOG")
     DFLASH_GREEDY_STATS=$(parse_dflash_stats "$DF_G_LOG")
     note "dflash2 greedy  (T=0.0): ${DFLASH_GREEDY_TOKS} tok/s (${DFLASH_GREEDY_STATS})"
 
     DF_S_LOG="$WORK_DIR/track2_dflash_sampled.stderr"
-    EXTENSA_SUFFIX_CACHE=0 "${CMD_DFLASH_SAMPLED[@]}" > "$WORK_DIR/track2_dflash_sampled.stdout" 2> "$DF_S_LOG"
+    run_capture "$WORK_DIR/track2_dflash_sampled.stdout" "$DF_S_LOG" env EXTENSA_SUFFIX_CACHE=0 "${CMD_DFLASH_SAMPLED[@]}"
     DFLASH_SAMPLED_TOKS=$(parse_decode_toks "$DF_S_LOG")
     DFLASH_SAMPLED_STATS=$(parse_dflash_stats "$DF_S_LOG")
     note "dflash2 sampled (T=0.7): ${DFLASH_SAMPLED_TOKS} tok/s (${DFLASH_SAMPLED_STATS})"
+    [[ "$PREFILL_TOKS" != "n/a" ]] || PREFILL_TOKS=$(parse_prefill_toks "$DF_G_LOG")
 
     DFLASH_SPEEDUP=$(awk -v a="$PLAIN_TOKS" -v b="$DFLASH_GREEDY_TOKS" '
         BEGIN {
@@ -574,12 +677,18 @@ if (( ! SKIP_SLEEP )); then
         die "server did not enter lazy-start ready state on ${BASE_URL} (see $SRV_LOG)"
     fi
     VRAM_LAZY=$(pid_vram_mib "$SERVER_PID")
+    if (( NVIDIA_SMI_AVAILABLE )); then
+        (( VRAM_LAZY > PEAK_VRAM_MIB )) && PEAK_VRAM_MIB=$VRAM_LAZY
+    fi
     note "lazy-start VRAM before first request: ${VRAM_LAZY} MiB"
 
     REQ_BODY='{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":16,"temperature":0.0}'
     RESP1=$(curl -fsS --max-time 300 -H 'Content-Type: application/json' -d "$REQ_BODY" "${BASE_URL}/v1/chat/completions")
     grep -q '"choices"' <<< "$RESP1" || die "first chat completion response missing choices"
     VRAM_AWAKE=$(pid_vram_mib "$SERVER_PID")
+    if (( NVIDIA_SMI_AVAILABLE )); then
+        (( VRAM_AWAKE > PEAK_VRAM_MIB )) && PEAK_VRAM_MIB=$VRAM_AWAKE
+    fi
     note "awake VRAM after first request: ${VRAM_AWAKE} MiB"
 
     note "waiting for --idle-sleep ${IDLE_SLEEP}s..."
@@ -597,11 +706,15 @@ if (( ! SKIP_SLEEP )); then
     WAKE_SECS=$(( T_WAKE1 - T_WAKE0 ))
     note "auto-wake succeeded in ~${WAKE_SECS}s"
 
-    if (( VRAM_LAZY == 0 && VRAM_AWAKE > 0 && VRAM_ASLEEP == 0 )); then
-        SLEEP_STATUS="PASS"
+    if (( NVIDIA_SMI_AVAILABLE )); then
+        if (( VRAM_LAZY == 0 && VRAM_AWAKE > 0 && VRAM_ASLEEP == 0 )); then
+            SLEEP_STATUS="PASS"
+        else
+            SLEEP_STATUS="FAIL"
+            OVERALL_FAIL=1
+        fi
     else
-        SLEEP_STATUS="FAIL"
-        OVERALL_FAIL=1
+        SLEEP_STATUS="UNVERIFIED (nvidia-smi unavailable)"
     fi
 
     kill "$SERVER_PID" 2>/dev/null || true
@@ -625,5 +738,26 @@ printf 'KLD vs BF16+INT8 gold:   %s %s\n' "$KLD_STATUS" "$KLD_JSON"
 printf 'Sleep/Wake VRAM proof:   %s (lazy=%s MiB, awake=%s MiB, asleep=%s MiB, wake~%ss)\n' \
     "$SLEEP_STATUS" "$VRAM_LAZY" "$VRAM_AWAKE" "$VRAM_ASLEEP" "$WAKE_SECS"
 printf '=====================================================================\n'
+
+if (( NVIDIA_SMI_AVAILABLE )); then
+    PEAK_RECEIPT=$PEAK_VRAM_MIB
+    IDLE_RECEIPT=$VRAM_LAZY
+    SLEEP_RECEIPT=$VRAM_ASLEEP
+else
+    PEAK_RECEIPT="n/a"
+    IDLE_RECEIPT="n/a"
+    SLEEP_RECEIPT="n/a"
+fi
+if [[ -n "$DFLASH_DIR" ]]; then
+    SPEC_MODE="DFlash2; Suffix Cache off"
+    ACCEPTED=$(parse_mean_accepted "$DF_G_LOG")
+else
+    SPEC_MODE="off; Suffix Cache off"
+    ACCEPTED="n/a"
+fi
+[[ "$DFLASH_GREEDY_TOKS" != "skipped" ]] || DFLASH_GREEDY_TOKS="n/a"
+GATE_STATUS="KLD $KLD_STATUS; sleep/wake $SLEEP_STATUS"
+print_receipt "$MODEL_NAME" "$SPEC_MODE" "$PREFILL_TOKS" "$PLAIN_TOKS" \
+    "$DFLASH_GREEDY_TOKS" "$ACCEPTED" "$PEAK_RECEIPT" "$IDLE_RECEIPT" "$SLEEP_RECEIPT" "$GATE_STATUS"
 
 exit "$OVERALL_FAIL"

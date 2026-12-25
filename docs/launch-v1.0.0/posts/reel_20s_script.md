@@ -1,29 +1,71 @@
-<!-- Draft 20-second terminal demo reel shot list for Extensa v1.0.0. Replace all [TBD: ...] placeholders with verified release-binary recordings before export. -->
+# Extensa v1.0.0 — 20-Second Live Telemetry Reel
 
-# Extensa `v1.0.0` — 20-Second Terminal Visual Shot List
+**Format:** 1080×1920 or 1920×1080, 60 fps. Record real terminal output; use clean cuts, not simulated meters or fabricated benchmark values. Keep shell prompts as `$ ` and do not expose local usernames, hostnames, or model paths.
 
-**Format:** 1080×1920 vertical (9:16) or 1920×1080 landscape, 60 fps, dark monospace terminal (`#0D0F12` background, crisp high-contrast foreground, subtle accent on status lines only). Zero hype captions, zero floating emojis, zero synthetic progress bars—real terminal output only.
+## Capture setup
 
-**Audio / Voiceover:** Optional dry voiceover (or clean terminal keyclicks + silence). Keep spoken copy under ~45 words total so the terminal output carries the proof.
+Set these in the recording shell before capture. Their values stay out of the recorded command history and on-screen output:
 
-| Time | Duration | Screen Layout | Exact On-Screen Command / Output | Subtle Lower-Third Label |
-|---|---:|---|---|---|
-| **0:00 – 0:04** | 4 s | Full-screen terminal (top pane: `extensa doctor`; bottom pane: `nvidia-smi` showing **0 MiB** before first request) | `$ extensa doctor`<br>`Extensa 1.0.0 (git [TBD: FINAL_RELEASE_COMMIT_SHA])`<br>`GPU 0: NVIDIA GeForce RTX 5060 Laptop GPU (sm_120), 8151 MiB VRAM`<br>`Libraries: liburing OK, PCRE2 OK`<br>`$ extensa serve ~/.local/share/extensa/base --lora ~/.local/share/extensa/lora --dflash ~/.local/share/extensa/dflash2 --ctx 131072 --lazy-start --idle-sleep 15`<br>`[extensa-srv] READY http://127.0.0.1:8087 (0 MiB VRAM)` | `35B MoE · 8 GB GPU · zero Python` |
-| **0:04 – 0:09** | 5 s | Split screen: left pane `extensa generate` live streaming C++20 code; right pane live `nvidia-smi` VRAM meter | `$ EXTENSA_SUFFIX_CACHE=0 extensa generate ~/.local/share/extensa/base --dflash ~/.local/share/extensa/dflash2 --prompt-file prompt.txt --effort off --temp 0.0 --max-tokens 256`<br>*(tokens stream cleanly in real time)*<br>`[extensa] decode: 256 tok in [TBD: FINAL_5060_GREEDY_ELAPSED]s ([TBD: FINAL_5060_GREEDY_TOKS] tok/s \| dflash2=[TBD: FINAL_5060_DFLASH_TAU] tok/round)` | `Raw safetensors · lossless B=8 DFlash2` |
-| **0:09 – 0:13** | 4 s | Hard cut to RTX 5090 (32 GB, all-VRAM CUDA graphs) running the exact same command | `[extensa] ready: vram_cache=10240/10240 slots [KV=INT8]`<br>*(tokens stream in ~0.3 s)*<br>`[extensa] decode: 256 tok in [TBD: FINAL_5090_GREEDY_ELAPSED]s ([TBD: FINAL_5090_GREEDY_TOKS] tok/s \| dflash2=[TBD: FINAL_5090_DFLASH_TAU] tok/round)` | `Same binary on 32 GB · all-VRAM graphs` |
-| **0:13 – 0:17** | 4 s | Two stacked terminal panes: top = KLD gate output; bottom = `--idle-sleep` releasing VRAM back to `0 MiB` | Top: `$ python3 tools/eval_kld.py gold.f32 cand.f32`<br>`{"kld": [TBD: FINAL_5090_KLD_DECODE], "limit": 0.025, "top5_pct": 100.0}` *(exit 0)*<br>Bottom: `[extensa] idle-sleep triggered: releasing VRAM...`<br>`$ nvidia-smi --query-compute-apps=pid,used_gpu_memory`<br>`(0 MiB allocated)` | `KLD <= 0.025 vs BF16 gold · 0 MiB idle` |
-| **0:17 – 0:20** | 3 s | Clean dark end-card with two monospace commands centered | `extensa setup claude-code --ctx 131072 --apply`<br>`./scripts/reproduce_v1.sh`<br><br>`github.com/dialectmaterial/extensa · Apache-2.0` | `Single-client local CUDA · verify yourself` |
+```bash
+export PS1='$ '
+export EXTENSA_BIN=./build/extensa
+export EXTENSA_MODEL_DIR=/path/to/local/model
+export EXTENSA_DFLASH_DIR=/path/to/local/dflash2
+```
 
-## Optional 40-Word Dry Voiceover (fits 0:00–0:19)
+Record the full reproduction run once; it captures the measured prefill/decode rates, DFlash2 mean accepted tokens per round, parity gate, and lazy-start/sleep VRAM values in its final Markdown receipt:
 
-- **0:00–0:04:** "One C++ binary, no Python. Qwen4 35B straight from raw safetensors, starting at zero megabytes of VRAM."
-- **0:04–0:09:** "On an eight-gigabyte laptop GPU with lossless DFlash2: `[TBD: FINAL_5060_GREEDY_TOKS]` tokens a second."
-- **0:09–0:13:** "Same binary on a 5090 with all experts in VRAM: `[TBD: FINAL_5090_GREEDY_TOKS]`."
-- **0:13–0:17:** "Under the 0.025 KLD gate against BF16 gold, and back to zero VRAM when idle."
-- **0:17–0:20:** "Reproduce every line on your own GPU."
+```bash
+./scripts/reproduce_v1.sh \
+  --bin "$EXTENSA_BIN" \
+  --model "$EXTENSA_MODEL_DIR" \
+  --dflash "$EXTENSA_DFLASH_DIR" \
+  --skip-kld \
+  --idle-sleep 1
+```
 
-## Recording Checklist
+The built-in `generate` telemetry reports the DFlash2 **mean accepted tokens per round** and acceptance percentage after each generation. Keep that actual summary visible after the live token stream; do not stage invented per-round samples or rates. For the sleep/wake close-up, use the same one-second `--idle-sleep` setting and record the `nvidia-smi` snapshots from this run.
 
-- Hide personal shell prompts (`PS1='$ '`) and directory paths (export `EXTENSA_MODEL_DIR=~/.local/share/extensa`) before recording so no local usernames or hostnames appear on screen.
-- Record all timings directly from the tagged `v1.0.0` release binary with `EXTENSA_SUFFIX_CACHE=0` and `--spec-relaxed` OFF.
-- Verify the final exported clip has zero mismatched numbers against the `tools/verify_v1.py` receipt.
+## Second-by-second edit
+
+| Time | Picture and actual capture |
+|---|---|
+| 0:00–0:01 | Clean terminal, `$ "$EXTENSA_BIN" --version`; hold the actual version and compiled model line. |
+| 0:01–0:02 | Cut to `$ nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader`; show the detected card, VRAM, and driver. |
+| 0:02–0:03 | `$ "$EXTENSA_BIN" doctor`; frame the real local runtime checks. |
+| 0:03–0:04 | Start the recorded reproduction command; show `Track 1 (plain B=1)` beginning. |
+| 0:04–0:05 | Keep the prompt out of frame; show generated tokens streaming. |
+| 0:05–0:06 | Keep streaming output on screen; no speed overlay. |
+| 0:06–0:07 | Cut to `Track 2` starting the DFlash2 greedy run. |
+| 0:07–0:08 | Show actual streamed output with a small live `nvidia-smi` query in a second pane. |
+| 0:08–0:09 | Hold the measured `[extensa] prefill:` and `[extensa] decode:` lines when emitted. |
+| 0:09–0:10 | Hold the real `dflash2=… tok/round (accept …%, … rounds)` line: average accepted tokens per round plus acceptance rate. |
+| 0:10–0:11 | Briefly show the sampled DFlash2 track and its own emitted rate; no comparison number unless captured. |
+| 0:11–0:12 | Cut to the script's lazy-start server check; show `--lazy-start --idle-sleep 1`. |
+| 0:12–0:13 | Show the actual `nvidia-smi --query-compute-apps=pid,used_gpu_memory` output before the request (0 MiB only if measured). |
+| 0:13–0:14 | Trigger the script's first local request; show the live wake, without exposing the request path or model directory. |
+| 0:14–0:15 | Show actual post-request VRAM use from the script receipt. |
+| 0:15–0:16 | Let the one-second idle timer elapse; use a hard cut only to remove dead time. |
+| 0:16–0:17 | Show the measured idle-sleep VRAM query; label `0 MiB` only if the capture reports zero. |
+| 0:17–0:18 | Trigger the post-sleep request; show successful automatic wake and measured wake time. |
+| 0:18–0:19 | End on the receipt rows for prefill, decode, mean accepted tokens/round, peak/idle VRAM, and parity/gate. |
+| 0:19–0:20 | Minimal end card: `Extensa · Qwen4 MoE · reproduce_v1.sh`; no performance claim. |
+
+## Exact close-up commands
+
+Use these in separate terminal panes when recording the focused telemetry shots:
+
+```bash
+nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits
+```
+
+```bash
+./scripts/reproduce_v1.sh \
+  --bin "$EXTENSA_BIN" \
+  --model "$EXTENSA_MODEL_DIR" \
+  --dflash "$EXTENSA_DFLASH_DIR" \
+  --skip-kld \
+  --idle-sleep 1
+```
+
+Use real output from the tagged release binary and retain its actual KV mode, DFlash2 mode, and gate status in the receipt. If a GPU metric is unavailable or a check is skipped, leave that state visible; never replace it with a claimed measurement.
