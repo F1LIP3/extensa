@@ -544,112 +544,113 @@ async def run_live_rollout(
             docker_image=str(task.get("docker_image") or docker_image),
             allow_host=allow_host,
         )
-        async with semaphore:
-            if diversify:
-                # The server has no per-token sampling controls. Generate only the eligible
-                # prefix here, then condition the ordinary-temperature rollout on it.
-                prefix_payload: dict[str, Any] = {
-                    "model": model,
-                    "messages": messages,
-                    "temperature": first_temp,
-                    "top_p": top_p,
-                    "max_tokens": diversify_tokens,
-                    "reasoning_effort": effort,
-                    "preserve_thinking": True,
-                    "seed": seed + sample_idx * 1009,
-                }
-                prefix_resp = await asyncio.to_thread(
-                    _chat_completion_sync, base_url, prefix_payload, api_key
-                )
-                prefix_usage = prefix_resp.get("usage") or {}
-                turn_usage.append({
-                    "prompt_tokens": int(prefix_usage.get("prompt_tokens") or 0),
-                    "completion_tokens": int(prefix_usage.get("completion_tokens") or 0),
-                    "cached_tokens": int((prefix_usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0),
-                })
-                out_tokens += int(prefix_usage.get("completion_tokens") or 0)
-                reasoning_tokens += int(
-                    (prefix_usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0
-                )
-                prefix_msg = ((prefix_resp.get("choices") or [{}])[0].get("message") or {})
-                prefix_reasoning, prefix_content = _extract_think_and_content(prefix_msg)
-                prefix_entry: dict[str, Any] = {"role": "assistant", "content": prefix_content}
-                if prefix_reasoning:
-                    prefix_entry["reasoning_content"] = prefix_reasoning
-                if prefix_msg.get("tool_calls"):
-                    prefix_entry["tool_calls"] = prefix_msg["tool_calls"]
-                if prefix_content or prefix_reasoning or prefix_msg.get("tool_calls"):
-                    messages.append(prefix_entry)
+        async def _call_llm(payload: dict[str, Any]) -> dict[str, Any]:
+            async with semaphore:
+                return await asyncio.to_thread(_chat_completion_sync, base_url, payload, api_key)
 
-            for _turn in range(int(task.get("max_turns", 16))):
-                payload: dict[str, Any] = {
-                    "model": model,
-                    "messages": messages,
-                    "temperature": temperature if effort != "off" else min(temperature, 0.7),
-                    "top_p": top_p,
-                    "max_tokens": max_tokens,
-                    "reasoning_effort": effort,
-                    "preserve_thinking": True,
-                    "seed": seed + sample_idx * 1009 + _turn + 1,
-                }
-                if tools:
-                    payload["tools"] = tools
-                resp = await asyncio.to_thread(_chat_completion_sync, base_url, payload, api_key)
-                usage = resp.get("usage") or {}
-                # Per-request token counts: Gate 0 checks the trainer's rendering against prompt_tokens.
-                turn_usage.append({"prompt_tokens": int(usage.get("prompt_tokens") or 0),
-                                   "completion_tokens": int(usage.get("completion_tokens") or 0),
-                                   "cached_tokens": int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)})
-                out_tokens += int(usage.get("completion_tokens") or 0)
-                reasoning_tokens += int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
-                choice = (resp.get("choices") or [{}])[0]
-                msg = choice.get("message") or {}
-                reasoning, content = _extract_think_and_content(msg)
-                tcalls = msg.get("tool_calls") or []
-                # Thinking lives only in reasoning_content: the chat template renders it, so repeating it
-                # inside content would render it twice (and train on a sequence the server never saw).
-                assistant_entry: dict[str, Any] = {"role": "assistant", "content": content}
-                if reasoning:
-                    assistant_entry["reasoning_content"] = reasoning
-                if tcalls:
-                    assistant_entry["tool_calls"] = tcalls
-                messages.append(assistant_entry)
+        if diversify:
+            # The server has no per-token sampling controls. Generate only the eligible
+            # prefix here, then condition the ordinary-temperature rollout on it.
+            prefix_payload: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "temperature": first_temp,
+                "top_p": top_p,
+                "max_tokens": diversify_tokens,
+                "reasoning_effort": effort,
+                "preserve_thinking": True,
+                "seed": seed + sample_idx * 1009,
+            }
+            prefix_resp = await _call_llm(prefix_payload)
+            prefix_usage = prefix_resp.get("usage") or {}
+            turn_usage.append({
+                "prompt_tokens": int(prefix_usage.get("prompt_tokens") or 0),
+                "completion_tokens": int(prefix_usage.get("completion_tokens") or 0),
+                "cached_tokens": int((prefix_usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0),
+            })
+            out_tokens += int(prefix_usage.get("completion_tokens") or 0)
+            reasoning_tokens += int(
+                (prefix_usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0
+            )
+            prefix_msg = ((prefix_resp.get("choices") or [{}])[0].get("message") or {})
+            prefix_reasoning, prefix_content = _extract_think_and_content(prefix_msg)
+            prefix_entry: dict[str, Any] = {"role": "assistant", "content": prefix_content}
+            if prefix_reasoning:
+                prefix_entry["reasoning_content"] = prefix_reasoning
+            if prefix_msg.get("tool_calls"):
+                prefix_entry["tool_calls"] = prefix_msg["tool_calls"]
+            if prefix_content or prefix_reasoning or prefix_msg.get("tool_calls"):
+                messages.append(prefix_entry)
 
-                if not tcalls:
-                    final_content = content
-                    break
+        for _turn in range(int(task.get("max_turns", 16))):
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "temperature": temperature if effort != "off" else min(temperature, 0.7),
+                "top_p": top_p,
+                "max_tokens": max_tokens,
+                "reasoning_effort": effort,
+                "preserve_thinking": True,
+                "seed": seed + sample_idx * 1009 + _turn + 1,
+            }
+            if tools:
+                payload["tools"] = tools
+            resp = await _call_llm(payload)
+            usage = resp.get("usage") or {}
+            # Per-request token counts: Gate 0 checks the trainer's rendering against prompt_tokens.
+            turn_usage.append({"prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                               "completion_tokens": int(usage.get("completion_tokens") or 0),
+                               "cached_tokens": int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)})
+            out_tokens += int(usage.get("completion_tokens") or 0)
+            reasoning_tokens += int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+            choice = (resp.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            reasoning, content = _extract_think_and_content(msg)
+            tcalls = msg.get("tool_calls") or []
+            # Thinking lives only in reasoning_content: the chat template renders it, so repeating it
+            # inside content would render it twice (and train on a sequence the server never saw).
+            assistant_entry: dict[str, Any] = {"role": "assistant", "content": content}
+            if reasoning:
+                assistant_entry["reasoning_content"] = reasoning
+            if tcalls:
+                assistant_entry["tool_calls"] = tcalls
+            messages.append(assistant_entry)
 
-                for tc in tcalls:
-                    num_tool_calls += 1
-                    fn = tc.get("function") or {}
-                    tname = str(fn.get("name") or "")
-                    raw_args = fn.get("arguments") or "{}"
-                    sig = f"{tname}:{raw_args}"
-                    call_sigs.append(sig)
-                    if detect_tool_loop(call_sigs):
-                        loop_detected = True
-                    norm = normalize_tool_call(harness, tname, raw_args)
-                    if norm["pi_leak"]:
-                        pi_leak = True
-                    if not norm["valid"]:
-                        bad_schema = True
-                        messages.append({
-                            "role": "tool",
-                            "tool_call_id": tc.get("id", f"call_{num_tool_calls}"),
-                            "content": f"schema error: {norm['error']}",
-                        })
-                        continue
-                    outputs = []
-                    for act in norm["actions"]:
-                        rc, out = await asyncio.to_thread(executor.execute, act)
-                        outputs.append(f"[exit={rc}]\n{out}")
+            if not tcalls:
+                final_content = content
+                break
+
+            for tc in tcalls:
+                num_tool_calls += 1
+                fn = tc.get("function") or {}
+                tname = str(fn.get("name") or "")
+                raw_args = fn.get("arguments") or "{}"
+                sig = f"{tname}:{raw_args}"
+                call_sigs.append(sig)
+                if detect_tool_loop(call_sigs):
+                    loop_detected = True
+                norm = normalize_tool_call(harness, tname, raw_args)
+                if norm["pi_leak"]:
+                    pi_leak = True
+                if not norm["valid"]:
+                    bad_schema = True
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tc.get("id", f"call_{num_tool_calls}"),
-                        "content": "\n---\n".join(outputs)[:16384],
+                        "content": f"schema error: {norm['error']}",
                     })
-                if loop_detected:
-                    break
+                    continue
+                outputs = []
+                for act in norm["actions"]:
+                    rc, out = await asyncio.to_thread(executor.execute, act)
+                    outputs.append(f"[exit={rc}]\n{out}")
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc.get("id", f"call_{num_tool_calls}"),
+                    "content": "\n---\n".join(outputs)[:16384],
+                })
+            if loop_detected:
+                break
 
         # Post-hoc verification (hidden test command). The verifier is mounted only now.
         verified = False
@@ -800,6 +801,10 @@ def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
 async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     tasks = manifest["tasks"]
+    task_start = int(getattr(args, "task_start", 0) or 0)
+    task_end = int(getattr(args, "task_end", 0) or 0)
+    if task_start > 0 or task_end > 0:
+        tasks = tasks[task_start : (task_end if task_end > 0 else None)]
     if args.limit > 0:
         tasks = tasks[: args.limit]
 
@@ -808,6 +813,8 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     reflection_records: list[dict[str, Any]] = []
     first_token_diversify = bool(getattr(args, "first_token_diversify", args.group_size > 1))
     diversify_tokens = int(getattr(args, "diversify_tokens", 2))
+    adaptive_group = bool(getattr(args, "adaptive_group", False))
+    group_by_task = bool(getattr(args, "group_by_task", True))
     if not 1 <= diversify_tokens <= 2:
         raise ValueError("--diversify-tokens must be 1 or 2")
     if args.dry_run:
@@ -834,28 +841,30 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="extensa_v05_probe_") as probe:
             SandboxExecutor(Path(probe), backend=args.sandbox, docker_image=getattr(args, "docker_image", ""),
                             allow_host=getattr(args, "trusted_local_fixtures", False))
+        # Semaphore guards single-stream GPU inference calls while bwrap sandboxes overlap on CPU.
         sem = asyncio.Semaphore(max(1, args.concurrency))
         out_dir_live = Path(args.out_dir)
         out_dir_live.mkdir(parents=True, exist_ok=True)
         traj_path = out_dir_live / "trajectories.jsonl"
         progress_path = out_dir_live / "progress.json"
-        total = len(tasks) * args.group_size
-        done = {"n": 0, "pass": 0, "errors": 0}
+        eff_max_group = min(args.group_size, 4) if adaptive_group else args.group_size
+        total = len(tasks) * eff_max_group
+        done = {"n": 0, "pass": 0, "errors": 0, "tasks_done": 0, "stopped_early_2": 0}
 
-        async def logged(coro: Any, tid: str, s_idx: int) -> dict[str, Any]:
+        async def logged(coro: Any, task: dict[str, Any], s_idx: int, g_size: int) -> dict[str, Any]:
+            tid = task["task_id"]
             # Append every finished rollout so a long run is observable and survives a crash.
             try:
                 traj = await coro
             except Exception as exc:  # noqa: BLE001 - one failed request must not sink the batch
-                task = next(t for t in tasks if t["task_id"] == tid)
                 traj = {
                     "task_id": tid, "sample_idx": s_idx, "rollout_idx": s_idx,
                     "source": task.get("source"), "harness": task.get("harness"),
                     "effort": task.get("effort"), "task_prompt": task.get("prompt"),
-                    "diversify_tokens": diversify_tokens if first_token_diversify and args.group_size > 1 else 0,
+                    "diversify_tokens": diversify_tokens if first_token_diversify and g_size > 1 else 0,
                     "first_token_temp": (
-                        _first_token_temp(args.temperature, s_idx, args.group_size)
-                        if first_token_diversify and args.group_size > 1 else args.temperature
+                        _first_token_temp(args.temperature, s_idx, g_size)
+                        if first_token_diversify and g_size > 1 else args.temperature
                     ),
                     "canary": bool(task.get("canary")), "error": sanitize_diagnostic(
                         f"{type(exc).__name__}: {exc}"
@@ -872,43 +881,87 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                 raise SystemExit(f"HALT: impossible canary {tid}#{s_idx} passed verification; the verifier was bypassed. "
                                  f"See {traj_path} and CANARY_ALERT.json.")
             progress_path.write_text(json.dumps({
-                "completed": done["n"], "total": total, "passed": done["pass"], "errors": done["errors"],
+                "completed": done["n"], "max_total": total, "tasks_done": done["tasks_done"],
+                "tasks_total": len(tasks), "passed": done["pass"], "errors": done["errors"],
+                "stopped_early_2": done["stopped_early_2"],
                 "elapsed_s": round(time.monotonic() - t0, 1)}) + "\n", encoding="utf-8")
-            print(f"[rollout] {done['n']}/{total} {tid}#{s_idx} v_exec={traj.get('v_exec')} "
-                  f"tok={traj.get('output_tokens', 0)} calls={traj.get('num_tool_calls', 0)}"
+            print(f"[rollout] {done['n']}/{total} (task {done['tasks_done']}/{len(tasks)}) {tid}#{s_idx} "
+                  f"v_exec={traj.get('v_exec')} tok={traj.get('output_tokens', 0)} calls={traj.get('num_tool_calls', 0)}"
                   + (f" error={traj['error']}" if "error" in traj else ""), file=sys.stderr, flush=True)
             return traj
 
-        coros = []
-        meta = []
-        for task in tasks:
-            for s in range(args.group_size):
-                meta.append(task["task_id"])
-                coros.append(logged(
-                    run_live_rollout(
-                        task=task,
-                        sample_idx=s,
-                        base_url=args.base_url,
-                        model=args.model,
-                        api_key=args.api_key,
-                        temperature=args.temperature,
-                        top_p=args.top_p,
-                        max_tokens=args.max_tokens,
-                        sandbox_backend=args.sandbox,
-                        semaphore=sem,
-                        hydrated_root=hydrated_root,
-                        docker_image=getattr(args, "docker_image", ""),
-                        allow_host=getattr(args, "trusted_local_fixtures", False),
-                        group_size=args.group_size,
-                        first_token_diversify=first_token_diversify,
-                        diversify_tokens=diversify_tokens,
-                        seed=args.seed,
-                    ), task["task_id"], s))
-        results = await asyncio.gather(*coros)
+        def _make_attempt(task: dict[str, Any], s: int, g_size: int) -> Any:
+            return logged(
+                run_live_rollout(
+                    task=task,
+                    sample_idx=s,
+                    base_url=args.base_url,
+                    model=args.model,
+                    api_key=args.api_key,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    max_tokens=args.max_tokens,
+                    sandbox_backend=args.sandbox,
+                    semaphore=sem,
+                    hydrated_root=hydrated_root,
+                    docker_image=getattr(args, "docker_image", ""),
+                    allow_host=getattr(args, "trusted_local_fixtures", False),
+                    group_size=g_size,
+                    first_token_diversify=first_token_diversify,
+                    diversify_tokens=diversify_tokens,
+                    seed=args.seed,
+                ),
+                task,
+                s,
+                g_size,
+            )
+
+        results: list[dict[str, Any]] = []
+        if group_by_task or adaptive_group:
+            # Keep 1 task active at a time so Extensa's KV prefix cache stays hot across attempts,
+            # while overlapping attempts' CPU bwrap execution with single-stream GPU inference.
+            for task in tasks:
+                tid = task["task_id"]
+                if adaptive_group:
+                    wave1_n = min(2, eff_max_group)
+                    wave1 = list(await asyncio.gather(*[_make_attempt(task, s, eff_max_group) for s in range(wave1_n)]))
+                    task_trajs = list(wave1)
+                    passes_w1 = sum(1 for t in wave1 if t.get("v_exec") == 1)
+                    is_canary = bool(task.get("canary"))
+                    # Stop at 2 if trivial 2/2 pass (OPSD still uses it) or canary already verified 0/2.
+                    if (passes_w1 == wave1_n and wave1_n >= 2) or is_canary:
+                        done["stopped_early_2"] += 1
+                    elif eff_max_group > wave1_n:
+                        wave2 = list(await asyncio.gather(
+                            *[_make_attempt(task, s, eff_max_group) for s in range(wave1_n, eff_max_group)]
+                        ))
+                        task_trajs.extend(wave2)
+                else:
+                    task_trajs = list(await asyncio.gather(
+                        *[_make_attempt(task, s, args.group_size) for s in range(args.group_size)]
+                    ))
+                done["tasks_done"] += 1
+                results.extend(task_trajs)
+                for traj in task_trajs:
+                    if "error" not in traj and not traj.get("canary"):
+                        groups_raw.setdefault(tid, []).append(traj)
+            progress_path.write_text(json.dumps({
+                "completed": done["n"], "max_total": total, "tasks_done": done["tasks_done"],
+                "tasks_total": len(tasks), "passed": done["pass"], "errors": done["errors"],
+                "stopped_early_2": done["stopped_early_2"],
+                "elapsed_s": round(time.monotonic() - t0, 1)}) + "\n", encoding="utf-8")
+        else:
+            coros = []
+            meta = []
+            for task in tasks:
+                for s in range(args.group_size):
+                    meta.append(task["task_id"])
+                    coros.append(_make_attempt(task, s, args.group_size))
+            results = list(await asyncio.gather(*coros))
+            for tid, traj in zip(meta, results):
+                if "error" not in traj and not traj.get("canary"):
+                    groups_raw.setdefault(tid, []).append(traj)
         reflection_records = results
-        for tid, traj in zip(meta, results):
-            if "error" not in traj and not traj.get("canary"):
-                groups_raw.setdefault(tid, []).append(traj)
 
     grpo_groups, dpo_pairs = build_training_records(groups_raw, min_std=DAPO_MIN_STD)
     out_dir = Path(args.out_dir)
@@ -988,6 +1041,47 @@ def self_test() -> int:
     return 0
 
 
+def merge_shard_trajectories(shard_paths: list[Path], out_dir: Path, emit_reflections: bool = True) -> dict[str, Any]:
+    """Merge sharded trajectories.jsonl files and emit unified GRPO, DPO, and reflection records."""
+    all_records: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for sp in shard_paths:
+        with sp.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                key = (str(rec.get("task_id", "")), int(rec.get("sample_idx", rec.get("rollout_idx", -1))))
+                if key in seen:
+                    continue
+                seen.add(key)
+                all_records.append(rec)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_jsonl(out_dir / "trajectories.jsonl", all_records)
+    groups_raw: dict[str, list[dict[str, Any]]] = {}
+    for rec in all_records:
+        if "error" not in rec and not rec.get("canary"):
+            groups_raw.setdefault(str(rec["task_id"]), []).append(rec)
+    grpo_groups, dpo_pairs = build_training_records(groups_raw, min_std=DAPO_MIN_STD)
+    write_jsonl(out_dir / "grpo_groups.jsonl", grpo_groups)
+    write_jsonl(out_dir / "dpo_pairs.jsonl", dpo_pairs)
+    reflections: list[dict[str, Any]] = []
+    if emit_reflections:
+        reflections = build_reflection_traces(all_records)
+        write_jsonl(out_dir / "reflections.jsonl", reflections)
+    return {
+        "mode": "merge",
+        "shards": [str(p) for p in shard_paths],
+        "trajectories": len(all_records),
+        "tasks": len(groups_raw),
+        "grpo_groups_kept": len(grpo_groups),
+        "dpo_pairs_built": len(dpo_pairs),
+        "reflection_traces": len(reflections),
+        "out_dir": str(out_dir),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--manifest", type=Path, default=HERE / "envs" / "manifest.json")
@@ -995,8 +1089,21 @@ def main() -> int:
     ap.add_argument("--base-url", default=os.environ.get("EXTENSA_URL", "http://127.0.0.1:8080"))
     ap.add_argument("--model", default="Qwen/Qwen4-35B-A3B")
     ap.add_argument("--api-key", default=os.environ.get("EXTENSA_API_KEY", ""))
-    ap.add_argument("--concurrency", type=int, default=4)
+    ap.add_argument("--concurrency", type=int, default=1,
+                    help="Concurrent in-flight LLM requests to extensa serve (1 keeps single-stream GPU + prefix cache hot while bwrap sandboxes overlap on CPU)")
     ap.add_argument("--group-size", type=int, default=6)
+    ap.add_argument("--adaptive-group", action="store_true",
+                    help="Adaptive 2->4 group sizing: run 2 tries first, stop at 2 on trivial 2/2 pass, else run 2 more and stop at 4")
+    grp_mode = ap.add_mutually_exclusive_group()
+    grp_mode.add_argument("--group-by-task", dest="group_by_task", action="store_true",
+                          help="Keep 1 task active at a time so Extensa's KV prefix cache stays hot across attempts (default)")
+    grp_mode.add_argument("--no-group-by-task", dest="group_by_task", action="store_false",
+                          help="Interleave all tasks concurrently")
+    ap.set_defaults(group_by_task=True)
+    ap.add_argument("--task-start", type=int, default=0, help="Inclusive task index slice start for multi-GPU sharding")
+    ap.add_argument("--task-end", type=int, default=0, help="Exclusive task index slice end (0 = to end)")
+    ap.add_argument("--merge-trajectories", type=Path, nargs="+", default=None,
+                    help="Merge sharded trajectories.jsonl files into --out-dir and rebuild GRPO/DPO/reflections")
     ap.add_argument("--temperature", type=float, default=0.7)
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--max-tokens", type=int, default=8192)
@@ -1027,6 +1134,10 @@ def main() -> int:
     args = ap.parse_args()
     if args.self_test:
         return self_test()
+    if args.merge_trajectories:
+        summary = merge_shard_trajectories(args.merge_trajectories, args.out_dir, emit_reflections=True)
+        print(json.dumps(summary, indent=2))
+        return 0
     summary = asyncio.run(run_pipeline(args))
     print(json.dumps(summary, indent=2))
     return 0
