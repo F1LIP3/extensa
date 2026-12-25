@@ -165,14 +165,19 @@ def collect_provenance(args: argparse.Namespace, gpu: Dict[str, Any], tier: Dict
     }
 
 
-def _guard_no_spec_relaxed(flags: str) -> None:
-    if "--spec-relaxed" in shlex.split(flags):
-        raise ValueError("--spec-relaxed is forbidden in verify_v1.py headline verification tracks")
+def _guard_extra_args(flags: str) -> None:
+    for tok in shlex.split(flags):
+        if tok == "--spec-relaxed" or tok.startswith("--spec-relaxed="):
+            raise ValueError("--spec-relaxed is forbidden in verify_v1.py headline verification tracks")
+        if tok in ("--prefix-cache-disk-mib", "--prefix-cache-dir") or tok.startswith(
+            ("--prefix-cache-disk-mib=", "--prefix-cache-dir=")
+        ):
+            raise ValueError(f"{tok} conflicts with verify_v1.py cold-cache isolation (--prefix-cache-disk-mib 0)")
 
 
 def build_plan(args: argparse.Namespace, tier: Dict[str, Any], out_dir: Path) -> List[Dict[str, Any]]:
     """Construct the exact 6-track verification command plan."""
-    _guard_no_spec_relaxed(args.extra_args)
+    _guard_extra_args(args.extra_args)
     extra = shlex.split(args.extra_args)
     ctx = int(tier["ctx"])
     kv_mode = tier["kv_mode"]
@@ -194,7 +199,7 @@ def build_plan(args: argparse.Namespace, tier: Dict[str, Any], out_dir: Path) ->
     # Track 2: Fresh sampled coding (T=0.7, cold: EXTENSA_SUFFIX_CACHE=0, disk prefix cache 0, --spec-relaxed OFF).
     # Runs via bench_suite.parse_prompts/engine/suite with a custom runner so EXTENSA_SUFFIX_CACHE=0 is preserved
     # (tools/bench_suite.py's standalone measure() strips all EXTENSA_* env vars).
-    t2_flags = shlex.join([*dflash_args, *lora_args, "--kv-mode", kv_mode, *extra])
+    t2_flags = shlex.join([*dflash_args, *lora_args, "--kv-mode", kv_mode, "--prefix-cache-disk-mib", "0", *extra])
     t2_cmd = [
         sys.executable, str(SCRIPT_DIR / "bench_suite.py"),
         "--bin", args.bin, "--model", args.model,
@@ -212,7 +217,8 @@ def build_plan(args: argparse.Namespace, tier: Dict[str, Any], out_dir: Path) ->
         "--prefix-cache-disk-mib", "0", *extra,
     ]
 
-    # Track 4: Greedy coding (T=0.0, paired ABBA via bench_ab.py, EXTENSA_SUFFIX_CACHE=0).
+    # Track 4: Greedy coding (T=0.0, paired ABBA via bench_ab.py, EXTENSA_SUFFIX_CACHE=0, disk prefix cache 0).
+    t4_extra = ["--prefix-cache-disk-mib", "0", *extra]
     t4_cmd = [
         sys.executable, str(SCRIPT_DIR / "bench_ab.py"),
         "--bin-a", args.bin, "--aa",
@@ -222,10 +228,9 @@ def build_plan(args: argparse.Namespace, tier: Dict[str, Any], out_dir: Path) ->
         "--effort", "off", "--temp", "0.0", "--max-tokens", "256", "--seed", "42",
         "--no-profile", "--pairs", str(args.abba_pairs),
         "--env-a", "EXTENSA_SUFFIX_CACHE=0",
+        "--extra-args", shlex.join(t4_extra),
         "--json-out", str(out_dir / "track4_greedy_abba.json"),
     ]
-    if extra:
-        t4_cmd += ["--extra-args", shlex.join(extra)]
     if args.lora:
         t4_cmd += ["--extra-args-a", shlex.join(lora_args)]
 
@@ -330,18 +335,23 @@ def build_plan(args: argparse.Namespace, tier: Dict[str, Any], out_dir: Path) ->
         {
             "track": 6,
             "id": "exactness_kld_and_lora_gate",
-            "title": "Exactness KLD (<= 0.025 decode + prefill repeatability) + optional LoRA gate",
+            "title": (
+                "Exactness KLD (<= 0.025 decode + prefill repeatability) + optional LoRA gate"
+                if tier["all_vram_mode"]
+                else "Exactness KLD (<= 0.025 decode; prefill repeatability exempt on hybrid) + optional LoRA gate"
+            ),
             "env_gold": {"EXTENSA_DENSE_BF16": "1"},
             "env_candidate": {"EXTENSA_DETERMINISTIC_PREFILL": "1"},
+            "prefill_repeatability_required": bool(tier["all_vram_mode"]),
             "suffix_cache": False,
             "spec_relaxed": False,
             "commands": {
                 "gold": t6_gold,
                 "decode": t6_dec,
                 "eval_decode": t6_eval_dec,
-                "prefill_1": t6_pf_a,
-                "prefill_2": t6_pf_b,
-                "eval_prefill_repeatability": t6_eval_pf_rep,
+                "prefill_1": t6_pf_a if tier["all_vram_mode"] else None,
+                "prefill_2": t6_pf_b if tier["all_vram_mode"] else None,
+                "eval_prefill_repeatability": t6_eval_pf_rep if tier["all_vram_mode"] else None,
                 "lora_eval_gate": t6_lora_gate,
             },
         },
@@ -377,7 +387,8 @@ def execute_tracks(args: argparse.Namespace, plan: List[Dict[str, Any]], tier: D
             flags = bench_suite.resolve_manifest_flags(
                 shlex.join([*(["--dflash", args.dflash] if args.dflash else []),
                             *(["--lora", args.lora] if args.lora else []),
-                            "--kv-mode", tier["kv_mode"], *shlex.split(args.extra_args)]),
+                            "--kv-mode", tier["kv_mode"], "--prefix-cache-disk-mib", "0",
+                            *shlex.split(args.extra_args)]),
                 manifest,
             )
             primary = bench_suite.engine(args.bin, args.model, args.version, args.quant, flags,
@@ -431,16 +442,22 @@ def execute_tracks(args: argparse.Namespace, plan: List[Dict[str, Any]], tier: D
                 ok = ok and p_ev.returncode == 0
                 if p_ev.stdout.strip():
                     kld_out = json.loads(p_ev.stdout)
-                p_pf1 = _run_extensa(cmds["prefill_1"], item["env_candidate"])
-                p_pf2 = _run_extensa(cmds["prefill_2"], item["env_candidate"])
-                if p_pf1.returncode == 0 and p_pf2.returncode == 0:
-                    p_rep = subprocess.run(cmds["eval_prefill_repeatability"], stdout=subprocess.PIPE,
-                                           stderr=subprocess.PIPE, text=True)
-                    ok = ok and p_rep.returncode == 0
-                    if p_rep.stdout.strip():
-                        rep_out = json.loads(p_rep.stdout)
+                if item.get("prefill_repeatability_required"):
+                    p_pf1 = _run_extensa(cmds["prefill_1"], item["env_candidate"])
+                    p_pf2 = _run_extensa(cmds["prefill_2"], item["env_candidate"])
+                    if p_pf1.returncode == 0 and p_pf2.returncode == 0:
+                        p_rep = subprocess.run(cmds["eval_prefill_repeatability"], stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE, text=True)
+                        ok = ok and p_rep.returncode == 0
+                        if p_rep.stdout.strip():
+                            rep_out = json.loads(p_rep.stdout)
+                    else:
+                        ok = False
                 else:
-                    ok = False
+                    rep_out = {
+                        "status": "exempt_hybrid",
+                        "reason": "Hybrid CPU/GPU expert layouts are exempt from exact prefill repeatability (docs/STABILITY.md).",
+                    }
             lora_rc = None
             if cmds["lora_eval_gate"]:
                 p_lg = subprocess.run(cmds["lora_eval_gate"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

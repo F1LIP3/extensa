@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import struct
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
@@ -30,6 +32,9 @@ class TestCodingFreshSuite(unittest.TestCase):
         self.assertFalse(data["suffix_cache"])
         self.assertFalse(data["spec_relaxed"])
         self.assertEqual(data["prefix_cache_disk_mib"], 0)
+        # Also verify bench_suite.parse_prompts succeeds at 262144 (32 GB tier ctx).
+        entries_262k, _ = bench_suite.parse_prompts(data, 262144)
+        self.assertEqual(len(entries_262k), 6)
         entries, meta = bench_suite.parse_prompts(data, 131072)
         self.assertEqual(len(entries), 6)
         self.assertEqual(len({e["seed"] for e in entries}), 6)
@@ -135,11 +140,12 @@ class TestVerifyV1(unittest.TestCase):
                 self.assertNotIn("--no-dflash", t1_cmd)
                 self.assertEqual(tracks["plain_b1_decode"]["env"]["EXTENSA_SUFFIX_CACHE"], "0")
 
-                # Track 2: fresh sampled coding must have EXTENSA_SUFFIX_CACHE=0 and no --spec-relaxed.
+                # Track 2: fresh sampled coding must have EXTENSA_SUFFIX_CACHE=0, disk cache 0, and no --spec-relaxed.
                 t2 = tracks["fresh_sampled_coding"]
                 self.assertFalse(t2["suffix_cache"])
                 self.assertFalse(t2["spec_relaxed"])
                 self.assertEqual(t2["env"]["EXTENSA_SUFFIX_CACHE"], "0")
+                self.assertIn("--prefix-cache-disk-mib 0", " ".join(t2["command"]))
                 self.assertNotIn("--spec-relaxed", " ".join(t2["command"]))
 
                 # Track 3: separate warm suffix-cache track must be explicitly isolated.
@@ -147,33 +153,114 @@ class TestVerifyV1(unittest.TestCase):
                 self.assertTrue(t3["suffix_cache"])
                 self.assertEqual(t3["env"]["EXTENSA_SUFFIX_CACHE"], "1")
 
-                # Track 4: greedy ABBA must set EXTENSA_SUFFIX_CACHE=0 and omit --spec-relaxed.
+                # Track 4: greedy ABBA must set EXTENSA_SUFFIX_CACHE=0, disk cache 0, and omit --spec-relaxed.
                 t4 = tracks["greedy_coding_abba"]
                 self.assertFalse(t4["suffix_cache"])
                 self.assertIn("EXTENSA_SUFFIX_CACHE=0", t4["command"])
+                self.assertIn("--prefix-cache-disk-mib 0", " ".join(t4["command"]))
                 self.assertNotIn("--spec-relaxed", " ".join(t4["command"]))
 
                 # Track 5: full suite includes 128K, 470K, and 650K.
                 t5_tgts = [x["target"] for x in tracks["long_context_niah"]["targets"]]
                 self.assertEqual(t5_tgts, ["128K", "470K", "650K"])
 
+                # Track 6: prefill repeatability gated strictly on all-VRAM tiers (exempt on hybrid 8 GB).
+                t6 = tracks["exactness_kld_and_lora_gate"]
+                self.assertEqual(t6["prefill_repeatability_required"], exp_all_vram)
+                if exp_all_vram:
+                    self.assertIsNotNone(t6["commands"]["eval_prefill_repeatability"])
+                else:
+                    self.assertIsNone(t6["commands"]["eval_prefill_repeatability"])
+
                 # Confirm --spec-relaxed never appears in any planned command.
                 self.assertNotIn("--spec-relaxed", json.dumps(rep["plan"]))
 
-    def test_rejects_spec_relaxed(self) -> None:
+    def test_rejects_forbidden_extra_args(self) -> None:
+        bad_cases = (
+            ("--spec-relaxed 0.5", "forbidden"),
+            ("--spec-relaxed=0.5", "forbidden"),
+            ("--prefix-cache-disk-mib 64", "conflicts"),
+            ("--prefix-cache-disk-mib=64", "conflicts"),
+            ("--prefix-cache-dir /tmp/pcache", "conflicts"),
+            ("--prefix-cache-dir=/tmp/pcache", "conflicts"),
+        )
         with tempfile.TemporaryDirectory() as td:
-            proc = subprocess.run(
-                [
-                    sys.executable, str(TOOLS_DIR / "verify_v1.py"),
-                    "--dry-run", "--mock-vram-mib", "32768",
-                    "--extra-args", "--spec-relaxed 0.5",
-                    "--out", str(Path(td) / "bad"),
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("forbidden", proc.stderr)
+            for extra, needle in bad_cases:
+                with self.subTest(extra=extra):
+                    proc = subprocess.run(
+                        [
+                            sys.executable, str(TOOLS_DIR / "verify_v1.py"),
+                            "--dry-run", "--mock-vram-mib", "32768",
+                            f"--extra-args={extra}",
+                            "--out", str(Path(td) / "bad"),
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(needle, proc.stderr)
+
+    def test_execute_tracks_mocked_8gb_and_32gb(self) -> None:
+        telemetry = (
+            "[extensa] prefill: 64 tok in 0.01s (6400.0 tok/s)\n"
+            "[extensa] decode: 256 tok in 0.50s (512.0 tok/s) | dflash2=4.00 tok/round (accept 60.0%, 64 rounds)\n"
+        )
+        for vram_mib, exp_repeat_called in ((8192, False), (32768, True)):
+            with self.subTest(vram_mib=vram_mib), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                args = argparse.Namespace(
+                    bin="./build/extensa",
+                    model="/models/base",
+                    dflash="/models/dflash2",
+                    lora="/models/lora",
+                    lora_manifest="",
+                    suite="standard",
+                    fresh_suite=TOOLS_DIR / "suites" / "coding_fresh_6prompt.json",
+                    abba_pairs=2,
+                    niah_url="",
+                    version="v1.0.0",
+                    quant="NVFP4",
+                    extra_args="",
+                )
+                tier = verify_v1.classify_gpu_tier(vram_mib)
+                plan = verify_v1.build_plan(args, tier, tmp)
+                calls: list[tuple[list[str], dict | None]] = []
+
+                def fake_run(cmd, env=None, stdout=None, stderr=None, text=None, errors=None):
+                    calls.append((list(cmd), dict(env) if env is not None else None))
+                    if cmd and Path(cmd[0]).name == "extensa" or (cmd and cmd[0] == "./build/extensa"):
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=telemetry)
+                    if any("eval_kld.py" in str(c) for c in cmd):
+                        return subprocess.CompletedProcess(
+                            cmd, 0, stdout=json.dumps({"rows": 10, "kld": 0.01, "p95": 0.02, "max": 0.05}), stderr=""
+                        )
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                with mock.patch("subprocess.run", side_effect=fake_run):
+                    res = verify_v1.execute_tracks(args, plan, tier, tmp)
+
+                by_id = {r["id"]: r for r in res}
+                self.assertEqual(by_id["fresh_sampled_coding"]["status"], "ok")
+                self.assertEqual(by_id["exactness_kld_and_lora_gate"]["status"], "ok")
+
+                # Confirm Track 2 ran 7 calls (6 fresh + 1 long) with EXTENSA_SUFFIX_CACHE=0 and disk cache 0.
+                t2_calls = [
+                    (c, e) for c, e in calls
+                    if c[:2] == ["./build/extensa", "generate"] and "--temp" in c and c[c.index("--temp") + 1] == "0.7"
+                ]
+                self.assertEqual(len(t2_calls), 7)
+                for c, e in t2_calls:
+                    self.assertEqual(e.get("EXTENSA_SUFFIX_CACHE"), "0")
+                    self.assertEqual(c[c.index("--prefix-cache-disk-mib") + 1], "0")
+
+                # Confirm prefill repeatability gating matches all_vram_mode.
+                rep_eval_calls = [c for c, _ in calls if any("eval_kld.py" in str(x) for x in c) and "1e-6" in c]
+                self.assertEqual(bool(rep_eval_calls), exp_repeat_called)
+                if not exp_repeat_called:
+                    self.assertEqual(
+                        by_id["exactness_kld_and_lora_gate"]["prefill_repeatability"]["status"],
+                        "exempt_hybrid",
+                    )
 
 
 class TestCheckHfPrivacy(unittest.TestCase):

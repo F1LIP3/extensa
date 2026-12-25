@@ -5,7 +5,6 @@
   "max_tokens": 256,
   "recommended_max_tokens": 512,
   "effort": "off",
-  "ctx": 131072,
   "suffix_cache": false,
   "spec_relaxed": false,
   "prefix_cache_disk_mib": 0,
