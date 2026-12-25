@@ -8,6 +8,7 @@
 // Targets: sm_75+ FP16/FP8-TC decode & batch<=8 (PDL v2 on sm_120a; sm_61 falls back to gemv_sm61.cu).
 
 #include "gemv_q6_internal.cuh"
+#include "extensa/ops/detail/large_blackwell_grid.hpp"
 #include "extensa/ops/gemm.hpp"
 #include "extensa/ops/l2.cuh"
 
@@ -778,7 +779,6 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
                             const float* __restrict__ routed_dev,
                             const float* __restrict__ shared_dev,
                             const float* __restrict__ moe_gate_dev) {
-    static_assert(!(SplitK == 8u && HalfTile), "SplitK=8 FP16 partial path requires HalfTile=false");
     static_assert(ResMode == 0 || (!HalfTile && SplitK == 8u),
                   "ResMode != 0 requires the SplitK=8 full-tile path");
     constexpr uint32_t kRows = 256u;
@@ -1001,14 +1001,14 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
         if (warp == 0) {
             const float sc0 = r_scales[r0];
             const size_t sk_base = static_cast<size_t>(sk) * batch * kRows;
-            if (col0 < batch) {
-                partial[sk_base + static_cast<size_t>(col0) * kRows + r0] =
-                    (s_red_h[0][g][col0] + s_red_h[1][g][col0] + s_red_h[2][g][col0] + s_red_h[3][g][col0]) * sc0;
-            }
-            if (col1 < batch) {
-                partial[sk_base + static_cast<size_t>(col1) * kRows + r0] =
-                    (s_red_h[0][g][col1] + s_red_h[1][g][col1] + s_red_h[2][g][col1] + s_red_h[3][g][col1]) * sc0;
-            }
+            const auto store = [&](uint32_t b) {
+                const size_t idx = sk_base + static_cast<size_t>(b) * kRows + r0;
+                const float v = (s_red_h[0][g][b] + s_red_h[1][g][b] + s_red_h[2][g][b] + s_red_h[3][g][b]) * sc0;
+                if constexpr (SplitK == 8u) reinterpret_cast<uint16_t*>(partial)[idx] = f32_to_f16_clamped(v);
+                else partial[idx] = v;
+            };
+            if (col0 < batch) store(col0);
+            if (col1 < batch) store(col1);
         }
         return;
     }
@@ -1216,7 +1216,7 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
 // gemv_q6_warp dot product from SMEM. NEVER cross-CTA atomics (Dead End #22).
 // =============================================================================
 
-// Exact gemv_q6_warp 4-nibble dot fragment (shared by the F3/F6 kernels).
+// Exact gemv_q6_warp 4-nibble dot fragment (shared by the F3/F6/HC-B1 kernels).
 __device__ __forceinline__ float q6_warp_dot4(uint32_t lo_w, uint32_t hi_w, uint32_t j0,
                                               uint32_t hi_base, float4 xv) {
     const float q0 = static_cast<float>(static_cast<int>(((lo_w >> (j0 * 4u)) & 0xFu) | (((hi_w >> (hi_base + j0 * 2u)) & 3u) << 4)) - 32);
@@ -1224,6 +1224,103 @@ __device__ __forceinline__ float q6_warp_dot4(uint32_t lo_w, uint32_t hi_w, uint
     const float q2 = static_cast<float>(static_cast<int>(((lo_w >> ((j0 + 1u) * 4u)) & 0xFu) | (((hi_w >> (hi_base + (j0 + 1u) * 2u)) & 3u) << 4)) - 32);
     const float q3 = static_cast<float>(static_cast<int>(((lo_w >> (16u + (j0 + 1u) * 4u)) & 0xFu) | (((hi_w >> (16u + hi_base + (j0 + 1u) * 2u)) & 3u) << 4)) - 32);
     return fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+}
+
+// Large-Blackwell B=1 SplitK=8 hc.down Q6_32 + fused block_inject:
+// 4 rows/CTA (1 warp/row, 1 Q6Block1024Pod/warp) -> 64 row-tiles x 8 K-splits = 512 CTAs (+4 inject = 516 CTAs,
+// 3.04 CTAs/SM on 170 SMs vs 132 CTAs in the 16-row MMA kernel). Zero SMEM and zero __syncthreads() on Q6 CTAs;
+// all Q6 weights preloaded with evict_first before pdl_wait() so xn (32 KB) and partial (4 KB) stay L2-hot.
+// Emits the exact same partial[8, 1, 256] FP16 layout consumed by hc_up_mix_fp8_b1_kernel<8>.
+template <bool StreamHints, bool PdlV2, uint32_t SplitK = 8u>
+__global__ void __launch_bounds__(128)
+hc_down_splitk_q6_b1_kernel(const uint8_t* __restrict__ blocks,
+                            const float* __restrict__ r_scales,
+                            const float* __restrict__ xn,
+                            float* __restrict__ partial,
+                            const uint16_t* __restrict__ block_inject_bf16,
+                            float* __restrict__ inject_out) {
+    static_assert(SplitK == 8u, "hc_down_splitk_q6_b1_kernel requires SplitK=8");
+    constexpr uint32_t kRows = 256u;
+    constexpr uint32_t kCols = 8192u;
+    constexpr uint32_t kNblk = 8u;
+    constexpr uint32_t kRowsPerCta = 4u;
+    constexpr uint32_t kRowTiles = kRows / kRowsPerCta;  // 64
+    constexpr uint32_t kQ6Ctas = kRowTiles * SplitK;     // 512
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint64_t pol = stream_evict_policy<StreamHints>();
+
+    if (blockIdx.x >= kQ6Ctas) {
+        const uint32_t r = blockIdx.x - kQ6Ctas;
+        const uint16_t* wr = block_inject_bf16 + static_cast<size_t>(r) * kCols;
+        const uint4 pre_wb = ld_w_u4<StreamHints>(wr + tid * 8u, pol);
+        if constexpr (PdlV2) ::extensa::pdl_wait();
+        const float* xn_coh = PdlV2 ? pdl_coherent(xn) : xn;
+        float acc = 0.0f;
+        for (uint32_t k = tid * 8u; k < kCols; k += 128u * 8u) {
+            const uint4 wb = (k == tid * 8u) ? pre_wb : ld_w_u4<StreamHints>(wr + k, pol);
+            const float2 w01 = bf16x2_to_f32x2(wb.x);
+            const float2 w23 = bf16x2_to_f32x2(wb.y);
+            const float2 w45 = bf16x2_to_f32x2(wb.z);
+            const float2 w67 = bf16x2_to_f32x2(wb.w);
+            const float4 xv0 = PdlV2 ? ld_coherent_f4(xn_coh + k) : *reinterpret_cast<const float4*>(xn_coh + k);
+            const float4 xv1 = PdlV2 ? ld_coherent_f4(xn_coh + k + 4u) : *reinterpret_cast<const float4*>(xn_coh + k + 4u);
+            acc = fmaf(w01.x, xv0.x, fmaf(w01.y, xv0.y, fmaf(w23.x, xv0.z, fmaf(w23.y, xv0.w, acc))));
+            acc = fmaf(w45.x, xv1.x, fmaf(w45.y, xv1.y, fmaf(w67.x, xv1.z, fmaf(w67.y, xv1.w, acc))));
+        }
+        __shared__ float s_inj_b1[4];
+        const float ws = warp_sum(acc);
+        if (lane == 0u) s_inj_b1[warp] = ws;
+        __syncthreads();
+        if (tid == 0u) {
+            inject_out[r] = (s_inj_b1[0] + s_inj_b1[1]) + (s_inj_b1[2] + s_inj_b1[3]);
+        }
+        if constexpr (PdlV2) ::extensa::pdl_trigger();
+        return;
+    }
+
+    const uint32_t row = (blockIdx.x % kRowTiles) * kRowsPerCta + warp;
+    const uint32_t sk = blockIdx.x / kRowTiles;
+    const uint32_t p = lane >> 2;  // 0..7
+    const uint32_t c = lane & 3u;  // 0..3
+    const auto* bp = reinterpret_cast<const Q6Block1024Pod*>(
+        blocks + (static_cast<size_t>(row) * kNblk + sk) * 800ull);
+
+    // Preload the entire Q6Block1024Pod (800 B/warp) and row scale before pdl_wait().
+    const uint2 hi01 = ld_w_u2<StreamHints>(bp->hi_pair + lane, pol);
+    const uint32_t gs_w = ld_w_u32<StreamHints>(reinterpret_cast<const uint32_t*>(bp->gs) + p, pol);
+    const uint2 lo0 = ld_w_u2<StreamHints>(bp->lo + p * 8u + c, pol);
+    const uint2 lo1 = ld_w_u2<StreamHints>(bp->lo + p * 8u + 4u + c, pol);
+    const float r_sc = r_scales[row];
+
+    if constexpr (PdlV2) ::extensa::pdl_wait();
+    const float* xn_coh = PdlV2 ? pdl_coherent(xn) : xn;
+    auto ld_f4 = [&](uint32_t off) -> float4 {
+        return PdlV2 ? ld_coherent_f4(xn_coh + off) : *reinterpret_cast<const float4*>(xn_coh + off);
+    };
+
+    const float gs0 = ue4m3_to_f32(static_cast<uint8_t>((gs_w >> ((c >> 1) * 8u)) & 0xFFu));
+    const float gs1 = ue4m3_to_f32(static_cast<uint8_t>((gs_w >> ((2u + (c >> 1)) * 8u)) & 0xFFu));
+
+    const uint32_t xf0 = sk * 1024u + p * 128u + c * 16u;
+    const float d0 = q6_warp_dot4(lo0.x, hi01.x, 0u, 0u, ld_f4(xf0 + 0u)) +
+                     q6_warp_dot4(lo0.x, hi01.x, 2u, 0u, ld_f4(xf0 + 4u)) +
+                     q6_warp_dot4(lo0.y, hi01.x, 0u, 8u, ld_f4(xf0 + 8u)) +
+                     q6_warp_dot4(lo0.y, hi01.x, 2u, 8u, ld_f4(xf0 + 12u));
+
+    const uint32_t xf1 = xf0 + 64u;
+    const float d1 = q6_warp_dot4(lo1.x, hi01.y, 0u, 0u, ld_f4(xf1 + 0u)) +
+                     q6_warp_dot4(lo1.x, hi01.y, 2u, 0u, ld_f4(xf1 + 4u)) +
+                     q6_warp_dot4(lo1.y, hi01.y, 0u, 8u, ld_f4(xf1 + 8u)) +
+                     q6_warp_dot4(lo1.y, hi01.y, 2u, 8u, ld_f4(xf1 + 12u));
+
+    float acc = warp_sum(fmaf(d0, gs0, d1 * gs1));
+    if (lane == 0u) {
+        reinterpret_cast<uint16_t*>(partial)[static_cast<size_t>(sk) * kRows + row] = f32_to_f16_clamped(acc * r_sc);
+    }
+    if constexpr (PdlV2) ::extensa::pdl_trigger();
 }
 
 // F3: normalize one 1024-col K-block (8 heads, 2 per warp) into s_x. a_ptr/z_ptr are
@@ -1552,10 +1649,10 @@ gemv_q6_ple_key_val_fused_kernel(const uint8_t* __restrict__ key_blocks,
 }
 
 
-// One or two full 16-dim tiles per CTA: hc.up + silu(x/4) + pre_gated_mix.
-// OneTile=true (large Blackwell): one full 16-dim tile per CTA (128 CTAs, full m16 MMA utilization,
-// half the partial-reduction overhead of 256 half-tile CTAs).
-template <bool StreamHints, bool PdlV2, bool OneTile, uint32_t SplitK = 4u>
+// One or two full 16-dim tiles (or one 8-dim HalfTile) per CTA: hc.up + silu(x/4) + pre_gated_mix.
+// OneTile=true, HalfTile=true (large Blackwell B=2..8): one 8-dim tile per CTA (256 CTAs over 170 SMs,
+// half the weight register footprint, evict_first streaming hints on weights).
+template <bool StreamHints, bool PdlV2, bool OneTile, uint32_t SplitK = 4u, bool HalfTile = false>
 __global__ void __launch_bounds__(128)
 hc_up_silu_mix_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
                                  const float* __restrict__ up_scales,
@@ -1576,13 +1673,12 @@ hc_up_silu_mix_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
     const uint32_t c = lane & 3u;
     const uint64_t pol = stream_evict_policy<StreamHints>();
 
-    // 2-stage register double buffer over 16-row tiles: a tile's 2 x 256 FP8 weight rows per
-    // lane group (8 x uint4) are issued one stage ahead. Weights are static, so the first
-    // tile is issued before pdl_wait() and the Split-K reduce, and tile t+1 before tile t's MMAs.
-    // A compile-time trip count eliminates the second register stage on the 128-CTA grid.
+    // 2-stage register double buffer over tiles: a tile's weight rows per lane group are issued
+    // one stage ahead. Weights are static, so the first tile is issued before pdl_wait() and
+    // the Split-K reduce, and tile t+1 before tile t's MMAs. A compile-time trip count
+    // eliminates the second register stage on OneTile grids.
     constexpr uint32_t kTiles = OneTile ? 1u : 2u;
-    constexpr uint32_t kTileRows = 16u;
-    constexpr bool HalfTile = false;
+    constexpr uint32_t kTileRows = HalfTile ? 8u : 16u;
     const uint32_t t_beg = blockIdx.x * kTiles;
     const uint32_t t_end = t_beg + kTiles;
     struct HcUpStage { uint4 w0[4], w1[4]; };
@@ -1717,6 +1813,9 @@ hc_up_silu_mix_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
                 s_mix[warp][g][col1] = x0 * sig(d[1] * sc0);
             }
             __syncthreads();
+            if constexpr (PdlV2) {
+                if (early_trigger != 0u && tile_idx + 1u == t_end) ::extensa::pdl_trigger();
+            }
             if (warp == 0) {
                 if (col0 < batch) {
                     const float m0 = 0.25f * (s_mix[0][g][col0] + s_mix[1][g][col0] + s_mix[2][g][col0] + s_mix[3][g][col0]);
@@ -1788,11 +1887,12 @@ hc_up_silu_mix_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
 
 
 // Large-Blackwell B=1 hc.up + silu(x/4) + pre_gated_mix (replaces the 128-CTA m16n8k16 tile kernel, which
-// wastes 7 of 8 MMA N columns at batch 1). 256 CTAs x 8 hidden dims; warp w = HC stream w, lane = (dim, k-quarter).
+// wastes 7 of 8 MMA N columns at batch 1). DimsPerCta=4 launches 512 CTAs (3.01 CTAs/SM on 170 SMs, eliminating
+// the 256-CTA 2x wave imbalance), 8 lanes/dim (2 x uint4 weights per lane -> half the weight registers) with
+// StreamHints=true (evict_first) so partial (4 KB) and xn (32 KB) stay L2-hot.
 // Same math as hc_up_silu_mix_fp8_tc_kernel at batch 1: Split-K partial reduce in the same order, SiLU rounded to
 // FP16, exact FP8 x FP16 products accumulated in FP32, identical sigmoid / 0.25-mix epilogue and FP16 emission.
-// Only the K summation order of the 256-term dot product differs (FP32 FMA tree instead of MMA).
-template <uint32_t SplitK>
+template <uint32_t SplitK, uint32_t DimsPerCta = 4u, bool StreamHints = true>
 __global__ void __launch_bounds__(128)
 hc_up_mix_fp8_b1_kernel(const uint8_t* __restrict__ up_data,
                         const float* __restrict__ up_scales,
@@ -1801,22 +1901,27 @@ hc_up_mix_fp8_b1_kernel(const uint8_t* __restrict__ up_data,
                         float* __restrict__ mixed,
                         uint16_t* __restrict__ mixed_f16) {
     static_assert(SplitK == 4u || SplitK == 8u);
+    static_assert(DimsPerCta == 4u || DimsPerCta == 8u);
     constexpr uint32_t kLo = 256u;
     constexpr uint32_t kHidden = 2048u;
-    constexpr uint32_t kDimsPerCta = 8u;
+    constexpr uint32_t kDimsPerCta = DimsPerCta;
+    constexpr uint32_t kLanesPerDim = 32u / kDimsPerCta;
+    constexpr uint32_t kVecsPerLane = (kLo / 16u) / kLanesPerDim;
+    constexpr uint32_t kStrideBytes = kLanesPerDim * 16u;
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;  // HC stream
     const uint32_t lane = tid & 31u;
-    const uint32_t dl = lane >> 2;
-    const uint32_t c = lane & 3u;
+    const uint32_t dl = lane / kLanesPerDim;
+    const uint32_t c = lane & (kLanesPerDim - 1u);
     const uint32_t d = blockIdx.x * kDimsPerCta + dl;
     const uint32_t r = warp * kHidden + d;
+    const uint64_t pol = stream_evict_policy<StreamHints>();
 
-    // Constant weights + row scale before pdl_wait(): 4 x 16 B per lane (byte k = c*16 + i*64 + b).
+    // Constant weights + row scale before pdl_wait(): kVecsPerLane x 16 B per lane (evict_first).
     const uint8_t* wr = up_data + static_cast<size_t>(r) * kLo + c * 16u;
-    uint4 wv[4];
+    uint4 wv[kVecsPerLane];
 #pragma unroll
-    for (uint32_t i = 0; i < 4u; ++i) wv[i] = *reinterpret_cast<const uint4*>(wr + i * 64u);
+    for (uint32_t i = 0; i < kVecsPerLane; ++i) wv[i] = ld_w_u4<StreamHints>(wr + i * kStrideBytes, pol);
     const float sc = up_scales[r];
 
     ::extensa::pdl_wait();
@@ -1858,9 +1963,9 @@ hc_up_mix_fp8_b1_kernel(const uint8_t* __restrict__ up_data,
 
     float acc = 0.0f;
 #pragma unroll
-    for (uint32_t i = 0; i < 4u; ++i) {
+    for (uint32_t i = 0; i < kVecsPerLane; ++i) {
         const uint32_t words[4] = {wv[i].x, wv[i].y, wv[i].z, wv[i].w};
-        const float* sx = s_lo + c * 16u + i * 64u;
+        const float* sx = s_lo + c * 16u + i * kStrideBytes;
 #pragma unroll
         for (uint32_t wi = 0; wi < 4u; ++wi) {
             const uint32_t h01 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(words[wi] & 0xFFFFu));
@@ -1875,6 +1980,7 @@ hc_up_mix_fp8_b1_kernel(const uint8_t* __restrict__ up_data,
     }
     acc += __shfl_xor_sync(0xffffffffu, acc, 1);
     acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    if constexpr (kLanesPerDim == 8u) acc += __shfl_xor_sync(0xffffffffu, acc, 4);
     ::extensa::pdl_trigger();
 
     __shared__ float s_mix[4][kDimsPerCta];
@@ -2319,20 +2425,42 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     }
     const bool use_pdl_v2 = pdl_v2_enabled();
     const bool large_bw = large_blackwell_decode();
-    const bool split8 = large_bw && !down.is_nvfp4() && !up.is_nvfp4() && !up.is_q6_256();
+    const bool packed_q6_fp8 = !down.is_nvfp4() && !up.is_nvfp4() && !up.is_q6_256();
+    const bool split8 = large_bw && packed_q6_fp8;
+    const bool has_inject = (block_inject_bf16 != nullptr && inject_out_dev != nullptr);
+    const auto plan = detail::plan_hc_read_q6_fp8_grid(large_bw, batch, packed_q6_fp8, has_inject, use_pdl_v2);
     if (down.is_nvfp4()) {
         if (!detail::launch_hc_down_splitk_nvfp4(
                 down.as_nvfp4(), xn_dev, partial_dev, batch, cs, err, block_inject_bf16, inject_out_dev, use_pdl_v2)) {
             return false;
         }
-    } else {
-        const uint32_t q6_ctas = split8 ? 128u : 64u;
-        const uint32_t grid_down = q6_ctas + ((block_inject_bf16 != nullptr && inject_out_dev != nullptr) ? 4u : 0u);
+    } else if (plan.down_uses_b1_warp) {
+        // Large Blackwell B=1: 512 Q6 CTAs (4 rows/CTA x 8 K-splits) + 4 inject = 516 CTAs (3.04 CTAs/SM on 170 SMs),
+        // zero SMEM / zero __syncthreads() on Q6 CTAs, evict_first streaming hints on weights.
         if (use_pdl_v2) {
-            const auto kernel = split8 ? hc_down_splitk_q6_tc_kernel<false, true, 8u, false>
-                                       : hc_down_splitk_q6_tc_kernel<false, true, 4u, false>;
+            if (!::extensa::pdl_launch("hc_down_splitk_q6_b1", err, hc_down_splitk_q6_b1_kernel<true, true, 8u>,
+                                       dim3(plan.down_grid), dim3(128u), 0, cs,
+                                       down.blocks, down.row_scales, xn_dev, partial_dev,
+                                       block_inject_bf16, inject_out_dev)) {
+                return false;
+            }
+        } else {
+            hc_down_splitk_q6_b1_kernel<true, false, 8u><<<plan.down_grid, 128u, 0, cs>>>(
+                down.blocks, down.row_scales, xn_dev, partial_dev, block_inject_bf16, inject_out_dev);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                err = std::string("hc_down_splitk_q6_b1 launch: ") + cudaGetErrorString(e);
+                return false;
+            }
+        }
+    } else {
+        // Large Blackwell B=2..8: HalfTile=true (8 rows/CTA x 8 K-splits = 256 CTAs + 4 inject = 260 CTAs) + evict_first.
+        // Hybrid / small Blackwell (e.g. RTX 5060): SplitK=4, HalfTile=false (64 + 4 = 68 CTAs).
+        if (use_pdl_v2) {
+            const auto kernel = plan.down_half_tile ? hc_down_splitk_q6_tc_kernel<true, true, 8u, true>
+                                                    : hc_down_splitk_q6_tc_kernel<false, true, 4u, false>;
             if (!::extensa::pdl_launch("hc_down_splitk_q6", err, kernel,
-                                       dim3(grid_down), dim3(128u), 0, cs,
+                                       dim3(plan.down_grid), dim3(128u), 0, cs,
                                        down.blocks, down.row_scales, xn_dev, partial_dev, batch,
                                        block_inject_bf16, inject_out_dev,
                                        nullptr, nullptr, nullptr, nullptr, nullptr, 0.0f,
@@ -2340,9 +2468,9 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                 return false;
             }
         } else {
-            const auto kernel = split8 ? hc_down_splitk_q6_tc_kernel<false, false, 8u, false>
-                                       : hc_down_splitk_q6_tc_kernel<false, false, 4u, false>;
-            kernel<<<grid_down, 128u, 0, cs>>>(
+            const auto kernel = plan.down_half_tile ? hc_down_splitk_q6_tc_kernel<true, false, 8u, true>
+                                                    : hc_down_splitk_q6_tc_kernel<false, false, 4u, false>;
+            kernel<<<plan.down_grid, 128u, 0, cs>>>(
                 down.blocks, down.row_scales, xn_dev, partial_dev, batch, block_inject_bf16, inject_out_dev,
                 nullptr, nullptr, nullptr, nullptr, nullptr, 0.0f, nullptr, nullptr, nullptr, nullptr);
             const cudaError_t e = cudaGetLastError();
@@ -2361,28 +2489,28 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
         if (mixed_f16_dev != nullptr) launch_f32_to_f16_vec(mixed_dev, mixed_f16_dev, batch * 2048u, cs);
         return true;
     }
-    // Large Blackwell B=1: 256 CTAs x 8 hidden dims, FP32 FMA dot (no 7/8-idle MMA N columns).
-    if (batch == 1u && large_bw && use_pdl_v2) {
-        const auto kernel = split8 ? hc_up_mix_fp8_b1_kernel<8u> : hc_up_mix_fp8_b1_kernel<4u>;
-        return ::extensa::pdl_launch("hc_up_mix_fp8_b1", err, kernel, dim3(256u), dim3(128u), 0, cs,
+    // Large Blackwell B=1: 512 CTAs x 4 hidden dims (3.01 CTAs/SM on 170 SMs), FP32 FMA dot + evict_first.
+    if (plan.up_uses_b1_mix) {
+        const auto kernel = split8 ? hc_up_mix_fp8_b1_kernel<8u, 4u, true> : hc_up_mix_fp8_b1_kernel<4u, 4u, true>;
+        return ::extensa::pdl_launch("hc_up_mix_fp8_b1", err, kernel, dim3(plan.up_grid), dim3(128u), 0, cs,
                                      up.data, up.row_scales, static_cast<const float*>(partial_dev),
                                      static_cast<const float*>(xn_dev), mixed_dev, mixed_f16_dev);
     }
-    // Large Blackwell: one full 16-dim tile per CTA (128 CTAs over 170 SMs); otherwise 2 x 16-dim tiles (64 CTAs).
-    const uint32_t grid_up = large_bw ? 128u : 64u;
+    // Large Blackwell B=2..8 (split8): one 8-dim HalfTile per CTA (256 CTAs over 170 SMs) + evict_first.
+    // Large Blackwell non-split8: one 16-dim tile per CTA (128 CTAs). Small/hybrid GPUs: 2 x 16-dim tiles (64 CTAs).
     const uint32_t early_trig = pdl_early_trigger_enabled() ? 1u : 0u;
     if (use_pdl_v2) {
-        const auto kernel = split8 ? hc_up_silu_mix_fp8_tc_kernel<false, true, true, 8u>
-                          : large_bw ? hc_up_silu_mix_fp8_tc_kernel<false, true, true>
-                                     : hc_up_silu_mix_fp8_tc_kernel<false, true, false>;
-        return ::extensa::pdl_launch("hc_up_silu_mix_fp8", err, kernel, dim3(grid_up), dim3(128u), 0, cs,
+        const auto kernel = plan.up_half_tile ? hc_up_silu_mix_fp8_tc_kernel<true, true, true, 8u, true>
+                          : large_bw          ? hc_up_silu_mix_fp8_tc_kernel<false, true, true, 4u, false>
+                                              : hc_up_silu_mix_fp8_tc_kernel<false, true, false, 4u, false>;
+        return ::extensa::pdl_launch("hc_up_silu_mix_fp8", err, kernel, dim3(plan.up_grid), dim3(128u), 0, cs,
                                      up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch,
                                      early_trig);
     }
-    const auto kernel = split8 ? hc_up_silu_mix_fp8_tc_kernel<false, false, true, 8u>
-                      : large_bw ? hc_up_silu_mix_fp8_tc_kernel<false, false, true>
-                                 : hc_up_silu_mix_fp8_tc_kernel<false, false, false>;
-    kernel<<<grid_up, 128u, 0, cs>>>(
+    const auto kernel = plan.up_half_tile ? hc_up_silu_mix_fp8_tc_kernel<true, false, true, 8u, true>
+                      : large_bw          ? hc_up_silu_mix_fp8_tc_kernel<false, false, true, 4u, false>
+                                          : hc_up_silu_mix_fp8_tc_kernel<false, false, false, 4u, false>;
+    kernel<<<plan.up_grid, 128u, 0, cs>>>(
         up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch, early_trig);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -2502,7 +2630,7 @@ bool hc_read_fused_q6_fp8_batch_with_residual(const Q6Matrix& down,
     // reduce the 8 slices as if there were 4 (garbage mixed on non-large Blackwell).
     const bool large_bw = large_blackwell_decode();
     if (batch == 1u && large_bw && use_pdl_v2) {
-        return ::extensa::pdl_launch("hc_up_mix_fp8_b1", err, hc_up_mix_fp8_b1_kernel<8u>, dim3(256u), dim3(128u), 0, cs,
+        return ::extensa::pdl_launch("hc_up_mix_fp8_b1", err, hc_up_mix_fp8_b1_kernel<8u, 4u, true>, dim3(512u), dim3(128u), 0, cs,
                                      up.data, up.row_scales, static_cast<const float*>(partial_dev),
                                      static_cast<const float*>(xn_dev), mixed_dev, mixed_f16_dev);
     }
