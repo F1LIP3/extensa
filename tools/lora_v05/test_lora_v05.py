@@ -212,6 +212,44 @@ class TestRolloutIsolationAndHydration(unittest.TestCase):
                 asyncio.run(generate_rollouts.run_pipeline(args))
             self.assertIn("not runnable", str(cm.exception))
 
+    def test_native_hydration_covers_90_tasks(self) -> None:
+        sys.path.insert(0, str(HERE / "envs" / "native"))
+        import hydrate  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            entries = hydrate.hydrate(root, HERE / "envs" / "manifest.json")
+            self.assertEqual(len(entries), 90)
+            self.assertEqual(sum(e["source"] == "bubblewrap_native" for e in entries), 60)
+            self.assertEqual(len({e["prompt_sha256"] for e in entries}), 90)
+            self.assertTrue(all(e["hydrated"] for e in entries))
+            self.assertEqual(generate_rollouts.check_live_tasks(entries, root), [])
+            for e in entries:
+                self.assertFalse((root / e["task_id"] / "workspace" / "verify.sh").exists())
+                self.assertTrue(any((root / e["task_id"] / "verify").iterdir()))
+
+    @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs bubblewrap")
+    def test_anchor_rollout_verifies_final_answer_in_bwrap(self) -> None:
+        sys.path.insert(0, str(HERE / "envs" / "native"))
+        import hydrate  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            entries = hydrate.hydrate(root, HERE / "envs" / "manifest.json")
+            task = next(e for e in entries if e["dataset_ref"].endswith("math-trailing-zeros"))
+            real = generate_rollouts._chat_completion_sync
+            try:
+                for answer, want in (("so \\boxed{31}", 1), ("maybe \\boxed{30}", 0)):
+                    generate_rollouts._chat_completion_sync = lambda *_a, _ans=answer: {
+                        "choices": [{"message": {"content": _ans}}], "usage": {"completion_tokens": 5}}
+                    r = asyncio.run(generate_rollouts.run_live_rollout(
+                        task=task, sample_idx=0, base_url="http://127.0.0.1:9", model="m", api_key="", temperature=0.7,
+                        top_p=0.95, max_tokens=64, sandbox_backend="bwrap", semaphore=asyncio.Semaphore(1),
+                        hydrated_root=root))
+                    self.assertEqual((r["v_exec"], r["verified"], r["sandbox"]), (want, True, "bwrap"), answer)
+            finally:
+                generate_rollouts._chat_completion_sync = real
+
 
 class TestAliceGeometrySoupAndSanitizer(unittest.TestCase):
     def test_40_pair_attention_only_enforcement(self) -> None:

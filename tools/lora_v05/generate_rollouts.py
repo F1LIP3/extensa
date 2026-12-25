@@ -169,6 +169,8 @@ class SandboxExecutor:
                 "--ro-bind", "/lib", "/lib",
                 "--ro-bind", "/bin", "/bin",
                 "--symlink", "usr/lib64", "/lib64",
+                # /usr/bin/cc and friends resolve through update-alternatives symlinks.
+                "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
                 "--proc", "/proc",
                 "--dev", "/dev",
                 "--tmpfs", "/tmp",
@@ -397,6 +399,9 @@ def _hydrate_workspace(task: dict[str, Any], hydrated_root: Path | None, workspa
         # Hidden verifier lives outside the agent-visible tree until verification time.
         vdir = workspace.parent / "verify"
         vdir.mkdir(exist_ok=True)
+        if (d / "verify").is_dir():
+            # Hidden test files that verify.sh reads from its own directory.
+            shutil.copytree(d / "verify", vdir, dirs_exist_ok=True)
         shutil.copy2(d / "verify.sh", vdir / "verify.sh")
 
 
@@ -518,6 +523,14 @@ async def run_live_rollout(
         if loop_detected:
             v_exec = 0
         else:
+            # Single-turn answers (anchors, plain harness) are checked from this file.
+            # Remove anything the agent planted at these paths first (a symlink would redirect host writes).
+            for planted in (workspace / ".final_answer.txt", workspace / ".verify"):
+                if planted.is_symlink() or planted.is_file():
+                    planted.unlink()
+                elif planted.is_dir():
+                    shutil.rmtree(planted)
+            (workspace / ".final_answer.txt").write_text(final_content, encoding="utf-8")
             vsrc = workspace.parent / "verify"
             if vsrc.is_dir():
                 shutil.copytree(vsrc, workspace / ".verify", dirs_exist_ok=True)
@@ -662,12 +675,39 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             SandboxExecutor(Path(probe), backend=args.sandbox, docker_image=getattr(args, "docker_image", ""),
                             allow_host=getattr(args, "trusted_local_fixtures", False))
         sem = asyncio.Semaphore(max(1, args.concurrency))
+        out_dir_live = Path(args.out_dir)
+        out_dir_live.mkdir(parents=True, exist_ok=True)
+        traj_path = out_dir_live / "trajectories.jsonl"
+        progress_path = out_dir_live / "progress.json"
+        total = len(tasks) * args.group_size
+        done = {"n": 0, "pass": 0, "errors": 0}
+
+        async def logged(coro: Any, tid: str, s_idx: int) -> dict[str, Any]:
+            # Append every finished rollout so a long run is observable and survives a crash.
+            try:
+                traj = await coro
+            except Exception as exc:  # noqa: BLE001 - one failed request must not sink the batch
+                traj = {"task_id": tid, "sample_idx": s_idx, "error": f"{type(exc).__name__}: {exc}"[:500],
+                        "v_exec": 0, "verified": False, "reward": 0.0, "messages": []}
+                done["errors"] += 1
+            with traj_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(traj, ensure_ascii=False) + "\n")
+            done["n"] += 1
+            done["pass"] += int(traj.get("v_exec") == 1)
+            progress_path.write_text(json.dumps({
+                "completed": done["n"], "total": total, "passed": done["pass"], "errors": done["errors"],
+                "elapsed_s": round(time.monotonic() - t0, 1)}) + "\n", encoding="utf-8")
+            print(f"[rollout] {done['n']}/{total} {tid}#{s_idx} v_exec={traj.get('v_exec')} "
+                  f"tok={traj.get('output_tokens', 0)} calls={traj.get('num_tool_calls', 0)}"
+                  + (f" error={traj['error']}" if "error" in traj else ""), file=sys.stderr, flush=True)
+            return traj
+
         coros = []
         meta = []
         for task in tasks:
             for s in range(args.group_size):
                 meta.append(task["task_id"])
-                coros.append(
+                coros.append(logged(
                     run_live_rollout(
                         task=task,
                         sample_idx=s,
@@ -682,11 +722,11 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                         hydrated_root=hydrated_root,
                         docker_image=getattr(args, "docker_image", ""),
                         allow_host=getattr(args, "trusted_local_fixtures", False),
-                    )
-                )
+                    ), task["task_id"], s))
         results = await asyncio.gather(*coros)
         for tid, traj in zip(meta, results):
-            groups_raw.setdefault(tid, []).append(traj)
+            if "error" not in traj:
+                groups_raw.setdefault(tid, []).append(traj)
 
     grpo_groups, dpo_pairs = build_training_records(groups_raw, min_std=DAPO_MIN_STD)
     out_dir = Path(args.out_dir)
