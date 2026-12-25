@@ -685,19 +685,77 @@ nvfp4_grouped_down_stream8_kernel(const uint8_t* const* __restrict__ unique_slot
     }
 }
 
+// Multi-CTA PDL-v2 per-stream RMSNorm from pre-accumulated 16-row tile sum-of-squares (batch >= 2):
+// Replaces the single-CTA Phase C1+C2 epilogue of nvfp4_grouped_down_stream8_fused_kernel at B=2..8,
+// where 1 CTA had to stream 512 KB (R + xn_out) through a single SM! Launches (hidden/512) x (batch*4)
+// = 128 CTAs at B=8 (4 CTAs per (n, c) stream, 1 float4 per thread), preloads immutable next_gamma
+// BEFORE pdl_wait(), and reduces tile_ss in the exact same warp-0 32-lane order as the 1-CTA path
+// (0-ULP bit-exact!). Zero extra VRAM (reuses tile_ss_scratch_dev), zero retirement atomics.
+template <bool PdlV2>
+__global__ void __launch_bounds__(128)
+hc_rmsnorm_from_tile_ss_kernel(const float* __restrict__ R,
+                               const float* __restrict__ next_gamma,
+                               const float* __restrict__ tile_ss,
+                               float* __restrict__ xn_out,
+                               uint32_t hidden_size,
+                               uint32_t num_tiles,
+                               float eps) {
+    constexpr uint32_t kHc = 4u;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t s = blockIdx.y;        // n * 4 + c
+    const uint32_t c = s & (kHc - 1u);
+    const uint32_t d4 = blockIdx.x * 128u + tid;
+    const uint32_t n_f4 = hidden_size >> 2;
+
+    // Preload immutable next_gamma[c, d4] BEFORE pdl_wait().
+    float4 g4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (d4 < n_f4) {
+        const auto* g_f4 = reinterpret_cast<const float4*>(next_gamma + static_cast<size_t>(c) * hidden_size);
+        g4 = g_f4[d4];
+    }
+
+    if constexpr (PdlV2) {
+        ::extensa::pdl_wait();
+        asm volatile("" ::: "memory");
+    }
+
+    __shared__ float s_inv_rms;
+    if (tid < 32u) {
+        float sum = 0.0f;
+        const float* ss_row = tile_ss + static_cast<size_t>(s) * num_tiles;
+        for (uint32_t ti = tid; ti < num_tiles; ti += 32u) {
+            sum += PdlV2 ? ld_coherent_f32(ss_row + ti) : __ldcg(ss_row + ti);
+        }
+        sum = warp_sum(sum);
+        if (tid == 0u) {
+            s_inv_rms = rsqrtf(sum * (1.0f / static_cast<float>(hidden_size)) + eps);
+        }
+    }
+    __syncthreads();
+
+    if (d4 < n_f4) {
+        const float sc = s_inv_rms;
+        const size_t idx4 = static_cast<size_t>(s) * n_f4 + d4;
+        const float* r_ptr = R + idx4 * 4u;
+        const float4 rv = PdlV2 ? ld_coherent_f4(r_ptr) : __ldcg(reinterpret_cast<const float4*>(r_ptr));
+        reinterpret_cast<float4*>(xn_out)[idx4] =
+            make_float4(rv.x * sc * g4.x, rv.y * sc * g4.y, rv.z * sc * g4.z, rv.w * sc * g4.w);
+    }
+    if constexpr (PdlV2) ::extensa::pdl_trigger();
+}
+
 // Fused NVFP4 Down Decode + Shared Expert + 4-Stream HC Post-Residual Write (+ Optional Next Per-Stream RMSNorm):
 // - Identical MMA loop and s_ybuf accumulation as nvfp4_grouped_down_stream8_kernel (bit-exact routed output).
 // - Epilogue fuses:
 //     bo[n, row] = fmaf(shared_out[n, row], sigmoid(shared_gate[n]), routed_acc)
 //     R[n, c, row] = fmaf(bo[n, row], 2 * sigmoid(inject[n, c] / 4), R[n, c, row])   for c = 0..3
-// - When DoNorm == true (next_gamma != nullptr && xn_out != nullptr):
-//     1) Each CTA reduces its 16-row partial sum_sq per (n, c) via a 4-instruction half-warp butterfly
-//        and writes tile_ss[(n*4 + c) * gridDim.x + tile] (16 KB max, fits in free d_b_block_out_).
-//     2) Self-resetting retirement counter (release fence -> atomicAdd -> acquire fence -> atomicExch(0)):
-//        CUDA-graph-replay safe with zero memset.
-//     3) Last CTA (512 threads) deterministically sums tile_ss[s, 0..gridDim.x-1] -> inv_rms[s] via __ldcg,
-//        then streams float4 R -> xn_out loading next_gamma[c] ONCE across all batch tokens!
-template <bool DoNorm, uint32_t DownPar = 4u, bool StreamHints = false, bool PdlV2 = true, bool Sc6 = false>
+// - When EmitTileSs == true: each CTA reduces its 16-row partial sum_sq per (n, c) via a 4-instruction
+//   half-warp butterfly and writes tile_ss[(n*4 + c) * gridDim.x + tile] (16 KB max, fits in d_b_block_out_).
+// - When DoNorm == true (B=1 single-launch path):
+//     Self-resetting retirement counter -> last CTA reduces tile_ss -> streams R -> xn_out in 1 launch.
+// - When EmitTileSs == true && DoNorm == false (B=2..8 multi-CTA norm path):
+//     Skips retirement barrier & 1-CTA 512 KB bottleneck; chains 128-CTA hc_rmsnorm_from_tile_ss_kernel via PDL.
+template <bool DoNorm, bool EmitTileSs, uint32_t DownPar = 4u, bool StreamHints = false, bool PdlV2 = true, bool Sc6 = false>
 __global__ void __launch_bounds__(4u * DownPar * 32u, (DownPar == 1u) ? 8 : ((DownPar == 2u) ? 4 : 2))
 nvfp4_grouped_down_stream8_fused_kernel(const uint8_t* const* __restrict__ unique_slots,
                                         const uint32_t* __restrict__ unique_off,
@@ -802,6 +860,88 @@ nvfp4_grouped_down_stream8_fused_kernel(const uint8_t* const* __restrict__ uniqu
     const uint32_t r1_scale_off = r1_s * row_scale_bytes;
 
     uint32_t stage = 0u;
+    bool ran_fast512 = false;
+    if constexpr (!DoNorm) {
+        if (inter_size == 512u) {
+            ran_fast512 = true;
+            // B=2..8 fast path for Qwen4 kMoeInter=512 (n_kchunks == 4 == kDownGroups -> 1 K-chunk per warp per expert):
+            // Software-pipeline expert group `base + DownPar` weight loads across s_part store, __syncthreads(),
+            // and s_ybuf accumulation using the SAME 8 weight registers (0 spills, 62-64 regs!).
+            const uint32_t c = (j_warp << 2) + t;
+            const uint32_t c16 = c << 4;
+            const uint32_t sc_step = Sc6 ? (j_warp * 6u + ((t < 3u) ? (t << 1) : 4u)) : (c << 1);
+            auto load_exp = [&](uint32_t u, uint32_t& cnt_o, uint32_t& off_o,
+                                uint4& q0_o, uint4& q1_o, uint16_t& sc0_o, uint16_t& sc1_o, uint32_t& d_base_o) {
+                cnt_o = (u < U) ? ((u < kMaxCachedU) ? s_cnt[u] : (PdlV2 ? ld_coherent_u32(unique_cnt + u) : unique_cnt[u])) : 0u;
+                off_o = (cnt_o > 0u) ? ((u < kMaxCachedU) ? s_off[u] : (PdlV2 ? ld_coherent_u32(unique_off + u) : unique_off[u])) : 0u;
+                if (cnt_o > 0u) {
+                    const uint8_t* slot = (u < kMaxCachedU) ? s_slot[u] : (PdlV2 ? stream8_ld_coherent_ptr(unique_slots + u) : unique_slots[u]);
+                    const uint8_t* dw_base = slot + down_data_off;
+                    const uint8_t* ds_base = slot + down_scale_off;
+                    d_base_o = Sc6 ? ((u < kMaxCachedU)
+                                          ? static_cast<uint32_t>(s_dbase[u])
+                                          : ((reinterpret_cast<const ExpertMetaSc6Pod*>(slot + meta_off)->sc6_bases >> 16) & 0xFFu))
+                                   : 0u;
+                    q0_o = stream8_ld_w_v4<StreamHints>(dw_base + (r0_data_off + c16), pol);
+                    q1_o = stream8_ld_w_v4<StreamHints>(dw_base + (r1_data_off + c16), pol);
+                    sc0_o = stream8_ld_scale2(ds_base + (r0_scale_off + sc_step));
+                    sc1_o = stream8_ld_scale2(ds_base + (r1_scale_off + sc_step));
+                }
+            };
+            uint32_t cnt = 0u, off = 0u, d_base = 0u;
+            uint4 q0 = make_uint4(0u, 0u, 0u, 0u), q1 = make_uint4(0u, 0u, 0u, 0u);
+            uint16_t sc0 = 0u, sc1 = 0u;
+            if (U > 0u) load_exp(p, cnt, off, q0, q1, sc0, sc1, d_base);
+
+#pragma unroll 1
+            for (uint32_t base = 0u; base < U; base += DownPar) {
+                const uint32_t st = stage;
+                const uint32_t u = base + p;
+                const uint32_t cur_cnt = cnt;
+                const uint32_t cur_off = off;
+                float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (cur_cnt > 0u) {
+                    if constexpr (Sc6) {
+                        sc6_stream8_unpack_dual_pairs(sc0, sc1, g, t, d_base, d_base, sc0, sc1);
+                    }
+                    const uint16_t* xp = (g < cur_cnt) ? (inter_f16 + static_cast<size_t>(cur_off + g) * 512u + (c << 5)) : nullptr;
+                    stream8_mma_chunk128<PdlV2>(d, q0, sc0, q1, sc1, xp);
+                }
+                // Issue next expert group's weight loads NOW (q0/q1 dead) to overlap s_part + __syncthreads() + s_ybuf!
+                if (base + DownPar < U) {
+                    load_exp(base + DownPar + p, cnt, off, q0, q1, sc0, sc1, d_base);
+                }
+
+#pragma unroll
+                for (uint32_t v = 0u; v < 4u; ++v) {
+                    s_part[st][warp][v][lane] = d[v];
+                }
+                __syncthreads();
+
+                if (cur_cnt > 0u) {
+                    const uint32_t col = 2u * t + (j_warp & 1u);
+                    if (col < cur_cnt && col < kMaxM) {
+                        float sum = 0.0f;
+#pragma unroll
+                        for (uint32_t grp = 0u; grp < kDownGroups; ++grp) {
+                            sum += s_part[st][p * kDownGroups + grp][j_warp][lane];
+                        }
+                        const uint32_t tok = PdlV2 ? ld_coherent_u32(pair_tok + cur_off + col) : pair_tok[cur_off + col];
+                        const float sc2 = (u < kMaxCachedU)
+                            ? s_sc2[u]
+                            : reinterpret_cast<const ExpertMetaSc6Pod*>((PdlV2 ? stream8_ld_coherent_ptr(unique_slots + u) : unique_slots[u]) + meta_off)->down_weight_scale2;
+                        const float w_eff = (PdlV2 ? ld_coherent_f32(pair_w + cur_off + col) : pair_w[cur_off + col]) * sc2;
+                        const uint32_t ch = g + ((j_warp >> 1) << 3);
+                        if (tok < batch) {
+                            s_ybuf[p][tok][ch] = fmaf(sum, w_eff, s_ybuf[p][tok][ch]);
+                        }
+                    }
+                }
+                stage ^= 1u;
+            }
+        }
+    }
+    if (!ran_fast512) {
 #pragma unroll 1
     for (uint32_t base = 0u; base < U; base += DownPar) {
         const uint32_t st = stage;
@@ -863,6 +1003,7 @@ nvfp4_grouped_down_stream8_fused_kernel(const uint8_t* const* __restrict__ uniqu
         }
         stage ^= 1u;
     }
+    }
     __syncthreads();
 
     // Epilogue Step E1: reduce DownPar slots + fuse gated shared_out into s_ybuf[0][n][r].
@@ -898,11 +1039,11 @@ nvfp4_grouped_down_stream8_fused_kernel(const uint8_t* const* __restrict__ uniqu
             const size_t r_idx = static_cast<size_t>(sc_idx) * hidden_size + row;
             const float rv = fmaf(bo, w, R[r_idx]);
             R[r_idx] = rv;
-            if constexpr (DoNorm) {
+            if constexpr (EmitTileSs) {
                 sq = rv * rv;
             }
         }
-        if constexpr (DoNorm) {
+        if constexpr (EmitTileSs) {
             sq += __shfl_xor_sync(0xffffffffu, sq, 8);
             sq += __shfl_xor_sync(0xffffffffu, sq, 4);
             sq += __shfl_xor_sync(0xffffffffu, sq, 2);
@@ -3744,7 +3885,7 @@ bool nvfp4_experts_batch_grouped_fused_epilogue(const uint8_t* const* unique_slo
             }
         }
 
-        // 3. Fused down + shared + 4-stream HC post-residual (+ optional next-layer per-stream RMSNorm).
+        // 3a. Large-Blackwell B=1 vector path: fused down + shared + HC post-residual (+ optional norm).
         if (use_b1_vec) {
             const dim3 grid_dn_b1((hidden_size + 3u) / 4u);
             auto launch_fused_b1 = [&](auto norm_tag) -> bool {
@@ -3780,21 +3921,31 @@ bool nvfp4_experts_batch_grouped_fused_epilogue(const uint8_t* const* unique_slo
             };
             return do_norm ? launch_fused_b1(std::true_type{}) : launch_fused_b1(std::false_type{});
         }
+        // 3b. Fused down_stream8 + shared + 4-stream HC post-residual (+ optional next-layer per-stream RMSNorm).
+        // B=1 keeps the single-launch 1-CTA retirement norm (64 KB R+xn fits in 1 CTA ~1.2 us).
+        // B=2..8 skips the retirement barrier and 1-CTA 512 KB bottleneck: down_stream8_fused emits tile_ss
+        // and immediately chains the 128-CTA PDL-v2 hc_rmsnorm_from_tile_ss_kernel (0-ULP bit-exact!).
         const dim3 grid_d_s8((hidden_size + 15u) / 16u);
-        auto launch_fused_down = [&](auto norm_tag) -> bool {
-            constexpr bool DoNorm = decltype(norm_tag)::value;
-            const auto kernel = nvfp4_grouped_down_stream8_fused_kernel<DoNorm, DownPar, HINTS, PDL, Sc6>;
+        const bool multi_cta_norm = do_norm && (batch >= 2u);
+        auto launch_fused_down = [&](auto do_norm_tag, auto emit_ss_tag) -> bool {
+            constexpr bool DoNorm = decltype(do_norm_tag)::value;
+            constexpr bool EmitSs = decltype(emit_ss_tag)::value;
+            const auto kernel = nvfp4_grouped_down_stream8_fused_kernel<DoNorm, EmitSs, DownPar, HINTS, PDL, Sc6>;
+            const char* kname = DoNorm ? "nvfp4_grouped_down_stream8_fused_norm"
+                              : EmitSs ? "nvfp4_grouped_down_stream8_fused_ss"
+                                       : "nvfp4_grouped_down_stream8_fused";
             if constexpr (PDL) {
-                return ::extensa::pdl_launch(
-                    DoNorm ? "nvfp4_grouped_down_stream8_fused_norm" : "nvfp4_grouped_down_stream8_fused",
-                    err, kernel, grid_d_s8, dim3(kDownThr), 0, cs,
-                    unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
-                    inter_f16, batch, hidden_size, inter_size,
-                    down_data_off, down_scale_off, meta_off, num_unique_dev,
-                    epi.R_dev, epi.shared_out_dev, epi.shared_gate_dev, epi.inject_dev,
-                    DoNorm ? epi.next_gamma_dev : nullptr, DoNorm ? epi.xn_out_dev : nullptr,
-                    DoNorm ? epi.tile_ss_scratch_dev : nullptr, DoNorm ? epi.retire_ctr_dev : nullptr,
-                    epi.eps, early_trig);
+                if (!::extensa::pdl_launch(
+                        kname, err, kernel, grid_d_s8, dim3(kDownThr), 0, cs,
+                        unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
+                        inter_f16, batch, hidden_size, inter_size,
+                        down_data_off, down_scale_off, meta_off, num_unique_dev,
+                        epi.R_dev, epi.shared_out_dev, epi.shared_gate_dev, epi.inject_dev,
+                        DoNorm ? epi.next_gamma_dev : nullptr, DoNorm ? epi.xn_out_dev : nullptr,
+                        EmitSs ? epi.tile_ss_scratch_dev : nullptr, DoNorm ? epi.retire_ctr_dev : nullptr,
+                        epi.eps, early_trig)) {
+                    return false;
+                }
             } else {
                 kernel<<<grid_d_s8, kDownThr, 0, cs>>>(
                     unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
@@ -3802,17 +3953,39 @@ bool nvfp4_experts_batch_grouped_fused_epilogue(const uint8_t* const* unique_slo
                     down_data_off, down_scale_off, meta_off, num_unique_dev,
                     epi.R_dev, epi.shared_out_dev, epi.shared_gate_dev, epi.inject_dev,
                     DoNorm ? epi.next_gamma_dev : nullptr, DoNorm ? epi.xn_out_dev : nullptr,
-                    DoNorm ? epi.tile_ss_scratch_dev : nullptr, DoNorm ? epi.retire_ctr_dev : nullptr,
+                    EmitSs ? epi.tile_ss_scratch_dev : nullptr, DoNorm ? epi.retire_ctr_dev : nullptr,
                     epi.eps, early_trig);
                 const cudaError_t ce = cudaGetLastError();
                 if (ce != cudaSuccess) {
-                    err = std::string("nvfp4_grouped_down_stream8_fused launch: ") + cudaGetErrorString(ce);
+                    err = std::string(kname) + " launch: " + cudaGetErrorString(ce);
                     return false;
                 }
-                return true;
             }
+            if constexpr (EmitSs && !DoNorm) {
+                const uint32_t chunks_per_stream = ((hidden_size >> 2) + 127u) / 128u;
+                const dim3 grid_norm(chunks_per_stream, batch * epi.hc);
+                if constexpr (PDL) {
+                    return ::extensa::pdl_launch(
+                        "hc_rmsnorm_from_tile_ss", err, hc_rmsnorm_from_tile_ss_kernel<true>,
+                        grid_norm, dim3(128u), 0, cs,
+                        epi.R_dev, epi.next_gamma_dev, epi.tile_ss_scratch_dev, epi.xn_out_dev,
+                        hidden_size, grid_d_s8.x, epi.eps);
+                } else {
+                    hc_rmsnorm_from_tile_ss_kernel<false><<<grid_norm, 128u, 0, cs>>>(
+                        epi.R_dev, epi.next_gamma_dev, epi.tile_ss_scratch_dev, epi.xn_out_dev,
+                        hidden_size, grid_d_s8.x, epi.eps);
+                    const cudaError_t ce = cudaGetLastError();
+                    if (ce != cudaSuccess) {
+                        err = std::string("hc_rmsnorm_from_tile_ss launch: ") + cudaGetErrorString(ce);
+                        return false;
+                    }
+                }
+            }
+            return true;
         };
-        return do_norm ? launch_fused_down(std::true_type{}) : launch_fused_down(std::false_type{});
+        if (multi_cta_norm) return launch_fused_down(std::false_type{}, std::true_type{});
+        return do_norm ? launch_fused_down(std::true_type{}, std::true_type{})
+                       : launch_fused_down(std::false_type{}, std::false_type{});
     };
 
     // Same EXTENSA_MOE_L2_HINTS switch as the unfused stream8 path (off by default).

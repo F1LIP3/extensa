@@ -2419,6 +2419,13 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         return b1_fusions_g && lw.is_qsa && !verify_mode &&
                d_moe_epilogue_done_ != nullptr && q6_b1_packed_supported(lw.qsa_o);
     };
+    const bool splitk4_attn_out_g = (!w5_fusion_switches().f1 && all_vram_g && !use_sm61_q8_g &&
+                                     ops::large_blackwell_decode() && batch >= 2u && batch <= 8u);
+    auto can_splitk4_attn_out = [&](const ops::Q6Matrix& m) -> bool {
+        return splitk4_attn_out_g && m.bf16_ref == nullptr && !m.is_nvfp4() && !ops::q6_is_bitplane(m) &&
+               m.blocks != nullptr && m.row_scales != nullptr &&
+               m.rows == S::kHiddenSize && m.cols == S::kGdnValDim;
+    };
 
     auto record_ple_and_pre_branch = [&](uint32_t l, std::string& rerr) -> bool {
         const auto& lw = w_->layers[l];
@@ -2567,7 +2574,14 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                         /*z_dev=*/d_b_tmp4096_, /*gamma_dev=*/lw.gdn_norm)) {
                     return false;
                 }
-                if (!ops::gemv_q6_batch(lw.gdn_out, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
+                if (can_splitk4_attn_out(lw.gdn_out)) {
+                    // Large Blackwell B=2..8: 512-CTA full-tile SplitK=4 into idle d_b_hc_gate_ (<= 256 KB <= 512 KB),
+                    // reduced directly inside gr_post_residual_rmsnorm_splitk4 in record_post_attn_to_shared.
+                    if (!ops::gemv_q6_splitk4_batch(lw.gdn_out, d_b_tmp4096_, d_b_hc_gate_, batch, stream_, rerr))
+                        return false;
+                } else {
+                    if (!ops::gemv_q6_batch(lw.gdn_out, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
+                }
             } else {
                 if (!dflash2_kernels::gdn_conv_silu_preprocess_window(
                         d_gdn_conv_hist_[gi], gdn_conv_in, lw.gdn_conv1d, qkv_base,
@@ -2595,7 +2609,14 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                         return false;
                     }
                 }
-                if (!ops::gemv_q6_batch(lw.gdn_out, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
+                if (can_splitk4_attn_out(lw.gdn_out)) {
+                    // Large Blackwell B=2..8: 512-CTA full-tile SplitK=4 into idle d_b_hc_gate_ (<= 256 KB <= 512 KB),
+                    // reduced directly inside gr_post_residual_rmsnorm_splitk4 in record_post_attn_to_shared.
+                    if (!ops::gemv_q6_splitk4_batch(lw.gdn_out, d_b_tmp4096_, d_b_hc_gate_, batch, stream_, rerr))
+                        return false;
+                } else {
+                    if (!ops::gemv_q6_batch(lw.gdn_out, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
+                }
             }
         } else {
             const uint32_t qi = layer_qsa_idx[l];
@@ -2745,6 +2766,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                           std::string& rerr, MoeAuxJoinGuard* aux_join = nullptr) -> bool {
         const auto& lw = w_->layers[l];
         bool post_attn_res_done = gdn_b1_out_res_fused(l);
+        // B=1 fused residual (Wave 2B) and B=2..8 SplitK4 (Wave 2A) are mutually exclusive by batch.
+        const bool use_splitk4_out = !post_attn_res_done && !qsa_b1_out_res_fused(l) &&
+                                     can_splitk4_attn_out(lw.is_qsa ? lw.qsa_o : lw.gdn_out);
         if (lw.is_qsa) {
             if (qsa_b1_out_res_fused(l)) {
                 // Large-Blackwell B=1 fast path: fused qsa_o Q6 GEMV + 4-stream HC post-residual +
@@ -2755,6 +2779,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                     return false;
                 }
                 post_attn_res_done = true;
+            } else if (use_splitk4_out) {
+                if (!ops::gemv_q6_splitk4_batch(lw.qsa_o, d_b_tmp4096_, d_b_hc_gate_, batch, stream_, rerr))
+                    return false;
             } else {
                 if (!ops::gemv_q6_batch(lw.qsa_o, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
             }
@@ -2798,9 +2825,15 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                          b * S::kHcCount * sizeof(float), stream_, rerr)) return false;
             }
         } else {
-            if (!kernels::gr_post_residual_rmsnorm(d_b_R_, d_b_block_out_, d_b_hc_inject_, lw.mlp_hc.hc_norm,
-                                                   d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, rerr, batch))
-                return false;
+            if (use_splitk4_out) {
+                if (!kernels::gr_post_residual_rmsnorm_splitk4(d_b_R_, d_b_hc_gate_, d_b_hc_inject_, lw.mlp_hc.hc_norm,
+                                                               d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, rerr, batch))
+                    return false;
+            } else {
+                if (!kernels::gr_post_residual_rmsnorm(d_b_R_, d_b_block_out_, d_b_hc_inject_, lw.mlp_hc.hc_norm,
+                                                       d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, rerr, batch))
+                    return false;
+            }
             if (!run_hyper_conn_read_batch(lw.mlp_hc, batch, /*has_inject=*/true, rerr, /*xn_ready=*/true, mlp_mixed_f16)) return false;
         }
         // The fork requires the FP16 activations to be ready so the shared expert never writes d_x_bf16_scratch_.

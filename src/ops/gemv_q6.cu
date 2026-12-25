@@ -542,6 +542,132 @@ __device__ __forceinline__ void gemv_q6_tc_batch8_tile_body(const uint8_t* __res
     }
 }
 
+// Large-Blackwell B=2..8 SplitK=4 Full-Tile (16 rows/CTA) Q6_32 GEMV for [2048, 4096] attention/GDN out_proj:
+// Grid: (rows / 16) * 4 = 512 CTAs (3.01 CTAs/SM on 170 SMs), Block: 128 (4 warps/CTA).
+// Each CTA owns 1 Q6Block1024Pod (cols = 1024) and preloads BOTH p=warp and p=warp+4 (100% of weights!)
+// BEFORE pdl_wait() with L2::evict_first. Emits coalesced FP32 partials [4, batch, rows] into partial_out
+// (reduced in-place by gr_post_residual_rmsnorm_splitk4 with zero extra kernel launches or VRAM).
+template <bool StreamHints, bool PdlV2>
+__global__ void __launch_bounds__(128, 6)
+gemv_q6_splitk4_tc_batch8_kernel(const uint8_t* __restrict__ blocks,
+                                 const float* __restrict__ r_scales,
+                                 const float* __restrict__ x,
+                                 float* __restrict__ partial_out,
+                                 uint32_t batch,
+                                 uint32_t rows) {
+    constexpr uint32_t kCols = 4096u;
+    constexpr uint32_t kNblk = 4u;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint64_t pol = stream_evict_policy<StreamHints>();
+
+    const uint32_t row_tiles = rows >> 4;
+    const uint32_t row0 = (blockIdx.x % row_tiles) * 16u;
+    const uint32_t sk = blockIdx.x / row_tiles;  // 0..3 == Q6Block1024Pod index
+    const uint32_t r0 = row0 + g;
+    const uint32_t r1 = row0 + g + 8u;
+
+    const auto* bp0 = reinterpret_cast<const Q6Block1024Pod*>(blocks) + static_cast<size_t>(r0) * kNblk + sk;
+    const auto* bp1 = reinterpret_cast<const Q6Block1024Pod*>(blocks) + static_cast<size_t>(r1) * kNblk + sk;
+
+    // Preload ALL weights of this CTA's single Q6Block1024Pod (both p=warp and p=warp+4) BEFORE pdl_wait()!
+    const uint2 gs0_lane = ld_w_u2<StreamHints>(reinterpret_cast<const uint2*>(bp0->gs) + c, pol);
+    const uint2 gs1_lane = ld_w_u2<StreamHints>(reinterpret_cast<const uint2*>(bp1->gs) + c, pol);
+
+    const uint32_t p0 = warp;
+    const uint2 hi0_0 = ld_w_u2<StreamHints>(bp0->hi_pair + p0 * 4u + c, pol);
+    const uint2 hi1_0 = ld_w_u2<StreamHints>(bp1->hi_pair + p0 * 4u + c, pol);
+    const uint2 lo0_a0 = ld_w_u2<StreamHints>(bp0->lo + p0 * 8u + c, pol);
+    const uint2 lo1_a0 = ld_w_u2<StreamHints>(bp1->lo + p0 * 8u + c, pol);
+    const uint2 lo0_b0 = ld_w_u2<StreamHints>(bp0->lo + p0 * 8u + 4u + c, pol);
+    const uint2 lo1_b0 = ld_w_u2<StreamHints>(bp1->lo + p0 * 8u + 4u + c, pol);
+
+    const uint32_t p1 = warp + 4u;
+    const uint2 hi0_1 = ld_w_u2<StreamHints>(bp0->hi_pair + p1 * 4u + c, pol);
+    const uint2 hi1_1 = ld_w_u2<StreamHints>(bp1->hi_pair + p1 * 4u + c, pol);
+    const uint2 lo0_a1 = ld_w_u2<StreamHints>(bp0->lo + p1 * 8u + c, pol);
+    const uint2 lo1_a1 = ld_w_u2<StreamHints>(bp1->lo + p1 * 8u + c, pol);
+    const uint2 lo0_b1 = ld_w_u2<StreamHints>(bp0->lo + p1 * 8u + 4u + c, pol);
+    const uint2 lo1_b1 = ld_w_u2<StreamHints>(bp1->lo + p1 * 8u + 4u + c, pol);
+
+    if constexpr (PdlV2) ::extensa::pdl_wait();
+    const float* x_coh = PdlV2 ? pdl_coherent(x) : x;
+    const uint32_t k_blk_base = sk * 1024u;
+
+    auto load_x16 = [&](size_t x_off, uint4& xv0, uint4& xv1) {
+        if constexpr (PdlV2) {
+            load_x_f16_16_clamped_coherent(x_coh + x_off, xv0, xv1);
+        } else {
+            load_x_f16_16_clamped(x_coh + x_off, xv0, xv1);
+        }
+    };
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    {
+        const uint32_t src_lane = (g << 2) | (p0 >> 1);
+        const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p0 & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
+        const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p0 & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
+        {
+            uint4 xv0 = make_uint4(0u, 0u, 0u, 0u), xv1 = make_uint4(0u, 0u, 0u, 0u);
+            if (g < batch) load_x16(static_cast<size_t>(g) * kCols + k_blk_base + p0 * 128u + c * 16u, xv0, xv1);
+            const uint32_t sh = (c >> 1) * 8u;
+            const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+            const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+            mma_q6_tile<false>(d, lo0_a0, hi0_0.x, sc0, lo1_a0, hi1_0.x, sc1, xv0, xv1);
+        }
+        {
+            uint4 xv0 = make_uint4(0u, 0u, 0u, 0u), xv1 = make_uint4(0u, 0u, 0u, 0u);
+            if (g < batch) load_x16(static_cast<size_t>(g) * kCols + k_blk_base + p0 * 128u + 64u + c * 16u, xv0, xv1);
+            const uint32_t sh = (2u + (c >> 1)) * 8u;
+            const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+            const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+            mma_q6_tile<false>(d, lo0_b0, hi0_0.y, sc0, lo1_b0, hi1_0.y, sc1, xv0, xv1);
+        }
+    }
+    {
+        const uint32_t src_lane = (g << 2) | (p1 >> 1);
+        const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p1 & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
+        const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p1 & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
+        {
+            uint4 xv0 = make_uint4(0u, 0u, 0u, 0u), xv1 = make_uint4(0u, 0u, 0u, 0u);
+            if (g < batch) load_x16(static_cast<size_t>(g) * kCols + k_blk_base + p1 * 128u + c * 16u, xv0, xv1);
+            const uint32_t sh = (c >> 1) * 8u;
+            const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+            const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+            mma_q6_tile<false>(d, lo0_a1, hi0_1.x, sc0, lo1_a1, hi1_1.x, sc1, xv0, xv1);
+        }
+        {
+            uint4 xv0 = make_uint4(0u, 0u, 0u, 0u), xv1 = make_uint4(0u, 0u, 0u, 0u);
+            if (g < batch) load_x16(static_cast<size_t>(g) * kCols + k_blk_base + p1 * 128u + 64u + c * 16u, xv0, xv1);
+            const uint32_t sh = (2u + (c >> 1)) * 8u;
+            const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+            const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+            mma_q6_tile<false>(d, lo0_b1, hi0_1.y, sc0, lo1_b1, hi1_1.y, sc1, xv0, xv1);
+        }
+    }
+
+    if constexpr (PdlV2) ::extensa::pdl_trigger();
+
+    __shared__ float s_red[4][16][8];
+    const uint32_t col0 = 2u * c, col1 = 2u * c + 1u;
+    s_red[warp][g][col0] = d[0];
+    s_red[warp][g][col1] = d[1];
+    s_red[warp][g + 8u][col0] = d[2];
+    s_red[warp][g + 8u][col1] = d[3];
+    __syncthreads();
+
+    // Coalesced 4-warp epilogue: 128 threads = 8 batch x 16 contiguous rows (64-byte coalesced stores!).
+    const uint32_t b = tid >> 4;
+    const uint32_t r = tid & 15u;
+    if (b < batch) {
+        const float v = (s_red[0][r][b] + s_red[1][r][b] + s_red[2][r][b] + s_red[3][r][b]) * r_scales[row0 + r];
+        partial_out[(static_cast<size_t>(sk) * batch + b) * rows + row0 + r] = v;
+    }
+}
+
 template <bool UseXF16, bool StreamHints, bool PdlV2, bool HalfTile = false, bool Router = false>
 __global__ void __launch_bounds__(Router ? 512 : 128, Router ? 1 : 6)
 gemv_q6_tc_batch8_small_kernel(const uint8_t* __restrict__ blocks,
@@ -1080,7 +1206,7 @@ __device__ __forceinline__ void hc_res_xn16(float (&rn)[16],
     }
 }
 
-template <bool StreamHints, bool PdlV2, uint32_t SplitK = 4u, bool HalfTile = false, int ResMode = 0>
+template <bool StreamHints, bool PdlV2, uint32_t SplitK = 4u, bool HalfTile = false, int ResMode = 0, bool InjectSplitB = false>
 __global__ void __launch_bounds__(128)
 hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
                             const float* __restrict__ r_scales,
@@ -1126,8 +1252,40 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
     // exclusive CTAs, so zero extra SMEM).
     __shared__ float s_inj[8][4];
 
-    // Fused tail blocks kQ6Ctas..kQ6Ctas+3 compute block_inject [4, 8192] BF16 dot xn [B, 8192]
+    // Fused tail blocks compute block_inject [4, 8192] BF16 dot xn [B, 8192].
+    // InjectSplitB=true (large Blackwell B=2..8): 4*batch CTAs (1 CTA per (b, r), <= 160 total CTAs in 1 wave!),
+    // vectorized uint4 BF16 loads (8 iters, step-0 preloaded before pdl_wait()) reading only 32 KB xn/CTA instead of 256 KB!
     if (blockIdx.x >= kQ6Ctas) {
+        if constexpr (InjectSplitB) {
+            static_assert(ResMode == 0, "InjectSplitB requires ResMode == 0");
+            const uint32_t inj_idx = blockIdx.x - kQ6Ctas;
+            const uint32_t b = inj_idx >> 2;
+            const uint32_t r = inj_idx & 3u;
+            const uint16_t* wr = block_inject_bf16 + static_cast<size_t>(r) * kCols;
+            const uint4 pre_wb = ld_w_u4<StreamHints>(wr + tid * 8u, pol);
+            if constexpr (PdlV2) ::extensa::pdl_wait();
+            const float* xn_b = (PdlV2 ? pdl_coherent(xn) : xn) + static_cast<size_t>(b) * kCols;
+            float acc = 0.0f;
+            for (uint32_t k = tid * 8u; k < kCols; k += 128u * 8u) {
+                const uint4 wb = (k == tid * 8u) ? pre_wb : ld_w_u4<StreamHints>(wr + k, pol);
+                const float2 w01 = bf16x2_to_f32x2(wb.x);
+                const float2 w23 = bf16x2_to_f32x2(wb.y);
+                const float2 w45 = bf16x2_to_f32x2(wb.z);
+                const float2 w67 = bf16x2_to_f32x2(wb.w);
+                const float4 xv0 = PdlV2 ? ld_coherent_f4(xn_b + k) : *reinterpret_cast<const float4*>(xn_b + k);
+                const float4 xv1 = PdlV2 ? ld_coherent_f4(xn_b + k + 4u) : *reinterpret_cast<const float4*>(xn_b + k + 4u);
+                acc = fmaf(w01.x, xv0.x, fmaf(w01.y, xv0.y, fmaf(w23.x, xv0.z, fmaf(w23.y, xv0.w, acc))));
+                acc = fmaf(w45.x, xv1.x, fmaf(w45.y, xv1.y, fmaf(w67.x, xv1.z, fmaf(w67.y, xv1.w, acc))));
+            }
+            const float ws = warp_sum(acc);
+            if (lane == 0u) s_inj[0][warp] = ws;
+            __syncthreads();
+            if (tid == 0u) {
+                inject_out[static_cast<size_t>(b) * 4u + r] = (s_inj[0][0] + s_inj[0][1]) + (s_inj[0][2] + s_inj[0][3]);
+            }
+            if constexpr (PdlV2) ::extensa::pdl_trigger();
+            return;
+        }
         const uint32_t r = blockIdx.x - kQ6Ctas;
         const uint16_t* wr = block_inject_bf16 + static_cast<size_t>(r) * kCols;
         uint2 pre_wb = make_uint2(0u, 0u);
@@ -1364,8 +1522,15 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
     };
 
     HcDownStage cur;
+    HcDownStage pre1;
     uint2 gs0_lane, gs1_lane;
+    // SplitK=8 (kSteps==2, ResMode==0, StreamHints): preload BOTH step 0 and step 1 (100% of this CTA's
+    // 12.8 KB Q6Block1024Pod weights!) BEFORE pdl_wait() so all 1.64 MB fly in a single GDDR7 burst.
+    constexpr bool kPreloadBoth = (SplitK == 8u && ResMode == 0 && StreamHints);
     load_stage(0u, cur);
+    if constexpr (kPreloadBoth) {
+        load_stage(1u, pre1);
+    }
     load_gs(0u, gs0_lane, gs1_lane);
     if constexpr (PdlV2) ::extensa::pdl_wait();
 
@@ -1443,11 +1608,13 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
         const uint32_t p = warp + 4u * (step & 1u);
 
         // Stage 2: issue the next step's weight loads before consuming the current ones.
-        HcDownStage nxt = cur;
+        HcDownStage nxt = kPreloadBoth ? pre1 : cur;
         uint2 gs0_nxt = gs0_lane, gs1_nxt = gs1_lane;
-        if (step + 1u < kSteps) {
-            load_stage(step + 1u, nxt);
-            if (((step + 1u) & 1u) == 0u) load_gs((step + 1u) >> 1, gs0_nxt, gs1_nxt);
+        if constexpr (!kPreloadBoth) {
+            if (step + 1u < kSteps) {
+                load_stage(step + 1u, nxt);
+                if (((step + 1u) & 1u) == 0u) load_gs((step + 1u) >> 1, gs0_nxt, gs1_nxt);
+            }
         }
 
         const uint32_t src_lane = (g << 2) | (p >> 1);
@@ -1513,18 +1680,14 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
     s_red[warp][g + 8u][col1] = d[3];
     __syncthreads();
 
-    if (warp == 0) {
-        const float sc0 = r_scales[r0];
-        const float sc1 = r_scales[r1];
-        const size_t sk_base = static_cast<size_t>(sk) * batch * kRows;
-        const auto store = [&](uint32_t b, uint32_t r, float scale) {
-            const size_t idx = sk_base + b * kRows + row0 + r;
-            const float v = (s_red[0][r][b] + s_red[1][r][b] + s_red[2][r][b] + s_red[3][r][b]) * scale;
-            if constexpr (SplitK == 8u) reinterpret_cast<uint16_t*>(partial)[idx] = f32_to_f16_clamped(v);
-            else partial[idx] = v;
-        };
-        if (col0 < batch) { store(col0, g, sc0); store(col0, g + 8u, sc1); }
-        if (col1 < batch) { store(col1, g, sc0); store(col1, g + 8u, sc1); }
+    // Coalesced 4-warp epilogue: 128 threads = 8 batch x 16 contiguous rows (32B/64B sector coalesced!).
+    const uint32_t eb = tid >> 4;
+    const uint32_t er = tid & 15u;
+    if (eb < batch) {
+        const size_t idx = static_cast<size_t>(sk) * batch * kRows + static_cast<size_t>(eb) * kRows + row0 + er;
+        const float v = (s_red[0][er][eb] + s_red[1][er][eb] + s_red[2][er][eb] + s_red[3][er][eb]) * r_scales[row0 + er];
+        if constexpr (SplitK == 8u) reinterpret_cast<uint16_t*>(partial)[idx] = f32_to_f16_clamped(v);
+        else partial[idx] = v;
     }
 }
 
@@ -2459,27 +2622,14 @@ hc_up_silu_mix_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
                 if (early_trigger != 0u && tile_idx + 1u == t_end) ::extensa::pdl_trigger();
             }
 
-            if (warp == 0) {
-                if (col0 < batch) {
-                    const float m0 = 0.25f * (s_mix[0][g][col0] + s_mix[1][g][col0] + s_mix[2][g][col0] + s_mix[3][g][col0]);
-                    const float m1 = 0.25f * (s_mix[0][g + 8u][col0] + s_mix[1][g + 8u][col0] + s_mix[2][g + 8u][col0] + s_mix[3][g + 8u][col0]);
-                    mixed[static_cast<size_t>(col0) * kHidden + d0] = m0;
-                    mixed[static_cast<size_t>(col0) * kHidden + d1] = m1;
-                    if (mixed_f16 != nullptr) {
-                        mixed_f16[static_cast<size_t>(col0) * kHidden + d0] = f32_to_f16_clamped(m0);
-                        mixed_f16[static_cast<size_t>(col0) * kHidden + d1] = f32_to_f16_clamped(m1);
-                    }
-                }
-                if (col1 < batch) {
-                    const float m0 = 0.25f * (s_mix[0][g][col1] + s_mix[1][g][col1] + s_mix[2][g][col1] + s_mix[3][g][col1]);
-                    const float m1 = 0.25f * (s_mix[0][g + 8u][col1] + s_mix[1][g + 8u][col1] + s_mix[2][g + 8u][col1] + s_mix[3][g + 8u][col1]);
-                    mixed[static_cast<size_t>(col1) * kHidden + d0] = m0;
-                    mixed[static_cast<size_t>(col1) * kHidden + d1] = m1;
-                    if (mixed_f16 != nullptr) {
-                        mixed_f16[static_cast<size_t>(col1) * kHidden + d0] = f32_to_f16_clamped(m0);
-                        mixed_f16[static_cast<size_t>(col1) * kHidden + d1] = f32_to_f16_clamped(m1);
-                    }
-                }
+            // Coalesced 4-warp epilogue: 128 threads = 8 batch x 16 contiguous dims (64B FP32 / 32B FP16 sector stores!).
+            const uint32_t eb = tid >> 4;
+            const uint32_t er = tid & 15u;
+            if (eb < batch) {
+                const float m = 0.25f * (s_mix[0][er][eb] + s_mix[1][er][eb] + s_mix[2][er][eb] + s_mix[3][er][eb]);
+                const size_t dst = static_cast<size_t>(eb) * kHidden + d_tile + er;
+                mixed[dst] = m;
+                if (mixed_f16 != nullptr) mixed_f16[dst] = f32_to_f16_clamped(m);
             }
         }
         if (tile_idx + 1u < t_end) __syncthreads();
@@ -2611,8 +2761,17 @@ std::atomic<int> g_pdl_early_trigger_override{-1};
 // Device attributes are immutable. Publish only the derived hint, shared by
 // model loading and decode threads. No property queries during graph capture.
 std::atomic<uint64_t> g_large_blackwell_devices{0};
+std::atomic<int> g_large_blackwell_test_override{-1};
 
 }  // namespace
+
+void set_large_blackwell_override_for_test(int mode) {
+    g_large_blackwell_test_override.store(mode, std::memory_order_relaxed);
+}
+
+int get_large_blackwell_override_for_test() {
+    return g_large_blackwell_test_override.load(std::memory_order_relaxed);
+}
 
 void cache_decode_grid_hint() {
     int dev = 0, sm_count = 0;
@@ -2628,6 +2787,8 @@ void cache_decode_grid_hint() {
 }
 
 bool large_blackwell_decode() {
+    const int ov = g_large_blackwell_test_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
     const uint64_t devices = g_large_blackwell_devices.load(std::memory_order_relaxed);
     if (devices == 0) return false;
     if (devices == UINT64_MAX) return true;
@@ -2725,25 +2886,28 @@ bool gemv_q6_batch(const Q6Matrix& w,
             // On large Blackwell use 8-row tiles (256 CTAs); per-row arithmetic is unchanged.
             const bool half_tile = half_tile_rows && w.cols >= 4096u;
             const uint32_t grid = half_tile ? (w.rows + 7u) / 8u : (w.rows + 15u) / 16u;
-            auto launch_small = [&](auto xf16_tag, auto pdl_tag) -> bool {
+            const bool use_hints = large_blackwell_decode();
+            auto launch_small = [&](auto xf16_tag, auto hints_tag, auto pdl_tag) -> bool {
                 constexpr bool XF16 = decltype(xf16_tag)::value;
+                constexpr bool HINTS = decltype(hints_tag)::value;
                 constexpr bool PDL = decltype(pdl_tag)::value;
-                const auto kernel = router ? gemv_q6_tc_batch8_small_kernel<XF16, false, PDL, false, true>
-                                  : half_tile ? gemv_q6_tc_batch8_small_kernel<XF16, false, PDL, true>
-                                              : gemv_q6_tc_batch8_small_kernel<XF16, false, PDL, false>;
+                const auto kernel = router ? gemv_q6_tc_batch8_small_kernel<XF16, HINTS, PDL, false, true>
+                                  : half_tile ? gemv_q6_tc_batch8_small_kernel<XF16, HINTS, PDL, true>
+                                              : gemv_q6_tc_batch8_small_kernel<XF16, HINTS, PDL, false>;
                 return ::extensa::pdl_launch("gemv_q6_batch", err, kernel,
                                              dim3(grid), dim3(router ? 512u : 128u), 0, cs,
                                              w.blocks, w.row_scales, xb, xf16_b, yb, b, w.rows, w.cols);
             };
             const bool xf = (xf16_b != nullptr);
-            bool ok = false;
-            if (xf) {
-                ok = use_pdl_v2 ? launch_small(std::true_type{}, std::true_type{})
-                                : launch_small(std::true_type{}, std::false_type{});
-            } else {
-                ok = use_pdl_v2 ? launch_small(std::false_type{}, std::true_type{})
-                                : launch_small(std::false_type{}, std::false_type{});
-            }
+            auto dispatch_small = [&](auto hints_tag) -> bool {
+                if (xf) {
+                    return use_pdl_v2 ? launch_small(std::true_type{}, hints_tag, std::true_type{})
+                                      : launch_small(std::true_type{}, hints_tag, std::false_type{});
+                }
+                return use_pdl_v2 ? launch_small(std::false_type{}, hints_tag, std::true_type{})
+                                  : launch_small(std::false_type{}, hints_tag, std::false_type{});
+            };
+            const bool ok = use_hints ? dispatch_small(std::true_type{}) : dispatch_small(std::false_type{});
             if (!ok) return false;
         } else {
             const uint32_t grid = (w.rows + 63u) / 64u;
@@ -2844,6 +3008,7 @@ bool gemv_q6_gdn_inputs_fused(const Q6Matrix& w_qkv,
     const uint32_t z_ctas = (w_z.rows + 15u) / 16u;
     const uint32_t a_ctas = (ab_rows + 3u) / 4u;
     const uint32_t total_grid = qkv_ctas + z_ctas + 2u * a_ctas;
+    const bool use_hints = large_blackwell_decode();
 
     for (uint32_t off = 0u; off < batch; off += 8u) {
         const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
@@ -2853,11 +3018,12 @@ bool gemv_q6_gdn_inputs_fused(const Q6Matrix& w_qkv,
         float* yz_b = y_z_dev + static_cast<size_t>(off) * w_z.rows;
         float* ya_b = y_a_dev + static_cast<size_t>(off) * ab_rows;
         float* yb_b = y_b_dev + static_cast<size_t>(off) * ab_rows;
-        auto launch = [&](auto xf_tag, auto pdl_tag) -> bool {
+        auto launch = [&](auto xf_tag, auto hints_tag, auto pdl_tag) -> bool {
             constexpr bool XF = decltype(xf_tag)::value;
+            constexpr bool HINTS = decltype(hints_tag)::value;
             constexpr bool PDL = decltype(pdl_tag)::value;
             return ::extensa::pdl_launch("gemv_q6_gdn_inputs_fused", err,
-                                         gemv_q6_gdn_inputs_fused_kernel<XF, false, PDL>,
+                                         gemv_q6_gdn_inputs_fused_kernel<XF, HINTS, PDL>,
                                          dim3(total_grid), dim3(128u), 0, cs,
                                          w_qkv.blocks, w_qkv.row_scales, w_qkv.rows, qkv_ctas,
                                          w_z.blocks, w_z.row_scales, w_z.rows, z_ctas,
@@ -2865,15 +3031,15 @@ bool gemv_q6_gdn_inputs_fused(const Q6Matrix& w_qkv,
                                          xb, xf16_b, yqkv_b, yz_b, ya_b, yb_b, b, cols);
         };
         const bool xf = (xf16_b != nullptr);
-        bool ok = false;
-        if (xf) {
-            ok = use_pdl_v2 ? launch(std::true_type{}, std::true_type{})
-                            : launch(std::true_type{}, std::false_type{});
-        } else {
-            ok = use_pdl_v2 ? launch(std::false_type{}, std::true_type{})
-                            : launch(std::false_type{}, std::false_type{});
-        }
-        if (!ok) return false;
+        auto dispatch = [&](auto hints_tag) -> bool {
+            if (xf) {
+                return use_pdl_v2 ? launch(std::true_type{}, hints_tag, std::true_type{})
+                                  : launch(std::true_type{}, hints_tag, std::false_type{});
+            }
+            return use_pdl_v2 ? launch(std::false_type{}, hints_tag, std::true_type{})
+                              : launch(std::false_type{}, hints_tag, std::false_type{});
+        };
+        if (!(use_hints ? dispatch(std::true_type{}) : dispatch(std::false_type{}))) return false;
     }
     return true;
 }
@@ -2954,6 +3120,7 @@ bool gemv_q6_qsa_inputs_fused(const Q6Matrix& w_q,
     const uint32_t c_qk = c_q + (w_k.rows + 15u) / 16u;
     const uint32_t c_qkv = c_qk + (w_v.rows + 15u) / 16u;
     const uint32_t total_grid = c_qkv + (w_idx.rows + 15u) / 16u;
+    const bool use_hints = large_blackwell_decode();
 
     for (uint32_t off = 0u; off < batch; off += 8u) {
         const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
@@ -2963,11 +3130,12 @@ bool gemv_q6_qsa_inputs_fused(const Q6Matrix& w_q,
         float* yk_b = y_k_dev + static_cast<size_t>(off) * w_k.rows;
         float* yv_b = y_v_dev + static_cast<size_t>(off) * w_v.rows;
         float* yidx_b = y_idx_dev + static_cast<size_t>(off) * w_idx.rows;
-        auto launch = [&](auto xf_tag, auto pdl_tag) -> bool {
+        auto launch = [&](auto xf_tag, auto hints_tag, auto pdl_tag) -> bool {
             constexpr bool XF = decltype(xf_tag)::value;
+            constexpr bool HINTS = decltype(hints_tag)::value;
             constexpr bool PDL = decltype(pdl_tag)::value;
             return ::extensa::pdl_launch("gemv_q6_qsa_inputs_fused", err,
-                                         gemv_q6_qsa_inputs_fused_kernel<XF, false, PDL>,
+                                         gemv_q6_qsa_inputs_fused_kernel<XF, HINTS, PDL>,
                                          dim3(total_grid), dim3(128u), 0, cs,
                                          w_q.blocks, w_q.row_scales, w_q.rows, c_q,
                                          w_k.blocks, w_k.row_scales, w_k.rows, c_qk,
@@ -2976,15 +3144,15 @@ bool gemv_q6_qsa_inputs_fused(const Q6Matrix& w_q,
                                          xb, xf16_b, yq_b, yk_b, yv_b, yidx_b, b, cols);
         };
         const bool xf = (xf16_b != nullptr);
-        bool ok = false;
-        if (xf) {
-            ok = use_pdl_v2 ? launch(std::true_type{}, std::true_type{})
-                            : launch(std::true_type{}, std::false_type{});
-        } else {
-            ok = use_pdl_v2 ? launch(std::false_type{}, std::true_type{})
-                            : launch(std::false_type{}, std::false_type{});
-        }
-        if (!ok) return false;
+        auto dispatch = [&](auto hints_tag) -> bool {
+            if (xf) {
+                return use_pdl_v2 ? launch(std::true_type{}, hints_tag, std::true_type{})
+                                  : launch(std::true_type{}, hints_tag, std::false_type{});
+            }
+            return use_pdl_v2 ? launch(std::false_type{}, hints_tag, std::true_type{})
+                              : launch(std::false_type{}, hints_tag, std::false_type{});
+        };
+        if (!(use_hints ? dispatch(std::true_type{}) : dispatch(std::false_type{}))) return false;
     }
     return true;
 }
@@ -3029,6 +3197,40 @@ bool gemv_q6_gather_batch(const Q6Matrix& w,
             return false;
         }
         off += b;
+    }
+    return true;
+}
+
+bool gemv_q6_splitk4_batch(const Q6Matrix& w,
+                           const float* x_dev,
+                           float* partial_out_dev,
+                           uint32_t batch,
+                           void* stream,
+                           std::string& err) {
+    if (batch == 0u) return true;
+    if (batch > 8u || w.cols != 4096u || w.rows == 0u || (w.rows & 15u) != 0u) {
+        err = "gemv_q6_splitk4_batch requires 1 <= batch <= 8, rows % 16 == 0, cols == 4096";
+        return false;
+    }
+    if (w.bf16_ref != nullptr || w.is_nvfp4() || q6_is_bitplane(w) ||
+        w.blocks == nullptr || w.row_scales == nullptr || detail::sm61_device()) {
+        err = "gemv_q6_splitk4_batch requires packed Q6_32 weights on sm_75+";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const uint32_t grid = (w.rows >> 4) * 4u;
+    if (pdl_v2_enabled()) {
+        return ::extensa::pdl_launch("gemv_q6_splitk4_batch", err,
+                                     gemv_q6_splitk4_tc_batch8_kernel<true, true>,
+                                     dim3(grid), dim3(128u), 0, cs,
+                                     w.blocks, w.row_scales, x_dev, partial_out_dev, batch, w.rows);
+    }
+    gemv_q6_splitk4_tc_batch8_kernel<true, false><<<grid, 128u, 0, cs>>>(
+        w.blocks, w.row_scales, x_dev, partial_out_dev, batch, w.rows);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("gemv_q6_splitk4_batch launch: ") + cudaGetErrorString(e);
+        return false;
     }
     return true;
 }
@@ -3190,12 +3392,15 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
             }
         }
     } else {
-        // Large Blackwell B=2..8: HalfTile=true (8 rows/CTA x 8 K-splits = 256 CTAs + 4 inject = 260 CTAs) + evict_first.
+        // Large Blackwell B=2..8 default: SplitK=8 full-tile (128 Q6 CTAs) + evict_first + 100% pre-wait
+        // weight preload + split-batch block_inject (4*B CTAs -> <= 160 CTAs in 1 wave on 170 SMs).
+        // EXTENSA_LB_BATCH_RETILE=1: HalfTile=true (256 + 4 = 260 CTAs).
         // Hybrid / small Blackwell (e.g. RTX 5060): SplitK=4, HalfTile=false (64 + 4 = 68 CTAs).
         if (use_pdl_v2) {
-            const auto kernel = plan.down_half_tile ? hc_down_splitk_q6_tc_kernel<true, true, 8u, true>
-                              : split8              ? hc_down_splitk_q6_tc_kernel<false, true, 8u, false>
-                                                    : hc_down_splitk_q6_tc_kernel<false, true, 4u, false>;
+            const auto kernel = plan.down_half_tile       ? hc_down_splitk_q6_tc_kernel<true, true, 8u, true, 0, false>
+                              : plan.down_inject_split_b  ? hc_down_splitk_q6_tc_kernel<true, true, 8u, false, 0, true>
+                              : split8                    ? hc_down_splitk_q6_tc_kernel<true, true, 8u, false, 0, false>
+                                                          : hc_down_splitk_q6_tc_kernel<false, true, 4u, false, 0, false>;
             if (!::extensa::pdl_launch("hc_down_splitk_q6", err, kernel,
                                        dim3(plan.down_grid), dim3(128u), 0, cs,
                                        down.blocks, down.row_scales, xn_dev, partial_dev, batch,
@@ -3205,9 +3410,10 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                 return false;
             }
         } else {
-            const auto kernel = plan.down_half_tile ? hc_down_splitk_q6_tc_kernel<true, false, 8u, true>
-                              : split8              ? hc_down_splitk_q6_tc_kernel<false, false, 8u, false>
-                                                    : hc_down_splitk_q6_tc_kernel<false, false, 4u, false>;
+            const auto kernel = plan.down_half_tile       ? hc_down_splitk_q6_tc_kernel<true, false, 8u, true, 0, false>
+                              : plan.down_inject_split_b  ? hc_down_splitk_q6_tc_kernel<true, false, 8u, false, 0, true>
+                              : split8                    ? hc_down_splitk_q6_tc_kernel<true, false, 8u, false, 0, false>
+                                                          : hc_down_splitk_q6_tc_kernel<false, false, 4u, false, 0, false>;
             kernel<<<plan.down_grid, 128u, 0, cs>>>(
                 down.blocks, down.row_scales, xn_dev, partial_dev, batch, block_inject_bf16, inject_out_dev,
                 nullptr, nullptr, nullptr, nullptr, nullptr, 0.0f, nullptr, nullptr, nullptr, nullptr);
@@ -3240,7 +3446,7 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     const uint32_t early_trig = pdl_early_trigger_enabled() ? 1u : 0u;
     if (use_pdl_v2) {
         const auto kernel = plan.up_half_tile ? hc_up_silu_mix_fp8_tc_kernel<true, true, true, 8u, true>
-                          : split8            ? hc_up_silu_mix_fp8_tc_kernel<false, true, true, 8u, false>
+                          : split8            ? hc_up_silu_mix_fp8_tc_kernel<true, true, true, 8u, false>
                           : large_bw          ? hc_up_silu_mix_fp8_tc_kernel<false, true, true, 4u, false>
                                               : hc_up_silu_mix_fp8_tc_kernel<false, true, false, 4u, false>;
         return ::extensa::pdl_launch("hc_up_silu_mix_fp8", err, kernel, dim3(plan.up_grid), dim3(128u), 0, cs,
@@ -3248,7 +3454,7 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                                      early_trig);
     }
     const auto kernel = plan.up_half_tile ? hc_up_silu_mix_fp8_tc_kernel<true, false, true, 8u, true>
-                      : split8            ? hc_up_silu_mix_fp8_tc_kernel<false, false, true, 8u, false>
+                      : split8            ? hc_up_silu_mix_fp8_tc_kernel<true, false, true, 8u, false>
                       : large_bw          ? hc_up_silu_mix_fp8_tc_kernel<false, false, true, 4u, false>
                                           : hc_up_silu_mix_fp8_tc_kernel<false, false, false, 4u, false>;
     kernel<<<plan.up_grid, 128u, 0, cs>>>(

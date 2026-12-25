@@ -167,11 +167,13 @@ inline void test_w100_t1d_hc_shared_5090_cpu() {
             EXTENSA_ASSERT(p5090_bn.partial_bytes <= 32768u);
         }
 
-        // EXTENSA_LB_BATCH_RETILE=0: B>1 keeps the pre-retile split8 shape (128 + 4 down, 128 up full tiles);
+        // EXTENSA_LB_BATCH_RETILE=0: B=2..8 uses full-tile split8 (128 Q6 + 4*B split-batch inject CTAs,
+        // 128 up full tiles) and TC SplitK=2 shared expert (use_wide=false); B=9..16 keeps 128+4 and TwoN.
         // B=1 and the shared-expert B=1 wide grid are unchanged.
         for (uint32_t b = 2u; b <= 16u; ++b) {
             const auto p = plan_hc_read_q6_fp8_grid(true, b, true, true, true, false);
-            EXTENSA_ASSERT(p.split_k == 8u && p.down_q6_ctas == 128u && p.down_grid == 132u);
+            const uint32_t exp_inj = (b <= 8u) ? (4u * b) : 4u;
+            EXTENSA_ASSERT(p.split_k == 8u && p.down_q6_ctas == 128u && p.down_grid == 128u + exp_inj);
             EXTENSA_ASSERT(!p.down_uses_b1_warp && !p.down_half_tile);
             EXTENSA_ASSERT(p.up_grid == 128u && p.up_dims_per_cta == 16u && !p.up_half_tile && !p.up_uses_b1_mix);
             EXTENSA_ASSERT(!plan_shared_mxfp8_grid(true, b, 512u, 2048u, false).use_wide);

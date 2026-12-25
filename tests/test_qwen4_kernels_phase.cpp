@@ -11,6 +11,8 @@
 #include "test_w5_tail_ple.hpp"
 #include "test_fused_moe_epilogue.hpp"
 #include "test_w100_wave2b_b1.hpp"
+#define EXTENSA_WAVE2A_GPU_TEST
+#include "test_w100_wave2a_b8_verify.hpp"
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/spec_tree.hpp"
 #include <limits>
@@ -48,6 +50,10 @@ void test_fused_moe_epilogue_gpu_parity() {
 
 void test_w100_wave2b_b1_gpu_parity() {
     extensa::tests::run_w100_wave2b_b1_gpu_parity_tests();
+}
+
+void test_w100_wave2a_b8_verify_gpu_parity() {
+    extensa::tests::run_w100_wave2a_b8_verify_gpu_parity_tests();
 }
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
