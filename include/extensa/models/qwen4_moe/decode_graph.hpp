@@ -12,22 +12,34 @@
 namespace extensa::models::qwen4_moe {
 
 // Runtime toggle for D3 per-layer pre-MoE CUDA Graphs + all_vram 40L decode/verify graphs.
-// Precedence: decode_graph_set_override (>= 0) > EXTENSA_DECODE_GRAPH=0/1 > default.
+// Precedence: decode_graph_set_override (>= 0) > EXTENSA_DECODE_GRAPH=0/1 >
+//             full_cuda_graph_set_override/EXTENSA_FULL_CUDA_GRAPH=1 > default.
 // Default: ON only when the caller passes `all_vram` (every expert VRAM-resident, 24-96 GB GPUs, sm_75+);
-// OFF on hybrid CPU/GPU expert GPUs (8 GB RTX 5060 A/B/B/A regressed, see docs/HISTORY.md).
+// OFF on hybrid CPU/GPU expert GPUs unless explicitly enabled.
 // Override: <0 = env/default, 0 = eager, >0 = graph.
 bool decode_graph_enabled(bool all_vram = false);
 void decode_graph_set_override(int mode);
 
-// Compact 64-byte per-round dynamic parameter block (updated ONCE per verify round via a single
-// 64 B H2D copy so captured graphs NEVER need recapture as `base_pos` increments or dense->sparse flips!).
+// Runtime toggle for full-step CUDA Graph capture extensions (EXTENSA_FULL_CUDA_GRAPH):
+// in-graph embed+L0 prologue, in-graph B=2..8 verify lm_head tail, device-side rope_delta replay,
+// and flat non-conditional hybrid per-layer graphs (B=1 & B=8).
+// Precedence: decode_graph=0 (master off) > full_cuda_graph_set_override (>= 0) >
+//             EXTENSA_FULL_CUDA_GRAPH=0/1 > default (ON when safe, i.e. all_vram on sm_75+).
+bool full_cuda_graph_enabled(bool all_vram = false);
+void full_cuda_graph_set_override(int mode);
+
+// Compact 64-byte per-round dynamic parameter block (d_step_meta; updated ONCE per step via a single
+// 64 B H2D copy so captured graphs NEVER need recapture as `base_pos`, `seq_len`, or `rope_delta` change!).
 struct alignas(64) DecodeGraphParams {
     int32_t base_pos{0};         // Dynamic token position (read by QSA kernels via *d_base_pos)
     uint32_t n_tok{0};           // Active batch / verify window size V
     uint32_t is_sparse{0};       // 0 = dense (base_pos + n_tok <= budget), 1 = sparse (> budget)
     uint32_t has_hits{1};        // 1 = GPU MoE hits active, 0 = skip
-    int32_t rope_delta{0};       // Dynamic RoPE delta (0 for text-only)
-    uint32_t pad[11]{};          // Pad to 64 B (<= 256 B)
+    int32_t rope_delta{0};       // Dynamic RoPE delta (read by QSA kernels via *d_rope_delta)
+    int32_t seq_len{0};          // Dynamic kv_len / seq_len = base_pos + n_tok
+    uint32_t step_seq{0};        // Monotonic step counter
+    uint32_t flags{0};           // Reserved per-step flags
+    uint32_t pad[8]{};           // Pad to 64 B (<= 256 B)
 };
 static_assert(sizeof(DecodeGraphParams) == 64);
 
@@ -74,6 +86,17 @@ struct DecodeGraphKey {
     bool b1_fusions{false};
     // CUDA L2 persisting access policy window active in captured graph nodes.
     bool l2_persist_active{false};
+    // Full-step CUDA Graph capture extensions (EXTENSA_FULL_CUDA_GRAPH):
+    // - full_step_prologue: embed->HC (+ L0 norm) captured inside segment 0 before layer 0.
+    // - verify_lmhead_mode: all_vram verify tail captured after layer 39 (0=none, 1=argmax, 2=topk, 3=full logits).
+    // - verify_topk_k / verify_out_ptr / verify_out_vals_ptr: verify lm_head tail shape & output targets.
+    // - flat_hybrid_graph: hybrid per-layer graph captured flat (no nested conditional child-graph overhead).
+    bool full_step_prologue{false};
+    uint8_t verify_lmhead_mode{0};
+    uint16_t verify_topk_k{0};
+    const void* verify_out_ptr{nullptr};
+    const void* verify_out_vals_ptr{nullptr};
+    bool flat_hybrid_graph{false};
 
     bool operator==(const DecodeGraphKey& o) const {
         return batch == o.batch && q4_kv == o.q4_kv && gdn_fp16 == o.gdn_fp16 &&
@@ -87,7 +110,13 @@ struct DecodeGraphKey {
                single_segment == o.single_segment && b1_lmhead_mode == o.b1_lmhead_mode &&
                fused_moe_epilogue == o.fused_moe_epilogue &&
                b1_moe_vec == o.b1_moe_vec && b1_fusions == o.b1_fusions &&
-               l2_persist_active == o.l2_persist_active;
+               l2_persist_active == o.l2_persist_active &&
+               full_step_prologue == o.full_step_prologue &&
+               verify_lmhead_mode == o.verify_lmhead_mode &&
+               verify_topk_k == o.verify_topk_k &&
+               verify_out_ptr == o.verify_out_ptr &&
+               verify_out_vals_ptr == o.verify_out_vals_ptr &&
+               flat_hybrid_graph == o.flat_hybrid_graph;
     }
 };
 
@@ -99,6 +128,9 @@ struct LayerPreMoeCallbacks {
 
     bool is_qsa{false};
     bool has_conditional_hits{false};
+    // When true, capture a flat single-level linear graph (separate dense/sparse slots, zero nested
+    // CUDA 12.8+ conditional child-graph overhead; requires record_moe_hits to handle *d_num_unique_hits == 0).
+    bool prefer_flat_linear{false};
     const uint32_t* d_num_unique_hits{nullptr};
 
     // Non-QSA (GDN) layers: record_pre_branch holds everything up to router D2H + ev_router_ + shared_expert.
@@ -145,14 +177,17 @@ public:
     void invalidate_graphs();
 
     bool enabled(bool all_vram) const;
+    bool full_enabled(bool all_vram) const;
     bool is_initialized() const { return d_params_ != nullptr && h_params_ != nullptr; }
     bool uses_conditional_nodes() const { return use_conditionals_; }
     DecodeGraphParams* device_params() const { return d_params_; }
+    DecodeGraphParams* device_step_meta() const { return d_params_; }
     const int32_t* device_base_pos_ptr() const { return d_params_ ? &d_params_->base_pos : nullptr; }
     const uint32_t* device_n_tok_ptr() const { return d_params_ ? &d_params_->n_tok : nullptr; }
     const uint32_t* device_is_sparse_ptr() const { return d_params_ ? &d_params_->is_sparse : nullptr; }
     const uint32_t* device_has_hits_ptr() const { return d_params_ ? &d_params_->has_hits : nullptr; }
     const int32_t* device_rope_delta_ptr() const { return d_params_ ? &d_params_->rope_delta : nullptr; }
+    const int32_t* device_seq_len_ptr() const { return d_params_ ? &d_params_->seq_len : nullptr; }
 
     // Update dynamic per-round scalars via ONE 64-byte async H2D copy.
     bool update_round_params(const DecodeGraphParams& params, void* stream, std::string& err);
@@ -177,8 +212,11 @@ public:
         QsaBranchFn record_qsa_body; // For QSA layer l: dense (sparse=false) or sparse (sparse=true) attention
         LayerFn record_post_qsa;     // For layer l: (qsa_o if QSA) + MLP HC + router/plan + shared + MoE + combine
         std::function<bool(uint32_t layer_idx)> is_qsa_layer;
+        // Optional pre-layer-0 prologue (embed->HC + L0 norm), recorded only into the segment whose
+        // layer_begin == 0 when DecodeGraphKey::full_step_prologue is true (asserted).
+        std::function<bool(std::string&)> record_prologue;
         // Optional post-layer-39 tail (final_hc_mixer + lm_head), recorded only into the segment whose
-        // layer_end == kNumLayers. Must be set iff DecodeGraphKey::b1_lmhead_mode != 0 (asserted).
+        // layer_end == kNumLayers. Must be set iff b1_lmhead_mode != 0 or verify_lmhead_mode != 0 (asserted).
         std::function<bool(std::string&)> record_tail;
     };
     bool run_or_capture_all_vram_verify(const DecodeGraphKey& key,
@@ -207,6 +245,7 @@ public:
 
 private:
     int env_mode_{-1};
+    int full_env_mode_{-1};
     struct LayerSlot {
         void* unified_exec{nullptr};  // Used for GDN layers AND CUDA 12.8+ conditional QSA layers
         void* sparse_exec{nullptr};   // Used for QSA sparse fallback when CUDA < 12.8

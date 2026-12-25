@@ -188,6 +188,7 @@ void test_prefill_phase7a_fp8_dense_gemm();
 void test_prefill_phase7c_dense_floor_kernels();
 void test_v08_b3_b7_vram_cache_parity();
 void test_blackwell_graph_d3_d5_parity();
+void test_full_cuda_graph_b1_b8_parity();
 void test_prefill_qsa_gdn_v4();
 #endif
 

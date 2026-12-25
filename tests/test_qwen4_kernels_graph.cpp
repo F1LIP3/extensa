@@ -3923,4 +3923,425 @@ void test_real_qwen4_dump_hidden_parity() {
     std::printf("[PASS] real_qwen4_dump_hidden_parity (decode repeat + tail bit-exact; prefill within 2x decode floor)\n");
 }
 
+void test_full_cuda_graph_b1_b8_parity() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    namespace K = extensa::models::qwen4_moe::kernels;
+    std::string err;
+
+    // 1. Toggle precedence + DecodeGraphParams size + DecodeGraphKey differentiation (CPU checks).
+    {
+        static_assert(sizeof(DecodeGraphParams) == 64u, "DecodeGraphParams must stay 64 B (< 4 KiB budget)");
+        decode_graph_set_override(-1);
+        full_cuda_graph_set_override(-1);
+        // Default: all_vram=true ON when safe, hybrid=false OFF unless opted in (assuming unset env).
+        if (std::getenv("EXTENSA_DECODE_GRAPH") == nullptr && std::getenv("EXTENSA_FULL_CUDA_GRAPH") == nullptr) {
+            EXTENSA_ASSERT(decode_graph_enabled(true) && full_cuda_graph_enabled(true));
+            EXTENSA_ASSERT(!decode_graph_enabled(false) && !full_cuda_graph_enabled(false));
+        }
+        full_cuda_graph_set_override(0);
+        EXTENSA_ASSERT(!full_cuda_graph_enabled(true) && !full_cuda_graph_enabled(false));
+        full_cuda_graph_set_override(1);
+        EXTENSA_ASSERT(full_cuda_graph_enabled(true) && full_cuda_graph_enabled(false));
+        EXTENSA_ASSERT(decode_graph_enabled(true) && decode_graph_enabled(false));
+        // Master kill-switch: EXTENSA_DECODE_GRAPH=0 overrides full_cuda_graph=1.
+        decode_graph_set_override(0);
+        EXTENSA_ASSERT(!decode_graph_enabled(true) && !full_cuda_graph_enabled(true));
+        EXTENSA_ASSERT(!decode_graph_enabled(false) && !full_cuda_graph_enabled(false));
+        decode_graph_set_override(-1);
+        full_cuda_graph_set_override(-1);
+
+        DecodeGraphKey k0{};
+        DecodeGraphKey k1 = k0; k1.full_step_prologue = true; EXTENSA_ASSERT(!(k0 == k1));
+        DecodeGraphKey k2 = k0; k2.verify_lmhead_mode = 1u; EXTENSA_ASSERT(!(k0 == k2));
+        DecodeGraphKey k3 = k2; k3.verify_topk_k = 40u; EXTENSA_ASSERT(!(k2 == k3));
+        DecodeGraphKey k4 = k2; k4.verify_out_ptr = reinterpret_cast<const void*>(0x1000); EXTENSA_ASSERT(!(k2 == k4));
+        DecodeGraphKey k5 = k2; k5.verify_out_vals_ptr = reinterpret_cast<const void*>(0x2000); EXTENSA_ASSERT(!(k2 == k5));
+        DecodeGraphKey k6 = k0; k6.flat_hybrid_graph = true; EXTENSA_ASSERT(!(k0 == k6));
+    }
+
+    DeviceInfo dev{};
+    if (!query_device_info(0, dev, err)) {
+        std::printf("[SKIP] full_cuda_graph_b1_b8_parity (no CUDA device)\n");
+        return;
+    }
+
+    void* stream = nullptr;
+    EXTENSA_ASSERT_MSG(cuda_stream_create(stream, err), err.c_str());
+
+    constexpr uint32_t MAX_B = 8u;
+    constexpr uint32_t H = Qwen4A3BShape::kHiddenSize;       // 2048
+    constexpr uint32_t HC = Qwen4A3BShape::kHcCount;         // 4
+    constexpr uint32_t HQ = Qwen4A3BShape::kQsaQHeads;       // 16
+    constexpr uint32_t HKV = Qwen4A3BShape::kQsaKvHeads;     // 2
+    constexpr uint32_t HD = Qwen4A3BShape::kQsaHeadDim;      // 256
+    constexpr uint32_t NROT = Qwen4A3BShape::kQsaRopeDim;    // 64
+    constexpr uint32_t IH = Qwen4A3BShape::kIdxQHeads;       // 4
+    constexpr uint32_t ID = Qwen4A3BShape::kIdxHeadDim;      // 128
+    constexpr int32_t BUDGET = 64;
+    constexpr float EPS = 1e-6f;
+    constexpr double THETA = 1000000.0;
+
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(64ull << 20, err), err.c_str());
+
+    auto fill_det = [](std::vector<float>& v, uint32_t seed, float scale) {
+        uint64_t st = 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(seed) * 0xBF58476D1CE4E5B9ull;
+        for (float& x : v) {
+            st ^= st >> 12; st ^= st << 25; st ^= st >> 27;
+            const uint32_t r = static_cast<uint32_t>((st * 0x2545F4914F6CDD1Dull) >> 32);
+            x = (static_cast<float>(r & 0xFFFFu) / 32768.0f - 1.0f) * scale;
+        }
+    };
+
+    K::QsaKvView kv_g{}, kv_e{};
+    kv_g.layer_idx = 0u; kv_g.q4_kv = false; kv_g.idx_fp8 = true;
+    kv_e.layer_idx = 0u; kv_e.q4_kv = false; kv_e.idx_fp8 = true;
+    const uint64_t page_bytes = kv_g.layer_stride();
+    auto* d_kv_page_g = static_cast<uint8_t*>(arena.alloc(page_bytes, 256));
+    auto* d_kv_page_e = static_cast<uint8_t*>(arena.alloc(page_bytes, 256));
+    auto* d_kv_ptrs_g = static_cast<uint8_t**>(arena.alloc(sizeof(uint8_t*), 256));
+    auto* d_kv_ptrs_e = static_cast<uint8_t**>(arena.alloc(sizeof(uint8_t*), 256));
+    EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_kv_page_g, page_bytes, stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_kv_page_e, page_bytes, stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_kv_ptrs_g, &d_kv_page_g, sizeof(uint8_t*), stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_kv_ptrs_e, &d_kv_page_e, sizeof(uint8_t*), stream, err), err.c_str());
+    kv_g.pages = d_kv_ptrs_g;
+    kv_e.pages = d_kv_ptrs_e;
+
+    auto* d_emb = static_cast<uint16_t*>(arena.alloc(MAX_B * H * sizeof(uint16_t), 256));
+    auto* d_l0_gamma = static_cast<float*>(arena.alloc(HC * H * sizeof(float), 256));
+    auto* d_R_g = static_cast<float*>(arena.alloc(MAX_B * HC * H * sizeof(float), 256));
+    auto* d_R_e = static_cast<float*>(arena.alloc(MAX_B * HC * H * sizeof(float), 256));
+    auto* d_xn_g = static_cast<float*>(arena.alloc(MAX_B * HC * H * sizeof(float), 256));
+    auto* d_xn_e = static_cast<float*>(arena.alloc(MAX_B * HC * H * sizeof(float), 256));
+    auto* d_qfull = static_cast<float*>(arena.alloc(MAX_B * 2u * HQ * HD * sizeof(float), 256));
+    auto* d_k = static_cast<float*>(arena.alloc(MAX_B * HKV * HD * sizeof(float), 256));
+    auto* d_v = static_cast<float*>(arena.alloc(MAX_B * HKV * HD * sizeof(float), 256));
+    auto* d_idx_qk = static_cast<float*>(arena.alloc(MAX_B * (IH + 1u) * ID * sizeof(float), 256));
+    auto* d_q_norm = static_cast<float*>(arena.alloc(HD * sizeof(float), 256));
+    auto* d_k_norm = static_cast<float*>(arena.alloc(HD * sizeof(float), 256));
+    auto* d_idx_q_ln = static_cast<float*>(arena.alloc(ID * sizeof(float), 256));
+    auto* d_idx_k_ln = static_cast<float*>(arena.alloc(ID * sizeof(float), 256));
+    auto* d_q_out_g = static_cast<float*>(arena.alloc(MAX_B * HQ * HD * sizeof(float), 256));
+    auto* d_q_out_e = static_cast<float*>(arena.alloc(MAX_B * HQ * HD * sizeof(float), 256));
+    auto* d_idx_tail_g = static_cast<float*>(arena.alloc(4u * ID * sizeof(float), 256));
+    auto* d_idx_tail_e = static_cast<float*>(arena.alloc(4u * ID * sizeof(float), 256));
+    auto* d_idx_scores = static_cast<float*>(arena.alloc(MAX_B * 512u * sizeof(float), 256));
+    auto* d_idx_cells_g = static_cast<int32_t*>(arena.alloc(MAX_B * BUDGET * sizeof(int32_t), 256));
+    auto* d_idx_cells_e = static_cast<int32_t*>(arena.alloc(MAX_B * BUDGET * sizeof(int32_t), 256));
+    auto* d_split_buf = static_cast<float*>(arena.alloc(512u * 1024u * sizeof(float), 256));
+    auto* d_attn_g = static_cast<float*>(arena.alloc(MAX_B * HQ * HD * sizeof(float), 256));
+    auto* d_attn_e = static_cast<float*>(arena.alloc(MAX_B * HQ * HD * sizeof(float), 256));
+    auto* d_tail_g = static_cast<int32_t*>(arena.alloc(MAX_B * sizeof(int32_t), 256));
+    auto* d_tail_e = static_cast<int32_t*>(arena.alloc(MAX_B * sizeof(int32_t), 256));
+    auto* d_tail_scratch = static_cast<float*>(arena.alloc(64u * 1024u * sizeof(float), 256));
+    auto* d_base_e = static_cast<int32_t*>(arena.alloc(sizeof(int32_t), 256));
+
+    std::vector<float> h_emb_f(MAX_B * H), h_l0_g(HC * H), h_qfull(MAX_B * 2u * HQ * HD),
+                       h_k(MAX_B * HKV * HD), h_v(MAX_B * HKV * HD),
+                       h_iqk(MAX_B * (IH + 1u) * ID), h_ones_hd(HD, 1.0f), h_ones_id(ID, 1.0f);
+    fill_det(h_emb_f, 9101u, 0.5f);
+    fill_det(h_l0_g, 9102u, 0.8f);
+    for (float& g : h_l0_g) g = 0.5f + std::fabs(g);
+    fill_det(h_qfull, 9103u, 0.4f);
+    fill_det(h_k, 9104u, 0.4f);
+    fill_det(h_v, 9105u, 0.4f);
+    fill_det(h_iqk, 9106u, 0.4f);
+    std::vector<uint16_t> h_emb(MAX_B * H);
+    for (size_t i = 0; i < h_emb.size(); ++i) h_emb[i] = f32_to_bf16(h_emb_f[i]);
+
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_emb, h_emb.data(), h_emb.size() * sizeof(uint16_t), stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_l0_gamma, h_l0_g.data(), HC * H * sizeof(float), stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_qfull, h_qfull.data(), h_qfull.size() * sizeof(float), stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_k, h_k.data(), h_k.size() * sizeof(float), stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_v, h_v.data(), h_v.size() * sizeof(float), stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_idx_qk, h_iqk.data(), h_iqk.size() * sizeof(float), stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_q_norm, h_ones_hd.data(), HD * sizeof(float), stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_k_norm, h_ones_hd.data(), HD * sizeof(float), stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_idx_q_ln, h_ones_id.data(), ID * sizeof(float), stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_idx_k_ln, h_ones_id.data(), ID * sizeof(float), stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_idx_tail_g, 4u * ID * sizeof(float), stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_idx_tail_e, 4u * ID * sizeof(float), stream, err), err.c_str());
+
+    // Pre-populate 144 KV tokens identically in both graph & eager KV pages so sparse (> budget=64) has real blocks.
+    for (int32_t p = 0; p < 144; p += static_cast<int32_t>(MAX_B)) {
+        for (int side = 0; side < 2; ++side) {
+            auto& kv = side == 0 ? kv_g : kv_e;
+            auto* qo = side == 0 ? d_q_out_g : d_q_out_e;
+            auto* tl = side == 0 ? d_idx_tail_g : d_idx_tail_e;
+            EXTENSA_ASSERT_MSG(K::qsa_prep_qkv_rope_i8_window(
+                d_qfull, d_k, d_v, d_q_norm, d_k_norm, qo,
+                nullptr, nullptr, nullptr, nullptr, p, MAX_B, HQ, HKV, HD, NROT, EPS, THETA, stream, err, kv), err.c_str());
+            EXTENSA_ASSERT_MSG(K::qsa_indexer_append_k_window(
+                d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, tl, nullptr,
+                p, MAX_B, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, err, kv), err.c_str());
+        }
+    }
+    EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+
+    DecodeGraphManager graphs;
+    EXTENSA_ASSERT_MSG(graphs.init(err), err.c_str());
+    EXTENSA_ASSERT(graphs.device_step_meta() != nullptr);
+    EXTENSA_ASSERT(graphs.device_base_pos_ptr() != nullptr);
+    EXTENSA_ASSERT(graphs.device_rope_delta_ptr() != nullptr);
+    EXTENSA_ASSERT(graphs.device_seq_len_ptr() != nullptr);
+
+    // 2. Full-step all_vram CUDA Graph capture (prologue + fused/unfused QSA with dynamic base_pos & rope_delta + tail)
+    //    for BOTH B=1 (b1_lmhead_mode=2) AND B=8 (verify_lmhead_mode=1), dense & sparse, zero recaptures across
+    //    advancing base_pos and changing rope_delta!
+    for (uint32_t B : {1u, 8u}) {
+        const bool is_verify = (B == 8u);
+        DecodeGraphKey key{};
+        key.batch = B;
+        key.all_vram = true;
+        key.verify_mode = is_verify;
+        key.single_segment = true;
+        key.full_step_prologue = true;
+        key.b1_lmhead_mode = is_verify ? 0u : 2u;
+        key.verify_lmhead_mode = is_verify ? 1u : 0u;
+        key.verify_out_ptr = is_verify ? static_cast<const void*>(d_tail_g) : nullptr;
+        key.idx_scores_ptr = d_idx_scores;
+        key.stream_ptr = stream;
+
+        const auto cap_start = graphs.total_captures();
+        const auto rep_start = graphs.total_replays();
+        struct StepCase { int32_t pos; int32_t rope_delta; bool sparse; bool fused_f5; };
+        const StepCase cases[] = {
+            {16,   0, false, false},  // captures dense graph #1
+            {24,  17, false, false},  // replays dense graph with non-zero rope_delta! (0 recaptures)
+            {128, -9, true,  false},  // captures sparse graph #2 with negative rope_delta!
+            {136, 23, true,  false},  // replays sparse graph with different pos & rope_delta! (0 recaptures)
+        };
+
+        for (const auto& tc : cases) {
+            DecodeGraphParams p{};
+            p.base_pos = tc.pos;
+            p.n_tok = B;
+            p.is_sparse = tc.sparse ? 1u : 0u;
+            p.has_hits = 1u;
+            p.rope_delta = tc.rope_delta;
+            p.seq_len = tc.pos + static_cast<int32_t>(B);
+            EXTENSA_ASSERT_MSG(graphs.update_round_params(p, stream, err), err.c_str());
+
+            // Poison graph outputs to guarantee every stage genuinely executes inside the captured graph.
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_R_g, B * HC * H * sizeof(float), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_xn_g, B * HC * H * sizeof(float), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_attn_g, B * HQ * HD * sizeof(float), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_tail_g, B * sizeof(int32_t), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_idx_tail_g, 4u * ID * sizeof(float), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_idx_tail_e, 4u * ID * sizeof(float), stream, err), err.c_str());
+
+            const int32_t* d_bp = graphs.device_base_pos_ptr();
+            const int32_t* d_rd = graphs.device_rope_delta_ptr();
+            DecodeGraphManager::AllVramLayerCallbacks av{};
+            av.is_qsa_layer = [](uint32_t l) { return l == 3u; };
+            av.record_prologue = [&](std::string& rerr) {
+                return K::replicate_embed_and_rmsnorm_l0(d_emb, d_R_g, d_xn_g, d_l0_gamma, H, HC, EPS, stream, rerr, B);
+            };
+            av.record_pre_qsa = [&](uint32_t l, std::string& rerr) {
+                if (l != 3u) return true;
+                // Exercise fused QSA prep+idx_append on B=1 and unfused pair on B=8 so BOTH paths are covered!
+                if (B == 1u) {
+                    return K::qsa_prep_qkv_rope_and_indexer_append_i8_window(
+                        d_qfull, d_k, d_v, d_q_norm, d_k_norm, d_q_out_g,
+                        nullptr, nullptr, nullptr, nullptr, 0, B, HQ, HKV, HD, NROT, EPS, THETA,
+                        stream, rerr, kv_g, 0u, 0, nullptr, TreeSpecDesc{}, d_bp,
+                        d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, d_idx_tail_g, nullptr, ID,
+                        nullptr, 0, 0, nullptr, 0ull, d_rd);
+                }
+                if (!K::qsa_prep_qkv_rope_i8_window(
+                        d_qfull, d_k, d_v, d_q_norm, d_k_norm, d_q_out_g,
+                        nullptr, nullptr, nullptr, nullptr, 0, B, HQ, HKV, HD, NROT, EPS, THETA,
+                        stream, rerr, kv_g, 0u, 0, nullptr, TreeSpecDesc{}, d_bp, d_rd)) return false;
+                return K::qsa_indexer_append_k_window(
+                    d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, d_idx_tail_g, nullptr,
+                    0, B, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, rerr, kv_g, 0u, nullptr, 0, nullptr,
+                    TreeSpecDesc{}, 0ull, d_bp, d_rd);
+            };
+            av.record_qsa_body = [&](uint32_t l, bool sparse, std::string& rerr) {
+                if (l != 3u) return true;
+                if (!sparse) {
+                    return K::qsa_gqa_decode_i8_gated_window(
+                        d_q_out_g, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_g,
+                        0, B, HQ, HKV, HD, stream, rerr, nullptr, 0, kv_g, d_split_buf, 0u, 512u * 1024u,
+                        TreeSpecDesc{}, d_bp);
+                }
+                if (!K::qsa_indexer_select_window(
+                        d_idx_qk, (IH + 1u) * ID, d_idx_q_ln, nullptr,
+                        d_idx_scores, 512u, d_idx_cells_g, 0, B, BUDGET, IH, ID, NROT, EPS, THETA,
+                        stream, rerr, kv_g, 0u, 0, nullptr, false, false, nullptr, TreeSpecDesc{}, d_bp, d_rd)) {
+                    return false;
+                }
+                return K::qsa_gqa_decode_i8_gated_window(
+                    d_q_out_g, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_g,
+                    0, B, HQ, HKV, HD, stream, rerr, d_idx_cells_g, BUDGET, kv_g, d_split_buf, 0u, 512u * 1024u,
+                    TreeSpecDesc{}, d_bp);
+            };
+            av.record_post_qsa = [](uint32_t, std::string&) { return true; };
+            av.record_tail = [&](std::string& rerr) {
+                return K::argmax_batch_f32(d_attn_g, B, HQ * HD, d_tail_scratch, d_tail_g, stream, rerr);
+            };
+
+            EXTENSA_ASSERT_MSG(graphs.run_or_capture_all_vram_verify(key, tc.sparse, av, stream, err), err.c_str());
+
+            // Eager reference: prep & indexer use pure host-passed pos & rope_delta (zero device metadata pointers!),
+            // and split-KV attention uses d_base_e so split counts match bit-for-bit (0.00e+00).
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_base_e, &tc.pos, sizeof(int32_t), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(K::replicate_embed_and_rmsnorm_l0(d_emb, d_R_e, d_xn_e, d_l0_gamma, H, HC, EPS, stream, err, B), err.c_str());
+            EXTENSA_ASSERT_MSG(K::qsa_prep_qkv_rope_i8_window(
+                d_qfull, d_k, d_v, d_q_norm, d_k_norm, d_q_out_e,
+                nullptr, nullptr, nullptr, nullptr, tc.pos, B, HQ, HKV, HD, NROT, EPS, THETA,
+                stream, err, kv_e, 0u, tc.rope_delta), err.c_str());
+            EXTENSA_ASSERT_MSG(K::qsa_indexer_append_k_window(
+                d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, d_idx_tail_e, nullptr,
+                tc.pos, B, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, err, kv_e, 0u, nullptr, tc.rope_delta), err.c_str());
+            if (!tc.sparse) {
+                EXTENSA_ASSERT_MSG(K::qsa_gqa_decode_i8_gated_window(
+                    d_q_out_e, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_e,
+                    tc.pos, B, HQ, HKV, HD, stream, err, nullptr, 0, kv_e, d_split_buf, 0u, 512u * 1024u,
+                    TreeSpecDesc{}, d_base_e), err.c_str());
+            } else {
+                EXTENSA_ASSERT_MSG(K::qsa_indexer_select_window(
+                    d_idx_qk, (IH + 1u) * ID, d_idx_q_ln, nullptr,
+                    d_idx_scores, 512u, d_idx_cells_e, tc.pos, B, BUDGET, IH, ID, NROT, EPS, THETA,
+                    stream, err, kv_e, 0u, tc.rope_delta), err.c_str());
+                EXTENSA_ASSERT_MSG(K::qsa_gqa_decode_i8_gated_window(
+                    d_q_out_e, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_e,
+                    tc.pos, B, HQ, HKV, HD, stream, err, d_idx_cells_e, BUDGET, kv_e, d_split_buf, 0u, 512u * 1024u,
+                    TreeSpecDesc{}, d_base_e), err.c_str());
+            }
+            EXTENSA_ASSERT_MSG(K::argmax_batch_f32(d_attn_e, B, HQ * HD, d_tail_scratch, d_tail_e, stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+
+            std::vector<float> rg(B * HC * H), re(B * HC * H), xng(B * HC * H), xne(B * HC * H);
+            std::vector<float> qg(B * HQ * HD), qe(B * HQ * HD), ag(B * HQ * HD), ae(B * HQ * HD);
+            std::vector<int32_t> tg(B), te(B);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(rg.data(), d_R_g, rg.size() * sizeof(float), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(re.data(), d_R_e, re.size() * sizeof(float), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(xng.data(), d_xn_g, xng.size() * sizeof(float), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(xne.data(), d_xn_e, xne.size() * sizeof(float), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(qg.data(), d_q_out_g, qg.size() * sizeof(float), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(qe.data(), d_q_out_e, qe.size() * sizeof(float), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(ag.data(), d_attn_g, ag.size() * sizeof(float), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(ae.data(), d_attn_e, ae.size() * sizeof(float), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(tg.data(), d_tail_g, tg.size() * sizeof(int32_t), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(te.data(), d_tail_e, te.size() * sizeof(int32_t), err), err.c_str());
+            EXTENSA_ASSERT_MSG(std::memcmp(rg.data(), re.data(), rg.size() * sizeof(float)) == 0,
+                               "Full-step graph prologue R not bit-exact vs eager");
+            EXTENSA_ASSERT_MSG(std::memcmp(xng.data(), xne.data(), xng.size() * sizeof(float)) == 0,
+                               "Full-step graph prologue xn not bit-exact vs eager");
+            EXTENSA_ASSERT_MSG(std::memcmp(qg.data(), qe.data(), qg.size() * sizeof(float)) == 0,
+                               "Full-step graph QSA RoPE q_out (dynamic base_pos + rope_delta) not bit-exact vs eager");
+            if (tc.sparse) {
+                std::vector<int32_t> cg(B * BUDGET), ce(B * BUDGET);
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(cg.data(), d_idx_cells_g, cg.size() * sizeof(int32_t), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(ce.data(), d_idx_cells_e, ce.size() * sizeof(int32_t), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cg == ce, "Full-step graph sparse indexer cells (dynamic rope_delta) mismatch vs eager");
+            }
+            EXTENSA_ASSERT_MSG(std::memcmp(ag.data(), ae.data(), ag.size() * sizeof(float)) == 0,
+                               "Full-step graph QSA (dynamic base_pos + rope_delta) not bit-exact vs eager");
+            EXTENSA_ASSERT_MSG(tg == te, "Full-step graph lm_head tail argmax mismatch vs eager");
+        }
+        EXTENSA_ASSERT_MSG(graphs.total_captures() == cap_start + 2u,
+                           "Expected exactly 2 captures (1 dense + 1 sparse) across advancing pos & changing rope_delta");
+        EXTENSA_ASSERT_MSG(graphs.total_replays() == rep_start + 4u, "Expected 4 replays");
+    }
+
+    // 3. Hybrid flat-linear per-layer graph (prefer_flat_linear=true, zero nested conditional child-graphs)
+    //    for BOTH B=1 and B=8 across dense & sparse and changing rope_delta!
+    for (uint32_t B : {1u, 8u}) {
+        DecodeGraphKey hk{};
+        hk.batch = B;
+        hk.all_vram = false;
+        hk.verify_mode = (B == 8u);
+        hk.flat_hybrid_graph = true;
+        hk.idx_scores_ptr = d_idx_scores;
+        hk.stream_ptr = stream;
+
+        const auto cap_start = graphs.total_captures();
+        const int32_t* d_bp = graphs.device_base_pos_ptr();
+        const int32_t* d_rd = graphs.device_rope_delta_ptr();
+        struct HybCase { int32_t pos; int32_t rd; bool sparse; };
+        const HybCase hcases[] = {{20, 5, false}, {28, -11, false}, {132, 7, true}, {136, -3, true}};
+        for (const auto& hc : hcases) {
+            DecodeGraphParams p{};
+            p.base_pos = hc.pos; p.n_tok = B; p.is_sparse = hc.sparse ? 1u : 0u;
+            p.rope_delta = hc.rd; p.seq_len = hc.pos + static_cast<int32_t>(B);
+            EXTENSA_ASSERT_MSG(graphs.update_round_params(p, stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_attn_g, B * HQ * HD * sizeof(float), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_idx_tail_g, 4u * ID * sizeof(float), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_idx_tail_e, 4u * ID * sizeof(float), stream, err), err.c_str());
+
+            LayerPreMoeCallbacks cbs{};
+            cbs.is_qsa = true;
+            cbs.prefer_flat_linear = true;
+            cbs.record_pre_branch = [&](std::string& rerr) {
+                if (!K::qsa_prep_qkv_rope_i8_window(
+                        d_qfull, d_k, d_v, d_q_norm, d_k_norm, d_q_out_g,
+                        nullptr, nullptr, nullptr, nullptr, 0, B, HQ, HKV, HD, NROT, EPS, THETA,
+                        stream, rerr, kv_g, 0u, 0, nullptr, TreeSpecDesc{}, d_bp, d_rd)) return false;
+                return K::qsa_indexer_append_k_window(
+                    d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, d_idx_tail_g, nullptr,
+                    0, B, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, rerr, kv_g, 0u, nullptr, 0, nullptr,
+                    TreeSpecDesc{}, 0ull, d_bp, d_rd);
+            };
+            cbs.record_qsa_dense = [&](std::string& rerr) {
+                return K::qsa_gqa_decode_i8_gated_window(
+                    d_q_out_g, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_g,
+                    0, B, HQ, HKV, HD, stream, rerr, nullptr, 0, kv_g, d_split_buf, 0u, 512u * 1024u,
+                    TreeSpecDesc{}, d_bp);
+            };
+            cbs.record_qsa_sparse = [&](std::string& rerr) {
+                if (!K::qsa_indexer_select_window(
+                        d_idx_qk, (IH + 1u) * ID, d_idx_q_ln, nullptr,
+                        d_idx_scores, 512u, d_idx_cells_g, 0, B, BUDGET, IH, ID, NROT, EPS, THETA,
+                        stream, rerr, kv_g, 0u, 0, nullptr, false, false, nullptr, TreeSpecDesc{}, d_bp, d_rd)) return false;
+                return K::qsa_gqa_decode_i8_gated_window(
+                    d_q_out_g, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_g,
+                    0, B, HQ, HKV, HD, stream, rerr, d_idx_cells_g, BUDGET, kv_g, d_split_buf, 0u, 512u * 1024u,
+                    TreeSpecDesc{}, d_bp);
+            };
+            EXTENSA_ASSERT_MSG(graphs.run_or_capture_layer_pre_moe(hk, 3u, hc.sparse, cbs, stream, err), err.c_str());
+
+            // Eager reference (pure host pos/rope_delta for prep & indexer; d_base_e for split-KV parity)
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_base_e, &hc.pos, sizeof(int32_t), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(K::qsa_prep_qkv_rope_i8_window(
+                d_qfull, d_k, d_v, d_q_norm, d_k_norm, d_q_out_e,
+                nullptr, nullptr, nullptr, nullptr, hc.pos, B, HQ, HKV, HD, NROT, EPS, THETA,
+                stream, err, kv_e, 0u, hc.rd), err.c_str());
+            EXTENSA_ASSERT_MSG(K::qsa_indexer_append_k_window(
+                d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, d_idx_tail_e, nullptr,
+                hc.pos, B, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, err, kv_e, 0u, nullptr, hc.rd), err.c_str());
+            if (!hc.sparse) {
+                EXTENSA_ASSERT_MSG(K::qsa_gqa_decode_i8_gated_window(
+                    d_q_out_e, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_e,
+                    hc.pos, B, HQ, HKV, HD, stream, err, nullptr, 0, kv_e, d_split_buf, 0u, 512u * 1024u,
+                    TreeSpecDesc{}, d_base_e), err.c_str());
+            } else {
+                EXTENSA_ASSERT_MSG(K::qsa_indexer_select_window(
+                    d_idx_qk, (IH + 1u) * ID, d_idx_q_ln, nullptr,
+                    d_idx_scores, 512u, d_idx_cells_e, hc.pos, B, BUDGET, IH, ID, NROT, EPS, THETA,
+                    stream, err, kv_e, 0u, hc.rd), err.c_str());
+                EXTENSA_ASSERT_MSG(K::qsa_gqa_decode_i8_gated_window(
+                    d_q_out_e, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_e,
+                    hc.pos, B, HQ, HKV, HD, stream, err, d_idx_cells_e, BUDGET, kv_e, d_split_buf, 0u, 512u * 1024u,
+                    TreeSpecDesc{}, d_base_e), err.c_str());
+            }
+            EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+            std::vector<float> ag(B * HQ * HD), ae(B * HQ * HD);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(ag.data(), d_attn_g, ag.size() * sizeof(float), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(ae.data(), d_attn_e, ae.size() * sizeof(float), err), err.c_str());
+            EXTENSA_ASSERT_MSG(std::memcmp(ag.data(), ae.data(), ag.size() * sizeof(float)) == 0,
+                               "Hybrid flat-linear per-layer graph output not bit-exact vs eager");
+        }
+        EXTENSA_ASSERT_MSG(graphs.total_captures() == cap_start + 2u,
+                           "Flat-linear hybrid graph should capture 1 dense + 1 sparse graph with zero recaptures");
+    }
+
+    graphs.release();
+    cuda_stream_destroy(stream);
+    std::printf("[PASS] full_cuda_graph_b1_b8_parity (B=1 & B=8 full-step prologue+QSA+tail + dynamic base_pos/rope_delta + flat hybrid: 0.00e+00 bit-exact)\n");
+}
+
 #endif  // EXTENSA_MODEL_QWEN4_MOE

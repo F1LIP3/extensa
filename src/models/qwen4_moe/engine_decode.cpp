@@ -654,7 +654,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         suffix_req_buf_.clear();
         suffix_req_last_pos_ = -1;
     }
-    // all_vram B=1: replay the fused batched 40L decode graph (~14 launches/layer, 2 graph launches/token)
+    // all_vram (or EXTENSA_FULL_CUDA_GRAPH=1 hybrid) B=1: replay the fused batched 40L decode graph
     // instead of ~950 eager launches/token below. Every condition here is also required by forward_chunk()'s
     // graph gate; forward_chunk() re-checks after its housekeeping and stays correct (eager batched) if a
     // rare mid-call flip (e.g. NVMe KV spill) disables the graph.
@@ -662,9 +662,15 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         const bool all_vram_tok = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts &&
                                    w_->sc6_outlier_count == 0u && d_expert_to_slot_ != nullptr &&
                                    w_->expert_cache_vram.base() != nullptr);
-        // Pascal (sm_61) all_vram keeps the eager B=1 path: its batched Q8 B=1 graph is not validated.
-        if (all_vram_tok && !blas_.is_sm61() && decode_graphs_.enabled(/*all_vram=*/true) && decode_graphs_.is_initialized() &&
-            !profile_ && !has_nvme_spilled_kv() && rope_delta_ == 0 && d_idx_scores_ == d_idx_scores_static_ &&
+        const bool full_graph_tok = decode_graphs_.full_enabled(all_vram_tok && !blas_.is_sm61());
+        const bool hybrid_b1_graph_tok = (!all_vram_tok && full_graph_tok && !blas_.is_sm61() &&
+                                          active_expert_slots_ > 0u && free_slot_cursor_ >= active_expert_slots_ &&
+                                          d_expert_to_slot_ != nullptr && w_->expert_cache_vram.base() != nullptr);
+        const bool rope_ok_tok = full_graph_tok || (rope_delta_ == 0);
+        // Pascal (sm_61) keeps the eager B=1 path: its batched Q8 B=1 graph is not validated.
+        if ((all_vram_tok || hybrid_b1_graph_tok) && !blas_.is_sm61() &&
+            decode_graphs_.enabled(all_vram_tok && !blas_.is_sm61()) && decode_graphs_.is_initialized() &&
+            !profile_ && !has_nvme_spilled_kv() && rope_ok_tok && d_idx_scores_ == d_idx_scores_static_ &&
             static_cast<uint64_t>(pos_) + 1ull <= kStaticIdxScoresMaxCtx) {
             ScopedB1GraphRedirect redirect;
             return forward_chunk(&token_id, 1u, compute_logits, err);
@@ -1259,11 +1265,11 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                                                nullptr, all_gpu_mask, 0u, S::kHiddenSize, batch, stream_, err);
     }
 
-    const bool use_device_plan = (verify_mode && !all_vram &&
+    const bool use_device_plan = ((verify_mode || pre_moe_graphed) && !all_vram &&
                                   batch <= kMaxVerifyWindow && d_expert_to_slot_ != nullptr && cache_base != nullptr &&
                                   free_slot_cursor_ >= n_slots && !device_expert_map_dirty_);
     const bool fused_router_plan = (use_device_plan && batch <= 16u);
-    const bool use_gpu_q8_f16 = (verify_mode && !all_vram &&
+    const bool use_gpu_q8_f16 = ((verify_mode || pre_moe_graphed) && !all_vram &&
                                  d_b_q8_pkt_ != nullptr && h_b_q8_pkt_ != nullptr && h_b_cpu_out_f16_ != nullptr &&
                                  !(igpu_enabled_ && vk_igpu_.is_ready()));
     const uint32_t q8_ng = S::kHiddenSize >> 4;
@@ -2236,7 +2242,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     if (!drain_round_promotions(/*blocking=*/deterministic_promotions_, err)) return false;
     if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + batch, err)) return false;
     // Freeze the expert map only after publishing all outstanding ring copies.
-    const bool freeze_map = (verify_mode || free_slot_cursor_ >= S::kTotalExperts) &&
+    const bool freeze_map = (verify_mode || tl_b1_graph_redirect || free_slot_cursor_ >= S::kTotalExperts) &&
                             (free_slot_cursor_ >= active_expert_slots_ || free_slot_cursor_ >= S::kTotalExperts) &&
                             d_expert_to_slot_ != nullptr;
     if (freeze_map || deterministic_promotions_) {
@@ -2296,20 +2302,17 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     const bool b1_fusions_tok = (!verify_mode && batch == 1u && tl_b1_graph_redirect && all_vram_early &&
                                  !blas_.is_sm61() && ops::b1_fusions_enabled());
     const bool embed_l0_fuse = w5_fusion_switches().f6 || b1_fusions_tok;
-    if (embed_l0_fuse) {
-        // F6 / large-Blackwell B=1: graphed Embed + Layer-0 attn_hc RMSNorm in ONE batched launch (replaces
-        // replicate_embed_bf16_to_hc + the layer-0 rmsnorm_per_stream in the first
-        // run_hyper_conn_read_batch). Decode consumers read only the FP32 xn here.
-        if (!kernels::replicate_embed_and_rmsnorm_l0(d_b_emb_bf16_, d_b_R_, d_b_xn_,
-                                                     w_->layers[0].attn_hc.hc_norm,
-                                                     S::kHiddenSize, S::kHcCount, eps, stream_, err, batch)) {
-            return false;
+    auto enqueue_embed_prologue = [&](std::string& rerr) -> bool {
+        if (embed_l0_fuse) {
+            // F6 / large-Blackwell B=1: graphed Embed + Layer-0 attn_hc RMSNorm in ONE batched launch (replaces
+            // replicate_embed_bf16_to_hc + the layer-0 rmsnorm_per_stream in the first
+            // run_hyper_conn_read_batch). Decode consumers read only the FP32 xn here.
+            return kernels::replicate_embed_and_rmsnorm_l0(d_b_emb_bf16_, d_b_R_, d_b_xn_,
+                                                           w_->layers[0].attn_hc.hc_norm,
+                                                           S::kHiddenSize, S::kHcCount, eps, stream_, rerr, batch);
         }
-    } else {
-        if (!kernels::replicate_embed_bf16_to_hc(d_b_emb_bf16_, d_b_R_, S::kHiddenSize, S::kHcCount, stream_, err, batch)) {
-            return false;
-        }
-    }
+        return kernels::replicate_embed_bf16_to_hc(d_b_emb_bf16_, d_b_R_, S::kHiddenSize, S::kHcCount, stream_, rerr, batch);
+    };
 
     bool ple_batch_fetched = false;
     auto ensure_ple_batch_ready = [&]() -> bool {
@@ -2348,12 +2351,14 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
     };
 
-    // Track D3: Per-layer pre-MoE CUDA Graphs (40 graphs + CUDA 12.8+ IF conditional nodes) +
-    // full 40-layer verify graph hook for all_vram (24-96 GB cards).
+    // Track D3 + Full-Step CUDA Graph Capture (EXTENSA_FULL_CUDA_GRAPH):
+    // Full 40-layer (+ embed prologue + B=1/B=2..8 lm_head tail) graph for all_vram (24-96 GB cards),
+    // and flat non-conditional per-layer pre-MoE graphs for hybrid 8 GB GPUs when enabled.
     const bool all_vram_g = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts &&
                              w_->sc6_outlier_count == 0u);
-    // B=1 decode redirected from forward_token(): all_vram only (hybrid GPUs keep forward_token eager).
-    const bool b1_decode_g = (!verify_mode && batch == 1u && tl_b1_graph_redirect && all_vram_g);
+    const bool full_graph_g = decode_graphs_.full_enabled(all_vram_g && !blas_.is_sm61());
+    // B=1 decode redirected from forward_token(): all_vram by default, or hybrid when EXTENSA_FULL_CUDA_GRAPH=1.
+    const bool b1_decode_g = (!verify_mode && batch == 1u && tl_b1_graph_redirect && (all_vram_g || full_graph_g));
     // Device-planned MoE needs a frozen, uploaded expert map. `freeze_map` holds once every slot is filled
     // OR every expert is placed: all_vram has free_slot_cursor_ == kTotalExperts < active_expert_slots_,
     // so the old `free_slot_cursor_ >= active_expert_slots_` test never fired a graph on 24-96 GB GPUs.
@@ -2363,16 +2368,21 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     // graph-mode indexer (qsa_indexer_select_window with base_pos_dev) and sparse split-KV attention read
     // *base_pos_dev and take branch_split/tree by value, so sparse branching bodies are replay-safe past 2,048 ctx.
     const bool has_branch_g = (branch_split > 0u || tree.has_branch());
-    // Auto-on only for all_vram on sm_75+; EXTENSA_DECODE_GRAPH=0/1 overrides everywhere (incl. sm_61, hybrid).
+    // Auto-on only for all_vram on sm_75+; EXTENSA_DECODE_GRAPH / EXTENSA_FULL_CUDA_GRAPH override everywhere.
+    // With full_graph_g, QSA kernels read *d_rope_delta_g so non-zero/changing rope_delta never breaks capture.
     const bool use_decode_graph = (dump_sink == nullptr &&
                                    decode_graphs_.enabled(all_vram_g && !blas_.is_sm61()) && decode_graphs_.is_initialized() &&
                                    dev_plan_ready_g && batch >= 1u && batch <= 8u &&
                                    (!has_branch_g || all_vram_g) &&
                                    !profile_ && !has_nvme_spilled_kv() && vision_embs_bf16 == nullptr &&
-                                   d_mrope_pos3d_all == nullptr && rope_delta_ == 0 &&
+                                   d_mrope_pos3d_all == nullptr && (full_graph_g || rope_delta_ == 0) &&
                                    d_idx_scores_ == d_idx_scores_static_ &&
                                    static_cast<uint64_t>(base_pos + static_cast<int32_t>(batch)) <= kStaticIdxScoresMaxCtx);
-    EXTENSA_ASSERT(!use_decode_graph || verify_mode || all_vram_g);
+    EXTENSA_ASSERT(!use_decode_graph || verify_mode || all_vram_g || full_graph_g);
+    const bool full_step_prologue_g = (use_decode_graph && all_vram_g && full_graph_g);
+    if (!full_step_prologue_g) {
+        if (!enqueue_embed_prologue(err)) return false;
+    }
 
     uint32_t dump_local_tap_start = 0u;
     uint32_t dump_local_tap_cnt = 0u;
@@ -2393,6 +2403,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     std::array<uint32_t, S::kNumLayers> layer_qsa_idx{};
     const int32_t budget_g = static_cast<int32_t>(w_->config.indexer_budget);
     const int32_t* d_base_pos_g = decode_graphs_.device_base_pos_ptr();
+    const int32_t* d_rope_delta_g = full_graph_g ? decode_graphs_.device_rope_delta_ptr() : nullptr;
     const uint32_t static_scores_stride_g = static_cast<uint32_t>(d_idx_scores_cap_blocks_);
     float* qsa_split_buf_g = (d_logits_ != nullptr) ? d_logits_ : d_b_xn_;
     const uint32_t chunk_split_floats_g = (d_logits_ != nullptr)
@@ -2654,7 +2665,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                         lw.idx_k_ln, d_idx_tail_[qi], nullptr, S::kIdxHeadDim,
                         verify_mode ? d_verify_idx_tail_snaps_[0] : nullptr,
                         idx_tail_snap_stride_bytes_, idx_tail_off_[qi],
-                        save_idx_k, /*path_packed=*/0ull)) {
+                        save_idx_k, /*path_packed=*/0ull, d_rope_delta_g)) {
                     return false;
                 }
             } else {
@@ -2663,7 +2674,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                           nullptr, nullptr, nullptr, nullptr,
                                                           base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
                                                           S::kQsaHeadDim, S::kQsaRopeDim, eps, w_->config.rope_theta,
-                                                          stream_, rerr, kv, branch_split, 0, nullptr, tree, d_base_pos_g)) {
+                                                          stream_, rerr, kv, branch_split, 0, nullptr, tree, d_base_pos_g,
+                                                          d_rope_delta_g)) {
                     return false;
                 }
                 if (!kernels::qsa_indexer_append_k_window(d_b_tmp512_, S::kIdxProjOut, S::kIdxQHeads * S::kIdxHeadDim,
@@ -2673,7 +2685,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                           verify_mode ? d_verify_idx_tail_snaps_[0] : nullptr,
                                                           idx_tail_snap_stride_bytes_, idx_tail_off_[qi],
                                                           stream_, rerr, kv, branch_split, save_idx_k, 0, nullptr, tree, 0ull,
-                                                          d_base_pos_g)) {
+                                                          d_base_pos_g, d_rope_delta_g)) {
                     return false;
                 }
             }
@@ -2699,7 +2711,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                 base_pos, batch, budget_g,
                                                 S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
                                                 eps, w_->config.rope_theta, stream_, rerr, kv, branch_split,
-                                                0, nullptr, false, false, nullptr, tree, d_base_pos_g)) {
+                                                0, nullptr, false, false, nullptr, tree, d_base_pos_g,
+                                                d_rope_delta_g)) {
             return false;
         }
         return kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, nullptr, nullptr, nullptr, nullptr,
@@ -2907,7 +2920,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (!cuda_copy_d2h_async(h_b_ids_, d_b_router_ids_, batch * S::kTopK * sizeof(int32_t), stream_, rerr)) return false;
             if (!cuda_copy_d2h_async(h_b_weights_, d_b_router_weights_, batch * S::kTopK * sizeof(float), stream_, rerr)) return false;
             if (!all_vram_g) {
-                const bool use_gpu_q8_f16_g = (verify_mode &&
+                const bool use_gpu_q8_f16_g = ((verify_mode || b1_decode_g) &&
                                                d_b_q8_pkt_ != nullptr && h_b_q8_pkt_ != nullptr && h_b_cpu_out_f16_ != nullptr &&
                                                !(igpu_enabled_ && vk_igpu_.is_ready()));
                 if (use_gpu_q8_f16_g) {
@@ -2988,10 +3001,87 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     const bool b1_argmax_ok_g = (lmh_packed_g &&
                                  static_cast<uint64_t>((lmh.rows + 15u) / 16u) * sizeof(uint64_t) <= logits_bytes_g);
     uint8_t b1_lmhead_mode = 0u;
-    if (b1_decode_g && use_decode_graph && compute_last_logits) {
+    if (all_vram_g && b1_decode_g && use_decode_graph && compute_last_logits) {
         b1_lmhead_mode = (tl_b1_greedy.requested && (b1_screen_g || b1_argmax_ok_g)) ? 2u : 1u;
     }
+    // Full-step all_vram verify tail (B=1..8): capture final_hc_mixer + lm_head (argmax / topk / full logits)
+    // directly inside the 40-layer graph so a complete DFlash2 verify round runs as ONE cudaGraphLaunch!
+    uint8_t verify_lmhead_mode = 0u;
+    uint16_t verify_lmhead_topk_k = 0u;
+    const void* verify_lmhead_out_ptr = nullptr;
+    const void* verify_lmhead_vals_ptr = nullptr;
+    if (all_vram_g && verify_mode && use_decode_graph && full_graph_g) {
+        if (verify_argmax_out_dev != nullptr && batch <= kMaxVerifyWindow) {
+            verify_lmhead_mode = 1u;
+            verify_lmhead_out_ptr = verify_argmax_out_dev;
+        } else if (verify_topk_ids_dev != nullptr && verify_topk_vals_dev != nullptr &&
+                   verify_topk_k > 0u && verify_topk_k <= 64u && batch <= kMaxLogitsRows) {
+            verify_lmhead_mode = 2u;
+            verify_lmhead_topk_k = static_cast<uint16_t>(verify_topk_k);
+            verify_lmhead_out_ptr = verify_topk_ids_dev;
+            verify_lmhead_vals_ptr = verify_topk_vals_dev;
+        } else if (batch <= kMaxLogitsRows) {
+            verify_lmhead_mode = 3u;
+            verify_lmhead_out_ptr = d_logits_;
+        }
+    }
     bool last_logits_in_graph = false;
+    bool verify_lmhead_in_graph = false;
+    auto enqueue_verify_lm_head = [&](bool final_xn_ready, std::string& rerr) -> bool {
+        (void) greedy_verify;
+        prof_start();
+        if (!run_hyper_conn_read_batch(w_->final_hc_mixer, batch, /*has_inject=*/false, rerr, final_xn_ready)) return false;
+        const bool can_screen = (ops::screened_lmhead_enabled() && ops::q6_is_bitplane(w_->lm_head) &&
+                                 w_->lm_head.bf16_ref == nullptr && d_logits_ != nullptr && drafter_ != nullptr);
+        if (verify_argmax_out_dev != nullptr && batch <= kMaxVerifyWindow) {
+            if (w_->lm_head.bf16_ref != nullptr) {
+                for (uint32_t off = 0u; off < batch; off += kMaxLogitsRows) {
+                    const uint32_t b = std::min<uint32_t>(kMaxLogitsRows, batch - off);
+                    if (!ops::gemv_q6_batch(w_->lm_head,
+                                            d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                            d_logits_, b, stream_, rerr)) {
+                        return false;
+                    }
+                    if (!kernels::argmax_batch_f32(d_logits_, b, w_->lm_head.rows, d_b_tmp8192_,
+                                                   verify_argmax_out_dev + off, stream_, rerr)) {
+                        return false;
+                    }
+                }
+            } else if (can_screen) {
+                if (!ops::gemv_q6_lmhead_screened_argmax_batch(w_->lm_head, d_b_mixed_, batch,
+                                                               d_logits_, verify_argmax_out_dev, stream_, rerr)) {
+                    return false;
+                }
+            } else {
+                for (uint32_t off = 0u; off < batch; off += 8u) {
+                    const uint32_t b = std::min<uint32_t>(8u, batch - off);
+                    if (!ops::gemv_q6_lmhead_argmax_batch(w_->lm_head,
+                                                          d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                          b, d_b_tmp8192_, verify_argmax_out_dev + off, stream_, rerr)) {
+                        return false;
+                    }
+                }
+            }
+        } else if (verify_topk_ids_dev != nullptr && verify_topk_vals_dev != nullptr &&
+                   verify_topk_k > 0u && verify_topk_k <= 64u && batch <= kMaxLogitsRows) {
+            // d_b_tmp8192_ holds >= 1 MiB (8 GB / 104-CTA) and >= 1.36 MiB on large Blackwell (340-CTA for all V*k <= 512).
+            EXTENSA_ASSERT(ops::gemv_q6_lmhead_topk_scratch_bytes(w_->lm_head.cols, batch, verify_topk_k) <=
+                           d_b_tmp8192_bytes_);
+            if (!ops::gemv_q6_lmhead_topk_batch(w_->lm_head, d_b_mixed_, batch, verify_topk_k, d_b_tmp8192_,
+                                                verify_topk_ids_dev, verify_topk_vals_dev, stream_, rerr)) {
+                return false;
+            }
+        } else {
+            if (batch > kMaxLogitsRows) {
+                rerr = "enqueue_verify_lm_head: full-logits fallback batch=" + std::to_string(batch) +
+                       " exceeds kMaxLogitsRows=" + std::to_string(kMaxLogitsRows);
+                return false;
+            }
+            if (!ops::gemv_q6_batch(w_->lm_head, d_b_mixed_, d_logits_, batch, stream_, rerr)) return false;
+        }
+        prof_end(stats_.prof_lm_head_ms);
+        return true;
+    };
     auto enqueue_last_logits = [&](uint8_t mode, bool final_xn_ready, std::string& rerr) -> bool {
         EXTENSA_ASSERT(mode == 1u || mode == 2u);
         const auto& hc = w_->final_hc_mixer;
@@ -3044,12 +3134,15 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         gparams.is_sparse = is_sparse_now_g ? 1u : 0u;
         gparams.has_hits = 1u;
         gparams.rope_delta = rope_delta_;
+        gparams.seq_len = base_pos + static_cast<int32_t>(batch);
+        gparams.step_seq = static_cast<uint32_t>(stats_.tokens_processed);
         if (!decode_graphs_.update_round_params(gparams, stream_, err)) return false;
 
-        const bool use_gpu_q8_f16_key = (!all_vram_g && verify_mode &&
+        const bool use_gpu_q8_f16_key = (!all_vram_g && (verify_mode || b1_decode_g) &&
                                          d_b_q8_pkt_ != nullptr && h_b_q8_pkt_ != nullptr &&
                                          h_b_cpu_out_f16_ != nullptr &&
                                          !(igpu_enabled_ && vk_igpu_.is_ready()));
+        const bool flat_hybrid_g = (!all_vram_g && full_graph_g && !use_sm61_q8_g && ops::moe_stream8_enabled());
         gkey = DecodeGraphKey{batch,
                               q4_kv_,
                               gdn_state_fp16_,
@@ -3072,6 +3165,12 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         gkey.b1_moe_vec = (batch == 1u && ops::b1_moe_vec_enabled());
         gkey.b1_fusions = b1_fusions_g;
         gkey.l2_persist_active = l2_persist_active_;
+        gkey.full_step_prologue = full_step_prologue_g;
+        gkey.verify_lmhead_mode = verify_lmhead_mode;
+        gkey.verify_topk_k = verify_lmhead_topk_k;
+        gkey.verify_out_ptr = verify_lmhead_out_ptr;
+        gkey.verify_out_vals_ptr = verify_lmhead_vals_ptr;
+        gkey.flat_hybrid_graph = flat_hybrid_g;
         // The 64 B TreeSpecDesc is passed by value into tree-aware kernels, so its bytes are baked into the graph.
         static_assert(sizeof(TreeSpecDesc) == sizeof(gkey.tree_bytes));
         // det_mask only steers the GPU stochastic acceptance pass (verify_accept_stochastic_kernel), which runs outside
@@ -3155,10 +3254,18 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 }
                 return true;
             };
+            if (full_step_prologue_g) {
+                av_cbs.record_prologue = enqueue_embed_prologue;
+            }
             if (b1_lmhead_mode != 0u) {
                 // Layer 39's combine already wrote final_hc_mixer.hc_norm(R) into d_b_xn_ (next_gamma above).
                 av_cbs.record_tail = [&](std::string& rerr) -> bool {
                     return enqueue_last_logits(b1_lmhead_mode, /*final_xn_ready=*/true, rerr);
+                };
+            } else if (verify_lmhead_mode != 0u) {
+                // Full-step B=1..8 verify tail: final_hc_mixer + lm_head captured directly into the 40L graph!
+                av_cbs.record_tail = [&](std::string& rerr) -> bool {
+                    return enqueue_verify_lm_head(/*final_xn_ready=*/true, rerr);
                 };
             }
             if (gkey.single_segment) {
@@ -3194,64 +3301,11 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 last_logits_in_graph = true;
                 if (b1_lmhead_mode == 2u) tl_b1_greedy.done = true;
             }
+            if (verify_lmhead_mode != 0u) {
+                verify_lmhead_in_graph = true;
+            }
         }
     }
-
-    auto enqueue_verify_lm_head = [&](bool final_xn_ready) -> bool {
-        (void) greedy_verify;
-        prof_start();
-        if (!run_hyper_conn_read_batch(w_->final_hc_mixer, batch, /*has_inject=*/false, err, final_xn_ready)) return false;
-        const bool can_screen = (ops::screened_lmhead_enabled() && ops::q6_is_bitplane(w_->lm_head) &&
-                                 w_->lm_head.bf16_ref == nullptr && d_logits_ != nullptr && drafter_ != nullptr);
-        if (verify_argmax_out_dev != nullptr && batch <= kMaxVerifyWindow) {
-            if (w_->lm_head.bf16_ref != nullptr) {
-                for (uint32_t off = 0u; off < batch; off += kMaxLogitsRows) {
-                    const uint32_t b = std::min<uint32_t>(kMaxLogitsRows, batch - off);
-                    if (!ops::gemv_q6_batch(w_->lm_head,
-                                            d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                            d_logits_, b, stream_, err)) {
-                        return false;
-                    }
-                    if (!kernels::argmax_batch_f32(d_logits_, b, w_->lm_head.rows, d_b_tmp8192_,
-                                                   verify_argmax_out_dev + off, stream_, err)) {
-                        return false;
-                    }
-                }
-            } else if (can_screen) {
-                if (!ops::gemv_q6_lmhead_screened_argmax_batch(w_->lm_head, d_b_mixed_, batch,
-                                                               d_logits_, verify_argmax_out_dev, stream_, err)) {
-                    return false;
-                }
-            } else {
-                for (uint32_t off = 0u; off < batch; off += 8u) {
-                    const uint32_t b = std::min<uint32_t>(8u, batch - off);
-                    if (!ops::gemv_q6_lmhead_argmax_batch(w_->lm_head,
-                                                          d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                                          b, d_b_tmp8192_, verify_argmax_out_dev + off, stream_, err)) {
-                        return false;
-                    }
-                }
-            }
-        } else if (verify_topk_ids_dev != nullptr && verify_topk_vals_dev != nullptr &&
-                   verify_topk_k > 0u && verify_topk_k <= 64u && batch <= kMaxLogitsRows) {
-            // d_b_tmp8192_ holds >= 1 MiB (8 GB / 104-CTA) and >= 1.36 MiB on large Blackwell (340-CTA for all V*k <= 512).
-            EXTENSA_ASSERT(ops::gemv_q6_lmhead_topk_scratch_bytes(w_->lm_head.cols, batch, verify_topk_k) <=
-                           d_b_tmp8192_bytes_);
-            if (!ops::gemv_q6_lmhead_topk_batch(w_->lm_head, d_b_mixed_, batch, verify_topk_k, d_b_tmp8192_,
-                                                verify_topk_ids_dev, verify_topk_vals_dev, stream_, err)) {
-                return false;
-            }
-        } else {
-            if (batch > kMaxLogitsRows) {
-                err = "enqueue_verify_lm_head: full-logits fallback batch=" + std::to_string(batch) +
-                      " exceeds kMaxLogitsRows=" + std::to_string(kMaxLogitsRows);
-                return false;
-            }
-            if (!ops::gemv_q6_batch(w_->lm_head, d_b_mixed_, d_logits_, batch, stream_, err)) return false;
-        }
-        prof_end(stats_.prof_lm_head_ms);
-        return true;
-    };
 
     for (uint32_t l = 0; run_layers_loop && l < S::kNumLayers; ++l) {
         const auto& lw = w_->layers[l];
@@ -3263,6 +3317,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             LayerPreMoeCallbacks cbs{};
             cbs.is_qsa = lw.is_qsa;
             cbs.has_conditional_hits = !use_sm61_q8_g;
+            cbs.prefer_flat_linear = gkey.flat_hybrid_graph;
             cbs.d_num_unique_hits = d_num_unique_hits_;
             if (!lw.is_qsa) {
                 cbs.record_pre_branch = [&](std::string& rerr) -> bool {
@@ -3627,7 +3682,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
 
         // Batched MoE (grouped GPU hits + grouped CPU misses)
-        const bool defer_combine = (verify_mode && !profile_ && batch <= 32u);
+        const bool defer_combine = ((verify_mode || (b1_decode_g && use_decode_graph)) && !profile_ && batch <= 32u);
         const float* eager_next_gamma = nullptr;
         if (l + 1u < S::kNumLayers && (l + 1u) != S::kPleLayerIndex) {
             eager_next_gamma = w_->layers[l + 1u].attn_hc.hc_norm;
@@ -3735,7 +3790,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         // Compute exact Q6_32 lm_head for ALL `batch` verify rows in ONE weight read!
         // Phase 9A: Bit-exact screened lm_head reads ONLY hi4+gs (68% of bytes) and rescores survivors in exact FP16-TC order!
         // Reuses free d_logits_ (7.58 MiB when drafter active) as zero-extra-VRAM screen scratch (~5.20 MiB max).
-        if (!enqueue_verify_lm_head(attn_xn_ready)) return false;
+        if (!verify_lmhead_in_graph) {
+            if (!enqueue_verify_lm_head(attn_xn_ready, err)) return false;
+        }
         // Phase 9C: Off-path promotion planning + batched DMA submission while GPU runs lm_head + DFlash2::draft()!
         if (!flush_round_promotions(err)) return false;
     } else {
