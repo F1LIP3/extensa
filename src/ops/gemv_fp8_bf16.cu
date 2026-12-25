@@ -1,4 +1,5 @@
 #include "gemv_common.cuh"
+#include "extensa/ops/detail/large_blackwell_grid.hpp"
 
 #include <type_traits>
 
@@ -1706,6 +1707,231 @@ gemv_mxfp8_f16in_tc_batch_kernel(const uint8_t* __restrict__ w_data,
     if constexpr (PdlV2) ::extensa::pdl_trigger();
 }
 
+// Large-Blackwell wide-grid MXFP8 shared gate+up+SwiGLU + shared_expert_gate (batch <= 8):
+// 1 output row/CTA (inter_size + 1 = 513 CTAs on 170 SMs = 3.02 CTAs/SM vs 33 CTAs in the 16-row TC kernel!).
+// 128 threads/CTA: warps 0..1 accumulate gate[row], warps 2..3 accumulate up[row]. Each warp-step reads
+// 8 contiguous MXFP8 blocks (256 FP8 bytes = 2 L2 cache lines, 100% 32B sector coalesced) with evict_first
+// streaming hints and preloads step 0 before pdl_wait(). Zero extra global scratch!
+template <uint32_t MaxB, bool StreamHints, bool PdlV2>
+__global__ void __launch_bounds__(128)
+shared_gate_up_swiglu_gate_mxfp8_wide_kernel(const uint8_t* __restrict__ gate_w,
+                                             const uint8_t* __restrict__ gate_sc,
+                                             const uint8_t* __restrict__ up_w,
+                                             const uint8_t* __restrict__ up_sc,
+                                             const uint16_t* __restrict__ exp_gate_bf16,
+                                             const float* __restrict__ x_f32,
+                                             const uint16_t* __restrict__ x_f16,
+                                             uint16_t* __restrict__ inter_f16,
+                                             float* __restrict__ gate_scalar,
+                                             uint32_t batch,
+                                             uint32_t inter_size,
+                                             uint32_t hidden_size,
+                                             uint32_t n_gu_blocks) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint64_t pol = stream_evict_policy<StreamHints>();
+
+    if (blockIdx.x == n_gu_blocks) {
+        // Compute shared_expert_gate [1, hidden_size] BF16 dot x_f32 [0..batch-1, hidden_size].
+        const bool has_pre = (tid * 4u < hidden_size);
+        const uint2 pre_wb = has_pre ? ld_w_u2<StreamHints>(exp_gate_bf16 + tid * 4u, pol) : make_uint2(0u, 0u);
+        if constexpr (PdlV2) {
+            ::extensa::pdl_wait();
+            asm volatile("" ::: "memory");
+        }
+        const float* x_coh = PdlV2 ? pdl_coherent(x_f32) : x_f32;
+        float acc[MaxB];
+#pragma unroll
+        for (uint32_t b = 0; b < MaxB; ++b) acc[b] = 0.0f;
+        for (uint32_t k = tid * 4u; k < hidden_size; k += 128u * 4u) {
+            const uint2 wb = (k == tid * 4u) ? pre_wb : ld_w_u2<StreamHints>(exp_gate_bf16 + k, pol);
+            const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb.x));
+            const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb.y));
+#pragma unroll
+            for (uint32_t b = 0; b < MaxB; ++b) {
+                if (b < batch) {
+                    const float* xp = x_coh + static_cast<size_t>(b) * hidden_size + k;
+                    const float4 xv = PdlV2 ? ld_coherent_f4(xp) : *reinterpret_cast<const float4*>(xp);
+                    acc[b] = fmaf(w01.x, xv.x, fmaf(w01.y, xv.y, fmaf(w23.x, xv.z, fmaf(w23.y, xv.w, acc[b]))));
+                }
+            }
+        }
+        __shared__ float s_g[MaxB][4];
+#pragma unroll
+        for (uint32_t b = 0; b < MaxB; ++b) {
+            if (b < batch) {
+                const float ws = warp_sum(acc[b]);
+                if (lane == 0u) s_g[b][warp] = ws;
+            }
+        }
+        __syncthreads();
+        if (tid < batch) {
+            gate_scalar[tid] = (s_g[tid][0] + s_g[tid][1]) + (s_g[tid][2] + s_g[tid][3]);
+        }
+        if constexpr (PdlV2) ::extensa::pdl_trigger();
+        return;
+    }
+
+    const uint32_t row = blockIdx.x;
+    const bool is_up = (warp >= 2u);
+    const uint32_t sw = warp & 1u;
+    const uint32_t blk_in_step = lane >> 2;  // 0..7
+    const uint32_t c = lane & 3u;            // 0..3
+    const uint32_t n_kblk = hidden_size >> 5;
+
+    const uint8_t* w_r = (is_up ? up_w : gate_w) + static_cast<size_t>(row) * hidden_size;
+    const uint8_t* s_r = (is_up ? up_sc : gate_sc) + static_cast<size_t>(row) * n_kblk;
+
+    // Preload step 0 weights and UE8M0 scale before pdl_wait().
+    const uint32_t blk0 = sw * 8u + blk_in_step;
+    const uint2 pre_w = (blk0 < n_kblk) ? ld_w_u2<StreamHints>(w_r + (blk0 << 5) + c * 8u, pol) : make_uint2(0u, 0u);
+    const uint8_t pre_sc = (blk0 < n_kblk) ? s_r[blk0] : 0u;
+
+    if constexpr (PdlV2) {
+        ::extensa::pdl_wait();
+        asm volatile("" ::: "memory");
+    }
+    const uint16_t* x16_coh = PdlV2 ? pdl_coherent(x_f16) : x_f16;
+
+    float acc[MaxB];
+#pragma unroll
+    for (uint32_t b = 0; b < MaxB; ++b) acc[b] = 0.0f;
+
+    for (uint32_t blk_base = sw * 8u; blk_base < n_kblk; blk_base += 16u) {
+        const uint32_t blk = blk_base + blk_in_step;
+        if (blk < n_kblk) {
+            const uint2 w = (blk_base == sw * 8u) ? pre_w : ld_w_u2<StreamHints>(w_r + (blk << 5) + c * 8u, pol);
+            const uint8_t sc_b = (blk_base == sw * 8u) ? pre_sc : s_r[blk];
+            const float sc = ue8m0_to_f32(sc_b);
+            const float2 w01 = fp8x2_to_f32x2(static_cast<uint16_t>(w.x & 0xFFFFu));
+            const float2 w23 = fp8x2_to_f32x2(static_cast<uint16_t>(w.x >> 16));
+            const float2 w45 = fp8x2_to_f32x2(static_cast<uint16_t>(w.y & 0xFFFFu));
+            const float2 w67 = fp8x2_to_f32x2(static_cast<uint16_t>(w.y >> 16));
+            const uint32_t k_off = (blk << 5) + c * 8u;
+#pragma unroll
+            for (uint32_t b = 0; b < MaxB; ++b) {
+                if (b < batch) {
+                    const uint16_t* xp = x16_coh + static_cast<size_t>(b) * hidden_size + k_off;
+                    const uint4 xv = PdlV2 ? ld_coherent_u4(xp) : *reinterpret_cast<const uint4*>(xp);
+                    const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
+                    const float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&xv.y));
+                    const float2 x45 = __half22float2(*reinterpret_cast<const __half2*>(&xv.z));
+                    const float2 x67 = __half22float2(*reinterpret_cast<const __half2*>(&xv.w));
+                    const float t = fmaf(w01.x, x01.x, fmaf(w01.y, x01.y,
+                                    fmaf(w23.x, x23.x, fmaf(w23.y, x23.y,
+                                    fmaf(w45.x, x45.x, fmaf(w45.y, x45.y,
+                                    fmaf(w67.x, x67.x, w67.y * x67.y)))))));
+                    acc[b] = fmaf(t, sc, acc[b]);
+                }
+            }
+        }
+    }
+
+    __shared__ float s_red[4][MaxB];
+#pragma unroll
+    for (uint32_t b = 0; b < MaxB; ++b) {
+        if (b < batch) {
+            const float ws = warp_sum(acc[b]);
+            if (lane == 0u) s_red[warp][b] = ws;
+        }
+    }
+    __syncthreads();
+    if (tid < batch) {
+        const float gv = s_red[0][tid] + s_red[1][tid];
+        const float uv = s_red[2][tid] + s_red[3][tid];
+        inter_f16[static_cast<size_t>(tid) * inter_size + row] =
+            f32_to_f16_clamped((gv / (1.0f + expf(-gv))) * uv);
+    }
+    if constexpr (PdlV2) ::extensa::pdl_trigger();
+}
+
+// Large-Blackwell wide-grid MXFP8 down_proj (batch <= 8):
+// 4 rows/CTA (1 warp/row -> 512 CTAs for rows=2048, 3.01 CTAs/SM on 170 SMs vs 128 CTAs in the 16-row TC kernel!).
+// Zero SMEM, zero __syncthreads(), step-0 weights preloaded with evict_first before pdl_wait().
+template <uint32_t MaxB, bool StreamHints, bool PdlV2>
+__global__ void __launch_bounds__(128)
+gemv_mxfp8_f16in_wide_batch_kernel(const uint8_t* __restrict__ w_data,
+                                   const uint8_t* __restrict__ w_scales,
+                                   const uint16_t* __restrict__ x_f16,
+                                   float* __restrict__ y,
+                                   uint32_t batch,
+                                   uint32_t rows,
+                                   uint32_t cols) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row = blockIdx.x * 4u + warp;
+    if (row >= rows) {
+        if constexpr (PdlV2) {
+            ::extensa::pdl_wait();
+            ::extensa::pdl_trigger();
+        }
+        return;
+    }
+    const uint64_t pol = stream_evict_policy<StreamHints>();
+    const uint32_t blk_in_step = lane >> 2;  // 0..7
+    const uint32_t c = lane & 3u;            // 0..3
+    const uint32_t n_kblk = cols >> 5;
+
+    const uint8_t* w_r = w_data + static_cast<size_t>(row) * cols;
+    const uint8_t* s_r = w_scales + static_cast<size_t>(row) * n_kblk;
+
+    // Preload step 0 weights and scale before pdl_wait().
+    const uint2 pre_w = (blk_in_step < n_kblk) ? ld_w_u2<StreamHints>(w_r + (blk_in_step << 5) + c * 8u, pol)
+                                               : make_uint2(0u, 0u);
+    const uint8_t pre_sc = (blk_in_step < n_kblk) ? s_r[blk_in_step] : 0u;
+
+    if constexpr (PdlV2) {
+        ::extensa::pdl_wait();
+        asm volatile("" ::: "memory");
+    }
+    const uint16_t* x16_coh = PdlV2 ? pdl_coherent(x_f16) : x_f16;
+
+    float acc[MaxB];
+#pragma unroll
+    for (uint32_t b = 0; b < MaxB; ++b) acc[b] = 0.0f;
+
+    for (uint32_t blk_base = 0u; blk_base < n_kblk; blk_base += 8u) {
+        const uint32_t blk = blk_base + blk_in_step;
+        if (blk < n_kblk) {
+            const uint2 w = (blk_base == 0u) ? pre_w : ld_w_u2<StreamHints>(w_r + (blk << 5) + c * 8u, pol);
+            const uint8_t sc_b = (blk_base == 0u) ? pre_sc : s_r[blk];
+            const float sc = ue8m0_to_f32(sc_b);
+            const float2 w01 = fp8x2_to_f32x2(static_cast<uint16_t>(w.x & 0xFFFFu));
+            const float2 w23 = fp8x2_to_f32x2(static_cast<uint16_t>(w.x >> 16));
+            const float2 w45 = fp8x2_to_f32x2(static_cast<uint16_t>(w.y & 0xFFFFu));
+            const float2 w67 = fp8x2_to_f32x2(static_cast<uint16_t>(w.y >> 16));
+            const uint32_t k_off = (blk << 5) + c * 8u;
+#pragma unroll
+            for (uint32_t b = 0; b < MaxB; ++b) {
+                if (b < batch) {
+                    const uint16_t* xp = x16_coh + static_cast<size_t>(b) * cols + k_off;
+                    const uint4 xv = PdlV2 ? ld_coherent_u4(xp) : *reinterpret_cast<const uint4*>(xp);
+                    const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
+                    const float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&xv.y));
+                    const float2 x45 = __half22float2(*reinterpret_cast<const __half2*>(&xv.z));
+                    const float2 x67 = __half22float2(*reinterpret_cast<const __half2*>(&xv.w));
+                    const float t = fmaf(w01.x, x01.x, fmaf(w01.y, x01.y,
+                                    fmaf(w23.x, x23.x, fmaf(w23.y, x23.y,
+                                    fmaf(w45.x, x45.x, fmaf(w45.y, x45.y,
+                                    fmaf(w67.x, x67.x, w67.y * x67.y)))))));
+                    acc[b] = fmaf(t, sc, acc[b]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint32_t b = 0; b < MaxB; ++b) {
+        if (b < batch) {
+            const float ws = warp_sum(acc[b]);
+            if (lane == 0u) y[static_cast<size_t>(b) * rows + row] = ws;
+        }
+    }
+    if constexpr (PdlV2) ::extensa::pdl_trigger();
+}
+
 // PDL-aware FP32 -> FP16 activation conversion (same math as f32_to_f16_vec_kernel). Waits on the producer
 // of `src` and triggers only after `dst` is stored, so PDL consumers (gate_up) observe the full FP16 copy.
 template <bool PdlV2>
@@ -2829,8 +3055,10 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
     } else {
         // PDL v2 chain (x->FP16, gate_up, down): every kernel pdl_wait()s before touching activations and
         // pdl_trigger()s after its stores, so the shared expert no longer breaks PDL around the MoE.
-        // Full 16-row m16n8k16 tiles beat both 8-row HalfTile (Wave 2) and scalar FP8 B=1 vector kernels (Wave 4)
-        // on RTX 5090; keep them for all batch 1..16 with PDL enabled on large Blackwell.
+        // Large Blackwell (>=128 SMs, batch <= 8): launch wide-grid MXFP8 kernels (513 CTAs gate_up, 512 CTAs down)
+        // with evict_first weight hints to saturate 170 SMs instead of starving 80% of the GPU on 33 CTAs.
+        // Small / hybrid GPUs (e.g. RTX 5060 Laptop) and batch 9..16 keep the exact 16-row m16n8k16 TC kernels.
+        const bool large_bw = large_blackwell_decode();
         const bool half_tile = false;
         const uint32_t tile_rows = half_tile ? 8u : 16u;
         auto run = [&](auto pdl_tag) -> bool {
@@ -2852,6 +3080,25 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
             if (!x_f16_ready) {
                 if (!launch("f32_to_f16_vec", f32_to_f16_vec_pdl_kernel<PDL>, dim3((total_x + 1023u) / 1024u), dim3(256u),
                             x_dev, x_f16_dev, total_x)) return false;
+            }
+            const auto splan = detail::plan_shared_mxfp8_grid(large_bw, batch, gate_w.rows, down_w.rows);
+            if (splan.use_wide) {
+                auto launch_wide = [&](auto max_b_tag) -> bool {
+                    constexpr uint32_t MaxB = decltype(max_b_tag)::value;
+                    if (!launch("shared_gate_up_swiglu_gate_mxfp8_wide",
+                                shared_gate_up_swiglu_gate_mxfp8_wide_kernel<MaxB, true, PDL>,
+                                dim3(splan.gu_grid), dim3(splan.gu_block_threads),
+                                gate_w.data, gate_w.scales, up_w.data, up_w.scales, expert_gate_bf16,
+                                x_dev, static_cast<const uint16_t*>(x_f16_dev), inter_f16_dev, gate_scalar_dev,
+                                batch, gate_w.rows, gate_w.cols, splan.gu_blocks)) return false;
+                    return launch("gemv_mxfp8_f16in_wide_batch",
+                                  gemv_mxfp8_f16in_wide_batch_kernel<MaxB, true, PDL>,
+                                  dim3(splan.dn_blocks), dim3(splan.dn_block_threads),
+                                  down_w.data, down_w.scales, static_cast<const uint16_t*>(inter_f16_dev), out_dev,
+                                  batch, down_w.rows, down_w.cols);
+                };
+                return (batch == 1u) ? launch_wide(std::integral_constant<uint32_t, 1u>{})
+                                     : launch_wide(std::integral_constant<uint32_t, 8u>{});
             }
             const uint32_t n_gu_blocks = (gate_w.rows + tile_rows - 1u) / tile_rows;
             const uint32_t n_dn_blocks = (down_w.rows + tile_rows - 1u) / tile_rows;
@@ -2876,7 +3123,7 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
                              : launch_tc(std::true_type{}, std::false_type{});
         };
         // PDL chaining is large-Blackwell only: hybrid / small GPUs (RTX 5060 Laptop) keep the pre-Wave-4 launches.
-        const bool use_pdl_v2 = pdl_v2_enabled() && large_blackwell_decode();
+        const bool use_pdl_v2 = pdl_v2_enabled() && large_bw;
         if (!(use_pdl_v2 ? run(std::true_type{}) : run(std::false_type{}))) return false;
     }
     const cudaError_t e = cudaGetLastError();
