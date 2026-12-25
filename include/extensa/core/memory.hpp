@@ -18,6 +18,7 @@ struct DeviceInfo {
     uint64_t vram_free_bytes{0};
     uint64_t l2_cache_bytes{0};
     uint64_t max_persisting_l2_bytes{0};
+    uint64_t access_policy_max_window_bytes{0};
     int pcie_gen{0};
     int pcie_width{0};
     int pcie_ep_max_gen{0};
@@ -301,14 +302,126 @@ bool cuda_event_sync(void* event, std::string& err);
 bool cuda_event_query_ready(void* event);
 float cuda_event_elapsed_ms(void* start_ev, void* end_ev);
 bool cuda_stream_wait_event(void* stream, void* event, std::string& err);
+// CUDA 11+/13 L2 persisting set-aside policy & access policy window helpers.
+// Default ON on GPUs with >= 48 MiB L2 (e.g. RTX 5090 96 MiB L2), OFF on smaller GPUs
+// unless forced via EXTENSA_L2_PERSIST=1 (which gracefully clamps to persistingL2CacheMaxSize).
+enum class L2PersistEnvMode : int8_t {
+    Auto = -1,
+    Off = 0,
+    On = 1,
+};
+
+struct L2PersistPlan {
+    bool enabled{false};
+    uint64_t set_aside_bytes{0};
+    uint64_t window_bytes{0};
+    float hit_ratio{1.0f};
+};
+
+struct L2AccessPolicyWindow {
+    void* base_ptr{nullptr};
+    uint64_t num_bytes{0};
+    float hit_ratio{1.0f};
+    bool enabled{false};
+};
+
+inline constexpr uint64_t kL2PersistAutoMinL2Bytes = 48ull << 20;
+
+inline L2PersistEnvMode parse_l2_persist_env_mode(const char* val) {
+    if (val == nullptr || val[0] == '\0') return L2PersistEnvMode::Auto;
+    auto eq_ci = [](const char* a, const char* b) {
+        while (*a != '\0' && *b != '\0') {
+            char ca = *a++;
+            char cb = *b++;
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (eq_ci(val, "auto")) return L2PersistEnvMode::Auto;
+    if (eq_ci(val, "0") || eq_ci(val, "off") || eq_ci(val, "false")) return L2PersistEnvMode::Off;
+    if (eq_ci(val, "1") || eq_ci(val, "on") || eq_ci(val, "true")) return L2PersistEnvMode::On;
+    char* end = nullptr;
+    const long n = std::strtol(val, &end, 10);
+    if (end != val && *end == '\0') {
+        return (n != 0l) ? L2PersistEnvMode::On : L2PersistEnvMode::Off;
+    }
+    return L2PersistEnvMode::Auto;
+}
+
+inline int64_t parse_l2_persist_mb_env(const char* val) {
+    if (val == nullptr || val[0] == '\0') return -1;
+    char* end = nullptr;
+    const long long n = std::strtoll(val, &end, 10);
+    if (end == val || *end != '\0' || n < 0) return -1;
+    if (n > 4096ll) return 4096;
+    return static_cast<int64_t>(n);
+}
+
+inline L2PersistPlan compute_l2_persist_plan(uint64_t l2_cache_bytes,
+                                             uint64_t max_persisting_l2_bytes,
+                                             uint64_t max_window_bytes,
+                                             uint64_t target_region_bytes,
+                                             L2PersistEnvMode mode,
+                                             int64_t explicit_mb = -1) {
+    L2PersistPlan plan{};
+    if (max_persisting_l2_bytes == 0u || max_window_bytes == 0u || target_region_bytes == 0u) return plan;
+    if (mode == L2PersistEnvMode::Off || explicit_mb == 0) return plan;
+    if (mode == L2PersistEnvMode::Auto && l2_cache_bytes < kL2PersistAutoMinL2Bytes) return plan;
+
+    uint64_t desired = 0u;
+    if (explicit_mb > 0) {
+        desired = static_cast<uint64_t>(explicit_mb) << 20;
+    } else {
+        const uint64_t half_l2 = (l2_cache_bytes > 0u) ? (l2_cache_bytes / 2u) : max_persisting_l2_bytes;
+        const uint64_t auto_cap = (half_l2 < max_persisting_l2_bytes) ? half_l2 : max_persisting_l2_bytes;
+        desired = (target_region_bytes < auto_cap) ? target_region_bytes : auto_cap;
+    }
+    const uint64_t set_aside = (desired < max_persisting_l2_bytes) ? desired : max_persisting_l2_bytes;
+    uint64_t win = (target_region_bytes < set_aside) ? target_region_bytes : set_aside;
+    if (max_window_bytes < win) win = max_window_bytes;
+    if (win >= 128u) win &= ~127ull;
+    if (set_aside == 0u || win == 0u) return plan;
+
+    plan.enabled = true;
+    plan.set_aside_bytes = set_aside;
+    plan.window_bytes = win;
+    plan.hit_ratio = 1.0f;
+    return plan;
+}
+
 bool cuda_stream_begin_capture(void* stream, std::string& err);
 // Only after a failed capture attempt, before any graph launch.
 bool cuda_stream_recover_capture(void* stream, std::string& err);
-bool cuda_stream_end_capture_instantiate(void* stream, void*& out_graph_exec, std::string& err);
+bool cuda_stream_end_capture_instantiate(void* stream,
+                                         void*& out_graph_exec,
+                                         std::string& err,
+                                         const L2AccessPolicyWindow* l2_window = nullptr,
+                                         uint32_t* out_l2_nodes_updated = nullptr);
 bool cuda_graph_conditionals_supported();
 bool cuda_graph_create(void*& out_graph, std::string& err);
 void cuda_graph_destroy(void* graph);
-bool cuda_graph_instantiate(void* graph, void*& out_graph_exec, std::string& err);
+bool cuda_graph_instantiate(void* graph,
+                            void*& out_graph_exec,
+                            std::string& err,
+                            const L2AccessPolicyWindow* l2_window = nullptr,
+                            uint32_t* out_l2_nodes_updated = nullptr);
+bool cuda_graph_apply_l2_access_policy(void* graph,
+                                       const L2AccessPolicyWindow& window,
+                                       uint32_t* out_nodes_updated,
+                                       std::string& err);
+bool cuda_set_persisting_l2_size(uint64_t bytes, uint64_t& out_applied_bytes, std::string& err);
+bool cuda_reset_persisting_l2_cache(std::string& err);
+bool cuda_stream_set_l2_access_policy(void* stream, const L2AccessPolicyWindow& window, std::string& err);
+
+// Controlled by EXTENSA_L2_PERSIST=auto|0|1 and EXTENSA_L2_PERSIST_MB (test overrides supported).
+// Override for mode: -2 = env/default, -1 = auto, 0 = off, 1 = on.
+// Override for mb: <0 = env/default, >=0 = explicit MiB.
+L2PersistEnvMode l2_persist_mode();
+void l2_persist_set_override(int mode);
+int64_t l2_persist_mb_setting();
+void l2_persist_set_mb_override(int64_t mb);
 bool cuda_stream_begin_capture_to_graph(void* stream, void* graph, std::string& err);
 bool cuda_stream_end_capture_to_graph(void* stream, std::string& err);
 bool cuda_graph_add_if_node(void* graph,

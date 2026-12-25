@@ -143,6 +143,15 @@ public:
                                                  const float* logits,
                                                  uint32_t vocab_size) const;
 
+    // Compact packed uint32_t bitmask (`ceil(vocab_size / 32)` words, ~19 KB for 152K, ~31 KB for 248K)
+    // for fused GPU logit masking (`kernels::apply_packed_bitmask_f32` / `_bf16`).
+    // Returns the number of allowed tokens in [0, vocab_size).
+    static constexpr uint32_t bitmask_words(uint32_t vocab_size) { return (vocab_size + 31u) >> 5; }
+    uint32_t fill_allowed_bitmask(uint32_t* out_words, uint32_t vocab_size) const;
+    uint32_t fill_allowed_bitmask_state(const JsonSchemaGrammar::State& st,
+                                        uint32_t* out_words,
+                                        uint32_t vocab_size) const;
+
     const JsonSchemaGrammar::State& state() const { return state_; }
     bool is_complete() const { return active_ && state_.is_complete(); }
     bool is_active() const { return active_; }

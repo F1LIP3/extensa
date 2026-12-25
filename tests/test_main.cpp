@@ -1621,6 +1621,7 @@ int main(int argc, char** argv) {
     bool cpu_only = false;
     bool real_compact_only = false;
     bool real_dump_parity_only = false;
+    std::string filter;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cpu-only") == 0) {
             cpu_only = true;
@@ -1628,7 +1629,44 @@ int main(int argc, char** argv) {
             real_compact_only = true;
         } else if (std::strcmp(argv[i], "--real-dump-parity") == 0) {
             real_dump_parity_only = true;
+        } else if (std::strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
+            filter = argv[++i];
+        } else if (std::strncmp(argv[i], "--filter=", 9) == 0) {
+            filter = argv[i] + 9;
         }
+    }
+    if (!filter.empty()) {
+        uint32_t matched = 0u;
+        auto run_if = [&](const char* name, auto&& fn) {
+            if (std::string(name).find(filter) != std::string::npos) {
+                fn();
+                ++matched;
+            }
+        };
+        run_if("pillar1_l2_and_bitmask_cpu", [] { extensa::tests::test_pillar1_l2_and_bitmask_cpu(); });
+        run_if("top3_json_schema_grammar", [] { test_top3_json_schema_grammar(); });
+        run_if("tool_choice_runner", [] { test_tool_choice_runner(); });
+        if (!cpu_only) {
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+            run_if("pillar1_l2_persist_gpu", [] { extensa::tests::test_pillar1_l2_persist_gpu(); });
+            run_if("pillar1_packed_bitmask_gpu", [] { extensa::tests::test_pillar1_packed_bitmask_gpu(); });
+            run_if("pillar1_sm120_gdn_pdl_safety_gpu", [] { extensa::tests::test_pillar1_sm120_gdn_pdl_safety_gpu(); });
+            run_if("w5_gdn_qsa_parity", [] { test_w5_gdn_qsa_parity(); });
+            run_if("w5_q6_fusion_parity", [] { test_w5_q6_fusion_parity(); });
+            run_if("w5_spec_fold_parity", [] { test_w5_spec_fold_parity(); });
+            run_if("w5_tail_ple_parity", [] { test_w5_tail_ple_parity(); });
+            run_if("gdn_wy_prefill_parity_and_bench", [] { test_gdn_wy_prefill_parity_and_bench(); });
+            run_if("phase5_kernel_floor_and_pdl", [] { test_phase5_kernel_floor_and_pdl(); });
+            run_if("blackwell_graph_d3_d5_parity", [] { test_blackwell_graph_d3_d5_parity(); });
+            run_if("prefill_qsa_gdn_v4", [] { test_prefill_qsa_gdn_v4(); });
+#endif
+        }
+        if (matched == 0u) {
+            std::fprintf(stderr, "No tests matched --filter '%s'\n", filter.c_str());
+            return 1;
+        }
+        std::printf("ALL %u FILTERED TESTS PASSED (--filter=%s)!\n", matched, filter.c_str());
+        return 0;
     }
     if (real_dump_parity_only) {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -1683,6 +1721,7 @@ int main(int argc, char** argv) {
     extensa::tests::test_w100_t1d_hc_shared_5090_cpu();
     extensa::tests::test_w100_q6_b1_and_l2_hints_cpu();
     extensa::tests::test_w100_wave2a_b8_verify_cpu();
+    extensa::tests::test_pillar1_l2_and_bitmask_cpu();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_dflash2_bounds_cpu();
     extensa::tests::test_w5a_adaptive_v();
@@ -1722,6 +1761,9 @@ int main(int argc, char** argv) {
     test_fused_moe_epilogue_gpu_parity();
     test_w100_wave2b_b1_gpu_parity();
     test_w100_wave2a_b8_verify_gpu_parity();
+    extensa::tests::test_pillar1_l2_persist_gpu();
+    extensa::tests::test_pillar1_packed_bitmask_gpu();
+    extensa::tests::test_pillar1_sm120_gdn_pdl_safety_gpu();
     test_stage6_sam_v16_and_vram_idx_pool();
 #ifdef ENABLE_EXPERIMENTAL_VK_IGPU
     test_top3_vk_igpu_nvfp4_parity();

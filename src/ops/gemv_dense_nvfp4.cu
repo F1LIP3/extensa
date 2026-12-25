@@ -122,8 +122,8 @@ shared_gate_up_swiglu_gate_nvfp4_tc_kernel(const uint8_t* __restrict__ gate_w,
 
     if (blockIdx.x == n_gu_blocks) {
         const bool do_gate = (exp_gate_bf16 != nullptr && gate_scalar != nullptr);
-        if constexpr (PdlV2) ::extensa::pdl_wait();
-        const float* x_coh = PdlV2 ? pdl_coherent(x_f32) : x_f32;
+        ::extensa::pdl_wait();
+        const float* x_coh = pdl_coherent(x_f32);
         float acc[kMaxB];
 #pragma unroll
         for (uint32_t b = 0u; b < kMaxB; ++b) acc[b] = 0.0f;
@@ -961,39 +961,64 @@ bool shared_expert_fused_nvfp4_batch(const Nvfp4Matrix& gate_w,
     auto dispatch = [&](auto two_n_tag, auto pdl_tag) -> bool {
         constexpr bool TwoN = decltype(two_n_tag)::value;
         constexpr bool PDL = decltype(pdl_tag)::value;
-        if (xf_ready) {
-            if (!::extensa::pdl_launch("shared_gate_up_swiglu_gate_nvfp4_tc", err,
-                                       shared_gate_up_swiglu_gate_nvfp4_tc_kernel<TwoN, false, PDL, true>,
-                                       dim3(n_gu_blocks + 1u), dim3(256u), 0, cs,
-                                       gate_w.data, gate_w.group_scales, gate_w.row_scales,
-                                       up_w.data, up_w.group_scales, up_w.row_scales,
-                                       expert_gate_bf16, x_dev, x_f16_dev, inter_f16_dev, gate_scalar_dev,
-                                       batch, gate_w.rows, gate_w.cols, n_gu_blocks)) {
+        auto launch_gu = [&](auto xf_tag) -> bool {
+            constexpr bool XF = decltype(xf_tag)::value;
+            if constexpr (PDL) {
+                return ::extensa::pdl_launch("shared_gate_up_swiglu_gate_nvfp4_tc", err,
+                                             shared_gate_up_swiglu_gate_nvfp4_tc_kernel<TwoN, false, true, XF>,
+                                             dim3(n_gu_blocks + 1u), dim3(256u), 0, cs,
+                                             gate_w.data, gate_w.group_scales, gate_w.row_scales,
+                                             up_w.data, up_w.group_scales, up_w.row_scales,
+                                             expert_gate_bf16, x_dev, x_f16_dev, inter_f16_dev, gate_scalar_dev,
+                                             batch, gate_w.rows, gate_w.cols, n_gu_blocks);
+            }
+            shared_gate_up_swiglu_gate_nvfp4_tc_kernel<TwoN, false, false, XF><<<n_gu_blocks + 1u, 256u, 0, cs>>>(
+                gate_w.data, gate_w.group_scales, gate_w.row_scales,
+                up_w.data, up_w.group_scales, up_w.row_scales,
+                expert_gate_bf16, x_dev, x_f16_dev, inter_f16_dev, gate_scalar_dev,
+                batch, gate_w.rows, gate_w.cols, n_gu_blocks);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                err = std::string("shared_gate_up_swiglu_gate_nvfp4_tc launch: ") + cudaGetErrorString(e);
                 return false;
             }
-        } else {
-            if (!::extensa::pdl_launch("shared_gate_up_swiglu_gate_nvfp4_tc", err,
-                                       shared_gate_up_swiglu_gate_nvfp4_tc_kernel<TwoN, false, PDL, false>,
-                                       dim3(n_gu_blocks + 1u), dim3(256u), 0, cs,
-                                       gate_w.data, gate_w.group_scales, gate_w.row_scales,
-                                       up_w.data, up_w.group_scales, up_w.row_scales,
-                                       expert_gate_bf16, x_dev, x_f16_dev, inter_f16_dev, gate_scalar_dev,
-                                       batch, gate_w.rows, gate_w.cols, n_gu_blocks)) {
-                return false;
-            }
-        }
+            return true;
+        };
+        if (!(xf_ready ? launch_gu(std::true_type{}) : launch_gu(std::false_type{}))) return false;
         if (apply_sigmoid_gate) {
-            return ::extensa::pdl_launch("shared_down_nvfp4_f16in_tc_gated", err,
-                                         shared_down_nvfp4_f16in_tc_kernel<TwoN, true, false, PDL>,
+            if constexpr (PDL) {
+                return ::extensa::pdl_launch("shared_down_nvfp4_f16in_tc_gated", err,
+                                             shared_down_nvfp4_f16in_tc_kernel<TwoN, true, false, true>,
+                                             dim3(n_dn_blocks), dim3(128u), 0, cs,
+                                             down_w.data, down_w.group_scales, down_w.row_scales,
+                                             inter_f16_dev, gate_scalar_dev, out_dev, batch, down_w.rows, down_w.cols);
+            }
+            shared_down_nvfp4_f16in_tc_kernel<TwoN, true, false, false><<<n_dn_blocks, 128u, 0, cs>>>(
+                down_w.data, down_w.group_scales, down_w.row_scales,
+                inter_f16_dev, gate_scalar_dev, out_dev, batch, down_w.rows, down_w.cols);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                err = std::string("shared_down_nvfp4_f16in_tc_gated launch: ") + cudaGetErrorString(e);
+                return false;
+            }
+            return true;
+        }
+        if constexpr (PDL) {
+            return ::extensa::pdl_launch("shared_down_nvfp4_f16in_tc", err,
+                                         shared_down_nvfp4_f16in_tc_kernel<TwoN, false, false, true>,
                                          dim3(n_dn_blocks), dim3(128u), 0, cs,
                                          down_w.data, down_w.group_scales, down_w.row_scales,
                                          inter_f16_dev, gate_scalar_dev, out_dev, batch, down_w.rows, down_w.cols);
         }
-        return ::extensa::pdl_launch("shared_down_nvfp4_f16in_tc", err,
-                                     shared_down_nvfp4_f16in_tc_kernel<TwoN, false, false, PDL>,
-                                     dim3(n_dn_blocks), dim3(128u), 0, cs,
-                                     down_w.data, down_w.group_scales, down_w.row_scales,
-                                     inter_f16_dev, gate_scalar_dev, out_dev, batch, down_w.rows, down_w.cols);
+        shared_down_nvfp4_f16in_tc_kernel<TwoN, false, false, false><<<n_dn_blocks, 128u, 0, cs>>>(
+            down_w.data, down_w.group_scales, down_w.row_scales,
+            inter_f16_dev, gate_scalar_dev, out_dev, batch, down_w.rows, down_w.cols);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("shared_down_nvfp4_f16in_tc launch: ") + cudaGetErrorString(e);
+            return false;
+        }
+        return true;
     };
 
     if (batch <= 8u) {

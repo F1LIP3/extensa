@@ -256,6 +256,11 @@ bool query_device_info(int device_id, DeviceInfo& out, std::string& err) {
     out.vram_free_bytes = static_cast<uint64_t>(free_b);
     out.l2_cache_bytes = static_cast<uint64_t>(prop.l2CacheSize);
     out.max_persisting_l2_bytes = static_cast<uint64_t>(prop.persistingL2CacheMaxSize);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    out.access_policy_max_window_bytes = static_cast<uint64_t>(prop.accessPolicyMaxWindowSize);
+#else
+    out.access_policy_max_window_bytes = 0u;
+#endif
     out.pcie_gen = 0;
     out.pcie_width = 0;
     out.pcie_ep_max_gen = 0;
@@ -1430,11 +1435,189 @@ bool cuda_stream_recover_capture(void* stream, std::string& err) {
     return cuda_stream_sync(stream, err);
 }
 
-bool cuda_stream_end_capture_instantiate(void* stream, void*& out_graph_exec, std::string& err) {
+namespace {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+void fill_l2_access_policy_window(cudaAccessPolicyWindow& dst, const L2AccessPolicyWindow& src) {
+    dst = cudaAccessPolicyWindow{};
+    if (src.enabled && src.base_ptr != nullptr && src.num_bytes > 0u && src.hit_ratio > 0.0f) {
+        dst.base_ptr = src.base_ptr;
+        dst.num_bytes = static_cast<size_t>(src.num_bytes);
+        dst.hitRatio = std::clamp(src.hit_ratio, 0.0f, 1.0f);
+        dst.hitProp = cudaAccessPropertyPersisting;
+        dst.missProp = cudaAccessPropertyStreaming;
+    } else {
+        dst.base_ptr = nullptr;
+        dst.num_bytes = 0u;
+        dst.hitRatio = 0.0f;
+        dst.hitProp = cudaAccessPropertyNormal;
+        dst.missProp = cudaAccessPropertyNormal;
+    }
+}
+#endif
+}  // namespace
+
+bool cuda_set_persisting_l2_size(uint64_t bytes, uint64_t& out_applied_bytes, std::string& err) {
+    out_applied_bytes = 0u;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    int dev = 0;
+    if (!check_cuda(cudaGetDevice(&dev), "cudaGetDevice(l2_persist)", err)) return false;
+    cudaDeviceProp prop{};
+    if (!check_cuda(cudaGetDeviceProperties(&prop, dev), "cudaGetDeviceProperties(l2_persist)", err)) return false;
+    const uint64_t max_persist = static_cast<uint64_t>(std::max(0, prop.persistingL2CacheMaxSize));
+    if (max_persist == 0u) return true;
+    const uint64_t applied = std::min<uint64_t>(bytes, max_persist);
+    const cudaError_t st = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, static_cast<size_t>(applied));
+    if (st == cudaErrorNotSupported) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    if (!check_cuda(st, "cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize)", err)) return false;
+    out_applied_bytes = applied;
+    return true;
+#else
+    (void) bytes;
+    (void) err;
+    return true;
+#endif
+}
+
+bool cuda_reset_persisting_l2_cache(std::string& err) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.persistingL2CacheMaxSize <= 0) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    const cudaError_t st_reset = cudaCtxResetPersistingL2Cache();
+    if (st_reset != cudaSuccess && st_reset != cudaErrorNotSupported) {
+        return check_cuda(st_reset, "cudaCtxResetPersistingL2Cache", err);
+    }
+    if (st_reset == cudaErrorNotSupported) (void) cudaGetLastError();
+    const cudaError_t st_lim = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0u);
+    if (st_lim != cudaSuccess && st_lim != cudaErrorNotSupported) {
+        return check_cuda(st_lim, "cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0)", err);
+    }
+    if (st_lim == cudaErrorNotSupported) (void) cudaGetLastError();
+    return true;
+#else
+    (void) err;
+    return true;
+#endif
+}
+
+bool cuda_stream_set_l2_access_policy(void* stream, const L2AccessPolicyWindow& window, std::string& err) {
+    if (stream == nullptr) return true;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    int dev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    if (prop.persistingL2CacheMaxSize <= 0 || prop.accessPolicyMaxWindowSize <= 0) return true;
+    L2AccessPolicyWindow clamped = window;
+    const uint64_t max_win = static_cast<uint64_t>(prop.accessPolicyMaxWindowSize);
+    if (clamped.num_bytes > max_win) clamped.num_bytes = max_win & ~127ull;
+    cudaStreamAttrValue attr{};
+    fill_l2_access_policy_window(attr.accessPolicyWindow, clamped);
+    const cudaError_t st = cudaStreamSetAttribute(
+        static_cast<cudaStream_t>(stream), cudaStreamAttributeAccessPolicyWindow, &attr);
+    if (st == cudaErrorNotSupported) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    return check_cuda(st, "cudaStreamSetAttribute(AccessPolicyWindow)", err);
+#else
+    (void) window;
+    (void) err;
+    return true;
+#endif
+}
+
+bool cuda_graph_apply_l2_access_policy(void* graph,
+                                       const L2AccessPolicyWindow& window,
+                                       uint32_t* out_nodes_updated,
+                                       std::string& err) {
+    if (out_nodes_updated != nullptr) *out_nodes_updated = 0u;
+    if (graph == nullptr || !window.enabled || window.base_ptr == nullptr || window.num_bytes == 0u) return true;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    int dev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    if (prop.persistingL2CacheMaxSize <= 0 || prop.accessPolicyMaxWindowSize <= 0) return true;
+    L2AccessPolicyWindow clamped = window;
+    const uint64_t max_win = static_cast<uint64_t>(prop.accessPolicyMaxWindowSize);
+    if (clamped.num_bytes > max_win) clamped.num_bytes = max_win & ~127ull;
+    if (clamped.num_bytes == 0u) return true;
+
+    cudaKernelNodeAttrValue attr{};
+    fill_l2_access_policy_window(attr.accessPolicyWindow, clamped);
+
+    auto g = static_cast<cudaGraph_t>(graph);
+    size_t num_nodes = 0;
+    if (!check_cuda(cudaGraphGetNodes(g, nullptr, &num_nodes), "cudaGraphGetNodes(l2_count)", err)) return false;
+    if (num_nodes == 0u) return true;
+    std::vector<cudaGraphNode_t> nodes(num_nodes);
+    if (!check_cuda(cudaGraphGetNodes(g, nodes.data(), &num_nodes), "cudaGraphGetNodes(l2)", err)) return false;
+
+    uint32_t updated = 0u;
+    for (size_t i = 0; i < num_nodes; ++i) {
+        cudaGraphNodeType ntype = cudaGraphNodeTypeEmpty;
+        if (!check_cuda(cudaGraphNodeGetType(nodes[i], &ntype), "cudaGraphNodeGetType(l2)", err)) return false;
+        if (ntype == cudaGraphNodeTypeKernel) {
+            const cudaError_t st = cudaGraphKernelNodeSetAttribute(
+                nodes[i], cudaKernelNodeAttributeAccessPolicyWindow, &attr);
+            if (st == cudaErrorNotSupported) {
+                (void) cudaGetLastError();
+                return true;
+            }
+            if (!check_cuda(st, "cudaGraphKernelNodeSetAttribute(AccessPolicyWindow)", err)) return false;
+            ++updated;
+        } else if (ntype == cudaGraphNodeTypeGraph) {
+            cudaGraph_t child = nullptr;
+            if (!check_cuda(cudaGraphChildGraphNodeGetGraph(nodes[i], &child),
+                            "cudaGraphChildGraphNodeGetGraph(l2)", err)) {
+                return false;
+            }
+            uint32_t child_updated = 0u;
+            if (!cuda_graph_apply_l2_access_policy(static_cast<void*>(child), clamped, &child_updated, err)) {
+                return false;
+            }
+            updated += child_updated;
+        }
+    }
+    if (out_nodes_updated != nullptr) *out_nodes_updated = updated;
+    return true;
+#else
+    (void) err;
+    return true;
+#endif
+}
+
+bool cuda_stream_end_capture_instantiate(void* stream,
+                                         void*& out_graph_exec,
+                                         std::string& err,
+                                         const L2AccessPolicyWindow* l2_window,
+                                         uint32_t* out_l2_nodes_updated) {
     out_graph_exec = nullptr;
+    if (out_l2_nodes_updated != nullptr) *out_l2_nodes_updated = 0u;
     cudaGraph_t graph = nullptr;
     if (!check_cuda(cudaStreamEndCapture(static_cast<cudaStream_t>(stream), &graph), "cudaStreamEndCapture", err)) {
         return false;
+    }
+    if (l2_window != nullptr && l2_window->enabled) {
+        if (!cuda_graph_apply_l2_access_policy(static_cast<void*>(graph), *l2_window, out_l2_nodes_updated, err)) {
+            cudaGraphDestroy(graph);
+            return false;
+        }
     }
     cudaGraphExec_t exec = nullptr;
     const cudaError_t st = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
@@ -1516,8 +1699,18 @@ void cuda_graph_destroy(void* graph) {
     }
 }
 
-bool cuda_graph_instantiate(void* graph, void*& out_graph_exec, std::string& err) {
+bool cuda_graph_instantiate(void* graph,
+                            void*& out_graph_exec,
+                            std::string& err,
+                            const L2AccessPolicyWindow* l2_window,
+                            uint32_t* out_l2_nodes_updated) {
     out_graph_exec = nullptr;
+    if (out_l2_nodes_updated != nullptr) *out_l2_nodes_updated = 0u;
+    if (l2_window != nullptr && l2_window->enabled) {
+        if (!cuda_graph_apply_l2_access_policy(graph, *l2_window, out_l2_nodes_updated, err)) {
+            return false;
+        }
+    }
     cudaGraphExec_t exec = nullptr;
     if (!check_cuda(cudaGraphInstantiate(&exec, static_cast<cudaGraph_t>(graph), nullptr, nullptr, 0),
                     "cudaGraphInstantiate", err)) {
@@ -1720,6 +1913,33 @@ bool cpu_thp_enabled() {
 
 void cpu_thp_set_override(int mode) {
     g_cpu_thp_override.store(mode, std::memory_order_relaxed);
+}
+
+namespace {
+std::atomic<int> g_l2_persist_override{-2};     // -2: env/default, -1: auto, 0: off, 1: on
+std::atomic<int64_t> g_l2_persist_mb_ov{-1};    // <0: env/default, >=0: explicit MiB
+}  // namespace
+
+L2PersistEnvMode l2_persist_mode() {
+    const int ov = g_l2_persist_override.load(std::memory_order_relaxed);
+    if (ov == 0) return L2PersistEnvMode::Off;
+    if (ov > 0) return L2PersistEnvMode::On;
+    if (ov == -1) return L2PersistEnvMode::Auto;
+    return parse_l2_persist_env_mode(std::getenv("EXTENSA_L2_PERSIST"));
+}
+
+void l2_persist_set_override(int mode) {
+    g_l2_persist_override.store(mode, std::memory_order_relaxed);
+}
+
+int64_t l2_persist_mb_setting() {
+    const int64_t ov = g_l2_persist_mb_ov.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov;
+    return parse_l2_persist_mb_env(std::getenv("EXTENSA_L2_PERSIST_MB"));
+}
+
+void l2_persist_set_mb_override(int64_t mb) {
+    g_l2_persist_mb_ov.store(mb, std::memory_order_relaxed);
 }
 
 }  // namespace extensa

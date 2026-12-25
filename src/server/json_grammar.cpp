@@ -821,4 +821,41 @@ int32_t JsonGrammarRunner::select_best_allowed_full_vocab(const float* logits, u
     return select_best_allowed_full_vocab_state(state_, logits, vocab_size);
 }
 
+uint32_t JsonGrammarRunner::fill_allowed_bitmask_state(const JsonSchemaGrammar::State& st,
+                                                       uint32_t* out_words,
+                                                       uint32_t vocab_size) const {
+    const uint32_t words = bitmask_words(vocab_size);
+    if (out_words == nullptr || words == 0u) return 0u;
+    std::fill_n(out_words, words, 0u);
+
+    uint32_t allowed = 0u;
+    if (st.is_complete()) {
+        if (eos_id_ >= 0 && static_cast<uint32_t>(eos_id_) < vocab_size) {
+            const uint32_t u = static_cast<uint32_t>(eos_id_);
+            out_words[u >> 5] |= (1u << (u & 31u));
+            ++allowed;
+        }
+        if (eot_id_ >= 0 && eot_id_ != eos_id_ && static_cast<uint32_t>(eot_id_) < vocab_size) {
+            const uint32_t u = static_cast<uint32_t>(eot_id_);
+            out_words[u >> 5] |= (1u << (u & 31u));
+            ++allowed;
+        }
+        return allowed;
+    }
+
+    if (tok_ == nullptr) return 0u;
+    const uint32_t limit = std::min<uint32_t>(vocab_size, tok_->vocab_size());
+    for (uint32_t v = 0u; v < limit; ++v) {
+        if (is_token_allowed(st, static_cast<int32_t>(v))) {
+            out_words[v >> 5] |= (1u << (v & 31u));
+            ++allowed;
+        }
+    }
+    return allowed;
+}
+
+uint32_t JsonGrammarRunner::fill_allowed_bitmask(uint32_t* out_words, uint32_t vocab_size) const {
+    return fill_allowed_bitmask_state(state_, out_words, vocab_size);
+}
+
 }  // namespace extensa::server

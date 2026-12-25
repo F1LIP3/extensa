@@ -136,13 +136,29 @@ __device__ __forceinline__ void pow2_scale(float max_abs, float& out_scale, floa
     out_inv_scale = __int_as_float((-shift + 127) << 23);
 }
 
+__device__ __forceinline__ float f16_range_sat(float v) {
+    return isnan(v) ? v : fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
+
+__device__ __forceinline__ __half f32_to_half_sat(float v) {
+    return __float2half(f16_range_sat(v));
+}
+
 __device__ __forceinline__ uint32_t pack_f32x2_f16x2_u32(float a, float b) {
     const __half2 h2 = __halves2half2(__float2half(a), __float2half(b));
     return *reinterpret_cast<const uint32_t*>(&h2);
 }
 
+__device__ __forceinline__ uint32_t pack_f32x2_f16x2_sat_u32(float a, float b) {
+    return pack_f32x2_f16x2_u32(f16_range_sat(a), f16_range_sat(b));
+}
+
 __device__ __forceinline__ uint2 pack_f32x4_f16x4_u2(float4 v) {
     return make_uint2(pack_f32x2_f16x2_u32(v.x, v.y), pack_f32x2_f16x2_u32(v.z, v.w));
+}
+
+__device__ __forceinline__ uint2 pack_f32x4_f16x4_sat_u2(float4 v) {
+    return make_uint2(pack_f32x2_f16x2_sat_u32(v.x, v.y), pack_f32x2_f16x2_sat_u32(v.z, v.w));
 }
 
 __device__ __forceinline__ float4 unpack_f16x4_u2_f32x4(uint2 u) {
@@ -1048,9 +1064,9 @@ __global__ __launch_bounds__(kTile == 16 ? 128 : 256, 2) void gdn_wy_scan_v4_ker
         for (int kt = 0; kt < 4; ++kt) {
             const int kc = wk * 32 + kt * 8 + t4 * 2;
             *reinterpret_cast<uint32_t*>(&sm.m.u_s.s_s[v_lo_s][swiz128(v_lo_s, kc)]) =
-                pack_f32x2_f16x2_u32(S[kt][0], S[kt][1]);
+                pack_f32x2_f16x2_sat_u32(S[kt][0], S[kt][1]);
             *reinterpret_cast<uint32_t*>(&sm.m.u_s.s_s[v_hi_s][swiz128(v_hi_s, kc)]) =
-                pack_f32x2_f16x2_u32(S[kt][2], S[kt][3]);
+                pack_f32x2_f16x2_sat_u32(S[kt][2], S[kt][3]);
         }
 #pragma unroll
         for (int t = wid; t < 64; t += kWarps) {
@@ -1058,32 +1074,15 @@ __global__ __launch_bounds__(kTile == 16 ? 128 : 256, 2) void gdn_wy_scan_v4_ker
             const int sw = swiz128(t, col);
             if (t < nb) {
                 const size_t row_off = static_cast<size_t>(b0 + t) * qkv_stride;
-                if constexpr (kF16Qkv) {
-                    const uint2 kv_raw = ld_global_nc_u2(static_cast<const uint16_t*>(qkv) + row_off + key_dim + static_cast<size_t>(kh) * 128u + col);
-                    const __half2 ik2 = __float2half2_rn(qkn->inv_norm_k[t]);
-                    const __half2 k01 = __hmul2(*reinterpret_cast<const __half2*>(&kv_raw.x), ik2);
-                    const __half2 k23 = __hmul2(*reinterpret_cast<const __half2*>(&kv_raw.y), ik2);
-                    *reinterpret_cast<uint2*>(&sm.m.s_k[t][sw]) =
-                        make_uint2(*reinterpret_cast<const uint32_t*>(&k01), *reinterpret_cast<const uint32_t*>(&k23));
-                    if (out_void != nullptr) {
-                        const uint2 qv_raw = ld_global_nc_u2(static_cast<const uint16_t*>(qkv) + row_off + static_cast<size_t>(kh) * 128u + col);
-                        const __half2 iq2 = __float2half2_rn(qkn->inv_norm_q[t]);
-                        const __half2 q01 = __hmul2(*reinterpret_cast<const __half2*>(&qv_raw.x), iq2);
-                        const __half2 q23 = __hmul2(*reinterpret_cast<const __half2*>(&qv_raw.y), iq2);
-                        *reinterpret_cast<uint2*>(&sm.m.u_q.s_q[t][sw]) =
-                            make_uint2(*reinterpret_cast<const uint32_t*>(&q01), *reinterpret_cast<const uint32_t*>(&q23));
-                    }
-                } else {
-                    const float4 kv = load_qkv_vec4<false>(qkv, row_off + key_dim + static_cast<size_t>(kh) * 128u + col);
-                    const float ik = qkn->inv_norm_k[t];
-                    *reinterpret_cast<uint2*>(&sm.m.s_k[t][sw]) =
-                        pack_f32x4_f16x4_u2(make_float4(kv.x * ik, kv.y * ik, kv.z * ik, kv.w * ik));
-                    if (out_void != nullptr) {
-                        const float4 qv = load_qkv_vec4<false>(qkv, row_off + static_cast<size_t>(kh) * 128u + col);
-                        const float iq = qkn->inv_norm_q[t];
-                        *reinterpret_cast<uint2*>(&sm.m.u_q.s_q[t][sw]) =
-                            pack_f32x4_f16x4_u2(make_float4(qv.x * iq, qv.y * iq, qv.z * iq, qv.w * iq));
-                    }
+                const float4 kv = load_qkv_vec4<kF16Qkv>(qkv, row_off + key_dim + static_cast<size_t>(kh) * 128u + col);
+                const float ik = qkn->inv_norm_k[t];
+                *reinterpret_cast<uint2*>(&sm.m.s_k[t][sw]) =
+                    pack_f32x4_f16x4_sat_u2(make_float4(kv.x * ik, kv.y * ik, kv.z * ik, kv.w * ik));
+                if (out_void != nullptr) {
+                    const float4 qv = load_qkv_vec4<kF16Qkv>(qkv, row_off + static_cast<size_t>(kh) * 128u + col);
+                    const float iq = qkn->inv_norm_q[t];
+                    *reinterpret_cast<uint2*>(&sm.m.u_q.s_q[t][sw]) =
+                        pack_f32x4_f16x4_sat_u2(make_float4(qv.x * iq, qv.y * iq, qv.z * iq, qv.w * iq));
                 }
             } else {
                 *reinterpret_cast<uint2*>(&sm.m.s_k[t][sw]) = make_uint2(0u, 0u);
@@ -1179,14 +1178,14 @@ __global__ __launch_bounds__(kTile == 16 ? 128 : 256, 2) void gdn_wy_scan_v4_ker
                 if (out_void != nullptr) *reinterpret_cast<uint2*>(sp_flat + hi_off[k]) = make_uint2(0u, 0u);
             }
         }
-        sm.m.s_rhs_t[vcol0][swiz64(vcol0, r_lo)] = __float2half(rhs0_0);
-        sm.m.s_rhs_t[vcol1][swiz64(vcol1, r_lo)] = __float2half(rhs0_1);
-        sm.m.s_rhs_t[vcol0][swiz64(vcol0, r_hi)] = __float2half(rhs0_2);
-        sm.m.s_rhs_t[vcol1][swiz64(vcol1, r_hi)] = __float2half(rhs0_3);
-        sm.m.s_rhs_t[vcol2][swiz64(vcol2, r_lo)] = __float2half(rhs1_0);
-        sm.m.s_rhs_t[vcol3][swiz64(vcol3, r_lo)] = __float2half(rhs1_1);
-        sm.m.s_rhs_t[vcol2][swiz64(vcol2, r_hi)] = __float2half(rhs1_2);
-        sm.m.s_rhs_t[vcol3][swiz64(vcol3, r_hi)] = __float2half(rhs1_3);
+        sm.m.s_rhs_t[vcol0][swiz64(vcol0, r_lo)] = f32_to_half_sat(rhs0_0);
+        sm.m.s_rhs_t[vcol1][swiz64(vcol1, r_lo)] = f32_to_half_sat(rhs0_1);
+        sm.m.s_rhs_t[vcol0][swiz64(vcol0, r_hi)] = f32_to_half_sat(rhs0_2);
+        sm.m.s_rhs_t[vcol1][swiz64(vcol1, r_hi)] = f32_to_half_sat(rhs0_3);
+        sm.m.s_rhs_t[vcol2][swiz64(vcol2, r_lo)] = f32_to_half_sat(rhs1_0);
+        sm.m.s_rhs_t[vcol3][swiz64(vcol3, r_lo)] = f32_to_half_sat(rhs1_1);
+        sm.m.s_rhs_t[vcol2][swiz64(vcol2, r_hi)] = f32_to_half_sat(rhs1_2);
+        sm.m.s_rhs_t[vcol3][swiz64(vcol3, r_hi)] = f32_to_half_sat(rhs1_3);
         __syncthreads();  // Barrier #3: s_t, s_p, s_rhs_t ready!
 
         // Phase C: D = T @ RHS (lower-tri skip!) -> stage D^T & Ds^T into u_s.dt!
@@ -1210,23 +1209,23 @@ __global__ __launch_bounds__(kTile == 16 ? 128 : 256, 2) void gdn_wy_scan_v4_ker
         const float egl_lo = rec->exp_Glast_m_G[r_lo];
         const float egl_hi = rec->exp_Glast_m_G[r_hi];
         if (out_void != nullptr) {
-            sm.m.u_s.dt.d_t[vcol0][swiz64(vcol0, r_lo)] = __float2half(d0[0]);
-            sm.m.u_s.dt.d_t[vcol1][swiz64(vcol1, r_lo)] = __float2half(d0[1]);
-            sm.m.u_s.dt.d_t[vcol0][swiz64(vcol0, r_hi)] = __float2half(d0[2]);
-            sm.m.u_s.dt.d_t[vcol1][swiz64(vcol1, r_hi)] = __float2half(d0[3]);
-            sm.m.u_s.dt.d_t[vcol2][swiz64(vcol2, r_lo)] = __float2half(d1[0]);
-            sm.m.u_s.dt.d_t[vcol3][swiz64(vcol3, r_lo)] = __float2half(d1[1]);
-            sm.m.u_s.dt.d_t[vcol2][swiz64(vcol2, r_hi)] = __float2half(d1[2]);
-            sm.m.u_s.dt.d_t[vcol3][swiz64(vcol3, r_hi)] = __float2half(d1[3]);
+            sm.m.u_s.dt.d_t[vcol0][swiz64(vcol0, r_lo)] = f32_to_half_sat(d0[0]);
+            sm.m.u_s.dt.d_t[vcol1][swiz64(vcol1, r_lo)] = f32_to_half_sat(d0[1]);
+            sm.m.u_s.dt.d_t[vcol0][swiz64(vcol0, r_hi)] = f32_to_half_sat(d0[2]);
+            sm.m.u_s.dt.d_t[vcol1][swiz64(vcol1, r_hi)] = f32_to_half_sat(d0[3]);
+            sm.m.u_s.dt.d_t[vcol2][swiz64(vcol2, r_lo)] = f32_to_half_sat(d1[0]);
+            sm.m.u_s.dt.d_t[vcol3][swiz64(vcol3, r_lo)] = f32_to_half_sat(d1[1]);
+            sm.m.u_s.dt.d_t[vcol2][swiz64(vcol2, r_hi)] = f32_to_half_sat(d1[2]);
+            sm.m.u_s.dt.d_t[vcol3][swiz64(vcol3, r_hi)] = f32_to_half_sat(d1[3]);
         }
-        sm.m.u_s.dt.ds_t[vcol0][swiz64(vcol0, r_lo)] = __float2half(d0[0] * egl_lo);
-        sm.m.u_s.dt.ds_t[vcol1][swiz64(vcol1, r_lo)] = __float2half(d0[1] * egl_lo);
-        sm.m.u_s.dt.ds_t[vcol0][swiz64(vcol0, r_hi)] = __float2half(d0[2] * egl_hi);
-        sm.m.u_s.dt.ds_t[vcol1][swiz64(vcol1, r_hi)] = __float2half(d0[3] * egl_hi);
-        sm.m.u_s.dt.ds_t[vcol2][swiz64(vcol2, r_lo)] = __float2half(d1[0] * egl_lo);
-        sm.m.u_s.dt.ds_t[vcol3][swiz64(vcol3, r_lo)] = __float2half(d1[1] * egl_lo);
-        sm.m.u_s.dt.ds_t[vcol2][swiz64(vcol2, r_hi)] = __float2half(d1[2] * egl_hi);
-        sm.m.u_s.dt.ds_t[vcol3][swiz64(vcol3, r_hi)] = __float2half(d1[3] * egl_hi);
+        sm.m.u_s.dt.ds_t[vcol0][swiz64(vcol0, r_lo)] = f32_to_half_sat(d0[0] * egl_lo);
+        sm.m.u_s.dt.ds_t[vcol1][swiz64(vcol1, r_lo)] = f32_to_half_sat(d0[1] * egl_lo);
+        sm.m.u_s.dt.ds_t[vcol0][swiz64(vcol0, r_hi)] = f32_to_half_sat(d0[2] * egl_hi);
+        sm.m.u_s.dt.ds_t[vcol1][swiz64(vcol1, r_hi)] = f32_to_half_sat(d0[3] * egl_hi);
+        sm.m.u_s.dt.ds_t[vcol2][swiz64(vcol2, r_lo)] = f32_to_half_sat(d1[0] * egl_lo);
+        sm.m.u_s.dt.ds_t[vcol3][swiz64(vcol3, r_lo)] = f32_to_half_sat(d1[1] * egl_lo);
+        sm.m.u_s.dt.ds_t[vcol2][swiz64(vcol2, r_hi)] = f32_to_half_sat(d1[2] * egl_hi);
+        sm.m.u_s.dt.ds_t[vcol3][swiz64(vcol3, r_hi)] = f32_to_half_sat(d1[3] * egl_hi);
         __syncthreads();  // Barrier #4: d_t & ds_t ready!
 
         // Phase D: Output O = kQScale * (QS0 + P @ D) (lower-tri skip!) -> write FP16 or FP32 out!
@@ -1248,8 +1247,8 @@ __global__ __launch_bounds__(kTile == 16 ? 128 : 256, 2) void gdn_wy_scan_v4_ker
                 const float y2 = qs1[0] * kQScale, y3 = qs1[1] * kQScale;
                 if constexpr (kF16Out) {
                     auto* dst = static_cast<uint16_t*>(out_void) + o_lo;
-                    *reinterpret_cast<uint32_t*>(dst + vcol0) = pack_f32x2_f16x2_u32(y0, y1);
-                    *reinterpret_cast<uint32_t*>(dst + vcol2) = pack_f32x2_f16x2_u32(y2, y3);
+                    *reinterpret_cast<uint32_t*>(dst + vcol0) = pack_f32x2_f16x2_sat_u32(y0, y1);
+                    *reinterpret_cast<uint32_t*>(dst + vcol2) = pack_f32x2_f16x2_sat_u32(y2, y3);
                 } else {
                     auto* dst = static_cast<float*>(out_void) + o_lo;
                     *reinterpret_cast<float2*>(dst + vcol0) = make_float2(y0, y1);
@@ -1262,8 +1261,8 @@ __global__ __launch_bounds__(kTile == 16 ? 128 : 256, 2) void gdn_wy_scan_v4_ker
                 const float y2 = qs1[2] * kQScale, y3 = qs1[3] * kQScale;
                 if constexpr (kF16Out) {
                     auto* dst = static_cast<uint16_t*>(out_void) + o_hi;
-                    *reinterpret_cast<uint32_t*>(dst + vcol0) = pack_f32x2_f16x2_u32(y0, y1);
-                    *reinterpret_cast<uint32_t*>(dst + vcol2) = pack_f32x2_f16x2_u32(y2, y3);
+                    *reinterpret_cast<uint32_t*>(dst + vcol0) = pack_f32x2_f16x2_sat_u32(y0, y1);
+                    *reinterpret_cast<uint32_t*>(dst + vcol2) = pack_f32x2_f16x2_sat_u32(y2, y3);
                 } else {
                     auto* dst = static_cast<float*>(out_void) + o_hi;
                     *reinterpret_cast<float2*>(dst + vcol0) = make_float2(y0, y1);
@@ -1304,9 +1303,9 @@ __global__ __launch_bounds__(kTile == 16 ? 128 : 256, 2) void gdn_wy_scan_v4_ker
             for (int kt = 0; kt < 4; ++kt) {
                 const int kc = wk * 32 + kt * 8 + t4 * 2;
                 *reinterpret_cast<uint32_t*>(&sm.m.u_s.s_s[v_lo_s][swiz128(v_lo_s, kc)]) =
-                    pack_f32x2_f16x2_u32(S[kt][0], S[kt][1]);
+                    pack_f32x2_f16x2_sat_u32(S[kt][0], S[kt][1]);
                 *reinterpret_cast<uint32_t*>(&sm.m.u_s.s_s[v_hi_s][swiz128(v_hi_s, kc)]) =
-                    pack_f32x2_f16x2_u32(S[kt][2], S[kt][3]);
+                    pack_f32x2_f16x2_sat_u32(S[kt][2], S[kt][3]);
             }
             __syncthreads();
 #pragma unroll

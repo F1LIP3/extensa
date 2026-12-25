@@ -189,3 +189,12 @@ void test_v08_b3_b7_vram_cache_parity();
 void test_blackwell_graph_d3_d5_parity();
 void test_prefill_qsa_gdn_v4();
 #endif
+
+namespace extensa::tests {
+void test_pillar1_l2_and_bitmask_cpu();
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+void test_pillar1_l2_persist_gpu();
+void test_pillar1_packed_bitmask_gpu();
+void test_pillar1_sm120_gdn_pdl_safety_gpu();
+#endif
+}  // namespace extensa::tests

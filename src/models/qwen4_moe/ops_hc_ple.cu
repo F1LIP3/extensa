@@ -254,13 +254,16 @@ __global__ void gr_pre_gated_mix_kernel(const float* __restrict__ xn,
                                         uint32_t hc) {
     const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t b = blockIdx.y;
-    if (d >= hidden) return;
     pdl_wait();
+    if (d >= hidden) return;
+    const float* xn_coh = ::extensa::ops::detail::pdl_coherent(xn);
+    const float* gate_coh = ::extensa::ops::detail::pdl_coherent(gate);
     const size_t b_hc = static_cast<size_t>(b) * hc * hidden;
     float acc = 0.0f;
     for (uint32_t c = 0; c < hc; ++c) {
         const size_t idx = b_hc + static_cast<size_t>(c) * hidden + d;
-        acc += xn[idx] * sigmoidf(gate[idx]);
+        acc += ::extensa::ops::detail::ld_coherent_f32(xn_coh + idx) *
+               sigmoidf(::extensa::ops::detail::ld_coherent_f32(gate_coh + idx));
     }
     mixed[static_cast<size_t>(b) * hidden + d] = acc / static_cast<float>(hc);
     pdl_trigger();
@@ -1214,12 +1217,15 @@ __global__ void ple_dilated_conv_residual_gated_window_kernel(float* __restrict_
                                                               uint32_t branch_split) {
     const uint32_t hc_dim = hidden * hc;
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    // PDL-v2 (W5A P7): norm/gate_scalars come from ple_norm_gate_conv_norm, val from the
+    // projection grid; hist/conv_w are persistent/static. Wait before early return and before reads.
+    ::extensa::pdl_wait();
     if (c >= hc_dim) return;
     const uint32_t stream_c = c / hidden;
     const uint32_t d = c - stream_c * hidden;
-    // PDL-v2 (W5A P7): norm/gate_scalars come from ple_norm_gate_conv_norm, val from the
-    // projection grid; hist/conv_w are persistent/static. Wait before any of these reads.
-    ::extensa::pdl_wait();
+    const float* norm_coh = ::extensa::ops::detail::pdl_coherent(norm);
+    const float* val_coh = ::extensa::ops::detail::pdl_coherent(val);
+    const float* gs_coh = ::extensa::ops::detail::pdl_coherent(gate_scalars);
     float* h = hist + static_cast<size_t>(c) * 9u;
     float r0 = h[0], r1 = h[1], r2 = h[2], r3 = h[3], r4 = h[4], r5 = h[5], r6 = h[6], r7 = h[7], r8 = h[8];
     float f0_0 = 0.0f, f0_1 = 0.0f, f0_2 = 0.0f, f0_3 = 0.0f, f0_4 = 0.0f, f0_5 = 0.0f, f0_6 = 0.0f, f0_7 = 0.0f, f0_8 = 0.0f;
@@ -1237,11 +1243,11 @@ __global__ void ple_dilated_conv_residual_gated_window_kernel(float* __restrict_
             }
         }
         const size_t idx = static_cast<size_t>(t) * hc_dim + c;
-        const float cur = norm[idx];
+        const float cur = ::extensa::ops::detail::ld_coherent_f32(norm_coh + idx);
         const float sum = r0 * w0 + r3 * w1 + r6 * w2 + cur * w3;
         const float act = sum * sigmoidf(sum);
-        const float g = gate_scalars[static_cast<size_t>(t) * hc + stream_c];
-        const float gated_v = val[static_cast<size_t>(t) * hidden + d] * g;
+        const float g = ::extensa::ops::detail::ld_coherent_f32(gs_coh + static_cast<size_t>(t) * hc + stream_c);
+        const float gated_v = ::extensa::ops::detail::ld_coherent_f32(val_coh + static_cast<size_t>(t) * hidden + d) * g;
         R[idx] += gated_v + act;
         r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7; r7 = r8; r8 = cur;
         if constexpr (HasBranch) {
@@ -2170,6 +2176,81 @@ __global__ void apply_repetition_penalty_batch_kernel(float* __restrict__ logits
         x = (x > 0.0f) ? __fdiv_rn(x, rp) : __fmul_rn(x, rp);
     }
     *slot = x;
+}
+
+// Fused GPU grammar / tool_choice packed bitmask application (FP32 and BF16 logits).
+// Grid: (ceil(ceil(vocab_size / 4) / 256), batch), Block: 256.
+// Each thread processes 4 contiguous logits (`v0 = tid4 * 4`), so all 4 bits always lie inside a single
+// `uint32_t` bitmask word (`v0 >> 5`), and a 32-thread warp accesses 128 contiguous logits (100% coalesced).
+// Fast paths: nibble == 0xF skips load+store (0 DRAM traffic for allowed quads, bit-exact preservation);
+//             nibble == 0x0 skips load and stores -INFINITY directly.
+template <bool IsBf16>
+__global__ void apply_packed_bitmask_kernel(void* __restrict__ logits_void,
+                                            const uint32_t* __restrict__ bitmask,
+                                            uint32_t vocab_size,
+                                            uint32_t mask_row_stride_words) {
+    ::extensa::pdl_wait();
+    const uint32_t row = blockIdx.y;
+    const uint32_t v0 = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+    if (v0 >= vocab_size) {
+        return;
+    }
+
+    const uint32_t* mask_row =
+        ::extensa::ops::detail::pdl_coherent(bitmask) + static_cast<size_t>(row) * mask_row_stride_words;
+    const uint32_t word = ::extensa::ops::detail::ld_coherent_u32(mask_row + (v0 >> 5));
+    const uint32_t nibble = (word >> (v0 & 31u)) & 0xFu;
+
+    if (nibble != 0xFu) {
+        if constexpr (!IsBf16) {
+            float* row_ptr = static_cast<float*>(logits_void) + static_cast<size_t>(row) * vocab_size;
+            constexpr uint32_t kNegInfF32Bits = 0xFF800000u;
+            const float neg_inf = __uint_as_float(kNegInfF32Bits);
+            if (v0 + 3u < vocab_size && (reinterpret_cast<uintptr_t>(row_ptr + v0) & 15u) == 0u) {
+                if (nibble == 0x0u) {
+                    *reinterpret_cast<float4*>(row_ptr + v0) = make_float4(neg_inf, neg_inf, neg_inf, neg_inf);
+                } else {
+                    float4 vals = *reinterpret_cast<const float4*>(row_ptr + v0);
+                    if ((nibble & 1u) == 0u) vals.x = neg_inf;
+                    if ((nibble & 2u) == 0u) vals.y = neg_inf;
+                    if ((nibble & 4u) == 0u) vals.z = neg_inf;
+                    if ((nibble & 8u) == 0u) vals.w = neg_inf;
+                    *reinterpret_cast<float4*>(row_ptr + v0) = vals;
+                }
+            } else {
+                for (uint32_t k = 0u; k < 4u && (v0 + k) < vocab_size; ++k) {
+                    if (((nibble >> k) & 1u) == 0u) {
+                        row_ptr[v0 + k] = neg_inf;
+                    }
+                }
+            }
+        } else {
+            uint16_t* row_ptr = static_cast<uint16_t*>(logits_void) + static_cast<size_t>(row) * vocab_size;
+            constexpr uint16_t kNegInfBf16Bits = 0xFF80u;
+            constexpr uint32_t kNegInfBf16Pair = 0xFF80FF80u;
+            if (v0 + 3u < vocab_size && (reinterpret_cast<uintptr_t>(row_ptr + v0) & 7u) == 0u) {
+                if (nibble == 0x0u) {
+                    *reinterpret_cast<uint2*>(row_ptr + v0) = make_uint2(kNegInfBf16Pair, kNegInfBf16Pair);
+                } else {
+                    uint2 vals = *reinterpret_cast<const uint2*>(row_ptr + v0);
+                    uint32_t lo = vals.x;
+                    uint32_t hi = vals.y;
+                    if ((nibble & 1u) == 0u) lo = (lo & 0xFFFF0000u) | static_cast<uint32_t>(kNegInfBf16Bits);
+                    if ((nibble & 2u) == 0u) lo = (lo & 0x0000FFFFu) | (static_cast<uint32_t>(kNegInfBf16Bits) << 16);
+                    if ((nibble & 4u) == 0u) hi = (hi & 0xFFFF0000u) | static_cast<uint32_t>(kNegInfBf16Bits);
+                    if ((nibble & 8u) == 0u) hi = (hi & 0x0000FFFFu) | (static_cast<uint32_t>(kNegInfBf16Bits) << 16);
+                    *reinterpret_cast<uint2*>(row_ptr + v0) = make_uint2(lo, hi);
+                }
+            } else {
+                for (uint32_t k = 0u; k < 4u && (v0 + k) < vocab_size; ++k) {
+                    if (((nibble >> k) & 1u) == 0u) {
+                        row_ptr[v0 + k] = kNegInfBf16Bits;
+                    }
+                }
+            }
+        }
+    }
+    ::extensa::pdl_trigger();
 }
 
 __global__ void test_philox_u01_kernel(uint64_t seed,
@@ -4311,6 +4392,48 @@ bool apply_repetition_penalty_batch(float* logits_dev,
     apply_repetition_penalty_batch_kernel<<<dim3((n_pen + 127u) / 128u, batch), 128u, 0, cs>>>(
         logits_dev, vocab, pen_ids_dev, pen_counts_dev, n_pen, draft_ids_dev, n_draft, repetition_penalty);
     return check_launch("apply_repetition_penalty_batch", err);
+}
+
+bool apply_packed_bitmask_f32(float* logits_dev,
+                              const uint32_t* bitmask_dev,
+                              uint32_t batch,
+                              uint32_t vocab_size,
+                              void* stream,
+                              std::string& err,
+                              bool broadcast_mask) {
+    if (batch == 0u || vocab_size == 0u) return true;
+    if (logits_dev == nullptr || bitmask_dev == nullptr) {
+        err = "apply_packed_bitmask_f32: null logits_dev or bitmask_dev";
+        return false;
+    }
+    const uint32_t n_quads = (vocab_size + 3u) >> 2;
+    const uint32_t grid_x = (n_quads + 255u) >> 8;
+    const uint32_t words = (vocab_size + 31u) >> 5;
+    const uint32_t stride_words = broadcast_mask ? 0u : words;
+    return ::extensa::pdl_launch("apply_packed_bitmask_f32", err, apply_packed_bitmask_kernel<false>,
+                                 dim3(grid_x, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                                 static_cast<void*>(logits_dev), bitmask_dev, vocab_size, stride_words);
+}
+
+bool apply_packed_bitmask_bf16(uint16_t* logits_bf16_dev,
+                               const uint32_t* bitmask_dev,
+                               uint32_t batch,
+                               uint32_t vocab_size,
+                               void* stream,
+                               std::string& err,
+                               bool broadcast_mask) {
+    if (batch == 0u || vocab_size == 0u) return true;
+    if (logits_bf16_dev == nullptr || bitmask_dev == nullptr) {
+        err = "apply_packed_bitmask_bf16: null logits_bf16_dev or bitmask_dev";
+        return false;
+    }
+    const uint32_t n_quads = (vocab_size + 3u) >> 2;
+    const uint32_t grid_x = (n_quads + 255u) >> 8;
+    const uint32_t words = (vocab_size + 31u) >> 5;
+    const uint32_t stride_words = broadcast_mask ? 0u : words;
+    return ::extensa::pdl_launch("apply_packed_bitmask_bf16", err, apply_packed_bitmask_kernel<true>,
+                                 dim3(grid_x, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                                 static_cast<void*>(logits_bf16_dev), bitmask_dev, vocab_size, stride_words);
 }
 
 bool verify_accept_stochastic_batch_ex(const int32_t* tk_ids_dev,

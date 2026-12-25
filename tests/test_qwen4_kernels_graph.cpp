@@ -9,6 +9,7 @@
 #include "test_w5_router.hpp"
 #include "test_w5_spec_fold.hpp"
 #include "test_w5_tail_ple.hpp"
+#include "test_pillar1_l2_grammar_sm120.hpp"
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/spec_tree.hpp"
 #include <limits>
