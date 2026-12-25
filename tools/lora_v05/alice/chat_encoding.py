@@ -88,6 +88,73 @@ def encode_trajectory(tok: Any, messages: list[dict[str, Any]], tools: list[dict
     return ids, labels
 
 
+def merge_teacher_context(messages: list[dict[str, Any]], reference_fix: str) -> list[dict[str, Any]]:
+    """Merge verified reference material into the first user turn (never creates consecutive user turns)."""
+    out = copy.deepcopy(messages)
+    header = "\n\nVerified reference fix for teacher context:\n" + reference_fix
+    for message in out:
+        if message.get("role") == "user":
+            content = message.get("content")
+            if isinstance(content, list):
+                message["content"] = list(content) + [{"type": "text", "text": header.lstrip("\n")}]
+            else:
+                base_text = "" if content is None else str(content)
+                message["content"] = (base_text + header) if base_text else header.lstrip("\n")
+            return out
+    raise ValueError("OPSD task messages must contain a user turn")
+
+
+def right_align_masked_positions(
+    student_labels: list[int],
+    teacher_labels: list[int],
+) -> tuple[list[int], list[int]]:
+    """Right-align supervised next-token positions so student_pos and teacher_pos match 1:1."""
+    s_pos = [i for i, label in enumerate(student_labels[1:]) if label != -100]
+    t_pos = [i for i, label in enumerate(teacher_labels[1:]) if label != -100]
+    common = min(len(s_pos), len(t_pos))
+    if common <= 0:
+        return [], []
+    s_aligned = s_pos[-common:]
+    t_aligned = t_pos[-common:]
+    if [student_labels[i + 1] for i in s_aligned] != [teacher_labels[i + 1] for i in t_aligned]:
+        return [], []
+    return s_aligned, t_aligned
+
+
+def encode_aligned_opsd_pair(
+    tok: Any,
+    student_messages: list[dict[str, Any]],
+    teacher_messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    effort: str,
+    max_len: int = 16384,
+) -> tuple[list[int], list[int], list[int], list[int]] | None:
+    """Encode a student/teacher OPSD pair with aligned supervised positions, or return None to pre-filter."""
+    s_ids, s_labels = encode_trajectory(tok, student_messages, tools, effort, max_len=0)
+    t_ids, t_labels = encode_trajectory(tok, teacher_messages, tools, effort, max_len=0)
+
+    s_full, t_full = right_align_masked_positions(s_labels, t_labels)
+    if not s_full or len(s_full) != len(t_full):
+        return None
+
+    if max_len > 0 and (len(s_ids) > max_len or len(t_ids) > max_len):
+        s_first = next((i for i, label in enumerate(s_labels) if label != -100), -1)
+        t_first = next((i for i, label in enumerate(t_labels) if label != -100), -1)
+        if s_first < 0 or t_first < 0:
+            return None
+        # Keep the entire teacher prompt + reference fix intact; pre-filter if it alone exceeds max_len.
+        keep_suffix = min(len(s_ids) - s_first, len(t_ids) - t_first, max_len - s_first, max_len - t_first)
+        if keep_suffix <= 1:
+            return None
+        s_ids, s_labels = s_ids[: s_first + keep_suffix], s_labels[: s_first + keep_suffix]
+        t_ids, t_labels = t_ids[: t_first + keep_suffix], t_labels[: t_first + keep_suffix]
+
+    s_pos, t_pos = right_align_masked_positions(s_labels, t_labels)
+    if not s_pos or len(s_pos) != len(t_pos):
+        return None
+    return s_ids, t_ids, s_pos, t_pos
+
+
 def prompt_lengths(tok: Any, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, effort: str) -> list[int]:
     """Token count of the request prompt before each assistant turn (what the server tokenized)."""
     msgs = clean_messages(messages)

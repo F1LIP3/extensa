@@ -3,13 +3,14 @@
 
 Compute acknowledgment:
   Designed for Leiden University ALICE HPC (2x NVIDIA A100 80GB, ~160 GiB host RAM,
-  CPU-offloaded Layer-2 PLE table, manual Slurm submission only — zero polling).
+  CPU-offloaded Layer-1 PLE N-gram table, manual Slurm submission only — zero polling).
 
 Architecture & objective:
   - Strictly 40 full-attention LoRA pairs (self_attn.{q,k,v,o}_proj on layers
     {3,7,11,15,19,23,27,31,35,39}, r=32, alpha=64, ~6.88M params, ~13.1 MiB BF16).
     ZERO GDN (linear_attn) and ZERO shared_expert/MLP modules.
-  - BF16 weights + CPU-PLE offload + gradient checkpointing (~45 GiB/A100).
+  - BF16 weights + explicit CPU-PLE offload (~33 GiB/GPU) + gradient checkpointing.
+  - Manual-VJP chunked lm_head projection (chunk=128, vocab=248320; ~0.60 GiB logit peak).
   - Unmasked native Qwen4 <think>...</think> tokens (mask only prompt/user/tool = -100).
   - Length-normalized EntroPO-DPO + RPO + exact full-vocab forward-KL anchor:
       L = -log sigmoid(beta_dpo * Delta_len)
@@ -17,9 +18,10 @@ Architecture & objective:
           + beta_kl * KL(pi_base || pi_theta)
           - lambda_h * H(pi_theta)
     with KL* = 0.006 nats/tok and hard early-stop ceiling <= 0.010.
-  - Exact two-pass chain-rule backward: computes scalar margin Delta_len under
-    no_grad first, then backpropagates y_w and y_l one sequence at a time so
-    peak VRAM equals a single sequence (~45 GiB/A100).
+  - Exact two-pass chain-rule backward with Pass-1 cached reference hidden states:
+    computes scalar margin Delta_len and caches ref hidden states under no_grad in
+    Pass 1, then backpropagates y_w and y_l one sequence at a time in Pass 2a/2b
+    with zero redundant reference forward passes.
 
 Supports --dry-run / --validate-only without PyTorch or a GPU.
 """
@@ -30,6 +32,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import signal
 import sys
 import time
@@ -40,6 +43,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import sanitize_adapter  # noqa: E402
 from chat_encoding import encode_trajectory, load_tokenizer  # noqa: E402
 from common import (  # noqa: E402
     BASE_MODEL_ID,
@@ -51,10 +55,23 @@ from common import (  # noqa: E402
     TARGET_MODULES_REGEX,
     BetaController,
     assert_attention_only_40_pairs,
-    validate_lora_export,
     build_peft_config_dict,
     compute_equal_effort_weights,
     expected_target_module_names,
+    validate_lora_export,
+)
+from distillation import (  # noqa: E402
+    DEFAULT_CHUNK_TOKENS,
+    DEFAULT_LORA_SEED,
+    DEFAULT_MAX_SEQ_LEN,
+    QWEN4_VOCAB_SIZE,
+    build_cpu_ple_device_map,
+    chunked_dpo_hidden_backward_torch,
+    chunked_dpo_hidden_stats_torch,
+    forward_hidden_states,
+    order_training_groups,
+    seed_lora_init,
+    warmup_cosine_lr_multiplier,
 )
 
 
@@ -142,13 +159,18 @@ def build_training_plan(args: argparse.Namespace) -> dict[str, Any]:
         "target_modules_regex": TARGET_MODULES_REGEX,
         "unmasked_native_think": True,
         "two_pass_chain_rule_backward": True,
+        "cached_pass1_ref_hidden": True,
         "cpu_ple_offload": True,
+        "manual_vjp_chunked_backward": True,
+        "vocab_size": QWEN4_VOCAB_SIZE,
         "gradient_checkpointing": True,
-        "estimated_vram_gib_per_a100": 45.0,
+        "estimated_vram_gib_per_a100": 44.4,
         "beta_dpo": args.beta_dpo,
         "alpha_rpo": args.alpha_rpo,
         "lambda_h": args.lambda_h,
         "lr": args.lr,
+        "lr_schedule": "10pct_linear_warmup_cosine_min_0.1",
+        "seed": int(getattr(args, "seed", DEFAULT_LORA_SEED)),
         "target_kl": args.target_kl,
         "kl_ceiling": args.kl_ceiling,
         "global_batch": args.global_batch,
@@ -162,9 +184,17 @@ def build_training_plan(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def _save_atomic_checkpoint(model: Any, optimizer: Any, beta_ctrl: BetaController, step: int, out_dir: Path) -> Path:
+def _save_atomic_checkpoint(
+    model: Any,
+    optimizer: Any,
+    beta_ctrl: BetaController,
+    step: int,
+    out_dir: Path,
+) -> Path:
     ckpt_dir = out_dir / f"ckpt-{step:05d}"
     tmp_dir = out_dir / f".ckpt-{step:05d}.tmp"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
     tmp_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(tmp_dir))
     # Force clean canonical model ID with no local paths
@@ -173,27 +203,29 @@ def _save_atomic_checkpoint(model: Any, optimizer: Any, beta_ctrl: BetaControlle
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["base_model_name_or_path"] = BASE_MODEL_ID
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    scan = sanitize_adapter.scan_path(tmp_dir, fix=True, check_lora_spec=True)
+    if not scan["passed"]:
+        raise RuntimeError(f"DPO checkpoint failed sanitize_adapter check: {scan}")
     validate_lora_export(tmp_dir)
     (tmp_dir / "trainer_state.json").write_text(
         json.dumps({"step": step, "beta_ctrl": beta_ctrl.state_dict()}, indent=2) + "\n",
         encoding="utf-8",
     )
     import torch
+
     torch.save(optimizer.state_dict(), tmp_dir / "optimizer.pt")
     if ckpt_dir.exists():
-        import shutil
         shutil.rmtree(ckpt_dir)
     tmp_dir.rename(ckpt_dir)
     return ckpt_dir
 
 
 def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
-    """Execute BF16 + CPU-PLE two-pass EntroPO-DPO+RPO training on 2x80GB A100."""
+    """Execute BF16 + CPU-PLE two-pass manual-VJP EntroPO-DPO+RPO training on 2x80GB A100."""
     try:
         import torch
-        import torch.nn.functional as F
         from peft import LoraConfig, PeftModel, get_peft_model
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from transformers import AutoModelForCausalLM
     except ImportError as exc:
         print(f"ERROR: GPU training requires torch, transformers, and peft ({exc})", file=sys.stderr)
         print("Use --dry-run / --validate-only on machines without the ALICE conda env.", file=sys.stderr)
@@ -211,15 +243,16 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
     model_path = args.model_dir or os.environ.get("MODEL_DIR", BASE_MODEL_ID)
     # tokenizer-compat + its chat template, loaded explicitly (same rendering as extensa serve).
     tokenizer = load_tokenizer(model_path)
-    model = AutoModelForCausalLM.from_pretrained(
+    device_map = build_cpu_ple_device_map(model_path)
+    base = AutoModelForCausalLM.from_pretrained(
         model_path,
         torch_dtype=torch.bfloat16,
-        device_map="balanced",
-        max_memory={0: "72GiB", 1: "72GiB", "cpu": "140GiB"},
+        device_map=device_map,
         low_cpu_mem_usage=True,
     )
-    model.config.use_cache = False
-    model.gradient_checkpointing_enable()
+    base.config.use_cache = False
+    base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    base.enable_input_require_grads()
 
     lora_cfg = LoraConfig(
         r=LORA_R,
@@ -230,77 +263,80 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
         use_rslora=False,
         target_modules=TARGET_MODULES_REGEX,
     )
+    seed_lora_init(args.seed)
     if args.init_adapter:
         validate_lora_export(args.init_adapter)
-        model = PeftModel.from_pretrained(model, str(args.init_adapter), is_trainable=True)
+        model = PeftModel.from_pretrained(base, str(args.init_adapter), is_trainable=True)
     else:
-        model = get_peft_model(model, lora_cfg)
+        model = get_peft_model(base, lora_cfg)
     model.train()
     trainable_names = [n for n, p in model.named_parameters() if p.requires_grad]
     assert_attention_only_40_pairs(trainable_names)
 
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    total_steps = plan["total_optimizer_steps"]
     optimizer = torch.optim.AdamW(
-        [p for p in model.parameters() if p.requires_grad],
+        trainable_params,
         lr=args.lr,
         betas=(0.9, 0.95),
         weight_decay=0.01,
     )
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lr_lambda=lambda s: warmup_cosine_lr_multiplier(s, total_steps, warmup_frac=0.10, min_lr_ratio=0.10),
+    )
     beta_ctrl = BetaController(target_kl=args.target_kl, beta_init=args.beta_kl_init)
-    pairs = _load_pairs(args.data, limit=args.max_pairs)
+    pairs = order_training_groups(_load_pairs(args.data, limit=args.max_pairs), seed=args.seed)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = args.out_dir / "metrics.jsonl"
 
-    def _encode_pair_side(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, effort: str) -> tuple[torch.Tensor, torch.Tensor]:
-        """Template-rendered ids with labels from the {% generation %} assistant mask."""
+    core = model.get_base_model()
+    input_device = core.get_input_embeddings().weight.device
+    head = core.get_output_embeddings()
+
+    def _encode_pair_side(
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        effort: str,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Template-rendered ids, supervised positions (CPU), and aligned target ids (head device)."""
         ids, labels = encode_trajectory(tokenizer, messages, tools, effort, max_len=args.max_seq_len)
+        shift_labels = labels[1:]
+        pos_list = [i for i, lbl in enumerate(shift_labels) if lbl != -100]
+        tgt_list = [lbl for lbl in shift_labels if lbl != -100]
+        if not pos_list:
+            raise ValueError("no supervised tokens remain after truncation")
         return (
-            torch.tensor([ids], dtype=torch.long, device=model.device),
-            torch.tensor([labels], dtype=torch.long, device=model.device),
+            torch.tensor([ids], dtype=torch.long, device=input_device),
+            torch.tensor(pos_list, dtype=torch.long),
+            torch.tensor(tgt_list, dtype=torch.long, device=head.weight.device),
         )
 
-    def _chunked_stats(input_ids: torch.Tensor, labels: torch.Tensor, with_ref: bool = False):
-        """Compute token-sum logp, chunked full-vocab forward-KL vs base, and policy entropy."""
-        logits = model(input_ids=input_ids).logits[:, :-1, :]
-        # Under device_map="balanced" on 2xA100, embeddings live on cuda:0 while lm_head (logits)
-        # lives on cuda:1; align labels and reference logits explicitly to logits.device.
-        shift_labels = labels[:, 1:].to(logits.device)
-        mask = shift_labels != -100
-        valid_pos = mask[0].nonzero(as_tuple=False).squeeze(-1)
-        n_tok = int(valid_pos.numel())
-        if not n_tok:
-            raise ValueError("no supervised tokens remain after truncation")
-        if with_ref:
-            with torch.no_grad(), model.disable_adapter():
-                ref_logits = model(input_ids=input_ids).logits[:, :-1, :].to(logits.device)
-        logp_sum = logits.new_zeros((), dtype=torch.float32)
-        kl_sum = logits.new_zeros((), dtype=torch.float32)
-        ent_sum = logits.new_zeros((), dtype=torch.float32)
-        ref_logp_sum = 0.0
-        for s in range(0, int(valid_pos.numel()), args.kl_chunk):
-            idx = valid_pos[s: s + args.kl_chunk]
-            sl = logits[0, idx, :].float()
-            tgt = shift_labels[0, idx]
-            lsm = F.log_softmax(sl, dim=-1)
-            probs = lsm.exp()
-            logp_sum = logp_sum + lsm.gather(-1, tgt.unsqueeze(-1)).squeeze(-1).sum()
-            ent_sum = ent_sum - (probs * lsm).sum(dim=-1).sum()
-            if with_ref:
-                rl = ref_logits[0, idx, :].float()
-                rlsm = F.log_softmax(rl, dim=-1)
-                rprobs = rlsm.exp()
-                ref_logp_sum += float(rlsm.gather(-1, tgt.unsqueeze(-1)).squeeze(-1).sum().item())
-                kl_sum = kl_sum + (rprobs * (rlsm - lsm)).sum(dim=-1).sum()
-        return logp_sum, ref_logp_sum, kl_sum / n_tok, ent_sum / n_tok, n_tok
+    def _pass1_stats_and_ref_hidden(
+        input_ids: torch.Tensor,
+        valid_pos: torch.Tensor,
+        target_ids: torch.Tensor,
+    ) -> tuple[float, float, float, float, torch.Tensor]:
+        """Pass 1 (no_grad): compute policy/ref stats AND cache detached ref hidden states."""
+        with torch.no_grad():
+            pol_h = forward_hidden_states(core, input_ids)
+            pol_sel = pol_h.index_select(0, valid_pos.to(pol_h.device)).to(head.weight.device)
+            with model.disable_adapter():
+                ref_h = forward_hidden_states(core, input_ids)
+                ref_sel = ref_h.index_select(0, valid_pos.to(ref_h.device)).to(head.weight.device).detach()
+            lp_c, lp_r, kl_mean, ent_mean = chunked_dpo_hidden_stats_torch(
+                pol_sel, ref_sel, head, target_ids, chunk_tokens=args.kl_chunk,
+            )
+            del pol_h, pol_sel, ref_h
+        return lp_c, lp_r, kl_mean, ent_mean, ref_sel
 
     pair_weights = compute_equal_effort_weights([str(p["effort"]) for p in pairs], max_weight=3.0)
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
 
     global_step = 0
     accum = 0
     weight_accum = 0.0
     kl_accum = 0.0
     loss_accum = 0.0
-    total_steps = plan["total_optimizer_steps"]
     optimizer.zero_grad(set_to_none=True)
     t_start = time.monotonic()
 
@@ -316,6 +352,8 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
                     p.grad.mul_(renorm)
         torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
         optimizer.step()
+        current_lr = float(optimizer.param_groups[0]["lr"])
+        scheduler.step()
         optimizer.zero_grad(set_to_none=True)
         global_step += 1
         denom = max(1e-9, weight_accum)
@@ -329,6 +367,7 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
             "loss": round(mean_loss, 6),
             "kl": round(mean_kl, 6),
             "beta_kl": round(new_beta, 4),
+            "lr": round(current_lr, 10),
             "elapsed_s": round(time.monotonic() - t_start, 2),
         }
         with metrics_path.open("a", encoding="utf-8") as mf:
@@ -346,45 +385,64 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
         return False
 
     last_epoch = 0
-    print(f"[entropo-dpo] starting {total_steps} steps ({EXPECTED_PAIR_COUNT} attn pairs, r={LORA_R}, alpha={LORA_ALPHA})", flush=True)
+    print(
+        f"[entropo-dpo] starting {total_steps} steps ({EXPECTED_PAIR_COUNT} attn pairs, "
+        f"r={LORA_R}, alpha={LORA_ALPHA}, global_batch={args.global_batch})",
+        flush=True,
+    )
     for epoch in range(math.ceil(args.epochs)):
         last_epoch = epoch
         for pair, w_eff in zip(pairs, pair_weights):
             if global_step >= total_steps or stop_flag["requested"]:
                 break
-            ids_w, lbl_w = _encode_pair_side(pair["chosen"], pair.get("tools"), str(pair["effort"]))
-            ids_l, lbl_l = _encode_pair_side(pair["rejected"], pair.get("tools"), str(pair["effort"]))
+            ids_w, pos_w, tgt_w = _encode_pair_side(pair["chosen"], pair.get("tools"), str(pair["effort"]))
+            ids_l, pos_l, tgt_l = _encode_pair_side(pair["rejected"], pair.get("tools"), str(pair["effort"]))
+            nw = int(tgt_w.numel())
+            nl = int(tgt_l.numel())
 
-            # Pass 1 (no_grad): exact scalar margin + base reference log-probs
-            with torch.no_grad():
-                lp_w_c, lp_w_r, kl_w_ng, ent_w_ng, nw = _chunked_stats(ids_w, lbl_w, with_ref=True)
-                lp_l_c, lp_l_r, kl_l_ng, ent_l_ng, nl = _chunked_stats(ids_l, lbl_l, with_ref=True)
-                kl_pair = 0.5 * float(kl_w_ng.item() + kl_l_ng.item())
-                ent_pair = 0.5 * float(ent_w_ng.item() + ent_l_ng.item())
-                scalars = entropo_dpo_scalars(
-                    float(lp_w_c.item()), lp_w_r, nw,
-                    float(lp_l_c.item()), lp_l_r, nl,
-                    args.beta_dpo, args.alpha_rpo, kl_pair, beta_ctrl.beta, ent_pair, args.lambda_h,
-                )
+            # Pass 1 (no_grad): exact scalar margin + cache ref hidden states for Pass 2a/2b.
+            lp_w_c, lp_w_r, kl_w_ng, ent_w_ng, cached_ref_w = _pass1_stats_and_ref_hidden(ids_w, pos_w, tgt_w)
+            lp_l_c, lp_l_r, kl_l_ng, ent_l_ng, cached_ref_l = _pass1_stats_and_ref_hidden(ids_l, pos_l, tgt_l)
+            kl_pair = 0.5 * (kl_w_ng + kl_l_ng)
+            ent_pair = 0.5 * (ent_w_ng + ent_l_ng)
+            scalars = entropo_dpo_scalars(
+                lp_w_c, lp_w_r, nw,
+                lp_l_c, lp_l_r, nl,
+                args.beta_dpo, args.alpha_rpo, kl_pair, beta_ctrl.beta, ent_pair, args.lambda_h,
+            )
 
             scale = w_eff / max(1, args.global_batch)
-            # Pass 2a: chosen sequence backward
-            lp_w, _, kl_w, ent_w, nw = _chunked_stats(ids_w, lbl_w, with_ref=True)
-            surr_w = (
-                scalars["coef_w_logp"] * (lp_w / nw)
-                + 0.5 * beta_ctrl.beta * kl_w
-                - 0.5 * args.lambda_h * ent_w
-            ) * scale
-            surr_w.backward()
+            # Pass 2a: chosen sequence manual-VJP backward reusing cached_ref_w (zero ref forward).
+            pol_w_h = forward_hidden_states(core, ids_w)
+            pol_w_sel = pol_w_h.index_select(0, pos_w.to(pol_w_h.device)).to(head.weight.device)
+            chunked_dpo_hidden_backward_torch(
+                policy_hidden=pol_w_sel,
+                cached_ref_hidden=cached_ref_w,
+                lm_head=head,
+                target_ids=tgt_w,
+                coef_logp=scalars["coef_w_logp"],
+                beta_kl=0.5 * beta_ctrl.beta,
+                lambda_h=0.5 * args.lambda_h,
+                loss_scale=scale,
+                chunk_tokens=args.kl_chunk,
+            )
+            del pol_w_h, pol_w_sel, cached_ref_w
 
-            # Pass 2b: rejected sequence backward
-            lp_l, _, kl_l, ent_l, nl = _chunked_stats(ids_l, lbl_l, with_ref=True)
-            surr_l = (
-                scalars["coef_l_logp"] * (lp_l / nl)
-                + 0.5 * beta_ctrl.beta * kl_l
-                - 0.5 * args.lambda_h * ent_l
-            ) * scale
-            surr_l.backward()
+            # Pass 2b: rejected sequence manual-VJP backward reusing cached_ref_l (zero ref forward).
+            pol_l_h = forward_hidden_states(core, ids_l)
+            pol_l_sel = pol_l_h.index_select(0, pos_l.to(pol_l_h.device)).to(head.weight.device)
+            chunked_dpo_hidden_backward_torch(
+                policy_hidden=pol_l_sel,
+                cached_ref_hidden=cached_ref_l,
+                lm_head=head,
+                target_ids=tgt_l,
+                coef_logp=scalars["coef_l_logp"],
+                beta_kl=0.5 * beta_ctrl.beta,
+                lambda_h=0.5 * args.lambda_h,
+                loss_scale=scale,
+                chunk_tokens=args.kl_chunk,
+            )
+            del pol_l_h, pol_l_sel, cached_ref_l
 
             accum += 1
             weight_accum += w_eff
@@ -403,7 +461,7 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
         stop_flag["requested"] = _flush_step(last_epoch)
 
     final_dir = _save_atomic_checkpoint(model, optimizer, beta_ctrl, global_step, args.out_dir)
-    print(f"[entropo-dpo] saved final checkpoint to {final_dir}", flush=True)
+    print(f"[entropo-dpo] saved final sanitized checkpoint to {final_dir}", flush=True)
     return 1 if args.fail_on_stop and stop_flag["requested"] else 0
 
 
@@ -416,19 +474,22 @@ def main() -> int:
     ap.add_argument("--alpha-rpo", type=float, default=0.25)
     ap.add_argument("--lambda-h", type=float, default=0.01)
     ap.add_argument("--lr", type=float, default=1.5e-5)
+    ap.add_argument("--seed", type=int, default=DEFAULT_LORA_SEED)
     ap.add_argument("--target-kl", type=float, default=TARGET_KL)
     ap.add_argument("--kl-ceiling", type=float, default=KL_CEILING)
     ap.add_argument("--beta-kl-init", type=float, default=0.15)
     ap.add_argument("--global-batch", type=int, default=16)
     ap.add_argument("--epochs", type=float, default=1.5)
-    ap.add_argument("--max-seq-len", type=int, default=28672)
-    ap.add_argument("--kl-chunk", type=int, default=512)
+    ap.add_argument("--max-seq-len", type=int, default=DEFAULT_MAX_SEQ_LEN)
+    ap.add_argument("--kl-chunk", type=int, default=DEFAULT_CHUNK_TOKENS)
     ap.add_argument("--save-every", type=int, default=20)
     ap.add_argument("--max-pairs", type=int, default=0)
     ap.add_argument("--dry-run", "--validate-only", dest="dry_run", action="store_true")
     ap.add_argument("--init-adapter", type=Path, help="Train this adapter with the original base as KL reference")
     ap.add_argument("--fail-on-stop", action="store_true", help="Block dependent jobs on interruption or early stop")
     args = ap.parse_args()
+    if args.kl_chunk <= 0:
+        ap.error("kl_chunk must be positive")
 
     plan = build_training_plan(args)
     if args.dry_run:
