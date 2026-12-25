@@ -1909,7 +1909,19 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
                 const std::string cur_tok =
                     env->get("ANTHROPIC_AUTH_TOKEN") ? env->get("ANTHROPIC_AUTH_TOKEN")->as_string_or("") : "";
                 const bool token_ok = opts.api_key_explicit ? (cur_tok == opts.api_key) : !cur_tok.empty();
-                ok = url_ok && model_ok && token_ok;
+                const bool attribution_ok =
+                    env->get("CLAUDE_CODE_ATTRIBUTION_HEADER") &&
+                    env->get("CLAUDE_CODE_ATTRIBUTION_HEADER")->as_string_or("") == "0";
+                const bool traffic_ok =
+                    env->get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC") &&
+                    env->get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")->as_string_or("") == "1";
+                const bool haiku_ok =
+                    env->get("ANTHROPIC_DEFAULT_HAIKU_MODEL") &&
+                    env->get("ANTHROPIC_DEFAULT_HAIKU_MODEL")->as_string_or("") == opts.model_id;
+                const bool small_fast_ok =
+                    env->get("ANTHROPIC_SMALL_FAST_MODEL") &&
+                    env->get("ANTHROPIC_SMALL_FAST_MODEL")->as_string_or("") == opts.model_id;
+                ok = url_ok && model_ok && token_ok && attribution_ok && traffic_ok && haiku_ok && small_fast_ok;
             }
         } else if (opts.agent == "opencode") {
             if (const auto* provs = root.get("provider"); provs && provs->is_object()) {
@@ -2034,9 +2046,25 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
                         preserved += "ANTHROPIC_MODEL";
                     }
                 }
+                for (const auto& [key, expected] : {
+                         std::pair<std::string_view, std::string_view>{"CLAUDE_CODE_ATTRIBUTION_HEADER", "0"},
+                         {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"},
+                         {"ANTHROPIC_DEFAULT_HAIKU_MODEL", opts.model_id},
+                         {"ANTHROPIC_SMALL_FAST_MODEL", opts.model_id}}) {
+                    const auto it = env.find(key);
+                    if (it == env.end()) continue;
+                    const std::string value = it->second.as_string_or("");
+                    if (opts.force || value == expected) {
+                        env.erase(it);
+                        removed = true;
+                    } else if (!value.empty()) {
+                        if (!preserved.empty()) preserved += ", ";
+                        preserved += key;
+                    }
+                }
                 if (!preserved.empty()) {
                     extra_note = " (WARNING: preserved non-matching " + preserved +
-                                 "; pass --api-key/--model or --force to remove them too)";
+                                 "; pass --force to remove them too)";
                 }
             }
         } else if (opts.agent == "opencode") {
@@ -2249,6 +2277,20 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
                         return res;
                     }
                 }
+                for (const auto& [key, expected] : {
+                         std::pair<std::string_view, std::string_view>{"CLAUDE_CODE_ATTRIBUTION_HEADER", "0"},
+                         {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"},
+                         {"ANTHROPIC_DEFAULT_HAIKU_MODEL", opts.model_id},
+                         {"ANTHROPIC_SMALL_FAST_MODEL", opts.model_id}}) {
+                    if (const auto* value = env->get(key)) {
+                        const std::string cur = value->as_string_or("");
+                        if (!cur.empty() && cur != expected) {
+                            res.error = std::string(key) + " is already set to a different value in " +
+                                        res.target_path + " (pass --force to overwrite)";
+                            return res;
+                        }
+                    }
+                }
             }
         } else if (opts.agent == "opencode") {
             if (const auto* provs = root.get("provider"); provs && provs->is_object()) {
@@ -2332,10 +2374,18 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
         env["ANTHROPIC_BASE_URL"] = make_str(anth_url);
         env["ANTHROPIC_AUTH_TOKEN"] = make_str(opts.api_key);
         env["ANTHROPIC_MODEL"] = make_str(opts.model_id);
+        env["CLAUDE_CODE_ATTRIBUTION_HEADER"] = make_str("0");
+        env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = make_str("1");
+        env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = make_str(opts.model_id);
+        env["ANTHROPIC_SMALL_FAST_MODEL"] = make_str(opts.model_id);
         json::Object eprev;
         eprev["ANTHROPIC_BASE_URL"] = make_str(anth_url);
         eprev["ANTHROPIC_AUTH_TOKEN"] = make_str(redact_key_for_preview(opts.api_key));
         eprev["ANTHROPIC_MODEL"] = make_str(opts.model_id);
+        eprev["CLAUDE_CODE_ATTRIBUTION_HEADER"] = make_str("0");
+        eprev["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = make_str("1");
+        eprev["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = make_str(opts.model_id);
+        eprev["ANTHROPIC_SMALL_FAST_MODEL"] = make_str(opts.model_id);
         json::Object top;
         top["env"] = make_obj(std::move(eprev));
         preview_snippet = make_obj(std::move(top));
@@ -2623,6 +2673,7 @@ int run_setup_cli(int argc, char** argv) {
                         a.id.c_str(), a.display_name.c_str(),
                         a.protocol.c_str(), a.default_rel_path.c_str());
         }
+        std::puts("Preview changes with: extensa setup <agent> --dry-run");
         return 0;
     }
 

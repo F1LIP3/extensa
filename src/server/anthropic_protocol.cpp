@@ -51,6 +51,26 @@ bool fail(std::string& err_type, std::string& err_msg, std::string_view msg,
     return false;
 }
 
+void strip_anthropic_billing_header(std::string& system_text) {
+    constexpr std::string_view kPrefix = "x-anthropic-billing-header:";
+    if (!system_text.starts_with(kPrefix)) return;
+    const size_t line_end = system_text.find_first_of("\r\n");
+    if (line_end == std::string::npos) {
+        system_text.clear();
+        return;
+    }
+    size_t content_start = line_end + 1u;
+    if (system_text[line_end] == '\r' && content_start < system_text.size() &&
+        system_text[content_start] == '\n') {
+        ++content_start;
+    }
+    while (content_start < system_text.size() &&
+           (system_text[content_start] == '\r' || system_text[content_start] == '\n')) {
+        ++content_start;
+    }
+    system_text.erase(0, content_start);
+}
+
 bool find_raw_member(std::string_view obj_raw, std::string_view key, std::string& out_val) {
     std::vector<std::pair<std::string, std::string>> members;
     if (!raw_object_members(obj_raw, members)) return false;
@@ -354,6 +374,7 @@ bool parse_anthropic_messages_request(std::string_view body,
         } else {
             return fail(err_type, err_msg, "system must be a string or an array of text blocks");
         }
+        strip_anthropic_billing_header(sys_text);
         if (!sys_text.empty()) {
             tokenizer::ChatMessage sm;
             sm.role = "system";

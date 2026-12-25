@@ -345,13 +345,7 @@ static uint64_t pin_mem_available(uint64_t& max_pin_bytes) {
 }
 
 size_t PinnedArena::slabs_to_keep_after_failure(const std::vector<RegisteredSlab>& slabs) {
-    constexpr uint64_t kPostFailurePinReserveBytes = 256ull << 20;
-    uint64_t remaining = kPostFailurePinReserveBytes;
-    size_t keep = slabs.size();
-    while (keep > 0 && remaining > 0) {
-        remaining -= std::min(remaining, slabs[--keep].bytes);
-    }
-    return keep;
+    return slabs.empty() ? 0u : 1u;
 }
 
 bool PinnedArena::unwind_failed_pin(std::string& err) {
@@ -982,29 +976,6 @@ bool PinnedArena::finalize_thp_pin(bool gpu_mapped,
     }
 
     bool already_faulted = already_populated;
-    if (plan.target_pin_bytes >= capacity_) {
-        if (!already_faulted) {
-            fault_thp_range(host_base_, capacity_);
-            already_faulted = true;
-        }
-        const unsigned int rflags = gpu_mapped ? cudaHostRegisterMapped : cudaHostRegisterDefault;
-        if (cudaHostRegister(host_base_, capacity_, rflags) == cudaSuccess) {
-            registered_slabs_.push_back(RegisteredSlab{0, capacity_});
-            slab_bytes_ = capacity_;
-            pinned_bytes_ = capacity_;
-            pinned_ = true;
-            registered_ = true;
-            if (gpu_mapped) {
-                void* dp = nullptr;
-                if (cudaHostGetDevicePointer(&dp, host_base_, 0) == cudaSuccess) {
-                    dev_base_ = static_cast<uint8_t*>(dp);
-                }
-            }
-            return true;
-        }
-        (void) cudaGetLastError();
-    }
-
     registered_slabs_.reserve(plan.num_slabs + 8u);
     bool uniform_slabs = true;
     uint64_t off = 0;
@@ -1012,13 +983,38 @@ bool PinnedArena::finalize_thp_pin(bool gpu_mapped,
     constexpr uint64_t kFallbackSlab = 64ull << 20;
     while (off < plan.target_pin_bytes) {
         const uint64_t len = std::min(cur_slab, plan.target_pin_bytes - off);
+        const uint64_t live_avail = query_host_mem_available();
+        const uint64_t extra_reserve =
+            (len > UINT64_MAX - cur_slab) ? UINT64_MAX : len + cur_slab;
+        const uint64_t min_live_avail =
+            (eff_headroom > UINT64_MAX - extra_reserve) ? UINT64_MAX : eff_headroom + extra_reserve;
+        if (live_avail < min_live_avail) {
+            const size_t keep = slabs_to_keep_after_failure(registered_slabs_);
+            while (registered_slabs_.size() > keep) {
+                const auto& slab = registered_slabs_.back();
+                if (!check_cuda(cudaHostUnregister(host_base_ + slab.offset),
+                                "cudaHostUnregister(live RAM reserve)", err)) {
+                    return false;
+                }
+                pinned_bytes_ = slab.offset;
+                registered_slabs_.pop_back();
+            }
+            break;
+        }
         if (!already_faulted) {
             fault_thp_range(host_base_ + off, len);
         }
-        if (cudaHostRegister(host_base_ + off, len, cudaHostRegisterDefault) == cudaSuccess) {
+        const unsigned int rflags = gpu_mapped ? cudaHostRegisterMapped : cudaHostRegisterDefault;
+        if (cudaHostRegister(host_base_ + off, len, rflags) == cudaSuccess) {
             registered_slabs_.push_back(RegisteredSlab{off, len});
             off += len;
             pinned_bytes_ = off;
+            if (gpu_mapped && dev_base_ == nullptr) {
+                void* dp = nullptr;
+                if (cudaHostGetDevicePointer(&dp, host_base_, 0) == cudaSuccess) {
+                    dev_base_ = static_cast<uint8_t*>(dp);
+                }
+            }
         } else {
             (void) cudaGetLastError();
             if (cur_slab > kFallbackSlab) {
@@ -1034,6 +1030,8 @@ bool PinnedArena::finalize_thp_pin(bool gpu_mapped,
         slab_bytes_ = uniform_slabs ? plan.slab_bytes : 0ull;
         registered_ = true;
         pinned_ = (pinned_bytes_ >= capacity_);
+    } else {
+        dev_base_ = nullptr;
     }
     return true;
 }

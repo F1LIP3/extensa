@@ -57,6 +57,7 @@ struct AnthropicRequest {
 
 // Parses and validates an Anthropic POST /v1/messages (or /v1/messages/count_tokens when require_max_tokens=false)
 // JSON request body into Qwen4 chat messages, tool schemas, tool choice, thinking/effort config, and sampling parameters.
+// A leading x-anthropic-billing-header system block is removed to keep dynamic billing metadata out of the prompt.
 // Returns false with `err_type` (e.g. "invalid_request_error") and `err_msg` on validation error.
 bool parse_anthropic_messages_request(std::string_view body,
                                       const AnthropicDefaults& defaults,

@@ -17,9 +17,27 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <numeric>
+#include <unordered_set>
 
 namespace extensa::models::qwen4_moe {
+namespace {
+
+std::mutex g_no_ram_admission_log_mutex;
+std::unordered_set<const Qwen4Engine*> g_no_ram_admission_logged;
+
+bool mark_no_ram_admission_logged(const Qwen4Engine* engine) {
+    std::lock_guard<std::mutex> lock(g_no_ram_admission_log_mutex);
+    return g_no_ram_admission_logged.insert(engine).second;
+}
+
+void reset_no_ram_admission_log(const Qwen4Engine* engine) {
+    std::lock_guard<std::mutex> lock(g_no_ram_admission_log_mutex);
+    g_no_ram_admission_logged.erase(engine);
+}
+
+}  // namespace
 
 bool prefix_logit_cache_enabled() {
     if (const char* env = std::getenv("EXTENSA_PREFIX_LOGIT_CACHE"); env && env[0] != '\0') {
@@ -244,6 +262,7 @@ bool PrefixLogitCache::load_from_disk(const std::string& dir,
 bool Qwen4Engine::configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts,
                                               uint64_t model_fingerprint,
                                               std::string& err) {
+    reset_no_ram_admission_log(this);
     disk_cache_.close();
     disk_cache_dir_.clear();
     disk_cache_fingerprint_ = 0ull;
@@ -425,7 +444,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
         (hmem.total_bytes == 0 || hmem.available_bytes + hmem.swap_free_bytes >= new_bytes + (512ull << 20));
     auto stream_live = [&]() -> bool {
         if (skip_disk_save) return true;
-        if (role != RadixPrefixCache::Role::Optional)
+        if (role != RadixPrefixCache::Role::Optional && mark_no_ram_admission_logged(this))
             std::fprintf(stderr, "[extensa] prefix-cache: no RAM admission for checkpoint at %d\n", pos_);
         // Phase 13A + v3: Stream large checkpoints (> 1.5 GiB RAM cap, e.g. 256K-1M!) directly from live
         // kv_pages_ to NVMe DiskPrefixCache using 1 reusable page buffer (0 RAM doubling!).

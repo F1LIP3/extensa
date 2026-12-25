@@ -32,6 +32,8 @@
 
 #include <cstring>
 
+void test_pin_unwind_reserve_cpu();
+
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 static void test_lora_partial_cpu() {
     namespace fs = std::filesystem;
@@ -278,6 +280,17 @@ static void test_agent_setup() {
         auto parsed = extensa::json::parse_file(cfg.string());
         EXTENSA_ASSERT(parsed.ok && parsed.value.is_object());
         EXTENSA_ASSERT(parsed.value.get("keep_me") != nullptr && parsed.value.get("keep_me")->as_i64() == 123);
+        if (std::string_view(ag) == "claude-code") {
+            const auto* env = parsed.value.get("env");
+            const auto* attribution = env ? env->get("CLAUDE_CODE_ATTRIBUTION_HEADER") : nullptr;
+            const auto* traffic = env ? env->get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC") : nullptr;
+            const auto* haiku = env ? env->get("ANTHROPIC_DEFAULT_HAIKU_MODEL") : nullptr;
+            const auto* small_fast = env ? env->get("ANTHROPIC_SMALL_FAST_MODEL") : nullptr;
+            EXTENSA_ASSERT(attribution && attribution->as_string_or("") == "0");
+            EXTENSA_ASSERT(traffic && traffic->as_string_or("") == "1");
+            EXTENSA_ASSERT(haiku && haiku->as_string_or("") == o.model_id);
+            EXTENSA_ASSERT(small_fast && small_fast->as_string_or("") == o.model_id);
+        }
         // Atomic write (fsync temp, rename, fsync dir) leaves no temp file and keeps 0600.
         for (const auto& de : fs::directory_iterator(tmp_dir)) {
             EXTENSA_ASSERT(de.path().filename().string().find(".extensa-tmp.") == std::string::npos);
@@ -298,6 +311,15 @@ static void test_agent_setup() {
         EXTENSA_ASSERT(r_un.ok);
         auto parsed2 = extensa::json::parse_file(cfg.string());
         EXTENSA_ASSERT(parsed2.ok && parsed2.value.get("keep_me") != nullptr);
+        if (std::string_view(ag) == "claude-code") {
+            const auto* env = parsed2.value.get("env");
+            EXTENSA_ASSERT(env && env->get("CLAUDE_CODE_ATTRIBUTION_HEADER") == nullptr);
+            if (env) {
+                EXTENSA_ASSERT(env->get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC") == nullptr);
+                EXTENSA_ASSERT(env->get("ANTHROPIC_DEFAULT_HAIKU_MODEL") == nullptr);
+                EXTENSA_ASSERT(env->get("ANTHROPIC_SMALL_FAST_MODEL") == nullptr);
+            }
+        }
         o.mode = Mode::Check;
         EXTENSA_ASSERT(!run_agent_setup(o).configured);
     }
@@ -377,6 +399,28 @@ static void test_agent_setup() {
         EXTENSA_ASSERT(p3.ok && p3.value.get("env")->get("ANTHROPIC_BASE_URL") == nullptr);
         EXTENSA_ASSERT(p3.value.get("env")->get("ANTHROPIC_MODEL")->as_string_or("") == "opus");
         EXTENSA_ASSERT(p3.value.get("env")->get("ANTHROPIC_AUTH_TOKEN")->as_string_or("") == "sk-ant-top-secret");
+
+        // Non-matching auxiliary values are protected on apply and preserved on uninstall.
+        {
+            std::ofstream out(cfg);
+            out << "{\"env\":{\"ANTHROPIC_BASE_URL\":\"http://127.0.0.1:8087\","
+                   "\"ANTHROPIC_MODEL\":\"qwen4-35b-a3b\",\"ANTHROPIC_AUTH_TOKEN\":\"local-extensa\","
+                   "\"CLAUDE_CODE_ATTRIBUTION_HEADER\":\"0\",\"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\":\"1\","
+                   "\"ANTHROPIC_DEFAULT_HAIKU_MODEL\":\"qwen4-35b-a3b\","
+                   "\"ANTHROPIC_SMALL_FAST_MODEL\":\"custom-small-model\"}}\n";
+        }
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(!run_agent_setup(o).configured);
+        o.mode = Mode::Apply;
+        const auto r4 = run_agent_setup(o);
+        EXTENSA_ASSERT(!r4.ok && r4.error.find("ANTHROPIC_SMALL_FAST_MODEL") != std::string::npos);
+        o.mode = Mode::Uninstall;
+        const auto r5 = run_agent_setup(o);
+        EXTENSA_ASSERT(r5.ok && r5.message.find("ANTHROPIC_SMALL_FAST_MODEL") != std::string::npos);
+        const auto p5 = extensa::json::parse_file(cfg.string());
+        EXTENSA_ASSERT(p5.ok);
+        EXTENSA_ASSERT(p5.value.get("env")->get("ANTHROPIC_SMALL_FAST_MODEL")->as_string_or("") ==
+                       "custom-small-model");
 
         // P2-7: Claude --check with explicit --api-key must verify the token value.
         {
@@ -1522,16 +1566,23 @@ static void test_cli_flag_parsing(const char* argv0) {
     expect(srv + "--sse-keepalive-ms", 2, "missing value for --sse-keepalive-ms", "unknown flag");
     expect(gen + "--sse-keepalive-ms 100", 2, "--sse-keepalive-ms is only valid for serve", nullptr);
     // --version / --help: version string and the warm-profile location line.
-    expect("--version", 0, "extensa 0.9.0", nullptr);
+    expect("--version", 0, "extensa 1.0.0", nullptr);
+    // The doctor command owns argument validation; malformed doctor options must not fall through to model parsing.
+    expect("doctor --bogus", 2, "Usage:", nullptr);
+    expect("doctor --json extra", 2, "Usage:", nullptr);
     expect("--help", 0, "extensa/warm-cache/<model>-<hash>.bin", nullptr);
     expect("--help", 0, "[--sse-keepalive-ms N]", nullptr);
     expect("--help", 0, "[--config-path PATH]", nullptr);
+    expect("--help", 0, "--lora-allow-unapplied", nullptr);
+    expect("--help", 0, "--expert-store-path PATH", nullptr);
+    expect("--help", 0, "--max-tokens 128", nullptr);
     // Unknown top-level command must exit 2 before attempting to open model_dir.
     expect("bogus-cmd /nonexistent-extensa-cli-test", 2, "unknown command", nullptr);
     // B4d & B4f: `extensa setup` usage errors and conflicting mode flags must exit 2 (STABILITY.md).
     expect("setup", 2, "Usage:", nullptr);
     expect("setup --help", 0, "Usage:", nullptr);
     expect("setup --list", 0, ".omp/agent/models.yml", nullptr);
+    expect("setup --list", 0, "Preview changes with:", nullptr);
     expect("setup bogus-agent", 2, "unknown agent", nullptr);
     expect("setup pi --unknown-flag", 2, "unknown option", nullptr);
     expect("setup pi --url", 2, "missing value", nullptr);
@@ -1659,6 +1710,12 @@ int main(int argc, char** argv) {
                 ++matched;
             }
         };
+        run_if("agent_setup", [] { test_agent_setup(); });
+        run_if("anthropic_protocol", [] { test_anthropic_protocol(); });
+        run_if("pin_unwind_reserve_cpu", [] { test_pin_unwind_reserve_cpu(); });
+#ifndef _WIN32
+        run_if("cli_flag_parsing", [&] { test_cli_flag_parsing(argv[0]); });
+#endif
         run_if("pillar1_l2_and_bitmask_cpu", [] { extensa::tests::test_pillar1_l2_and_bitmask_cpu(); });
         run_if("top3_json_schema_grammar", [] { test_top3_json_schema_grammar(); });
         run_if("tool_choice_runner", [] { test_tool_choice_runner(); });
@@ -1719,6 +1776,7 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
     test_cli_flag_parsing(argv[0]);
 #endif
+    test_pin_unwind_reserve_cpu();
     test_platform_compat_and_async_store();
     test_tool_calling();
     test_streaming_tool_call_parser();

@@ -2097,13 +2097,17 @@ bool Qwen4Weights::load(const std::string& model_dir,
 
             const uint32_t num_threads = std::min<uint32_t>(12, std::max<uint32_t>(1, std::thread::hardware_concurrency()));
             uint8_t* const exp_base = ram_experts ? pinned_experts.host_base() : nullptr;
-            // Pre-size dense_buf ONCE to the largest shard's dense span (<= 2 GiB, 2 MiB THP-aligned)
-            // so we never reallocate or re-fault pages between shards.
+            const HostMemInfo dense_host_mem = query_host_mem_info();
+            const bool tight_host_ram =
+                (dense_host_mem.total_bytes > 0 && dense_host_mem.total_bytes <= (32ull << 30)) ||
+                dense_host_mem.available_bytes < (16ull << 30);
+            const uint64_t dense_buf_limit = tight_host_ram ? (512ull << 20) : (2ull << 30);
+            // Pre-size dense_buf ONCE to the largest shard's dense span so shard reads never reallocate it.
             uint64_t max_dense_buf = 0;
             for (uint32_t s = 0; s < num_shards; ++s) {
                 uint64_t sb = 0;
                 for (const auto& dt : dense_by_shard[s]) sb += align_up(dt.info->nbytes, 64);
-                if (sb <= (2ull << 30) && sb > max_dense_buf) max_dense_buf = sb;
+                if (sb <= dense_buf_limit && sb > max_dense_buf) max_dense_buf = sb;
             }
             RawAlignedBuf dense_buf;
             if (max_dense_buf > 0) (void) dense_buf.ensure(max_dense_buf);
@@ -2127,7 +2131,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
                         dense_buf_offs[i] = total_db;
                         total_db += align_up(dtasks[i].info->nbytes, 64);
                     }
-                    if (total_db <= (2ull << 30) && dense_buf.ensure(total_db)) {
+                    if (total_db <= dense_buf_limit && dense_buf.ensure(total_db)) {
                         std::vector<CopySpan> dense_spans;
                         dense_spans.reserve(dtasks.size());
                         for (size_t i = 0; i < dtasks.size(); ++i) {
