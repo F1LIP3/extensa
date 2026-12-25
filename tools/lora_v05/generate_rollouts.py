@@ -1,0 +1,788 @@
+#!/usr/bin/env python3
+"""Electra RTX 5090 on-policy rollout generator for Extensa v05.
+
+Drives a local `extensa serve` OpenAI-compatible HTTP endpoint asynchronously
+(configurable concurrency, T=0.7, multi-turn tool loop, native `<think>`
+preservation), executes canonical sandbox actions inside isolated backends
+(Bubblewrap / Docker / strict subprocess fallback), performs post-hoc binary
+execution verification, scores grace-zone effort-scaled efficiency rewards, and
+emits:
+  - grpo_groups.jsonl  (filtered DAPO groups with std(R) >= 0.05)
+  - dpo_pairs.jsonl    (contrastive (y_w, y_l) pairs: 70% pass-vs-fail, 30% concise-vs-bloated)
+
+Use --dry-run or --self-test to exercise the full pipeline without a live server.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import random
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from schemas import (  # noqa: E402
+    build_messages,
+    convert_canonical_to_harness_call,
+    get_tool_schemas,
+    normalize_tool_call,
+)
+
+# Grace-zone length bounds per effort (track2-lora-v05.md section 2.4A).
+GRACE_BOUNDS: dict[str, tuple[int, int]] = {
+    "off": (800, 4000),
+    "low": (2000, 10000),
+    "high": (5000, 20000),
+    "xhigh": (10000, 40000),
+}
+
+LAMBDA_LEN = 0.20
+LAMBDA_TOOL = 0.15
+LAMBDA_SLOP = 0.05
+LAMBDA_FMT = 0.15
+N_MAX_CALLS = 24
+SLOP_WORD_LIMIT = 250
+DAPO_MIN_STD = 0.05
+DPO_CONCISE_MARGIN = 0.08
+
+
+def compute_grace_reward(
+    effort: str,
+    v_exec: int,
+    output_tokens: int,
+    num_tool_calls: int,
+    final_word_count: int,
+    bad_schema: bool = False,
+    no_final: bool = False,
+    loop_detected: bool = False,
+) -> float:
+    """Compute anti-hacking grace-zone efficiency reward R(x, y, e)."""
+    if effort not in GRACE_BOUNDS:
+        raise ValueError(f"unknown effort: {effort!r}")
+    if loop_detected:
+        v_exec = 0
+    l_free, l_cap = GRACE_BOUNDS[effort]
+    len_pen = min(1.0, max(0.0, (output_tokens - l_free) / float(l_cap - l_free)))
+    tool_bonus = max(0.0, 1.0 - (num_tool_calls / float(N_MAX_CALLS)))
+    slop_pen = 1.0 if final_word_count > SLOP_WORD_LIMIT else 0.0
+    fmt_pen = 1.0 if (bad_schema or no_final or loop_detected) else 0.0
+    score = float(v_exec) * (1.0 - LAMBDA_LEN * len_pen + LAMBDA_TOOL * tool_bonus - LAMBDA_SLOP * slop_pen)
+    score -= LAMBDA_FMT * fmt_pen
+    return round(score, 6)
+
+
+def detect_tool_loop(call_history: list[str]) -> bool:
+    """Detect 3x identical consecutive calls or A-B-A-B repeating cycles."""
+    n = len(call_history)
+    if n >= 3 and call_history[-1] == call_history[-2] == call_history[-3]:
+        return True
+    if n >= 4 and call_history[-1] == call_history[-3] and call_history[-2] == call_history[-4] and call_history[-1] != call_history[-2]:
+        return True
+    return False
+
+
+def _resolve_safe_path(workspace: Path, rel_path: str) -> Path:
+    root = workspace.resolve()
+    target = (root / rel_path).resolve()
+    if target != root and root not in target.parents:
+        raise ValueError(f"path escapes workspace: {rel_path!r}")
+    return target
+
+
+class SandboxUnavailableError(RuntimeError):
+    """Raised when the requested isolation backend cannot be provided (fail closed)."""
+
+
+class SandboxExecutor:
+    """Execute canonical actions inside an isolated workspace (bwrap / docker).
+
+    Fails closed: if the requested isolation is unavailable it raises instead of running
+    model-generated commands on the host. The unisolated ``subprocess`` backend is only
+    allowed with ``allow_host=True`` (explicit trusted fixtures, e.g. self-tests).
+    """
+
+    def __init__(
+        self,
+        workspace: Path,
+        backend: str = "auto",
+        timeout_s: int = 30,
+        docker_image: str = "",
+        allow_host: bool = False,
+    ):
+        self.workspace = workspace.resolve()
+        self.timeout_s = timeout_s
+        self.docker_image = docker_image
+        if backend == "auto":
+            if shutil.which("bwrap"):
+                backend = "bwrap"
+            elif docker_image and shutil.which("docker"):
+                backend = "docker"
+            else:
+                raise SandboxUnavailableError(
+                    "no isolation backend available (install bubblewrap, or pass --docker-image with docker)"
+                )
+        if backend == "bwrap" and not shutil.which("bwrap"):
+            raise SandboxUnavailableError("sandbox backend 'bwrap' requested but bwrap is not installed")
+        if backend == "docker":
+            if not docker_image:
+                raise SandboxUnavailableError("sandbox backend 'docker' requires a configured --docker-image")
+            if not shutil.which("docker"):
+                raise SandboxUnavailableError("sandbox backend 'docker' requested but docker is not installed")
+        if backend == "subprocess" and not allow_host:
+            raise SandboxUnavailableError(
+                "sandbox backend 'subprocess' runs on the host; pass --trusted-local-fixtures to allow it"
+            )
+        if backend not in ("bwrap", "docker", "subprocess"):
+            raise SandboxUnavailableError(f"unknown sandbox backend {backend!r}")
+        self.backend = backend
+
+    def _run_shell(self, command: str, timeout: int | None = None, workdir: str | None = None) -> tuple[int, str]:
+        eff_timeout = max(1, min(self.timeout_s, int(timeout))) if timeout else self.timeout_s
+        cwd = self.workspace if not workdir else _resolve_safe_path(self.workspace, workdir)
+        clean_env = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "HOME": "/tmp",
+            "LANG": "C.UTF-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        rel_cwd = cwd.relative_to(self.workspace).as_posix() if cwd != self.workspace else ""
+        inner_cwd = "/workspace" + (f"/{rel_cwd}" if rel_cwd else "")
+        if self.backend == "bwrap":
+            cmd = [
+                "bwrap",
+                "--ro-bind", "/usr", "/usr",
+                "--ro-bind", "/lib", "/lib",
+                "--ro-bind", "/bin", "/bin",
+                "--symlink", "usr/lib64", "/lib64",
+                "--proc", "/proc",
+                "--dev", "/dev",
+                "--tmpfs", "/tmp",
+                "--bind", str(self.workspace), "/workspace",
+                "--chdir", inner_cwd,
+                "--unshare-net",
+                "--die-with-parent",
+                "bash", "-lc", command,
+            ]
+        elif self.backend == "docker":
+            cmd = [
+                "docker", "run", "--rm", "--network=none",
+                "--memory=2g", "--cpus=2",
+                "-v", f"{self.workspace}:/workspace",
+                "-w", inner_cwd,
+                self.docker_image,
+                "bash", "-lc", command,
+            ]
+        else:
+            cmd = ["bash", "-lc", command]  # trusted fixtures only (allow_host=True)
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cwd),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=eff_timeout,
+            )
+            out = (proc.stdout or "") + (proc.stderr or "")
+            return proc.returncode, out[:16384]
+        except subprocess.TimeoutExpired:
+            return 124, f"[timeout after {eff_timeout}s]"
+
+    def execute(self, action: dict[str, Any]) -> tuple[int, str]:
+        op = action["op"]
+        try:
+            if op == "read":
+                path = _resolve_safe_path(self.workspace, action["path"])
+                if not path.is_file():
+                    return 1, f"error: file not found: {action['path']}"
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                offset = max(1, int(action.get("offset") or 1))
+                limit = int(action["limit"]) if action.get("limit") else len(lines)
+                slice_lines = lines[offset - 1: offset - 1 + max(0, limit)]
+                return 0, "\n".join(slice_lines)[:16384]
+            if op == "write":
+                path = _resolve_safe_path(self.workspace, action["path"])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(action["content"], encoding="utf-8")
+                return 0, f"wrote {len(action['content'])} bytes to {action['path']}"
+            if op == "edit":
+                path = _resolve_safe_path(self.workspace, action["path"])
+                if not path.is_file():
+                    return 1, f"error: file not found: {action['path']}"
+                text = path.read_text(encoding="utf-8")
+                replace_all = bool(action.get("replace_all", False))
+                for item in action["edits"]:
+                    old, new = item["old"], item["new"]
+                    if old not in text:
+                        return 1, f"error: target text not found in {action['path']}"
+                    text = text.replace(old, new) if replace_all else text.replace(old, new, 1)
+                path.write_text(text, encoding="utf-8")
+                return 0, f"edited {action['path']} ({len(action['edits'])} hunk(s))"
+            if op == "delete":
+                path = _resolve_safe_path(self.workspace, action["path"])
+                if path.is_file():
+                    path.unlink()
+                    return 0, f"deleted {action['path']}"
+                return 1, f"error: file not found: {action['path']}"
+            if op == "bash":
+                return self._run_shell(action["command"], action.get("timeout"), action.get("workdir"))
+            return 1, f"error: unsupported op {op!r}"
+        except (OSError, ValueError) as exc:
+            return 1, f"error: {exc}"
+
+
+def _chat_completion_sync(
+    base_url: str,
+    payload: dict[str, Any],
+    api_key: str,
+    timeout_s: int = 300,
+) -> dict[str, Any]:
+    url = base_url.rstrip("/") + "/v1/chat/completions"
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _extract_think_and_content(msg: dict[str, Any]) -> tuple[str, str]:
+    reasoning = str(msg.get("reasoning_content") or "")
+    content = str(msg.get("content") or "")
+    if not reasoning and "<think>" in content and "</think>" in content:
+        start = content.index("<think>") + len("<think>")
+        end = content.index("</think>")
+        reasoning = content[start:end].strip()
+        content = content[end + len("</think>"):].strip()
+    return reasoning, content
+
+
+def _make_dry_run_trajectory(task: dict[str, Any], sample_idx: int, rng: random.Random) -> dict[str, Any]:
+    """Synthesize a deterministic realistic trajectory for --dry-run / --self-test."""
+    harness = task["harness"]
+    effort = task["effort"]
+    l_free, l_cap = GRACE_BOUNDS[effort]
+    # Produce a guaranteed contrastive mix across samples so DAPO filtering retains groups.
+    passed = sample_idx in (0, 1, 2, 3) if task["max_turns"] > 1 else sample_idx % 2 == 0
+    bloated = passed and sample_idx in (2, 3)
+    loop_detected = (not passed) and sample_idx == 5 and harness != "plain"
+    bad_schema = (not passed) and sample_idx == 4 and harness != "plain" and (rng.random() < 0.25)
+
+    out_tokens = (
+        int(l_free * 0.65) + rng.randint(50, 200)
+        if passed and not bloated
+        else int(l_free + 0.75 * (l_cap - l_free))
+    )
+    n_calls = 0 if harness == "plain" else (3 if passed and not bloated else (8 if bloated else 10))
+    final_words = 45 if (passed and not bloated) else 310
+    think_text = (
+        ""
+        if effort == "off"
+        else f"Inspecting {task['task_id']} under effort={effort} ({harness}); plan minimal verified fix."
+    )
+    messages = build_messages(harness, task["prompt"], effort=effort)
+    tool_calls_log: list[dict[str, Any]] = []
+    if harness != "plain":
+        action = {"op": "bash", "command": "echo dry-run-check"}
+        call = convert_canonical_to_harness_call(harness, action)
+        check = normalize_tool_call(harness, call["name"], call["arguments"])
+        assert check["valid"] and not check["pi_leak"], check
+        tool_calls_log.append(call)
+        messages.append({
+            "role": "assistant",
+            "reasoning_content": think_text,
+            "content": f"<think>{think_text}</think>\nRunning check." if think_text else "Running check.",
+            "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": call["name"], "arguments": json.dumps(call["arguments"])}}],
+        })
+        messages.append({
+            "role": "tool",
+            "tool_call_id": "call_0",
+            "content": "dry-run-check\n",
+        })
+
+    final_content = (
+        ""
+        if bad_schema
+        else (f"<think>{think_text}</think>\nCompleted dry-run verification." if think_text else "Completed dry-run verification.")
+    )
+    messages.append({
+        "role": "assistant",
+        "reasoning_content": think_text,
+        "content": final_content,
+    })
+
+    reward = compute_grace_reward(
+        effort=effort,
+        v_exec=1 if passed else 0,
+        output_tokens=out_tokens,
+        num_tool_calls=n_calls,
+        final_word_count=final_words,
+        bad_schema=bad_schema,
+        no_final=not bool(final_content),
+        loop_detected=loop_detected,
+    )
+    return {
+        "task_id": task["task_id"],
+        "source": task["source"],
+        "harness": harness,
+        "effort": effort,
+        "sample_idx": sample_idx,
+        "v_exec": 1 if passed else 0,
+        "reward": reward,
+        "output_tokens": out_tokens,
+        "reasoning_tokens": 0 if effort == "off" else max(1, out_tokens // 3),
+        "num_tool_calls": n_calls,
+        "final_word_count": final_words,
+        "bad_schema": bad_schema,
+        "pi_leak": False,
+        "loop_detected": loop_detected,
+        "messages": messages,
+    }
+
+
+def hydrated_task_dir(task: dict[str, Any], hydrated_root: Path | None) -> Path | None:
+    if hydrated_root is None:
+        return None
+    d = hydrated_root / task["task_id"]
+    return d if d.is_dir() else None
+
+
+def resolve_verifier(task: dict[str, Any], hydrated_root: Path | None) -> str:
+    """Return the hidden verification command for a hydrated task, or '' when there is none."""
+    cmd = str(task.get("verify_cmd") or "").strip()
+    if cmd:
+        return cmd
+    d = hydrated_task_dir(task, hydrated_root)
+    if d is not None and (d / "verify.sh").is_file():
+        return "bash /verify/verify.sh"
+    return ""
+
+
+def check_live_tasks(tasks: list[dict[str, Any]], hydrated_root: Path | None) -> list[str]:
+    """Pre-flight for live mode: every task needs a hydrated workspace and a verifier."""
+    problems: list[str] = []
+    for task in tasks:
+        tid = task["task_id"]
+        d = hydrated_task_dir(task, hydrated_root)
+        if d is None or not (d / "workspace").is_dir():
+            problems.append(f"{tid}: no hydrated workspace (expected <hydrated-root>/{tid}/workspace)")
+            continue
+        if not resolve_verifier(task, hydrated_root):
+            problems.append(f"{tid}: no verifier (verify_cmd in manifest or <hydrated-root>/{tid}/verify.sh)")
+    return problems
+
+
+def _hydrate_workspace(task: dict[str, Any], hydrated_root: Path | None, workspace: Path) -> None:
+    d = hydrated_task_dir(task, hydrated_root)
+    if d is None:
+        raise FileNotFoundError(f"{task['task_id']}: task is not hydrated")
+    shutil.copytree(d / "workspace", workspace, dirs_exist_ok=True)
+    if (d / "verify.sh").is_file():
+        # Hidden verifier lives outside the agent-visible tree until verification time.
+        vdir = workspace.parent / "verify"
+        vdir.mkdir(exist_ok=True)
+        shutil.copy2(d / "verify.sh", vdir / "verify.sh")
+
+
+async def run_live_rollout(
+    task: dict[str, Any],
+    sample_idx: int,
+    base_url: str,
+    model: str,
+    api_key: str,
+    temperature: float,
+    top_p: float,
+    max_tokens: int,
+    sandbox_backend: str,
+    semaphore: asyncio.Semaphore,
+    hydrated_root: Path | None = None,
+    docker_image: str = "",
+    allow_host: bool = False,
+) -> dict[str, Any]:
+    """Run one multi-turn on-policy rollout against a live `extensa serve` instance."""
+    harness = task["harness"]
+    effort = task["effort"]
+    tools = get_tool_schemas(harness)
+    messages = build_messages(harness, task["prompt"], effort=effort)
+    call_sigs: list[str] = []
+    bad_schema = False
+    pi_leak = False
+    loop_detected = False
+    out_tokens = 0
+    reasoning_tokens = 0
+    final_content = ""
+    num_tool_calls = 0
+
+    verify_cmd = resolve_verifier(task, hydrated_root)
+    if not verify_cmd:
+        raise ValueError(f"{task['task_id']}: refusing live rollout without a verifier")
+    with tempfile.TemporaryDirectory(prefix="extensa_v05_") as td:
+        workspace = Path(td) / "workspace"
+        workspace.mkdir()
+        _hydrate_workspace(task, hydrated_root, workspace)
+        backend = sandbox_backend
+        if backend == "auto" and task.get("backend") == "docker" and (task.get("docker_image") or docker_image):
+            backend = "docker"
+        executor = SandboxExecutor(
+            workspace,
+            backend=backend,
+            timeout_s=int(task.get("verify_timeout_s", 30)),
+            docker_image=str(task.get("docker_image") or docker_image),
+            allow_host=allow_host,
+        )
+        async with semaphore:
+            for _turn in range(int(task.get("max_turns", 16))):
+                payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "temperature": temperature if effort != "off" else min(temperature, 0.7),
+                    "top_p": top_p,
+                    "max_tokens": max_tokens,
+                    "reasoning_effort": effort,
+                    "preserve_thinking": True,
+                }
+                if tools:
+                    payload["tools"] = tools
+                resp = await asyncio.to_thread(_chat_completion_sync, base_url, payload, api_key)
+                usage = resp.get("usage") or {}
+                out_tokens += int(usage.get("completion_tokens") or 0)
+                reasoning_tokens += int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+                choice = (resp.get("choices") or [{}])[0]
+                msg = choice.get("message") or {}
+                reasoning, content = _extract_think_and_content(msg)
+                tcalls = msg.get("tool_calls") or []
+                assistant_entry: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": f"<think>{reasoning}</think>\n{content}" if reasoning else content,
+                }
+                if reasoning:
+                    assistant_entry["reasoning_content"] = reasoning
+                if tcalls:
+                    assistant_entry["tool_calls"] = tcalls
+                messages.append(assistant_entry)
+
+                if not tcalls:
+                    final_content = content
+                    break
+
+                for tc in tcalls:
+                    num_tool_calls += 1
+                    fn = tc.get("function") or {}
+                    tname = str(fn.get("name") or "")
+                    raw_args = fn.get("arguments") or "{}"
+                    sig = f"{tname}:{raw_args}"
+                    call_sigs.append(sig)
+                    if detect_tool_loop(call_sigs):
+                        loop_detected = True
+                    norm = normalize_tool_call(harness, tname, raw_args)
+                    if norm["pi_leak"]:
+                        pi_leak = True
+                    if not norm["valid"]:
+                        bad_schema = True
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", f"call_{num_tool_calls}"),
+                            "content": f"schema error: {norm['error']}",
+                        })
+                        continue
+                    outputs = []
+                    for act in norm["actions"]:
+                        rc, out = await asyncio.to_thread(executor.execute, act)
+                        outputs.append(f"[exit={rc}]\n{out}")
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", f"call_{num_tool_calls}"),
+                        "content": "\n---\n".join(outputs)[:16384],
+                    })
+                if loop_detected:
+                    break
+
+        # Post-hoc verification (hidden test command). The verifier is mounted only now.
+        verified = False
+        if loop_detected:
+            v_exec = 0
+        else:
+            vsrc = workspace.parent / "verify"
+            if vsrc.is_dir():
+                shutil.copytree(vsrc, workspace / ".verify", dirs_exist_ok=True)
+                inner = f"{workspace}/.verify/" if executor.backend == "subprocess" else "/workspace/.verify/"
+                verify_cmd = verify_cmd.replace("/verify/", inner)
+            rc, _ = await asyncio.to_thread(executor.execute, {"op": "bash", "command": verify_cmd})
+            v_exec = 1 if rc == 0 else 0
+            verified = True
+
+    final_words = len(final_content.split())
+    reward = compute_grace_reward(
+        effort=effort,
+        v_exec=v_exec,
+        output_tokens=out_tokens,
+        num_tool_calls=num_tool_calls,
+        final_word_count=final_words,
+        bad_schema=(bad_schema or pi_leak),
+        no_final=not bool(final_content.strip()),
+        loop_detected=loop_detected,
+    )
+    return {
+        "task_id": task["task_id"],
+        "source": task["source"],
+        "harness": harness,
+        "effort": effort,
+        "sample_idx": sample_idx,
+        "v_exec": v_exec,
+        "verified": verified,
+        "sandbox": executor.backend,
+        "reward": reward,
+        "output_tokens": out_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "num_tool_calls": num_tool_calls,
+        "final_word_count": final_words,
+        "bad_schema": bad_schema,
+        "pi_leak": pi_leak,
+        "loop_detected": loop_detected,
+        "messages": messages,
+    }
+
+
+def build_training_records(
+    groups_raw: dict[str, list[dict[str, Any]]],
+    min_std: float = DAPO_MIN_STD,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Convert raw rollout groups into filtered GRPO groups and DPO preference pairs."""
+    grpo_groups: list[dict[str, Any]] = []
+    dpo_pairs: list[dict[str, Any]] = []
+
+    for tid, trajs in sorted(groups_raw.items()):
+        if len(trajs) < 2:
+            continue
+        rewards = [float(t["reward"]) for t in trajs]
+        std_r = statistics.pstdev(rewards)
+        if std_r < min_std:
+            continue
+        mean_r = sum(rewards) / len(rewards)
+        annotated = []
+        for t in trajs:
+            adv = max(-1.5, min(1.5, float(t["reward"]) - mean_r))
+            item = dict(t)
+            item["advantage"] = round(adv, 6)
+            annotated.append(item)
+
+        grpo_groups.append({
+            "task_id": tid,
+            "source": trajs[0]["source"],
+            "harness": trajs[0]["harness"],
+            "effort": trajs[0]["effort"],
+            "mean_reward": round(mean_r, 6),
+            "std_reward": round(std_r, 6),
+            "trajectories": annotated,
+        })
+
+        # DPO pairs: highest-reward passing rollout paired with up to 2 losers:
+        # prefer pass-vs-fail (70%) and concise-pass-vs-bloated-pass (30%, margin >= 0.08).
+        passes = sorted([t for t in trajs if t["v_exec"] == 1], key=lambda x: x["reward"], reverse=True)
+        fails = sorted([t for t in trajs if t["v_exec"] == 0], key=lambda x: x["reward"])
+        if not passes:
+            continue
+        winner = passes[0]
+        chosen_losers: list[tuple[str, dict[str, Any]]] = []
+        if fails:
+            chosen_losers.append(("pass_vs_fail", fails[0]))
+        bloated_passes = [p for p in passes[1:] if (winner["reward"] - p["reward"]) >= DPO_CONCISE_MARGIN]
+        if bloated_passes:
+            chosen_losers.append(("concise_vs_bloated", bloated_passes[-1]))
+        elif len(fails) > 1:
+            chosen_losers.append(("pass_vs_fail", fails[1]))
+
+        for pair_kind, loser in chosen_losers[:2]:
+            dpo_pairs.append({
+                "task_id": tid,
+                "source": winner["source"],
+                "harness": winner["harness"],
+                "effort": winner["effort"],
+                "pair_kind": pair_kind,
+                "reward_margin": round(float(winner["reward"]) - float(loser["reward"]), 6),
+                "chosen": winner["messages"],
+                "rejected": loser["messages"],
+                "chosen_reward": winner["reward"],
+                "rejected_reward": loser["reward"],
+                "chosen_tokens": winner["output_tokens"],
+                "rejected_tokens": loser["output_tokens"],
+            })
+
+    return grpo_groups, dpo_pairs
+
+
+def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+
+async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
+    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    tasks = manifest["tasks"]
+    if args.limit > 0:
+        tasks = tasks[: args.limit]
+
+    t0 = time.monotonic()
+    groups_raw: dict[str, list[dict[str, Any]]] = {}
+    if args.dry_run:
+        rng = random.Random(args.seed)
+        for task in tasks:
+            groups_raw[task["task_id"]] = [
+                _make_dry_run_trajectory(task, s, rng) for s in range(args.group_size)
+            ]
+    else:
+        hydrated_root = getattr(args, "hydrated_root", None)
+        problems = check_live_tasks(tasks, hydrated_root)
+        if problems:
+            head = "\n  ".join(problems[:10])
+            raise SystemExit(
+                f"live rollouts refused: {len(problems)}/{len(tasks)} task(s) are not runnable:\n  {head}"
+                + ("\n  ..." if len(problems) > 10 else "")
+            )
+        # Probe the isolation backend once before sending any request (fail closed).
+        with tempfile.TemporaryDirectory(prefix="extensa_v05_probe_") as probe:
+            SandboxExecutor(Path(probe), backend=args.sandbox, docker_image=getattr(args, "docker_image", ""),
+                            allow_host=getattr(args, "trusted_local_fixtures", False))
+        sem = asyncio.Semaphore(max(1, args.concurrency))
+        coros = []
+        meta = []
+        for task in tasks:
+            for s in range(args.group_size):
+                meta.append(task["task_id"])
+                coros.append(
+                    run_live_rollout(
+                        task=task,
+                        sample_idx=s,
+                        base_url=args.base_url,
+                        model=args.model,
+                        api_key=args.api_key,
+                        temperature=args.temperature,
+                        top_p=args.top_p,
+                        max_tokens=args.max_tokens,
+                        sandbox_backend=args.sandbox,
+                        semaphore=sem,
+                        hydrated_root=hydrated_root,
+                        docker_image=getattr(args, "docker_image", ""),
+                        allow_host=getattr(args, "trusted_local_fixtures", False),
+                    )
+                )
+        results = await asyncio.gather(*coros)
+        for tid, traj in zip(meta, results):
+            groups_raw.setdefault(tid, []).append(traj)
+
+    grpo_groups, dpo_pairs = build_training_records(groups_raw, min_std=DAPO_MIN_STD)
+    out_dir = Path(args.out_dir)
+    grpo_path = out_dir / "grpo_groups.jsonl"
+    dpo_path = out_dir / "dpo_pairs.jsonl"
+    write_jsonl(grpo_path, grpo_groups)
+    write_jsonl(dpo_path, dpo_pairs)
+
+    elapsed = round(time.monotonic() - t0, 3)
+    return {
+        "mode": "dry_run" if args.dry_run else "live",
+        "tasks_processed": len(tasks),
+        "group_size": args.group_size,
+        "temperature": args.temperature,
+        "grpo_groups_kept": len(grpo_groups),
+        "dpo_pairs_built": len(dpo_pairs),
+        "grpo_path": str(grpo_path),
+        "dpo_path": str(dpo_path),
+        "elapsed_s": elapsed,
+    }
+
+
+def self_test() -> int:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        # Verify loop detector
+        assert detect_tool_loop(["a", "a", "a"])
+        assert detect_tool_loop(["a", "b", "a", "b"])
+        assert not detect_tool_loop(["a", "b", "c", "a"])
+        # Verify grace-zone reward bounds
+        r_short = compute_grace_reward("low", 1, 1500, 3, 50)
+        r_bloat = compute_grace_reward("low", 1, 9500, 18, 300)
+        r_fail = compute_grace_reward("low", 0, 500, 2, 20, bad_schema=True)
+        assert r_short > r_bloat > 0.0 > r_fail, (r_short, r_bloat, r_fail)
+
+        manifest_path = HERE / "envs" / "manifest.json"
+        if not manifest_path.is_file():
+            from prepare_tasks import build_manifest
+            manifest_path = tmp / "manifest.json"
+            manifest_path.write_text(json.dumps(build_manifest()), encoding="utf-8")
+
+        args = argparse.Namespace(
+            manifest=manifest_path,
+            out_dir=str(tmp / "out"),
+            dry_run=True,
+            limit=8,
+            group_size=6,
+            concurrency=4,
+            temperature=0.7,
+            top_p=0.95,
+            max_tokens=4096,
+            sandbox="subprocess",
+            base_url="http://127.0.0.1:8080",
+            model="Qwen/Qwen4-35B-A3B",
+            api_key="",
+            seed=42,
+        )
+        summary = asyncio.run(run_pipeline(args))
+        assert summary["grpo_groups_kept"] == 8, summary
+        assert summary["dpo_pairs_built"] >= 8, summary
+        assert Path(summary["grpo_path"]).is_file()
+        assert Path(summary["dpo_path"]).is_file()
+        print(json.dumps({"self_test": "OK", **summary}, indent=2))
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--manifest", type=Path, default=HERE / "envs" / "manifest.json")
+    ap.add_argument("--out-dir", type=Path, default=Path("rollouts_v05"))
+    ap.add_argument("--base-url", default=os.environ.get("EXTENSA_URL", "http://127.0.0.1:8080"))
+    ap.add_argument("--model", default="Qwen/Qwen4-35B-A3B")
+    ap.add_argument("--api-key", default=os.environ.get("EXTENSA_API_KEY", ""))
+    ap.add_argument("--concurrency", type=int, default=4)
+    ap.add_argument("--group-size", type=int, default=6)
+    ap.add_argument("--temperature", type=float, default=0.7)
+    ap.add_argument("--top-p", type=float, default=0.95)
+    ap.add_argument("--max-tokens", type=int, default=8192)
+    ap.add_argument("--sandbox", choices=["auto", "bwrap", "docker", "subprocess"], default="auto")
+    ap.add_argument("--docker-image", default=os.environ.get("EXTENSA_V05_ROLLOUT_IMAGE", ""),
+                    help="Container image for docker-backed tasks (required for --sandbox docker)")
+    ap.add_argument("--hydrated-root", type=Path, default=None,
+                    help="Directory with <task_id>/workspace and <task_id>/verify.sh for each task (required live)")
+    ap.add_argument("--trusted-local-fixtures", action="store_true",
+                    help="Allow the unisolated subprocess backend (trusted fixtures only)")
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args()
+    if args.self_test:
+        return self_test()
+    summary = asyncio.run(run_pipeline(args))
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
