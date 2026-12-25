@@ -2398,6 +2398,14 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     auto* d_inter_sc_g = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_b_moe_inter_) + inter_q8_bytes_g);
     uint8_t* cache_base_g = w_->expert_cache_vram.base();
 
+    const bool splitk4_attn_out_g = (!w5_fusion_switches().f1 && all_vram_g && !use_sm61_q8_g &&
+                                     ops::large_blackwell_decode() && batch >= 2u && batch <= 8u);
+    auto can_splitk4_attn_out = [&](const ops::Q6Matrix& m) -> bool {
+        return splitk4_attn_out_g && m.bf16_ref == nullptr && !m.is_nvfp4() && !ops::q6_is_bitplane(m) &&
+               m.blocks != nullptr && m.row_scales != nullptr &&
+               m.rows == S::kHiddenSize && m.cols == S::kGdnValDim;
+    };
+
     auto record_ple_and_pre_branch = [&](uint32_t l, std::string& rerr) -> bool {
         const auto& lw = w_->layers[l];
         const W5FusionSwitches& w5sw_ple = w5_fusion_switches();
@@ -2547,7 +2555,14 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                     }
                 }
             }
-            if (!ops::gemv_q6_batch(lw.gdn_out, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
+            if (can_splitk4_attn_out(lw.gdn_out)) {
+                // Large Blackwell B=2..8: 512-CTA full-tile SplitK=4 into idle d_b_hc_gate_ (<= 256 KB <= 512 KB),
+                // reduced directly inside gr_post_residual_rmsnorm_splitk4 right below.
+                if (!ops::gemv_q6_splitk4_batch(lw.gdn_out, d_b_tmp4096_, d_b_hc_gate_, batch, stream_, rerr))
+                    return false;
+            } else {
+                if (!ops::gemv_q6_batch(lw.gdn_out, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
+            }
         } else {
             const uint32_t qi = layer_qsa_idx[l];
             if (batch <= 8u) {
@@ -2695,8 +2710,14 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     auto record_post_attn_to_shared = [&](uint32_t l, bool emit_d2h_and_event, bool fork_shared,
                                           std::string& rerr, MoeAuxJoinGuard* aux_join = nullptr) -> bool {
         const auto& lw = w_->layers[l];
+        const bool use_splitk4_out = can_splitk4_attn_out(lw.is_qsa ? lw.qsa_o : lw.gdn_out);
         if (lw.is_qsa) {
-            if (!ops::gemv_q6_batch(lw.qsa_o, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
+            if (use_splitk4_out) {
+                if (!ops::gemv_q6_splitk4_batch(lw.qsa_o, d_b_tmp4096_, d_b_hc_gate_, batch, stream_, rerr))
+                    return false;
+            } else {
+                if (!ops::gemv_q6_batch(lw.qsa_o, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
+            }
         }
         uint16_t* mlp_mixed_f16 = (!use_sm61_q8_g && batch <= 8u) ? d_x_bf16_scratch_ : nullptr;
         if (w5_fusion_switches().f1 && d_b_w5_f1_r_ != nullptr &&
@@ -2735,9 +2756,15 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                          b * S::kHcCount * sizeof(float), stream_, rerr)) return false;
             }
         } else {
-            if (!kernels::gr_post_residual_rmsnorm(d_b_R_, d_b_block_out_, d_b_hc_inject_, lw.mlp_hc.hc_norm,
-                                                   d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, rerr, batch))
-                return false;
+            if (use_splitk4_out) {
+                if (!kernels::gr_post_residual_rmsnorm_splitk4(d_b_R_, d_b_hc_gate_, d_b_hc_inject_, lw.mlp_hc.hc_norm,
+                                                               d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, rerr, batch))
+                    return false;
+            } else {
+                if (!kernels::gr_post_residual_rmsnorm(d_b_R_, d_b_block_out_, d_b_hc_inject_, lw.mlp_hc.hc_norm,
+                                                       d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, rerr, batch))
+                    return false;
+            }
             if (!run_hyper_conn_read_batch(lw.mlp_hc, batch, /*has_inject=*/true, rerr, /*xn_ready=*/true, mlp_mixed_f16)) return false;
         }
         // The fork requires the FP16 activations to be ready so the shared expert never writes d_x_bf16_scratch_.

@@ -627,7 +627,7 @@ __global__ void gr_post_residual_kernel(float* __restrict__ R,
 
 // Fused residual write + next per-stream RMSNorm: Grid (hc, batch), Block 256.
 // Fast register-cached float4 path for hidden==2048 reads R ONCE and optionally emits BF16 in-register!
-template <bool Large>
+template <bool Large, bool SplitK4 = false>
 __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
                                                 const float* __restrict__ block_out,
                                                 const float* __restrict__ inject,
@@ -638,7 +638,8 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
                                                 uint32_t hc,
                                                 float eps,
                                                 bool vectorized,
-                                                bool early_trigger) {
+                                                bool early_trigger,
+                                                uint32_t splitk_stride = 0u) {
     const uint32_t c = blockIdx.x;
     const uint32_t b = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -675,8 +676,24 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
 
     if (Large || vectorized) {
         const float* bo = pdl_coherent(block_out + bo_base + d0);
-        const float4 bo0 = ld_coherent_f4(bo);
-        const float4 bo1 = ld_coherent_f4(bo + 1024);
+        float4 bo0, bo1;
+        if constexpr (SplitK4) {
+            const size_t s1 = static_cast<size_t>(splitk_stride);
+            const size_t s2 = s1 * 2u;
+            const size_t s3 = s1 * 3u;
+            auto sum4 = [](float4 a, float4 b, float4 c4, float4 d4) {
+                return make_float4((a.x + b.x) + (c4.x + d4.x),
+                                   (a.y + b.y) + (c4.y + d4.y),
+                                   (a.z + b.z) + (c4.z + d4.z),
+                                   (a.w + b.w) + (c4.w + d4.w));
+            };
+            bo0 = sum4(ld_coherent_f4(bo), ld_coherent_f4(bo + s1), ld_coherent_f4(bo + s2), ld_coherent_f4(bo + s3));
+            const float* bo_hi = bo + 1024;
+            bo1 = sum4(ld_coherent_f4(bo_hi), ld_coherent_f4(bo_hi + s1), ld_coherent_f4(bo_hi + s2), ld_coherent_f4(bo_hi + s3));
+        } else {
+            bo0 = ld_coherent_f4(bo);
+            bo1 = ld_coherent_f4(bo + 1024);
+        }
         const float4 rv0 = make_float4(fmaf(bo0.x, w, r0.x), fmaf(bo0.y, w, r0.y), fmaf(bo0.z, w, r0.z), fmaf(bo0.w, w, r0.w));
         const float4 rv1 = make_float4(fmaf(bo1.x, w, r1.x), fmaf(bo1.y, w, r1.y), fmaf(bo1.z, w, r1.z), fmaf(bo1.w, w, r1.w));
         *reinterpret_cast<float4*>(R + r_base + d0) = rv0;
@@ -3970,11 +3987,32 @@ bool gr_post_residual_rmsnorm(float* R_dev, const float* block_out_dev, const fl
                                 reinterpret_cast<uintptr_t>(next_gamma_dev) | reinterpret_cast<uintptr_t>(xn_out_dev);
     const bool vectorized = hidden == 2048u && !(addresses & 15u) && !(reinterpret_cast<uintptr_t>(xn_bf16_out_dev) & 7u);
     const bool large = vectorized && batch <= 8u && ops::large_blackwell_decode();
-    const auto kernel = large ? gr_post_residual_rmsnorm_kernel<true> : gr_post_residual_rmsnorm_kernel<false>;
+    const auto kernel = large ? gr_post_residual_rmsnorm_kernel<true, false> : gr_post_residual_rmsnorm_kernel<false, false>;
     return pdl_launch("gr_post_residual_rmsnorm", err, kernel,
                       dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                       R_dev, block_out_dev, inject_dev, next_gamma_dev, xn_out_dev, xn_bf16_out_dev, hidden, hc, eps, vectorized,
-                      ::extensa::ops::pdl_early_trigger_enabled());
+                      ::extensa::ops::pdl_early_trigger_enabled(), 0u);
+}
+
+bool gr_post_residual_rmsnorm_splitk4(float* R_dev, const float* partial_dev, const float* inject_dev,
+                                      const float* next_gamma_dev, float* xn_out_dev,
+                                      uint32_t hidden, uint32_t hc, float eps, void* stream, std::string& err, uint32_t batch) {
+    if (batch == 0u || hidden != 2048u) {
+        err = "gr_post_residual_rmsnorm_splitk4 requires batch >= 1 and hidden == 2048";
+        return false;
+    }
+    const uintptr_t addresses = reinterpret_cast<uintptr_t>(R_dev) | reinterpret_cast<uintptr_t>(partial_dev) |
+                                reinterpret_cast<uintptr_t>(next_gamma_dev) | reinterpret_cast<uintptr_t>(xn_out_dev);
+    if ((addresses & 15u) != 0u) {
+        err = "gr_post_residual_rmsnorm_splitk4 requires 16-byte aligned pointers";
+        return false;
+    }
+    const uint32_t stride = batch * hidden;
+    const auto kernel = (batch <= 8u) ? gr_post_residual_rmsnorm_kernel<true, true> : gr_post_residual_rmsnorm_kernel<false, true>;
+    return pdl_launch("gr_post_residual_rmsnorm_splitk4", err, kernel,
+                      dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                      R_dev, partial_dev, inject_dev, next_gamma_dev, xn_out_dev, static_cast<uint16_t*>(nullptr),
+                      hidden, hc, eps, true, ::extensa::ops::pdl_early_trigger_enabled(), stride);
 }
 
 bool ple_dequant_fp8(const uint8_t* raw_fp8_dev, float weight_scale, float* out_f32_dev,

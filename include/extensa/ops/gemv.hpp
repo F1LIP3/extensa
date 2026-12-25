@@ -112,6 +112,16 @@ bool gemv_q6_gather_batch(const Q6Matrix& w,
                           void* stream,
                           std::string& err);
 
+// Large-Blackwell B=2..8 SplitK=4 full-tile (16 rows/CTA) Q6_32 GEMV for [2048, 4096] attention/GDN out_proj:
+// 128 row-tiles x 4 K-splits = 512 CTAs (3.01 CTAs/SM on 170 SMs), 100% pre-wait weight preload with evict_first,
+// emits FP32 partials [4, batch, rows] into partial_out_dev (reduced in-place by gr_post_residual_rmsnorm_splitk4).
+bool gemv_q6_splitk4_batch(const Q6Matrix& w,
+                           const float* x_dev,
+                           float* partial_out_dev,
+                           uint32_t batch,
+                           void* stream,
+                           std::string& err);
+
 // Zero-loop 16-rows/CTA fused Q6_32 lm_head + exact argmax (1 <= batch <= 8, 16x less DRAM traffic than FP32 logits!).
 // `scratch_dev` needs >= ceil(rows / 16) * batch * 8 bytes (~970 KB for 248K vocab, batch=8).
 bool gemv_q6_lmhead_argmax_batch(const Q6Matrix& w,
@@ -164,6 +174,9 @@ bool screened_lmhead_enabled();
 // Prime the per-device grid hint at model load. Unprimed devices use the small grids.
 void cache_decode_grid_hint();
 bool large_blackwell_decode();
+// Test-only override for exercising large-Blackwell codepaths on smaller Blackwell GPUs (-1 = auto hardware detect).
+void set_large_blackwell_override_for_test(int mode);
+int get_large_blackwell_override_for_test();
 // EXTENSA_LB_BATCH_RETILE (default off): large-Blackwell B=2..8 HalfTile hc and wide shared-MXFP8 grids.
 bool lb_batch_retile_enabled();
 bool moe_stream8_enabled();
