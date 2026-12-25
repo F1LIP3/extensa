@@ -67,7 +67,8 @@ __device__ __forceinline__ void mma_q6_tile(float (&d)[4], uint2 lo0, uint32_t h
 // -----------------------------------------------------------------------------
 // Unpack two 6-bit weights at (lo16, hi16) into exact FP16x2 via 2x LOP3 + 1x HADD2:
 //   magic = 0x64006400u, bias = 1056.0f -> exact integer (q - 32) in [-32, +31]
-//   magic = 0x50005000u, bias =   33.0f -> exact scaled (q - 32)/32 in [-1.0, +0.96875] (32x FP16 headroom!)
+//   magic = 0x48004800u, bias =   8.25f -> exact scaled (q - 32)/128 in [-0.25, +0.2421875]
+//   (|w| <= 1/4, so a 4-term FP16 HFMA2 lane sum is bounded by max|x| <= 65504 and can never overflow)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 __device__ __forceinline__ __half2 q6_h2_int_unpack(uint32_t lo_s, uint32_t hi_s, __half2 h_bias, uint32_t magic) {
     const uint32_t m_lo = 0x000F000Fu;
@@ -114,13 +115,14 @@ __device__ __forceinline__ float q6_dot16_h2_f32(uint2 lo, uint32_t hi, float4 x
 }
 
 // HFMA2 16-weight Q6 dot product against pre-converted FP16x8 activations (xv0, xv1).
-// Returns sum_{i=0..15} ((q_i - 32) / 32.0f) * x_i using 2 independent 4-term HFMA2 chains (zero I2F, zero F2F).
-// Caller folds the exact factor 32.0f once into the per-row scale: acc * (32.0f * r_scales[row]).
+// Returns sum_{i=0..15} ((q_i - 32) / 128.0f) * x_i using 2 independent 4-term HFMA2 chains (zero I2F, zero F2F).
+// Each FP16 lane sums 4 products with |w| <= 0.25, so it stays finite for every finite FP16 activation.
+// Caller folds the exact factor 128.0f once into the per-row scale: acc * (128.0f * r_scales[row]).
 __device__ __forceinline__ float q6_dot16_hfma2_xf16(uint2 lo, uint32_t hi, uint4 xv0, uint4 xv1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    const __half2 h_bias = __floats2half2_rn(33.0f, 33.0f);
+    const __half2 h_bias = __floats2half2_rn(8.25f, 8.25f);
     auto uq = [&](uint32_t lo_s, uint32_t hi_s) -> __half2 {
-        return q6_h2_int_unpack(lo_s, hi_s, h_bias, 0x50005000u);
+        return q6_h2_int_unpack(lo_s, hi_s, h_bias, 0x48004800u);
     };
     auto h2 = [](uint32_t u) -> __half2 { return *reinterpret_cast<const __half2*>(&u); };
     __half2 a0 = __hmul2(uq(lo.x,       hi << 4),  h2(xv0.x));
@@ -143,7 +145,7 @@ __device__ __forceinline__ float q6_dot16_hfma2_xf16(uint2 lo, uint32_t hi, uint
                                   h16_lane_to_f32(xv1.y, 0), h16_lane_to_f32(xv1.y, 1));
     const float4 x3 = make_float4(h16_lane_to_f32(xv1.z, 0), h16_lane_to_f32(xv1.z, 1),
                                   h16_lane_to_f32(xv1.w, 0), h16_lane_to_f32(xv1.w, 1));
-    return q6_dot16_h2_f32(lo, hi, x0, x1, x2, x3) * (1.0f / 32.0f);
+    return q6_dot16_h2_f32(lo, hi, x0, x1, x2, x3) * (1.0f / 128.0f);
 #endif
 }
 
@@ -164,7 +166,7 @@ __device__ __forceinline__ float q6_dot16_hfma2_f32(uint2 lo, uint32_t hi, float
                                  *reinterpret_cast<const uint32_t*>(&h6), *reinterpret_cast<const uint32_t*>(&h7));
     return q6_dot16_hfma2_xf16(lo, hi, xv0, xv1);
 #else
-    return q6_dot16_h2_f32(lo, hi, v0, v1, v2, v3) * (1.0f / 32.0f);
+    return q6_dot16_h2_f32(lo, hi, v0, v1, v2, v3) * (1.0f / 128.0f);
 #endif
 }
 
@@ -792,7 +794,7 @@ __device__ __forceinline__ void q6_b1_vec_row_body(const uint8_t* __restrict__ b
     }
     if constexpr (PdlV2) ::extensa::pdl_trigger();
     acc = warp_sum(acc);
-    if (lane == 0u) y[row] = acc * (32.0f * r_scales[row]);
+    if (lane == 0u) y[row] = acc * (128.0f * r_scales[row]);
 }
 
 template <bool UseXF16, bool PdlV2>

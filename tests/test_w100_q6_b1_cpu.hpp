@@ -5,7 +5,7 @@
 //      (8 GB RTX 5060 stays strictly at 104 CTAs and <= 1 MiB).
 //   2. Unified-Q6_32 large-Blackwell B=1 vector/HFMA2 dispatch gating (EXTENSA_Q6_B1_VEC) and
 //      gated 5090-only MoE StreamHints dispatch gating (EXTENSA_MOE_L2_HINTS + CUDART_VERSION guard).
-//   3. Exhaustive bit-exact verification of LOP3 + FP16x2 (0x6400 / 0x5000) Q6_32 unpack math and
+//   3. Exhaustive bit-exact verification of LOP3 + FP16x2 (0x6400 / 0x4800) Q6_32 unpack math and
 //      numerical equivalence of the 2x4-term HFMA2 and exact FP32 dot16 paths (including outlier safety).
 
 #include "extensa/core/assert.hpp"
@@ -156,17 +156,17 @@ inline void test_w100_q6_b1_and_l2_hints_cpu() {
             const float got_i1 = fp16_round(fp16_bits_to_f32(static_cast<uint16_t>(raw_int >> 16)) - 1056.0f);
             EXTENSA_ASSERT(got_i0 == exp0 && got_i1 == exp1);
 
-            // 0x50005000u - 33.0f -> exact scaled (q - 32)/32 in [-1.0, +0.96875]
-            const uint32_t raw_sc = sim_q6_lop3_raw(lo_s, hi_s, 0x50005000u);
-            const float got_s0 = fp16_round(fp16_bits_to_f32(static_cast<uint16_t>(raw_sc & 0xFFFFu)) - 33.0f);
-            const float got_s1 = fp16_round(fp16_bits_to_f32(static_cast<uint16_t>(raw_sc >> 16)) - 33.0f);
-            EXTENSA_ASSERT(got_s0 * 32.0f == exp0 && got_s1 * 32.0f == exp1);
+            // 0x48004800u - 8.25f -> exact scaled (q - 32)/128 in [-0.25, +0.2421875]
+            const uint32_t raw_sc = sim_q6_lop3_raw(lo_s, hi_s, 0x48004800u);
+            const float got_s0 = fp16_round(fp16_bits_to_f32(static_cast<uint16_t>(raw_sc & 0xFFFFu)) - 8.25f);
+            const float got_s1 = fp16_round(fp16_bits_to_f32(static_cast<uint16_t>(raw_sc >> 16)) - 8.25f);
+            EXTENSA_ASSERT(got_s0 * 128.0f == exp0 && got_s1 * 128.0f == exp1);
         }
     }
 
     // -------------------------------------------------------------------------
     // 4. Numerical equivalence: exact FP32 dot16 vs HFMA2 scaled-int dot16 (K = 2048)
-    //    + outlier safety check (|x| = 10000 -> zero FP16 overflow!)
+    //    + outlier safety checks (q = -32, |x| up to FP16 max, cancellation -> always finite)
     // -------------------------------------------------------------------------
     uint32_t rng = 0x12345678u;
     constexpr uint32_t kRows = 32u;
@@ -249,11 +249,11 @@ inline void test_w100_q6_b1_and_l2_hints_cpu() {
             const float d3 = dot4_f32(p0, p1, p2, p3, xg[12], xg[13], xg[14], xg[15]);
             acc_h2_f32 = std::fma(((d0 + d1) + d2) + d3, gs, acc_h2_f32);
 
-            // Simulated q6_dot16_hfma2_xf16 (0x50005000u LOP3 unpack -> 2x4-term FP16 HFMA2 -> FP32).
+            // Simulated q6_dot16_hfma2_xf16 (0x48004800u LOP3 unpack -> 2x4-term FP16 HFMA2 -> FP32).
             auto unpack_sc2 = [](uint32_t lo_s, uint32_t hi_s, float& a, float& b) {
-                const uint32_t raw = sim_q6_lop3_raw(lo_s, hi_s, 0x50005000u);
-                a = fp16_round(fp16_bits_to_f32(static_cast<uint16_t>(raw & 0xFFFFu)) - 33.0f);
-                b = fp16_round(fp16_bits_to_f32(static_cast<uint16_t>(raw >> 16)) - 33.0f);
+                const uint32_t raw = sim_q6_lop3_raw(lo_s, hi_s, 0x48004800u);
+                a = fp16_round(fp16_bits_to_f32(static_cast<uint16_t>(raw & 0xFFFFu)) - 8.25f);
+                b = fp16_round(fp16_bits_to_f32(static_cast<uint16_t>(raw >> 16)) - 8.25f);
             };
             const uint32_t los[8] = {lo_x, lo_x >> 4, lo_x >> 8, lo_x >> 12,
                                      lo_y, lo_y >> 4, lo_y >> 8, lo_y >> 12};
@@ -280,7 +280,7 @@ inline void test_w100_q6_b1_and_l2_hints_cpu() {
         }
         const float y_ref = acc_ref * r_scale;
         const float y_exact = acc_h2_f32 * r_scale;
-        const float y_hfma2 = acc_hfma2 * (32.0f * r_scale);
+        const float y_hfma2 = acc_hfma2 * (128.0f * r_scale);
         // Compare directly before subtracting: under -O3 -mfma, (a*s - b*s) contracts to fma(a, s, -(b*s)) != 0!
         EXTENSA_ASSERT_MSG(acc_ref == acc_h2_f32 && y_ref == y_exact,
                            "q6_dot16_h2_f32 must be 0-ULP bit-exact to scalar FP32!");
@@ -293,16 +293,39 @@ inline void test_w100_q6_b1_and_l2_hints_cpu() {
     EXTENSA_ASSERT_MSG(max_exact_diff == 0.0f, "q6_dot16_h2_f32 must be 0-ULP bit-exact to scalar FP32!");
     EXTENSA_ASSERT_MSG(rel_rmse_hfma2 < 1e-3, "q6_dot16_hfma2_xf16 relative RMSE exceeds 1e-3!");
 
-    // Outlier safety check: with 0x50005000u (/32) scaling, even |x| = 10000 with max |q|=31 stays finite in FP16!
+    // Outlier safety checks for one 4-term FP16 HFMA2 lane with (q - 32)/128 weights.
     {
-        float acc_out = 0.0f;
-        const float w_max = 31.0f / 32.0f;
-        const float x_big = fp16_round(10000.0f);
-        for (int i = 0; i < 4; ++i) {
-            acc_out = (i == 0) ? fp16_round(w_max * x_big) : fp16_round(std::fma(w_max, x_big, acc_out));
+        auto lane4 = [](const float (&w)[4], const float (&xv)[4]) -> float {
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const float xi = fp16_round(xv[i]);
+                acc = (i == 0) ? fp16_round(w[i] * xi) : fp16_round(std::fma(w[i], xi, acc));
+            }
+            return acc;
+        };
+        const float w_min = -32.0f / 128.0f;  // q = 0 -> most negative weight
+        const float w_max = 31.0f / 128.0f;
+        // (a) q = -32 with the finite FP16 extremes (the old /32 scaling reached -65536 here).
+        for (const float xb : {16384.0f, 32768.0f, 65504.0f, -65504.0f}) {
+            const float w[4] = {w_min, w_min, w_min, w_min};
+            const float xv[4] = {xb, xb, xb, xb};
+            const float got = lane4(w, xv);
+            EXTENSA_ASSERT_MSG(std::isfinite(got), "HFMA2 lane overflowed on finite FP16 input");
+            EXTENSA_ASSERT(std::fabs(got * 128.0f - (-32.0f * 4.0f * xb)) <= std::fabs(4.0f * 32.0f * xb) * 2e-3f);
         }
-        EXTENSA_ASSERT(std::isfinite(acc_out));
-        EXTENSA_ASSERT(std::fabs(acc_out * 32.0f - 4.0f * 31.0f * x_big) / (4.0f * 31.0f * x_big) < 2e-3f);
+        // (b) mixed max-magnitude weights at FP16 max.
+        {
+            const float w[4] = {w_min, w_max, w_min, w_min};
+            const float xv[4] = {-65504.0f, 65504.0f, -65504.0f, -65504.0f};
+            EXTENSA_ASSERT(std::isfinite(lane4(w, xv)));
+        }
+        // (c) exact cancellation stays finite and near zero.
+        {
+            const float w[4] = {w_min, w_min, w_min, w_min};
+            const float xv[4] = {65504.0f, -65504.0f, 30000.0f, -30000.0f};
+            const float got = lane4(w, xv);
+            EXTENSA_ASSERT(std::isfinite(got) && std::fabs(got) <= 16.0f);
+        }
     }
 
     std::printf("[PASS] w100_q6_b1_and_l2_hints_cpu (340-CTA/104-CTA scratch, Q6_B1_VEC & MOE_L2_HINTS gates, "
