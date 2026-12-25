@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Unit tests for the Extensa v05 lean LoRA prep, rollout, ALICE, and Day 6 gate kit."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+ALICE_DIR = HERE / "alice"
+for p in (str(HERE), str(ALICE_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import eval_killswitch  # noqa: E402
+import generate_rollouts  # noqa: E402
+import prepare_tasks  # noqa: E402
+import schemas  # noqa: E402
+import common as alice_common  # noqa: E402
+import sanitize_adapter  # noqa: E402
+import svd_soup  # noqa: E402
+import train_drgrpo_challenger  # noqa: E402
+import train_entropo_dpo  # noqa: E402
+
+
+class TestManifestAndContamination(unittest.TestCase):
+    def test_checked_in_manifest_counts_and_stratification(self) -> None:
+        mpath = HERE / "envs" / "manifest.json"
+        self.assertTrue(mpath.is_file(), "envs/manifest.json missing")
+        data = json.loads(mpath.read_text(encoding="utf-8"))
+        summary = prepare_tasks.summarize_manifest(data["tasks"])
+        self.assertEqual(summary["total_tasks"], 250)
+        self.assertEqual(summary["by_source"]["ultraterminal"], 100)
+        self.assertEqual(summary["by_source"]["swe_smith"], 60)
+        self.assertEqual(summary["by_source"]["bubblewrap_native"], 60)
+        self.assertEqual(summary["by_source"]["code_math_anchor"], 30)
+        # 25% multi-harness (non-Pi) across the 220 agentic tasks
+        self.assertEqual(summary["agentic_tasks"], 220)
+        self.assertEqual(summary["multi_harness_non_pi_count"], 55)
+        self.assertAlmostEqual(summary["multi_harness_non_pi_frac"], 0.25, places=4)
+        # Equal per-effort sampling (max skew <= 1 across 250 tasks, exact 55 on agentic)
+        eff_vals = list(summary["by_effort"].values())
+        self.assertEqual(len(eff_vals), 4)
+        self.assertLessEqual(max(eff_vals) - min(eff_vals), 1)
+        agentic_eff: dict[str, int] = {}
+        for t in data["tasks"]:
+            if t["harness"] != "plain":
+                agentic_eff[t["effort"]] = agentic_eff.get(t["effort"], 0) + 1
+        self.assertEqual(agentic_eff, {"off": 55, "low": 55, "high": 55, "xhigh": 55})
+        self.assertTrue(data["contamination_check"]["passed"])
+        self.assertEqual(data["contamination_check"]["violations"], 0)
+
+    def test_contamination_filter_catches_slug_repo_sha_and_5gram(self) -> None:
+        tasks = [
+            {"task_id": "v05-eval-01", "repo": "", "prompt": "unique alpha task"},
+            {"task_id": "ok-01", "repo": "django/django", "prompt": "unique beta task"},
+            {"task_id": "ok-02", "repo": "", "prompt": "Fix the broken parser in foo bar baz qux module"},
+            {"task_id": "ok-03", "repo": "", "prompt": "totally clean unrelated task description here"},
+        ]
+        violations = prepare_tasks.check_contamination(
+            tasks=tasks,
+            heldout_ids=set(),
+            heldout_repos={"django/django"},
+            heldout_shas=set(),
+            heldout_prompts=["Please fix the broken parser in foo bar baz qux today"],
+        )
+        bad_ids = {v["task_id"] for v in violations}
+        self.assertEqual(bad_ids, {"v05-eval-01", "ok-01", "ok-02"})
+
+
+class TestSchemasAndRollouts(unittest.TestCase):
+    def test_multi_harness_roundtrip_and_leak_detection(self) -> None:
+        actions = [
+            {"op": "read", "path": "src/app.py", "offset": 10, "limit": 20},
+            {"op": "write", "path": "src/new.py", "content": "x = 1\n"},
+            {"op": "edit", "path": "src/app.py", "edits": [{"old": "a = 1", "new": "a = 2"}]},
+            {"op": "bash", "command": "pytest -q"},
+        ]
+        for harness in ("pi", "claude_code", "codex"):
+            for act in actions:
+                call = schemas.convert_canonical_to_harness_call(harness, act)
+                norm = schemas.normalize_tool_call(harness, call["name"], json.dumps(call["arguments"]))
+                self.assertTrue(norm["valid"], (harness, act, norm))
+                self.assertFalse(norm["pi_leak"], (harness, act, norm))
+                self.assertEqual(len(norm["actions"]), 1)
+
+        # Pi tool name leaked into Claude Code / Codex must fail and flag pi_leak
+        leak1 = schemas.normalize_tool_call("claude_code", "bash", {"command": "ls"})
+        self.assertFalse(leak1["valid"])
+        self.assertTrue(leak1["pi_leak"])
+        leak2 = schemas.normalize_tool_call("codex", "edit", {"path": "a.py", "oldText": "x", "newText": "y"})
+        self.assertFalse(leak2["valid"])
+        self.assertTrue(leak2["pi_leak"])
+        leak3 = schemas.normalize_tool_call("claude_code", "Edit", {"file_path": "a.py", "oldText": "x", "newText": "y"})
+        self.assertFalse(leak3["valid"])
+        self.assertTrue(leak3["pi_leak"])
+
+    def test_rollout_dry_run_and_reward_math(self) -> None:
+        self.assertTrue(generate_rollouts.detect_tool_loop(["x", "x", "x"]))
+        self.assertTrue(generate_rollouts.detect_tool_loop(["x", "y", "x", "y"]))
+        self.assertFalse(generate_rollouts.detect_tool_loop(["x", "y", "z"]))
+
+        r_good = generate_rollouts.compute_grace_reward("off", 1, 500, 2, 40)
+        r_long = generate_rollouts.compute_grace_reward("off", 1, 3900, 12, 300)
+        r_loop = generate_rollouts.compute_grace_reward("off", 1, 500, 3, 40, loop_detected=True)
+        self.assertGreater(r_good, r_long)
+        self.assertGreater(r_long, 0.0)
+        self.assertLess(r_loop, 0.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            args = argparse.Namespace(
+                manifest=HERE / "envs" / "manifest.json",
+                out_dir=Path(td) / "rollouts",
+                dry_run=True,
+                limit=12,
+                group_size=6,
+                concurrency=2,
+                temperature=0.7,
+                top_p=0.95,
+                max_tokens=4096,
+                sandbox="subprocess",
+                base_url="http://127.0.0.1:8080",
+                model="Qwen/Qwen4-35B-A3B",
+                api_key="",
+                seed=7,
+            )
+            summary = asyncio.run(generate_rollouts.run_pipeline(args))
+            self.assertEqual(summary["grpo_groups_kept"], 12)
+            self.assertGreaterEqual(summary["dpo_pairs_built"], 12)
+
+            # Feed dry-run outputs straight into ALICE trainer --dry-run plans
+            dpo_args = argparse.Namespace(
+                data=Path(summary["dpo_path"]),
+                max_pairs=0,
+                global_batch=4,
+                epochs=1.5,
+                beta_dpo=4.0,
+                alpha_rpo=0.25,
+                lambda_h=0.01,
+                lr=1.5e-5,
+                target_kl=0.006,
+                kl_ceiling=0.010,
+                max_seq_len=28672,
+                kl_chunk=512,
+            )
+            dpo_plan = train_entropo_dpo.build_training_plan(dpo_args)
+            self.assertEqual(dpo_plan["target_pair_count"], 40)
+            self.assertEqual(dpo_plan["lora_r"], 32)
+            self.assertEqual(dpo_plan["lora_alpha"], 64)
+            self.assertTrue(dpo_plan["unmasked_native_think"])
+            self.assertTrue(dpo_plan["two_pass_chain_rule_backward"])
+
+            grpo_args = argparse.Namespace(
+                data=Path(summary["grpo_path"]),
+                max_groups=0,
+                global_batch=16,
+                eps_low=0.20,
+                eps_high=0.28,
+                l_const=4096,
+                lr=2.0e-5,
+                target_kl=0.006,
+                kl_ceiling=0.010,
+                max_seq_len=28672,
+                kl_chunk=512,
+            )
+            grpo_plan = train_drgrpo_challenger.build_training_plan(grpo_args)
+            self.assertEqual(grpo_plan["target_pair_count"], 40)
+            self.assertEqual(grpo_plan["epochs"], 1)
+            self.assertEqual(grpo_plan["eps_low"], 0.20)
+            self.assertEqual(grpo_plan["eps_high"], 0.28)
+
+
+class TestAliceGeometrySoupAndSanitizer(unittest.TestCase):
+    def test_40_pair_attention_only_enforcement(self) -> None:
+        good = alice_common.expected_target_module_names()
+        self.assertEqual(len(good), 40)
+        alice_common.assert_attention_only_40_pairs(good)
+
+        with self.assertRaises(ValueError):
+            alice_common.assert_attention_only_40_pairs(good[:-1])
+        with self.assertRaises(ValueError):
+            alice_common.assert_attention_only_40_pairs(
+                good + ["model.language_model.layers.0.linear_attn.in_proj_qkv"]
+            )
+        with self.assertRaises(ValueError):
+            alice_common.assert_attention_only_40_pairs(
+                good + ["model.language_model.layers.3.mlp.shared_expert.gate_proj"]
+            )
+
+    def test_beta_controller_and_loss_helpers(self) -> None:
+        ctrl = alice_common.BetaController(target_kl=0.006, beta_init=0.15)
+        high_beta = ctrl.update(0.012)
+        self.assertGreater(high_beta, 0.15)
+        low_beta = ctrl.update(0.001)
+        self.assertLess(low_beta, high_beta)
+
+        sc = train_entropo_dpo.entropo_dpo_scalars(-100.0, -101.0, 50, -102.0, -101.0, 50, 4.0, 0.25, 0.006, 0.15, 1.2, 0.01)
+        self.assertLess(sc["coef_w_logp"], 0.0)
+        self.assertGreater(sc["coef_l_logp"], 0.0)
+
+        loss_t, rho, clipped = train_drgrpo_challenger.drgrpo_token_surrogate(-1.0, -1.5, 1.0)
+        self.assertGreater(rho, 1.28)
+        self.assertTrue(clipped)
+        self.assertAlmostEqual(loss_t, -1.28, places=6)
+
+    def _write_synthetic_adapter(self, out_dir: Path, rng: np.random.Generator, base_deltas: dict[str, np.ndarray] | None = None, noise: float = 0.0) -> dict[str, np.ndarray]:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tensors: dict[str, np.ndarray] = {}
+        deltas: dict[str, np.ndarray] = {}
+        for name in alice_common.expected_target_module_names():
+            # Use compact synthetic matrices (64 x 48) for fast exact SVD tests.
+            if base_deltas is None:
+                a = rng.normal(0.0, 0.05, size=(32, 48)).astype(np.float32)
+                b = rng.normal(0.0, 0.05, size=(64, 32)).astype(np.float32)
+                delta = 2.0 * (b.astype(np.float64) @ a.astype(np.float64))
+            else:
+                delta = base_deltas[name] + rng.normal(0.0, noise, size=base_deltas[name].shape)
+                a, b, _ = svd_soup.svd_factorize_delta(delta, rank=32, alpha=64.0)
+            tensors[f"{name}.lora_A.weight"] = a
+            tensors[f"{name}.lora_B.weight"] = b
+            deltas[name] = 2.0 * (b.astype(np.float64) @ a.astype(np.float64))
+        alice_common.save_safetensors(out_dir / "adapter_model.safetensors", tensors, dtype="F32")
+        (out_dir / "adapter_config.json").write_text(
+            json.dumps(alice_common.build_peft_config_dict(), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return deltas
+
+    def test_svd_soup_intrabasin_passes_and_orthogonal_rejected(self) -> None:
+        rng = np.random.default_rng(123)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d1 = self._write_synthetic_adapter(root / "ckpt_a", rng)
+            self._write_synthetic_adapter(root / "ckpt_b", rng, base_deltas=d1, noise=0.002)
+            summary = svd_soup.soup_checkpoints(
+                [root / "ckpt_a", root / "ckpt_b"],
+                root / "souped",
+                rank=32,
+                alpha=64.0,
+                dtype="BF16",
+            )
+            self.assertEqual(summary["module_count"], 40)
+            self.assertGreater(summary["pairwise_cosines"][0]["cosine"], 0.90)
+            self.assertTrue((root / "souped" / "adapter_model.safetensors").is_file())
+            scan = sanitize_adapter.scan_path(root / "souped", fix=False, check_lora_spec=True)
+            self.assertTrue(scan["passed"], scan)
+
+            # Orthogonal cross-family adapter MUST be rejected
+            self._write_synthetic_adapter(root / "other_family", np.random.default_rng(999))
+            with self.assertRaisesRegex(ValueError, "REJECTED"):
+                svd_soup.soup_checkpoints(
+                    [root / "ckpt_a", root / "other_family"],
+                    root / "bad_soup",
+                    min_cosine=0.35,
+                )
+
+    def test_sanitizer_catches_leaks_and_fixes_adapter_config(self) -> None:
+        # Build synthetic leak strings dynamically so this test file contains zero literal user paths.
+        leaked_user = "s" + "4225872"
+        leaked_path = "/home/" + leaked_user + "/extensa-lora/models/Qwen4-35B-A3B"
+        with tempfile.TemporaryDirectory() as td:
+            adir = Path(td) / "adapter"
+            adir.mkdir()
+            cfg = alice_common.build_peft_config_dict()
+            cfg["base_model_name_or_path"] = leaked_path
+            (adir / "adapter_config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            (adir / "README.md").write_text(f"Trained from {leaked_path}\n", encoding="utf-8")
+            alice_common.save_safetensors(
+                adir / "adapter_model.safetensors",
+                {"dummy": np.zeros((2, 2), dtype=np.float32)},
+                dtype="F32",
+                metadata={"source": leaked_path},
+            )
+
+            res_before = sanitize_adapter.scan_path(adir, fix=False, check_lora_spec=True)
+            self.assertFalse(res_before["passed"])
+            kinds = {f["kind"] for f in res_before["findings"]}
+            self.assertIn("unix_home_path", kinds)
+            self.assertIn("alice_user_id", kinds)
+            self.assertIn("non_canonical_base_model", kinds)
+            self.assertTrue(any("#__metadata__" in f["file"] for f in res_before["findings"]))
+
+            # --fix rewrites adapter_config.json cleanly while still catching README & safetensors metadata leaks
+            res_after = sanitize_adapter.scan_path(adir, fix=True, check_lora_spec=True)
+            self.assertIn("adapter_config.json", res_after["fixed_files"])
+            fixed_cfg = json.loads((adir / "adapter_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(fixed_cfg["base_model_name_or_path"], "Qwen/Qwen4-35B-A3B")
+            self.assertFalse(res_after["passed"])
+
+
+class TestDay6KillSwitch(unittest.TestCase):
+    def test_go_and_all_five_nogo_conditions(self) -> None:
+        fx = eval_killswitch.make_passing_fixture()
+        go = eval_killswitch.evaluate_killswitch(fx)
+        self.assertEqual(go["verdict"], "GO")
+        self.assertTrue(go["ship_v05"])
+        self.assertEqual(go["failed_gates"], [])
+
+        # Gate 1 fail: off+low shortfall
+        b1 = copy.deepcopy(fx)
+        for row in b1["coding_50x3"]["v05"]:
+            if row["effort"] in ("off", "low"):
+                row["passed"] = False
+        r1 = eval_killswitch.evaluate_killswitch(b1)
+        self.assertEqual(r1["verdict"], "NO-GO (FALLBACK TO pi-adapted)")
+        self.assertIn("gate1_coding_50x3", r1["failed_gates"])
+
+        # Gate 2 fail: SWE-bench token bloat > 1.00x
+        b2 = copy.deepcopy(fx)
+        b2["swebench_pro_hard_51"]["v05"]["high"]["tokens_per_solve"] = 9000
+        r2 = eval_killswitch.evaluate_killswitch(b2)
+        self.assertIn("gate2_swebench_pro_hard_51", r2["failed_gates"])
+
+        # Gate 3 fail: policy KLD > 0.010 and deploy KLD > 0.025
+        b3 = copy.deepcopy(fx)
+        b3["dual_kld"]["policy_mean"] = 0.012
+        b3["dual_kld"]["deploy_mean"] = 0.027
+        r3 = eval_killswitch.evaluate_killswitch(b3)
+        self.assertIn("gate3_dual_kld", r3["failed_gates"])
+
+        # Gate 4 fail: stock DFlash2 T=0.7 < -2.0%
+        b4 = copy.deepcopy(fx)
+        b4["stock_dflash2_t07"] = {"decode_pct_delta": -2.8, "al_ratio": 0.95}
+        r4 = eval_killswitch.evaluate_killswitch(b4)
+        self.assertIn("gate4_stock_dflash2_t07", r4["failed_gates"])
+
+        # Gate 5 fail: Pi leakage + non-monotonic thinking tokens
+        b5 = copy.deepcopy(fx)
+        b5["cross_harness"]["codex"]["pi_leak_rate"] = 0.02
+        b5["effort_thinking_tokens"]["low"] = 3000.0
+        r5 = eval_killswitch.evaluate_killswitch(b5)
+        self.assertIn("gate5_cross_harness_and_general", r5["failed_gates"])
+
+    def test_no_personal_paths_in_lora_v05(self) -> None:
+        token_a = "s" + "4225872"
+        token_b = "/home/" + "dima"
+        for p in sorted(HERE.rglob("*")):
+            if not p.is_file() or "__pycache__" in p.parts:
+                continue
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            self.assertNotIn(token_a, txt, f"found private ID in {p}")
+            self.assertNotIn(token_b, txt, f"found private home path in {p}")
+
+
+if __name__ == "__main__":
+    unittest.main()
