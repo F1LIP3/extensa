@@ -12,6 +12,15 @@
 #include <sys/stat.h>
 #endif
 
+void test_pin_unwind_reserve_cpu() {
+    using Slab = extensa::PinnedArena::RegisteredSlab;
+    EXTENSA_ASSERT(extensa::PinnedArena::slabs_to_keep_after_failure({}) == 0u);
+    EXTENSA_ASSERT(extensa::PinnedArena::slabs_to_keep_after_failure({Slab{0u, 64u << 20}}) == 1u);
+    EXTENSA_ASSERT(extensa::PinnedArena::slabs_to_keep_after_failure(
+                       {Slab{0u, 64u << 20}, Slab{64u << 20, 64u << 20}, Slab{128u << 20, 64u << 20}}) == 1u);
+    std::printf("[PASS] pin_unwind_reserve_cpu (one-slab RAM reserve)\n");
+}
+
 void test_mxfp8_shared_expert_gpu() {
     using namespace extensa;
     std::string err;

@@ -609,6 +609,25 @@ void test_anthropic_protocol() {
     EXTENSA_ASSERT(!parse_anthropic_messages_request(R"({"max_tokens":16,"messages":[]})", defs, req, etype, emsg));
     EXTENSA_ASSERT(!parse_anthropic_messages_request(R"({"max_tokens":16,"messages":[{"role":"system","content":"x"}]})", defs, req, etype, emsg));
 
+    // 1a. Strip only the exact leading Claude Code billing-header block for both Messages API parsers.
+    {
+        const std::string messages_body =
+            R"({"max_tokens":16,"system":"x-anthropic-billing-header: cch=synthetic\nStable system prompt.","messages":[{"role":"user","content":"hi"}]})";
+        EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(messages_body, defs, req, etype, emsg), emsg.c_str());
+        EXTENSA_ASSERT(req.messages.size() == 2u && req.messages[0].content == "Stable system prompt.");
+
+        const std::string count_tokens_body =
+            R"({"system":[{"type":"text","text":"x-anthropic-billing-header: cch=synthetic"},{"type":"text","text":"Stable system prompt."}],"messages":[{"role":"user","content":"hi"}]})";
+        EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(count_tokens_body, defs, req, etype, emsg, false),
+                           emsg.c_str());
+        EXTENSA_ASSERT(req.messages.size() == 2u && req.messages[0].content == "Stable system prompt.");
+
+        const std::string lookalike_body =
+            R"({"max_tokens":16,"system":"x-anthropic-billing-header-extra: keep\n\nStable system prompt.","messages":[{"role":"user","content":"hi"}]})";
+        EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(lookalike_body, defs, req, etype, emsg), emsg.c_str());
+        EXTENSA_ASSERT(req.messages[0].content.starts_with("x-anthropic-billing-header-extra: keep"));
+    }
+
     // 2. system string & block array + thinking modes + output_config.effort
     {
         const std::string body = R"({
@@ -1923,7 +1942,7 @@ static void test_ple_ram_policy_and_graph_key() {
     EXTENSA_ASSERT(!high_ram_ple_policy(64 * G, 20 * G, false));   // 64 GiB host under memory pressure
     EXTENSA_ASSERT(!high_ram_ple_policy(64 * G, 51 * G, true));    // --expert-store mmap
     EXTENSA_ASSERT(!high_ram_ple_policy(47 * G, 40 * G, false));   // just below the 48 GiB total floor
-    EXTENSA_ASSERT(high_ram_ple_policy(60 * G + G / 2, 51 * G, false));  // Electra (60.5 GiB / 51 GiB)
+    EXTENSA_ASSERT(high_ram_ple_policy(60 * G + G / 2, 51 * G, false));  // Synthetic high-memory host (60.5 GiB / 51 GiB)
     EXTENSA_ASSERT(high_ram_ple_policy(48 * G, 32 * G, false));    // inclusive thresholds
 
     // Warmer pre-spawn gate: real tables need MemAvailable >= table + 8 GiB; synthetic (< 1 GiB) tables always pass.
@@ -1932,7 +1951,7 @@ static void test_ple_ram_policy_and_graph_key() {
     EXTENSA_ASSERT(!ple_ram_warm_mem_ok(G, 8 * G));                       // 1 GiB table needs 9 GiB
     EXTENSA_ASSERT(ple_ram_warm_mem_ok(G, 9 * G));                        // inclusive
     EXTENSA_ASSERT(!ple_ram_warm_mem_ok(10 * G, 17 * G));                 // 48 GiB hybrid host, experts resident
-    EXTENSA_ASSERT(ple_ram_warm_mem_ok(10 * G, 51 * G));                  // Electra
+    EXTENSA_ASSERT(ple_ram_warm_mem_ok(10 * G, 51 * G));                  // Synthetic high-memory host
     EXTENSA_ASSERT(!ple_ram_warm_mem_ok(UINT64_MAX - G, UINT64_MAX));     // no overflow in table + headroom
 
     // A default-constructed store is never RAM resident and has no mapping/warmer.

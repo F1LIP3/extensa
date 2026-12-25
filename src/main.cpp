@@ -43,6 +43,7 @@
 #ifndef _WIN32
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <liburing.h>
 #include <sys/utsname.h>
 #ifdef __GLIBC__
 #include <gnu/libc-version.h>
@@ -107,17 +108,45 @@ std::string compiled_models_list() {
     return s.empty() ? "(none)" : s;
 }
 
-constexpr const char* kExtensaVersion = "0.9.0";
+constexpr const char* kExtensaVersion = "1.0.0";
 
-void print_doctor() {
-    std::printf("Extensa %s (git %s)\n", kExtensaVersion, EXTENSA_REVISION);
+std::string doctor_json_quote(std::string_view value) {
+    std::string out;
+    out.reserve(value.size() + 8u);
+    out.push_back('"');
+    for (const unsigned char ch : value) {
+        switch (ch) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (ch < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", ch);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(ch));
+                }
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+int print_doctor(bool json_output) {
     std::string driver = "unknown";
     std::string cpu = "unknown";
+    std::string os_name;
 #ifdef _WIN32
-    std::puts("OS: Windows");
+    os_name = "Windows";
     if (const char* name = std::getenv("PROCESSOR_IDENTIFIER")) cpu = name;
-    const char* uring = "n/a";
-    const char* pcre = "linked";
+    const bool uring_ok = true;
+    const std::string uring_detail = "not applicable (Windows uses IOCP)";
+    const bool pcre_ok = true;
 #else
     struct utsname os{};
     uname(&os);
@@ -125,7 +154,7 @@ void print_doctor() {
 #ifdef __GLIBC__
     glibc = gnu_get_libc_version();
 #endif
-    std::printf("OS: %s %s %s, glibc %s\n", os.sysname, os.release, os.machine, glibc);
+    os_name = std::string(os.sysname) + " " + os.release + " " + os.machine + ", glibc " + glibc;
     std::ifstream("/sys/module/nvidia/version") >> driver;
     std::ifstream info("/proc/cpuinfo");
     for (std::string line; std::getline(info, line);) {
@@ -134,27 +163,97 @@ void print_doctor() {
             break;
         }
     }
-    const char* uring = dlsym(RTLD_DEFAULT, "io_uring_queue_init") ? "OK" : "missing";
-    const char* pcre = dlsym(RTLD_DEFAULT, "pcre2_compile_8") ? "OK" : "missing";
+    struct io_uring ring{};
+    const int uring_rc = io_uring_queue_init(2u, &ring, 0u);
+    const bool uring_ok = uring_rc == 0;
+    const std::string uring_detail = uring_ok ? "available" : std::string("unavailable: ") + std::strerror(-uring_rc);
+    if (uring_ok) io_uring_queue_exit(&ring);
+    const bool pcre_ok = dlsym(RTLD_DEFAULT, "pcre2_compile_8") != nullptr;
 #endif
-    std::printf("CPU: %s (%u threads), %.1f GiB RAM\n", cpu.c_str(), std::thread::hardware_concurrency(),
-                extensa::query_host_mem_info().total_bytes / 1073741824.0);
+
+    const auto mem = extensa::query_host_mem_info();
     int runtime = 0;
-    std::printf("NVIDIA driver: %s, CUDA runtime ", driver.c_str());
-    if (cudaRuntimeGetVersion(&runtime) == cudaSuccess) {
-        std::printf("%d.%d\n", runtime / 1000, runtime / 10 % 100);
-    } else {
-        std::puts("unavailable");
-    }
+    const cudaError_t runtime_status = cudaRuntimeGetVersion(&runtime);
+    int driver_api = 0;
+    const cudaError_t driver_api_status = cudaDriverGetVersion(&driver_api);
     cudaDeviceProp gpu{};
-    const auto status = cudaGetDeviceProperties(&gpu, 0);
-    if (status == cudaSuccess) {
-        std::printf("GPU 0: %s (sm_%d%d), %zu MiB VRAM\n", gpu.name, gpu.major, gpu.minor,
-                    gpu.totalGlobalMem >> 20);
+    const cudaError_t gpu_status = cudaGetDeviceProperties(&gpu, 0);
+    const bool driver_floor_ok =
+        driver_api_status == cudaSuccess && driver_api >= CUDART_VERSION;
+    const int sm = gpu.major * 10 + gpu.minor;
+    const bool isa_ok = gpu_status == cudaSuccess && sm >= 61 && sm <= 121;
+    const bool vram_ok = gpu_status == cudaSuccess && gpu.totalGlobalMem >= (8ull << 30);
+    const bool cuda_ok = runtime_status == cudaSuccess && driver_floor_ok && isa_ok && vram_ok;
+
+    std::error_code fs_err;
+    const std::filesystem::path disk_path = std::filesystem::current_path(fs_err);
+    const auto disk = fs_err ? std::filesystem::space_info{} : std::filesystem::space(disk_path, fs_err);
+    const uint64_t free_disk = fs_err ? 0ull : disk.available;
+    constexpr uint64_t kRecommendedFreeDisk = 55ull << 30;
+    const bool disk_ok = !fs_err && free_disk >= kRecommendedFreeDisk;
+
+    if (json_output) {
+        const auto boolean = [](bool value) { return value ? "true" : "false"; };
+        std::string out = "{";
+        out += "\"version\":" + doctor_json_quote(kExtensaVersion);
+        out += ",\"git\":" + doctor_json_quote(EXTENSA_REVISION);
+        out += ",\"os\":" + doctor_json_quote(os_name);
+        out += ",\"cpu\":" + doctor_json_quote(cpu);
+        out += ",\"threads\":" + std::to_string(std::thread::hardware_concurrency());
+        out += ",\"ram_bytes\":" + std::to_string(mem.total_bytes);
+        out += ",\"driver\":{\"version\":" + doctor_json_quote(driver);
+        out += ",\"cuda_api_version\":" + std::to_string(driver_api);
+        out += ",\"required_cuda_api_version\":" + std::to_string(CUDART_VERSION);
+        out += ",\"floor_ok\":" + std::string(boolean(driver_floor_ok)) + "}";
+        out += ",\"cuda_runtime\":{\"version\":" + std::to_string(runtime);
+        out += ",\"available\":" + std::string(boolean(runtime_status == cudaSuccess)) + "}";
+        out += ",\"gpu\":{\"name\":" + doctor_json_quote(gpu_status == cudaSuccess ? gpu.name : cudaGetErrorString(gpu_status));
+        out += ",\"sm\":" + std::to_string(sm) + ",\"isa_ok\":" + boolean(isa_ok);
+        out += ",\"vram_bytes\":" + std::to_string(gpu_status == cudaSuccess ? gpu.totalGlobalMem : 0ull);
+        out += ",\"vram_ok\":" + std::string(boolean(vram_ok)) + "}";
+        out += ",\"disk\":{\"path\":" + doctor_json_quote(disk_path.string());
+        out += ",\"available_bytes\":" + std::to_string(free_disk);
+        out += ",\"recommended_bytes\":" + std::to_string(kRecommendedFreeDisk);
+        out += ",\"ok\":" + std::string(boolean(disk_ok)) + "}";
+        out += ",\"io_uring\":{\"available\":" + std::string(boolean(uring_ok));
+        out += ",\"detail\":" + doctor_json_quote(uring_detail) + "}";
+        out += ",\"pcre2_available\":" + std::string(boolean(pcre_ok));
+        out += ",\"cuda_ok\":" + std::string(boolean(cuda_ok)) + "}";
+        std::puts(out.c_str());
     } else {
-        std::printf("GPU 0: %s\n", cudaGetErrorString(status));
+        std::printf("Extensa %s (git %s)\n", kExtensaVersion, EXTENSA_REVISION);
+        std::printf("OS: %s\n", os_name.c_str());
+        std::printf("CPU: %s (%u threads), %.1f GiB RAM\n", cpu.c_str(),
+                    std::thread::hardware_concurrency(), mem.total_bytes / 1073741824.0);
+        std::printf("NVIDIA driver: %s, CUDA driver API %s%d.%d (required >= %d.%d): %s\n",
+                    driver.c_str(), driver_api_status == cudaSuccess ? "" : "unavailable ",
+                    driver_api_status == cudaSuccess ? driver_api / 1000 : 0,
+                    driver_api_status == cudaSuccess ? driver_api / 10 % 100 : 0,
+                    CUDART_VERSION / 1000, CUDART_VERSION / 10 % 100,
+                    driver_floor_ok ? "OK" : "FAIL");
+        if (runtime_status == cudaSuccess) {
+            std::printf("CUDA runtime: %d.%d\n", runtime / 1000, runtime / 10 % 100);
+        } else {
+            std::printf("CUDA runtime: unavailable (%s)\n", cudaGetErrorString(runtime_status));
+        }
+        if (gpu_status == cudaSuccess) {
+            std::printf("GPU 0: %s (sm_%d%d), %zu MiB VRAM; ISA/VRAM: %s\n",
+                        gpu.name, gpu.major, gpu.minor, gpu.totalGlobalMem >> 20,
+                        isa_ok && vram_ok ? "OK" : "FAIL");
+        } else {
+            std::printf("GPU 0: %s; ISA/VRAM: FAIL\n", cudaGetErrorString(gpu_status));
+        }
+        if (fs_err) {
+            std::printf("Disk: unable to check %s (%s)\n", disk_path.string().c_str(), fs_err.message().c_str());
+        } else {
+            std::printf("Disk: %s free on %s (55 GiB recommended): %s\n",
+                        (std::to_string(free_disk >> 30) + " GiB").c_str(), disk_path.string().c_str(),
+                        disk_ok ? "OK" : "LOW");
+        }
+        std::printf("io_uring: %s\n", uring_detail.c_str());
+        std::printf("Libraries: PCRE2 %s\n", pcre_ok ? "OK" : "missing");
     }
-    std::printf("Libraries: liburing %s, PCRE2 %s\n", uring, pcre);
+    return cuda_ok ? 0 : 1;
 }
 
 void print_usage() {
@@ -166,7 +265,7 @@ void print_usage() {
         "  extensa tokenize    <model_dir> --prompt TEXT [--prompt-file PATH] [--effort LEVEL]\n"
         "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--buffered-ple|--direct-ple]\n"
         "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--image PATH]...\n"
-        "                      [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]] [--max-tokens N]\n"
+        "                      [--lora <lora_dir>] [--lora-allow-unapplied] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]] [--max-tokens N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N] [--effort LEVEL]\n"
         "                      [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple|--direct-ple] [--raw] [--profile]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N] [--json-object | --json-schema PATH]\n"
@@ -177,16 +276,17 @@ void print_usage() {
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--shard-tokens N]\n"
         "                      [--layers 19,23,27,31,35] [--tap-dtype fp8|bf16] [--fp8-tc 0|1] [--parity-decode [--parity-chunk 1..8]]\n"
         "                      [--dump-lm-head FILE.bf16]\n"
-        "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
+        "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-allow-unapplied] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
         "                      [--lazy-start] [--sse-keepalive-ms N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "  extensa up          [--harness pi|claude-code|codex|opencode|all] [--port 8087] [--dry-run]\n"
-        "  extensa doctor      Print system diagnostics for bug reports\n"
+        "  extensa doctor      Print system diagnostics for bug reports [--json]\n"
         "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME] [--api-key KEY] [--ctx N] [--config-path PATH])\n"
         "  extensa --help | --version\n"
         "\n"
+        "  generate defaults to --max-tokens 128; --expert-store ram|mmap and --expert-store-path PATH configure host expert storage.\n"
         "  qwen4_moe defaults: --kv-mode auto picks int4 on <= 10 GiB GPUs at --ctx >= 32768 (else int8); serve enables a\n"
         "  2,048 MiB lazy NVMe prefix cache when >= 16 GiB disk is free (--prefix-cache-disk-mib 0 disables); pass --expert-store mmap on 16 GB Linux hosts.\n"
         "  --effort LEVEL: off|none|disabled, minimal, low, medium, high, xhigh|max, or a number in [0, 1]; qwen4_moe folds\n"
@@ -540,7 +640,7 @@ int cmd_load_test_qwen4(const std::string& model_dir,
     }
 
     auto gib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0 * 1024.0); };
-    std::printf("\n=== Extensa Phase 1 Real-Model Load Verified (wall=%.2fs) ===\n", total_load_sec);
+    std::printf("\n=== Extensa Phase 1 Real-Model Load Complete (wall=%.2fs) ===\n", total_load_sec);
     std::printf("  Dense FP8 VRAM:         %.2f / %.2f GiB used (loaded & quantized in %.2fs)\n",
                 gib(w.dense_vram.used()), gib(w.dense_vram.capacity()), w.dense_load_sec);
     if (w.lora_loaded) {
@@ -1970,9 +2070,11 @@ int main(int argc, char** argv) {
             std::printf("extensa %s [models=%s]\n", kExtensaVersion, compiled_models_list().c_str());
             return 0;
         }
-        if (a1 == "doctor" && argc == 2) {
-            print_doctor();
-            return 0;
+        if (a1 == "doctor") {
+            if (argc == 2) return print_doctor(false);
+            if (argc == 3 && std::string_view(argv[2]) == "--json") return print_doctor(true);
+            std::fprintf(stderr, "Usage: extensa doctor [--json]\n");
+            return 2;
         }
         if (a1 == "setup") {
             return extensa::setup::run_setup_cli(argc, argv);
