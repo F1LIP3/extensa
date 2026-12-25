@@ -62,7 +62,8 @@ inline void test_w100_wave2a_b8_verify_cpu() {
         EXTENSA_ASSERT(sh1.use_wide && !sh1.use_tc_splitk2 && sh1.gu_grid == 513u && sh1.dn_blocks == 512u);
 
         const auto ao1 = plan_attn_out_q6_splitk4_grid(true, 1u, 2048u, 4096u, true);
-        EXTENSA_ASSERT(!ao1.use_splitk4);
+        EXTENSA_ASSERT(ao1.use_splitk4 && ao1.use_b1_vec && ao1.split_k == 4u && ao1.grid == 512u);
+        EXTENSA_ASSERT(ao1.partial_bytes == 32768u);
     }
 
     // 3. Large Blackwell B=2..8 default (batch_retile == false): Wave 2A grids!
@@ -457,7 +458,7 @@ inline void run_w100_wave2a_b8_verify_gpu_parity_tests() {
 
         float worst_r = 0.0f, worst_xn = 0.0f;
         double worst_cos = 1.0;
-        for (uint32_t B : {2u, 5u, 8u}) {
+        for (uint32_t B : {1u, 2u, 5u, 8u}) {
             EXTENSA_ASSERT(cudaMemcpy(d_R_ref, h_R0.data(), B * HC * R * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
             EXTENSA_ASSERT(cudaMemcpy(d_R_sk, h_R0.data(), B * HC * R * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
 
@@ -488,7 +489,11 @@ inline void run_w100_wave2a_b8_verify_gpu_parity_tests() {
             worst_r = std::fmax(worst_r, r_ma);
             worst_xn = std::fmax(worst_xn, x_ma);
             worst_cos = std::fmin(worst_cos, x_cs);
-            EXTENSA_ASSERT(r_ma < 1e-4f && x_ma < 1e-4f && x_cs > 0.9999999);
+            if (B == 1u) {
+                EXTENSA_ASSERT(r_ma < 2e-3f && x_ma < 2e-3f && x_cs > 0.99999);
+            } else {
+                EXTENSA_ASSERT(r_ma < 1e-4f && x_ma < 1e-4f && x_cs > 0.9999999);
+            }
 
             // CUDA graph capture & replay check at B=8.
             if (B == 8u) {

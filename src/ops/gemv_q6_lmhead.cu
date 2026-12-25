@@ -3089,6 +3089,11 @@ uint64_t gemv_q6_lmhead_screen_scratch_bytes(uint32_t rows, uint32_t cols, uint3
     const uint32_t k = (max_top_k > 64u) ? 64u : ((max_top_k == 0u) ? 1u : max_top_k);
     const uint32_t max_tiles = (rows + 15u) / 16u;
     const uint32_t num_ctas = std::min(std::max(max_tiles, 1u), lmhead_screen_ctas());
+    // G-ENG-A6: 680-CTA B=1 vector pass1 needs 680 cta_cand/cta_lb slots when b==1, k==1 on large Blackwell.
+    const uint32_t b1_vec_ctas = (b == 1u && k == 1u && large_blackwell_decode())
+        ? std::min(std::max((rows + 7u) / 8u, 1u), 680u)
+        : num_ctas;
+    const uint32_t cand_ctas = std::max(num_ctas, b1_vec_ctas);
     const uint32_t ngrp = cols >> 5;
     auto a256 = [](uint64_t n) { return (n + 255ull) & ~255ull; };
 
@@ -3096,8 +3101,8 @@ uint64_t gemv_q6_lmhead_screen_scratch_bytes(uint32_t rows, uint32_t cols, uint3
     total += a256(static_cast<uint64_t>(b) * cols * sizeof(uint16_t));           // x_f16
     total += a256(static_cast<uint64_t>(b) * ngrp * sizeof(float));              // x_gsum
     total += a256(static_cast<uint64_t>(b) * ngrp * sizeof(float));              // x_gabs
-    total += a256(static_cast<uint64_t>(num_ctas) * b * k * sizeof(uint64_t));   // cta_cand / final cta_topk
-    total += a256(static_cast<uint64_t>(num_ctas) * b * sizeof(uint64_t));       // cta_lb
+    total += a256(static_cast<uint64_t>(cand_ctas) * b * k * sizeof(uint64_t));  // cta_cand / final cta_topk
+    total += a256(static_cast<uint64_t>(cand_ctas) * b * sizeof(uint64_t));      // cta_lb
     total += a256(static_cast<uint64_t>(b) * k * sizeof(int32_t));               // seed_ids
     total += a256(static_cast<uint64_t>(b) * k * sizeof(float));                 // seed_vals
     total += a256(8ull * sizeof(float));                                         // thr_f32
@@ -3150,7 +3155,23 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
     // rescore, finalize -- same kernels and launch order, launched via pdl_launch). Both chains
     // share one scratch layout (the legacy chain leaves the done_ctr slot unused).
     const bool f6_chain = extensa::models::qwen4_moe::w5_fusion_switches().f6;
-    const bool b1_vec_screen = (batch == 1u && w.cols <= 2048u && b1_fusions_enabled());
+    // G-ENG-A6: decouple 680-CTA B=1 vector screened pass1 from regressed EXTENSA_B1_FUSIONS.
+    // Default ON on large Blackwell (>= 128 SMs), strictly OFF on 8 GB / small GPUs; honors
+    // EXTENSA_B1_LMHEAD_VEC=0 for standalone A/B gating and test b1_fusions overrides.
+    const bool use_b1_lmhead_vec = []() -> bool {
+        if (detail::sm61_device()) return false;
+        const int fusions_ov = get_b1_fusions_override();
+        if (fusions_ov >= 0) return fusions_ov != 0;
+        static const int env_val = [] {
+            const char* v = std::getenv("EXTENSA_B1_LMHEAD_VEC");
+            return (v && v[0] != '\0') ? std::atoi(v) : -1;
+        }();
+        if (!large_blackwell_decode()) return false;
+        return env_val != 0;
+    }();
+    const bool b1_vec_screen = (batch == 1u && w.cols <= 2048u && use_b1_lmhead_vec);
+    const uint32_t b1_vec_ctas = std::min((w.rows + 7u) / 8u, large_blackwell_decode() ? 680u : num_ctas);
+    const uint32_t cand_ctas = b1_vec_screen ? std::max(num_ctas, b1_vec_ctas) : num_ctas;
 
     for (uint32_t off = 0u; off < batch; off += 8u) {
         const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
@@ -3166,9 +3187,9 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
         auto* x_gabs = reinterpret_cast<float*>(base + pos);
         pos += a256(static_cast<uint64_t>(b) * ngrp * sizeof(float));
         auto* cta_cand = reinterpret_cast<uint64_t*>(base + pos);
-        pos += a256(static_cast<uint64_t>(num_ctas) * b * sizeof(uint64_t));
+        pos += a256(static_cast<uint64_t>(cand_ctas) * b * sizeof(uint64_t));
         auto* cta_lb = reinterpret_cast<uint64_t*>(base + pos);
-        const uint64_t cta_lb_bytes = a256(static_cast<uint64_t>(num_ctas) * b * sizeof(uint64_t));
+        const uint64_t cta_lb_bytes = a256(static_cast<uint64_t>(cand_ctas) * b * sizeof(uint64_t));
         pos += cta_lb_bytes;
         auto* seed_ids = reinterpret_cast<int32_t*>(base + pos);
         pos += a256(static_cast<uint64_t>(b) * sizeof(int32_t));
@@ -3183,17 +3204,17 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
         pos += ub_buf_bytes;
         auto* union_surv_ids = reinterpret_cast<int32_t*>(base + pos);
 
-        // Dedicated large-Blackwell B=1 4-launch vector screened chain (default ON on >=128-SM GPUs)
+        // Dedicated large-Blackwell B=1 4-launch 680-CTA vector screened chain (default ON on >=128-SM GPUs)
         // or W5A F6 fused chain (EXTENSA_W5_F6=1) vs the legacy 7-launch chain.
         if (b1_vec_screen) {
             if (!::extensa::pdl_launch("q6_screen_pass1_b1_vec", err, q6_screen_pass1_argmax_b1_vec_kernel,
-                                       dim3(num_ctas), dim3(256u), 0, cs,
+                                       dim3(b1_vec_ctas), dim3(256u), 0, cs,
                                        p0_base, w.row_scales, xb, x_f16, ub_f16, cta_cand, cta_lb,
                                        n_union, done_ctr, w.rows, w.cols))
                 return false;
             if (!::extensa::pdl_launch("q6_screen_seed_merge_eval", err, q6_screen_seed_merge_eval_kernel,
                                        dim3(1u), dim3(128u), 0, cs,
-                                       p0_base, p1_base, w.row_scales, x_f16, cta_cand, cta_lb, num_ctas,
+                                       p0_base, p1_base, w.row_scales, x_f16, cta_cand, cta_lb, b1_vec_ctas,
                                        thr_f32, 1u, w.rows, w.cols))
                 return false;
             if (!::extensa::pdl_launch("q6_screen_compact", err, q6_screen_compact_survivors_kernel,

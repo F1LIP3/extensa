@@ -542,6 +542,76 @@ __device__ __forceinline__ void gemv_q6_tc_batch8_tile_body(const uint8_t* __res
     }
 }
 
+// G-ENG-A3: Large-Blackwell B=1 SplitK=4 HFMA2 Vector Q6_32 GEMV for [2048, 4096] attention/GDN out_proj:
+// Grid: (rows / 16) * 4 = 512 CTAs (3.01 CTAs/SM on 170 SMs), Block: 128 (4 warps x 4 rows/warp).
+// Each warp owns 4 contiguous rows of one Q6Block1024Pod (100% weight preload BEFORE pdl_wait() with
+// L2::evict_first), loads x ONCE into FP16x8 registers and reuses it across all 4 rows via HFMA2
+// (q6_dot16_hfma2_xf16, zero I2F, zero MMA 7/8 column waste, ZERO retirement atomics!).
+// Emits coalesced UNSCALED FP32 partials [4, 1, rows] (32 KiB) into partial_out (idle d_b_hc_gate_),
+// reduced sum-before-row-scale by gr_post_residual_rmsnorm_splitk4 (0 extra launches/VRAM).
+template <bool StreamHints, bool PdlV2>
+__global__ void __launch_bounds__(128, 6)
+gemv_q6_splitk4_b1_vec_kernel(const uint8_t* __restrict__ blocks,
+                              const float* __restrict__ x,
+                              float* __restrict__ partial_out,
+                              uint32_t rows) {
+    constexpr uint32_t kNblk = 4u;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t p = lane >> 2;  // 0..7
+    const uint32_t c = lane & 3u;  // 0..3
+    const uint64_t pol = stream_evict_policy<StreamHints>();
+
+    const uint32_t row_tiles = rows >> 4;
+    const uint32_t row0 = (blockIdx.x % row_tiles) * 16u;
+    const uint32_t sk = blockIdx.x / row_tiles;  // 0..3 == Q6Block1024Pod index
+
+    // 100% weight preload BEFORE pdl_wait() (4 rows/warp x 1 Q6Block1024Pod = 28 regs/lane).
+    uint2 hi_w[4], lo0_w[4], lo1_w[4];
+    uint32_t gs_w[4];
+#pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const uint32_t r = row0 + warp * 4u + k;
+        const auto* bp = reinterpret_cast<const Q6Block1024Pod*>(blocks) + static_cast<size_t>(r) * kNblk + sk;
+        hi_w[k] = ld_w_u2<StreamHints>(bp->hi_pair + lane, pol);
+        gs_w[k] = ld_w_u32<StreamHints>(reinterpret_cast<const uint32_t*>(bp->gs) + p, pol);
+        lo0_w[k] = ld_w_u2<StreamHints>(bp->lo + p * 8u + c, pol);
+        lo1_w[k] = ld_w_u2<StreamHints>(bp->lo + p * 8u + 4u + c, pol);
+    }
+
+    if constexpr (PdlV2) ::extensa::pdl_wait();
+    const float* x_coh = PdlV2 ? pdl_coherent(x) : x;
+    const uint32_t k0 = sk * 1024u + p * 128u + c * 16u;
+    uint4 xv0a, xv0b, xv1a, xv1b;
+    if constexpr (PdlV2) {
+        load_x_f16_16_clamped_coherent(x_coh + k0, xv0a, xv0b);
+        load_x_f16_16_clamped_coherent(x_coh + k0 + 64u, xv1a, xv1b);
+    } else {
+        load_x_f16_16_clamped(x_coh + k0, xv0a, xv0b);
+        load_x_f16_16_clamped(x_coh + k0 + 64u, xv1a, xv1b);
+    }
+
+    __shared__ float s_out[16];
+    const uint32_t sh0 = (c >> 1) * 8u;
+    const uint32_t sh1 = (2u + (c >> 1)) * 8u;
+#pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const float gs0 = ue4m3_to_f32(static_cast<uint8_t>((gs_w[k] >> sh0) & 0xFFu));
+        const float gs1 = ue4m3_to_f32(static_cast<uint8_t>((gs_w[k] >> sh1) & 0xFFu));
+        const float d0 = q6_dot16_hfma2_xf16(lo0_w[k], hi_w[k].x, xv0a, xv0b);
+        const float d1 = q6_dot16_hfma2_xf16(lo1_w[k], hi_w[k].y, xv1a, xv1b);
+        const float acc = warp_sum(fmaf(d0, gs0, d1 * gs1)) * 128.0f;
+        if (lane == 0u) s_out[warp * 4u + k] = acc;
+    }
+
+    if constexpr (PdlV2) ::extensa::pdl_trigger();
+    __syncthreads();
+    if (tid < 16u) {
+        partial_out[static_cast<size_t>(sk) * rows + row0 + tid] = s_out[tid];
+    }
+}
+
 // Large-Blackwell B=2..8 SplitK=4 Full-Tile (16 rows/CTA) Q6_32 GEMV for [2048, 4096] attention/GDN out_proj:
 // Grid: (rows / 16) * 4 = 512 CTAs (3.01 CTAs/SM on 170 SMs), Block: 128 (4 warps/CTA).
 // Each CTA owns 1 Q6Block1024Pod (cols = 1024) and preloads BOTH p=warp and p=warp+4 (100% of weights!)
@@ -1701,9 +1771,9 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
 // gemv_q6_warp dot product from SMEM. NEVER cross-CTA atomics (Dead End #22).
 // =============================================================================
 
-// Exact gemv_q6_warp 4-nibble dot fragment (shared by the F3/F6/HC-B1 kernels).
-__device__ __forceinline__ float q6_warp_dot4(uint32_t lo_w, uint32_t hi_w, uint32_t j0,
-                                              uint32_t hi_base, float4 xv) {
+// Exact gemv_q6_warp 4-nibble dot fragment (retained for reference; B=1 kernels now use q6_dot16_h2_f32).
+[[maybe_unused]] __device__ __forceinline__ float q6_warp_dot4(uint32_t lo_w, uint32_t hi_w, uint32_t j0,
+                                                               uint32_t hi_base, float4 xv) {
     const float q0 = static_cast<float>(static_cast<int>(((lo_w >> (j0 * 4u)) & 0xFu) | (((hi_w >> (hi_base + j0 * 2u)) & 3u) << 4)) - 32);
     const float q1 = static_cast<float>(static_cast<int>(((lo_w >> (16u + j0 * 4u)) & 0xFu) | (((hi_w >> (16u + hi_base + j0 * 2u)) & 3u) << 4)) - 32);
     const float q2 = static_cast<float>(static_cast<int>(((lo_w >> ((j0 + 1u) * 4u)) & 0xFu) | (((hi_w >> (hi_base + (j0 + 1u) * 2u)) & 3u) << 4)) - 32);
@@ -1790,16 +1860,14 @@ hc_down_splitk_q6_b1_kernel(const uint8_t* __restrict__ blocks,
     const float gs1 = ue4m3_to_f32(static_cast<uint8_t>((gs_w >> ((2u + (c >> 1)) * 8u)) & 0xFFu));
 
     const uint32_t xf0 = sk * 1024u + p * 128u + c * 16u;
-    const float d0 = q6_warp_dot4(lo0.x, hi01.x, 0u, 0u, ld_f4(xf0 + 0u)) +
-                     q6_warp_dot4(lo0.x, hi01.x, 2u, 0u, ld_f4(xf0 + 4u)) +
-                     q6_warp_dot4(lo0.y, hi01.x, 0u, 8u, ld_f4(xf0 + 8u)) +
-                     q6_warp_dot4(lo0.y, hi01.x, 2u, 8u, ld_f4(xf0 + 12u));
+    const float d0 = q6_dot16_h2_f32(lo0, hi01.x,
+                                     ld_f4(xf0 + 0u), ld_f4(xf0 + 4u),
+                                     ld_f4(xf0 + 8u), ld_f4(xf0 + 12u));
 
     const uint32_t xf1 = xf0 + 64u;
-    const float d1 = q6_warp_dot4(lo1.x, hi01.y, 0u, 0u, ld_f4(xf1 + 0u)) +
-                     q6_warp_dot4(lo1.x, hi01.y, 2u, 0u, ld_f4(xf1 + 4u)) +
-                     q6_warp_dot4(lo1.y, hi01.y, 0u, 8u, ld_f4(xf1 + 8u)) +
-                     q6_warp_dot4(lo1.y, hi01.y, 2u, 8u, ld_f4(xf1 + 12u));
+    const float d1 = q6_dot16_h2_f32(lo1, hi01.y,
+                                     ld_f4(xf1 + 0u), ld_f4(xf1 + 4u),
+                                     ld_f4(xf1 + 8u), ld_f4(xf1 + 12u));
 
     float acc = warp_sum(fmaf(d0, gs0, d1 * gs1));
     if (lane == 0u) {
@@ -2701,7 +2769,9 @@ hc_up_mix_fp8_b1_kernel(const uint8_t* __restrict__ up_data,
     const float* partial_coh = pdl_coherent(partial);
     const float* xn_coh = pdl_coherent(xn);
 
-    __shared__ float s_lo[kLo];
+    __shared__ __align__(16) __half2 s_lo_h2[kLo >> 1];
+    __shared__ float s_max_w[2];
+    float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
     if (tid < (kLo >> 2)) {
         const uint32_t k4 = tid << 2;
         const auto load = [&](uint32_t sk) {
@@ -2722,35 +2792,78 @@ hc_up_mix_fp8_b1_kernel(const uint8_t* __restrict__ up_data,
         } else {
             sum = add(add(add(load(0), load(1)), load(2)), load(3));
         }
-        auto silu_h = [](float s) -> float {
+        auto silu_clamped = [](float s) -> float {
             const float v = s * 0.25f;
             const float y = v / (1.0f + __expf(-v));
-            return __half2float(__float2half_rn(fminf(fmaxf(y, -65504.0f), 65504.0f)));
+            return fminf(fmaxf(y, -65504.0f), 65504.0f);
         };
-        s_lo[k4 + 0u] = silu_h(sum.x);
-        s_lo[k4 + 1u] = silu_h(sum.y);
-        s_lo[k4 + 2u] = silu_h(sum.z);
-        s_lo[k4 + 3u] = silu_h(sum.w);
+        y0 = silu_clamped(sum.x);
+        y1 = silu_clamped(sum.y);
+        y2 = silu_clamped(sum.z);
+        y3 = silu_clamped(sum.w);
+        float m = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+        if (lane == 0u) s_max_w[warp] = m;
+    }
+    __syncthreads();
+    // Bound |x_h| <= 32.0 so 4-term FP16 HFMA2 with |w_fp8| <= 448 (4 * 448 * 32 = 57344 < 65504) never overflows.
+    const float max_abs = fmaxf(s_max_w[0], s_max_w[1]);
+    const float lo_scale = (max_abs > 32.0f) ? (max_abs * (1.0f / 32.0f)) : 1.0f;
+    if (tid < (kLo >> 2)) {
+        const uint32_t h_idx = tid << 1;
+        const float inv_s = (lo_scale > 1.0f) ? (1.0f / lo_scale) : 1.0f;
+        s_lo_h2[h_idx + 0u] = __floats2half2_rn(y0 * inv_s, y1 * inv_s);
+        s_lo_h2[h_idx + 1u] = __floats2half2_rn(y2 * inv_s, y3 * inv_s);
     }
     __syncthreads();
 
     float acc = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    auto h2_from_u32 = [](uint32_t u) -> __half2 { return *reinterpret_cast<const __half2*>(&u); };
+    auto fp8_lo_h2 = [&](uint32_t w) -> __half2 {
+        return h2_from_u32(fp8x2_to_f16x2_u32(static_cast<uint16_t>(w & 0xFFFFu)));
+    };
+    auto fp8_hi_h2 = [&](uint32_t w) -> __half2 {
+        return h2_from_u32(fp8x2_to_f16x2_u32(static_cast<uint16_t>(w >> 16)));
+    };
+#pragma unroll
+    for (uint32_t i = 0; i < kVecsPerLane; ++i) {
+        const uint32_t h_off = (c * 16u + i * kStrideBytes) >> 1;
+        const uint4 sx0 = *reinterpret_cast<const uint4*>(s_lo_h2 + h_off);
+        const uint4 sx1 = *reinterpret_cast<const uint4*>(s_lo_h2 + h_off + 4u);
+        __half2 a0 = __hmul2(fp8_lo_h2(wv[i].x), h2_from_u32(sx0.x));
+        a0 = __hfma2(fp8_hi_h2(wv[i].x), h2_from_u32(sx0.y), a0);
+        a0 = __hfma2(fp8_lo_h2(wv[i].y), h2_from_u32(sx0.z), a0);
+        a0 = __hfma2(fp8_hi_h2(wv[i].y), h2_from_u32(sx0.w), a0);
+        __half2 a1 = __hmul2(fp8_lo_h2(wv[i].z), h2_from_u32(sx1.x));
+        a1 = __hfma2(fp8_hi_h2(wv[i].z), h2_from_u32(sx1.y), a1);
+        a1 = __hfma2(fp8_lo_h2(wv[i].w), h2_from_u32(sx1.z), a1);
+        a1 = __hfma2(fp8_hi_h2(wv[i].w), h2_from_u32(sx1.w), a1);
+        const float2 f0 = __half22float2(a0);
+        const float2 f1 = __half22float2(a1);
+        acc += (f0.x + f0.y) + (f1.x + f1.y);
+    }
+#else
 #pragma unroll
     for (uint32_t i = 0; i < kVecsPerLane; ++i) {
         const uint32_t words[4] = {wv[i].x, wv[i].y, wv[i].z, wv[i].w};
-        const float* sx = s_lo + c * 16u + i * kStrideBytes;
+        const __half2* sxh = s_lo_h2 + ((c * 16u + i * kStrideBytes) >> 1);
 #pragma unroll
         for (uint32_t wi = 0; wi < 4u; ++wi) {
             const uint32_t h01 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(words[wi] & 0xFFFFu));
             const uint32_t h23 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(words[wi] >> 16));
             const float2 w01 = __half22float2(*reinterpret_cast<const __half2*>(&h01));
             const float2 w23 = __half22float2(*reinterpret_cast<const __half2*>(&h23));
-            acc = fmaf(w01.x, sx[wi * 4u + 0u], acc);
-            acc = fmaf(w01.y, sx[wi * 4u + 1u], acc);
-            acc = fmaf(w23.x, sx[wi * 4u + 2u], acc);
-            acc = fmaf(w23.y, sx[wi * 4u + 3u], acc);
+            const float2 x01 = __half22float2(sxh[wi * 2u + 0u]);
+            const float2 x23 = __half22float2(sxh[wi * 2u + 1u]);
+            acc = fmaf(w01.x, x01.x, acc);
+            acc = fmaf(w01.y, x01.y, acc);
+            acc = fmaf(w23.x, x23.x, acc);
+            acc = fmaf(w23.y, x23.y, acc);
         }
     }
+#endif
     acc += __shfl_xor_sync(0xffffffffu, acc, 1);
     acc += __shfl_xor_sync(0xffffffffu, acc, 2);
     if constexpr (kLanesPerDim == 8u) acc += __shfl_xor_sync(0xffffffffu, acc, 4);
@@ -2759,7 +2872,7 @@ hc_up_mix_fp8_b1_kernel(const uint8_t* __restrict__ up_data,
     __shared__ float s_mix[4][kDimsPerCta];
     if (c == 0u) {
         const float x0 = ld_coherent_f32(&xn_coh[static_cast<size_t>(warp) * kHidden + d]);
-        s_mix[warp][dl] = x0 * (1.0f / (1.0f + __expf(-(acc * sc))));
+        s_mix[warp][dl] = x0 * (1.0f / (1.0f + __expf(-(acc * (sc * lo_scale)))));
     }
     __syncthreads();
     if (tid < kDimsPerCta) {
@@ -3558,6 +3671,22 @@ bool gemv_q6_splitk4_batch(const Q6Matrix& w,
     }
     auto cs = static_cast<cudaStream_t>(stream);
     const uint32_t grid = (w.rows >> 4) * 4u;
+    if (batch == 1u && q6_b1_vec_enabled()) {
+        if (pdl_v2_enabled()) {
+            return ::extensa::pdl_launch("gemv_q6_splitk4_b1_vec", err,
+                                         gemv_q6_splitk4_b1_vec_kernel<true, true>,
+                                         dim3(grid), dim3(128u), 0, cs,
+                                         w.blocks, x_dev, partial_out_dev, w.rows);
+        }
+        gemv_q6_splitk4_b1_vec_kernel<true, false><<<grid, 128u, 0, cs>>>(
+            w.blocks, x_dev, partial_out_dev, w.rows);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("gemv_q6_splitk4_b1_vec launch: ") + cudaGetErrorString(e);
+            return false;
+        }
+        return true;
+    }
     if (pdl_v2_enabled()) {
         return ::extensa::pdl_launch("gemv_q6_splitk4_batch", err,
                                      gemv_q6_splitk4_tc_batch8_kernel<true, true>,

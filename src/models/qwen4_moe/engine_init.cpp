@@ -950,9 +950,89 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     }
 
     // 3. Activation & logits scratch
+    // G-ENG-A1a L2 persistence hot-prefix layout: pack ALL hot B=1..8 decode/verify activations,
+    // grouped MoE metadata, and small counters immediately after d_small_state_base_ + page tables
+    // (~37-39 MiB total, well inside RTX 5090's 48 MiB persisting L2 window). Move cold buffers
+    // (d_logits_ 7.58 MiB, d_verify_gdn_conv_in_ 15.0 MiB, verify rollback snapshots, W5C params)
+    // to the tail of runtime_vram_ outside the persisting L2 window. Total VRAM used is unchanged.
     auto alloc_f32 = [&](uint64_t n) -> float* {
         return static_cast<float*>(runtime_vram_.alloc(n * sizeof(float), 256));
     };
+
+    // 3a. Hot batched chunk/verify activations (used by both serve B=1 decode graph and DFlash2 B=8 verify).
+    d_x_bf16_scratch_ = static_cast<uint16_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim * 2u, 256));
+    d_b_emb_bf16_ = static_cast<uint16_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize * 2u, 256));
+    d_b_ple_fp8_ = static_cast<uint8_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kPleEmbedDim, 256));
+    d_b_R_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim);
+    d_b_xn_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim);
+    d_b_hc_lo_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcLowRank);
+    d_b_hc_gate_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim);
+    d_b_hc_inject_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcCount);
+    d_b_mixed_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
+    d_b_block_out_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
+    // Keep >= 1 MiB for gemv_q6_lmhead_argmax_batch (970 KB) and topk_batch_f32 (256 KB);
+    // widened on large Blackwell to fit 340-CTA lm_head top-K (V <= 8, k <= 64, ~1.36 MiB).
+    d_b_tmp8192_ = alloc_f32(tmp8192_floats);
+    d_b_tmp8192_bytes_ = static_cast<size_t>(tmp8192_floats * sizeof(float));
+    d_b_tmp4096_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kGdnValDim);
+    d_b_tmp2048_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
+    // Keep >= 16,384 floats (64 KB) each for GPU repetition penalty scratch!
+    d_b_tmp512_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kIdxProjOut, 16384ull));
+    d_b_tmp512_b_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kQsaKvDim, 16384ull));
+    d_b_tmp512_c_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kSharedInter, 16384ull));
+    d_b_small_a_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kNumExperts);
+    d_b_small_b_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kGdnValHeads);
+    d_b_router_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK * sizeof(int32_t), 256));
+    d_b_router_weights_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK);
+    d_b_slot_ptrs_ = static_cast<const uint8_t**>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK * sizeof(const uint8_t*), 256));
+    d_b_hit_weights_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK);
+    d_b_q8_pkt_ = static_cast<uint8_t*>(
+        runtime_vram_.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * (S::kHiddenSize >> 4) * 24u, 256));
+
+    // Hot grouped GPU MoE scratch (B <= 16, topk=8 -> max 128 pairs).
+    // Pack all 5 metadata arrays contiguously (6,144 B) + Stage 5B device expert map (40 KB) & hit count!
+    d_b_moe_inter_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK * S::kMoeInter);
+    auto* d_g_meta = static_cast<uint8_t*>(runtime_vram_.alloc(6144u, 256));
+    d_g_unique_slots_ = reinterpret_cast<const uint8_t**>(d_g_meta);
+    d_g_unique_off_ = reinterpret_cast<uint32_t*>(d_g_meta + 2048u);
+    d_g_unique_cnt_ = reinterpret_cast<uint32_t*>(d_g_meta + 3072u);
+    d_g_pair_tok_ = reinterpret_cast<uint32_t*>(d_g_meta + 4096u);
+    d_g_pair_w_ = reinterpret_cast<float*>(d_g_meta + 5120u);
+    d_expert_to_slot_ = static_cast<int32_t*>(runtime_vram_.alloc(S::kTotalExperts * sizeof(int32_t), 256));
+    d_num_unique_hits_ = static_cast<uint32_t*>(runtime_vram_.alloc(sizeof(uint32_t), 256));
+    device_expert_map_dirty_ = true;
+
+    // Hot Wave 5B W5 scratch & self-resetting retirement counters (allocated ONLY when matching switch is on).
+    {
+        if (budget_f1) {
+            d_w5_f1_r_ = alloc_f32(S::kHcStreamDim);
+            d_w5_f1_inj_ = alloc_f32(S::kHcCount);
+            d_b_w5_f1_r_ = alloc_f32(8ull * S::kHcStreamDim);
+            d_b_w5_f1_inj_ = alloc_f32(8ull * S::kHcCount);
+        }
+        if (budget_f2) {
+            // Fused BF16 router retirement counter: the last CTA self-resets it to 0 (graph-replay
+            // safe), so it only needs to start at 0. Zero it once at alloc.
+            d_w5_router_done_ = static_cast<uint32_t*>(runtime_vram_.alloc(4, 256));
+            const uint32_t zero = 0;
+            if (!cuda_copy_h2d_async(d_w5_router_done_, &zero, sizeof(uint32_t), stream_, err)) return false;
+            if (!cuda_stream_sync(stream_, err)) return false;
+        }
+        if (budget_moe_epi && active_expert_slots_ >= S::kTotalExperts) {
+            // Fused MoE epilogue retirement counter: self-resetting (graph-replay safe), zeroed once at init.
+            d_moe_epilogue_done_ = static_cast<uint32_t*>(runtime_vram_.alloc(4, 256));
+            if (d_moe_epilogue_done_ == nullptr) {
+                err = "runtime_vram_ arena exhausted during init (used=" + std::to_string(runtime_vram_.used()) +
+                      ", cap=" + std::to_string(runtime_vram_.capacity()) + ")";
+                return false;
+            }
+            const uint32_t zero = 0u;
+            if (!cuda_copy_h2d_async(d_moe_epilogue_done_, &zero, sizeof(uint32_t), stream_, err)) return false;
+            if (!cuda_stream_sync(stream_, err)) return false;
+        }
+    }
+
+    // Hot single-token eager decode scratch + QSA sparse indexer cells/scores.
     d_emb_bf16_ = static_cast<uint16_t*>(runtime_vram_.alloc(S::kHiddenSize * sizeof(uint16_t), 256));
     d_R_ = alloc_f32(S::kHcStreamDim);
     d_xn_ = alloc_f32(S::kHcStreamDim);
@@ -1006,22 +1086,14 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_hit_weights_ = alloc_f32(S::kTopK);
     d_cpu_moe_out_ = alloc_f32(S::kHiddenSize);
     d_miss_staging_ = nullptr;
-
-    d_logits_ = static_cast<float*>(runtime_vram_.alloc(static_cast<uint64_t>(logits_alloc_bytes_), 256));
     d_argmax_id_ = static_cast<int32_t*>(runtime_vram_.alloc(sizeof(int32_t), 256));
 
-    // Grouped GPU MoE scratch (B <= 16, topk=8 -> max 128 pairs).
-    // Pack all 5 metadata arrays contiguously (6,144 B) + Stage 5B device expert map (40 KB) & hit count!
-    d_b_moe_inter_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK * S::kMoeInter);
-    auto* d_g_meta = static_cast<uint8_t*>(runtime_vram_.alloc(6144u, 256));
-    d_g_unique_slots_ = reinterpret_cast<const uint8_t**>(d_g_meta);
-    d_g_unique_off_ = reinterpret_cast<uint32_t*>(d_g_meta + 2048u);
-    d_g_unique_cnt_ = reinterpret_cast<uint32_t*>(d_g_meta + 3072u);
-    d_g_pair_tok_ = reinterpret_cast<uint32_t*>(d_g_meta + 4096u);
-    d_g_pair_w_ = reinterpret_cast<float*>(d_g_meta + 5120u);
-    d_expert_to_slot_ = static_cast<int32_t*>(runtime_vram_.alloc(S::kTotalExperts * sizeof(int32_t), 256));
-    d_num_unique_hits_ = static_cast<uint32_t*>(runtime_vram_.alloc(sizeof(uint32_t), 256));
-    device_expert_map_dirty_ = true;
+    // End of persisting L2 hot prefix (~37-39 MiB): everything before this point stays pinned
+    // inside RTX 5090's 48 MiB persisting L2 window; cold buffers below sit in the tail.
+    const uint64_t l2_hot_prefix_bytes = align_up(runtime_vram_.used(), 256);
+
+    // 3b. Cold tail: logits scratch + DFlash2 verify rollback buffers + W5C unified-spec params.
+    d_logits_ = static_cast<float*>(runtime_vram_.alloc(static_cast<uint64_t>(logits_alloc_bytes_), 256));
 
     // DFlash2 verify rollback buffers (Stage 4 R4: immutable GDN state + immutable conv_hist + immutable ple_hist!)
     if (drafter_) {
@@ -1102,98 +1174,45 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         d_p_pair_w_ = nullptr;
     }
 
-    // Batched chunk/verify scratch (Stage 4 R2+R5: NO permanent 32 MiB d_w_bf16_scratch_; B=16 activations!)
-    d_x_bf16_scratch_ = static_cast<uint16_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim * 2u, 256));
-    d_b_emb_bf16_ = static_cast<uint16_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize * 2u, 256));
-    d_b_ple_fp8_ = static_cast<uint8_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kPleEmbedDim, 256));
-    d_b_R_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim);
-    d_b_xn_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim);
-    d_b_hc_lo_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcLowRank);
-    d_b_hc_gate_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim);
-    d_b_hc_inject_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcCount);
-    // Wave 5B W5 scratch: allocated ONLY when the matching switch is on (zero VRAM delta when all off).
-    {
-        if (budget_f1) {
-            d_w5_f1_r_ = alloc_f32(S::kHcStreamDim);
-            d_w5_f1_inj_ = alloc_f32(S::kHcCount);
-            d_b_w5_f1_r_ = alloc_f32(8ull * S::kHcStreamDim);
-            d_b_w5_f1_inj_ = alloc_f32(8ull * S::kHcCount);
+    if (budget_w5c && active_expert_slots_ >= S::kTotalExperts) {
+        // Wave 5C unified spec graph: persistent device params slot (ONE H2D per round) +
+        // per-QSA-layer commit descriptors for spec_fold_qsa_compact_and_append_all_layers_dev.
+        d_w5c_params_ = static_cast<kernels::VerifyAcceptParams*>(
+            runtime_vram_.alloc(sizeof(kernels::VerifyAcceptParams), 256));
+        d_w5c_qsa_descs_ = static_cast<kernels::QsaLayerCommitDesc*>(runtime_vram_.alloc(
+            static_cast<uint64_t>(S::kNumQsaLayers) * sizeof(kernels::QsaLayerCommitDesc), 256));
+        if (d_w5c_params_ == nullptr || d_w5c_qsa_descs_ == nullptr) {
+            err = "runtime_vram_ arena exhausted during init (used=" + std::to_string(runtime_vram_.used()) +
+                  ", cap=" + std::to_string(runtime_vram_.capacity()) + ")";
+            return false;
         }
-        if (budget_f2) {
-            // Fused BF16 router retirement counter: the last CTA self-resets it to 0 (graph-replay
-            // safe), so it only needs to start at 0. Zero it once at alloc.
-            d_w5_router_done_ = static_cast<uint32_t*>(runtime_vram_.alloc(4, 256));
-            const uint32_t zero = 0;
-            if (!cuda_copy_h2d_async(d_w5_router_done_, &zero, sizeof(uint32_t), stream_, err)) return false;
-            if (!cuda_stream_sync(stream_, err)) return false;
-        }
-        if (budget_moe_epi && active_expert_slots_ >= S::kTotalExperts) {
-            // Fused MoE epilogue retirement counter: self-resetting (graph-replay safe), zeroed once at init.
-            d_moe_epilogue_done_ = static_cast<uint32_t*>(runtime_vram_.alloc(4, 256));
-            if (d_moe_epilogue_done_ == nullptr) {
-                err = "runtime_vram_ arena exhausted during init (used=" + std::to_string(runtime_vram_.used()) +
-                      ", cap=" + std::to_string(runtime_vram_.capacity()) + ")";
-                return false;
+        {
+            EXTENSA_ASSERT(d_verify_qsa_idx_k_ != nullptr);
+            std::array<kernels::QsaLayerCommitDesc, S::kNumQsaLayers> descs{};
+            // Fill once: KV page views, indexer K RMSNorm gammas, idx tails and saved verify
+            // indexer-K rows are stable for the session (same mapping the legacy per-layer loop uses).
+            uint32_t qsa_i = 0u;
+            for (uint32_t l = 0u; l < S::kNumLayers && qsa_i < S::kNumQsaLayers; ++l) {
+                if (!w_->layers[l].is_qsa) continue;
+                kernels::QsaLayerCommitDesc desc{};
+                desc.kv = kv_view(qsa_i);
+                desc.idx_k_ln = w_->layers[l].idx_k_ln;
+                desc.idx_tail = reinterpret_cast<uint8_t*>(d_idx_tail_[qsa_i]);
+                desc.saved_idx_k =
+                    d_verify_qsa_idx_k_ + static_cast<size_t>(qsa_i) * kMaxVerifyWindow * S::kIdxHeadDim;
+                descs[qsa_i] = desc;
+                ++qsa_i;
             }
-            const uint32_t zero = 0u;
-            if (!cuda_copy_h2d_async(d_moe_epilogue_done_, &zero, sizeof(uint32_t), stream_, err)) return false;
-            if (!cuda_stream_sync(stream_, err)) return false;
-        }
-        if (budget_w5c && active_expert_slots_ >= S::kTotalExperts) {
-            // Wave 5C unified spec graph: persistent device params slot (ONE H2D per round) +
-            // per-QSA-layer commit descriptors for spec_fold_qsa_compact_and_append_all_layers_dev.
-            d_w5c_params_ = static_cast<kernels::VerifyAcceptParams*>(
-                runtime_vram_.alloc(sizeof(kernels::VerifyAcceptParams), 256));
-            d_w5c_qsa_descs_ = static_cast<kernels::QsaLayerCommitDesc*>(runtime_vram_.alloc(
-                static_cast<uint64_t>(S::kNumQsaLayers) * sizeof(kernels::QsaLayerCommitDesc), 256));
-            if (d_w5c_params_ == nullptr || d_w5c_qsa_descs_ == nullptr) {
-                err = "runtime_vram_ arena exhausted during init (used=" + std::to_string(runtime_vram_.used()) +
-                      ", cap=" + std::to_string(runtime_vram_.capacity()) + ")";
-                return false;
-            }
-            {
-                EXTENSA_ASSERT(d_verify_qsa_idx_k_ != nullptr);
-                std::array<kernels::QsaLayerCommitDesc, S::kNumQsaLayers> descs{};
-                // Fill once: KV page views, indexer K RMSNorm gammas, idx tails and saved verify
-                // indexer-K rows are stable for the session (same mapping the legacy per-layer loop uses).
-                uint32_t qsa_i = 0u;
-                for (uint32_t l = 0u; l < S::kNumLayers && qsa_i < S::kNumQsaLayers; ++l) {
-                    if (!w_->layers[l].is_qsa) continue;
-                    kernels::QsaLayerCommitDesc desc{};
-                    desc.kv = kv_view(qsa_i);
-                    desc.idx_k_ln = w_->layers[l].idx_k_ln;
-                    desc.idx_tail = reinterpret_cast<uint8_t*>(d_idx_tail_[qsa_i]);
-                    desc.saved_idx_k =
-                        d_verify_qsa_idx_k_ + static_cast<size_t>(qsa_i) * kMaxVerifyWindow * S::kIdxHeadDim;
-                    descs[qsa_i] = desc;
-                    ++qsa_i;
-                }
-                EXTENSA_ASSERT(qsa_i == S::kNumQsaLayers);
-                if (!cuda_copy_h2d(d_w5c_qsa_descs_, descs.data(), sizeof(descs), err)) return false;
-            }
+            EXTENSA_ASSERT(qsa_i == S::kNumQsaLayers);
+            if (!cuda_copy_h2d(d_w5c_qsa_descs_, descs.data(), sizeof(descs), err)) return false;
         }
     }
-    d_b_mixed_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
-    d_b_block_out_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
-    // Keep >= 1 MiB for gemv_q6_lmhead_argmax_batch (970 KB) and topk_batch_f32 (256 KB);
-    // widened on large Blackwell to fit 340-CTA lm_head top-K (V <= 8, k <= 64, ~1.36 MiB).
-    d_b_tmp8192_ = alloc_f32(tmp8192_floats);
-    d_b_tmp8192_bytes_ = static_cast<size_t>(tmp8192_floats * sizeof(float));
-    d_b_tmp4096_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kGdnValDim);
-    d_b_tmp2048_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
-    // Keep >= 16,384 floats (64 KB) each for GPU repetition penalty scratch!
-    d_b_tmp512_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kIdxProjOut, 16384ull));
-    d_b_tmp512_b_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kQsaKvDim, 16384ull));
-    d_b_tmp512_c_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kSharedInter, 16384ull));
-    d_b_small_a_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kNumExperts);
-    d_b_small_b_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kGdnValHeads);
-    d_b_router_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK * sizeof(int32_t), 256));
-    d_b_router_weights_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK);
-    d_b_slot_ptrs_ = static_cast<const uint8_t**>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK * sizeof(const uint8_t*), 256));
-    d_b_hit_weights_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK);
-    d_b_q8_pkt_ = static_cast<uint8_t*>(
-        runtime_vram_.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * (S::kHiddenSize >> 4) * 24u, 256));
-    if (!d_b_q8_pkt_) {
+
+    const bool runtime_allocs_ok =
+        d_b_q8_pkt_ != nullptr && d_argmax_id_ != nullptr && d_logits_ != nullptr &&
+        (!drafter_ || (d_pen_counts_ != nullptr &&
+                       (decode_pcie_stage_slots_ == 0u || d_p_unique_slots_ != nullptr)));
+    if (!runtime_allocs_ok) {
         err = "runtime_vram_ arena exhausted during init (used=" + std::to_string(runtime_vram_.used()) +
               ", cap=" + std::to_string(runtime_vram_.capacity()) + ")";
         return false;
@@ -1317,9 +1336,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             gpu_per_hit_ms_ = std::clamp(0.0065 * sm_ratio, 0.002, 0.025);
 
             // CUDA 13 L2 Set-Aside Persistence: pin hot decode GDN states + conv/PLE states +
-            // HC residual / activation buffers in persisting L2 (default ON on >= 48 MiB L2 GPUs,
+            // HC residual / hot d_b_* activation buffers in persisting L2 (default ON on >= 48 MiB L2 GPUs,
             // opt-in/env-gated via EXTENSA_L2_PERSIST=auto|0|1 and EXTENSA_L2_PERSIST_MB).
-            const uint64_t l2_target_bytes = runtime_vram_.used();
+            // Target only the hot prefix (~37-39 MiB), excluding cold d_logits_ & verify rollback tail.
+            const uint64_t l2_target_bytes = l2_hot_prefix_bytes;
             const L2PersistPlan l2_plan = compute_l2_persist_plan(
                 dev.l2_cache_bytes, dev.max_persisting_l2_bytes, dev.access_policy_max_window_bytes,
                 l2_target_bytes, l2_persist_mode(), l2_persist_mb_setting());
@@ -1348,9 +1368,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
                             l2_persist_window_ = win;
                             std::fprintf(stderr,
                                          "[extensa] L2 persistence: set_aside=%.1f MiB window=%.1f MiB "
-                                         "(L2=%.1f MiB, max=%.1f MiB)\n",
+                                         "hot_prefix=%.1f MiB (L2=%.1f MiB, max=%.1f MiB)\n",
                                          static_cast<double>(applied_bytes) / (1024.0 * 1024.0),
                                          static_cast<double>(win_bytes) / (1024.0 * 1024.0),
+                                         static_cast<double>(l2_hot_prefix_bytes) / (1024.0 * 1024.0),
                                          static_cast<double>(dev.l2_cache_bytes) / (1024.0 * 1024.0),
                                          static_cast<double>(dev.max_persisting_l2_bytes) / (1024.0 * 1024.0));
                         } else {

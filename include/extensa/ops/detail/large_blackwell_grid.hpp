@@ -125,26 +125,28 @@ inline constexpr SharedMxFp8GridPlan plan_shared_mxfp8_grid(bool large_blackwell
 
 struct AttnOutSplitK4GridPlan {
     bool use_splitk4{false};
+    bool use_b1_vec{false};
     uint32_t split_k{1u};
     uint32_t row_tiles{0u};
     uint32_t grid{0u};
     uint32_t partial_bytes{0u};
 };
 
-// Large-Blackwell B=2..8 attention/GDN output projection ([2048, 4096] Q6_32) SplitK=4 plan:
-// 128 full 16-row m16n8k16 tiles x 4 K-splits = 512 CTAs (3.01 CTAs/SM on 170 SMs, eliminating
-// HalfTile's 1.51-wave imbalance and 2x activation L2 traffic). FP32 partials [4, B, 2048]
-// (<= 256 KB for B <= 8) live inside the idle d_b_hc_gate_ (512 KB) buffer and are reduced
-// directly inside gr_post_residual_rmsnorm_splitk4 with zero extra kernel launches or VRAM.
+// Large-Blackwell B=1..8 attention/GDN output projection ([2048, 4096] Q6_32) SplitK=4 plan:
+// 128 full 16-row tiles x 4 K-splits = 512 CTAs (3.01 CTAs/SM on 170 SMs; B=1 uses the 4-rows/warp
+// HFMA2 vector kernel with 0 retirement atomics; B=2..8 uses full-tile m16n8k16 TC). Unscaled FP32
+// partials [4, B, 2048] (32 KB at B=1, <= 256 KB at B=8) live inside the idle d_b_hc_gate_ (512 KB)
+// buffer and are reduced directly inside gr_post_residual_rmsnorm_splitk4 with zero extra launches/VRAM.
 inline constexpr AttnOutSplitK4GridPlan plan_attn_out_q6_splitk4_grid(bool large_blackwell,
                                                                       uint32_t batch,
                                                                       uint32_t rows,
                                                                       uint32_t cols,
                                                                       bool packed_q6) {
     AttnOutSplitK4GridPlan p{};
-    p.use_splitk4 = large_blackwell && packed_q6 && batch >= 2u && batch <= 8u &&
+    p.use_splitk4 = large_blackwell && packed_q6 && batch >= 1u && batch <= 8u &&
                     rows == 2048u && cols == 4096u;
     if (p.use_splitk4) {
+        p.use_b1_vec = (batch == 1u);
         p.split_k = 4u;
         p.row_tiles = rows / 16u;
         p.grid = p.row_tiles * p.split_k;

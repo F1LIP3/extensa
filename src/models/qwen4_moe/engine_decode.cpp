@@ -2440,7 +2440,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                d_moe_epilogue_done_ != nullptr && q6_b1_packed_supported(lw.qsa_o);
     };
     const bool splitk4_attn_out_g = (!w5_fusion_switches().f1 && all_vram_g && !use_sm61_q8_g &&
-                                     ops::large_blackwell_decode() && batch >= 2u && batch <= 8u);
+                                     ops::large_blackwell_decode() && batch >= 1u && batch <= 8u);
     auto can_splitk4_attn_out = [&](const ops::Q6Matrix& m) -> bool {
         return splitk4_attn_out_g && m.bf16_ref == nullptr && !m.is_nvfp4() && !ops::q6_is_bitplane(m) &&
                m.blocks != nullptr && m.row_scales != nullptr &&
@@ -2715,12 +2715,17 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                            d_base_pos_g);
         }
         // Sparse body (> 2,048 ctx): branching shapes are baked by value exactly like the eager sparse path.
+        // G-ENG-B1: reuse idle qsa_split_buf_g (d_logits_ / d_b_xn_) as multi-CTA GVR scratch (0 extra VRAM).
+        void* par_scratch_g = (static_cast<size_t>(chunk_split_floats_g) * sizeof(float) >=
+                               kernels::qsa_radix_par_scratch_bytes(8u))
+                                  ? static_cast<void*>(qsa_split_buf_g)
+                                  : nullptr;
         if (!kernels::qsa_indexer_select_window(d_b_tmp512_, S::kIdxProjOut, lw.idx_q_ln, nullptr,
                                                 d_idx_scores_, static_scores_stride_g, d_idx_cells_,
                                                 base_pos, batch, budget_g,
                                                 S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
                                                 eps, w_->config.rope_theta, stream_, rerr, kv, branch_split,
-                                                0, nullptr, false, false, nullptr, tree, d_base_pos_g,
+                                                0, nullptr, false, false, par_scratch_g, tree, d_base_pos_g,
                                                 d_rope_delta_g)) {
             return false;
         }
@@ -2788,7 +2793,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                           std::string& rerr, MoeAuxJoinGuard* aux_join = nullptr) -> bool {
         const auto& lw = w_->layers[l];
         bool post_attn_res_done = gdn_b1_out_res_fused(l);
-        // B=1 fused residual (Wave 2B) and B=2..8 SplitK4 (Wave 2A) are mutually exclusive by batch.
+        // B=1 fused residual (EXTENSA_B1_FUSIONS=1) takes precedence when enabled; otherwise B=1..8 use SplitK4.
         const bool use_splitk4_out = !post_attn_res_done && !qsa_b1_out_res_fused(l) &&
                                      can_splitk4_attn_out(lw.is_qsa ? lw.qsa_o : lw.gdn_out);
         if (lw.is_qsa) {

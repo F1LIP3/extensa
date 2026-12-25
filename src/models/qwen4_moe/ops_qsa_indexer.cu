@@ -1882,7 +1882,9 @@ qsa_gvr_guess_kernel(const float* __restrict__ block_scores_batch,
                      int32_t budget,
                      uint32_t branch_split,
                      TreeSpecDesc tree,
-                     uint32_t warm_slot) {
+                     uint32_t warm_slot,
+                     const int32_t* __restrict__ base_pos_dev = nullptr) {
+    if (base_pos_dev != nullptr) orig_base_pos = *base_pos_dev;
     const uint32_t step = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     const uint32_t wid = tid >> 5;
@@ -2025,7 +2027,9 @@ qsa_gvr_collect_refine_kernel(const float* __restrict__ block_scores_batch,
                               int32_t budget,
                               uint32_t branch_split,
                               TreeSpecDesc tree,
-                              uint32_t warm_slot) {
+                              uint32_t warm_slot,
+                              const int32_t* __restrict__ base_pos_dev = nullptr) {
+    if (base_pos_dev != nullptr) orig_base_pos = *base_pos_dev;
     const uint32_t p = blockIdx.x;
     const uint32_t P = gridDim.x;
     const uint32_t step = blockIdx.y;
@@ -2061,7 +2065,19 @@ qsa_gvr_collect_refine_kernel(const float* __restrict__ block_scores_batch,
     };
 
     if (g.need_blocks == 0u) {
-        if (p == 0u) write_tails();
+        if (p == 0u) {
+            const int32_t tail = static_cast<int32_t>(g.comm_tail_len + g.b_tail_len);
+            if (budget >= tail) {
+                write_tails();
+            } else if constexpr (!CompactBlocks) {
+                if (static_cast<int32_t>(tid) < budget) {
+                    const uint32_t seq_len =
+                        static_cast<uint32_t>(qsa_tree_seq_len(orig_base_pos, gstep, branch_split, tree));
+                    const int32_t idx = static_cast<int32_t>(seq_len) - budget + static_cast<int32_t>(tid);
+                    out_cells[tid] = qsa_tree_dense_slot(orig_base_pos, gstep, idx, branch_split, tree);
+                }
+            }
+        }
         pdl_trigger();
         return;
     }
@@ -2681,7 +2697,7 @@ static uint32_t choose_radix_par_p(uint32_t b, uint32_t max_blocks) {
 
 // Fallback device scratch (~70 KiB) allocated ONLY if caller passed par_radix_scratch_dev == nullptr
 // AND max_blocks > 32768 (seq_len > 128K). Zero bytes allocated on <= 128K or when engine passes qsa_split_buf!
-static QsaRadixParRowState* get_lazy_radix_par_scratch(uint32_t rows) {
+static QsaRadixParRowState* get_lazy_radix_par_scratch(uint32_t rows, bool allow_alloc = true) {
     if (rows > 8u) return nullptr;
     static std::mutex mu;
     static std::unordered_map<int, QsaRadixParRowState*> cached;
@@ -2689,6 +2705,7 @@ static QsaRadixParRowState* get_lazy_radix_par_scratch(uint32_t rows) {
     if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
     std::lock_guard<std::mutex> lk(mu);
     if (const auto it = cached.find(dev); it != cached.end()) return it->second;
+    if (!allow_alloc) return nullptr;
     QsaRadixParRowState* ptr = nullptr;
     if (cudaMalloc(&ptr, 8u * sizeof(QsaRadixParRowState)) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -2781,11 +2798,15 @@ static bool launch_gvr_window_chunk(const float* block_scores_batch_dev,
                                     cudaStream_t cs,
                                     std::string& err,
                                     TreeSpecDesc tree = {},
-                                    uint32_t warm_slot = 15u) {
+                                    uint32_t warm_slot = 15u,
+                                    const int32_t* base_pos_dev = nullptr) {
     EXTENSA_ASSERT(b >= 1u && b <= 8u);
     auto* states = static_cast<QsaGvrRowState*>(par_radix_scratch_dev);
     if (states == nullptr) {
-        states = reinterpret_cast<QsaGvrRowState*>(get_lazy_radix_par_scratch(b));
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool allow_alloc =
+            (cudaStreamIsCapturing(cs, &cap_status) == cudaSuccess) && (cap_status == cudaStreamCaptureStatusNone);
+        states = reinterpret_cast<QsaGvrRowState*>(get_lazy_radix_par_scratch(b, allow_alloc));
     }
     if (states == nullptr) {
         if (compact_blocks) {
@@ -2797,28 +2818,39 @@ static bool launch_gvr_window_chunk(const float* block_scores_batch_dev,
         return pdl_launch("qsa_indexer_radix_compact_window_fb", err, qsa_indexer_radix_compact_window_kernel,
                           dim3(b), dim3(256u), 0, cs,
                           block_scores_batch_dev, scores_stride, out_batch_dev,
-                          orig_base_pos, step_off, budget, branch_split, tree, static_cast<const int32_t*>(nullptr));
+                          orig_base_pos, step_off, budget, branch_split, tree, base_pos_dev);
     }
 
-    const uint32_t max_blocks = static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(step_off + b)) >> 2;
-    const uint32_t P = choose_gvr_p(b, max_blocks);
+    uint32_t P = 1u;
+    if (base_pos_dev != nullptr) {
+        // G-ENG-B1: Graph capture does not know replay-time seq_len (2K..128K), so fix a multi-CTA
+        // partition count (P=16 -> 128 CTAs @ B=8 on 170-SM large Blackwell; 13/18/26 on smaller GPUs).
+        if (ops::large_blackwell_decode()) {
+            P = (b <= 2u) ? 32u : ((b <= 4u) ? 24u : 16u);
+        } else {
+            P = (b <= 2u) ? 26u : ((b == 3u) ? 18u : 13u);
+        }
+    } else {
+        const uint32_t max_blocks = static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(step_off + b)) >> 2;
+        P = choose_gvr_p(b, max_blocks);
+    }
 
     if (!pdl_launch("qsa_gvr_guess", err, qsa_gvr_guess_kernel,
                     dim3(b), dim3(256u), 0, cs,
                     block_scores_batch_dev, scores_stride, states, orig_base_pos, step_off,
-                    budget, branch_split, tree, warm_slot)) {
+                    budget, branch_split, tree, warm_slot, base_pos_dev)) {
         return false;
     }
     if (compact_blocks) {
         return pdl_launch("qsa_gvr_collect_refine_blk", err, qsa_gvr_collect_refine_kernel<true>,
                           dim3(P, b), dim3(256u), 0, cs,
                           block_scores_batch_dev, scores_stride, states, out_batch_dev,
-                          orig_base_pos, step_off, budget, branch_split, tree, warm_slot);
+                          orig_base_pos, step_off, budget, branch_split, tree, warm_slot, base_pos_dev);
     }
     return pdl_launch("qsa_gvr_collect_refine", err, qsa_gvr_collect_refine_kernel<false>,
                       dim3(P, b), dim3(256u), 0, cs,
                       block_scores_batch_dev, scores_stride, states, out_batch_dev,
-                      orig_base_pos, step_off, budget, branch_split, tree, warm_slot);
+                      orig_base_pos, step_off, budget, branch_split, tree, warm_slot, base_pos_dev);
 }
 
 static bool launch_idx_score_fp8tc_window(bool use_pdl,
@@ -3096,8 +3128,10 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
         EXTENSA_ASSERT(idx_heads >= 1u && idx_heads <= 4u && idx_dim == 128u && kv.pages != nullptr);
         const bool qmma_sf = use_qsa_qmma_sf();
         const uint32_t idx_target_splits = ops::large_blackwell_decode() ? 168u : 52u;
+        const bool allow_gvr = (budget > 0) && ((budget >> 2) <= 1024);
+        const uint32_t warm_slot = kv.layer_idx & 15u;
         if (base_pos_dev != nullptr && batch <= 8u) {
-            // Replay uses the device position & rope_delta for both scoring and per-node compaction.
+            // Replay uses the device position & rope_delta for both scoring and multi-CTA GVR compaction.
             if (!launch_idx_score_fp8tc_window(true, "qsa_indexer_score_fp8tc_window",
                                                dim3(idx_target_splits), cs, err, qmma_sf, true,
                                                idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev,
@@ -3105,6 +3139,12 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                                idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
                                                rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev, rope_delta_dev)) {
                 return false;
+            }
+            if (allow_gvr) {
+                return launch_gvr_window_chunk(
+                    block_scores_batch_dev, scores_stride, out_cells_batch_dev,
+                    base_pos, 0u, batch, budget, branch_split, /*compact_blocks=*/false,
+                    par_radix_scratch_dev, cs, err, tree, warm_slot, base_pos_dev);
             }
             return pdl_launch("qsa_indexer_radix_compact_window", err, qsa_indexer_radix_compact_window_kernel,
                               dim3(batch), dim3(256u), 0, cs,
@@ -3146,8 +3186,6 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                 base_pos, 0u, budget, branch_split, tree);
             return check_launch("qsa_indexer_radix_compact_window_full", err);
         }
-        const bool allow_gvr = (budget > 0) && ((budget >> 2) <= 1024);
-        const uint32_t warm_slot = kv.layer_idx & 15u;
         for (uint32_t off = 0u; off < batch; off += 8u) {
             const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
             const uint32_t max_blocks = static_cast<uint32_t>(base_pos + static_cast<int32_t>(off + b)) >> 2;

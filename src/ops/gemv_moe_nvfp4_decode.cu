@@ -3922,11 +3922,12 @@ bool nvfp4_experts_batch_grouped_fused_epilogue(const uint8_t* const* unique_slo
             return do_norm ? launch_fused_b1(std::true_type{}) : launch_fused_b1(std::false_type{});
         }
         // 3b. Fused down_stream8 + shared + 4-stream HC post-residual (+ optional next-layer per-stream RMSNorm).
-        // B=1 keeps the single-launch 1-CTA retirement norm (64 KB R+xn fits in 1 CTA ~1.2 us).
-        // B=2..8 skips the retirement barrier and 1-CTA 512 KB bottleneck: down_stream8_fused emits tile_ss
-        // and immediately chains the 128-CTA PDL-v2 hc_rmsnorm_from_tile_ss_kernel (0-ULP bit-exact!).
+        // Skip the 1-CTA retirement barrier & single-SM bottleneck on B=2..8 and large-Blackwell B=1 (G-ENG-A4a):
+        // down_stream8_fused (DoNorm=false, EmitSs=true) emits tile_ss with zero retirement atomics and
+        // immediately chains the multi-CTA PDL-v2 hc_rmsnorm_from_tile_ss_kernel (16 CTAs @ B=1, 128 CTAs @ B=8,
+        // 0-ULP bit-exact!).
         const dim3 grid_d_s8((hidden_size + 15u) / 16u);
-        const bool multi_cta_norm = do_norm && (batch >= 2u);
+        const bool multi_cta_norm = do_norm && (batch >= 2u || large_blackwell_decode());
         auto launch_fused_down = [&](auto do_norm_tag, auto emit_ss_tag) -> bool {
             constexpr bool DoNorm = decltype(do_norm_tag)::value;
             constexpr bool EmitSs = decltype(emit_ss_tag)::value;
