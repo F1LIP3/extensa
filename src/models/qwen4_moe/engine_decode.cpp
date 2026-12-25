@@ -3178,6 +3178,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         gkey.fused_moe_epilogue = fused_moe_epilogue_g;
         gkey.b1_moe_vec = (batch == 1u && ops::b1_moe_vec_enabled());
         gkey.b1_fusions = b1_fusions_g;
+        gkey.b1_gdn_recurrent = (b1_decode_g && ops::b1_gdn_recurrent_enabled());
+        gkey.b1_lmhead_vec = (b1_decode_g && !use_sm61_q8_g && ops::b1_lmhead_vec_enabled());
         gkey.l2_persist_active = l2_persist_active_;
         gkey.full_step_prologue = full_step_prologue_g;
         gkey.verify_lmhead_mode = verify_lmhead_mode;

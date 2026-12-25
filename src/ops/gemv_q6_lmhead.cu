@@ -3158,17 +3158,7 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
     // G-ENG-A6: decouple 680-CTA B=1 vector screened pass1 from regressed EXTENSA_B1_FUSIONS.
     // Default ON on large Blackwell (>= 128 SMs), strictly OFF on 8 GB / small GPUs; honors
     // EXTENSA_B1_LMHEAD_VEC=0 for standalone A/B gating and test b1_fusions overrides.
-    const bool use_b1_lmhead_vec = []() -> bool {
-        if (detail::sm61_device()) return false;
-        const int fusions_ov = get_b1_fusions_override();
-        if (fusions_ov >= 0) return fusions_ov != 0;
-        static const int env_val = [] {
-            const char* v = std::getenv("EXTENSA_B1_LMHEAD_VEC");
-            return (v && v[0] != '\0') ? std::atoi(v) : -1;
-        }();
-        if (!large_blackwell_decode()) return false;
-        return env_val != 0;
-    }();
+    const bool use_b1_lmhead_vec = b1_lmhead_vec_enabled();
     const bool b1_vec_screen = (batch == 1u && w.cols <= 2048u && use_b1_lmhead_vec);
     const uint32_t b1_vec_ctas = std::min((w.rows + 7u) / 8u, large_blackwell_decode() ? 680u : num_ctas);
     const uint32_t cand_ctas = b1_vec_screen ? std::max(num_ctas, b1_vec_ctas) : num_ctas;

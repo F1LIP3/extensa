@@ -3795,6 +3795,29 @@ int get_b1_fusions_override() {
     return g_b1_fusions_override.load(std::memory_order_relaxed);
 }
 
+bool b1_gdn_recurrent_enabled() {
+    const int fusions_ov = g_b1_fusions_override.load(std::memory_order_relaxed);
+    if (fusions_ov >= 0) return fusions_ov != 0;
+    static const int env_val = [] {
+        const char* v = std::getenv("EXTENSA_B1_GDN_RECURRENT");
+        return (v && v[0] != '\0') ? std::atoi(v) : -1;
+    }();
+    if (!large_blackwell_decode()) return false;
+    return env_val != 0;
+}
+
+bool b1_lmhead_vec_enabled() {
+    if (detail::sm61_device()) return false;
+    const int fusions_ov = g_b1_fusions_override.load(std::memory_order_relaxed);
+    if (fusions_ov >= 0) return fusions_ov != 0;
+    static const int env_val = [] {
+        const char* v = std::getenv("EXTENSA_B1_LMHEAD_VEC");
+        return (v && v[0] != '\0') ? std::atoi(v) : -1;
+    }();
+    if (!large_blackwell_decode()) return false;
+    return env_val != 0;
+}
+
 bool small_bw_hc_opt_enabled() {
     const int ov = g_small_bw_hc_opt_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;

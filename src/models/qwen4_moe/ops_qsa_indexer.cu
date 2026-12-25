@@ -1475,6 +1475,7 @@ qsa_radix_par_hist_kernel(const float* __restrict__ block_scores_batch,
     }
     __syncthreads();
     __threadfence();
+    __syncthreads();
 
     if (tid == 0u) {
         const uint32_t done = atomicAdd(&st->done_cnt, 1u) + 1u;
@@ -2185,6 +2186,7 @@ qsa_gvr_collect_refine_kernel(const float* __restrict__ block_scores_batch,
     }
     __syncthreads();
     __threadfence();
+    __syncthreads();
 
     if (tid == 0u) {
         const uint32_t done = atomicAdd(&st->done_cnt, 1u) + 1u;
@@ -3140,7 +3142,9 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                                rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev, rope_delta_dev)) {
                 return false;
             }
-            if (allow_gvr) {
+            // Gate graph-mode multi-CTA GVR to large Blackwell (sm_count >= 128) or longer seqs
+            // so 8 GB RTX 5060 B=1 sparse FP8 graph replay right above the sparse threshold isn't regressed.
+            if (allow_gvr && (ops::large_blackwell_decode() || base_pos >= 16384)) {
                 return launch_gvr_window_chunk(
                     block_scores_batch_dev, scores_stride, out_cells_batch_dev,
                     base_pos, 0u, batch, budget, branch_split, /*compact_blocks=*/false,

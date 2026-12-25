@@ -84,6 +84,8 @@ struct DecodeGraphKey {
     // Large-Blackwell B=1 vector MoE and B=1 plain-decode fusions active in captured graph.
     bool b1_moe_vec{false};
     bool b1_fusions{false};
+    bool b1_gdn_recurrent{false};
+    bool b1_lmhead_vec{false};
     // CUDA L2 persisting access policy window active in captured graph nodes.
     bool l2_persist_active{false};
     // Full-step CUDA Graph capture extensions (EXTENSA_FULL_CUDA_GRAPH):
@@ -110,6 +112,7 @@ struct DecodeGraphKey {
                single_segment == o.single_segment && b1_lmhead_mode == o.b1_lmhead_mode &&
                fused_moe_epilogue == o.fused_moe_epilogue &&
                b1_moe_vec == o.b1_moe_vec && b1_fusions == o.b1_fusions &&
+               b1_gdn_recurrent == o.b1_gdn_recurrent && b1_lmhead_vec == o.b1_lmhead_vec &&
                l2_persist_active == o.l2_persist_active &&
                full_step_prologue == o.full_step_prologue &&
                verify_lmhead_mode == o.verify_lmhead_mode &&

@@ -291,6 +291,9 @@ bool b1_fusions_enabled();
 void set_b1_fusions_override(int mode);
 int get_b1_fusions_override();
 
+bool b1_gdn_recurrent_enabled();
+bool b1_lmhead_vec_enabled();
+
 bool moe_l2_hints_compiled_support();
 bool moe_l2_hints_enabled();
 void set_moe_l2_hints_override(int mode);

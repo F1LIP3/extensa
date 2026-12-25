@@ -3096,16 +3096,7 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
     // G-ENG-A6: decouple 512-CTA 0-SMEM gdn_recurrent_b1_f16 from regressed EXTENSA_B1_FUSIONS.
     // Default ON on large Blackwell (>= 128 SMs), strictly OFF on 8 GB / small GPUs; honors
     // EXTENSA_B1_GDN_RECURRENT=0 for standalone A/B gating and test b1_fusions overrides.
-    const bool use_b1_gdn = []() -> bool {
-        const int fusions_ov = ops::get_b1_fusions_override();
-        if (fusions_ov >= 0) return fusions_ov != 0;
-        static const int env_val = [] {
-            const char* v = std::getenv("EXTENSA_B1_GDN_RECURRENT");
-            return (v && v[0] != '\0') ? std::atoi(v) : -1;
-        }();
-        if (!ops::large_blackwell_decode()) return false;
-        return env_val != 0;
-    }();
+    const bool use_b1_gdn = ops::b1_gdn_recurrent_enabled();
     if (batch == 1u && !has_branch && write_state && use_b1_gdn) {
         if (!pdl_launch("gdn_recurrent_b1_f16", err, gdn_recurrent_b1_f16_kernel,
                         dim3(16u * h_v), dim3(32u), 0, cs,
