@@ -36,6 +36,7 @@ struct SetupOptions {
     std::string config_path_override;  // optional explicit target file (used in tests/custom setups)
     Mode mode{Mode::DryRun};
     bool force{false};                 // allow overwriting/removing conflicting non-Extensa entries
+    bool validate_preview{false};       // run apply conflict checks before a multi-agent setup
     bool api_key_explicit{false};      // true when caller explicitly passed --api-key
 };
 

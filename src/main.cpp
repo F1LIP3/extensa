@@ -1,4 +1,5 @@
 #include "extensa/core/agent_setup.hpp"
+#include "extensa/core/up.hpp"
 #include "extensa/core/auto_config.hpp"
 #include "extensa/core/expert_store.hpp"
 #include "extensa/core/json.hpp"
@@ -181,6 +182,7 @@ void print_usage() {
         "                      [--lazy-start] [--sse-keepalive-ms N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
+        "  extensa up          [--harness pi|claude-code|codex|opencode|all] [--port 8087] [--dry-run]\n"
         "  extensa doctor      Print system diagnostics for bug reports\n"
         "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME] [--api-key KEY] [--ctx N] [--config-path PATH])\n"
         "  extensa --help | --version\n"
@@ -601,14 +603,14 @@ int cmd_load_test_qwen4(const std::string& model_dir,
 }
 
 std::unique_ptr<extensa::models::qwen4_moe::DFlash2Drafter> load_optional_drafter(
-        const std::string& dir, extensa::tokenizer::Qwen4Tokenizer& tok) {
+        const std::string& dir, extensa::tokenizer::Qwen4Tokenizer& tok, bool required = false) {
     if (dir.empty()) return nullptr;
     auto df = std::make_unique<extensa::models::qwen4_moe::DFlash2Drafter>();
     std::fprintf(stderr, "[extensa] loading DFlash2 drafter from %s...\n", dir.c_str());
     std::string err;
     if (!df->load(dir, err)) {
-        std::fprintf(stderr, "[extensa] WARNING: DFlash2 load failed: %s. Continuing without speculation.\n",
-                     err.c_str());
+        std::fprintf(stderr, "[extensa] DFlash2 load failed: %s. %s\n", err.c_str(),
+                     required ? "Required by up." : "WARNING: Continuing without speculation.");
         return nullptr;
     }
     df->set_shadow_tokenizer(&tok);
@@ -1594,7 +1596,7 @@ int cmd_dump_hidden_qwen4(const std::string& model_dir,
     return 0;
 }
 
-int cmd_serve_qwen4(const std::string& model_dir,
+int cmd_serve_qwen4(const std::string& model_dir, bool require_drafter,
                     const std::string& lora_dir,
                     float lora_scale,
                     bool lora_allow_unapplied,
@@ -1734,7 +1736,11 @@ int cmd_serve_qwen4(const std::string& model_dir,
         }
         w->q4_kv = eff_q4_kv;
 
-        drafter = load_optional_drafter(dflash_dir, tok);
+        drafter = load_optional_drafter(dflash_dir, tok, require_drafter);
+        if (require_drafter && !drafter) {
+            werr = "up requires the matched B=8 DFlash2 checkpoint";
+            return nullptr;
+        }
 
         std::fprintf(stderr, "[extensa] loading %s for OpenAI server (ctx=%u)...\n", model_dir.c_str(), ctx_tokens);
         if (!w->load(model_dir, dev, ctx_tokens, direct_ple, werr, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
@@ -1978,6 +1984,20 @@ int main(int argc, char** argv) {
                 return 0;
             }
         }
+    }
+    std::vector<std::string> serve_args;
+    std::vector<char*> serve_ptrs;
+    if (argc >= 2 && std::string_view(argv[1]) == "up") {
+        const int rc = extensa::setup::prepare_up(argc, argv, []() -> unsigned {
+            cudaDeviceProp gpu{};
+            if (cudaGetDeviceProperties(&gpu, 0) != cudaSuccess) return 0;
+            return static_cast<unsigned>(gpu.totalGlobalMem >> 20);
+        }, static_cast<unsigned>(extensa::query_host_mem_info().total_bytes >> 20), serve_args);
+        if (rc || serve_args.empty()) return rc;
+        for (auto& arg : serve_args) serve_ptrs.push_back(arg.data());
+        argc = static_cast<int>(serve_ptrs.size());
+        serve_ptrs.push_back(nullptr);
+        argv = serve_ptrs.data();
     }
     if (argc < 3) {
         print_usage();
@@ -2516,7 +2536,7 @@ int main(int argc, char** argv) {
         }
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;
-            return cmd_serve_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, dflash_dir, spec_window,
+            return cmd_serve_qwen4(model_dir, !serve_args.empty(), lora_dir, lora_scale, lora_allow_unapplied, dflash_dir, spec_window,
                                    spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
                                    expert_profile, host, port,
                                    eff_name, api_key_file, cors_origin, idle_sleep_sec, lazy_start, sse_keepalive_ms, serve_temp, top_p, top_k, effort,

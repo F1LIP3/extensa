@@ -1235,7 +1235,7 @@ SetupResult run_codex_setup(const SetupOptions& opts, const fs::path& target) {
     }
 
     res.preview = block_prev;
-    if (opts.mode == Mode::DryRun) {
+    if (opts.mode == Mode::DryRun && !opts.validate_preview) {
         res.ok = true;
         res.message = "Dry run — would update " + res.target_path + " (pass --apply to write).";
         return res;
@@ -1275,6 +1275,10 @@ SetupResult run_codex_setup(const SetupOptions& opts, const fs::path& target) {
         }
     }
 
+    if (opts.mode == Mode::DryRun) {
+        res.ok = true;
+        return res;
+    }
     std::string next_content = stripped;
     if (!next_content.empty() && next_content.back() != '\n') next_content.push_back('\n');
     if (!next_content.empty()) next_content.push_back('\n');
@@ -2118,7 +2122,8 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
     }
 
     // P2-2: refuse to silently overwrite wrong-typed JSON containers (e.g. `"providers": [...]`, `"env": "x"`).
-    if (opts.mode == Mode::Apply) {
+    const bool validate = opts.mode == Mode::Apply || (opts.mode == Mode::DryRun && opts.validate_preview);
+    if (validate) {
         if (opts.agent == "pi" || opts.agent == "omp") {
             if (const auto* provs = root.get("providers")) {
                 if (!provs->is_object()) {
@@ -2172,7 +2177,7 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
 
     // Conflict protection on Apply: refuse to silently overwrite conflicting URLs, API keys,
     // or customized model entries unless --force is given (P1-3, B4e).
-    if (opts.mode == Mode::Apply && !opts.force) {
+    if (validate && !opts.force) {
         if (opts.agent == "pi" || opts.agent == "omp") {
             if (const auto* provs = root.get("providers"); provs && provs->is_object()) {
                 if (const auto* p = provs->get(opts.provider_id); p && p->is_object()) {

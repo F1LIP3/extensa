@@ -69,6 +69,33 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/extensa/df
 
 ### 2. Start the local server
 
+For the coding preset, preview the selected GPU tier and agent settings, then launch in the foreground.
+
+```bash
+extensa up --harness all --dry-run
+extensa up --harness pi --port 8087
+```
+
+Choose `pi`, `claude-code`, `codex`, `opencode`, or `all`. Omit `--harness` to leave all agent files alone.
+The preview exits 1 if prerequisites are missing and prints curl-only recovery commands for the source checkout.
+Under `EXTENSA_MODEL_DIR` (default `~/.local/share/extensa`), place the RadixArk NVFP4 base in `base/`,
+the v05 coding adapter in `lora/`, and the matched B=8 checkpoint in `dflash2-b8/`.
+The two Extensa repositories are release targets and may require access or local files until publication.
+The installer accepts `EXTENSA_LORA_REPO` and `EXTENSA_DRAFT_REPO` overrides.
+Header checks verify expected structure. Use trusted checkpoints because tensor counts cannot identify a training run.
+
+The 8–10 GiB preset uses 32,768 tokens and INT4 KV. Larger GPUs use 131,072 tokens and INT8 KV.
+Linux hosts below 30,000 MiB RAM default to a memory-mapped expert store (allow 19 GB extra disk).
+Both tiers bind to loopback with lazy start and 300-second idle sleep. Check with `curl -fsS http://127.0.0.1:8087/health`.
+The first inference request loads weights. A failed drafter load fails that request.
+Agent changes use `setup` conflict checks and atomic writes per file before binding. Each printed uninstall command
+removes the Extensa entry, including after a later startup failure. For example, run
+`extensa setup pi --url http://127.0.0.1:8087 --ctx 32768 --uninstall`.
+
+See the [agentic corpus builder](tools/dflash_corpus/README.md) for CPU preparation of matched B=8/B=16 training inputs.
+
+#### Manual server startup
+
 From an unpacked prebuilt release archive:
 
 ```bash
