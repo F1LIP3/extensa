@@ -118,6 +118,58 @@ class SandboxUnavailableError(RuntimeError):
     """Raised when the requested isolation backend cannot be provided (fail closed)."""
 
 
+# Resource caps for every bwrap command. The sandbox /tmp is RAM-backed, so an unquoted path in a buggy script can
+# copy a tree into itself until the host OOMs (this took the dev host down twice); a per-command systemd scope also
+# bounds writes to the bind-mounted workspace and forks. Without a user systemd manager only the tmpfs cap applies
+# (bwrap >= 0.10 for --size).
+SANDBOX_TMPFS_BYTES = 1536 * 1024 * 1024
+SANDBOX_MEMORY_MAX = "4G"
+SANDBOX_TASKS_MAX = 512
+_SCOPE_BUS_ENV = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")  # systemd-run needs these; the sandbox does not
+_SCOPE_PREFIX: list[str] | None = None
+_TMPFS_ARGS: list[str] | None = None
+
+
+def _tmpfs_args() -> list[str]:
+    """`--size N --tmpfs /tmp` when this bwrap supports --size (0.10+), else an uncapped `--tmpfs /tmp`."""
+    global _TMPFS_ARGS
+    if _TMPFS_ARGS is None:
+        try:
+            help_text = subprocess.run(["bwrap", "--help"], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            help_text = ""
+        size = ["--size", str(SANDBOX_TMPFS_BYTES)] if "--size" in help_text else []
+        _TMPFS_ARGS = size + ["--tmpfs", "/tmp"]
+    return _TMPFS_ARGS
+
+
+def _scope_bus_env() -> dict[str, str]:
+    return {k: os.environ[k] for k in _SCOPE_BUS_ENV if os.environ.get(k)}
+
+
+def _scope_prefix() -> list[str]:
+    """`systemd-run --user --scope` with MemoryMax/TasksMax if it works here, else [] (probed once).
+
+    The bus variables reach systemd-run only: `env -u` drops them again before bwrap starts.
+    """
+    global _SCOPE_PREFIX
+    if _SCOPE_PREFIX is None:
+        prefix = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                  "-p", f"MemoryMax={SANDBOX_MEMORY_MAX}", "-p", "MemorySwapMax=0",
+                  "-p", f"TasksMax={SANDBOX_TASKS_MAX}", "--", "env"]
+        for k in _SCOPE_BUS_ENV:
+            prefix += ["-u", k]
+        ok = False
+        if shutil.which("systemd-run"):
+            env = {"PATH": "/usr/local/bin:/usr/bin:/bin", **_scope_bus_env()}
+            try:
+                ok = subprocess.run(prefix + ["true"], env=env, capture_output=True, timeout=20).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                ok = False
+        _SCOPE_PREFIX = prefix if ok else []
+    return _SCOPE_PREFIX
+
+
 class SandboxExecutor:
     """Execute canonical actions inside an isolated workspace (bwrap / docker).
 
@@ -173,7 +225,7 @@ class SandboxExecutor:
         rel_cwd = cwd.relative_to(self.workspace).as_posix() if cwd != self.workspace else ""
         inner_cwd = "/workspace" + (f"/{rel_cwd}" if rel_cwd else "")
         if self.backend == "bwrap":
-            cmd = [
+            cmd = _scope_prefix() + [
                 "bwrap",
                 "--ro-bind", "/usr", "/usr",
                 "--ro-bind", "/lib", "/lib",
@@ -183,10 +235,11 @@ class SandboxExecutor:
                 "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
                 "--proc", "/proc",
                 "--dev", "/dev",
-                "--tmpfs", "/tmp",
+                *_tmpfs_args(),
                 "--bind", str(self.workspace), "/workspace",
                 "--chdir", inner_cwd,
                 "--unshare-net",
+                "--unshare-pid",  # a timeout kills the whole sandbox, not just bwrap (no orphans on the host)
                 "--die-with-parent",
                 "bash", "-lc", command,
             ]
@@ -202,10 +255,11 @@ class SandboxExecutor:
         else:
             cmd = ["bash", "-lc", command]  # trusted fixtures only (allow_host=True)
         try:
+            run_env = dict(clean_env, **_scope_bus_env()) if cmd[0] == "systemd-run" else clean_env
             proc = subprocess.run(
                 cmd,
                 cwd=str(cwd),
-                env=clean_env,
+                env=run_env,
                 capture_output=True,
                 text=True,
                 timeout=eff_timeout,

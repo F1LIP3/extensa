@@ -197,6 +197,8 @@ def contamination(entries: list[dict], heldout_path: Path | None) -> list[dict]:
     """Run prepare_tasks.check_contamination on the hydrated prompts against held-out eval ids and prompts.
 
     heldout_path is a JSON list of {"id": ..., "prompt": ...} (kept outside the repo: eval prompts are private).
+    The held-out LoRA showdown (tools/eval_lora_showdown/heldout_index.json) is always included; the anchor wrapper
+    sentences it shares with the training anchors by design are stripped on both sides first.
     """
     import prepare_tasks
 
@@ -204,7 +206,10 @@ def contamination(entries: list[dict], heldout_path: Path | None) -> list[dict]:
     ids = {str(h["id"]) for h in held}
     prompts = [str(h["prompt"]) for h in held]
     shas = {hashlib.sha256(p.encode("utf-8")).hexdigest() for p in prompts}
-    return prepare_tasks.check_contamination(entries, ids, set(prepare_tasks.DEFAULT_HELDOUT_REPOS), shas, prompts)
+    sd_ids, sd_prompts, scaffold = prepare_tasks.load_showdown_heldout()
+    stripped = [dict(e, prompt=prepare_tasks.strip_scaffold(str(e.get("prompt", "")), scaffold)) for e in entries]
+    return prepare_tasks.check_contamination(stripped, ids | sd_ids, set(prepare_tasks.DEFAULT_HELDOUT_REPOS), shas,
+                                             [prepare_tasks.strip_scaffold(p, scaffold) for p in prompts] + sd_prompts)
 
 
 def main() -> int:
