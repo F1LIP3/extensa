@@ -448,6 +448,7 @@ void Qwen4Engine::release() {
     d_w5_f1_r_ = nullptr;
     d_w5_f1_inj_ = nullptr;
     d_w5_router_done_ = nullptr;
+    d_moe_epilogue_done_ = nullptr;
     d_ple_raw_fp8_ = nullptr;
     d_ple_emb_ = nullptr;
     d_ple_key_raw_ = nullptr;
@@ -591,6 +592,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     suffix_cache_.cache_env_setting();
     (void) device_join_spin_us();
     (void) ops::moe_stream8_enabled();
+    (void) ops::fused_moe_epilogue_enabled();
     (void) ops::pdl_early_trigger_enabled();
     (void) ops::lmhead_topk_pipe_enabled();
     (void) ops::q6_b1_vec_enabled();
@@ -754,6 +756,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     const auto& w5sw = w5_fusion_switches();
     const bool budget_f1 = w5sw.f1 && ops::large_blackwell_decode();
     const bool budget_f2 = w5sw.f2 && ops::large_blackwell_decode();
+    // Fused MoE down + shared + 4-stream residual epilogue retirement counter: budgeted ONLY on
+    // large-Blackwell all_vram GPUs when EXTENSA_FUSED_MOE_EPILOGUE is enabled (0 B on 8 GB hybrid).
+    const bool budget_moe_epi = will_all_vram && ops::large_blackwell_decode() &&
+                                ops::fused_moe_epilogue_enabled() && !blas_.is_sm61();
     // The expert cache is sized after the runtime arena. Budget from the same
     // estimate as the flat path, then require actual capacity before allocating.
     const bool budget_w5c = unified_spec_graph_enabled() && drafter_ && will_all_vram &&
@@ -766,6 +772,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
                 align_up(8ull * S::kHcCount * sizeof(float), 256))
              : 0ull) +
         (budget_f2 ? align_up(static_cast<uint64_t>(4), 256) : 0ull) +
+        (budget_moe_epi ? align_up(static_cast<uint64_t>(4), 256) : 0ull) +
         // Wave 5C: persistent VerifyAcceptParams slot + per-QSA-layer commit descriptors, allocated
         // ONLY when EXTENSA_UNIFIED_SPEC_GRAPH is on (zero VRAM delta when off).
         (budget_w5c
@@ -1052,6 +1059,18 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             d_w5_router_done_ = static_cast<uint32_t*>(runtime_vram_.alloc(4, 256));
             const uint32_t zero = 0;
             if (!cuda_copy_h2d_async(d_w5_router_done_, &zero, sizeof(uint32_t), stream_, err)) return false;
+            if (!cuda_stream_sync(stream_, err)) return false;
+        }
+        if (budget_moe_epi && active_expert_slots_ >= S::kTotalExperts) {
+            // Fused MoE epilogue retirement counter: self-resetting (graph-replay safe), zeroed once at init.
+            d_moe_epilogue_done_ = static_cast<uint32_t*>(runtime_vram_.alloc(4, 256));
+            if (d_moe_epilogue_done_ == nullptr) {
+                err = "runtime_vram_ arena exhausted during init (used=" + std::to_string(runtime_vram_.used()) +
+                      ", cap=" + std::to_string(runtime_vram_.capacity()) + ")";
+                return false;
+            }
+            const uint32_t zero = 0u;
+            if (!cuda_copy_h2d_async(d_moe_epilogue_done_, &zero, sizeof(uint32_t), stream_, err)) return false;
             if (!cuda_stream_sync(stream_, err)) return false;
         }
         if (budget_w5c && active_expert_slots_ >= S::kTotalExperts) {

@@ -248,6 +248,9 @@ struct PendingMoeCombine {
     bool defer_combine{false};
     bool valid{false};
     const uint16_t* mapped_cpu_out_f16{nullptr};
+    bool fused_epi_request{false};
+    bool fused_epi_done{false};
+    const float* fused_next_gamma{nullptr};
 };
 
 thread_local PendingMoeCombine tl_pending_moe_combine{};
@@ -1161,6 +1164,51 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             }
         }
         const bool use_sm61_q8 = blas_.is_sm61();
+        if (!use_sm61_q8 &&
+            tl_pending_moe_combine.owner == this && tl_pending_moe_combine.fused_epi_request &&
+            ops::fused_moe_epilogue_eligible(ops::FusedMoeEpilogueInputs{
+                .all_vram = all_vram,
+                .large_blackwell = ops::large_blackwell_decode(),
+                .is_sm61 = use_sm61_q8,
+                .stream8_enabled = ops::moe_stream8_enabled(),
+                .epilogue_enabled = ops::fused_moe_epilogue_enabled(),
+                .retire_ctr_ready = (d_moe_epilogue_done_ != nullptr),
+                .batch = batch,
+                .hidden_size = S::kHiddenSize,
+                .inter_size = S::kMoeInter,
+                .hc = S::kHcCount,
+            })) {
+            const float* next_gamma = tl_pending_moe_combine.fused_next_gamma;
+            ops::MoeDownFusedEpilogue epi{};
+            epi.R_dev = d_b_R_;
+            epi.shared_out_dev = d_b_tmp2048_;
+            epi.shared_gate_dev = d_b_small_b_;
+            epi.inject_dev = d_b_hc_inject_;
+            epi.next_gamma_dev = next_gamma;
+            epi.xn_out_dev = next_gamma ? d_b_xn_ : nullptr;
+            epi.tile_ss_scratch_dev = d_b_block_out_;
+            epi.retire_ctr_dev = d_moe_epilogue_done_;
+            epi.hc = S::kHcCount;
+            epi.eps = w_->config.rms_norm_eps;
+            if (!ops::nvfp4_experts_batch_grouped_fused_epilogue(
+                    d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                    batch * S::kTopK, d_g_pair_tok_, d_g_pair_w_,
+                    d_b_mixed_, d_b_moe_inter_,
+                    batch, S::kHiddenSize, S::kMoeInter,
+                    el.gate_data_off, el.gate_scale_off,
+                    el.up_data_off, el.up_scale_off,
+                    el.down_data_off, el.down_scale_off,
+                    el.meta_off, epi, stream_, err,
+                    /*x_f16_dev=*/d_x_bf16_scratch_,
+                    /*x_f16_ready=*/true,
+                    /*num_unique_dev=*/d_num_unique_hits_)) {
+                return false;
+            }
+            stats_.expert_cache_hits += static_cast<uint64_t>(batch) * S::kTopK;
+            if (verify_mode) stats_.decode_expert_hits += static_cast<uint64_t>(batch) * S::kTopK;
+            tl_pending_moe_combine.fused_epi_done = true;
+            return true;
+        }
         bool ok_hits = false;
         if (use_sm61_q8) {
             auto* d_x_q8 = reinterpret_cast<uint8_t*>(d_x_bf16_scratch_);
@@ -2587,6 +2635,18 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     const bool fork_shared_g = (all_vram_g && moe_aux_stream_ != nullptr && ev_moe_fork_ != nullptr &&
                                 ev_moe_join_ != nullptr && ops::large_blackwell_decode() && !use_sm61_q8_g &&
                                 batch <= 8u);
+    const bool fused_moe_epilogue_g = ops::fused_moe_epilogue_eligible(ops::FusedMoeEpilogueInputs{
+        .all_vram = all_vram_g,
+        .large_blackwell = ops::large_blackwell_decode(),
+        .is_sm61 = use_sm61_q8_g,
+        .stream8_enabled = ops::moe_stream8_enabled(),
+        .epilogue_enabled = ops::fused_moe_epilogue_enabled(),
+        .retire_ctr_ready = (d_moe_epilogue_done_ != nullptr),
+        .batch = batch,
+        .hidden_size = S::kHiddenSize,
+        .inter_size = S::kMoeInter,
+        .hc = S::kHcCount,
+    });
 
     // Tracks a moe_aux_stream_ fork so every exit path rejoins it onto stream_. During CUDA graph capture an
     // unjoined aux stream makes cudaStreamEndCapture fail with cudaErrorStreamCaptureUnjoined, so an early `false`
@@ -2880,6 +2940,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         gkey.branch_split = branch_split;
         gkey.single_segment = all_vram_g && ple_ram_round;
         gkey.b1_lmhead_mode = b1_lmhead_mode;
+        gkey.fused_moe_epilogue = fused_moe_epilogue_g;
         // The 64 B TreeSpecDesc is passed by value into tree-aware kernels, so its bytes are baked into the graph.
         static_assert(sizeof(TreeSpecDesc) == sizeof(gkey.tree_bytes));
         // det_mask only steers the GPU stochastic acceptance pass (verify_accept_stochastic_kernel), which runs outside
@@ -2903,22 +2964,57 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 MoeAuxJoinGuard aux_join(stream_, moe_aux_stream_, ev_moe_join_);
                 if (!record_post_attn_to_shared(l, /*emit_d2h_and_event=*/false, fork_shared_g, rerr, &aux_join))
                     return false;
-                if (!record_moe_hits(rerr)) return false;
-                // Join the shared-expert branch before the combine reads d_b_tmp2048_ / d_b_small_b_.
-                if (!aux_join.join(rerr)) return false;
-                const uint32_t full_mask = (batch >= 32u) ? 0xFFFFFFFFu : ((1u << batch) - 1u);
                 const float* next_gamma = nullptr;
                 if (l + 1u < S::kNumLayers && (l + 1u) != S::kPleLayerIndex) {
                     next_gamma = w_->layers[l + 1u].attn_hc.hc_norm;
                 } else if (l + 1u == S::kNumLayers) {
                     next_gamma = w_->final_hc_mixer.hc_norm;
                 }
-                if (!dflash2_kernels::moe_combine_post_residual_rmsnorm(
-                        d_b_R_, d_b_block_out_, d_b_tmp2048_, d_b_small_b_,
-                        nullptr, full_mask, 0u, d_b_hc_inject_,
-                        next_gamma, next_gamma ? d_b_xn_ : nullptr,
-                        S::kHiddenSize, S::kHcCount, eps, batch, stream_, rerr)) {
-                    return false;
+                if (fused_moe_epilogue_g) {
+                    // Join shared_expert (ev_moe_join_) right before down_stream8_fused (still overlapping
+                    // router + gate_up_stream8!) and fuse routed + gated shared + 4-stream HC residual write
+                    // (+ optional next-layer per-stream RMSNorm) into down_stream8's epilogue.
+                    const auto& el = w_->expert_layout;
+                    ops::MoeDownFusedEpilogue epi{};
+                    epi.R_dev = d_b_R_;
+                    epi.shared_out_dev = d_b_tmp2048_;
+                    epi.shared_gate_dev = d_b_small_b_;
+                    epi.inject_dev = d_b_hc_inject_;
+                    epi.next_gamma_dev = next_gamma;
+                    epi.xn_out_dev = next_gamma ? d_b_xn_ : nullptr;
+                    epi.tile_ss_scratch_dev = d_b_block_out_;
+                    epi.retire_ctr_dev = d_moe_epilogue_done_;
+                    epi.hc = S::kHcCount;
+                    epi.eps = eps;
+                    epi.pre_down_wait_event = aux_join.forked ? ev_moe_join_ : nullptr;
+                    epi.pre_down_event_waited = aux_join.forked ? &aux_join.joined : nullptr;
+                    if (!ops::nvfp4_experts_batch_grouped_fused_epilogue(
+                            d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                            batch * S::kTopK, d_g_pair_tok_, d_g_pair_w_,
+                            d_b_mixed_, d_b_moe_inter_,
+                            batch, S::kHiddenSize, S::kMoeInter,
+                            el.gate_data_off, el.gate_scale_off,
+                            el.up_data_off, el.up_scale_off,
+                            el.down_data_off, el.down_scale_off,
+                            el.meta_off, epi, stream_, rerr,
+                            /*x_f16_dev=*/d_x_bf16_scratch_,
+                            /*x_f16_ready=*/true,
+                            /*num_unique_dev=*/d_num_unique_hits_)) {
+                        return false;
+                    }
+                    if (!aux_join.join(rerr)) return false;
+                } else {
+                    if (!record_moe_hits(rerr)) return false;
+                    // Join the shared-expert branch before the combine reads d_b_tmp2048_ / d_b_small_b_.
+                    if (!aux_join.join(rerr)) return false;
+                    const uint32_t full_mask = (batch >= 32u) ? 0xFFFFFFFFu : ((1u << batch) - 1u);
+                    if (!dflash2_kernels::moe_combine_post_residual_rmsnorm(
+                            d_b_R_, d_b_block_out_, d_b_tmp2048_, d_b_small_b_,
+                            nullptr, full_mask, 0u, d_b_hc_inject_,
+                            next_gamma, next_gamma ? d_b_xn_ : nullptr,
+                            S::kHiddenSize, S::kHcCount, eps, batch, stream_, rerr)) {
+                        return false;
+                    }
                 }
                 if (drafter_ && l + 1u == S::kNumLayers) {
                     const int slot = drafter_->tap_slot(l);
@@ -3354,6 +3450,12 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
 
         // Batched MoE (grouped GPU hits + grouped CPU misses)
         const bool defer_combine = (verify_mode && !profile_ && batch <= 32u);
+        const float* eager_next_gamma = nullptr;
+        if (l + 1u < S::kNumLayers && (l + 1u) != S::kPleLayerIndex) {
+            eager_next_gamma = w_->layers[l + 1u].attn_hc.hc_norm;
+        } else if (l + 1u == S::kNumLayers && (verify_mode || compute_last_logits)) {
+            eager_next_gamma = w_->final_hc_mixer.hc_norm;
+        }
         tl_pending_moe_combine = PendingMoeCombine{
             .owner = this,
             .has_gpu_mask = 0u,
@@ -3362,6 +3464,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             .defer_combine = defer_combine,
             .valid = false,
             .mapped_cpu_out_f16 = nullptr,
+            .fused_epi_request = (fused_moe_epilogue_g && !profile_),
+            .fused_epi_done = false,
+            .fused_next_gamma = eager_next_gamma,
         };
         prof_start();
         if (!resolve_and_run_moe_batch(l, batch, err, verify_mode, use_decode_graph, (!blas_.is_sm61() && batch <= 8u))) return false;
@@ -3378,7 +3483,10 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         prof_start();
         const PendingMoeCombine comb = tl_pending_moe_combine;
         tl_pending_moe_combine = {};
-        if (comb.owner == this && comb.valid) {
+        if (comb.owner == this && comb.fused_epi_done) {
+            attn_xn_ready = (comb.fused_next_gamma != nullptr);
+            attn_inject_ready = false;
+        } else if (comb.owner == this && comb.valid) {
             const float* next_gamma = nullptr;
             const uint16_t* next_block_inject = nullptr;
             if (l + 1u < S::kNumLayers && (l + 1u) != S::kPleLayerIndex) {

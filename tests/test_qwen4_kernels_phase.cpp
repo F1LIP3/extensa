@@ -9,6 +9,7 @@
 #include "test_w5_router.hpp"
 #include "test_w5_spec_fold.hpp"
 #include "test_w5_tail_ple.hpp"
+#include "test_fused_moe_epilogue.hpp"
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/spec_tree.hpp"
 #include <limits>
@@ -38,6 +39,10 @@ void test_w5_spec_fold_parity() {
 
 void test_w5_tail_ple_parity() {
     extensa::test_w5_tail_ple::run_w5_tail_ple_parity_tests();
+}
+
+void test_fused_moe_epilogue_gpu_parity() {
+    extensa::tests::run_fused_moe_epilogue_gpu_parity_tests();
 }
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 

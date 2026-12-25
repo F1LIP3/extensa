@@ -67,6 +67,8 @@ struct DecodeGraphKey {
     // 0 = none (verify / prefill / no logits), 1 = final_hc_mixer + full lm_head into d_logits_,
     // 2 = final_hc_mixer + greedy (screened) lm_head argmax into d_argmax_id_.
     uint8_t b1_lmhead_mode{0};
+    // all_vram large-Blackwell fused MoE down + shared + 4-stream residual epilogue active in captured graph.
+    bool fused_moe_epilogue{false};
 
     bool operator==(const DecodeGraphKey& o) const {
         return batch == o.batch && q4_kv == o.q4_kv && gdn_fp16 == o.gdn_fp16 &&
@@ -77,7 +79,8 @@ struct DecodeGraphKey {
                idx_page_ptrs == o.idx_page_ptrs && gdn_verify_qkv_ptr == o.gdn_verify_qkv_ptr &&
                use_gpu_q8_f16 == o.use_gpu_q8_f16 && verify_mode == o.verify_mode &&
                dense_only == o.dense_only && branch_split == o.branch_split && tree_bytes == o.tree_bytes &&
-               single_segment == o.single_segment && b1_lmhead_mode == o.b1_lmhead_mode;
+               single_segment == o.single_segment && b1_lmhead_mode == o.b1_lmhead_mode &&
+               fused_moe_epilogue == o.fused_moe_epilogue;
     }
 };
 

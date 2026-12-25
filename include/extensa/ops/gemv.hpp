@@ -165,6 +165,25 @@ bool screened_lmhead_enabled();
 void cache_decode_grid_hint();
 bool large_blackwell_decode();
 bool moe_stream8_enabled();
+bool fused_moe_epilogue_enabled();
+void set_fused_moe_epilogue_override(int mode);
+int get_fused_moe_epilogue_override();
+
+// Pure-host eligibility gate for the fused NVFP4 MoE down + shared + 4-stream residual epilogue.
+// Strictly OFF on 8 GB hybrid GPUs / RTX 5060 (!all_vram or !large_blackwell) and sm_61.
+struct FusedMoeEpilogueInputs {
+    bool all_vram{false};
+    bool large_blackwell{false};
+    bool is_sm61{false};
+    bool stream8_enabled{false};
+    bool epilogue_enabled{false};
+    bool retire_ctr_ready{false};
+    uint32_t batch{0};
+    uint32_t hidden_size{0};
+    uint32_t inter_size{0};
+    uint32_t hc{0};
+};
+bool fused_moe_epilogue_eligible(const FusedMoeEpilogueInputs& in);
 
 // Pure-CPU dispatch predicates shared between runtime launchers and CPU-only unit tests.
 // q6_b1_vec: default ON on large Blackwell (>= 128 SMs, non-sm_61), strictly OFF on small/8 GB GPUs.
@@ -558,6 +577,56 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
 
 // out[i] += the exact fixed-point sum held in acc[2i], acc[2i + 1], for n (even) routed-MoE outputs.
 bool moe_fixed_acc_add_f32(const float* acc_dev, float* out_dev, size_t n, void* stream, std::string& err);
+
+// Epilogue descriptor for nvfp4_experts_batch_grouped_fused_epilogue:
+// Fuses routed_sum + sigmoid(shared_gate) * shared_out + 4-stream HC post-residual write into R_dev,
+// and (when next_gamma_dev != nullptr && xn_out_dev != nullptr) next-layer per-stream RMSNorm into xn_out_dev
+// via a deterministic per-tile sum-of-squares scratch + self-resetting retirement counter (CUDA-graph safe).
+// When pre_down_wait_event is non-null (e.g. ev_moe_join_ for forked shared_expert), stream waits on it
+// right between gate_up_stream8 and down_stream8_fused so shared_expert still overlaps router + gate_up.
+struct MoeDownFusedEpilogue {
+    float* R_dev{nullptr};
+    const float* shared_out_dev{nullptr};
+    const float* shared_gate_dev{nullptr};
+    const float* inject_dev{nullptr};
+    const float* next_gamma_dev{nullptr};
+    float* xn_out_dev{nullptr};
+    float* tile_ss_scratch_dev{nullptr};
+    uint32_t* retire_ctr_dev{nullptr};
+    uint32_t hc{4u};
+    float eps{1e-6f};
+    void* pre_down_wait_event{nullptr};
+    bool* pre_down_event_waited{nullptr};
+};
+
+// All-VRAM stream8 grouped NVFP4 routed experts with fused shared-expert + 4-stream HC residual write
+// (+ optional next-layer per-stream RMSNorm) epilogue. Supports batch in [1..8], hc == 4, hidden/inter % 128 == 0.
+bool nvfp4_experts_batch_grouped_fused_epilogue(const uint8_t* const* unique_slots_dev,
+                                                const uint32_t* unique_off_dev,
+                                                const uint32_t* unique_cnt_dev,
+                                                uint32_t num_unique,
+                                                const uint32_t* pair_tok_dev,
+                                                const float* pair_w_dev,
+                                                const float* x_dev,
+                                                float* inter_dev,
+                                                uint32_t batch,
+                                                uint32_t hidden_size,
+                                                uint32_t inter_size,
+                                                uint64_t gate_data_off,
+                                                uint64_t gate_scale_off,
+                                                uint64_t up_data_off,
+                                                uint64_t up_scale_off,
+                                                uint64_t down_data_off,
+                                                uint64_t down_scale_off,
+                                                uint64_t meta_off,
+                                                const MoeDownFusedEpilogue& epi,
+                                                void* stream,
+                                                std::string& err,
+                                                uint16_t* x_f16_dev = nullptr,
+                                                bool x_f16_ready = false,
+                                                const uint32_t* num_unique_dev = nullptr,
+                                                float gate_softcap = 0.0f,
+                                                float up_softcap = 0.0f);
 
 // sm_61 Pascal dp4a grouped NVFP4 routed experts: same contract as nvfp4_experts_batch_grouped
 // using int8-unpacked E2M1 __dp4a kernels (separate entry so the FP16/FP4 TC path stays untouched).

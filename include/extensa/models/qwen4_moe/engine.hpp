@@ -995,6 +995,9 @@ private:
     float* d_w5_f1_r_{nullptr};             // kHcStreamDim floats (single-token path)
     float* d_w5_f1_inj_{nullptr};           // kHcCount floats (single-token path)
     uint32_t* d_w5_router_done_{nullptr};   // F2: 4-byte self-resetting router retirement counter (zero at alloc)
+    // Large-Blackwell all_vram only (0 B on 8 GB hybrid): 4-byte self-resetting retirement counter for
+    // nvfp4_grouped_down_stream8_fused_kernel (zero at alloc; tile_ss reuses free d_b_block_out_).
+    uint32_t* d_moe_epilogue_done_{nullptr};
 
     // Wave 5C unified spec graph (EXTENSA_UNIFIED_SPEC_GRAPH, default OFF): device-indirect
     // accept + state-commit tail. Allocated ONLY when the switch is on at init (zero VRAM delta
