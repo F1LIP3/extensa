@@ -3664,6 +3664,8 @@ void set_b1_fusions_override(int mode) {
 
 int get_b1_fusions_override() {
     return g_b1_fusions_override.load(std::memory_order_relaxed);
+}
+
 bool small_bw_hc_opt_enabled() {
     const int ov = g_small_bw_hc_opt_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
