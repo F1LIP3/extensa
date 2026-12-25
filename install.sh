@@ -8,6 +8,7 @@ usage() {
     cat <<'HELP'
 Usage: ./install.sh [--preset coding]
 Installs ~/.local/bin/extensa and the base model under ~/.local/share/extensa.
+Select a release containing your GPU build (sm_86, sm_89 or sm_120a).
 Override the model directory with EXTENSA_MODEL_DIR and tag with EXTENSA_TAG.
 The coding preset adds the Extensa LoRA and matched DFlash2 drafter.
 Set EXTENSA_LORA_REPO to the published owner/Qwen4-35B-A3B-Extensa ID.
@@ -62,6 +63,7 @@ vram=${vram// /}
 driver=${driver// /}
 printf '%s, compute %s, %s MiB VRAM, driver %s\n' "$name" "$cap" "$vram" "$driver"
 case $cap in
+    8.6) arch=86; minimum=570 ;;
     8.9) arch=89; minimum=570 ;;
     12.0) arch=120a; minimum=580 ;;
     *) die "No release for compute $cap. Build from source." ;;
@@ -99,7 +101,7 @@ trap 'rm -rf "$tmp"' EXIT
     cd "$tmp"
     for file in "$pkg.tar.gz.sha256" "$pkg.tar.gz"; do
         curl -fsSL --proto '=https' --retry 2 -o "$file" "$url/$file" ||
-            die "Cannot download $file from release $tag. Check the network, or set EXTENSA_TAG to a published release."
+            die "Cannot download $file from release $tag. Check the network, or set EXTENSA_TAG to a release with sm_$arch, or build from source."
     done
     read -r digest _ < "$pkg.tar.gz.sha256"
     [[ $digest =~ ^[[:xdigit:]]{64}$ ]] || die 'Invalid SHA-256 file.'

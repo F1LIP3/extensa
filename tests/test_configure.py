@@ -24,3 +24,16 @@ class ArchitectureTest(unittest.TestCase):
             configure.main()
         detect.assert_not_called()
         self.assertEqual(generate.call_args.args[0].cuda_arch, "89")
+
+    def test_linux_rpath(self):
+        argv = ["configure.py", "--target-os=linux", "--cuda-path=/private/cuda", "--cuda-arch=86"]
+        for flags in ([], ["--portable"]):
+            with self.subTest(flags=flags), patch("sys.argv", argv + flags), patch("builtins.open", mock_open()) as out:
+                configure.main()
+                ninja = out().write.call_args.args[0]
+                ldflags = next(line for line in ninja.splitlines() if line.startswith("ldflags ="))
+                self.assertIn("-L/private/cuda/lib64", ldflags)
+                if flags:
+                    self.assertNotIn("rpath", ldflags)
+                else:
+                    self.assertIn("-Wl,-rpath,/private/cuda/lib64", ldflags)
