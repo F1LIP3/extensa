@@ -43,6 +43,7 @@ from schemas import (  # noqa: E402
     get_tool_schemas,
     normalize_tool_call,
 )
+from failure_reflection import build_reflection_traces, sanitize_diagnostic  # noqa: E402
 
 # Grace-zone length bounds per effort (track2-lora-v05.md section 2.4A).
 GRACE_BOUNDS: dict[str, tuple[int, int]] = {
@@ -60,6 +61,14 @@ N_MAX_CALLS = 24
 SLOP_WORD_LIMIT = 250
 DAPO_MIN_STD = 0.05
 DPO_CONCISE_MARGIN = 0.08
+
+
+def _first_token_temp(base_temperature: float, rollout_idx: int, group_size: int) -> float:
+    """Spread the prefix temperature deterministically across a rollout group."""
+    if group_size <= 1:
+        return base_temperature
+    position = rollout_idx / float(group_size - 1)
+    return max(0.01, base_temperature * (0.75 + 0.5 * position))
 
 
 def compute_grace_reward(
@@ -276,7 +285,15 @@ def _extract_think_and_content(msg: dict[str, Any]) -> tuple[str, str]:
     return reasoning, content
 
 
-def _make_dry_run_trajectory(task: dict[str, Any], sample_idx: int, rng: random.Random) -> dict[str, Any]:
+def _make_dry_run_trajectory(
+    task: dict[str, Any],
+    sample_idx: int,
+    rng: random.Random,
+    group_size: int = 1,
+    first_token_diversify: bool = False,
+    diversify_tokens: int = 2,
+    temperature: float = 0.7,
+) -> dict[str, Any]:
     """Synthesize a deterministic realistic trajectory for --dry-run / --self-test."""
     harness = task["harness"]
     effort = task["effort"]
@@ -345,9 +362,18 @@ def _make_dry_run_trajectory(task: dict[str, Any], sample_idx: int, rng: random.
         "source": task["source"],
         "canary": bool(task.get("canary")),
         "harness": harness,
+        "task_prompt": task["prompt"],
+        "reference_fix": task.get("reference_fix") if task.get("reference_fix_verified") is True else None,
+        "reference_fix_verified": task.get("reference_fix_verified") is True,
         "effort": effort,
         "tools": get_tool_schemas(harness),
         "sample_idx": sample_idx,
+        "rollout_idx": sample_idx,
+        "diversify_tokens": diversify_tokens if first_token_diversify and group_size > 1 else 0,
+        "first_token_temp": (
+            _first_token_temp(temperature, sample_idx, group_size)
+            if first_token_diversify and group_size > 1 else temperature
+        ),
         "v_exec": 1 if passed else 0,
         "reward": reward,
         "output_tokens": out_tokens,
@@ -422,12 +448,20 @@ async def run_live_rollout(
     hydrated_root: Path | None = None,
     docker_image: str = "",
     allow_host: bool = False,
+    group_size: int = 1,
+    first_token_diversify: bool = False,
+    diversify_tokens: int = 2,
+    seed: int = 42,
 ) -> dict[str, Any]:
     """Run one multi-turn on-policy rollout against a live `extensa serve` instance."""
     harness = task["harness"]
     effort = task["effort"]
     tools = get_tool_schemas(harness)
     messages = build_messages(harness, task["prompt"], effort=effort)
+    if not 1 <= diversify_tokens <= 2:
+        raise ValueError("diversify_tokens must be 1 or 2 (only token positions 0..1 are eligible)")
+    diversify = first_token_diversify and group_size > 1
+    first_temp = _first_token_temp(temperature, sample_idx, group_size) if diversify else temperature
     call_sigs: list[str] = []
     bad_schema = False
     pi_leak = False
@@ -437,6 +471,7 @@ async def run_live_rollout(
     final_content = ""
     num_tool_calls = 0
     turn_usage: list[dict[str, int]] = []
+    verification_diagnostic = ""
 
     verify_cmd = resolve_verifier(task, hydrated_root)
     if not verify_cmd:
@@ -456,6 +491,42 @@ async def run_live_rollout(
             allow_host=allow_host,
         )
         async with semaphore:
+            if diversify:
+                # The server has no per-token sampling controls. Generate only the eligible
+                # prefix here, then condition the ordinary-temperature rollout on it.
+                prefix_payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "temperature": first_temp,
+                    "top_p": top_p,
+                    "max_tokens": diversify_tokens,
+                    "reasoning_effort": effort,
+                    "preserve_thinking": True,
+                    "seed": seed + sample_idx * 1009,
+                }
+                prefix_resp = await asyncio.to_thread(
+                    _chat_completion_sync, base_url, prefix_payload, api_key
+                )
+                prefix_usage = prefix_resp.get("usage") or {}
+                turn_usage.append({
+                    "prompt_tokens": int(prefix_usage.get("prompt_tokens") or 0),
+                    "completion_tokens": int(prefix_usage.get("completion_tokens") or 0),
+                    "cached_tokens": int((prefix_usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0),
+                })
+                out_tokens += int(prefix_usage.get("completion_tokens") or 0)
+                reasoning_tokens += int(
+                    (prefix_usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0
+                )
+                prefix_msg = ((prefix_resp.get("choices") or [{}])[0].get("message") or {})
+                prefix_reasoning, prefix_content = _extract_think_and_content(prefix_msg)
+                prefix_entry: dict[str, Any] = {"role": "assistant", "content": prefix_content}
+                if prefix_reasoning:
+                    prefix_entry["reasoning_content"] = prefix_reasoning
+                if prefix_msg.get("tool_calls"):
+                    prefix_entry["tool_calls"] = prefix_msg["tool_calls"]
+                if prefix_content or prefix_reasoning or prefix_msg.get("tool_calls"):
+                    messages.append(prefix_entry)
+
             for _turn in range(int(task.get("max_turns", 16))):
                 payload: dict[str, Any] = {
                     "model": model,
@@ -465,6 +536,7 @@ async def run_live_rollout(
                     "max_tokens": max_tokens,
                     "reasoning_effort": effort,
                     "preserve_thinking": True,
+                    "seed": seed + sample_idx * 1009 + _turn + 1,
                 }
                 if tools:
                     payload["tools"] = tools
@@ -547,6 +619,7 @@ async def run_live_rollout(
             uses_wrapper = verify_cmd.strip().endswith(".verify/verify.sh")
             cmd = f"VERIFY_NONCE={nonce} {verify_cmd}" if uses_wrapper else verify_cmd
             rc, vout = await asyncio.to_thread(executor.execute, {"op": "bash", "command": cmd})
+            verification_diagnostic = sanitize_diagnostic(vout)
             # Hydrated verifiers must also echo this run's nonce, proving they reached their final check.
             v_exec = 1 if rc == 0 and (not uses_wrapper or f"VERIFIED {nonce}" in vout) else 0
             verified = True
@@ -567,10 +640,16 @@ async def run_live_rollout(
         "source": task["source"],
         "canary": bool(task.get("canary")),
         "harness": harness,
+        "task_prompt": task["prompt"],
+        "reference_fix": task.get("reference_fix") if task.get("reference_fix_verified") is True else None,
+        "reference_fix_verified": task.get("reference_fix_verified") is True,
         "effort": effort,
         "tools": tools,
         "turn_usage": turn_usage,
         "sample_idx": sample_idx,
+        "rollout_idx": sample_idx,
+        "diversify_tokens": diversify_tokens if diversify else 0,
+        "first_token_temp": first_temp,
         "v_exec": v_exec,
         "verified": verified,
         "sandbox": executor.backend,
@@ -582,6 +661,7 @@ async def run_live_rollout(
         "bad_schema": bad_schema,
         "pi_leak": pi_leak,
         "loop_detected": loop_detected,
+        "verification_diagnostic": verification_diagnostic,
         "messages": messages,
     }
 
@@ -671,12 +751,22 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
 
     t0 = time.monotonic()
     groups_raw: dict[str, list[dict[str, Any]]] = {}
+    reflection_records: list[dict[str, Any]] = []
+    first_token_diversify = bool(getattr(args, "first_token_diversify", args.group_size > 1))
+    diversify_tokens = int(getattr(args, "diversify_tokens", 2))
+    if not 1 <= diversify_tokens <= 2:
+        raise ValueError("--diversify-tokens must be 1 or 2")
     if args.dry_run:
         rng = random.Random(args.seed)
         for task in tasks:
             groups_raw[task["task_id"]] = [
-                _make_dry_run_trajectory(task, s, rng) for s in range(args.group_size)
+                _make_dry_run_trajectory(
+                    task, s, rng, args.group_size, first_token_diversify,
+                    diversify_tokens, args.temperature,
+                )
+                for s in range(args.group_size)
             ]
+        reflection_records = [traj for trajectories in groups_raw.values() for traj in trajectories]
     else:
         hydrated_root = getattr(args, "hydrated_root", None)
         problems = check_live_tasks(tasks, hydrated_root)
@@ -703,8 +793,20 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             try:
                 traj = await coro
             except Exception as exc:  # noqa: BLE001 - one failed request must not sink the batch
-                traj = {"task_id": tid, "sample_idx": s_idx, "error": f"{type(exc).__name__}: {exc}"[:500],
-                        "v_exec": 0, "verified": False, "reward": 0.0, "messages": []}
+                task = next(t for t in tasks if t["task_id"] == tid)
+                traj = {
+                    "task_id": tid, "sample_idx": s_idx, "rollout_idx": s_idx,
+                    "source": task.get("source"), "harness": task.get("harness"),
+                    "effort": task.get("effort"), "task_prompt": task.get("prompt"),
+                    "diversify_tokens": diversify_tokens if first_token_diversify and args.group_size > 1 else 0,
+                    "first_token_temp": (
+                        _first_token_temp(args.temperature, s_idx, args.group_size)
+                        if first_token_diversify and args.group_size > 1 else args.temperature
+                    ),
+                    "canary": bool(task.get("canary")), "error": sanitize_diagnostic(
+                        f"{type(exc).__name__}: {exc}"
+                    ), "v_exec": 0, "verified": False, "reward": 0.0, "messages": [],
+                }
                 done["errors"] += 1
             with traj_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(traj, ensure_ascii=False) + "\n")
@@ -743,8 +845,13 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                         hydrated_root=hydrated_root,
                         docker_image=getattr(args, "docker_image", ""),
                         allow_host=getattr(args, "trusted_local_fixtures", False),
+                        group_size=args.group_size,
+                        first_token_diversify=first_token_diversify,
+                        diversify_tokens=diversify_tokens,
+                        seed=args.seed,
                     ), task["task_id"], s))
         results = await asyncio.gather(*coros)
+        reflection_records = results
         for tid, traj in zip(meta, results):
             if "error" not in traj and not traj.get("canary"):
                 groups_raw.setdefault(tid, []).append(traj)
@@ -755,6 +862,11 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     dpo_path = out_dir / "dpo_pairs.jsonl"
     write_jsonl(grpo_path, grpo_groups)
     write_jsonl(dpo_path, dpo_pairs)
+    reflection_out = getattr(args, "reflection_out", None)
+    if getattr(args, "emit_reflections", False) or reflection_out:
+        reflection_path = Path(reflection_out) if reflection_out else out_dir / "reflections.jsonl"
+        reflections = build_reflection_traces(reflection_records)
+        write_jsonl(reflection_path, reflections)
 
     elapsed = round(time.monotonic() - t0, 3)
     return {
@@ -762,10 +874,14 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         "tasks_processed": len(tasks),
         "group_size": args.group_size,
         "temperature": args.temperature,
+        "first_token_diversify": first_token_diversify,
+        "diversify_tokens": diversify_tokens,
         "grpo_groups_kept": len(grpo_groups),
         "dpo_pairs_built": len(dpo_pairs),
         "grpo_path": str(grpo_path),
         "dpo_path": str(dpo_path),
+        "reflection_path": str(reflection_path) if getattr(args, "emit_reflections", False) or reflection_out else "",
+        "reflection_traces": len(reflections) if getattr(args, "emit_reflections", False) or reflection_out else 0,
         "elapsed_s": elapsed,
     }
 
@@ -804,6 +920,10 @@ def self_test() -> int:
             model="Qwen/Qwen4-35B-A3B",
             api_key="",
             seed=42,
+            first_token_diversify=True,
+            diversify_tokens=2,
+            emit_reflections=False,
+            reflection_out=None,
         )
         summary = asyncio.run(run_pipeline(args))
         assert summary["grpo_groups_kept"] == 8, summary
@@ -835,6 +955,19 @@ def main() -> int:
                     help="Allow the unisolated subprocess backend (trusted fixtures only)")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=42)
+    diversify = ap.add_mutually_exclusive_group()
+    diversify.add_argument(
+        "--first-token-diversify", dest="first_token_diversify", action="store_true",
+        help="Sample a distinct short prefix for each rollout in groups larger than one (default)",
+    )
+    diversify.add_argument(
+        "--no-first-token-diversify", dest="first_token_diversify", action="store_false",
+        help="Disable prefix diversification",
+    )
+    ap.set_defaults(first_token_diversify=True)
+    ap.add_argument("--diversify-tokens", type=int, default=2, choices=(1, 2))
+    ap.add_argument("--emit-reflections", action="store_true", help="Write failed-rollout recovery traces")
+    ap.add_argument("--reflection-out", type=Path, help="Optional JSONL path; enables reflection output")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()

@@ -17,6 +17,12 @@
 #   J2=$(STAGE=grpo  sbatch --parsable --dependency=afterok:$J0 submit_v05_alice.slurm)
 #   J3=$(STAGE=soup  sbatch --parsable --dependency=afterok:$J1:$J2 submit_v05_alice.slurm)
 #
+# Upgraded arms (A OPSD, B DAPO, C QAT), run as separate 2xA100 stages:
+#   A=$(STAGE=opsd sbatch --parsable submit_v05_alice.slurm)
+#   B=$(STAGE=dapo sbatch --parsable --dependency=afterok:$A submit_v05_alice.slurm)
+#   C=$(STAGE=qat  sbatch --parsable --dependency=afterok:$B submit_v05_alice.slurm)
+#   STAGE=bundle sbatch --dependency=afterok:$C submit_v05_alice.slurm
+#
 # Acknowledgment: Uses Leiden University ALICE HPC compute resources.
 
 #SBATCH --job-name=extensa-v05
@@ -101,6 +107,13 @@ case "$STAGE" in
             --data "$DATA_DIR/grpo_groups.jsonl" \
             --out-dir "$OUT_DIR/gate0_grpo" \
             --max-groups 4 --dry-run
+        run_trainer python3 "$SCRIPT_DIR/train_opsd.py" \
+            --data "${OPSD_DATA:-$DATA_DIR/opsd_reflections.jsonl}" \
+            --out-dir "$OUT_DIR/gate0_opsd" --dry-run-vram
+        run_trainer python3 "$SCRIPT_DIR/train_qat_distill.py" \
+            --data "$DATA_DIR/grpo_groups.jsonl" --out-dir "$OUT_DIR/gate0_qat" --dry-run
+        run_trainer python3 "$SCRIPT_DIR/train_qat_distill.py" \
+            --data "$DATA_DIR/grpo_groups.jsonl" --ddp-smoke-test
         echo "[alice-v05] Gate 0: trainer rendering must match the server's prompt tokens on 4 real rollouts"
         python3 "$SCRIPT_DIR/chat_encoding.py" --model-dir "$MODEL_DIR" \
             --trajectories "$DATA_DIR/trajectories.jsonl" -n 4
@@ -123,9 +136,50 @@ case "$STAGE" in
             --model-dir "$MODEL_DIR" \
             --out-dir "$OUT_DIR/v05_drgrpo_1ep" \
             --eps-low 0.20 --eps-high 0.28 --l-const 4096 \
+            --thinking-lambda 0.0001 \
             --lr 2.0e-5 --target-kl 0.006 --kl-ceiling 0.010 \
             --global-batch 32 --max-seq-len 28672
         python3 "$SCRIPT_DIR/sanitize_adapter.py" --fix "$OUT_DIR/v05_drgrpo_1ep"
+        ;;
+    opsd)
+        echo "[alice-v05] ARM A: OPSD with frozen step-0 teacher and chunked clipped forward-KL"
+        run_trainer python3 "$SCRIPT_DIR/train_opsd.py" \
+            --data "${OPSD_DATA:-$DATA_DIR/opsd_reflections.jsonl}" \
+            --model-dir "$MODEL_DIR" --out-dir "$OUT_DIR/v05_opsd" \
+            --tau "${OPSD_TAU:-5.0}" --kl-chunk-tokens "${KL_CHUNK_TOKENS:-128}"
+        ;;
+    dapo)
+        echo "[alice-v05] ARM B: DAPO token normalization and thinking-token shaping"
+        run_trainer python3 "$SCRIPT_DIR/train_drgrpo_challenger.py" \
+            --data "$DATA_DIR/grpo_groups.jsonl" --model-dir "$MODEL_DIR" \
+            --out-dir "$OUT_DIR/v05_dapo" --eps-low 0.20 --eps-high 0.28 --l-const 4096 \
+            --thinking-lambda "${THINKING_LAMBDA:-0.0001}" \
+            --thinking-target-budget "${THINKING_TARGET_BUDGET:-0}" \
+            --thinking-cap "${THINKING_TOKEN_CAP:-0}" \
+            --lr 2.0e-5 --target-kl 0.006 --kl-ceiling 0.010 \
+            --global-batch 32 --max-seq-len 28672
+        python3 "$SCRIPT_DIR/sanitize_adapter.py" --fix "$OUT_DIR/v05_dapo"
+        ;;
+    qat)
+        echo "[alice-v05] ARM C: deployment-aligned QAT distillation"
+        run_trainer python3 "$SCRIPT_DIR/train_qat_distill.py" \
+            --data "$DATA_DIR/grpo_groups.jsonl" --model-dir "$MODEL_DIR" \
+            --out-dir "$OUT_DIR/v05_qat" --coef "${QAT_COEF:-0.5}" \
+            --temperature "${QAT_TEMPERATURE:-1.0}" \
+            --kl-chunk-tokens "${KL_CHUNK_TOKENS:-128}"
+        python3 "$SCRIPT_DIR/sanitize_adapter.py" --fix "$OUT_DIR/v05_qat"
+        ;;
+    bundle)
+        echo "[alice-v05] Preflight chunked OPSD VRAM estimate and QAT two-shard DDP smoke test before packaging"
+        run_trainer python3 "$SCRIPT_DIR/train_opsd.py" \
+            --data "${OPSD_DATA:-$DATA_DIR/opsd_reflections.jsonl}" \
+            --out-dir "$OUT_DIR/bundle_preflight_opsd" --dry-run-vram
+        run_trainer python3 "$SCRIPT_DIR/train_qat_distill.py" \
+            --data "$DATA_DIR/grpo_groups.jsonl" --ddp-smoke-test
+        mkdir -p "$OUT_DIR"
+        tar -czf "$OUT_DIR/alice_v05_ready.tar.gz" \
+            -C "$ALICE_WORKDIR" tools/lora_v05/alice tools/lora_v05/alice_3arm
+        echo "[alice-v05] packaged $OUT_DIR/alice_v05_ready.tar.gz"
         ;;
     soup)
         echo "[alice-v05] Intra-basin SVD-denoised rank-32 soup + privacy sanitizer"
@@ -141,7 +195,7 @@ case "$STAGE" in
         python3 "$SCRIPT_DIR/sanitize_adapter.py" --fix "$OUT_DIR/v05_soup_r32"
         ;;
     *)
-        echo "[alice-v05] Unknown STAGE=$STAGE (expected gate0|dpo|grpo|soup)" >&2
+        echo "[alice-v05] Unknown STAGE=$STAGE (expected gate0|dpo|grpo|soup|opsd|dapo|qat|bundle)" >&2
         exit 2
         ;;
 esac

@@ -32,6 +32,10 @@ import sanitize_adapter  # noqa: E402
 import svd_soup  # noqa: E402
 import train_drgrpo_challenger  # noqa: E402
 import train_entropo_dpo  # noqa: E402
+import train_opsd  # noqa: E402
+import train_qat_distill  # noqa: E402
+import distillation  # noqa: E402
+import failure_reflection  # noqa: E402
 
 
 class TestManifestAndContamination(unittest.TestCase):
@@ -134,10 +138,17 @@ class TestSchemasAndRollouts(unittest.TestCase):
                 model="Qwen/Qwen4-35B-A3B",
                 api_key="",
                 seed=7,
+                emit_reflections=True,
+                reflection_out=None,
             )
             summary = asyncio.run(generate_rollouts.run_pipeline(args))
             self.assertEqual(summary["grpo_groups_kept"], 12)
             self.assertGreaterEqual(summary["dpo_pairs_built"], 12)
+            reflection_path = Path(summary["reflection_path"])
+            self.assertTrue(reflection_path.is_file())
+            reflection_rows = [json.loads(line) for line in reflection_path.read_text().splitlines()]
+            self.assertEqual(summary["reflection_traces"], len(reflection_rows))
+            self.assertTrue(all(row["schema"] in ("pi", "claude_code", "codex") for row in reflection_rows))
 
             # Feed dry-run outputs straight into ALICE trainer --dry-run plans
             dpo_args = argparse.Namespace(
@@ -179,6 +190,156 @@ class TestSchemasAndRollouts(unittest.TestCase):
             self.assertEqual(grpo_plan["epochs"], 1)
             self.assertEqual(grpo_plan["eps_low"], 0.20)
             self.assertEqual(grpo_plan["eps_high"], 0.28)
+
+
+class TestV05UpgradeFeatures(unittest.TestCase):
+    def test_first_token_diversification_is_limited_and_recorded(self) -> None:
+        async def exercise():
+            requests = []
+
+            def fake_completion(_url, payload, _key):
+                requests.append(payload)
+                content = "ab" if len(requests) == 1 else "finished"
+                return {
+                    "choices": [{"message": {"content": content}}],
+                    "usage": {"completion_tokens": 2 if len(requests) == 1 else 3},
+                }
+
+            real_completion = generate_rollouts._chat_completion_sync
+            real_hydrate = generate_rollouts._hydrate_workspace
+            try:
+                generate_rollouts._chat_completion_sync = fake_completion
+                generate_rollouts._hydrate_workspace = lambda *_args: None
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    (root / "task" / "workspace").mkdir(parents=True)
+                    record = await generate_rollouts.run_live_rollout(
+                        task={
+                            "task_id": "task", "source": "fixture", "harness": "plain",
+                            "effort": "low", "prompt": "Solve the fixture.", "verify_cmd": "true",
+                            "max_turns": 1,
+                        },
+                        sample_idx=2, base_url="http://localhost", model="fixture", api_key="",
+                        temperature=0.7, top_p=0.95, max_tokens=64, sandbox_backend="subprocess",
+                        semaphore=asyncio.Semaphore(1), hydrated_root=root, allow_host=True,
+                        group_size=6, first_token_diversify=True, diversify_tokens=2, seed=5,
+                    )
+                return requests, record
+            finally:
+                generate_rollouts._chat_completion_sync = real_completion
+                generate_rollouts._hydrate_workspace = real_hydrate
+
+        requests, record = asyncio.run(exercise())
+        self.assertEqual([request["max_tokens"] for request in requests], [2, 64])
+        self.assertNotEqual(requests[0]["temperature"], requests[1]["temperature"])
+        self.assertEqual(requests[1]["temperature"], 0.7)
+        self.assertEqual(record["diversify_tokens"], 2)
+        self.assertEqual(record["rollout_idx"], 2)
+        self.assertAlmostEqual(record["first_token_temp"], 0.7 * 0.95)
+        self.assertEqual(record["messages"][2]["content"], "ab")
+
+    def test_failure_reflections_cover_three_schemas_and_exclude_canaries(self) -> None:
+        for schema in ("pi", "claude_code", "codex"):
+            row = {
+                "task_id": "train-01", "source": "training", "harness": schema,
+                "task_prompt": "Repair the parser.", "v_exec": 0,
+                "messages": [
+                    {"role": "assistant", "content": "I will fix it.", "tool_calls": [{"id": "t1"}]},
+                    {"role": "tool", "content": "FAILED /home/user/private/test.py:4"},
+                ],
+                "verification_diagnostic": "FAILED /home/user/private/test.py:4\napi_key=secret",
+                "reference_fix": {"verified": True, "content": "apply the verified patch"},
+            }
+            trace = failure_reflection.build_reflection_trace(row)
+            self.assertEqual(trace["schema"], schema)
+            self.assertEqual(trace["task"], row["task_prompt"])
+            self.assertEqual(trace["failed_assistant_turn"], row["messages"][0])
+            self.assertEqual(trace["observation"]["role"], "user")
+            self.assertIn("[path]", trace["observation"]["content"])
+            self.assertNotIn("secret", trace["observation"]["content"])
+            self.assertTrue(trace["reference_fix_used"])
+            self.assertEqual(trace["reference_fix"]["verified"], True)
+        self.assertIsNone(failure_reflection.build_reflection_trace(dict(row, canary=True)))
+        self.assertIsNone(failure_reflection.build_reflection_trace(dict(row, split="heldout")))
+
+    def test_opsd_chunked_clipped_kl_matches_full_vocab_and_allows_negative(self) -> None:
+        rng = np.random.default_rng(7)
+        teacher_hidden = rng.normal(size=(7, 3)).astype(np.float32)
+        student_hidden = rng.normal(size=(7, 3)).astype(np.float32)
+        teacher_head = rng.normal(size=(9, 3)).astype(np.float32)
+        student_head = rng.normal(size=(9, 3)).astype(np.float32)
+        full = distillation.clipped_forward_kl_np(
+            teacher_hidden @ teacher_head.T, student_hidden @ student_head.T, tau=0.7
+        )
+        chunked = distillation.chunked_hidden_forward_kl_np(
+            teacher_hidden, student_hidden, teacher_head, student_head,
+            tau=0.7, chunk_tokens=2,
+        )
+        self.assertAlmostEqual(chunked, full, delta=1e-9)
+        negative = distillation.clipped_forward_kl_np(
+            np.array([[0.0, 0.0]]), np.array([[0.0, 10.0]]), tau=0.1
+        )
+        self.assertLess(negative, 0.0)
+
+        class Parameter:
+            def __init__(self, requires_grad):
+                self.requires_grad = requires_grad
+
+        class Model:
+            values = {"base.weight": Parameter(False), "lora_A.default.weight": Parameter(True)}
+
+            def named_parameters(self):
+                return iter(self.values.items())
+
+        model = Model()
+        train_opsd.assert_step0_teacher_frozen(model, teacher_adapter=False)
+        model.values["base.weight"].requires_grad = True
+        with self.assertRaises(AssertionError):
+            train_opsd.assert_step0_teacher_frozen(model, teacher_adapter=False)
+
+    def test_dapo_token_normalization_and_thinking_shaping_exact_values(self) -> None:
+        self.assertAlmostEqual(
+            train_drgrpo_challenger.dapo_per_token_loss([6.0, 8.0], [2, 4]),
+            14.0 / 6.0,
+        )
+        self.assertEqual(distillation.count_thinking_tokens("<think>one two three</think> final"), 3)
+        self.assertAlmostEqual(
+            distillation.shape_thinking_reward(1.0, 5, 0.1, target_budget=2), 0.7
+        )
+        self.assertAlmostEqual(
+            distillation.shape_thinking_reward(1.0, 5, 0.1, target_budget=2, cap=4), 0.8
+        )
+
+    def test_qat_loss_bf16_expert_immutability_and_ddp_smoke(self) -> None:
+        student = np.array([[0.3, -0.2, 0.8], [0.0, 0.5, -0.1]])
+        teacher = np.array([[0.4, -0.1, 0.7], [0.1, 0.6, -0.2]])
+        labels = np.array([2, 1])
+        actual = distillation.qat_distill_loss_np(student, teacher, labels, coef=0.35, temperature=1.0)
+        s_logp = student - np.log(np.exp(student).sum(axis=-1, keepdims=True))
+        t_logp = teacher - np.log(np.exp(teacher).sum(axis=-1, keepdims=True))
+        ce = -s_logp[np.arange(2), labels].mean()
+        kl = (np.exp(t_logp) * (t_logp - s_logp)).sum(axis=-1).mean()
+        self.assertAlmostEqual(actual, 0.65 * ce + 0.35 * kl, places=12)
+        scaled_loss = distillation.qat_distill_loss_np(
+            student, teacher, labels, coef=0.35, temperature=2.0
+        )
+        scaled_student = student / 2.0
+        scaled_teacher = teacher / 2.0
+        s_scaled_logp = scaled_student - np.log(np.exp(scaled_student).sum(axis=-1, keepdims=True))
+        t_scaled_logp = scaled_teacher - np.log(np.exp(scaled_teacher).sum(axis=-1, keepdims=True))
+        scaled_ce = -s_scaled_logp[np.arange(2), labels].mean()
+        scaled_kl = (np.exp(t_scaled_logp) * (t_scaled_logp - s_scaled_logp)).sum(axis=-1).mean()
+        self.assertAlmostEqual(scaled_loss, 0.65 * scaled_ce + 0.35 * scaled_kl, places=12)
+
+        experts = {"experts.bf16_bits": np.array([0x3F80, 0x4000], dtype=np.uint16)}
+        snapshot = distillation.bitwise_snapshot(experts)
+        distillation.assert_bitwise_snapshot(experts, snapshot)
+        experts["experts.bf16_bits"][0] ^= np.uint16(1)
+        with self.assertRaises(AssertionError):
+            distillation.assert_bitwise_snapshot(experts, snapshot)
+        smoke = train_qat_distill.run_ddp_smoke_test()
+        self.assertEqual(smoke["steps"], 2.0)
+        self.assertLessEqual(smoke["max_gradient_difference"], 1e-10)
 
 
 class TestRolloutIsolationAndHydration(unittest.TestCase):

@@ -129,7 +129,7 @@ def build_training_plan(args: argparse.Namespace) -> dict[str, Any]:
     for e in efforts:
         effort_counts[e] = effort_counts.get(e, 0) + 1
     weights = compute_equal_effort_weights(efforts, max_weight=3.0)
-    steps_per_epoch = max(1, len(pairs) // max(1, args.global_batch))
+    steps_per_epoch = max(1, math.ceil(len(pairs) / max(1, args.global_batch)))
     total_steps = max(1, int(round(steps_per_epoch * args.epochs)))
 
     return {
@@ -192,7 +192,7 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
     try:
         import torch
         import torch.nn.functional as F
-        from peft import LoraConfig, get_peft_model
+        from peft import LoraConfig, PeftModel, get_peft_model
         from transformers import AutoModelForCausalLM, AutoTokenizer
     except ImportError as exc:
         print(f"ERROR: GPU training requires torch, transformers, and peft ({exc})", file=sys.stderr)
@@ -230,7 +230,12 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
         use_rslora=False,
         target_modules=TARGET_MODULES_REGEX,
     )
-    model = get_peft_model(model, lora_cfg)
+    if args.init_adapter:
+        validate_lora_export(args.init_adapter)
+        model = PeftModel.from_pretrained(model, str(args.init_adapter), is_trainable=True)
+    else:
+        model = get_peft_model(model, lora_cfg)
+    model.train()
     trainable_names = [n for n, p in model.named_parameters() if p.requires_grad]
     assert_attention_only_40_pairs(trainable_names)
 
@@ -261,7 +266,9 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
         shift_labels = labels[:, 1:].to(logits.device)
         mask = shift_labels != -100
         valid_pos = mask[0].nonzero(as_tuple=False).squeeze(-1)
-        n_tok = max(1, int(valid_pos.numel()))
+        n_tok = int(valid_pos.numel())
+        if not n_tok:
+            raise ValueError("no supervised tokens remain after truncation")
         if with_ref:
             with torch.no_grad(), model.disable_adapter():
                 ref_logits = model(input_ids=input_ids).logits[:, :-1, :].to(logits.device)
@@ -393,11 +400,11 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
 
     # Flush any trailing partial accumulation batch before saving the final checkpoint.
     if accum > 0 and not stop_flag["requested"]:
-        _flush_step(last_epoch)
+        stop_flag["requested"] = _flush_step(last_epoch)
 
     final_dir = _save_atomic_checkpoint(model, optimizer, beta_ctrl, global_step, args.out_dir)
     print(f"[entropo-dpo] saved final checkpoint to {final_dir}", flush=True)
-    return 0
+    return 1 if args.fail_on_stop and stop_flag["requested"] else 0
 
 
 def main() -> int:
@@ -419,6 +426,8 @@ def main() -> int:
     ap.add_argument("--save-every", type=int, default=20)
     ap.add_argument("--max-pairs", type=int, default=0)
     ap.add_argument("--dry-run", "--validate-only", dest="dry_run", action="store_true")
+    ap.add_argument("--init-adapter", type=Path, help="Train this adapter with the original base as KL reference")
+    ap.add_argument("--fail-on-stop", action="store_true", help="Block dependent jobs on interruption or early stop")
     args = ap.parse_args()
 
     plan = build_training_plan(args)
