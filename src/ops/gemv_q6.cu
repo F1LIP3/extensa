@@ -875,7 +875,6 @@ __device__ __forceinline__ void q6_b1_vec_row_body(const uint8_t* __restrict__ b
     }
     if constexpr (PdlV2) ::extensa::pdl_wait();
     if (!row_ok) {
-        if constexpr (PdlV2) ::extensa::pdl_trigger();
         return;
     }
 
@@ -970,7 +969,6 @@ gemv_q6_gdn_inputs_fused_b1_kernel(const uint8_t* __restrict__ qkv_blocks,
             ::extensa::pdl_wait();
         }
         if (!row_ok) {
-            if constexpr (PdlV2) ::extensa::pdl_trigger();
             return;
         }
         const float* x_coh = PdlV2 ? pdl_coherent(x) : x;
@@ -2182,19 +2180,27 @@ __global__ void gemv_q6_warp_pdl_kernel(const uint8_t* __restrict__ blocks,
                                         uint32_t rows,
                                         uint32_t cols) {
     const uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
-    if (row >= rows) return;
+    const bool row_ok = (row < rows);
     const uint32_t lane = threadIdx.x;
     const uint32_t nblk = cols >> 10;
+    const uint32_t row_s = row_ok ? row : (rows - 1u);
     const auto* row_blks = reinterpret_cast<const Q6Block1024Pod*>(
-        blocks + static_cast<size_t>(row) * nblk * 800ull);
+        blocks + static_cast<size_t>(row_s) * nblk * 800ull);
 
     const uint32_t p = lane >> 2;  // 0..7
     const uint32_t c = lane & 3u;  // 0..3
-    uint2 hi01 = row_blks[0].hi_pair[lane];
-    uint32_t gs_w = reinterpret_cast<const uint32_t*>(row_blks[0].gs)[p];
-    uint2 lo0 = row_blks[0].lo[p * 8u + c];
-    uint2 lo1 = row_blks[0].lo[p * 8u + 4u + c];
+    uint2 hi01 = make_uint2(0u, 0u);
+    uint32_t gs_w = 0u;
+    uint2 lo0 = make_uint2(0u, 0u);
+    uint2 lo1 = make_uint2(0u, 0u);
+    if (row_ok) {
+        hi01 = row_blks[0].hi_pair[lane];
+        gs_w = reinterpret_cast<const uint32_t*>(row_blks[0].gs)[p];
+        lo0 = row_blks[0].lo[p * 8u + c];
+        lo1 = row_blks[0].lo[p * 8u + 4u + c];
+    }
     ::extensa::pdl_wait();
+    if (!row_ok) return;
     // x is written by the immediately preceding grid: pdl_coherent + ld_coherent_f4 keep
     // the loads coherent and stop ptxas hoisting them above griddepcontrol.wait (file
     // convention; the legacy gemv_q6_warp_kernel has no wait and keeps plain loads).
@@ -2255,19 +2261,27 @@ gemv_q6_warp_pdl_vec_kernel(const uint8_t* __restrict__ blocks,
                             uint32_t rows,
                             uint32_t cols) {
     const uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
-    if (row >= rows) return;
+    const bool row_ok = (row < rows);
     const uint32_t lane = threadIdx.x;
     const uint32_t nblk = cols >> 10;
+    const uint32_t row_s = row_ok ? row : (rows - 1u);
     const auto* row_blks = reinterpret_cast<const Q6Block1024Pod*>(
-        blocks + static_cast<size_t>(row) * nblk * 800ull);
+        blocks + static_cast<size_t>(row_s) * nblk * 800ull);
 
     const uint32_t p = lane >> 2;
     const uint32_t c = lane & 3u;
-    uint2 hi_cur = row_blks[0].hi_pair[lane];
-    uint32_t gs_cur = reinterpret_cast<const uint32_t*>(row_blks[0].gs)[p];
-    uint2 lo0_cur = row_blks[0].lo[p * 8u + c];
-    uint2 lo1_cur = row_blks[0].lo[p * 8u + 4u + c];
+    uint2 hi_cur = make_uint2(0u, 0u);
+    uint32_t gs_cur = 0u;
+    uint2 lo0_cur = make_uint2(0u, 0u);
+    uint2 lo1_cur = make_uint2(0u, 0u);
+    if (row_ok) {
+        hi_cur = row_blks[0].hi_pair[lane];
+        gs_cur = reinterpret_cast<const uint32_t*>(row_blks[0].gs)[p];
+        lo0_cur = row_blks[0].lo[p * 8u + c];
+        lo1_cur = row_blks[0].lo[p * 8u + 4u + c];
+    }
     if constexpr (PdlV2) ::extensa::pdl_wait();
+    if (!row_ok) return;
     const float* x_coh = PdlV2 ? pdl_coherent(x) : x;
     const auto ldx = [&](uint32_t off) {
         return PdlV2 ? ld_coherent_f4(x_coh + off) : *reinterpret_cast<const float4*>(x_coh + off);
@@ -2898,9 +2912,19 @@ bool gemv_q6_batch(const Q6Matrix& w,
                 const auto kernel = router ? gemv_q6_tc_batch8_small_kernel<XF16, HINTS, PDL, false, true>
                                   : half_tile ? gemv_q6_tc_batch8_small_kernel<XF16, HINTS, PDL, true>
                                               : gemv_q6_tc_batch8_small_kernel<XF16, HINTS, PDL, false>;
-                return ::extensa::pdl_launch("gemv_q6_batch", err, kernel,
-                                             dim3(grid), dim3(router ? 512u : 128u), 0, cs,
-                                             w.blocks, w.row_scales, xb, xf16_b, yb, b, w.rows, w.cols);
+                if constexpr (PDL) {
+                    return ::extensa::pdl_launch("gemv_q6_batch", err, kernel,
+                                                 dim3(grid), dim3(router ? 512u : 128u), 0, cs,
+                                                 w.blocks, w.row_scales, xb, xf16_b, yb, b, w.rows, w.cols);
+                }
+                kernel<<<grid, router ? 512u : 128u, 0, cs>>>(
+                    w.blocks, w.row_scales, xb, xf16_b, yb, b, w.rows, w.cols);
+                const cudaError_t e = cudaGetLastError();
+                if (e != cudaSuccess) {
+                    err = std::string("gemv_q6_batch launch: ") + cudaGetErrorString(e);
+                    return false;
+                }
+                return true;
             };
             const bool xf = (xf16_b != nullptr);
             auto dispatch_small = [&](auto hints_tag) -> bool {
@@ -3026,13 +3050,26 @@ bool gemv_q6_gdn_inputs_fused(const Q6Matrix& w_qkv,
             constexpr bool XF = decltype(xf_tag)::value;
             constexpr bool HINTS = decltype(hints_tag)::value;
             constexpr bool PDL = decltype(pdl_tag)::value;
-            return ::extensa::pdl_launch("gemv_q6_gdn_inputs_fused", err,
-                                         gemv_q6_gdn_inputs_fused_kernel<XF, HINTS, PDL>,
-                                         dim3(total_grid), dim3(128u), 0, cs,
-                                         w_qkv.blocks, w_qkv.row_scales, w_qkv.rows, qkv_ctas,
-                                         w_z.blocks, w_z.row_scales, w_z.rows, z_ctas,
-                                         w_in_a_bf16, w_in_b_bf16, ab_rows, a_ctas,
-                                         xb, xf16_b, yqkv_b, yz_b, ya_b, yb_b, b, cols);
+            if constexpr (PDL) {
+                return ::extensa::pdl_launch("gemv_q6_gdn_inputs_fused", err,
+                                             gemv_q6_gdn_inputs_fused_kernel<XF, HINTS, true>,
+                                             dim3(total_grid), dim3(128u), 0, cs,
+                                             w_qkv.blocks, w_qkv.row_scales, w_qkv.rows, qkv_ctas,
+                                             w_z.blocks, w_z.row_scales, w_z.rows, z_ctas,
+                                             w_in_a_bf16, w_in_b_bf16, ab_rows, a_ctas,
+                                             xb, xf16_b, yqkv_b, yz_b, ya_b, yb_b, b, cols);
+            }
+            gemv_q6_gdn_inputs_fused_kernel<XF, HINTS, false><<<total_grid, 128u, 0, cs>>>(
+                w_qkv.blocks, w_qkv.row_scales, w_qkv.rows, qkv_ctas,
+                w_z.blocks, w_z.row_scales, w_z.rows, z_ctas,
+                w_in_a_bf16, w_in_b_bf16, ab_rows, a_ctas,
+                xb, xf16_b, yqkv_b, yz_b, ya_b, yb_b, b, cols);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                err = std::string("gemv_q6_gdn_inputs_fused launch: ") + cudaGetErrorString(e);
+                return false;
+            }
+            return true;
         };
         const bool xf = (xf16_b != nullptr);
         auto dispatch = [&](auto hints_tag) -> bool {
@@ -3138,14 +3175,28 @@ bool gemv_q6_qsa_inputs_fused(const Q6Matrix& w_q,
             constexpr bool XF = decltype(xf_tag)::value;
             constexpr bool HINTS = decltype(hints_tag)::value;
             constexpr bool PDL = decltype(pdl_tag)::value;
-            return ::extensa::pdl_launch("gemv_q6_qsa_inputs_fused", err,
-                                         gemv_q6_qsa_inputs_fused_kernel<XF, HINTS, PDL>,
-                                         dim3(total_grid), dim3(128u), 0, cs,
-                                         w_q.blocks, w_q.row_scales, w_q.rows, c_q,
-                                         w_k.blocks, w_k.row_scales, w_k.rows, c_qk,
-                                         w_v.blocks, w_v.row_scales, w_v.rows, c_qkv,
-                                         w_idx.blocks, w_idx.row_scales, w_idx.rows,
-                                         xb, xf16_b, yq_b, yk_b, yv_b, yidx_b, b, cols);
+            if constexpr (PDL) {
+                return ::extensa::pdl_launch("gemv_q6_qsa_inputs_fused", err,
+                                             gemv_q6_qsa_inputs_fused_kernel<XF, HINTS, true>,
+                                             dim3(total_grid), dim3(128u), 0, cs,
+                                             w_q.blocks, w_q.row_scales, w_q.rows, c_q,
+                                             w_k.blocks, w_k.row_scales, w_k.rows, c_qk,
+                                             w_v.blocks, w_v.row_scales, w_v.rows, c_qkv,
+                                             w_idx.blocks, w_idx.row_scales, w_idx.rows,
+                                             xb, xf16_b, yq_b, yk_b, yv_b, yidx_b, b, cols);
+            }
+            gemv_q6_qsa_inputs_fused_kernel<XF, HINTS, false><<<total_grid, 128u, 0, cs>>>(
+                w_q.blocks, w_q.row_scales, w_q.rows, c_q,
+                w_k.blocks, w_k.row_scales, w_k.rows, c_qk,
+                w_v.blocks, w_v.row_scales, w_v.rows, c_qkv,
+                w_idx.blocks, w_idx.row_scales, w_idx.rows,
+                xb, xf16_b, yq_b, yk_b, yv_b, yidx_b, b, cols);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                err = std::string("gemv_q6_qsa_inputs_fused launch: ") + cudaGetErrorString(e);
+                return false;
+            }
+            return true;
         };
         const bool xf = (xf16_b != nullptr);
         auto dispatch = [&](auto hints_tag) -> bool {

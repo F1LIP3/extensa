@@ -3071,6 +3071,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         gkey.fused_moe_epilogue = fused_moe_epilogue_g;
         gkey.b1_moe_vec = (batch == 1u && ops::b1_moe_vec_enabled());
         gkey.b1_fusions = b1_fusions_g;
+        gkey.l2_persist_active = l2_persist_active_;
         // The 64 B TreeSpecDesc is passed by value into tree-aware kernels, so its bytes are baked into the graph.
         static_assert(sizeof(TreeSpecDesc) == sizeof(gkey.tree_bytes));
         // det_mask only steers the GPU stochastic acceptance pass (verify_accept_stochastic_kernel), which runs outside

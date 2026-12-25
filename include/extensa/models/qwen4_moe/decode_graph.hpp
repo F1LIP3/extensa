@@ -72,6 +72,8 @@ struct DecodeGraphKey {
     // Large-Blackwell B=1 vector MoE and B=1 plain-decode fusions active in captured graph.
     bool b1_moe_vec{false};
     bool b1_fusions{false};
+    // CUDA L2 persisting access policy window active in captured graph nodes.
+    bool l2_persist_active{false};
 
     bool operator==(const DecodeGraphKey& o) const {
         return batch == o.batch && q4_kv == o.q4_kv && gdn_fp16 == o.gdn_fp16 &&
@@ -84,7 +86,8 @@ struct DecodeGraphKey {
                dense_only == o.dense_only && branch_split == o.branch_split && tree_bytes == o.tree_bytes &&
                single_segment == o.single_segment && b1_lmhead_mode == o.b1_lmhead_mode &&
                fused_moe_epilogue == o.fused_moe_epilogue &&
-               b1_moe_vec == o.b1_moe_vec && b1_fusions == o.b1_fusions;
+               b1_moe_vec == o.b1_moe_vec && b1_fusions == o.b1_fusions &&
+               l2_persist_active == o.l2_persist_active;
     }
 };
 
@@ -194,10 +197,13 @@ public:
                                          void* stream,
                                          std::string& err);
 
+    void set_l2_access_policy(const L2AccessPolicyWindow& window) { l2_window_ = window; }
+    const L2AccessPolicyWindow& l2_access_policy() const { return l2_window_; }
     size_t cached_bucket_count() const { return buckets_.size(); }
     uint64_t total_captures() const { return total_captures_; }
     uint64_t total_replays() const { return total_replays_; }
     uint64_t total_evictions() const { return total_evictions_; }
+    uint64_t total_l2_policy_nodes() const { return total_l2_policy_nodes_; }
 
 private:
     int env_mode_{-1};
@@ -242,10 +248,12 @@ private:
     std::array<bool, kParamRingSlots> param_event_recorded_{};
     uint32_t param_ring_idx_{0};
     bool use_conditionals_{false};
+    L2AccessPolicyWindow l2_window_{};
     uint64_t lru_tick_{0};
     uint64_t total_captures_{0};
     uint64_t total_replays_{0};
     uint64_t total_evictions_{0};
+    uint64_t total_l2_policy_nodes_{0};
     std::vector<GraphBucket> buckets_;
     std::vector<DecodeGraphKey> failed_keys_;  // Survives LRU eviction and graph invalidation.
 };

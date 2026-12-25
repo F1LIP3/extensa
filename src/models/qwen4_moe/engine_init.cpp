@@ -331,6 +331,16 @@ void Qwen4Engine::release() {
         if (ps.ev_done) { cuda_event_destroy(ps.ev_done); ps.ev_done = nullptr; }
         ps.active = false;
     }
+    if (l2_persist_active_) {
+        std::string l2_err;
+        L2AccessPolicyWindow clear_win{};
+        if (moe_aux_stream_) (void) cuda_stream_set_l2_access_policy(moe_aux_stream_, clear_win, l2_err);
+        if (stream_) (void) cuda_stream_set_l2_access_policy(stream_, clear_win, l2_err);
+        (void) cuda_reset_persisting_l2_cache(l2_err);
+        l2_persist_active_ = false;
+        l2_persist_set_aside_bytes_ = 0u;
+        l2_persist_window_ = L2AccessPolicyWindow{};
+    }
     if (moe_aux_stream_) { cuda_stream_destroy(moe_aux_stream_); moe_aux_stream_ = nullptr; }
     if (commit_stream_) { cuda_stream_destroy(commit_stream_); commit_stream_ = nullptr; }
     if (copy_stream_) { cuda_stream_destroy(copy_stream_); copy_stream_ = nullptr; }
@@ -365,6 +375,7 @@ void Qwen4Engine::release() {
     h_b_cpu_out_ = nullptr;
     h_b_q8_pkt_ = nullptr;
     h_b_cpu_out_f16_ = nullptr;
+    h_grammar_bitmask_ = nullptr;
     h_b_emb_ = nullptr;
     h_b_ple_fp8_ = nullptr;
     h_router_ids_ = nullptr;
@@ -1200,6 +1211,12 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     // B7: GPU-quantized Q8_16 D2H packet (48 KB) + FP16 CPU partial return (64 KB) inside free [811008..925696) tail!
     h_b_q8_pkt_ = hb + 811008;                                                          // 48 KB (16 * 128 * 24 B)
     h_b_cpu_out_f16_ = reinterpret_cast<uint16_t*>(hb + 860160);                        // 64 KB (16 * 2048 * 2 B)
+    // Compact packed grammar/tool_choice bitmask (~31 KB for 248K vocab) inside free [925696..1048576) tail (0 extra RAM!).
+    constexpr size_t kGrammarMaskBytes =
+        static_cast<size_t>((S::kVocabSize + 31u) >> 5) * sizeof(uint32_t);
+    static_assert(925696u + kGrammarMaskBytes <= (1ull << 20), "grammar bitmask must fit in pinned host block tail");
+    static_assert(kGrammarMaskBytes <= 16384ull * sizeof(float), "grammar bitmask must fit in d_b_tmp512_c_");
+    h_grammar_bitmask_ = reinterpret_cast<uint32_t*>(hb + 925696);
 
     h_promo_bounce_ = hb + (1ull << 20);
     for (uint32_t p = 0; p < kPromoRing; ++p) {
@@ -1245,6 +1262,53 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             const double sm_ratio = 26.0 / static_cast<double>(std::max(8, dev.sm_count));
             gpu_base_ms_ = 0.025;
             gpu_per_hit_ms_ = std::clamp(0.0065 * sm_ratio, 0.002, 0.025);
+
+            // CUDA 13 L2 Set-Aside Persistence: pin hot decode GDN states + conv/PLE states +
+            // HC residual / activation buffers in persisting L2 (default ON on >= 48 MiB L2 GPUs,
+            // opt-in/env-gated via EXTENSA_L2_PERSIST=auto|0|1 and EXTENSA_L2_PERSIST_MB).
+            const uint64_t l2_target_bytes = runtime_vram_.used();
+            const L2PersistPlan l2_plan = compute_l2_persist_plan(
+                dev.l2_cache_bytes, dev.max_persisting_l2_bytes, dev.access_policy_max_window_bytes,
+                l2_target_bytes, l2_persist_mode(), l2_persist_mb_setting());
+            if (l2_plan.enabled && d_state_base_ != nullptr) {
+                uint64_t applied_bytes = 0u;
+                std::string l2_err;
+                if (cuda_set_persisting_l2_size(l2_plan.set_aside_bytes, applied_bytes, l2_err) && applied_bytes > 0u) {
+                    uint64_t win_bytes = std::min<uint64_t>(l2_plan.window_bytes, applied_bytes);
+                    if (dev.access_policy_max_window_bytes > 0u && win_bytes > dev.access_policy_max_window_bytes) {
+                        win_bytes = dev.access_policy_max_window_bytes;
+                    }
+                    if (win_bytes >= 128u) win_bytes &= ~127ull;
+                    if (win_bytes > 0u) {
+                        L2AccessPolicyWindow win{};
+                        win.base_ptr = d_state_base_;
+                        win.num_bytes = win_bytes;
+                        win.hit_ratio = l2_plan.hit_ratio;
+                        win.enabled = true;
+                        if (cuda_stream_set_l2_access_policy(stream_, win, l2_err)) {
+                            if (moe_aux_stream_ != nullptr) {
+                                (void) cuda_stream_set_l2_access_policy(moe_aux_stream_, win, l2_err);
+                            }
+                            decode_graphs_.set_l2_access_policy(win);
+                            l2_persist_active_ = true;
+                            l2_persist_set_aside_bytes_ = applied_bytes;
+                            l2_persist_window_ = win;
+                            std::fprintf(stderr,
+                                         "[extensa] L2 persistence: set_aside=%.1f MiB window=%.1f MiB "
+                                         "(L2=%.1f MiB, max=%.1f MiB)\n",
+                                         static_cast<double>(applied_bytes) / (1024.0 * 1024.0),
+                                         static_cast<double>(win_bytes) / (1024.0 * 1024.0),
+                                         static_cast<double>(dev.l2_cache_bytes) / (1024.0 * 1024.0),
+                                         static_cast<double>(dev.max_persisting_l2_bytes) / (1024.0 * 1024.0));
+                        } else {
+                            std::fprintf(stderr, "[extensa] WARNING: L2 access policy skipped: %s\n", l2_err.c_str());
+                            (void) cuda_reset_persisting_l2_cache(l2_err);
+                        }
+                    }
+                } else if (!l2_err.empty()) {
+                    std::fprintf(stderr, "[extensa] WARNING: L2 persistence skipped: %s\n", l2_err.c_str());
+                }
+            }
         } else {
             pcie_base_burst_ = 18u;
             gpu_base_ms_ = 0.025;
@@ -2596,6 +2660,24 @@ bool Qwen4Engine::copy_logits_to_host(std::vector<float>& out_logits, std::strin
     return cuda_stream_sync(stream_, err);
 }
 
+bool Qwen4Engine::select_best_allowed_gpu(float* row_logits_dev,
+                                          const uint32_t* h_mask_words,
+                                          uint32_t vocab_size,
+                                          int32_t& out_token,
+                                          std::string& err) {
+    const uint32_t words = (vocab_size + 31u) >> 5;
+    const uint64_t mask_bytes = static_cast<uint64_t>(words) * sizeof(uint32_t);
+    auto* d_mask = reinterpret_cast<uint32_t*>(d_b_tmp512_c_);
+    if (!cuda_copy_h2d_async(d_mask, h_mask_words, mask_bytes, stream_, err)) return false;
+    if (!kernels::apply_packed_bitmask_f32(row_logits_dev, d_mask, 1u, vocab_size, stream_, err)) return false;
+    if (!kernels::argmax_batch_f32(row_logits_dev, 1u, vocab_size, d_b_tmp8192_, d_argmax_id_, stream_, err))
+        return false;
+    if (!cuda_copy_d2h_async(h_argmax_id_, d_argmax_id_, sizeof(int32_t), stream_, err)) return false;
+    if (!cuda_stream_sync(stream_, err)) return false;
+    out_token = *h_argmax_id_;
+    return true;
+}
+
 bool Qwen4Engine::sample_next(const SamplingParams& params,
                               const std::vector<int32_t>& recent_tokens,
                               int32_t& out_token,
@@ -2688,6 +2770,14 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
             }
         }
         if (allowed.empty()) {
+            if ((!has_rep_pen || gpu_rep_pen_applied) && h_grammar_bitmask_ != nullptr) {
+                const uint32_t n_allowed = grammar->fill_allowed_bitmask(h_grammar_bitmask_, S::kVocabSize);
+                if (n_allowed == 0u) {
+                    out_token = grammar->eos_id();
+                    return true;
+                }
+                return select_best_allowed_gpu(d_logits_, h_grammar_bitmask_, S::kVocabSize, out_token, err);
+            }
             if (!copy_logits_to_host(h_logits_, err)) return false;
             if (has_rep_pen && !gpu_rep_pen_applied) {
                 const float rp = params.repetition_penalty;
@@ -2762,6 +2852,15 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
             }
         }
         if (allowed.empty()) {
+            if ((!has_rep_pen || gpu_rep_pen_applied) && h_grammar_bitmask_ != nullptr) {
+                const uint32_t n_allowed =
+                    tool_choice->fill_allowed_bitmask_state(tool_choice->state(), h_grammar_bitmask_, S::kVocabSize);
+                if (n_allowed == 0u) {
+                    out_token = S::kEosTokenId;
+                    return true;
+                }
+                return select_best_allowed_gpu(d_logits_, h_grammar_bitmask_, S::kVocabSize, out_token, err);
+            }
             if (!copy_logits_to_host(h_logits_, err)) return false;
             if (has_rep_pen && !gpu_rep_pen_applied) {
                 const float rp = params.repetition_penalty;

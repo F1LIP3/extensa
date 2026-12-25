@@ -859,6 +859,16 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 }
             }
             if (allowed.empty()) {
+                if (h_grammar_bitmask_ != nullptr) {
+                    const uint32_t n_allowed = grammar->fill_allowed_bitmask_state(st, h_grammar_bitmask_, S::kVocabSize);
+                    if (n_allowed == 0u) {
+                        out_tok = grammar->eos_id();
+                        return true;
+                    }
+                    return select_best_allowed_gpu(
+                        d_logits_ + static_cast<size_t>(r) * S::kVocabSize, h_grammar_bitmask_,
+                        S::kVocabSize, out_tok, err);
+                }
                 h_logits_.resize(S::kVocabSize);
                 if (!cuda_copy_d2h_async(h_logits_.data(), d_logits_ + static_cast<size_t>(r) * S::kVocabSize,
                                          S::kVocabSize * sizeof(float), stream_, err)) {
@@ -969,6 +979,16 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 }
             }
             if (allowed.empty()) {
+                if (h_grammar_bitmask_ != nullptr) {
+                    const uint32_t n_allowed = tool_choice->fill_allowed_bitmask_state(st, h_grammar_bitmask_, S::kVocabSize);
+                    if (n_allowed == 0u) {
+                        out_tok = S::kEosTokenId;
+                        return true;
+                    }
+                    return select_best_allowed_gpu(
+                        d_logits_ + static_cast<size_t>(r) * S::kVocabSize, h_grammar_bitmask_,
+                        S::kVocabSize, out_tok, err);
+                }
                 h_logits_.resize(S::kVocabSize);
                 if (!cuda_copy_d2h_async(h_logits_.data(), d_logits_ + static_cast<size_t>(r) * S::kVocabSize,
                                          S::kVocabSize * sizeof(float), stream_, err)) {
@@ -1200,7 +1220,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 const bool recorded = record_w5c_tail();
                 // Always end a successful begin, even after a recording error.
                 void* exec = nullptr;
-                const bool ended = cuda_stream_end_capture_instantiate(stream_, exec, end_err);
+                const bool ended = cuda_stream_end_capture_instantiate(
+                    stream_, exec, end_err, l2_persist_active_ ? &l2_persist_window_ : nullptr);
                 if (recorded && ended && exec) {
                     slot.exec = exec;
                     ++w5c_graph_captures_;

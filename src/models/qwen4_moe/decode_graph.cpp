@@ -126,6 +126,8 @@ void DecodeGraphManager::release() {
     }
     param_ring_idx_ = 0u;
     use_conditionals_ = false;
+    l2_window_ = L2AccessPolicyWindow{};
+    total_l2_policy_nodes_ = 0u;
 }
 
 bool DecodeGraphManager::update_round_params(const DecodeGraphParams& params, void* stream, std::string& err) {
@@ -233,6 +235,15 @@ bool DecodeGraphManager::capture_layer_conditional(const LayerPreMoeCallbacks& c
             cleanup_graph();
             return false;
         }
+        if (l2_window_.enabled) {
+            uint32_t n_sp = 0u, n_dn = 0u;
+            if (!cuda_graph_apply_l2_access_policy(sparse_graph, l2_window_, &n_sp, err) ||
+                !cuda_graph_apply_l2_access_policy(dense_graph, l2_window_, &n_dn, err)) {
+                cleanup_graph();
+                return false;
+            }
+            total_l2_policy_nodes_ += static_cast<uint64_t>(n_sp + n_dn);
+        }
         if (!capture_segment(graph, cbs.record_post_qsa_to_shared)) {
             cleanup_graph();
             return false;
@@ -253,6 +264,15 @@ bool DecodeGraphManager::capture_layer_conditional(const LayerPreMoeCallbacks& c
             cleanup_graph();
             return false;
         }
+        if (l2_window_.enabled) {
+            uint32_t n_h = 0u, n_z = 0u;
+            if (!cuda_graph_apply_l2_access_policy(hits_graph, l2_window_, &n_h, err) ||
+                !cuda_graph_apply_l2_access_policy(zero_graph, l2_window_, &n_z, err)) {
+                cleanup_graph();
+                return false;
+            }
+            total_l2_policy_nodes_ += static_cast<uint64_t>(n_h + n_z);
+        }
     } else if (cbs.record_moe_hits) {
         if (!capture_segment(graph, cbs.record_moe_hits)) {
             cleanup_graph();
@@ -260,7 +280,10 @@ bool DecodeGraphManager::capture_layer_conditional(const LayerPreMoeCallbacks& c
         }
     }
 
-    const bool inst_ok = cuda_graph_instantiate(graph, out_exec, err);
+    uint32_t root_l2_nodes = 0u;
+    const bool inst_ok = cuda_graph_instantiate(
+        graph, out_exec, err, l2_window_.enabled ? &l2_window_ : nullptr, &root_l2_nodes);
+    if (inst_ok) total_l2_policy_nodes_ += root_l2_nodes;
     cleanup_graph();
     return inst_ok;
 }
@@ -288,7 +311,9 @@ bool DecodeGraphManager::capture_layer_linear(const LayerPreMoeCallbacks& cbs,
     const bool ok = enqueue_layer(cbs, is_sparse, err);
     std::string end_err;
     void* exec = nullptr;
-    const bool end_ok = cuda_stream_end_capture_instantiate(stream, exec, end_err);
+    uint32_t l2_nodes = 0u;
+    const bool end_ok = cuda_stream_end_capture_instantiate(
+        stream, exec, end_err, l2_window_.enabled ? &l2_window_ : nullptr, &l2_nodes);
     if (!ok) {
         cuda_graph_exec_destroy(exec);
         return false;
@@ -297,6 +322,7 @@ bool DecodeGraphManager::capture_layer_linear(const LayerPreMoeCallbacks& cbs,
         err = end_err;
         return false;
     }
+    total_l2_policy_nodes_ += l2_nodes;
     out_exec = exec;
     return true;
 }
@@ -440,7 +466,10 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
                 cleanup();
                 return false;
             }
-            const bool iok = cuda_graph_instantiate(graph, target_exec, err);
+            uint32_t l2_nodes = 0u;
+            const bool iok = cuda_graph_instantiate(
+                graph, target_exec, err, l2_window_.enabled ? &l2_window_ : nullptr, &l2_nodes);
+            if (iok) total_l2_policy_nodes_ += l2_nodes;
             cleanup();
             if (!iok) return false;
         } else {
@@ -448,7 +477,9 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
             const bool ok = enqueue_segment();
             std::string ee;
             void* exec = nullptr;
-            const bool eok = cuda_stream_end_capture_instantiate(stream, exec, ee);
+            uint32_t l2_nodes = 0u;
+            const bool eok = cuda_stream_end_capture_instantiate(
+                stream, exec, ee, l2_window_.enabled ? &l2_window_ : nullptr, &l2_nodes);
             if (!ok) {
                 cuda_graph_exec_destroy(exec);
                 return false;
@@ -457,6 +488,7 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
                 err = ee;
                 return false;
             }
+            total_l2_policy_nodes_ += l2_nodes;
             target_exec = exec;
         }
         return true;

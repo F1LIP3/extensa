@@ -264,6 +264,60 @@ public:
         return select_best_allowed_full_vocab_state(state_, logits, vocab_size);
     }
 
+    static constexpr uint32_t bitmask_words(uint32_t vocab_size) { return (vocab_size + 31u) >> 5; }
+
+    // Fill a compact packed uint32_t bitmask (`ceil(vocab_size / 32)` words) for fused GPU masking.
+    // Returns the number of allowed tokens in [0, vocab_size).
+    uint32_t fill_allowed_bitmask_state(const State& st, uint32_t* out_words, uint32_t vocab_size) const {
+        const uint32_t words = bitmask_words(vocab_size);
+        if (out_words == nullptr || words == 0u) return 0u;
+
+        if (st.phase == Phase::Prefix) {
+            std::fill_n(out_words, words, 0u);
+            EXTENSA_ASSERT(st.prefix_pos < prefix_ids_.size());
+            const int32_t pid = prefix_ids_[st.prefix_pos];
+            if (pid >= 0 && static_cast<uint32_t>(pid) < vocab_size) {
+                const uint32_t u = static_cast<uint32_t>(pid);
+                out_words[u >> 5] |= (1u << (u & 31u));
+                return 1u;
+            }
+            return 0u;
+        }
+
+        if (st.phase == Phase::Unconstrained) {
+            std::fill_n(out_words, words, 0xFFFFFFFFu);
+            const uint32_t tail = vocab_size & 31u;
+            if (tail != 0u) {
+                out_words[words - 1u] = (1u << tail) - 1u;
+            }
+            uint32_t allowed = vocab_size;
+            if (spec_.mode == ToolChoiceMode::None && tool_call_open_id_ >= 0 &&
+                static_cast<uint32_t>(tool_call_open_id_) < vocab_size) {
+                const uint32_t u = static_cast<uint32_t>(tool_call_open_id_);
+                out_words[u >> 5] &= ~(1u << (u & 31u));
+                --allowed;
+            }
+            return allowed;
+        }
+
+        // Phase::NameSpan
+        std::fill_n(out_words, words, 0u);
+        if (tok_ == nullptr) return 0u;
+        const uint32_t limit = std::min<uint32_t>(vocab_size, tok_->vocab_size());
+        uint32_t allowed = 0u;
+        for (uint32_t v = 0u; v < limit; ++v) {
+            if (is_token_allowed(st, static_cast<int32_t>(v))) {
+                out_words[v >> 5] |= (1u << (v & 31u));
+                ++allowed;
+            }
+        }
+        return allowed;
+    }
+
+    uint32_t fill_allowed_bitmask(uint32_t* out_words, uint32_t vocab_size) const {
+        return fill_allowed_bitmask_state(state_, out_words, vocab_size);
+    }
+
 private:
     enum class MatchResult : uint8_t {
         Reject = 0,

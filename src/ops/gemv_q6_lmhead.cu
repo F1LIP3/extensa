@@ -854,22 +854,27 @@ gemv_q6_bp_warp_pdl_vec_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_base,
                                uint32_t rows,
                                uint32_t cols) {
     const uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
-    if (row >= rows) {
-        if constexpr (PdlV2) ::extensa::pdl_trigger();
-        return;
-    }
+    const bool row_ok = (row < rows);
     const uint32_t lane = threadIdx.x;
     const uint32_t p = lane >> 2;
     const uint32_t c = lane & 3u;
     const uint32_t nblk = cols >> 10;
-    const Q6ScreenBlock1024Pod* row_p0 = p0_base + static_cast<size_t>(row) * nblk;
-    const Q6Lo2Block1024Pod* row_p1 = p1_base + static_cast<size_t>(row) * nblk;
+    const uint32_t row_s = row_ok ? row : (rows - 1u);
+    const Q6ScreenBlock1024Pod* row_p0 = p0_base + static_cast<size_t>(row_s) * nblk;
+    const Q6Lo2Block1024Pod* row_p1 = p1_base + static_cast<size_t>(row_s) * nblk;
 
-    uint2 lo_cur = lmhead_ld_nc_u2(&row_p1[0].lo2_pair[lane]);
-    uint32_t gs_cur = __ldg(reinterpret_cast<const uint32_t*>(row_p0[0].gs) + p);
-    uint2 h0_cur = lmhead_ld_nc_u2(&row_p0[0].hi4[p * 8u + c]);
-    uint2 h1_cur = lmhead_ld_nc_u2(&row_p0[0].hi4[p * 8u + 4u + c]);
+    uint2 lo_cur = make_uint2(0u, 0u);
+    uint32_t gs_cur = 0u;
+    uint2 h0_cur = make_uint2(0u, 0u);
+    uint2 h1_cur = make_uint2(0u, 0u);
+    if (row_ok) {
+        lo_cur = lmhead_ld_nc_u2(&row_p1[0].lo2_pair[lane]);
+        gs_cur = __ldg(reinterpret_cast<const uint32_t*>(row_p0[0].gs) + p);
+        h0_cur = lmhead_ld_nc_u2(&row_p0[0].hi4[p * 8u + c]);
+        h1_cur = lmhead_ld_nc_u2(&row_p0[0].hi4[p * 8u + 4u + c]);
+    }
     if constexpr (PdlV2) ::extensa::pdl_wait();
+    if (!row_ok) return;
     const float* x_coh = PdlV2 ? pdl_coherent(x) : x;
     const auto ldx = [&](uint32_t off) {
         return PdlV2 ? ld_coherent_f4(x_coh + off) : *reinterpret_cast<const float4*>(x_coh + off);

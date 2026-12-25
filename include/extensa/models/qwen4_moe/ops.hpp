@@ -1385,6 +1385,27 @@ bool apply_repetition_penalty_batch(float* logits_dev,
                                     void* stream,
                                     std::string& err);
 
+// Fused GPU packed bitmask application for constrained decoding (JSON schema / tool_choice).
+// Compact bitmask has `ceil(vocab_size / 32)` uint32_t words per row (~19 KB for 152K, ~31 KB for 248K).
+// Sets `logits[b, v] = bit(v) ? logits[b, v] : -INFINITY` in a single coalesced PDL-aware kernel pass,
+// skipping DRAM loads on all-zero quads and skipping DRAM stores on all-one quads.
+// When `broadcast_mask` is true, all `batch` rows share the single mask `bitmask_dev[0..words-1]`.
+bool apply_packed_bitmask_f32(float* logits_dev,
+                              const uint32_t* bitmask_dev,
+                              uint32_t batch,
+                              uint32_t vocab_size,
+                              void* stream,
+                              std::string& err,
+                              bool broadcast_mask = false);
+
+bool apply_packed_bitmask_bf16(uint16_t* logits_bf16_dev,
+                               const uint32_t* bitmask_dev,
+                               uint32_t batch,
+                               uint32_t vocab_size,
+                               void* stream,
+                               std::string& err,
+                               bool broadcast_mask = false);
+
 struct alignas(16) VerifyAcceptResult {
     uint32_t matched_drafts{0};
     uint32_t accepted{1};

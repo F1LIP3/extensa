@@ -608,6 +608,9 @@ public:
     uint32_t nvme_stage_slot_count() const { return static_cast<uint32_t>(nvme_stage_slots_.size()); }
     uint64_t runtime_vram_bytes() const { return runtime_vram_.capacity(); }
     uint64_t idx_scores_cap_blocks() const { return d_idx_scores_cap_blocks_; }
+    bool l2_persist_active() const { return l2_persist_active_; }
+    uint64_t l2_persist_set_aside_bytes() const { return l2_persist_set_aside_bytes_; }
+    const L2AccessPolicyWindow& l2_persist_window() const { return l2_persist_window_; }
     bool has_nvme_spilled_kv() const { return nvme_spilled_pages_ > 0u; }
     // Demand page-in of NVMe-spilled cold KV layer slices selected by QSA indexer top-k.
     // Fast-path no-op (single untaken branch) when nvme_spilled_pages_ == 0.
@@ -1013,6 +1016,11 @@ private:
     float* d_mixed_{nullptr};
     float* d_block_out_{nullptr};
 
+    // CUDA 13 L2 set-aside persistence state (default ON on >= 48 MiB L2 GPUs; reset on release/sleep).
+    bool l2_persist_active_{false};
+    uint64_t l2_persist_set_aside_bytes_{0};
+    L2AccessPolicyWindow l2_persist_window_{};
+
     // Wave 5B W5 scratch: allocated ONLY when the matching EXTENSA_W5_F* switch is on at init
     // (zero VRAM delta when every switch is off). F1 ping-pong R/inject outputs: the fused
     // hc_read_fused_q6_fp8_batch_with_residual kernel forbids R_in == R_out (designated writer
@@ -1199,6 +1207,7 @@ private:
     float* h_b_cpu_out_{nullptr};          // 32 x 2048 (256 KB)
     uint8_t* h_b_q8_pkt_{nullptr};         // B7: 16 x 3072B contiguous pinned Q8_16 activation packet (48 KB)
     uint16_t* h_b_cpu_out_f16_{nullptr};   // B7: 16 x 2048 FP16 CPU partial output return (64 KB)
+    uint32_t* h_grammar_bitmask_{nullptr}; // Compact packed bitmask (~31 KB for 248K vocab) in free pinned tail
     uint16_t* h_b_emb_{nullptr};           // 32 x 2048 (128 KB)
     uint8_t* h_b_ple_fp8_{nullptr};        // 32 x 2048 (64 KB)
 
@@ -1316,6 +1325,14 @@ private:
 
     // Reusable host logits buffer (only used when temperature > 0)
     std::vector<float> h_logits_;
+
+    // Upload compact packed uint32_t grammar/tool_choice bitmask (~31 KB) and select argmax on GPU
+    // via fused `apply_packed_bitmask_f32` + `argmax_batch_f32` (4 B D2H instead of 993 KB D2H).
+    bool select_best_allowed_gpu(float* row_logits_dev,
+                                 const uint32_t* h_mask_words,
+                                 uint32_t vocab_size,
+                                 int32_t& out_token,
+                                 std::string& err);
 
     // Wave 3B q4x-join: Zero-VRAM GPU-mapped pinned host arena for direct router+Q8 publication
     // and zero-copy mapped FP16 CPU partial return (eliminates 40x cross-stream Q8 syncs,

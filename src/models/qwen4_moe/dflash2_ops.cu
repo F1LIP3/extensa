@@ -327,11 +327,12 @@ __global__ void dyn_conv2_kernel(const float* __restrict__ x,
                                  uint32_t groups) {
     const uint32_t t = blockIdx.y;
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= T || c >= H) return;
-    const uint32_t g = c / group;
-    const float b0 = base[c];
-    const float b1 = (t > 0u) ? base[H + c] : 0.0f;
+    const bool in_bounds = (t < T && c < H);
+    const uint32_t g = in_bounds ? (c / group) : 0u;
+    const float b0 = in_bounds ? base[c] : 0.0f;
+    const float b1 = (in_bounds && t > 0u) ? base[H + c] : 0.0f;
     ::extensa::pdl_wait();
+    if (!in_bounds) return;
     const float* dt = ::extensa::ops::detail::pdl_coherent(dyn) + static_cast<size_t>(t) * ld_dyn;
     const float* xc = ::extensa::ops::detail::pdl_coherent(x);
     const float k0 = b0 + ::extensa::ops::detail::ld_coherent_f32(dt + g);
@@ -575,14 +576,15 @@ __global__ void qk_rope_ring_write_kernel(const float* __restrict__ q_in,
     const uint32_t h_all = blockIdx.x;
     const uint32_t t = blockIdx.y;
     const uint32_t d = threadIdx.x;
-    if (d >= head_dim) return;
+    const bool in_bounds = (d < head_dim);
 
     const bool is_q = (h_all < n_q);
     const uint32_t h = is_q ? h_all : (h_all - n_q);
     const float* nw = is_q ? q_norm : k_norm;
-    const float nw_d = nw[d];
+    const float nw_d = in_bounds ? nw[d] : 0.0f;
 
     ::extensa::pdl_wait();
+    if (!in_bounds) return;
     if (count_dev != nullptr && t >= *count_dev) {
         ::extensa::pdl_trigger();
         return;
@@ -688,9 +690,9 @@ __global__ void compact_taps_by_meta_kernel(const float* __restrict__ src_taps,
                                             uint32_t max_rows,
                                             uint32_t row_floats) {
     const uint32_t row = blockIdx.y;
-    if (row >= max_rows) return;
     const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
     ::extensa::pdl_wait();
+    if (row >= max_rows) return;
     const uint32_t count = meta_dev->count;
     if (count == 0u || col >= row_floats) {
         ::extensa::pdl_trigger();
@@ -1677,13 +1679,13 @@ gdn_conv_silu_preprocess_tpar_kernel(float* __restrict__ hist,
     const uint32_t lane = threadIdx.x & 31u;
 
     if (wid == n_total_heads) {
-        if (warp != 0u) return;
         float dtb = 0.0f, aneg = 0.0f;
-        if (lane < h_v) {
+        if (warp == 0u && lane < h_v) {
             dtb = dt_bias[lane];
             aneg = a_negexp[lane];
         }
         ::extensa::pdl_wait();
+        if (warp != 0u) return;
         const float* alpha_coh = ::extensa::ops::detail::pdl_coherent(alpha);
         const float* beta_coh = ::extensa::ops::detail::pdl_coherent(beta_in);
         if (h_v <= 32u) {
