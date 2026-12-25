@@ -37,7 +37,9 @@ ninja
 
 For a headless build, pass the target architecture explicitly, for example `python3 configure.py --cuda-arch=89` for an RTX 40-series GPU. Automatic detection stops if the driver query fails or reports an unsupported capability.
 
-Pull the raw Hugging Face safetensors with the Hugging Face CLI (`hf`, from `huggingface_hub`) — no GGUF conversion or repacking needed (~44 GB on disk for target shards/metadata + ~2 GB for the optional DFlash2 drafter; omit `--dflash` below if you skip the drafter):
+`./install.sh` does the binary and weights in one step without Python: it uses `hf` when installed and falls back to plain `curl` otherwise (`./install.sh --binary-only` installs just the binary). In containers, Extensa falls back to synchronous `pread()` when the seccomp profile blocks `io_uring`.
+
+Or pull the raw Hugging Face safetensors yourself with the Hugging Face CLI (`hf`, from `huggingface_hub`) — no GGUF conversion or repacking needed (~44 GB on disk for target shards/metadata + ~2 GB for the optional DFlash2 drafter; omit `--dflash` below if you skip the drafter):
 
 ```bash
 hf download RadixArk/Qwen4-35B-A3B-NVFP4   --local-dir ~/.local/share/extensa/base

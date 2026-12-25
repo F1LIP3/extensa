@@ -1669,6 +1669,25 @@ void test_p1_iouring_timeout_and_pread_fallback() {
         EXTENSA_ASSERT(io.used_pread_fallback() && io.pread_fallback_events() == 1u);
     }
     std::printf("[PASS] iouring_split_batch (buffered, direct, fallback and cleanup)\n");
+#ifndef _WIN32
+    // Container fallback: io_uring_setup blocked (seccomp EPERM / ENOSYS) -> init succeeds on pread().
+    compat::set_env("EXTENSA_IOURING_DISABLE", "1");
+    for (const bool direct : {false, true}) {
+        IoUringStore io;
+        EXTENSA_ASSERT_MSG(io.init({tmp_path}, 256, direct, err), err.c_str());
+        EXTENSA_ASSERT(io.used_pread_fallback());
+        std::vector<IoReadReq> reqs;
+        std::vector<std::vector<uint8_t>> bufs;
+        build_requests(reqs, bufs);
+        EXTENSA_ASSERT_MSG(io.read_batch(reqs.data(), reqs.size(), err), err.c_str());
+        verify_buffers(reqs, bufs);
+        EXTENSA_ASSERT_MSG(io.submit_batch(reqs.data(), 16, err), err.c_str());
+        EXTENSA_ASSERT_MSG(io.wait_batch(err), err.c_str());
+        verify_buffers(reqs, bufs);
+    }
+    compat::unset_env("EXTENSA_IOURING_DISABLE");
+    std::printf("[PASS] iouring_unavailable_pread_fallback (buffered, direct)\n");
+#endif
     {
         IoUringStore io;
         EXTENSA_ASSERT_MSG(io.init({tmp_path}, 16, /*use_direct_io=*/false, err), err.c_str());

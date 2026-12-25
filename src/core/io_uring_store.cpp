@@ -424,6 +424,13 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
 #include <thread>
 #include <unistd.h>
 
+namespace {
+// errno values from io_uring_setup that mean "io_uring is not available here", not "this load is broken".
+constexpr bool io_uring_unavailable_errno(int e) {
+    return e == EPERM || e == ENOSYS || e == EACCES || e == EOPNOTSUPP;
+}
+}  // namespace
+
 namespace extensa {
 
 namespace {
@@ -843,7 +850,10 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
 
     ring_ = new io_uring{};
     int rc = -1;
-    {
+    const char* env_disable = std::getenv("EXTENSA_IOURING_DISABLE");
+    if (env_disable && env_disable[0] == '1' && env_disable[1] == '\0') {
+        rc = -ENOSYS;  // Forced synchronous pread() path (same as a seccomp-blocked io_uring_setup).
+    } else {
         io_uring_params params{};
 #if defined(IORING_SETUP_COOP_TASKRUN) && defined(IORING_SETUP_TASKRUN_FLAG)
         params.flags = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
@@ -856,6 +866,38 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
         if (rc < 0) {
             rc = io_uring_queue_init(queue_depth, ring_, 0);
         }
+    }
+    if (rc < 0 && io_uring_unavailable_errno(-rc)) {
+        // Containers (Docker/Kubernetes default seccomp), kernel.io_uring_disabled and old kernels reject
+        // io_uring_setup. Serve every read through synchronous buffered pread() instead of failing the load.
+        delete ring_;
+        ring_ = nullptr;
+        if (actual_direct) {
+            // pread() fallback reads are not bounded by the O_DIRECT bounce slot: reopen buffered.
+            for (size_t i = 0; i < fds_.size(); ++i) {
+                const int fd = ::open(paths[i].c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd < 0) {
+                    err = "IoUringStore reopen(" + paths[i] + ") failed: " + std::strerror(errno);
+                    close();
+                    return false;
+                }
+                ::close(fds_[i]);
+                fds_[i] = fd;
+            }
+        }
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr,
+                         "[extensa] io_uring unavailable (%s); using synchronous pread() for NVMe reads "
+                         "(slower cold PLE/expert reads; allow io_uring_setup in the container seccomp "
+                         "profile for full speed)\n",
+                         std::strerror(-rc));
+        }
+        queue_depth_ = queue_depth;
+        direct_io_ = false;
+        fallback_to_pread_ = true;
+        ++pread_fallback_events_;
+        return true;
     }
     if (rc < 0) {
         delete ring_;

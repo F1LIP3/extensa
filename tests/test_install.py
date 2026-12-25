@@ -24,14 +24,19 @@ class InstallTest(unittest.TestCase):
             "df": "echo header; echo disk 0 0 100000000",
             "awk": 'case "$2" in /proc/cpuinfo) echo flags avx2 fma f16c;; '
                    '/proc/meminfo) echo 32000000;; *) exec /usr/bin/awk "$@";; esac',
-            "curl": 'url=${!#}; cp "$HOME/${url##*/}" .',
+            "curl": 'url=${!#}; out=; while (( $# )); do [[ $1 == -o ]] && out=$2; shift; done; '
+                    'case $url in '
+                    '*/api/models/*) echo \'{"siblings":[{"rfilename":".gitattributes"},'
+                    '{"rfilename":"config.json"},{"rfilename":"sub/model.safetensors"}]}\';; '
+                    '*/resolve/main/*) echo weights > "$out"; echo "$url" >> "$HOME/curl_weights";; '
+                    '*) cp "$HOME/${url##*/}" "${out:-.}";; esac',
             "hf": 'touch "$HOME/downloaded"',
         }.items():
             stub = self.root / name
             stub.write_text("#!/bin/bash\n" + body + "\n")
             stub.chmod(0o755)
 
-    def install(self, cap, driver, arch, corrupt=False):
+    def install(self, cap, driver, arch, corrupt=False, args=(), no_hf=False):
         package = f"extensa-linux-x86_64-sm_{arch}"
         exe = self.root / "fixture"
         exe.write_text(f"#!/bin/sh\necho {arch}\n")
@@ -43,7 +48,9 @@ class InstallTest(unittest.TestCase):
         archive.with_suffix(".gz.sha256").write_text(f"{digest}  {archive.name}\n")
         if corrupt:
             archive.write_bytes(b"corrupt")
-        return subprocess.run(["bash", INSTALL], text=True, capture_output=True, env={
+        if no_hf:
+            (self.root / "hf").unlink(missing_ok=True)
+        return subprocess.run(["bash", INSTALL, *args], text=True, capture_output=True, env={
             "HOME": str(self.root), "PATH": f"{self.root}:/usr/bin:/bin",
             "CAP": cap, "DRIVER": driver, "EXTENSA_TAG": "fixture",
         })
@@ -64,3 +71,23 @@ class InstallTest(unittest.TestCase):
         self.assertIn("checksum mismatch", result.stderr)
         self.assertFalse((self.root / "downloaded").exists())
         self.assertEqual(self.binary.read_text(), "existing")
+
+    def test_binary_only_skips_weights(self):
+        result = self.install("12.0", "580", "120a", args=("--binary-only",), no_hf=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("binary only", result.stdout)
+        self.assertEqual(self.binary.read_bytes(), (self.root / "fixture").read_bytes())
+        self.assertFalse((self.root / "downloaded").exists())
+        self.assertFalse((self.root / "curl_weights").exists())
+
+    def test_curl_fallback_without_hf(self):
+        result = self.install("12.0", "580", "120a", no_hf=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("downloading weights with curl", result.stdout)
+        base = self.root / ".local/share/extensa/base"
+        self.assertTrue((base / "config.json").is_file())
+        self.assertTrue((base / "sub/model.safetensors").is_file())
+        self.assertFalse((base / ".gitattributes").exists())
+        fetched = (self.root / "curl_weights").read_text()
+        self.assertIn("/resolve/main/config.json", fetched)
+        self.assertEqual(self.binary.read_bytes(), (self.root / "fixture").read_bytes())

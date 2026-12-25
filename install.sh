@@ -6,38 +6,50 @@ export LC_ALL=C
 die() { printf 'extensa: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-Usage: ./install.sh [--preset coding]
+Usage: ./install.sh [--preset coding] [--binary-only]
 Installs ~/.local/bin/extensa and the base model under ~/.local/share/extensa.
 Select a release containing your GPU build (sm_86, sm_89 or sm_120a).
 Override the model directory with EXTENSA_MODEL_DIR and tag with EXTENSA_TAG.
 The coding preset adds the Extensa LoRA and matched DFlash2 drafter.
 Set EXTENSA_LORA_REPO to the published owner/Qwen4-35B-A3B-Extensa ID.
 Override the base and drafter with EXTENSA_BASE_REPO and EXTENSA_DRAFT_REPO.
+--binary-only (or EXTENSA_SKIP_WEIGHTS=1) installs only the binary.
+Weights download with `hf` (huggingface_hub) when present, else with plain curl,
+so no Python is needed. Set HF_TOKEN for gated repositories.
 HELP
 }
 
 coding=0
-if [[ $# == 1 && $1 == --help ]]; then
-    usage
-    exit 0
-elif [[ $# == 2 && $1 == --preset && $2 == coding ]]; then
-    coding=1
-elif (( $# )); then
-    usage >&2
-    exit 2
-fi
+binary_only=0
+[[ ${EXTENSA_SKIP_WEIGHTS:-0} == 1 ]] && binary_only=1
+while (( $# )); do
+    case $1 in
+        --help) usage; exit 0 ;;
+        --preset)
+            [[ ${2:-} == coding ]] || { usage >&2; exit 2; }
+            coding=1
+            shift 2 ;;
+        --binary-only) binary_only=1; shift ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
 
 base=${EXTENSA_BASE_REPO:-RadixArk/Qwen4-35B-A3B-NVFP4}
 draft=${EXTENSA_DRAFT_REPO:-RadixArk/Qwen4-35B-A3B-Dflash2}
 lora=${EXTENSA_LORA_REPO:-}
+if (( coding && binary_only )); then
+    die '--preset coding downloads weights; drop --binary-only or the preset.'
+fi
 if (( coding )) && [[ -z $lora ]]; then
     die 'Set EXTENSA_LORA_REPO to the published owner/Qwen4-35B-A3B-Extensa ID (owner is a placeholder).'
 fi
 
 [[ $(uname -sm) == 'Linux x86_64' ]] || die 'Prebuilt releases require Linux x86_64.'
-for tool in nvidia-smi getconf awk df curl tar gzip sha256sum mv hf; do
-    command -v "$tool" >/dev/null || die "Missing $tool. Install it first (hf comes from huggingface_hub)."
+for tool in nvidia-smi getconf awk df curl tar gzip sha256sum mv grep sed; do
+    command -v "$tool" >/dev/null || die "Missing $tool. Install it first."
 done
+use_hf=0
+command -v hf >/dev/null && use_hf=1
 glibc=$(getconf GNU_LIBC_VERSION) || die 'Requires glibc 2.39 or newer.'
 if ! [[ $glibc =~ ^glibc\ ([0-9]+)\.([0-9]+) ]] ||
     ! (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 39) )); then
@@ -90,6 +102,7 @@ need_gb=55
 mmap=0
 if (( ram < 30000000 )); then mmap=1; need_gb=$((need_gb + 19)); fi
 if (( coding )); then need_gb=$((need_gb + 1)); fi
+if (( binary_only )); then need_gb=1; fi
 (( free_kb * 1024 >= need_gb * 1000000000 )) || die "Free at least $need_gb GB in $models for weights and cache."
 
 pkg=extensa-linux-x86_64-sm_$arch
@@ -112,15 +125,51 @@ trap 'rm -rf "$tmp"' EXIT
         die 'Check the library error above. Install liburing2, libpcre2-8-0 and matching CUDA runtime and cuBLAS.'
 )
 
+# Python-free download of one Hugging Face repository with curl (resumable, -C -).
+curl_download() {
+    local repo=$1 dest=$2 auth=() files file
+    [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "Invalid repository ID $repo."
+    [[ -n ${HF_TOKEN:-} ]] && auth=(-H "Authorization: Bearer $HF_TOKEN")
+    files=$(curl -fsSL --proto '=https' --retry 2 "${auth[@]}" "https://huggingface.co/api/models/$repo" |
+        grep -o '"rfilename":"[^"]*"' | sed 's/^"rfilename":"//; s/"$//') ||
+        return 1
+    [[ -n $files ]] || return 1
+    mkdir -p "$dest"
+    while IFS= read -r file; do
+        [[ $file == .gitattributes || $file == */.gitattributes ]] && continue
+        # Refuse absolute paths and parent traversal from the listing.
+        [[ $file != /* && $file != *..* ]] || die "Refusing unsafe file name in $repo."
+        mkdir -p "$dest/$(dirname "$file")"
+        printf 'Downloading %s/%s\n' "$repo" "$file"
+        curl -fL --proto '=https' --retry 3 -C - "${auth[@]}" -o "$dest/$file" \
+            "https://huggingface.co/$repo/resolve/main/$file" || return 1
+    done <<< "$files"
+}
+fetch() {
+    if (( use_hf )); then
+        hf download "$1" --local-dir "$2"
+    else
+        curl_download "$1" "$2"
+    fi || die "Downloading $1 failed. Rerun to resume."
+}
+
+if (( binary_only )); then
+    mv -fT "$tmp/$pkg/extensa" "$bin/extensa"
+    printf 'Installed %s (binary only; no weights downloaded).\n' "$bin/extensa"
+    printf '%q serve MODEL_DIR\n' "$bin/extensa"
+    exit 0
+fi
+
 # Download (resumably) every weight first; replace an installed binary only once all succeeded.
+(( use_hf )) || printf 'hf not found; downloading weights with curl.\n'
 serve=("$bin/extensa" serve "$models/base")
 if (( mmap )); then serve+=(--expert-store mmap); fi
 if (( coding )); then
-    hf download "$lora" --local-dir "$models/lora" || die "Downloading $lora failed. Rerun to resume."
-    hf download "$draft" --local-dir "$models/dflash2" || die "Downloading $draft failed. Rerun to resume."
+    fetch "$lora" "$models/lora"
+    fetch "$draft" "$models/dflash2"
     serve+=(--lora "$models/lora" --dflash "$models/dflash2")
 fi
-hf download "$base" --local-dir "$models/base" || die "Downloading $base failed. Rerun to resume."
+fetch "$base" "$models/base"
 mv -fT "$tmp/$pkg/extensa" "$bin/extensa"
 printf '%q' "${serve[0]}"
 printf ' %q' "${serve[@]:1}"

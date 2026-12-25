@@ -96,6 +96,7 @@ The graph threshold is separate from host memory release. Releasing the host exp
 | `EXTENSA_MULTIMODAL_CACHE` | on | `0`, `false` or `off` disables caching of image encodings. | `src/models/qwen4_moe/engine_prefill_cache.cpp` |
 | `EXTENSA_KV_NVME_SPILL` | on | `=0` disables spilling KV pages to NVMe. | `src/models/qwen4_moe/engine_init.cpp` |
 | `EXTENSA_KV_SPILL_DIR` | prefix-cache directory, else `kv-spill` next to the default prefix-cache directory | Directory for the KV spill file (created `0700`). | `src/models/qwen4_moe/engine_init.cpp` |
+| `EXTENSA_IOURING_DISABLE` | off | Boolean (`1` only). Skip `io_uring` and serve NVMe reads with synchronous buffered `pread()`. The same fallback starts automatically when `io_uring_setup` returns `EPERM`, `EACCES`, `ENOSYS` or `EOPNOTSUPP` (Docker/Kubernetes default seccomp, `kernel.io_uring_disabled`). | `src/core/io_uring_store.cpp` |
 | `EXTENSA_IOURING_TIMEOUT_MS` | 10000 | `io_uring` read timeout in ms, capped at 600000. | `src/core/io_uring_store.cpp` |
 | `EXTENSA_IOURING_WORKERS` | auto (from core count) | `io_uring` worker count. Prefill I/O threads: 1–16. Kernel `io-wq` workers: 1–32. | `src/core/io_uring_store.cpp` |
 | `EXTENSA_PLE_MT_URING` | on | `=0` disables the multi-threaded `io_uring` PLE prefill reader. | `src/core/io_uring_store.cpp` |
