@@ -2073,10 +2073,13 @@ qsa_gvr_collect_refine_kernel(const float* __restrict__ block_scores_batch,
             if (budget >= tail) {
                 write_tails();
             } else if constexpr (!CompactBlocks) {
-                if (static_cast<int32_t>(tid) < budget) {
+                // Same count as qsa_indexer_radix_compact_window_kernel: drop complete 4-token groups
+                // from the oldest end.
+                const int32_t count = ((budget - tail) & ~3) + tail;
+                if (static_cast<int32_t>(tid) < count) {
                     const uint32_t seq_len =
                         static_cast<uint32_t>(qsa_tree_seq_len(orig_base_pos, gstep, branch_split, tree));
-                    const int32_t idx = static_cast<int32_t>(seq_len) - budget + static_cast<int32_t>(tid);
+                    const int32_t idx = static_cast<int32_t>(seq_len) - count + static_cast<int32_t>(tid);
                     out_cells[tid] = qsa_tree_dense_slot(orig_base_pos, gstep, idx, branch_split, tree);
                 }
             }
