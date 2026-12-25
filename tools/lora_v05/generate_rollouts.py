@@ -104,22 +104,52 @@ def _resolve_safe_path(workspace: Path, rel_path: str) -> Path:
     return target
 
 
-class SandboxExecutor:
-    """Execute canonical actions inside an isolated workspace (bwrap / docker / subprocess)."""
+class SandboxUnavailableError(RuntimeError):
+    """Raised when the requested isolation backend cannot be provided (fail closed)."""
 
-    def __init__(self, workspace: Path, backend: str = "auto", timeout_s: int = 30, docker_image: str = ""):
+
+class SandboxExecutor:
+    """Execute canonical actions inside an isolated workspace (bwrap / docker).
+
+    Fails closed: if the requested isolation is unavailable it raises instead of running
+    model-generated commands on the host. The unisolated ``subprocess`` backend is only
+    allowed with ``allow_host=True`` (explicit trusted fixtures, e.g. self-tests).
+    """
+
+    def __init__(
+        self,
+        workspace: Path,
+        backend: str = "auto",
+        timeout_s: int = 30,
+        docker_image: str = "",
+        allow_host: bool = False,
+    ):
         self.workspace = workspace.resolve()
         self.timeout_s = timeout_s
         self.docker_image = docker_image
         if backend == "auto":
             if shutil.which("bwrap"):
-                self.backend = "bwrap"
+                backend = "bwrap"
             elif docker_image and shutil.which("docker"):
-                self.backend = "docker"
+                backend = "docker"
             else:
-                self.backend = "subprocess"
-        else:
-            self.backend = backend
+                raise SandboxUnavailableError(
+                    "no isolation backend available (install bubblewrap, or pass --docker-image with docker)"
+                )
+        if backend == "bwrap" and not shutil.which("bwrap"):
+            raise SandboxUnavailableError("sandbox backend 'bwrap' requested but bwrap is not installed")
+        if backend == "docker":
+            if not docker_image:
+                raise SandboxUnavailableError("sandbox backend 'docker' requires a configured --docker-image")
+            if not shutil.which("docker"):
+                raise SandboxUnavailableError("sandbox backend 'docker' requested but docker is not installed")
+        if backend == "subprocess" and not allow_host:
+            raise SandboxUnavailableError(
+                "sandbox backend 'subprocess' runs on the host; pass --trusted-local-fixtures to allow it"
+            )
+        if backend not in ("bwrap", "docker", "subprocess"):
+            raise SandboxUnavailableError(f"unknown sandbox backend {backend!r}")
+        self.backend = backend
 
     def _run_shell(self, command: str, timeout: int | None = None, workdir: str | None = None) -> tuple[int, str]:
         eff_timeout = max(1, min(self.timeout_s, int(timeout))) if timeout else self.timeout_s
@@ -130,7 +160,9 @@ class SandboxExecutor:
             "LANG": "C.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
-        if self.backend == "bwrap" and shutil.which("bwrap"):
+        rel_cwd = cwd.relative_to(self.workspace).as_posix() if cwd != self.workspace else ""
+        inner_cwd = "/workspace" + (f"/{rel_cwd}" if rel_cwd else "")
+        if self.backend == "bwrap":
             cmd = [
                 "bwrap",
                 "--ro-bind", "/usr", "/usr",
@@ -141,22 +173,22 @@ class SandboxExecutor:
                 "--dev", "/dev",
                 "--tmpfs", "/tmp",
                 "--bind", str(self.workspace), "/workspace",
-                "--chdir", "/workspace",
+                "--chdir", inner_cwd,
                 "--unshare-net",
                 "--die-with-parent",
                 "bash", "-lc", command,
             ]
-        elif self.backend == "docker" and self.docker_image and shutil.which("docker"):
+        elif self.backend == "docker":
             cmd = [
                 "docker", "run", "--rm", "--network=none",
                 "--memory=2g", "--cpus=2",
                 "-v", f"{self.workspace}:/workspace",
-                "-w", "/workspace",
+                "-w", inner_cwd,
                 self.docker_image,
                 "bash", "-lc", command,
             ]
         else:
-            cmd = ["bash", "-lc", command]
+            cmd = ["bash", "-lc", command]  # trusted fixtures only (allow_host=True)
         try:
             proc = subprocess.run(
                 cmd,
@@ -324,6 +356,50 @@ def _make_dry_run_trajectory(task: dict[str, Any], sample_idx: int, rng: random.
     }
 
 
+def hydrated_task_dir(task: dict[str, Any], hydrated_root: Path | None) -> Path | None:
+    if hydrated_root is None:
+        return None
+    d = hydrated_root / task["task_id"]
+    return d if d.is_dir() else None
+
+
+def resolve_verifier(task: dict[str, Any], hydrated_root: Path | None) -> str:
+    """Return the hidden verification command for a hydrated task, or '' when there is none."""
+    cmd = str(task.get("verify_cmd") or "").strip()
+    if cmd:
+        return cmd
+    d = hydrated_task_dir(task, hydrated_root)
+    if d is not None and (d / "verify.sh").is_file():
+        return "bash /verify/verify.sh"
+    return ""
+
+
+def check_live_tasks(tasks: list[dict[str, Any]], hydrated_root: Path | None) -> list[str]:
+    """Pre-flight for live mode: every task needs a hydrated workspace and a verifier."""
+    problems: list[str] = []
+    for task in tasks:
+        tid = task["task_id"]
+        d = hydrated_task_dir(task, hydrated_root)
+        if d is None or not (d / "workspace").is_dir():
+            problems.append(f"{tid}: no hydrated workspace (expected <hydrated-root>/{tid}/workspace)")
+            continue
+        if not resolve_verifier(task, hydrated_root):
+            problems.append(f"{tid}: no verifier (verify_cmd in manifest or <hydrated-root>/{tid}/verify.sh)")
+    return problems
+
+
+def _hydrate_workspace(task: dict[str, Any], hydrated_root: Path | None, workspace: Path) -> None:
+    d = hydrated_task_dir(task, hydrated_root)
+    if d is None:
+        raise FileNotFoundError(f"{task['task_id']}: task is not hydrated")
+    shutil.copytree(d / "workspace", workspace, dirs_exist_ok=True)
+    if (d / "verify.sh").is_file():
+        # Hidden verifier lives outside the agent-visible tree until verification time.
+        vdir = workspace.parent / "verify"
+        vdir.mkdir(exist_ok=True)
+        shutil.copy2(d / "verify.sh", vdir / "verify.sh")
+
+
 async def run_live_rollout(
     task: dict[str, Any],
     sample_idx: int,
@@ -335,6 +411,9 @@ async def run_live_rollout(
     max_tokens: int,
     sandbox_backend: str,
     semaphore: asyncio.Semaphore,
+    hydrated_root: Path | None = None,
+    docker_image: str = "",
+    allow_host: bool = False,
 ) -> dict[str, Any]:
     """Run one multi-turn on-policy rollout against a live `extensa serve` instance."""
     harness = task["harness"]
@@ -350,8 +429,23 @@ async def run_live_rollout(
     final_content = ""
     num_tool_calls = 0
 
+    verify_cmd = resolve_verifier(task, hydrated_root)
+    if not verify_cmd:
+        raise ValueError(f"{task['task_id']}: refusing live rollout without a verifier")
     with tempfile.TemporaryDirectory(prefix="extensa_v05_") as td:
-        executor = SandboxExecutor(Path(td), backend=sandbox_backend, timeout_s=int(task.get("verify_timeout_s", 30)))
+        workspace = Path(td) / "workspace"
+        workspace.mkdir()
+        _hydrate_workspace(task, hydrated_root, workspace)
+        backend = sandbox_backend
+        if backend == "auto" and task.get("backend") == "docker" and (task.get("docker_image") or docker_image):
+            backend = "docker"
+        executor = SandboxExecutor(
+            workspace,
+            backend=backend,
+            timeout_s=int(task.get("verify_timeout_s", 30)),
+            docker_image=str(task.get("docker_image") or docker_image),
+            allow_host=allow_host,
+        )
         async with semaphore:
             for _turn in range(int(task.get("max_turns", 16))):
                 payload: dict[str, Any] = {
@@ -419,13 +513,19 @@ async def run_live_rollout(
                 if loop_detected:
                     break
 
-        # Post-hoc verification hook (hidden test command, when hydrated).
-        verify_cmd = task.get("verify_cmd")
-        if verify_cmd and not loop_detected:
+        # Post-hoc verification (hidden test command). The verifier is mounted only now.
+        verified = False
+        if loop_detected:
+            v_exec = 0
+        else:
+            vsrc = workspace.parent / "verify"
+            if vsrc.is_dir():
+                shutil.copytree(vsrc, workspace / ".verify", dirs_exist_ok=True)
+                inner = f"{workspace}/.verify/" if executor.backend == "subprocess" else "/workspace/.verify/"
+                verify_cmd = verify_cmd.replace("/verify/", inner)
             rc, _ = await asyncio.to_thread(executor.execute, {"op": "bash", "command": verify_cmd})
             v_exec = 1 if rc == 0 else 0
-        else:
-            v_exec = 0
+            verified = True
 
     final_words = len(final_content.split())
     reward = compute_grace_reward(
@@ -445,6 +545,8 @@ async def run_live_rollout(
         "effort": effort,
         "sample_idx": sample_idx,
         "v_exec": v_exec,
+        "verified": verified,
+        "sandbox": executor.backend,
         "reward": reward,
         "output_tokens": out_tokens,
         "reasoning_tokens": reasoning_tokens,
@@ -547,6 +649,18 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                 _make_dry_run_trajectory(task, s, rng) for s in range(args.group_size)
             ]
     else:
+        hydrated_root = getattr(args, "hydrated_root", None)
+        problems = check_live_tasks(tasks, hydrated_root)
+        if problems:
+            head = "\n  ".join(problems[:10])
+            raise SystemExit(
+                f"live rollouts refused: {len(problems)}/{len(tasks)} task(s) are not runnable:\n  {head}"
+                + ("\n  ..." if len(problems) > 10 else "")
+            )
+        # Probe the isolation backend once before sending any request (fail closed).
+        with tempfile.TemporaryDirectory(prefix="extensa_v05_probe_") as probe:
+            SandboxExecutor(Path(probe), backend=args.sandbox, docker_image=getattr(args, "docker_image", ""),
+                            allow_host=getattr(args, "trusted_local_fixtures", False))
         sem = asyncio.Semaphore(max(1, args.concurrency))
         coros = []
         meta = []
@@ -565,6 +679,9 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                         max_tokens=args.max_tokens,
                         sandbox_backend=args.sandbox,
                         semaphore=sem,
+                        hydrated_root=hydrated_root,
+                        docker_image=getattr(args, "docker_image", ""),
+                        allow_host=getattr(args, "trusted_local_fixtures", False),
                     )
                 )
         results = await asyncio.gather(*coros)
@@ -649,6 +766,12 @@ def main() -> int:
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--max-tokens", type=int, default=8192)
     ap.add_argument("--sandbox", choices=["auto", "bwrap", "docker", "subprocess"], default="auto")
+    ap.add_argument("--docker-image", default=os.environ.get("EXTENSA_V05_ROLLOUT_IMAGE", ""),
+                    help="Container image for docker-backed tasks (required for --sandbox docker)")
+    ap.add_argument("--hydrated-root", type=Path, default=None,
+                    help="Directory with <task_id>/workspace and <task_id>/verify.sh for each task (required live)")
+    ap.add_argument("--trusted-local-fixtures", action="store_true",
+                    help="Allow the unisolated subprocess backend (trusted fixtures only)")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--dry-run", action="store_true")

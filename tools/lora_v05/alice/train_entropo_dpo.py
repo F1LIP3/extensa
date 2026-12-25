@@ -50,6 +50,7 @@ from common import (  # noqa: E402
     TARGET_MODULES_REGEX,
     BetaController,
     assert_attention_only_40_pairs,
+    validate_lora_export,
     build_peft_config_dict,
     compute_equal_effort_weights,
     expected_target_module_names,
@@ -171,6 +172,7 @@ def _save_atomic_checkpoint(model: Any, optimizer: Any, beta_ctrl: BetaControlle
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["base_model_name_or_path"] = BASE_MODEL_ID
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    validate_lora_export(tmp_dir)
     (tmp_dir / "trainer_state.json").write_text(
         json.dumps({"step": step, "beta_ctrl": beta_ctrl.state_dict()}, indent=2) + "\n",
         encoding="utf-8",

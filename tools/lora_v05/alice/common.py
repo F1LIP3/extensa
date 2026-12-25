@@ -57,13 +57,35 @@ def expected_target_module_names() -> list[str]:
     ]
 
 
-def assert_attention_only_40_pairs(module_names: list[str] | set[str]) -> list[str]:
-    """Enforce strictly 40 full-attention pairs and reject any GDN/shared-expert module."""
-    normed = sorted(
-        re.sub(r"\.lora_[AB]\.weight$", "", re.sub(r"^base_model\.model\.", "", n))
-        for n in module_names
-    )
-    unique = sorted(set(normed))
+_LORA_PARAM_RE = re.compile(
+    r"^(?P<mod>.+?)\.lora_(?P<ab>[AB])(?:\.(?P<adapter>[A-Za-z0-9_\-]+))?\.weight$"
+)
+
+
+def _split_lora_name(name: str) -> tuple[str, str | None]:
+    """Return (module, 'A'|'B'|None) for a bare module, PEFT parameter or export tensor name."""
+    n = re.sub(r"^base_model\.model\.", "", name)
+    m = _LORA_PARAM_RE.match(n)
+    if m:
+        return m.group("mod"), m.group("ab")
+    return n, None
+
+
+def assert_attention_only_40_pairs(module_names: list[str] | set[str], require_ab: bool = False) -> list[str]:
+    """Enforce strictly 40 full-attention pairs and reject any GDN/shared-expert module.
+
+    Accepts bare module names, live PEFT parameter names (``...q_proj.lora_A.default.weight``)
+    and exported tensor names (``...q_proj.lora_A.weight``). When LoRA parameter names are given
+    (or ``require_ab``), every target must have exactly one A and exactly one B tensor.
+    """
+    parsed = [_split_lora_name(n) for n in module_names]
+    has_ab = any(ab is not None for _, ab in parsed)
+    if has_ab and any(ab is None for _, ab in parsed):
+        bare = [mod for mod, ab in parsed if ab is None]
+        raise ValueError(f"non-LoRA parameter(s) mixed with LoRA tensors: {bare[:5]}")
+    if require_ab and not has_ab:
+        raise ValueError("expected LoRA A/B tensor names, got bare module names")
+    unique = sorted({mod for mod, _ in parsed})
     bad_forbidden = [n for n in unique if any(s in n for s in _FORBIDDEN_SUBSTRINGS)]
     if bad_forbidden:
         raise ValueError(f"forbidden non-attention LoRA module(s): {bad_forbidden[:5]}")
@@ -72,7 +94,42 @@ def assert_attention_only_40_pairs(module_names: list[str] | set[str]) -> list[s
         raise ValueError(f"unexpected LoRA module(s) outside 40-pair attention spec: {bad_pattern[:5]}")
     if len(unique) != EXPECTED_PAIR_COUNT:
         raise ValueError(f"expected exactly {EXPECTED_PAIR_COUNT} attention LoRA pairs, got {len(unique)}")
+    if has_ab:
+        counts: dict[tuple[str, str], int] = {}
+        for mod, ab in parsed:
+            counts[(mod, ab)] = counts.get((mod, ab), 0) + 1
+        for mod in unique:
+            for ab in ("A", "B"):
+                c = counts.get((mod, ab), 0)
+                if c != 1:
+                    raise ValueError(f"{mod}: expected exactly one lora_{ab} tensor, found {c}")
     return unique
+
+
+def validate_lora_export(adapter_dir: Path, rank: int = LORA_R) -> dict[str, Any]:
+    """Validate an exported adapter: exact 40 A/B pairs and rank-consistent shapes."""
+    st = adapter_dir / "adapter_model.safetensors"
+    if not st.is_file():
+        raise ValueError(f"adapter export is missing {st.name}")
+    hdr, _ = read_safetensors_header(st)
+    hdr = {k: v for k, v in hdr.items() if k != "__metadata__"}
+    if not hdr:
+        raise ValueError(f"{st.name} holds no tensors")
+    assert_attention_only_40_pairs(list(hdr.keys()), require_ab=True)
+    for name, meta in hdr.items():
+        _, ab = _split_lora_name(name)
+        shape = list(meta.get("shape") or [])
+        if len(shape) != 2:
+            raise ValueError(f"{name}: expected a 2-D LoRA tensor, got shape {shape}")
+        if ab == "A" and shape[0] != rank:
+            raise ValueError(f"{name}: lora_A shape {shape} must be [r={rank}, in_features]")
+        if ab == "B" and shape[1] != rank:
+            raise ValueError(f"{name}: lora_B shape {shape} must be [out_features, r={rank}]")
+    cfg_path = adapter_dir / "adapter_config.json"
+    if not cfg_path.is_file():
+        raise ValueError("adapter export is missing adapter_config.json")
+    validate_adapter_config(json.loads(cfg_path.read_text(encoding="utf-8")))
+    return {"tensors": len(hdr), "pairs": len(hdr) // 2, "rank": rank}
 
 
 def validate_adapter_config(cfg: dict[str, Any]) -> None:

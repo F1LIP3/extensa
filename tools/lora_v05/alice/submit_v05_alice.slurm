@@ -58,21 +58,53 @@ export TRANSFORMERS_OFFLINE=1
 export TOKENIZERS_PARALLELISM=false
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
+# `--signal=B:USR1@180` only signals this batch shell. Run each trainer in the background,
+# forward USR1/TERM to it, and keep waiting until it has written its atomic checkpoint and exited.
+TRAINER_PID=""
+forward_signal() {
+    local sig="$1"
+    echo "[alice-v05] received SIG${sig}; forwarding to trainer pid=${TRAINER_PID:-none}"
+    if [ -n "$TRAINER_PID" ] && kill -0 "$TRAINER_PID" 2>/dev/null; then
+        kill -s "$sig" "$TRAINER_PID" 2>/dev/null || true
+    fi
+}
+trap 'forward_signal USR1' USR1
+trap 'forward_signal TERM' TERM
+
+run_trainer() {
+    "$@" &
+    TRAINER_PID=$!
+    local rc=0
+    while true; do
+        set +e
+        wait "$TRAINER_PID"
+        rc=$?
+        set -e
+        # wait returns >128 when interrupted by a trapped signal; keep waiting while the child lives.
+        if kill -0 "$TRAINER_PID" 2>/dev/null; then
+            continue
+        fi
+        break
+    done
+    TRAINER_PID=""
+    return "$rc"
+}
+
 case "$STAGE" in
     gate0)
         echo "[alice-v05] Gate 0: validate 40-pair attention-only spec & dry-run plans"
-        python3 "$SCRIPT_DIR/train_entropo_dpo.py" \
+        run_trainer python3 "$SCRIPT_DIR/train_entropo_dpo.py" \
             --data "$DATA_DIR/dpo_pairs.jsonl" \
             --out-dir "$OUT_DIR/gate0_dpo" \
             --max-pairs 16 --dry-run
-        python3 "$SCRIPT_DIR/train_drgrpo_challenger.py" \
+        run_trainer python3 "$SCRIPT_DIR/train_drgrpo_challenger.py" \
             --data "$DATA_DIR/grpo_groups.jsonl" \
             --out-dir "$OUT_DIR/gate0_grpo" \
             --max-groups 4 --dry-run
         ;;
     dpo)
         echo "[alice-v05] PRIMARY: 40-pair attention-only Iterative EntroPO-DPO + RPO"
-        python3 "$SCRIPT_DIR/train_entropo_dpo.py" \
+        run_trainer python3 "$SCRIPT_DIR/train_entropo_dpo.py" \
             --data "$DATA_DIR/dpo_pairs.jsonl" \
             --model-dir "$MODEL_DIR" \
             --out-dir "$OUT_DIR/v05_entropo_dpo" \
@@ -83,7 +115,7 @@ case "$STAGE" in
         ;;
     grpo)
         echo "[alice-v05] CHALLENGER: 1-epoch 40-pair attention-only Dr.GRPO + DAPO Clip-Higher"
-        python3 "$SCRIPT_DIR/train_drgrpo_challenger.py" \
+        run_trainer python3 "$SCRIPT_DIR/train_drgrpo_challenger.py" \
             --data "$DATA_DIR/grpo_groups.jsonl" \
             --model-dir "$MODEL_DIR" \
             --out-dir "$OUT_DIR/v05_drgrpo_1ep" \
@@ -99,7 +131,7 @@ case "$STAGE" in
             exit 1
         fi
         # shellcheck disable=SC2086
-        python3 "$SCRIPT_DIR/svd_soup.py" \
+        run_trainer python3 "$SCRIPT_DIR/svd_soup.py" \
             --ckpts $SOUP_CKPTS \
             --out-dir "$OUT_DIR/v05_soup_r32" \
             --rank 32 --alpha 64 --min-cosine 0.35 --dtype BF16

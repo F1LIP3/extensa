@@ -218,10 +218,11 @@ def soup_checkpoints(
         "mean_effective_rank": round(sum(eranks) / len(eranks), 4),
         "mean_energy_retained": round(sum(energies) / len(energies), 6),
         "pairwise_cosines": cos_matrix,
-        "out_dir": str(out_dir),
+        "checkpoints": [Path(c).name for c in ckpt_dirs],
     }
+    # The shipped report carries relative labels only; the absolute out_dir is returned to the caller.
     (out_dir / "soup_report.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    return summary
+    return {**summary, "out_dir": str(out_dir)}
 
 
 def main() -> int:

@@ -109,6 +109,40 @@ def _extract_bench_t07(raw: dict[str, Any]) -> tuple[float, float]:
     return float(raw["decode_pct_delta"]), float(raw["al_ratio"])
 
 
+def check_paired_arms(arms: dict[str, list[dict[str, Any]]], runs_per_task: int = 3) -> list[str]:
+    """Every arm must hold the same unique (task_id, run, effort) keys and runs_per_task runs per task."""
+    reasons: list[str] = []
+    keysets: dict[str, set[tuple[str, int, str]]] = {}
+    for name, rows in arms.items():
+        keys: list[tuple[str, int, str]] = []
+        for r in rows:
+            if "run" not in r or "task_id" not in r or "effort" not in r or "passed" not in r:
+                reasons.append(f"{name}: row missing task_id/run/effort/passed")
+                break
+            keys.append((str(r["task_id"]), int(r["run"]), str(r["effort"])))
+        ks = set(keys)
+        if len(ks) != len(keys):
+            reasons.append(f"{name}: {len(keys) - len(ks)} duplicate (task, run, effort) row(s)")
+        per_task: dict[str, set[int]] = {}
+        efforts: dict[str, set[str]] = {}
+        for tid, run, eff in ks:
+            per_task.setdefault(tid, set()).add(run)
+            efforts.setdefault(tid, set()).add(eff)
+        short = sorted(t for t, rs in per_task.items() if len(rs) != runs_per_task)
+        if short:
+            reasons.append(f"{name}: {len(short)} task(s) without exactly {runs_per_task} runs (e.g. {short[0]})")
+        mixed = sorted(t for t, es in efforts.items() if len(es) != 1)
+        if mixed:
+            reasons.append(f"{name}: {len(mixed)} task(s) with mixed efforts (e.g. {mixed[0]})")
+        keysets[name] = ks
+    names = list(keysets)
+    for other in names[1:]:
+        diff = keysets[names[0]] ^ keysets[other]
+        if diff:
+            reasons.append(f"{other}: (task, run, effort) keys differ from {names[0]} on {len(diff)} row(s)")
+    return reasons
+
+
 def evaluate_killswitch(bundle: dict[str, Any], th: dict[str, Any] | None = None) -> dict[str, Any]:
     cfg = dict(THRESHOLDS)
     if th:
@@ -121,8 +155,9 @@ def evaluate_killswitch(bundle: dict[str, Any], th: dict[str, Any] | None = None
     v05_rows = bundle["coding_50x3"]["v05"]
     pi_rows = bundle["coding_50x3"]["pi_adapted"]
     base_rows = bundle["coding_50x3"]["base"]
-    n_tasks = len({r["task_id"] for r in v05_rows})
-    n_runs = len(v05_rows)
+    g1_reasons.extend(check_paired_arms({"v05": v05_rows, "pi_adapted": pi_rows, "base": base_rows}))
+    n_tasks = min(len({r["task_id"] for r in rows}) for rows in (v05_rows, pi_rows, base_rows))
+    n_runs = min(len(rows) for rows in (v05_rows, pi_rows, base_rows))
     if n_tasks < cfg["min_tasks"]:
         g1_reasons.append(f"tasks {n_tasks} < {cfg['min_tasks']}")
     if n_runs < cfg["min_runs"]:

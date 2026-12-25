@@ -178,6 +178,41 @@ class TestSchemasAndRollouts(unittest.TestCase):
             self.assertEqual(grpo_plan["eps_high"], 0.28)
 
 
+class TestRolloutIsolationAndHydration(unittest.TestCase):
+    def test_sandbox_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            with self.assertRaises(generate_rollouts.SandboxUnavailableError):
+                generate_rollouts.SandboxExecutor(ws, backend="docker", docker_image="")
+            with self.assertRaises(generate_rollouts.SandboxUnavailableError):
+                generate_rollouts.SandboxExecutor(ws, backend="subprocess")
+            ex = generate_rollouts.SandboxExecutor(ws, backend="subprocess", allow_host=True)
+            self.assertEqual(ex.backend, "subprocess")
+
+    def test_live_mode_refuses_unhydrated_or_unverified_tasks(self) -> None:
+        data = json.loads((HERE / "envs" / "manifest.json").read_text(encoding="utf-8"))
+        tasks = data["tasks"][:4]
+        problems = generate_rollouts.check_live_tasks(tasks, None)
+        self.assertEqual(len(problems), 4)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / tasks[0]["task_id"] / "workspace").mkdir(parents=True)
+            (root / tasks[1]["task_id"] / "workspace").mkdir(parents=True)
+            (root / tasks[1]["task_id"] / "verify.sh").write_text("exit 0\n", encoding="utf-8")
+            problems = generate_rollouts.check_live_tasks(tasks[:2], root)
+            self.assertEqual(len(problems), 1)
+            self.assertIn("no verifier", problems[0])
+            args = argparse.Namespace(
+                manifest=HERE / "envs" / "manifest.json", out_dir=str(root / "out"), dry_run=False, limit=2,
+                group_size=2, concurrency=1, temperature=0.7, top_p=0.95, max_tokens=64, sandbox="auto",
+                base_url="http://127.0.0.1:9", model="m", api_key="", seed=1, hydrated_root=root,
+                docker_image="", trusted_local_fixtures=False,
+            )
+            with self.assertRaises(SystemExit) as cm:
+                asyncio.run(generate_rollouts.run_pipeline(args))
+            self.assertIn("not runnable", str(cm.exception))
+
+
 class TestAliceGeometrySoupAndSanitizer(unittest.TestCase):
     def test_40_pair_attention_only_enforcement(self) -> None:
         good = alice_common.expected_target_module_names()
@@ -194,6 +229,50 @@ class TestAliceGeometrySoupAndSanitizer(unittest.TestCase):
             alice_common.assert_attention_only_40_pairs(
                 good + ["model.language_model.layers.3.mlp.shared_expert.gate_proj"]
             )
+
+        # Live PEFT parameter names (80 = 40 x A/B with the adapter component) must pass.
+        live = [f"base_model.model.{m}.lora_{ab}.default.weight" for m in good for ab in ("A", "B")]
+        self.assertEqual(len(alice_common.assert_attention_only_40_pairs(live)), 40)
+        # Export names without the adapter component must pass too.
+        exported = [f"base_model.model.{m}.lora_{ab}.weight" for m in good for ab in ("A", "B")]
+        alice_common.assert_attention_only_40_pairs(exported, require_ab=True)
+        # A-only exports (40 tensors) must be rejected.
+        with self.assertRaises(ValueError):
+            alice_common.assert_attention_only_40_pairs([f"{m}.lora_A.weight" for m in good])
+        # Duplicate A for one target must be rejected.
+        with self.assertRaises(ValueError):
+            alice_common.assert_attention_only_40_pairs(live + [live[0].replace(".default.", ".other.")])
+        with self.assertRaises(ValueError):
+            alice_common.assert_attention_only_40_pairs(good, require_ab=True)
+
+    def test_lora_export_rank_validation(self) -> None:
+        import struct as _struct
+        good = alice_common.expected_target_module_names()
+
+        def write_export(d: Path, rank_a: int, rank_b: int, drop_b: bool = False) -> None:
+            d.mkdir(parents=True, exist_ok=True)
+            hdr: dict = {}
+            for m in good:
+                hdr[f"base_model.model.{m}.lora_A.weight"] = {"dtype": "BF16", "shape": [rank_a, 2048], "data_offsets": [0, 0]}
+                if not drop_b:
+                    hdr[f"base_model.model.{m}.lora_B.weight"] = {"dtype": "BF16", "shape": [4096, rank_b], "data_offsets": [0, 0]}
+            raw = json.dumps(hdr).encode("utf-8")
+            (d / "adapter_model.safetensors").write_bytes(_struct.pack("<Q", len(raw)) + raw)
+            (d / "adapter_config.json").write_text(json.dumps(alice_common.build_peft_config_dict()), encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            write_export(root / "ok", 32, 32)
+            self.assertEqual(alice_common.validate_lora_export(root / "ok")["pairs"], 40)
+            write_export(root / "bad_rank", 16, 32)
+            with self.assertRaises(ValueError):
+                alice_common.validate_lora_export(root / "bad_rank")
+            write_export(root / "a_only", 32, 32, drop_b=True)
+            with self.assertRaises(ValueError):
+                alice_common.validate_lora_export(root / "a_only")
+            (root / "empty").mkdir()
+            with self.assertRaises(ValueError):
+                alice_common.validate_lora_export(root / "empty")
 
     def test_beta_controller_and_loss_helpers(self) -> None:
         ctrl = alice_common.BetaController(target_kl=0.006, beta_init=0.15)
@@ -308,6 +387,30 @@ class TestAliceGeometrySoupAndSanitizer(unittest.TestCase):
             fixed_cfg = json.loads((adir / "adapter_config.json").read_text(encoding="utf-8"))
             self.assertEqual(fixed_cfg["base_model_name_or_path"], "Qwen/Qwen4-35B-A3B")
             self.assertFalse(res_after["passed"])
+            # Findings and target never carry matched values or absolute paths.
+            dumped = json.dumps(res_after)
+            self.assertNotIn(leaked_user, dumped)
+            self.assertNotIn(str(adir), dumped)
+
+        with tempfile.TemporaryDirectory() as td:
+            # Generic ALICE /data/<user>/ path and escaped Windows path in tensor metadata are caught.
+            adir = Path(td) / "adapter2"
+            adir.mkdir()
+            (adir / "adapter_config.json").write_text(json.dumps(alice_common.build_peft_config_dict()), encoding="utf-8")
+            alice_common.save_safetensors(
+                adir / "adapter_model.safetensors",
+                {"dummy": np.zeros((2, 2), dtype=np.float32)},
+                dtype="F32",
+                metadata={"cfg": json.dumps({"src": "/data/" + "someuser" + "/runs/x", "w": "C:" + "\\" + "Users" + "\\" + "bob"})},
+            )
+            res = sanitize_adapter.scan_path(adir, fix=False, check_lora_spec=False)
+            kinds = {f["kind"] for f in res["findings"]}
+            self.assertIn("cluster_user_path", kinds)
+            self.assertIn("windows_users_path", kinds)
+            # Empty and missing exports are rejected.
+            (Path(td) / "empty").mkdir()
+            self.assertFalse(sanitize_adapter.scan_path(Path(td) / "empty", check_lora_spec=False)["passed"])
+            self.assertFalse(sanitize_adapter.scan_path(Path(td) / "missing")["passed"])
 
 
 class TestDay6KillSwitch(unittest.TestCase):
@@ -326,6 +429,19 @@ class TestDay6KillSwitch(unittest.TestCase):
         r1 = eval_killswitch.evaluate_killswitch(b1)
         self.assertEqual(r1["verdict"], "NO-GO (FALLBACK TO pi-adapted)")
         self.assertIn("gate1_coding_50x3", r1["failed_gates"])
+
+        # Gate 1 fail: base arm reduced to one failed row (audit false-GO repro)
+        b1b = copy.deepcopy(fx)
+        b1b["coding_50x3"]["base"] = [dict(b1b["coding_50x3"]["base"][0], passed=False)]
+        r1b = eval_killswitch.evaluate_killswitch(b1b)
+        self.assertFalse(r1b["ship_v05"])
+        self.assertIn("gate1_coding_50x3", r1b["failed_gates"])
+
+        # Gate 1 fail: one arm drops a run for one task
+        b1c = copy.deepcopy(fx)
+        b1c["coding_50x3"]["pi_adapted"] = b1c["coding_50x3"]["pi_adapted"][1:]
+        r1c = eval_killswitch.evaluate_killswitch(b1c)
+        self.assertIn("gate1_coding_50x3", r1c["failed_gates"])
 
         # Gate 2 fail: SWE-bench token bloat > 1.00x
         b2 = copy.deepcopy(fx)
