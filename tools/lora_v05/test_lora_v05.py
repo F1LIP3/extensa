@@ -819,15 +819,31 @@ class TestAliceGeometrySoupAndSanitizer(unittest.TestCase):
         self.assertTrue(clipped)
         self.assertAlmostEqual(loss_t, -1.28, places=6)
 
-        # Ensure GPU training loops align labels/ref logits to logits.device, apply equal-effort
+        # Ensure GPU training loops use B3/B4 manual-VJP chunked hidden-state backward,
+        # CPU-PLE device_map, gradient checkpointing with use_reentrant=False, equal-effort
         # weights, and flush trailing partial accumulation batches before saving the final ckpt.
         for script_path, expected_calls in (
-            (ALICE_DIR / "train_entropo_dpo.py", ("ref_logits = model(input_ids=input_ids).logits[:, :-1, :].to(logits.device)", "pair_weights = compute_equal_effort_weights(")),
-            (ALICE_DIR / "train_drgrpo_challenger.py", ("base_logits = model(input_ids=ids).logits[:, :-1, :].to(logits.device)", "old_logits = model(input_ids=ids).logits[:, :-1, :].to(logits.device)", "group_weights = compute_equal_effort_weights(")),
+            (
+                ALICE_DIR / "train_entropo_dpo.py",
+                (
+                    "chunked_dpo_hidden_backward_torch(",
+                    "build_cpu_ple_device_map(",
+                    "cached_ref_w",
+                    "pair_weights = compute_equal_effort_weights(",
+                ),
+            ),
+            (
+                ALICE_DIR / "train_drgrpo_challenger.py",
+                (
+                    "chunked_dapo_hidden_backward_torch(",
+                    "build_cpu_ple_device_map(",
+                    "group_weights = compute_equal_effort_weights(",
+                ),
+            ),
         ):
             src = script_path.read_text(encoding="utf-8")
-            self.assertIn("shift_labels = labels[:, 1:].to(logits.device)" if "entropo" in script_path.name else "shift_labels = lbl[:, 1:].to(logits.device)", src)
-            self.assertIn("scale = w_eff / max(1, args.global_batch)", src)
+            self.assertIn("use_reentrant", src)
+            self.assertIn("enable_input_require_grads()", src)
             self.assertIn("if accum > 0 and not stop_flag[\"requested\"]:", src)
             self.assertIn("_flush_step(", src)
             for snippet in expected_calls:
