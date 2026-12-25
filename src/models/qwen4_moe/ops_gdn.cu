@@ -916,6 +916,110 @@ __global__ __launch_bounds__(RowsPerCta * 4, HasBranch ? 4 : 5) void gdn_recurre
     }
 }
 
+// Large-Blackwell Dedicated B=1 512-CTA 0-SMEM FP16 GDN Recurrent Kernel:
+// - RowsPerCta = 8 (1 warp = 32 threads = 2 half-warps x 4 rows) -> 16 * 32 = 512 CTAs = 3.01 waves on 170 SMs!
+//   Eliminates the 256-CTA (1.51-wave) 50% second-wave tail across all 30 GDN layers.
+// - ZERO shared memory, ZERO __syncthreads(), ZERO token loop; 0-ULP bit-exact to gdn_recurrent_window_f16_kernel.
+__global__ void __launch_bounds__(32, 16)
+gdn_recurrent_b1_f16_kernel(uint16_t* __restrict__ state_f16,
+                            const float* __restrict__ qkv,
+                            const float* __restrict__ gate,
+                            const float* __restrict__ beta,
+                            float* __restrict__ raw_out,
+                            uint32_t key_dim,
+                            uint32_t h_v,
+                            uint32_t ratio_v_per_k) {
+    constexpr uint32_t S = 128u;
+    constexpr uint32_t kTiles = 16u;  // 128 / 8 rows per CTA
+    constexpr float kQScale = 0.08838834764831844f;
+    const uint32_t head = blockIdx.x / kTiles;
+    const uint32_t vtile = blockIdx.x % kTiles;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t hwid = lane >> 4;
+    const uint32_t hw_base = lane & 16u;
+    const uint32_t l16 = lane & 15u;
+    const uint32_t dv0 = vtile * 8u + hwid * 4u;
+    const uint32_t dk0 = l16 * 8u;
+    const uint32_t qh = head / ratio_v_per_k;
+
+    uint16_t* row_base = state_f16 + (static_cast<size_t>(head) * S + dv0) * S;
+
+    // Preload 4x 128-bit FP16 state rows BEFORE pdl_wait() (state_f16 is untouched by conv/preprocess).
+    float4 s0[4], s1[4];
+#pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        const uint4 raw = reinterpret_cast<const uint4*>(row_base + static_cast<size_t>(r) * S)[l16];
+        s0[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.x, raw.y));
+        s1[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.z, raw.w));
+    }
+
+    pdl_wait();
+    const float* qkv_coh = ::extensa::ops::detail::pdl_coherent(qkv);
+    const float* gate_coh = ::extensa::ops::detail::pdl_coherent(gate);
+    const float* beta_coh = ::extensa::ops::detail::pdl_coherent(beta);
+
+    const float g_val = expf(::extensa::ops::detail::ld_coherent_f32(gate_coh + head));
+    const float b_val = ::extensa::ops::detail::ld_coherent_f32(beta_coh + head);
+    const float* kp = qkv_coh + key_dim + static_cast<size_t>(qh) * S + dk0;
+    const float4 k0 = ::extensa::ops::detail::ld_coherent_f4(kp);
+    const float4 k1 = ::extensa::ops::detail::ld_coherent_f4(kp + 4u);
+    const float v_mine = ::extensa::ops::detail::ld_coherent_f32(
+        qkv_coh + 2u * key_dim + static_cast<size_t>(head) * S + dv0 + (l16 >> 2));
+    float4 q0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 q1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (raw_out != nullptr) {
+        const float* qp = qkv_coh + static_cast<size_t>(qh) * S + dk0;
+        q0 = ::extensa::ops::detail::ld_coherent_f4(qp);
+        q1 = ::extensa::ops::detail::ld_coherent_f4(qp + 4u);
+    }
+
+    float kv_p[4];
+#pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        kv_p[r] = fmaf(s0[r].x, k0.x, fmaf(s0[r].y, k0.y, fmaf(s0[r].z, k0.z, fmaf(s0[r].w, k0.w,
+                  fmaf(s1[r].x, k1.x, fmaf(s1[r].y, k1.y, fmaf(s1[r].z, k1.z, s1[r].w * k1.w)))))));
+    }
+    const float kv_mine = reduce4_halfwarp(kv_p[0], kv_p[1], kv_p[2], kv_p[3], l16);
+    const float d_mine = (v_mine - g_val * kv_mine) * b_val;
+    float d_arr[4];
+    d_arr[0] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 0u));
+    d_arr[1] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 4u));
+    d_arr[2] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 8u));
+    d_arr[3] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 12u));
+
+    float o_p[4];
+#pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        const float dr = d_arr[r];
+        s0[r].x = fmaf(k0.x, dr, s0[r].x * g_val);
+        s0[r].y = fmaf(k0.y, dr, s0[r].y * g_val);
+        s0[r].z = fmaf(k0.z, dr, s0[r].z * g_val);
+        s0[r].w = fmaf(k0.w, dr, s0[r].w * g_val);
+        s1[r].x = fmaf(k1.x, dr, s1[r].x * g_val);
+        s1[r].y = fmaf(k1.y, dr, s1[r].y * g_val);
+        s1[r].z = fmaf(k1.z, dr, s1[r].z * g_val);
+        s1[r].w = fmaf(k1.w, dr, s1[r].w * g_val);
+        if (raw_out != nullptr) {
+            o_p[r] = fmaf(s0[r].x, q0.x, fmaf(s0[r].y, q0.y, fmaf(s0[r].z, q0.z, fmaf(s0[r].w, q0.w,
+                     fmaf(s1[r].x, q1.x, fmaf(s1[r].y, q1.y, fmaf(s1[r].z, q1.z, s1[r].w * q1.w)))))));
+        }
+    }
+    if (raw_out != nullptr) {
+        const float o_mine = reduce4_halfwarp(o_p[0], o_p[1], o_p[2], o_p[3], l16);
+        if ((l16 & 3u) == 0u) {
+            raw_out[static_cast<size_t>(head) * S + dv0 + (l16 >> 2)] = o_mine * kQScale;
+        }
+    }
+
+    pdl_trigger();
+#pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        const uint2 lo = pack_f32x4_f16x4_u2(s0[r]);
+        const uint2 hi = pack_f32x4_f16x4_u2(s1[r]);
+        reinterpret_cast<uint4*>(row_base + static_cast<size_t>(r) * S)[l16] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+    }
+}
+
 // Wave 5A F4: fused GDN conv1d+SiLU+L2norm preprocess + FP16 recurrent delta-rule window in ONE PDL-v2 launch.
 // Replaces the gdn_conv_silu_preprocess_window + gdn_recurrent_window_f16 pair: raw conv_in is consumed
 // directly (no preprocessed-qkv global round-trip), Q/K conv+SiLU+L2norm is recomputed per CTA into s_q/s_k
@@ -2975,6 +3079,19 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
     }
     float* raw_dst = apply_norm_gate ? ((raw_out_scratch_dev != nullptr) ? raw_out_scratch_dev : out_dev) : out_dev;
     const bool has_branch = tree.has_branch() || (branch_split > 0u);
+    if (batch == 1u && !has_branch && write_state && ops::b1_fusions_enabled()) {
+        if (!pdl_launch("gdn_recurrent_b1_f16", err, gdn_recurrent_b1_f16_kernel,
+                        dim3(16u * h_v), dim3(32u), 0, cs,
+                        state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
+                        key_dim, h_v, h_v / h_k)) {
+            return false;
+        }
+        if (apply_norm_gate) {
+            return launch_gdn_out_norm_gate("gdn_out_norm_gate_f16", raw_dst, z_dev, gamma_dev, out_dev,
+                                            h_v, 128u, eps, batch, cs, err, /*preload_z=*/(raw_dst != z_dev));
+        }
+        return true;
+    }
     auto launch = [&]<uint32_t Rows>() {
         const auto kernel = has_branch
             ? (write_state ? gdn_recurrent_window_f16_kernel<true, true, Rows>

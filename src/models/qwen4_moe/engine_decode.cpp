@@ -58,6 +58,10 @@ bool w5_f3_supported(const extensa::ops::Q6Matrix& w) {
            w.bf16_ref == nullptr && !w.is_nvfp4() && !extensa::ops::q6_is_bitplane(w) &&
            w.blocks != nullptr && w.row_scales != nullptr;
 }
+bool q6_b1_packed_supported(const extensa::ops::Q6Matrix& w) {
+    return w.bf16_ref == nullptr && !w.is_nvfp4() && !extensa::ops::q6_is_bitplane(w) &&
+           w.blocks != nullptr && w.row_scales != nullptr;
+}
 bool w5_f6_ple1_supported(const extensa::ops::Q6Matrix& key_w, const extensa::ops::Q6Matrix& val_w) {
     return extensa::ops::large_blackwell_decode() &&
            key_w.bf16_ref == nullptr && val_w.bf16_ref == nullptr &&
@@ -2287,8 +2291,13 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     }
 
     if (!cuda_copy_h2d_async(d_b_emb_bf16_, h_b_emb_, batch * S::kHiddenSize * sizeof(uint16_t), stream_, err)) return false;
-    if (w5_fusion_switches().f6) {
-        // F6: graphed Embed + Layer-0 attn_hc RMSNorm in ONE batched launch (replaces
+    const bool all_vram_early = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts &&
+                                 w_->sc6_outlier_count == 0u);
+    const bool b1_fusions_tok = (!verify_mode && batch == 1u && tl_b1_graph_redirect && all_vram_early &&
+                                 !blas_.is_sm61() && ops::b1_fusions_enabled());
+    const bool embed_l0_fuse = w5_fusion_switches().f6 || b1_fusions_tok;
+    if (embed_l0_fuse) {
+        // F6 / large-Blackwell B=1: graphed Embed + Layer-0 attn_hc RMSNorm in ONE batched launch (replaces
         // replicate_embed_bf16_to_hc + the layer-0 rmsnorm_per_stream in the first
         // run_hyper_conn_read_batch). Decode consumers read only the FP32 xn here.
         if (!kernels::replicate_embed_and_rmsnorm_l0(d_b_emb_bf16_, d_b_R_, d_b_xn_,
@@ -2323,9 +2332,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
 
     uint32_t gdn_idx = 0;
     uint32_t qsa_idx = 0;
-    // Wave 5B review F4: the F6 embed fusion above already emitted the layer-0 attn_hc RMSNorm
-    // into d_b_xn_, so seed attn_xn_ready from it and do not recompute the L0 norm.
-    bool attn_xn_ready = w5_fusion_switches().f6;
+    // Wave 5B review F4 / B1 fusion: the embed+L0 fusion above already emitted the layer-0 attn_hc
+    // RMSNorm into d_b_xn_, so seed attn_xn_ready from it and do not recompute the L0 norm.
+    bool attn_xn_ready = embed_l0_fuse;
     bool attn_inject_ready = false;
     ScopedPendingMoeCombineClear clear_pending_combine;
 
@@ -2398,17 +2407,31 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     auto* d_inter_sc_g = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_b_moe_inter_) + inter_q8_bytes_g);
     uint8_t* cache_base_g = w_->expert_cache_vram.base();
 
+    const bool b1_fusions_g = (b1_decode_g && !use_sm61_q8_g && ops::b1_fusions_enabled());
+    auto gdn_b1_out_res_fused = [&](uint32_t l) -> bool {
+        const auto& lw = w_->layers[l];
+        return b1_fusions_g && !lw.is_qsa && gdn_state_fp16_ && !verify_mode &&
+               branch_split == 0u && !tree.has_branch() && !w5_fusion_switches().f4 &&
+               d_moe_epilogue_done_ != nullptr && q6_b1_packed_supported(lw.gdn_out);
+    };
+    auto qsa_b1_out_res_fused = [&](uint32_t l) -> bool {
+        const auto& lw = w_->layers[l];
+        return b1_fusions_g && lw.is_qsa && !verify_mode &&
+               d_moe_epilogue_done_ != nullptr && q6_b1_packed_supported(lw.qsa_o);
+    };
+
     auto record_ple_and_pre_branch = [&](uint32_t l, std::string& rerr) -> bool {
         const auto& lw = w_->layers[l];
         const W5FusionSwitches& w5sw_ple = w5_fusion_switches();
-        // Wave 5B F6: the graphed embed+L0 fusion above already emitted the layer-0 attn_hc
+        const bool ple_fuse_active = w5sw_ple.f6 || b1_fusions_g;
+        // Wave 5B F6 / B1 fusion: the graphed embed+L0 fusion above already emitted the layer-0 attn_hc
         // RMSNorm into d_b_xn_, so layer 0's xn is ready without run_hyper_conn_read_batch's own norm.
-        const bool layer_attn_xn_ready = (l >= 2u) || (l == 0u && w5sw_ple.f6);
+        const bool layer_attn_xn_ready = (l >= 2u) || (l == 0u && embed_l0_fuse);
         bool ple_xn_ready = false;
         if (l == S::kPleLayerIndex) {
-            if (w5sw_ple.f6 && batch == 1u &&
-                w5_f6_ple1_supported(w_->ple_key_proj, w_->ple_val_proj)) {
-                // F6-PLE1: in-kernel FP8 dequant + ple_key_proj + ple_val_proj in ONE launch (B=1).
+            if (ple_fuse_active && batch == 1u &&
+                q6_b1_packed_supported(w_->ple_key_proj) && q6_b1_packed_supported(w_->ple_val_proj)) {
+                // F6-PLE1 / B1 fusion: in-kernel FP8 dequant + ple_key_proj + ple_val_proj in ONE launch (B=1).
                 if (!ops::gemv_q6_ple_key_val_fused(w_->ple_key_proj, w_->ple_val_proj, d_b_ple_fp8_,
                                                     w_->ple.weight_scale, d_b_tmp8192_, d_b_block_out_,
                                                     stream_, rerr)) {
@@ -2420,7 +2443,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 if (!ops::gemv_q6_batch(w_->ple_key_proj, d_b_tmp2048_, d_b_tmp8192_, batch, stream_, rerr)) return false;
                 if (!ops::gemv_q6_batch(w_->ple_val_proj, d_b_tmp2048_, d_b_block_out_, batch, stream_, rerr)) return false;
             }
-            if (w5sw_ple.f6 && !verify_mode && branch_split == 0u && !tree.has_branch()) {
+            if (ple_fuse_active && !verify_mode && branch_split == 0u && !tree.has_branch()) {
                 // F6 PLE-2: ple_norm_gate_conv_norm + ple_dilated_conv_residual_gated_window +
                 // rmsnorm_per_stream fused into ONE launch. Plain decode with write_hist and no
                 // branch tree ONLY; verify/spec keeps the 3-kernel path below. gamma_l1 is this
@@ -2506,7 +2529,32 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             const bool w5_f4_ok = w5_fusion_switches().f4 && gdn_state_fp16_ &&
                                   branch_split == 0u && !tree.has_branch() &&
                                   (!verify_mode || d_verify_gdn_qkv_ == nullptr);
-            if (w5_f4_ok) {
+            const bool b1_gdn_res = gdn_b1_out_res_fused(l);
+            if (b1_gdn_res) {
+                // Large-Blackwell B=1 fast path: 65-CTA conv/preprocess -> 512-CTA 0-SMEM gdn_recurrent_b1_f16
+                // (writes raw GDN output to d_b_hc_gate_, leaving z in d_b_tmp4096_) -> 512-CTA fused
+                // gdn_out_norm_gate + gdn_out Q6 GEMV + 4-stream HC post-residual + mlp_hc RMSNorm (3 -> 1).
+                if (!dflash2_kernels::gdn_conv_silu_preprocess_window(
+                        d_gdn_conv_hist_[gi], gdn_conv_in, lw.gdn_conv1d, qkv_base,
+                        d_b_small_a_, d_b_small_b_, lw.gdn_dt_bias, lw.gdn_a_negexp, gate_base, beta_base,
+                        1u, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim,
+                        eps, stream_, rerr, /*write_hist=*/true, 0u, TreeSpecDesc{})) {
+                    return false;
+                }
+                if (!kernels::gdn_recurrent_window_f16(static_cast<uint16_t*>(d_gdn_state_[gi]),
+                                                       qkv_base, gate_base, beta_base, d_b_hc_gate_,
+                                                       1u, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                       S::kGdnKeyHeads, S::kGdnValHeads, stream_, rerr,
+                                                       /*z_dev=*/nullptr, /*gamma_dev=*/nullptr, eps,
+                                                       /*write_state=*/true, nullptr)) {
+                    return false;
+                }
+                if (!ops::gemv_q6_gdn_out_norm_gate_res_b1(lw.gdn_out, d_b_hc_gate_, d_b_tmp4096_, lw.gdn_norm,
+                                                           d_b_R_, d_b_hc_inject_, lw.mlp_hc.hc_norm, d_b_xn_,
+                                                           d_b_block_out_, d_moe_epilogue_done_, eps, stream_, rerr)) {
+                    return false;
+                }
+            } else if (w5_f4_ok) {
                 // The fused launcher also fires the gdn_conv_hist_qk_update_kernel follow-up when
                 // write_state (stream-ordered + pdl_wait-guarded: zero races, zero allocations).
                 if (!kernels::gdn_conv_silu_recurrent_window_f16(
@@ -2519,6 +2567,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                         /*z_dev=*/d_b_tmp4096_, /*gamma_dev=*/lw.gdn_norm)) {
                     return false;
                 }
+                if (!ops::gemv_q6_batch(lw.gdn_out, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
             } else {
                 if (!dflash2_kernels::gdn_conv_silu_preprocess_window(
                         d_gdn_conv_hist_[gi], gdn_conv_in, lw.gdn_conv1d, qkv_base,
@@ -2546,8 +2595,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                         return false;
                     }
                 }
+                if (!ops::gemv_q6_batch(lw.gdn_out, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
             }
-            if (!ops::gemv_q6_batch(lw.gdn_out, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
         } else {
             const uint32_t qi = layer_qsa_idx[l];
             if (batch <= 8u) {
@@ -2567,9 +2616,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             float* save_idx_k = (verify_mode && has_branch_g && d_verify_qsa_idx_k_ != nullptr)
                 ? (d_verify_qsa_idx_k_ + static_cast<size_t>(qi) * kMaxVerifyWindow * S::kIdxHeadDim)
                 : nullptr;
-            // Wave 5B review F3: the fused pair skips the legacy launch_indexer_append_k_prefill
+            // Wave 5B review F3 / B1 fusion: the fused pair skips the legacy launch_indexer_append_k_prefill
             // route at batch >= 16 (ops_qsa_indexer.cu), so gate F5 to batch < 16.
-            if (w5_fusion_switches().f5 && batch < 16u) {
+            if ((w5_fusion_switches().f5 || b1_fusions_g) && batch < 16u) {
                 // F5: heterogeneous prep_qkv_rope + indexer_append_k fusion in ONE launch
                 // (linear + tree, INT8/INT4 KV identical to the unfused pair; the launcher
                 // asserts idx_dim <= 128 and head_dim coverage).
@@ -2695,12 +2744,26 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     auto record_post_attn_to_shared = [&](uint32_t l, bool emit_d2h_and_event, bool fork_shared,
                                           std::string& rerr, MoeAuxJoinGuard* aux_join = nullptr) -> bool {
         const auto& lw = w_->layers[l];
+        bool post_attn_res_done = gdn_b1_out_res_fused(l);
         if (lw.is_qsa) {
-            if (!ops::gemv_q6_batch(lw.qsa_o, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
+            if (qsa_b1_out_res_fused(l)) {
+                // Large-Blackwell B=1 fast path: fused qsa_o Q6 GEMV + 4-stream HC post-residual +
+                // mlp_hc RMSNorm in ONE 512-CTA launch (eliminates 4-CTA gr_post_residual_rmsnorm).
+                if (!ops::gemv_q6_post_residual_rmsnorm_b1(lw.qsa_o, d_b_tmp4096_, d_b_R_, d_b_hc_inject_,
+                                                           lw.mlp_hc.hc_norm, d_b_xn_, d_b_block_out_,
+                                                           d_moe_epilogue_done_, eps, stream_, rerr)) {
+                    return false;
+                }
+                post_attn_res_done = true;
+            } else {
+                if (!ops::gemv_q6_batch(lw.qsa_o, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
+            }
         }
         uint16_t* mlp_mixed_f16 = (!use_sm61_q8_g && batch <= 8u) ? d_x_bf16_scratch_ : nullptr;
-        if (w5_fusion_switches().f1 && d_b_w5_f1_r_ != nullptr &&
-            w5_f1_supported(lw.mlp_hc.down, lw.mlp_hc.up) && lw.mlp_hc.block_inject != nullptr) {
+        if (post_attn_res_done) {
+            if (!run_hyper_conn_read_batch(lw.mlp_hc, batch, /*has_inject=*/true, rerr, /*xn_ready=*/true, mlp_mixed_f16)) return false;
+        } else if (w5_fusion_switches().f1 && d_b_w5_f1_r_ != nullptr &&
+                   w5_f1_supported(lw.mlp_hc.down, lw.mlp_hc.up) && lw.mlp_hc.block_inject != nullptr) {
             // F1: residual + RMSNorm prologue fused into the Q6 hc.down Split-K GEMV (ResMode=1
             // PostAttn), chunked at 8 (the fused launcher's cap). R/inject ping-pong scratch is
             // allocated once at init; R_new/inject_new are copied back per chunk. Partial R
@@ -2758,10 +2821,26 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (!cuda_event_record(ev_moe_join_, moe_aux_stream_, rerr)) return false;
             aux_join->join_recorded = true;
         }
+        const bool b1_router_fast = b1_fusions_g && lw.router_gate_q6.blocks == nullptr &&
+                                    d_w5_router_done_ != nullptr && cache_base_g != nullptr &&
+                                    d_expert_to_slot_ != nullptr;
         const bool w5_f2_ok = w5_fusion_switches().f2 && lw.router_gate_q6.blocks == nullptr &&
                               d_w5_router_done_ != nullptr && cache_base_g != nullptr &&
                               d_expert_to_slot_ != nullptr && batch <= 8u;
-        if (w5_f2_ok) {
+        if (b1_router_fast) {
+            // Large-Blackwell B=1 fast path: 256-CTA x 128-thr (all 4 warps active on K=2048)
+            // fused BF16 router GEMV + 1-warp ballot top-8 + device route plan (eliminates 64-CTA
+            // non-PDL gemv_bf16 + 1-CTA top8_plan across all 40 layers).
+            if (!ops::moe_router_bf16_top8_plan_b1(
+                    lw.router_gate, d_b_mixed_, d_b_small_a_, d_b_router_ids_, d_b_router_weights_,
+                    d_expert_to_slot_ + static_cast<size_t>(l) * S::kNumExperts,
+                    cache_base_g, w_->expert_layout.slot_bytes,
+                    d_w5_router_done_,
+                    d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                    d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, stream_, rerr)) {
+                return false;
+            }
+        } else if (w5_f2_ok) {
             // F2: fused BF16 router GEMV + top-8 + device route plan (batch <= 8 only; the Q6
             // router, the hybrid mapped-publish path and wider batches keep the legacy pair).
             if (!ops::moe_router_bf16_top8_plan_batch(
@@ -2955,6 +3034,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         gkey.single_segment = all_vram_g && ple_ram_round;
         gkey.b1_lmhead_mode = b1_lmhead_mode;
         gkey.fused_moe_epilogue = fused_moe_epilogue_g;
+        gkey.b1_moe_vec = (batch == 1u && ops::b1_moe_vec_enabled());
+        gkey.b1_fusions = b1_fusions_g;
         // The 64 B TreeSpecDesc is passed by value into tree-aware kernels, so its bytes are baked into the graph.
         static_assert(sizeof(TreeSpecDesc) == sizeof(gkey.tree_bytes));
         // det_mask only steers the GPU stochastic acceptance pass (verify_accept_stochastic_kernel), which runs outside

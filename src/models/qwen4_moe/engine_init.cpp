@@ -755,11 +755,13 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     // w5_fusions.hpp); the F6 screened lm_head chain fits the already-sized d_logits_ screen scratch.
     const auto& w5sw = w5_fusion_switches();
     const bool budget_f1 = w5sw.f1 && ops::large_blackwell_decode();
-    const bool budget_f2 = w5sw.f2 && ops::large_blackwell_decode();
+    const bool budget_f2 = (w5sw.f2 || (will_all_vram && ops::b1_fusions_enabled() && !blas_.is_sm61())) &&
+                           ops::large_blackwell_decode();
     // Fused MoE down + shared + 4-stream residual epilogue retirement counter: budgeted ONLY on
-    // large-Blackwell all_vram GPUs when EXTENSA_FUSED_MOE_EPILOGUE is enabled (0 B on 8 GB hybrid).
+    // large-Blackwell all_vram GPUs when EXTENSA_FUSED_MOE_EPILOGUE or EXTENSA_B1_FUSIONS is enabled
+    // (0 B on 8 GB hybrid).
     const bool budget_moe_epi = will_all_vram && ops::large_blackwell_decode() &&
-                                ops::fused_moe_epilogue_enabled() && !blas_.is_sm61();
+                                (ops::fused_moe_epilogue_enabled() || ops::b1_fusions_enabled()) && !blas_.is_sm61();
     // The expert cache is sized after the runtime arena. Budget from the same
     // estimate as the flat path, then require actual capacity before allocating.
     const bool budget_w5c = unified_spec_graph_enabled() && drafter_ && will_all_vram &&

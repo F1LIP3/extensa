@@ -2343,6 +2343,179 @@ moe_router_bf16_top8_plan_batch_kernel(const uint16_t* __restrict__ w_bf16,
     ::extensa::pdl_trigger();
 }
 
+// =============================================================================
+// Large-Blackwell Dedicated B=1 Fused BF16 Router GEMV + Top-8 + Device Plan:
+// - 256 CTAs x 128 threads (4 warps/CTA, ALL 4 warps active on K=2048 -> 2x uint4/thread).
+// - Preloads w_vec[tid] before pdl_wait() (streaming L1::no_allocate.L2::256B on sm_80+).
+// - Self-resetting retirement barrier (done_cnt == 0 on entry and exit; CUDA-graph-safe).
+// - Last CTA uses a single warp + 8-lane ballot to emit top-8 + unique-expert route plan
+//   with ZERO SMEM atomics and ZERO 256-thread scan, then immediately fires pdl_trigger().
+// =============================================================================
+__global__ void __launch_bounds__(128, 8)
+moe_router_bf16_top8_plan_b1_kernel(const uint16_t* __restrict__ w_bf16,
+                                    const float* __restrict__ x,
+                                    float* __restrict__ logits_out,
+                                    int32_t* __restrict__ ids,
+                                    float* __restrict__ weights,
+                                    const int32_t* __restrict__ layer_expert_to_slot,
+                                    const uint8_t* cache_base,
+                                    uint64_t slot_bytes,
+                                    uint32_t* __restrict__ done_cnt,
+                                    const uint8_t** __restrict__ out_unique_slots,
+                                    uint32_t* __restrict__ out_unique_off,
+                                    uint32_t* __restrict__ out_unique_cnt,
+                                    uint32_t* __restrict__ out_pair_tok,
+                                    float* __restrict__ out_pair_w,
+                                    uint32_t* __restrict__ out_num_unique_hits) {
+    constexpr uint32_t kExperts = 256u;
+    constexpr uint32_t kCols = 2048u;
+    const uint32_t e = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+
+    const uint4* w_vec = reinterpret_cast<const uint4*>(w_bf16 + static_cast<size_t>(e) * kCols);
+    auto ld_w = [](const uint4* p) -> uint4 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        uint4 v;
+        asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(p));
+        return v;
+#else
+        return *p;
+#endif
+    };
+    const uint4 w0 = ld_w(w_vec + tid);
+    const uint4 w1 = ld_w(w_vec + tid + 128u);
+
+    ::extensa::pdl_wait();
+    asm volatile("" ::: "memory");
+
+    __shared__ float s_red[4];
+    __shared__ uint32_t s_is_last;
+
+    float acc = 0.0f;
+    {
+        const float* x0p = x + static_cast<size_t>(tid) * 8u;
+        const float4 xa = ld_coherent_f4(x0p);
+        const float4 xb = ld_coherent_f4(x0p + 4u);
+        const float2 a0 = bf16x2_to_f32x2(w0.x);
+        const float2 a1 = bf16x2_to_f32x2(w0.y);
+        const float2 a2 = bf16x2_to_f32x2(w0.z);
+        const float2 a3 = bf16x2_to_f32x2(w0.w);
+        acc = fmaf(a0.x, xa.x, acc);
+        acc = fmaf(a0.y, xa.y, acc);
+        acc = fmaf(a1.x, xa.z, acc);
+        acc = fmaf(a1.y, xa.w, acc);
+        acc = fmaf(a2.x, xb.x, acc);
+        acc = fmaf(a2.y, xb.y, acc);
+        acc = fmaf(a3.x, xb.z, acc);
+        acc = fmaf(a3.y, xb.w, acc);
+    }
+    {
+        const float* x1p = x + static_cast<size_t>(tid + 128u) * 8u;
+        const float4 xa = ld_coherent_f4(x1p);
+        const float4 xb = ld_coherent_f4(x1p + 4u);
+        const float2 a0 = bf16x2_to_f32x2(w1.x);
+        const float2 a1 = bf16x2_to_f32x2(w1.y);
+        const float2 a2 = bf16x2_to_f32x2(w1.z);
+        const float2 a3 = bf16x2_to_f32x2(w1.w);
+        acc = fmaf(a0.x, xa.x, acc);
+        acc = fmaf(a0.y, xa.y, acc);
+        acc = fmaf(a1.x, xa.z, acc);
+        acc = fmaf(a1.y, xa.w, acc);
+        acc = fmaf(a2.x, xb.x, acc);
+        acc = fmaf(a2.y, xb.y, acc);
+        acc = fmaf(a3.x, xb.z, acc);
+        acc = fmaf(a3.y, xb.w, acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0u) s_red[warp] = acc;
+    __syncthreads();
+
+    if (tid == 0u) {
+        logits_out[e] = (s_red[0] + s_red[2]) + (s_red[1] + s_red[3]);
+        __threadfence();
+        const uint32_t old = atomicAdd(done_cnt, 1u);
+        const uint32_t is_last = (old == kExperts - 1u) ? 1u : 0u;
+        s_is_last = is_last;
+        if (is_last != 0u) {
+            __threadfence();
+            atomicExch(done_cnt, 0u);
+        }
+    }
+    __syncthreads();
+    if (s_is_last == 0u) return;
+
+    // Last CTA: warp 0 selects exact top-8, softmax-normalizes, and emits the B=1 device route plan
+    // via 8-lane ballot (all 8 selected expert IDs are strictly distinct -> zero SMEM atomics!).
+    if (warp == 0u) {
+        uint64_t keys[8];
+        uint64_t lane_best = 0ull;
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            float v = __ldcg(logits_out + lane + i * 32u);
+            if (isnan(v)) v = -FLT_MAX;
+            keys[i] = w5_router_f32_id_order_key(v, lane + i * 32u);
+            if (keys[i] > lane_best) lane_best = keys[i];
+        }
+
+        int32_t my_id = 0;
+        float sel_logit = -FLT_MAX;
+        for (uint32_t rank = 0u; rank < 8u; ++rank) {
+            uint64_t best_k = lane_best;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const uint64_t ok = __shfl_xor_sync(0xffffffffu, best_k, off, 32);
+                if (ok > best_k) best_k = ok;
+            }
+            const int32_t best_id = w5_router_order_key_to_id(best_k);
+            const float best_v = w5_router_order_key_to_f32(best_k);
+            if ((best_id & 31) == static_cast<int32_t>(lane)) {
+                const uint32_t best_slot = static_cast<uint32_t>(best_id >> 5);
+                lane_best = 0ull;
+#pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    if (i == best_slot) keys[i] = 0ull;
+                    if (keys[i] > lane_best) lane_best = keys[i];
+                }
+                ids[rank] = best_id;
+            }
+            if (rank == lane) {
+                my_id = best_id;
+                sel_logit = best_v;
+            }
+        }
+        const float max_l = __shfl_sync(0xffffffffu, sel_logit, 0, 32);
+        const float sel_w = (lane < 8u) ? expf(sel_logit - max_l) : 0.0f;
+        float sel_sum = sel_w;
+        sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 4, 32);
+        sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 2, 32);
+        sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 1, 32);
+        sel_sum = fmaxf(sel_sum, 6.103515625e-5f);
+        const float wn = (lane < 8u) ? (sel_w / sel_sum) : 0.0f;
+        const int32_t slot = (lane < 8u) ? layer_expert_to_slot[my_id] : -1;
+        if (lane < 8u) weights[lane] = wn;
+
+        const uint32_t hit_mask = __ballot_sync(0xffffffffu, lane < 8u && slot >= 0);
+        if (lane < 8u && slot >= 0) {
+            const uint32_t u = __popc(hit_mask & ((1u << lane) - 1u));
+            out_unique_slots[u] = cache_base + static_cast<uint64_t>(slot) * slot_bytes;
+            out_unique_off[u] = u;
+            out_unique_cnt[u] = 1u;
+            out_pair_tok[u] = 0u;
+            out_pair_w[u] = wn;
+        }
+        if (lane == 0u) {
+            *out_num_unique_hits = static_cast<uint32_t>(__popc(hit_mask));
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    ::extensa::pdl_trigger();
+}
+
 
 }  // namespace
 
@@ -2844,6 +3017,41 @@ bool moe_router_bf16_top8_plan_batch(const uint16_t* router_gate_bf16_dev,
         case 7: return launch(std::integral_constant<int, 7>{});
         default: return launch(std::integral_constant<int, 8>{});
     }
+}
+
+bool moe_router_bf16_top8_plan_b1(const uint16_t* router_gate_bf16_dev,
+                                  const float* x_dev,
+                                  float* logits_out_dev,
+                                  int32_t* ids_dev,
+                                  float* weights_dev,
+                                  const int32_t* layer_expert_to_slot_dev,
+                                  const uint8_t* cache_base,
+                                  uint64_t slot_bytes,
+                                  uint32_t* done_cnt_dev,
+                                  const uint8_t** out_unique_slots_dev,
+                                  uint32_t* out_unique_off_dev,
+                                  uint32_t* out_unique_cnt_dev,
+                                  uint32_t* out_pair_tok_dev,
+                                  float* out_pair_w_dev,
+                                  uint32_t* out_num_unique_hits_dev,
+                                  void* stream,
+                                  std::string& err) {
+    if (router_gate_bf16_dev == nullptr || x_dev == nullptr || logits_out_dev == nullptr ||
+        ids_dev == nullptr || weights_dev == nullptr || layer_expert_to_slot_dev == nullptr ||
+        done_cnt_dev == nullptr || out_unique_slots_dev == nullptr || out_unique_off_dev == nullptr ||
+        out_unique_cnt_dev == nullptr || out_pair_tok_dev == nullptr || out_pair_w_dev == nullptr ||
+        out_num_unique_hits_dev == nullptr) {
+        err = "moe_router_bf16_top8_plan_b1: null pointer argument";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    return ::extensa::pdl_launch("moe_router_bf16_top8_plan_b1", err,
+                                 moe_router_bf16_top8_plan_b1_kernel,
+                                 dim3(256u), dim3(128u), 0, cs,
+                                 router_gate_bf16_dev, x_dev, logits_out_dev, ids_dev, weights_dev,
+                                 layer_expert_to_slot_dev, cache_base, slot_bytes, done_cnt_dev,
+                                 out_unique_slots_dev, out_unique_off_dev, out_unique_cnt_dev,
+                                 out_pair_tok_dev, out_pair_w_dev, out_num_unique_hits_dev);
 }
 
 bool gemv_bf16_pair_batch(const uint16_t* w_a_bf16_dev,
