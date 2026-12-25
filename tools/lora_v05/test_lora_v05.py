@@ -233,6 +233,16 @@ class TestRolloutIsolationAndHydration(unittest.TestCase):
                                   and fam in e["dataset_ref"].split("#")[-1]], fam)
             hit = hydrate.contamination(entries[:3], None)
             self.assertEqual(hit, [])
+            # The held-out LoRA showdown (tools/eval_lora_showdown) is quarantined by default: ids, prompts, families.
+            sd_ids, sd_prompts, _ = prepare_tasks.load_showdown_heldout()
+            self.assertEqual(len(sd_ids), 84)
+            self.assertEqual(hydrate.contamination(entries, None), [])
+            leak = [{"task_id": "hard-new-000", "prompt": sd_prompts[0]}, {"task_id": "lsd1-py-00-copy", "prompt": "x"}]
+            self.assertEqual(len(hydrate.contamination(leak, None)), 2)
+            sd_index = json.loads(prepare_tasks.SHOWDOWN_INDEX.read_text(encoding="utf-8"))
+            sd_families = {i["family"] for i in sd_index["items"]}
+            native_slugs = {e["dataset_ref"].split("#")[-1].removeprefix("code-").removeprefix("math-") for e in entries}
+            self.assertEqual(sd_families & native_slugs, set())
             held = root / "held.json"
             held.write_text(json.dumps([{"id": "x", "prompt": entries[0]["prompt"]}]), encoding="utf-8")
             self.assertIn(entries[0]["task_id"], [v["task_id"] for v in hydrate.contamination(entries[:3], held)])
