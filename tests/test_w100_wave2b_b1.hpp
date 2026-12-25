@@ -157,14 +157,14 @@ inline void test_w100_wave2b_b1_cpu() {
             EXTENSA_ASSERT(!b1_fusions_dispatch_active(/*large_blackwell=*/true, /*sm61=*/true, env, ov));
         }
     }
-    // Large Blackwell (>= 128 SMs, non-sm_61): default ON, env=0 disables, override wins.
-    EXTENSA_ASSERT(b1_moe_vec_dispatch_active(true, false, -1, -1));
+    // Large Blackwell (>= 128 SMs, non-sm_61): default OFF (opt-in via env=1), override wins.
+    EXTENSA_ASSERT(!b1_moe_vec_dispatch_active(true, false, -1, -1));  // default OFF (opt-in)
     EXTENSA_ASSERT(!b1_moe_vec_dispatch_active(true, false, 0, -1));
     EXTENSA_ASSERT(b1_moe_vec_dispatch_active(true, false, 1, -1));
     EXTENSA_ASSERT(!b1_moe_vec_dispatch_active(true, false, 1, 0));
     EXTENSA_ASSERT(b1_moe_vec_dispatch_active(true, false, 0, 1));
 
-    EXTENSA_ASSERT(b1_fusions_dispatch_active(true, false, -1, -1));
+    EXTENSA_ASSERT(!b1_fusions_dispatch_active(true, false, -1, -1));  // default OFF (opt-in)
     EXTENSA_ASSERT(!b1_fusions_dispatch_active(true, false, 0, -1));
     EXTENSA_ASSERT(b1_fusions_dispatch_active(true, false, 1, -1));
     EXTENSA_ASSERT(!b1_fusions_dispatch_active(true, false, 1, 0));

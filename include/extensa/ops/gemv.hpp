@@ -218,19 +218,22 @@ constexpr bool moe_l2_hints_dispatch_active(bool large_blackwell,
     return env_val > 0;
 }
 // b1_moe_vec: dedicated B=1 warp-vector NVFP4 gate_up (1024 CTAs, 0 SMEM) + 512-CTA down/fused-epilogue.
-// Default ON on large Blackwell (>= 128 SMs, non-sm_61), strictly OFF on small/8 GB GPUs.
+// Opt-in (EXTENSA_B1_MOE_VEC=1) on large Blackwell (>= 128 SMs, non-sm_61), strictly OFF on small/8 GB GPUs.
+// Default OFF: on the RTX 5090 it made plain B=1 decode ~13% slower than stream8 (paired runs, 2026-12-25).
 constexpr bool b1_moe_vec_dispatch_active(bool large_blackwell, bool sm61, int env_val, int override_val) {
     if (sm61 || !large_blackwell) return false;
     if (override_val >= 0) return override_val != 0;
-    return env_val != 0;
+    return env_val > 0;
 }
 // b1_fusions: large-Blackwell B=1 single-token decode fusions (256-CTA 4-warp BF16 router+plan,
 // fused gdn_out/qsa_o post-residual+RMSNorm, 512-CTA 0-SMEM GDN recurrence, 680-CTA vector screened
 // lm_head, QSA prep+idx_append, Embed+L0/PLE-1/2). Strictly OFF on small/8 GB GPUs and B>1.
+// Opt-in (EXTENSA_B1_FUSIONS=1): default OFF because on the RTX 5090 they made plain B=1 decode
+// ~16% slower than the unfused path (paired runs, 2026-12-25).
 constexpr bool b1_fusions_dispatch_active(bool large_blackwell, bool sm61, int env_val, int override_val) {
     if (sm61 || !large_blackwell) return false;
     if (override_val >= 0) return override_val != 0;
-    return env_val != 0;
+    return env_val > 0;
 }
 
 bool q6_b1_vec_enabled();
