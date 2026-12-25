@@ -11,6 +11,10 @@ Conventions:
 - "Blackwell" means compute capability 12.x (`sm_120a`); "Ada" means `sm_89`.
 - Unless the entry names another model, a key applies to `qwen4_moe`.
 
+## Quick reference
+
+Most users should prefer the documented CLI flags and leave environment variables unset. For a KLD reference run, set `EXTENSA_DENSE_BF16=1` for BF16 dense weights and use INT8 KV; the routed experts in `Qwen4-35B-A3B-NVFP4` remain NVFP4. For cold prompt benchmarks, set `EXTENSA_SUFFIX_CACHE=0`. Reproduction commands are in [`scripts/reproduce_v1.sh`](../scripts/reproduce_v1.sh).
+
 ## Memory and VRAM
 
 | Key | Default | Effect | Source |
@@ -137,7 +141,7 @@ The NPU keys only take effect in builds configured with `--enable-npu-vision`. T
 | `EXTENSA_MOE_SUBPROFILE` | off | Any value except empty or one starting with `0` prints a per-stage MoE prefill timing breakdown. | `src/models/qwen4_moe/engine_prefill.cpp` |
 | `EXTENSA_QSA_SUBPROFILE` | off | Exactly `1` prints a per-stage QSA prefill timing breakdown. | `src/models/qwen4_moe/engine_prefill.cpp` |
 
-## Wave 5 fusion switches
+## Internal A/B: Wave 5 fusion switches
 
 F1–F6 independently enable the fusions below, subject to device, layout and shape checks.
 Engine init reads them once. Unset, empty or `atoi == 0` disables a switch. All default off,

@@ -14,6 +14,8 @@ Override the model directory with EXTENSA_MODEL_DIR and tag with EXTENSA_TAG.
 The coding preset adds the Extensa LoRA and matched DFlash2 drafter.
 Override the coding adapter with EXTENSA_LORA_REPO.
 Override the base and drafter with EXTENSA_BASE_REPO and EXTENSA_DRAFT_REPO.
+The published coding preset is used by default; set EXTENSA_LORA_REPO to
+harness-hub/Qwen4-35B-A3B-pi-adapted to use the fallback adapter.
 --binary-only (or EXTENSA_SKIP_WEIGHTS=1) installs only the binary.
 Weights download with `hf` (huggingface_hub) when present, else with plain curl,
 so no Python is needed. Set HF_TOKEN for gated repositories.
@@ -44,6 +46,7 @@ lora=${EXTENSA_LORA_REPO:-dialectmaterial/Qwen4-35B-A3B-Extensa-Coding-LoRA}
 curl_download() {
     local repo=$1 dest=$2 auth=() files file
     [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "Invalid repository ID $repo."
+    [[ ${repo,,} != owner/* ]] || die "Repository ID '$repo' is a placeholder; set a published Hugging Face repository."
     [[ -n ${HF_TOKEN:-} ]] && auth=(-H "Authorization: Bearer $HF_TOKEN")
     files=$(curl -fsSL --proto '=https' --retry 2 "${auth[@]}" "https://huggingface.co/api/models/$repo" |
         grep -o '"rfilename":"[^"]*"' | sed 's/^"rfilename":"//; s/"$//') ||
@@ -136,7 +139,7 @@ if (( binary_only )); then need_gb=1; fi
 (( free_kb * 1024 >= need_gb * 1000000000 )) || die "Free at least $need_gb GB in $models for weights and cache."
 
 pkg=extensa-linux-x86_64-sm_$arch
-tag=${EXTENSA_TAG:-v0.9.0}
+tag=${EXTENSA_TAG:-v1.0.0}
 url=https://github.com/dialectmaterial/extensa/releases/download/$tag
 tmp=$(mktemp -d "$bin/.extensa.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -172,7 +175,7 @@ fi
 
 # Download (resumably) every weight first; replace an installed binary only once all succeeded.
 (( use_hf )) || printf 'hf not found; downloading weights with curl.\n'
-serve=("$bin/extensa" serve "$models/base")
+serve=("$bin/extensa" serve "$models/base" --ctx 131072 --lazy-start --idle-sleep 300)
 if (( mmap )); then serve+=(--expert-store mmap); fi
 if (( coding )); then
     fetch "$lora" "$models/lora"
@@ -183,4 +186,7 @@ fetch "$base" "$models/base"
 mv -fT "$tmp/$pkg/extensa" "$bin/extensa"
 printf '%q' "${serve[0]}"
 printf ' %q' "${serve[@]:1}"
-printf '\n%q setup claude-code --apply\n' "$bin/extensa"
+printf '\n'
+printf '%q doctor\n' "$bin/extensa"
+printf '%q setup --list\n' "$bin/extensa"
+printf '%q setup claude-code --ctx 131072 --apply\n' "$bin/extensa"

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -304,14 +305,17 @@ class TestCheckHfPrivacy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             (tmp / "adapter_config.json").write_text(
-                json.dumps({"base_model_name_or_path": "/home/s4225872/extensa-lora/models/Qwen4-35B-A3B"}),
+                json.dumps({
+                    "base_model_name_or_path": "/home/fixture-user/extensa-lora/models/Qwen4-35B-A3B",
+                    "run_id": "s1234567",
+                }),
                 encoding="utf-8",
             )
             (tmp / "notes.md").write_text(
                 "Contact dev@example.org or check /Users/alice/work and 192.168.68.10\n",
                 encoding="utf-8",
             )
-            header_obj = {"__metadata__": {"src": "/home/s4225872/run1"}}
+            header_obj = {"__metadata__": {"src": "/home/fixture-user/run1"}}
             header_bytes = json.dumps(header_obj).encode("utf-8")
             st_path = tmp / "adapter_model.safetensors"
             st_path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes)
@@ -330,7 +334,8 @@ class TestCheckHfPrivacy(unittest.TestCase):
             self.assertNotEqual(rc, 0)
             # Findings never carry the matched secret or absolute paths.
             dumped = json.dumps(findings)
-            self.assertNotIn("s4225872", dumped)
+            self.assertNotIn("fixture-user", dumped)
+            self.assertNotIn("s1234567", dumped)
             self.assertNotIn("dev@example.org", dumped)
             self.assertNotIn(str(tmp), dumped)
 
@@ -347,15 +352,42 @@ class TestCheckHfPrivacy(unittest.TestCase):
             (tmp / "empty").mkdir()
             self.assertNotEqual(check_hf_privacy.main([str(tmp / "empty")]), 0)
 
-    def test_repo_docs_and_hf_cards_clean(self) -> None:
+    def test_scans_source_and_scheduler_file_suffixes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for suffix in (".py", ".sh", ".slurm", ".cpp", ".hpp"):
+                (root / f"fixture{suffix}").write_text("student=s1234567\n", encoding="utf-8")
+            count, findings = check_hf_privacy.scan_path(root)
+            self.assertEqual(count, 5)
+            self.assertEqual(len(findings), 5)
+            self.assertTrue(all(f["rule"] == "alice_user_id" for f in findings))
+
+    def test_release_docs_are_clean_and_stale_cards_are_removed(self) -> None:
         targets = [
-            REPO_ROOT / "docs" / "hf-cards",
-            REPO_ROOT / "docs" / "v1.0.0-README-draft.md",
+            REPO_ROOT / "README.v1.0.0.md",
+            REPO_ROOT / "docs" / "launch-v1.0.0" / "hf",
+            REPO_ROOT / "docs" / "launch-v1.0.0" / "posts",
         ]
         for target in targets:
             count, findings = check_hf_privacy.scan_path(target)
             self.assertGreater(count, 0)
             self.assertEqual(findings, [], f"unexpected privacy findings in {target}: {findings}")
+        self.assertFalse((REPO_ROOT / "docs" / "v1.0.0-README-draft.md").exists())
+        self.assertFalse((REPO_ROOT / "docs" / "hf-cards" / "extensa-coding-lora-README.md").exists())
+        self.assertFalse((REPO_ROOT / "docs" / "hf-cards" / "extensa-dflash2-README.md").exists())
+
+    def test_installer_rejects_owner_placeholder_repository(self) -> None:
+        installer = REPO_ROOT / "install.sh"
+        env = {**os.environ, "EXTENSA_BASE_REPO": "owner/model"}
+        result = subprocess.run(
+            ["bash", str(installer), "--fetch", "base"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("placeholder", result.stderr.lower())
 
 
 if __name__ == "__main__":

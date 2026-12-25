@@ -3,7 +3,8 @@
 # Reproduces on your own NVIDIA GPU:
 #   1. Plain B=1 decode throughput (no drafter, cold prompt)
 #   2. Lossless DFlash2 speculative decode speed (T=0.0 greedy + T=0.7 sampled, --spec-relaxed OFF)
-#   3. Numerical fidelity (mean/p95/max KLD vs BF16 + INT8 KV gold, gate <= 0.025)
+#   3. Numerical fidelity (mean/p95/max KLD vs BF16-dense + INT8 KV gold,
+#      EXTENSA_DENSE_BF16=1 on Qwen4-35B-A3B-NVFP4; gate <= 0.025)
 #   4. 0 MiB idle VRAM under --lazy-start + --idle-sleep and automatic wake on request
 set -euo pipefail
 export LC_ALL=C
@@ -31,14 +32,23 @@ WORK_DIR=""
 SERVER_PID=""
 PEAK_VRAM_MIB=0
 PREFILL_TOKS="n/a"
+RECEIPT_ROW=0
+KLD_MEAN="n/a"
+KLD_P95="n/a"
+KLD_MAX="n/a"
+NVIDIA_SMI_ARGS=()
+if [[ -n ${CUDA_VISIBLE_DEVICES:-} ]]; then
+    NVIDIA_SMI_ARGS=(-i "$CUDA_VISIBLE_DEVICES")
+fi
 
 usage() {
     cat <<'HELP'
 Usage: ./scripts/reproduce_v1.sh --model <model_dir> [options]
 
 Reproduces Extensa v1.0.0 claims on your local NVIDIA GPU without Python
-dependencies: plain decode, lossless DFlash2 speedup, KLD vs BF16 + INT8 KV
-gold, and 0 MiB sleep/wake VRAM release.
+dependencies: plain decode, lossless DFlash2 speedup, KLD vs BF16-dense +
+INT8 KV gold (EXTENSA_DENSE_BF16=1 on Qwen4-35B-A3B-NVFP4)
+and 0 MiB sleep/wake VRAM release.
 
 Required (unless --dry-run):
   --model DIR              Path to raw Qwen4-35B-A3B-NVFP4 safetensors directory
@@ -56,6 +66,7 @@ Options:
   --kld-quick              Use compact built-in prompt (~200 tok) instead of full KLD gate corpus
   --skip-kld               Skip Track 3 (KLD accuracy check)
   --skip-sleep             Skip Track 4 (0 MiB sleep/wake check)
+  --receipt-row            Print one redacted Markdown leaderboard row
   --keep-workdir           Keep temporary logs and logit dumps on exit
   --dry-run                Print exact commands and exit 0 without touching GPU or weights
   --print-receipt-sample   Print a Markdown receipt with unmeasured sample fields and exit
@@ -65,7 +76,7 @@ HELP
 
 print_receipt() {
     local model_name=$1 spec_mode=$2 prefill=$3 plain_decode=$4 dflash_decode=$5 accepted=$6
-    local peak_vram=$7 idle_vram=$8 sleep_vram=$9 gate=${10}
+    local dflash_sampled=$7 peak_vram=$8 idle_vram=$9 sleep_vram=${10} gate=${11}
     printf '\n| %-30s | %-74s |\n' "Field" "Result"
     printf '|%s|%s|\n' '--------------------------------' '----------------------------------------------------------------------------'
     printf '| %-30s | %-74s |\n' "GPU / VRAM" "$GPU_LINE"
@@ -75,10 +86,22 @@ print_receipt() {
     printf '| %-30s | %-74s |\n' "Prefill" "$prefill tok/s"
     printf '| %-30s | %-74s |\n' "Decode (B=1)" "$plain_decode tok/s"
     printf '| %-30s | %-74s |\n' "Decode (DFlash2)" "$dflash_decode tok/s"
+    printf '| %-30s | %-74s |\n' "Decode (DFlash2 T=0.7)" "$dflash_sampled tok/s"
     printf '| %-30s | %-74s |\n' "Mean accepted tokens/round" "$accepted"
     printf '| %-30s | %-74s |\n' "Peak VRAM" "$peak_vram MiB"
     printf '| %-30s | %-74s |\n' "Lazy-start / idle-sleep VRAM" "$idle_vram / $sleep_vram MiB"
     printf '| %-30s | %-74s |\n' "Parity / gate" "$gate"
+    printf '| %-30s | %-74s |\n' "KLD mean / p95 / max" "$KLD_MEAN / $KLD_P95 / $KLD_MAX"
+    if (( RECEIPT_ROW )); then
+        printf '\n| %s | %s | %s | %s | %s / %s / %s | %s |\n' \
+            "$GPU_LINE" "$EXTENSA_VERSION" "$plain_decode" "$dflash_sampled" \
+            "$KLD_MEAN" "$KLD_P95" "$KLD_MAX" "$sleep_vram"
+    fi
+}
+
+json_number() {
+    local key=$1
+    sed -n "s/.*\"${key}\":[[:space:]]*\\([-+0-9.eE]*\\).*/\\1/p" <<< "$KLD_JSON" | head -n 1
 }
 
 # Sample this Extensa process's peak VRAM while a benchmark command runs.
@@ -141,6 +164,7 @@ while (( $# > 0 )); do
         --kld-quick)       KLD_QUICK=1; shift ;;
         --skip-kld)        SKIP_KLD=1; shift ;;
         --skip-sleep)      SKIP_SLEEP=1; shift ;;
+        --receipt-row)     RECEIPT_ROW=1; shift ;;
         --keep-workdir)    KEEP_WORKDIR=1; shift ;;
         --dry-run)         DRY_RUN=1; shift ;;
         --print-receipt-sample) DRY_RUN=1; shift ;;
@@ -198,14 +222,14 @@ CUDA_VERSION="n/a"
 DRIVER_VERSION="n/a"
 NVIDIA_SMI_AVAILABLE=0
 if command -v nvidia-smi >/dev/null 2>&1; then
-    GPU_META=$(nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>/dev/null | head -n 1 || true)
+    GPU_META=$(nvidia-smi "${NVIDIA_SMI_ARGS[@]}" --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>/dev/null | head -n 1 || true)
     if [[ -n "$GPU_META" ]]; then
         NVIDIA_SMI_AVAILABLE=1
         GPU_NAME=$(awk -F',' '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); print $1}' <<< "$GPU_META")
         GPU_VRAM=$(awk -F',' '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2}' <<< "$GPU_META")
         DRIVER_VERSION=$(awk -F',' '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $3); print $3}' <<< "$GPU_META")
         GPU_LINE="$GPU_NAME / $GPU_VRAM"
-        CUDA_VERSION=$(nvidia-smi 2>/dev/null | sed -n \
+        CUDA_VERSION=$(nvidia-smi "${NVIDIA_SMI_ARGS[@]}" 2>/dev/null | sed -n \
             -e 's/.*CUDA Version: \([^, ]*\).*/\1/p' \
             -e 's/.*CUDA UMD Version: \([^, ]*\).*/\1/p' | head -n 1 || true)
         [[ -n "$CUDA_VERSION" ]] || CUDA_VERSION="n/a"
@@ -301,7 +325,7 @@ pid_vram_mib() {
         printf 'n/a\n'
         return 0
     fi
-    out=$(nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits 2>/dev/null || true)
+    out=$(nvidia-smi "${NVIDIA_SMI_ARGS[@]}" --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits 2>/dev/null || true)
     awk -F',' -v p="$pid" '
         {
             gsub(/[[:space:]]/, "", $1)
@@ -573,9 +597,10 @@ if (( DRY_RUN )); then
     else
         printf 'Track 4 (sleep/wake):     SKIPPED (--skip-sleep)\n'
     fi
+    DFLASH_SAMPLED_TOKS="not measured"
     print_receipt "$MODEL_NAME" \
         "$([[ -n "$DFLASH_DIR" ]] && printf 'DFlash2; Suffix Cache off' || printf 'off; Suffix Cache off')" \
-        "not measured" "not measured" "not measured" "not measured" \
+        "not measured" "not measured" "not measured" "not measured" "not measured" \
         "not measured" "not measured" "not measured" "NOT RUN (dry-run)"
     exit 0
 fi
@@ -632,15 +657,16 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Track 3: Numerical Fidelity (KLD vs BF16 + INT8 KV gold)
+# Track 3: Numerical Fidelity (KLD vs BF16-dense + INT8 KV gold)
 # ---------------------------------------------------------------------------
 KLD_STATUS="skipped"
 KLD_JSON=""
 OVERALL_FAIL=0
 
 if (( ! SKIP_KLD )); then
-    note "=== Track 3: KLD Fidelity vs BF16 + INT8 KV Gold (gate <= ${KLD_LIMIT}) ==="
-    note "dumping BF16 + INT8 KV gold logits from: $KLD_INPUT"
+    note "=== Track 3: KLD Fidelity vs BF16-dense + INT8 KV Gold (gate <= ${KLD_LIMIT}) ==="
+    note "dumping BF16-dense + INT8 KV gold logits (EXTENSA_DENSE_BF16=1 on Qwen4-35B-A3B-NVFP4) from: $KLD_INPUT"
+    note "Both gold and candidate use the optional --lora adapter when supplied; this measures the engine quantization delta, not LoRA policy KL."
     EXTENSA_DENSE_BF16=1 "${CMD_KLD_GOLD[@]}" 2> "$WORK_DIR/track3_gold.stderr"
     note "dumping candidate logits (--kv-mode ${KV_MODE})..."
     "${CMD_KLD_CAND[@]}" 2> "$WORK_DIR/track3_cand.stderr"
@@ -651,6 +677,12 @@ if (( ! SKIP_KLD )); then
         KLD_STATUS="FAIL"
         OVERALL_FAIL=1
     fi
+    KLD_MEAN=$(json_number kld)
+    KLD_P95=$(json_number p95)
+    KLD_MAX=$(json_number max)
+    [[ -n "$KLD_MEAN" ]] || KLD_MEAN="n/a"
+    [[ -n "$KLD_P95" ]] || KLD_P95="n/a"
+    [[ -n "$KLD_MAX" ]] || KLD_MAX="n/a"
     note "KLD result ($KLD_STATUS): $KLD_JSON"
 else
     note "=== Track 3: KLD Fidelity SKIPPED (--skip-kld) ==="
@@ -682,7 +714,7 @@ if (( ! SKIP_SLEEP )); then
     fi
     note "lazy-start VRAM before first request: ${VRAM_LAZY} MiB"
 
-    REQ_BODY='{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":16,"temperature":0.0}'
+    REQ_BODY='{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":16,"temperature":0.0,"reasoning_effort":"off"}'
     RESP1=$(curl -fsS --max-time 300 -H 'Content-Type: application/json' -d "$REQ_BODY" "${BASE_URL}/v1/chat/completions")
     grep -q '"choices"' <<< "$RESP1" || die "first chat completion response missing choices"
     VRAM_AWAKE=$(pid_vram_mib "$SERVER_PID")
@@ -734,7 +766,7 @@ printf 'Context / KV mode:       ctx=%s, kv_mode=%s\n' "$CTX" "$KV_MODE"
 printf 'Plain B=1 decode:        %s tok/s (T=0.0, cold, no drafter)\n' "$PLAIN_TOKS"
 printf 'DFlash2 greedy  (T=0.0): %s tok/s (%s, speedup %s)\n' "$DFLASH_GREEDY_TOKS" "$DFLASH_GREEDY_STATS" "$DFLASH_SPEEDUP"
 printf 'DFlash2 sampled (T=0.7): %s tok/s (%s)\n' "$DFLASH_SAMPLED_TOKS" "$DFLASH_SAMPLED_STATS"
-printf 'KLD vs BF16+INT8 gold:   %s %s\n' "$KLD_STATUS" "$KLD_JSON"
+printf 'KLD vs BF16-dense + INT8 KV gold: %s %s\n' "$KLD_STATUS" "$KLD_JSON"
 printf 'Sleep/Wake VRAM proof:   %s (lazy=%s MiB, awake=%s MiB, asleep=%s MiB, wake~%ss)\n' \
     "$SLEEP_STATUS" "$VRAM_LAZY" "$VRAM_AWAKE" "$VRAM_ASLEEP" "$WAKE_SECS"
 printf '=====================================================================\n'
@@ -758,6 +790,7 @@ fi
 [[ "$DFLASH_GREEDY_TOKS" != "skipped" ]] || DFLASH_GREEDY_TOKS="n/a"
 GATE_STATUS="KLD $KLD_STATUS; sleep/wake $SLEEP_STATUS"
 print_receipt "$MODEL_NAME" "$SPEC_MODE" "$PREFILL_TOKS" "$PLAIN_TOKS" \
-    "$DFLASH_GREEDY_TOKS" "$ACCEPTED" "$PEAK_RECEIPT" "$IDLE_RECEIPT" "$SLEEP_RECEIPT" "$GATE_STATUS"
+    "$DFLASH_GREEDY_TOKS" "$ACCEPTED" "$DFLASH_SAMPLED_TOKS" "$PEAK_RECEIPT" \
+    "$IDLE_RECEIPT" "$SLEEP_RECEIPT" "$GATE_STATUS"
 
 exit "$OVERALL_FAIL"

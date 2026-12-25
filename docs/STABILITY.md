@@ -72,7 +72,7 @@ Each protocol route accepts the subset of its upstream request schema that Exten
 
 ### Numerical fidelity gate
 
-A release, and any change to numerics, must pass `tools/eval_kld.py` against a BF16 weights + INT8 KV gold run of `dump-logits` on the same prompts:
+A release, and any change to numerics, must pass `tools/eval_kld.py` against the BF16-dense + INT8 KV gold path (`EXTENSA_DENSE_BF16=1` on `Qwen4-35B-A3B-NVFP4`) using `dump-logits` on the same prompts. This keeps dense weights in BF16 while the routed experts remain NVFP4; it is not a full-BF16 model run.
 
 - mean KL divergence `<= 0.025`, the tool's default `--limit`;
 - per-row `p95` and `max` KL reported alongside the mean, so a regression in the tail is visible even when the mean passes.
@@ -88,6 +88,7 @@ These may change or disappear in any release, with no deprecation period:
 - **`--spec-relaxed TAU[/H]`** (and `EXTENSA_SPEC_RELAXED`). Relaxed acceptance trades exactness for speed: output no longer follows the target distribution exactly, and the flag's syntax and presets may change.
 - **`--deterministic-promotions`.** Drains async expert-cache promotions synchronously at fixed boundaries to remove promotion-timing races (the same mechanism `dump-logits` uses); it does not guarantee byte-identical `generate` text, because serving prefill (unless `EXTENSA_DETERMINISTIC_PREFILL=1`), chunked decode and speculative verify GPU kernels use floating-point `atomicAdd` reductions and dynamic VRAM cache sizing can vary across runs. Its semantics may change.
 - **`--expert-store`, `--expert-store-path`**, other flags not in the frozen table above, and any flag that only exists for one model.
+- **`dump-hidden`** and its flags.
 - **`/metrics` diagnostic keys** beyond those listed above.
 - **Performance figures.** Throughput, latency and memory use are not part of the contract.
 - **On-disk formats**: the prefix cache, the warm expert profile, the KV spill file and the NPU vision cache. These may be invalidated by any release; Extensa rebuilds them.
@@ -98,7 +99,7 @@ The `extensa.*` name prefix (in request and response JSON, such as an `extensa` 
 
 ## Prefill fidelity
 
-By default, `dump-logits` runs each token through decode, and the [decode gate](#numerical-fidelity-gate) above (`<= 0.025`) applies to that. Batched prefill is checked against the same full BF16 + INT8 KV decode gold with identical prompt IDs and matching strides, but under its own two-part gate. The 0.025 decode limit is not achievable for prefill on this release, for two measured reasons:
+By default, `dump-logits` runs each token through decode, and the [decode gate](#numerical-fidelity-gate) above (`<= 0.025`) applies to that. Batched prefill is checked against the same BF16-dense + INT8 KV gold path (`EXTENSA_DENSE_BF16=1` on `Qwen4-35B-A3B-NVFP4`; routed experts remain NVFP4) with identical prompt IDs and matching strides, but under its own two-part gate. The 0.025 decode limit is not achievable for prefill on this release, for two measured reasons:
 
 - **W4A4 MoE prefill.** On Blackwell the grouped MoE prefill kernels quantize activations to FP4 as well as weights. This is the largest systematic part of the prefill gap: with FP16 MoE activations the same probe scores 0.034–0.037 instead of about 0.052.
 - **A chaotic 51-row metric.** The stride-64 sweep of the gate corpus has 51 rows, and a few rows at 0.1–0.4 dominate the mean. Bit-level arithmetic changes that do not change accuracy (two exact-sum designs that differ only in sub-ULP rounding) moved it between 0.052 and 0.075. Decode at the same 51 positions already scores about 0.031.

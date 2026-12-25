@@ -300,7 +300,8 @@ def build_plan(args: argparse.Namespace, tier: Dict[str, Any], out_dir: Path) ->
             ],
         })
 
-    # Track 6: Exactness KLD (<= 0.025 decode + prefill repeatability) + optional LoRA solve-rate gate.
+    # Track 6: KLD against BF16-dense + INT8 KV gold (EXTENSA_DENSE_BF16=1
+    # on Qwen4-35B-A3B-NVFP4; routed experts remain NVFP4), plus optional gates.
     t6_gold = [
         args.bin, "dump-logits", args.model, *lora_args,
         "--prompt-file", str(DEFAULT_KLD_CORPUS), "--kv-mode", "int8",
@@ -315,7 +316,7 @@ def build_plan(args: argparse.Namespace, tier: Dict[str, Any], out_dir: Path) ->
         sys.executable, str(SCRIPT_DIR / "eval_kld.py"),
         str(out_dir / "kld_gold.f32"), str(out_dir / "kld_decode.f32"), "--limit", "0.025",
     ]
-    # Deployed KV mode (auto: INT4 on 8 GB hybrid) measured separately against the same BF16/INT8 gold.
+    # Deployed KV mode (auto: INT4 on 8 GB hybrid) measured against the same BF16-dense + INT8 KV gold.
     t6_dep = [
         args.bin, "dump-logits", args.model, *lora_args,
         "--prompt-file", str(DEFAULT_KLD_CORPUS), "--kv-mode", kv_mode,
@@ -398,11 +399,12 @@ def build_plan(args: argparse.Namespace, tier: Dict[str, Any], out_dir: Path) ->
             "track": 6,
             "id": "exactness_kld_and_lora_gate",
             "title": (
-                "Exactness KLD (<= 0.025 decode + prefill repeatability) + optional LoRA gate"
+                "KLD vs BF16-dense + INT8 KV gold (<= 0.025 decode) + optional LoRA gate"
                 if tier["all_vram_mode"]
-                else "Exactness KLD (<= 0.025 decode; prefill repeatability exempt on hybrid) + optional LoRA gate"
+                else "KLD vs BF16-dense + INT8 KV gold (<= 0.025 decode; prefill repeatability exempt on hybrid) + optional LoRA gate"
             ),
             "env_gold": {"EXTENSA_DENSE_BF16": "1"},
+            "gold_reference": "BF16-dense + INT8 KV on Qwen4-35B-A3B-NVFP4; routed experts remain NVFP4",
             "env_candidate": {"EXTENSA_DETERMINISTIC_PREFILL": "1"},
             "prefill_repeatability_required": bool(tier["all_vram_mode"]),
             "suffix_cache": False,

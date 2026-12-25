@@ -8,7 +8,7 @@ Extensa v1.0.0: Single-binary C++20/CUDA engine for Qwen4-35B-A3B from raw safet
 
 # Body
 
-I built **Extensa** (`v1.0.0`, Apache-2.0) to run **Qwen4-35B-A3B** (~36 GB of weights) locally for coding agents without Python at runtime and without converting checkpoints to GGUF.
+I built **Extensa** (`v1.0.0`, Apache-2.0) to run **Qwen4-35B-A3B** from about **44 GB of raw safetensors on disk** locally for coding agents without Python at runtime and without converting checkpoints to GGUF.
 
 Before the numbers, the real scope and limits so nobody wastes time:
 
@@ -29,7 +29,7 @@ Every headline coding row below uses **lossless verification** (`--spec-relaxed`
 - Greedy coding (`T=0.0`, paired ABBA, `--dflash`): **`[TBD: FINAL_5090_GREEDY_TOKS]` tok/s** (`tau=[TBD: FINAL_5090_DFLASH_TAU]`)
 - 2-turn code edit (`EXTENSA_SUFFIX_CACHE=1`, separate track): **`[TBD: FINAL_5090_2TURN_EDIT_TOKS]` tok/s**
 - Cold prefill (`[TBD: FINAL_5090_PREFILL_CTX]` tok): **`[TBD: FINAL_5090_PREFILL_TOKS]` tok/s**
-- Decode KLD vs BF16 + INT8 KV gold (`<= 0.025` gate): **`[TBD: FINAL_5090_KLD_DECODE]`** (`[TBD: FINAL_5090_KLD_P95_MAX]`)
+- Decode KLD vs BF16-dense + INT8 KV gold (`EXTENSA_DENSE_BF16=1` on `Qwen4-35B-A3B-NVFP4`, routed experts remain NVFP4; `<= 0.025` gate): **`[TBD: FINAL_5090_KLD_DECODE]`** (`[TBD: FINAL_5090_KLD_P95_MAX]`)
 - Idle VRAM (`--lazy-start` / `--idle-sleep`): **`0 MiB`** (wake `[TBD: FINAL_5090_SLEEP_WAKE_SECS]` s)
 
 **RTX 5060 Laptop (8 GB, `sm_120a`, hybrid VRAM + host RAM + NVMe `io_uring` PLE):**
@@ -39,7 +39,7 @@ Every headline coding row below uses **lossless verification** (`--spec-relaxed`
 - 2-turn code edit (`EXTENSA_SUFFIX_CACHE=1`, separate track): **`[TBD: FINAL_5060_2TURN_EDIT_TOKS]` tok/s**
 - Cold prefill (`[TBD: FINAL_5060_PREFILL_CTX]` tok): **`[TBD: FINAL_5060_PREFILL_TOKS]` tok/s**
 - Long-context NIAH (`--kv-mode int4`, 3/3 passkeys): **`[TBD: FINAL_5060_NIAH_RESULT]`**
-- Decode KLD vs BF16 + INT8 KV gold (`<= 0.025` gate): **INT8 `[TBD: FINAL_5060_KLD_DECODE_INT8]` · INT4 `[TBD: FINAL_5060_KLD_DECODE_INT4]`** (`[TBD: FINAL_5060_KLD_P95_MAX]`)
+- Decode KLD vs BF16-dense + INT8 KV gold (`EXTENSA_DENSE_BF16=1` on `Qwen4-35B-A3B-NVFP4`, routed experts remain NVFP4; `<= 0.025` gate): **INT8 `[TBD: FINAL_5060_KLD_DECODE_INT8]` · INT4 `[TBD: FINAL_5060_KLD_DECODE_INT4]`** (`[TBD: FINAL_5060_KLD_P95_MAX]`)
 - Idle VRAM (`--lazy-start` / `--idle-sleep`): **`0 MiB`** (wake `[TBD: FINAL_5060_SLEEP_WAKE_SECS]` s)
 
 ---
@@ -53,7 +53,7 @@ Every headline coding row below uses **lossless verification** (`--spec-relaxed`
    - `--kv-mode auto` picks INT4 KV on `<= 10 GiB` GPUs at `--ctx >= 32768`, else INT8. Pages allocate on demand and cold pages spill to host RAM and NVMe instead of stealing VRAM expert slots.
    - `--lazy-start --idle-sleep 300` holds `0 MiB` VRAM before the first request and drops back to `0 MiB` VRAM when idle, while keeping a content-addressed lazy NVMe radix prefix cache (zero SSD writes during active turns).
 3. **`v05` Attention-Only Coding LoRA + Matched `B=8` DFlash2 Drafter (Apache-2.0):**
-   - `v05` LoRA (`13.1 MiB` BF16, `r=32, alpha=64`) touches **only** the 40 full-attention projection pairs (`layers.{3,7,...,39}.self_attn.{q,k,v,o}_proj`), leaving Qwen4's 30 Gated DeltaNet layers and all MoE blocks untouched so policy KL stays tight (`[TBD: FINAL_LORA_V05_POLICY_KLD]`) and merges into BF16 dense weights on load (`0 MiB` persistent VRAM). Held-out coding (`n=150`): base `[TBD: FINAL_LORA_BASE_SOLVE]` -> `v05` `[TBD: FINAL_LORA_V05_SOLVE]`. A100 training compute was provided by the Leiden University ALICE HPC facility.
+   - `v05` LoRA (`13.1 MiB` BF16, `r=32, alpha=64`) touches **only** the 40 full-attention projection pairs (`layers.{3,7,...,39}.self_attn.{q,k,v,o}_proj`), leaving Qwen4's 30 Gated DeltaNet layers and all MoE blocks untouched so policy KL stays tight (`[TBD: FINAL_LORA_V05_POLICY_KLD]`) and merges into BF16 dense weights on load (`0 MiB` persistent VRAM). The release comparison is the 60-task Showdown plus a separate 20-task general/math retention set; report wall-clock seconds per solve beside solve rate. A100 training compute was provided by Leiden University ALICE HPC.
    - Matched `B=8` DFlash2 (`81` BF16 tensors) is distilled directly on Extensa's live NVFP4 + `Q6_32` + LoRA hidden taps (`extensa dump-hidden`, W4A16 parity-checked against decode) with NVFP4 4/6 QAT.
 4. **Drop-in coding agent setup (zero Python):**
    - Serves OpenAI `/v1/chat/completions`, `/v1/responses`, and Anthropic `/v1/messages` with streaming tool calls, `<think>` separation, effort control, and JSON Schema grammar constraints.
@@ -68,12 +68,14 @@ Every headline coding row below uses **lossless verification** (`--spec-relaxed`
 curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.0.0/install.sh | bash
 extensa doctor
 
-# Reproduce plain decode, DFlash2 speed, KLD vs BF16 gold, and 0 MiB sleep/wake yourself:
+# Reproduce plain decode, DFlash2 speed, KLD vs BF16-dense + INT8 KV gold, and 0 MiB sleep/wake yourself:
 ./scripts/reproduce_v1.sh \
   --bin ~/.local/bin/extensa \
   --model ~/.local/share/extensa/base \
   --dflash ~/.local/share/extensa/dflash2
 ```
+
+For decode, compare measured bytes streamed per generated token with advertised GPU memory bandwidth; publish the inputs and receipt together. Day-1 measurements belong in a receipt-backed PR to [lifeidle/qwen4-35b-a3b-benchmarks](https://github.com/lifeidle/qwen4-35b-a3b-benchmarks), not an unmatched third-party speed comparison.
 
 - GitHub: `https://github.com/dialectmaterial/extensa`
 - Frozen `v1.0.0` CLI / HTTP / KLD contract: `docs/STABILITY.md`
