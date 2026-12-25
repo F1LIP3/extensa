@@ -2381,6 +2381,290 @@ std::atomic<int> g_q6_fuse_inputs_override{-1};
 std::atomic<int> g_pdl_v2_override{-1};
 std::atomic<int> g_q6_b1_vec_override{-1};
 std::atomic<int> g_pdl_early_trigger_override{-1};
+std::atomic<int> g_small_bw_hc_opt_override{-1};
+
+// =============================================================================
+// Wave 2D Phase 2: Small-Blackwell (< 128 SMs, PDL v2) Wave-Balanced HC Read
+//   1. hc_down_splitk_q6_sb_kernel: 128 Q6 CTAs (SplitK=8, 4.92 waves on 26 SMs,
+//      <= 64 regs = 8 CTAs/SM, evict_first, 4-warp coalesced FP16 partial store)
+//      + 4*batch split-batch uint4 block_inject CTAs (eliminates wave-tail stall).
+//   2. hc_reduce_silu_sb_kernel: B-CTA (1..8 CTAs, ~24 regs) in-place SplitK=8
+//      FP16 -> FP16 SiLU(sum/4) reduction into partial[0..B*256) (0 extra VRAM,
+//      eliminates 128x-256x redundant SplitK loads & expf() in hc.up).
+//   3. hc_up_silu_mix_fp8_sb_kernel: 256 CTAs (8-row HalfTile, 9.85 waves on
+//      26 SMs, ~46 regs = 12 CTAs/SM, 100% pre-wait evict_first W_up preload,
+//      2 uint4 loads/thread of L2-hot pre-reduced s_lo, coalesced stores).
+// =============================================================================
+template <bool StreamHints>
+__global__ void __launch_bounds__(128, 8)
+hc_down_splitk_q6_sb_kernel(const uint8_t* __restrict__ blocks,
+                            const float* __restrict__ r_scales,
+                            const float* __restrict__ xn,
+                            float* __restrict__ partial,
+                            uint32_t batch,
+                            const uint16_t* __restrict__ block_inject_bf16,
+                            float* __restrict__ inject_out,
+                            uint32_t n_inj_ctas) {
+    constexpr uint32_t kRows = 256u;
+    constexpr uint32_t kCols = 8192u;
+    constexpr uint32_t kNblk = 8u;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    // Split-batch block_inject CTAs [0 .. 4*batch - 1]: 1 (row, token) per CTA with uint4 vectorized
+    // loads so all tokens share the 64 KB BF16 inject matrix in L2 with zero wave-tail stragglers.
+    if (blockIdx.x < n_inj_ctas) {
+        const uint32_t r = blockIdx.x & 3u;
+        const uint32_t b = blockIdx.x >> 2;
+        const uint4* wr4 = reinterpret_cast<const uint4*>(block_inject_bf16 + static_cast<size_t>(r) * kCols);
+        const uint4 pre0 = wr4[tid];
+        const uint4 pre1 = wr4[tid + 128u];
+        ::extensa::pdl_wait();
+        const float* xnb = pdl_coherent(xn) + static_cast<size_t>(b) * kCols;
+        float acc = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint32_t v = i * 128u + tid;
+            const uint4 wb = (i == 0u) ? pre0 : ((i == 1u) ? pre1 : wr4[v]);
+            const float2 w01 = bf16x2_to_f32x2(wb.x);
+            const float2 w23 = bf16x2_to_f32x2(wb.y);
+            const float2 w45 = bf16x2_to_f32x2(wb.z);
+            const float2 w67 = bf16x2_to_f32x2(wb.w);
+            const uint32_t k = v * 8u;
+            const float4 x0 = ld_coherent_f4(xnb + k);
+            const float4 x1 = ld_coherent_f4(xnb + k + 4u);
+            acc = fmaf(w01.x, x0.x, fmaf(w01.y, x0.y, fmaf(w23.x, x0.z, fmaf(w23.y, x0.w, acc))));
+            acc = fmaf(w45.x, x1.x, fmaf(w45.y, x1.y, fmaf(w67.x, x1.z, fmaf(w67.y, x1.w, acc))));
+        }
+        ::extensa::pdl_trigger();
+        __shared__ float s_inj_sb[4];
+        const float ws = warp_sum(acc);
+        if (lane == 0u) s_inj_sb[warp] = ws;
+        __syncthreads();
+        if (tid == 0u) {
+            inject_out[static_cast<size_t>(b) * 4u + r] =
+                (s_inj_sb[0] + s_inj_sb[1]) + (s_inj_sb[2] + s_inj_sb[3]);
+        }
+        return;
+    }
+
+    const uint32_t q6_cta = blockIdx.x - n_inj_ctas;
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint32_t row0 = (q6_cta & 15u) * 16u;
+    const uint32_t sk = q6_cta >> 4;  // 0..7
+    const uint32_t r0 = row0 + g;
+    const uint32_t r1 = row0 + g + 8u;
+    const uint64_t pol = stream_evict_policy<StreamHints>();
+
+    const auto* bp0 = reinterpret_cast<const Q6Block1024Pod*>(blocks + (static_cast<size_t>(r0) * kNblk + sk) * 800ull);
+    const auto* bp1 = reinterpret_cast<const Q6Block1024Pod*>(blocks + (static_cast<size_t>(r1) * kNblk + sk) * 800ull);
+
+    // Preload step 0 + group scales before pdl_wait() to stay <= 64 regs (8 CTAs/SM),
+    // then issue step 1 immediately after pdl_wait() to overlap with step 0 MMA.
+    const uint2 gs0_lane = ld_w_u2<StreamHints>(reinterpret_cast<const uint2*>(bp0->gs) + c, pol);
+    const uint2 gs1_lane = ld_w_u2<StreamHints>(reinterpret_cast<const uint2*>(bp1->gs) + c, pol);
+    const uint32_t p0 = warp;
+    const uint2 hi0_0 = ld_w_u2<StreamHints>(bp0->hi_pair + p0 * 4u + c, pol);
+    const uint2 hi1_0 = ld_w_u2<StreamHints>(bp1->hi_pair + p0 * 4u + c, pol);
+    const uint2 lo0a_0 = ld_w_u2<StreamHints>(bp0->lo + p0 * 8u + c, pol);
+    const uint2 lo1a_0 = ld_w_u2<StreamHints>(bp1->lo + p0 * 8u + c, pol);
+    const uint2 lo0b_0 = ld_w_u2<StreamHints>(bp0->lo + p0 * 8u + 4u + c, pol);
+    const uint2 lo1b_0 = ld_w_u2<StreamHints>(bp1->lo + p0 * 8u + 4u + c, pol);
+
+    ::extensa::pdl_wait();
+    const float* xn_coh = pdl_coherent(xn);
+
+    const uint32_t p1 = warp + 4u;
+    const uint2 hi0_1 = ld_w_u2<StreamHints>(bp0->hi_pair + p1 * 4u + c, pol);
+    const uint2 hi1_1 = ld_w_u2<StreamHints>(bp1->hi_pair + p1 * 4u + c, pol);
+    const uint2 lo0a_1 = ld_w_u2<StreamHints>(bp0->lo + p1 * 8u + c, pol);
+    const uint2 lo1a_1 = ld_w_u2<StreamHints>(bp1->lo + p1 * 8u + c, pol);
+    const uint2 lo0b_1 = ld_w_u2<StreamHints>(bp0->lo + p1 * 8u + 4u + c, pol);
+    const uint2 lo1b_1 = ld_w_u2<StreamHints>(bp1->lo + p1 * 8u + 4u + c, pol);
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    auto run_step = [&](uint32_t p, uint2 hi0, uint2 hi1, uint2 lo0a, uint2 lo1a, uint2 lo0b, uint2 lo1b) {
+        const uint32_t src_lane = (g << 2) | (p >> 1);
+        const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
+        const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
+        {
+            const uint32_t k0 = sk * 1024u + p * 128u;
+            uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+            if (g < batch) load_x_f16_16_clamped_coherent(xn_coh + static_cast<size_t>(g) * kCols + k0 + c * 16u, xv0, xv1);
+            const uint32_t sh = (c >> 1) * 8u;
+            const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+            const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+            mma_q6_chunk16(d, lo0a, hi0.x, sc0, lo1a, hi1.x, sc1, xv0, xv1);
+        }
+        {
+            const uint32_t k0 = sk * 1024u + p * 128u + 64u;
+            uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+            if (g < batch) load_x_f16_16_clamped_coherent(xn_coh + static_cast<size_t>(g) * kCols + k0 + c * 16u, xv0, xv1);
+            const uint32_t sh = (2u + (c >> 1)) * 8u;
+            const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+            const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+            mma_q6_chunk16(d, lo0b, hi0.y, sc0, lo1b, hi1.y, sc1, xv0, xv1);
+        }
+    };
+    run_step(p0, hi0_0, hi1_0, lo0a_0, lo1a_0, lo0b_0, lo1b_0);
+    run_step(p1, hi0_1, hi1_1, lo0a_1, lo1a_1, lo0b_1, lo1b_1);
+
+    ::extensa::pdl_trigger();
+
+    __shared__ float s_red[4][16][9];
+    const uint32_t col0 = 2u * c;
+    const uint32_t col1 = 2u * c + 1u;
+    s_red[warp][g][col0] = d[0];
+    s_red[warp][g][col1] = d[1];
+    s_red[warp][g + 8u][col0] = d[2];
+    s_red[warp][g + 8u][col1] = d[3];
+    __syncthreads();
+
+    // 4-warp coalesced FP16 partial store: lanes 0..15 write 16 contiguous rows for b=warp,
+    // lanes 16..31 write 16 contiguous rows for b=warp+4 (32B coalesced sector stores, 0 bank conflicts).
+    const uint32_t r = lane & 15u;
+    const uint32_t b = warp + ((lane >> 4) << 2);
+    if (b < batch) {
+        const float sc = r_scales[row0 + r];
+        const float v = ((s_red[0][r][b] + s_red[1][r][b]) + (s_red[2][r][b] + s_red[3][r][b])) * sc;
+        reinterpret_cast<uint16_t*>(partial)[(static_cast<size_t>(sk) * batch + b) * kRows + row0 + r] =
+            f32_to_f16_clamped(v);
+    }
+}
+
+// In-place SplitK=8 FP16 partial reduce + SiLU(sum * 0.25) -> partial[0 .. batch*256) FP16.
+// Each thread owns an exclusive (b, k2..k2+1) pair and reads all 8 splits before writing sk=0:
+// zero inter-thread/inter-CTA races, 0 extra VRAM, PDL-overlapped with hc.up weight preloads.
+__global__ void __launch_bounds__(128, 8)
+hc_reduce_silu_sb_kernel(float* __restrict__ partial, uint32_t batch) {
+    constexpr uint32_t kLo = 256u;
+    ::extensa::pdl_wait();
+    const uint32_t b = blockIdx.x;
+    const uint16_t* p_in = reinterpret_cast<const uint16_t*>(pdl_coherent(partial));
+    const uint32_t k2 = threadIdx.x * 2u;
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+#pragma unroll
+    for (uint32_t sk = 0u; sk < 8u; ++sk) {
+        const uint32_t off = (sk * batch + b) * kLo + k2;
+        const uint32_t bits = ld_coherent_u32(reinterpret_cast<const uint32_t*>(p_in + off));
+        const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&bits));
+        s0 += v.x;
+        s1 += v.y;
+    }
+    auto silu_clamped = [](float s) -> float {
+        const float v = s * 0.25f;
+        const float y = v / (1.0f + __expf(-v));
+        return fminf(fmaxf(y, -65504.0f), 65504.0f);
+    };
+    const __half2 out_h2 = __floats2half2_rn(silu_clamped(s0), silu_clamped(s1));
+    ::extensa::pdl_trigger();
+    *reinterpret_cast<uint32_t*>(reinterpret_cast<uint16_t*>(partial) + static_cast<size_t>(b) * kLo + k2) =
+        *reinterpret_cast<const uint32_t*>(&out_h2);
+}
+
+template <bool StreamHints>
+__global__ void __launch_bounds__(128, 8)
+hc_up_silu_mix_fp8_sb_kernel(const uint8_t* __restrict__ up_data,
+                             const float* __restrict__ up_scales,
+                             const float* __restrict__ partial,
+                             const float* __restrict__ xn,
+                             float* __restrict__ mixed,
+                             uint16_t* __restrict__ mixed_f16,
+                             uint32_t batch,
+                             uint32_t early_trigger) {
+    constexpr uint32_t kLo = 256u;
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kHc = 4u;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint64_t pol = stream_evict_policy<StreamHints>();
+
+    // 256 CTAs x 8 hidden dims (9.85 waves on 26 SMs, ~46 regs = 12 CTAs/SM).
+    const uint32_t d_tile = blockIdx.x * 8u;
+    const uint32_t d0 = d_tile + g;
+    const uint32_t r0 = warp * kHidden + d0;
+
+    // 100% pre-wait FP8 weight preload for this CTA's 8-row HalfTile with evict_first.
+    const uint8_t* w_r0 = up_data + static_cast<size_t>(r0) * kLo + c * 16u;
+    uint4 w0[4];
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        w0[i] = ld_w_u4<StreamHints>(w_r0 + i * 64u, pol);
+    }
+
+    ::extensa::pdl_wait();
+    const uint16_t* lo_coh = reinterpret_cast<const uint16_t*>(pdl_coherent(partial));
+    const float* xn_coh = pdl_coherent(xn);
+
+    // Load pre-reduced [batch, 256] FP16 s_lo via uint4 (2 loads/thread, L2-hot, zero expf).
+    alignas(16) __shared__ uint16_t s_lo[8][264];
+#pragma unroll
+    for (uint32_t idx = tid; idx < 256u; idx += 128u) {
+        const uint32_t b = idx >> 5;
+        const uint32_t k8 = (idx & 31u) << 3;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (b < batch) {
+            v = ld_coherent_u4(reinterpret_cast<const uint4*>(lo_coh + static_cast<size_t>(b) * kLo + k8));
+        }
+        *reinterpret_cast<uint4*>(&s_lo[b][k8]) = v;
+    }
+    __syncthreads();
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint4* sx_ptr = reinterpret_cast<const uint4*>(&s_lo[g][i * 64u + c * 16u]);
+        const uint4 xv0 = sx_ptr[0];
+        const uint4 xv1 = sx_ptr[1];
+        mma_m16n8k16_f16(d,
+            fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0[i].x & 0xFFFFu)), 0u,
+            fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0[i].x >> 16)), 0u, xv0.x, xv0.y);
+        mma_m16n8k16_f16(d,
+            fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0[i].y & 0xFFFFu)), 0u,
+            fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0[i].y >> 16)), 0u, xv0.z, xv0.w);
+        mma_m16n8k16_f16(d,
+            fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0[i].z & 0xFFFFu)), 0u,
+            fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0[i].z >> 16)), 0u, xv1.x, xv1.y);
+        mma_m16n8k16_f16(d,
+            fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0[i].w & 0xFFFFu)), 0u,
+            fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0[i].w >> 16)), 0u, xv1.z, xv1.w);
+    }
+
+    __shared__ float s_mix[4][8][9];
+    const uint32_t col0 = 2u * c;
+    const uint32_t col1 = 2u * c + 1u;
+    const float sc0 = up_scales[r0];
+    auto sig = [](float x) -> float { return 1.0f / (1.0f + __expf(-x)); };
+    if (col0 < batch) {
+        const size_t xbase = (static_cast<size_t>(col0) * kHc + warp) * kHidden;
+        s_mix[warp][g][col0] = ld_coherent_f32(&xn_coh[xbase + d0]) * sig(d[0] * sc0);
+    }
+    if (col1 < batch) {
+        const size_t xbase = (static_cast<size_t>(col1) * kHc + warp) * kHidden;
+        s_mix[warp][g][col1] = ld_coherent_f32(&xn_coh[xbase + d0]) * sig(d[1] * sc0);
+    }
+    __syncthreads();
+    if (early_trigger != 0u) ::extensa::pdl_trigger();
+
+    // 4-warp coalesced epilogue: 8 contiguous dims per token (32B FP32 / 16B FP16 sector stores).
+    const uint32_t r = lane & 7u;
+    const uint32_t b = (warp << 1) + ((lane >> 3) & 1u);
+    if ((lane & 16u) == 0u && b < batch) {
+        const float m = 0.25f * ((s_mix[0][r][b] + s_mix[1][r][b]) + (s_mix[2][r][b] + s_mix[3][r][b]));
+        const size_t out_idx = static_cast<size_t>(b) * kHidden + d_tile + r;
+        mixed[out_idx] = m;
+        if (mixed_f16 != nullptr) mixed_f16[out_idx] = f32_to_f16_clamped(m);
+    }
+    if (early_trigger == 0u) ::extensa::pdl_trigger();
+}
 
 // Device attributes are immutable. Publish only the derived hint, shared by
 // model loading and decode threads. No property queries during graph capture.
@@ -2881,6 +3165,24 @@ int q6_b1_vec_get_override() {
     return g_q6_b1_vec_override.load(std::memory_order_relaxed);
 }
 
+bool small_bw_hc_opt_enabled() {
+    const int ov = g_small_bw_hc_opt_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* v = std::getenv("EXTENSA_SMALL_BW_HC_OPT");
+        return !(v && v[0] != '\0' && std::atoi(v) == 0);
+    }();
+    return env_on;
+}
+
+void small_bw_hc_opt_set_override(int mode) {
+    g_small_bw_hc_opt_override.store(mode, std::memory_order_relaxed);
+}
+
+int small_bw_hc_opt_get_override() {
+    return g_small_bw_hc_opt_override.load(std::memory_order_relaxed);
+}
+
 
 bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                                 const Fp8Matrix& up,
@@ -2917,8 +3219,27 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     const bool use_pdl_v2 = pdl_v2_enabled();
     const bool large_bw = large_blackwell_decode();
     const bool packed_q6_fp8 = !down.is_nvfp4() && !up.is_nvfp4() && !up.is_q6_256();
-    const bool split8 = large_bw && packed_q6_fp8;
     const bool has_inject = (block_inject_bf16 != nullptr && inject_out_dev != nullptr);
+    if (small_bw_hc_opt_active(use_pdl_v2, large_bw, packed_q6_fp8)) {
+        const uint32_t n_inj_ctas = has_inject ? (4u * batch) : 0u;
+        const uint32_t grid_down = 128u + n_inj_ctas;
+        if (!::extensa::pdl_launch("hc_down_splitk_q6_sb", err, hc_down_splitk_q6_sb_kernel<true>,
+                                   dim3(grid_down), dim3(128u), 0, cs,
+                                   down.blocks, down.row_scales, xn_dev, partial_dev, batch,
+                                   block_inject_bf16, inject_out_dev, n_inj_ctas)) {
+            return false;
+        }
+        if (!::extensa::pdl_launch("hc_reduce_silu_sb", err, hc_reduce_silu_sb_kernel,
+                                   dim3(batch), dim3(128u), 0, cs, partial_dev, batch)) {
+            return false;
+        }
+        const uint32_t early_trig = pdl_early_trigger_enabled() ? 1u : 0u;
+        return ::extensa::pdl_launch("hc_up_silu_mix_fp8_sb", err, hc_up_silu_mix_fp8_sb_kernel<true>,
+                                     dim3(256u), dim3(128u), 0, cs,
+                                     up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev,
+                                     batch, early_trig);
+    }
+    const bool split8 = large_bw && packed_q6_fp8;
     const auto plan = detail::plan_hc_read_q6_fp8_grid(large_bw, batch, packed_q6_fp8, has_inject, use_pdl_v2,
                                                        lb_batch_retile_enabled());
     if (down.is_nvfp4()) {
@@ -3130,6 +3451,16 @@ bool hc_read_fused_q6_fp8_batch_with_residual(const Q6Matrix& down,
         return ::extensa::pdl_launch("hc_up_mix_fp8_b1", err, hc_up_mix_fp8_b1_kernel<8u, 4u, true>, dim3(512u), dim3(128u), 0, cs,
                                      up.data, up.row_scales, static_cast<const float*>(partial_dev),
                                      static_cast<const float*>(xn_dev), mixed_dev, mixed_f16_dev);
+    }
+    if (small_bw_hc_opt_active(use_pdl_v2, large_bw, true)) {
+        if (!::extensa::pdl_launch("hc_reduce_silu_sb", err, hc_reduce_silu_sb_kernel,
+                                   dim3(batch), dim3(128u), 0, cs, partial_dev, batch)) {
+            return false;
+        }
+        return ::extensa::pdl_launch("hc_up_silu_mix_fp8_sb", err, hc_up_silu_mix_fp8_sb_kernel<true>,
+                                     dim3(256u), dim3(128u), 0, cs,
+                                     up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev,
+                                     batch, early_trig);
     }
     const uint32_t grid_up = 128u;
     if (use_pdl_v2) {

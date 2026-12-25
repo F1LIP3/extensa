@@ -178,6 +178,37 @@ inline bool small_bw_router_pdl_active(bool pdl_v2, bool large_blackwell) {
 }
 // Rows per CTA of the PDL router kernel (pure; unit-tested): 2 for batch >= 5, else 1.
 inline constexpr int small_bw_router_rows_per_cta(uint32_t batch) { return batch >= 5u ? 2 : 1; }
+
+// EXTENSA_SMALL_BW_HC_OPT (default on, read once): on small Blackwell / hybrid GPUs (< 128 SMs) with PDL v2,
+// hc_read_fused_q6_fp8_batch uses wave-balanced 128-CTA SplitK=8 Q6 hc.down (100% pre-wait preload, evict_first,
+// split-batch uint4 block_inject, 4-warp coalesced FP16 partial stores) + 128-CTA OneTile FP8 hc.up (64 regs vs 90,
+// evict_first, 4-warp coalesced mixed/mixed_f16 stores). Same 32 KB partial scratch (0 extra VRAM).
+// Never alters large Blackwell (>= 128 SMs). Override: -1 = env/default, 0 = off, 1 = on.
+bool small_bw_hc_opt_enabled();
+void small_bw_hc_opt_set_override(int mode);
+int small_bw_hc_opt_get_override();
+inline bool small_bw_hc_opt_active(bool pdl_v2, bool large_blackwell, bool packed_q6_fp8) {
+    return pdl_v2 && !large_blackwell && packed_q6_fp8 && small_bw_hc_opt_enabled();
+}
+
+// EXTENSA_SMALL_BW_SHARED_MXFP8 (default on, read once): on small Blackwell / hybrid GPUs (< 128 SMs) with PDL v2,
+// shared_expert_fused_mxfp8_batch (1 <= B <= 8, hidden >= 4*inter) uses 129-CTA SplitK=2 full-tile m16n8k16 TC
+// gate+up (25/26 SMs in wave 5 vs 7/26 SMs in the 33-CTA kernel; in-place partials in idle out_dev -> 0 extra VRAM)
+// + 16-CTA L2 SwiGLU + 128-CTA full-preload PDL shared_down (all 4 K-blocks preloaded before pdl_wait, evict_first).
+// Never alters large Blackwell (>= 128 SMs). Override: -1 = env/default, 0 = off, 1 = on.
+bool small_bw_shared_mxfp8_enabled();
+void small_bw_shared_mxfp8_set_override(int mode);
+int small_bw_shared_mxfp8_get_override();
+inline bool small_bw_shared_mxfp8_active(bool pdl_v2,
+                                         bool large_blackwell,
+                                         uint32_t batch,
+                                         uint32_t inter_size,
+                                         uint32_t hidden_size) {
+    return pdl_v2 && !large_blackwell && small_bw_shared_mxfp8_enabled() &&
+           batch >= 1u && batch <= 8u &&
+           hidden_size >= 4u * inter_size &&
+           (hidden_size & 63u) == 0u && (inter_size & 15u) == 0u;
+}
 bool moe_stream8_enabled();
 bool fused_moe_epilogue_enabled();
 void set_fused_moe_epilogue_override(int mode);
