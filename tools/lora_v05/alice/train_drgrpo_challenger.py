@@ -33,6 +33,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+from chat_encoding import encode_trajectory, load_tokenizer  # noqa: E402
 from common import (  # noqa: E402
     BASE_MODEL_ID,
     EXPECTED_PAIR_COUNT,
@@ -177,7 +178,8 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
     signal.signal(signal.SIGTERM, _on_signal)
 
     model_path = args.model_dir or os.environ.get("MODEL_DIR", BASE_MODEL_ID)
-    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
+    # tokenizer-compat + its chat template, loaded explicitly (same rendering as extensa serve).
+    tokenizer = load_tokenizer(model_path)
     model = AutoModelForCausalLM.from_pretrained(
         model_path,
         torch_dtype=torch.bfloat16,
@@ -218,20 +220,9 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = args.out_dir / "metrics.jsonl"
 
-    def _encode_traj(messages: list[dict[str, Any]]) -> tuple[torch.Tensor, torch.Tensor]:
-        ids: list[int] = []
-        labels: list[int] = []
-        for idx, msg in enumerate(messages):
-            prefix = tokenizer.apply_chat_template(messages[: idx + 1], tokenize=True, add_generation_prompt=False)
-            new_toks = prefix[len(ids):]
-            ids.extend(new_toks)
-            if msg["role"] == "assistant":
-                labels.extend(new_toks)
-            else:
-                labels.extend([-100] * len(new_toks))
-        if len(ids) > args.max_seq_len:
-            ids = ids[-args.max_seq_len:]
-            labels = labels[-args.max_seq_len:]
+    def _encode_traj(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, effort: str) -> tuple[torch.Tensor, torch.Tensor]:
+        """Template-rendered ids with labels from the {% generation %} assistant mask."""
+        ids, labels = encode_trajectory(tokenizer, messages, tools, effort, max_len=args.max_seq_len)
         return (
             torch.tensor([ids], dtype=torch.long, device=model.device),
             torch.tensor([labels], dtype=torch.long, device=model.device),
@@ -302,7 +293,7 @@ def _run_gpu_training(args: argparse.Namespace, plan: dict[str, Any]) -> int:
             if stop_flag["requested"]:
                 break
             adv = max(-1.5, min(1.5, float(traj["advantage"])))
-            ids, lbl = _encode_traj(traj["messages"])
+            ids, lbl = _encode_traj(traj["messages"], traj.get("tools", group.get("tools")), str(traj.get("effort", group["effort"])))
             logits = model(input_ids=ids).logits[:, :-1, :]
             # Under device_map="balanced" on 2xA100, embeddings live on cuda:0 while lm_head (logits)
             # lives on cuda:1; align labels and reference logits explicitly to logits.device.

@@ -152,18 +152,21 @@ def _imports(names: list[str]) -> str:
 def build(task: dict) -> dict:
     spec = (f"# Refactor\n\n`{task['sig']}` in `algo.go` is correct but too slow for production inputs "
             f"(about 2e5 elements). Keep the exact signature and behaviour, and {task['goal']}.\n\n"
-            "Smoke check: `go test ./...` (standard library only, no network). Hidden tests add large inputs with a 10 s limit.\n")
+            "Keep the code in `algo.go` (other files are ignored by grading). Smoke check: `go test ./...` (standard library only, no network). Hidden tests add large inputs with a 10 s limit.\n")
     smoke = "package algo\n\nimport \"testing\"\n\nfunc TestSmoke(t *testing.T) {\n" + task["test"] + "}\n"
-    hidden = ("package algo\n\n" + _imports(["testing", *task.get("test_imports", [])]) + "func TestHiddenSmall(t *testing.T) {\n" + task["test"]
-              + "}\n\nfunc TestHiddenBig(t *testing.T) {\n" + task["big"] + "}\n")
+    imports = ["testing", *task.get("test_imports", [])]
+    if "fmt" not in imports:
+        imports.append("fmt")
+    hidden = ("package algo\n\n" + _imports(imports) + "func hiddenSmall(t *testing.T) {\n" + task["test"]
+              + "}\n\nfunc hiddenBig(t *testing.T) {\n" + task["big"] + "}\n\n"
+              "func TestHidden(t *testing.T) {\n\thiddenSmall(t)\n\thiddenBig(t)\n\tif !t.Failed() {\n\t\tfmt.Println(\"HIDDEN OK\")\n\t}\n}\n")
     return {
         "workspace": {"SPEC.md": spec, "go.mod": "module algo\n\ngo 1.22\n",
                       "algo.go": "package algo\n\n" + _imports(task.get("imports", [])) + task["slow"],
                       "algo_test.go": smoke},
         "hidden": {"hidden_test.go": hidden},
         "reference": {"algo.go": "package algo\n\n" + _imports(task.get("imports", [])) + task["fast"]},
-        # Copy the agent's non-test sources into a fresh module so edited tests cannot mask failures.
-        "verify": "cd /workspace && T=$(mktemp -d) && cp go.mod \"$T/\" && for f in *.go; do case $f in *_test.go) ;; *) cp \"$f\" \"$T/\";; esac; done "
-                  "&& cp \"$VDIR/hidden_test.go\" \"$T/\" && cd \"$T\" && GOFLAGS=-mod=mod GOPROXY=off GOCACHE=/tmp/gocache "
-                  "timeout 60 go test -count=1 -timeout 10s ./...",
+        # Grade in a fresh module holding only go.mod and algo.go; local-directory mode prints the marker.
+        "verify": "F=$(mktemp -d) && cp /workspace/go.mod /workspace/algo.go \"$F/\" && cp \"$VDIR/hidden_test.go\" \"$F/\" && cd \"$F\" && "
+                  "GOFLAGS=-mod=mod GOPROXY=off GOCACHE=/tmp/gocache timeout 90 go test -count=1 -timeout 10s -v -run '^TestHidden$'",
     }

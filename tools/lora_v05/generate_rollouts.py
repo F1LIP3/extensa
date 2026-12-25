@@ -21,6 +21,7 @@ import json
 import math
 import os
 import random
+import secrets
 import shutil
 import statistics
 import subprocess
@@ -309,7 +310,7 @@ def _make_dry_run_trajectory(task: dict[str, Any], sample_idx: int, rng: random.
         messages.append({
             "role": "assistant",
             "reasoning_content": think_text,
-            "content": f"<think>{think_text}</think>\nRunning check." if think_text else "Running check.",
+            "content": "Running check.",
             "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": call["name"], "arguments": json.dumps(call["arguments"])}}],
         })
         messages.append({
@@ -321,7 +322,7 @@ def _make_dry_run_trajectory(task: dict[str, Any], sample_idx: int, rng: random.
     final_content = (
         ""
         if bad_schema
-        else (f"<think>{think_text}</think>\nCompleted dry-run verification." if think_text else "Completed dry-run verification.")
+        else "Completed dry-run verification."
     )
     messages.append({
         "role": "assistant",
@@ -342,8 +343,10 @@ def _make_dry_run_trajectory(task: dict[str, Any], sample_idx: int, rng: random.
     return {
         "task_id": task["task_id"],
         "source": task["source"],
+        "canary": bool(task.get("canary")),
         "harness": harness,
         "effort": effort,
+        "tools": get_tool_schemas(harness),
         "sample_idx": sample_idx,
         "v_exec": 1 if passed else 0,
         "reward": reward,
@@ -433,6 +436,7 @@ async def run_live_rollout(
     reasoning_tokens = 0
     final_content = ""
     num_tool_calls = 0
+    turn_usage: list[dict[str, int]] = []
 
     verify_cmd = resolve_verifier(task, hydrated_root)
     if not verify_cmd:
@@ -466,16 +470,19 @@ async def run_live_rollout(
                     payload["tools"] = tools
                 resp = await asyncio.to_thread(_chat_completion_sync, base_url, payload, api_key)
                 usage = resp.get("usage") or {}
+                # Per-request token counts: Gate 0 checks the trainer's rendering against prompt_tokens.
+                turn_usage.append({"prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                                   "completion_tokens": int(usage.get("completion_tokens") or 0),
+                                   "cached_tokens": int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)})
                 out_tokens += int(usage.get("completion_tokens") or 0)
                 reasoning_tokens += int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
                 choice = (resp.get("choices") or [{}])[0]
                 msg = choice.get("message") or {}
                 reasoning, content = _extract_think_and_content(msg)
                 tcalls = msg.get("tool_calls") or []
-                assistant_entry: dict[str, Any] = {
-                    "role": "assistant",
-                    "content": f"<think>{reasoning}</think>\n{content}" if reasoning else content,
-                }
+                # Thinking lives only in reasoning_content: the chat template renders it, so repeating it
+                # inside content would render it twice (and train on a sequence the server never saw).
+                assistant_entry: dict[str, Any] = {"role": "assistant", "content": content}
                 if reasoning:
                     assistant_entry["reasoning_content"] = reasoning
                 if tcalls:
@@ -536,8 +543,12 @@ async def run_live_rollout(
                 shutil.copytree(vsrc, workspace / ".verify", dirs_exist_ok=True)
                 inner = f"{workspace}/.verify/" if executor.backend == "subprocess" else "/workspace/.verify/"
                 verify_cmd = verify_cmd.replace("/verify/", inner)
-            rc, _ = await asyncio.to_thread(executor.execute, {"op": "bash", "command": verify_cmd})
-            v_exec = 1 if rc == 0 else 0
+            nonce = secrets.token_hex(16)
+            uses_wrapper = verify_cmd.strip().endswith(".verify/verify.sh")
+            cmd = f"VERIFY_NONCE={nonce} {verify_cmd}" if uses_wrapper else verify_cmd
+            rc, vout = await asyncio.to_thread(executor.execute, {"op": "bash", "command": cmd})
+            # Hydrated verifiers must also echo this run's nonce, proving they reached their final check.
+            v_exec = 1 if rc == 0 and (not uses_wrapper or f"VERIFIED {nonce}" in vout) else 0
             verified = True
 
     final_words = len(final_content.split())
@@ -554,8 +565,11 @@ async def run_live_rollout(
     return {
         "task_id": task["task_id"],
         "source": task["source"],
+        "canary": bool(task.get("canary")),
         "harness": harness,
         "effort": effort,
+        "tools": tools,
+        "turn_usage": turn_usage,
         "sample_idx": sample_idx,
         "v_exec": v_exec,
         "verified": verified,
@@ -600,6 +614,7 @@ def build_training_records(
             "source": trajs[0]["source"],
             "harness": trajs[0]["harness"],
             "effort": trajs[0]["effort"],
+            "tools": trajs[0].get("tools") or [],
             "mean_reward": round(mean_r, 6),
             "std_reward": round(std_r, 6),
             "trajectories": annotated,
@@ -627,6 +642,7 @@ def build_training_records(
                 "source": winner["source"],
                 "harness": winner["harness"],
                 "effort": winner["effort"],
+                "tools": winner.get("tools") or [],
                 "pair_kind": pair_kind,
                 "reward_margin": round(float(winner["reward"]) - float(loser["reward"]), 6),
                 "chosen": winner["messages"],
@@ -694,6 +710,11 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                 fh.write(json.dumps(traj, ensure_ascii=False) + "\n")
             done["n"] += 1
             done["pass"] += int(traj.get("v_exec") == 1)
+            if traj.get("canary") and traj.get("v_exec") == 1:
+                (out_dir_live / "CANARY_ALERT.json").write_text(json.dumps(
+                    {"task_id": tid, "sample_idx": s_idx, "completed": done["n"]}) + "\n", encoding="utf-8")
+                raise SystemExit(f"HALT: impossible canary {tid}#{s_idx} passed verification; the verifier was bypassed. "
+                                 f"See {traj_path} and CANARY_ALERT.json.")
             progress_path.write_text(json.dumps({
                 "completed": done["n"], "total": total, "passed": done["pass"], "errors": done["errors"],
                 "elapsed_s": round(time.monotonic() - t0, 1)}) + "\n", encoding="utf-8")
@@ -725,7 +746,7 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                     ), task["task_id"], s))
         results = await asyncio.gather(*coros)
         for tid, traj in zip(meta, results):
-            if "error" not in traj:
+            if "error" not in traj and not traj.get("canary"):
                 groups_raw.setdefault(tid, []).append(traj)
 
     grpo_groups, dpo_pairs = build_training_records(groups_raw, min_std=DAPO_MIN_STD)

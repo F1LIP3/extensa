@@ -121,7 +121,7 @@ TASKS: list[dict] = [
 
 
 def _test_script(task: dict) -> str:
-    lines = ["#!/usr/bin/env bash", "set -u", "fail=0", f"S=/workspace/{task['script']}",
+    lines = ["#!/usr/bin/env bash", "set -u", "fail=0", f"S=$PWD/{task['script']}",
              "check() { local want_out=$1 want_rc=$2; shift 2; local out rc; "
              "out=$(printf %s \"$STDIN\" | env \"${ENVV[@]}\" bash \"$S\" \"$@\" 2>/dev/null); rc=$?; "
              "if [[ $out != \"$want_out\" || $rc != \"$want_rc\" ]]; then "
@@ -134,6 +134,7 @@ def _test_script(task: dict) -> str:
         ev = " ".join(shlex.quote(f"{k}={v}") for k, v in env.items())
         lines.append(f"ENVV=(PATH=/usr/bin:/bin {ev})")
         lines.append(f"check {shlex.quote(out)} {rc} " + " ".join(shlex.quote(a) for a in argv))
+    lines.append("if (( fail == 0 )); then echo 'HIDDEN OK'; fi")
     lines.append("exit $fail")
     return "\n".join(lines) + "\n"
 
@@ -147,5 +148,6 @@ def build(task: dict) -> dict:
         "workspace": {"SPEC.md": spec, task["script"]: task["buggy"]},
         "hidden": {"cli_test.sh": _test_script(task)},
         "reference": {task["script"]: task["fixed"]},
-        "verify": "cd /workspace && timeout 20 bash \"$VDIR/cli_test.sh\"",
+        # Grade a copy of the script in a fresh directory.
+        "verify": f"F=$(mktemp -d) && cp /workspace/{task['script']} \"$F/\" && cd \"$F\" && timeout 20 bash \"$VDIR/cli_test.sh\"",
     }

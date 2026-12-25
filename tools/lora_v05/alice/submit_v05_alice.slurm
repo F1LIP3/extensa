@@ -101,6 +101,9 @@ case "$STAGE" in
             --data "$DATA_DIR/grpo_groups.jsonl" \
             --out-dir "$OUT_DIR/gate0_grpo" \
             --max-groups 4 --dry-run
+        echo "[alice-v05] Gate 0: trainer rendering must match the server's prompt tokens on 4 real rollouts"
+        python3 "$SCRIPT_DIR/chat_encoding.py" --model-dir "$MODEL_DIR" \
+            --trajectories "$DATA_DIR/trajectories.jsonl" -n 4
         ;;
     dpo)
         echo "[alice-v05] PRIMARY: 40-pair attention-only Iterative EntroPO-DPO + RPO"

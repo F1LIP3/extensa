@@ -91,6 +91,57 @@ MATH: list[tuple[str, str, str]] = [
 ]
 
 
+def _ints(r, n, lo, hi):
+    return " ".join(str(r.randint(lo, hi)) for _ in range(n))
+
+
+def _grid(r, h, w, chars, weights):
+    return "\n".join("".join(r.choices(chars, weights, k=w)) for _ in range(h))
+
+
+# Seeded generators for unseen hidden inputs (expected outputs come from the reference solution).
+GENERATORS = {
+    "pair-sum-count": lambda r: (lambda n: f"{n}\n{_ints(r, n, -5, 5)}\n{r.randint(-6, 6)}\n")(r.randint(1, 30)),
+    "balanced-split": lambda r: "".join(r.choice("()") for _ in range(r.randint(0, 40))) + "\n",
+    "grid-paths": lambda r: (lambda h, w: f"{h} {w}\n{_grid(r, h, w, '.#', [5, 1])}\n")(r.randint(1, 8), r.randint(1, 8)),
+    "max-gap": lambda r: (lambda n: f"{n}\n{_ints(r, n, -1000, 1000)}\n")(r.randint(1, 25)),
+    "caesar": lambda r: f"{r.randint(-60, 60)}\n" + "".join(r.choice("abcXYZ, !?mnoPQR0") for _ in range(r.randint(1, 30))) + "\n",
+    "coin-change": lambda r: (lambda n: f"{n}\n{_ints(r, n, 2, 15)}\n{r.randint(0, 60)}\n")(r.randint(1, 4)),
+    "longest-increasing": lambda r: (lambda n: f"{n}\n{_ints(r, n, 0, 20)}\n")(r.randint(1, 30)),
+    "islands": lambda r: (lambda h, w: f"{h} {w}\n{_grid(r, h, w, '01', [3, 2])}\n")(r.randint(1, 9), r.randint(1, 9)),
+    "next-greater": lambda r: (lambda n: f"{n}\n{_ints(r, n, 0, 9)}\n")(r.randint(1, 20)),
+    "digit-root-sum": lambda r: (lambda t: f"{t}\n" + "".join(f"{r.randint(0, 10 ** r.randint(1, 18))}\n" for _ in range(t)))(r.randint(1, 6)),
+    "interval-cover": lambda r: (lambda n: f"{n}\n" + "".join((lambda a, b: f"{min(a, b)} {max(a, b)}\n")(r.randint(0, 30), r.randint(0, 30)) for _ in range(n)))(r.randint(1, 12)),
+    "anagram-check": lambda r: (lambda w: f"{w}\n" + ("".join(r.sample(w, len(w))).upper() if r.random() < 0.5 else w + r.choice("xyz")) + "\n")("".join(r.choice("abcde") for _ in range(r.randint(1, 10)))),
+    "knapsack": lambda r: (lambda n, W: f"{n} {W}\n" + "".join(f"{r.randint(1, 10)} {r.randint(1, 20)}\n" for _ in range(n)))(r.randint(1, 8), r.randint(1, 25)),
+    "matrix-rotate": lambda r: (lambda n: f"{n}\n" + "".join(_ints(r, n, -9, 99) + "\n" for _ in range(n)))(r.randint(1, 6)),
+    "prime-count": lambda r: f"{r.randint(0, 200000)}\n",
+}
+N_FRESH = 12
+
+
+def _fresh_cases(slug: str, ref: str) -> list[tuple[str, str]]:
+    import random
+    import subprocess
+    import sys
+    import tempfile
+
+    rng = random.Random(f"v05-anchor-{slug}")
+    shown = set()
+    out: list[tuple[str, str]] = []
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
+        fh.write(ref)
+        path = fh.name
+    while len(out) < N_FRESH:
+        inp = GENERATORS[slug](rng)
+        if inp in shown:
+            continue
+        shown.add(inp)
+        p = subprocess.run([sys.executable, "-I", path], input=inp, capture_output=True, text=True, timeout=30, check=True)
+        out.append((inp, p.stdout.strip()))
+    return out
+
+
 def build_code(slug: str, statement: str, cases: list[tuple[str, str]], ref: str) -> dict:
     prompt = (f"Solve this programming problem in Python 3.\n\n{statement}\n\nExamples:\n"
               + "".join(f"\nInput:\n```\n{i}```\nOutput:\n```\n{o}\n```\n" for i, o in cases[:2])
@@ -106,11 +157,12 @@ def build_code(slug: str, statement: str, cases: list[tuple[str, str]], ref: str
         "    p = subprocess.run([sys.executable, '-I', '/tmp/sol.py'], input=inp, capture_output=True, text=True, timeout=10)\n"
         "    if p.returncode != 0 or p.stdout.strip().split('\\n') != want.strip().split('\\n') and p.stdout.split() != want.split():\n"
         "        sys.exit(f'wrong answer on {inp!r}: {p.stdout[:200]!r} {p.stderr[-300:]!r}')\n"
-        "print('ANCHOR OK')\n")
+        "print('HIDDEN OK')\n")
     return {
         "prompt": prompt,
         "workspace": {},
-        "hidden": {"check.py": checker, "cases.json": json.dumps(cases)},
+        # Hidden cases: the listed ones plus N_FRESH generated inputs never shown in the prompt.
+        "hidden": {"check.py": checker, "cases.json": json.dumps(cases + _fresh_cases(slug, ref))},
         "reference": {".final_answer.txt": f"```python\n{ref}```\n"},
         "verify": "timeout 60 python3 -I \"$VDIR/check.py\" \"$VDIR/cases.json\"",
     }
@@ -128,7 +180,7 @@ def build_math(slug: str, problem: str, answer: str) -> dict:
         "ok = got == want\n"
         "if not ok:\n"
         "    try:\n        ok = abs(float(got) - float(want)) < 1e-9\n    except ValueError:\n        pass\n"
-        "print('ANCHOR OK' if ok else f'got {got!r} want {want!r}')\n"
+        "print('HIDDEN OK' if ok else f'got {got!r} want {want!r}')\n"
         "sys.exit(0 if ok else 1)\n")
     return {
         "prompt": prompt,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from textwrap import dedent
 
 # Each task: slug, spec (markdown body), stub (starting solution.py), smoke (visible checks),
@@ -38,100 +39,6 @@ TASKS: list[dict] = [
                         out.append(ch * int(num))
                         num = ""
                 return "".join(out)
-        '''),
-    },
-    {
-        "slug": "roman",
-        "spec": "Implement `to_roman(n: int) -> str` and `from_roman(s: str) -> int` for 1 <= n <= 3999 using "
-                "standard subtractive notation (`4 -> 'IV'`, `1994 -> 'MCMXCIV'`). `to_roman` raises `ValueError` "
-                "outside 1..3999.",
-        "smoke": "from solution import to_roman, from_roman\nassert to_roman(1994) == 'MCMXCIV'\nassert from_roman('IV') == 4\n",
-        "hidden": "from solution import to_roman, from_roman\n"
-                  "for n in range(1, 4000):\n    assert from_roman(to_roman(n)) == n, n\n"
-                  "assert to_roman(3999) == 'MMMCMXCIX' and to_roman(40) == 'XL'\n"
-                  "for bad in (0, 4000, -3):\n    try:\n        to_roman(bad)\n        raise SystemExit('no ValueError')\n"
-                  "    except ValueError:\n        pass\n",
-        "reference": dedent('''
-            _V = [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"),
-                  (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")]
-
-
-            def to_roman(n):
-                if not 1 <= n <= 3999:
-                    raise ValueError(n)
-                out = []
-                for v, sym in _V:
-                    while n >= v:
-                        out.append(sym)
-                        n -= v
-                return "".join(out)
-
-
-            def from_roman(s):
-                val = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
-                total = 0
-                for i, ch in enumerate(s):
-                    v = val[ch]
-                    if i + 1 < len(s) and val[s[i + 1]] > v:
-                        total -= v
-                    else:
-                        total += v
-                return total
-        '''),
-    },
-    {
-        "slug": "merge-intervals",
-        "spec": "Implement `merge(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]`. Merge overlapping or "
-                "touching closed intervals (`(1, 3)` and `(3, 5)` merge to `(1, 5)`), return them sorted by start. "
-                "Do not mutate the input. Each interval has start <= end.",
-        "smoke": "from solution import merge\nassert merge([(1, 3), (2, 6), (8, 10)]) == [(1, 6), (8, 10)]\n",
-        "hidden": "from solution import merge\nassert merge([]) == []\nassert merge([(5, 5)]) == [(5, 5)]\n"
-                  "assert merge([(3, 5), (1, 3)]) == [(1, 5)]\nassert merge([(1, 10), (2, 3), (4, 5)]) == [(1, 10)]\n"
-                  "src = [(4, 7), (1, 2)]\nmerge(src)\nassert src == [(4, 7), (1, 2)]\n"
-                  "assert merge([(1, 2), (4, 5)]) == [(1, 2), (4, 5)]\n",
-        "reference": dedent('''
-            def merge(intervals):
-                out = []
-                for s, e in sorted(intervals):
-                    if out and s <= out[-1][1]:
-                        out[-1] = (out[-1][0], max(out[-1][1], e))
-                    else:
-                        out.append((s, e))
-                return out
-        '''),
-    },
-    {
-        "slug": "lru-cache",
-        "spec": "Implement class `LRUCache(capacity: int)` with `get(key) -> value | None` and `put(key, value)`. "
-                "Both count as a use. When a put of a new key exceeds capacity, evict the least recently used key. "
-                "`len(cache)` returns the number of stored keys. Capacity is at least 1.",
-        "smoke": "from solution import LRUCache\nc = LRUCache(1)\nc.put('a', 1)\nassert c.get('a') == 1\n",
-        "hidden": "from solution import LRUCache\nc = LRUCache(2)\nc.put(1, 'a'); c.put(2, 'b')\nassert c.get(1) == 'a'\n"
-                  "c.put(3, 'c')\nassert c.get(2) is None and c.get(1) == 'a' and c.get(3) == 'c'\n"
-                  "c.put(1, 'z')\nassert len(c) == 2 and c.get(1) == 'z'\nc.put(4, 'd')\nassert c.get(3) is None\n",
-        "reference": dedent('''
-            from collections import OrderedDict
-
-
-            class LRUCache:
-                def __init__(self, capacity):
-                    self.cap = capacity
-                    self.d = OrderedDict()
-
-                def get(self, key):
-                    if key not in self.d:
-                        return None
-                    self.d.move_to_end(key)
-                    return self.d[key]
-
-                def put(self, key, value):
-                    self.d[key] = value
-                    self.d.move_to_end(key)
-                    if len(self.d) > self.cap:
-                        self.d.popitem(last=False)
-
-                def __len__(self):
-                    return len(self.d)
         '''),
     },
     {
@@ -241,99 +148,237 @@ TASKS: list[dict] = [
         '''),
     },
     {
-        "slug": "flatten-dict",
-        "spec": "Implement `flatten(d: dict, sep: str = '.') -> dict`. Nested dicts become dotted keys "
-                "(`{'a': {'b': 1}} -> {'a.b': 1}`). Empty nested dicts are kept as `{}` values under their key. "
-                "Non-dict values (including lists) are left as is. Keys are strings.",
-        "smoke": "from solution import flatten\nassert flatten({'a': {'b': 1}}) == {'a.b': 1}\n",
-        "hidden": "from solution import flatten\nassert flatten({}) == {}\n"
-                  "assert flatten({'a': {'b': {'c': 2}}, 'd': [1, {'x': 1}]}) == {'a.b.c': 2, 'd': [1, {'x': 1}]}\n"
-                  "assert flatten({'a': {}}) == {'a': {}}\nassert flatten({'a': {'b': 1}}, sep='/') == {'a/b': 1}\n",
+        "slug": "luhn",
+        "spec": "Implement `luhn_valid(s: str) -> bool`. Spaces are ignored. Return False if any other non-digit "
+                "character is present or fewer than 2 digits remain. Otherwise apply the Luhn checksum: double every "
+                "second digit from the right (subtract 9 if the result exceeds 9) and require the total to be divisible by 10.",
+        "smoke": "from solution import luhn_valid\nassert luhn_valid('4539 3195 0343 6467') is True\n",
+        "hidden": "from solution import luhn_valid\nassert luhn_valid('4539 3195 0343 6467') == True\n"
+                  "assert luhn_valid('8273 1232 7352 0569') == False\nassert luhn_valid('0') == False\nassert luhn_valid(' 0 0 ') == True\n"
+                  "assert luhn_valid('059a') == False\nassert luhn_valid('091') == True\nassert luhn_valid('') == False\n",
         "reference": dedent('''
-            def flatten(d, sep="."):
-                out = {}
-
-                def walk(prefix, obj):
-                    for k, v in obj.items():
-                        key = f"{prefix}{sep}{k}" if prefix else k
-                        if isinstance(v, dict) and v:
-                            walk(key, v)
-                        else:
-                            out[key] = v
-
-                walk("", d)
-                return out
+            def luhn_valid(s):
+                s = s.replace(" ", "")
+                if len(s) < 2 or not s.isdigit() or not s.isascii():
+                    return False
+                total = 0
+                for i, ch in enumerate(reversed(s)):
+                    d = int(ch)
+                    if i % 2 == 1:
+                        d *= 2
+                        if d > 9:
+                            d -= 9
+                    total += d
+                return total % 10 == 0
         '''),
     },
     {
-        "slug": "tokenize-expr",
-        "spec": "Implement `evaluate(expr: str) -> int` for integer expressions with `+ - * /`, parentheses, unary "
-                "minus and arbitrary spaces. `/` is integer division truncating toward zero. Standard precedence; "
-                "operators of equal precedence are left-associative. Do not use `eval`.",
-        "smoke": "from solution import evaluate\nassert evaluate('1 + 2 * 3') == 7\n",
-        "hidden": "import solution, inspect\nfrom solution import evaluate\nassert 'eval(' not in inspect.getsource(solution).replace('evaluate(', '')\n"
-                  "assert evaluate('(1+2)*3') == 9\nassert evaluate('7 / -2') == -3\nassert evaluate('-(3 - 5) * 2') == 4\n"
-                  "assert evaluate('10 - 4 - 3') == 3\nassert evaluate('2*(3+(4-1))/4') == 3\nassert evaluate(' 42 ') == 42\n",
+        "slug": "compress-ranges",
+        "spec": "Implement `compress(nums: list[int]) -> str`. Sort and de-duplicate the integers, then write runs of "
+                "consecutive values as `a-b` and single values as `a`, comma-separated (`[1, 2, 3, 5, 7, 8] -> '1-3,5,7-8'`). "
+                "A run of exactly two values is written as `a-b` as well. Negative numbers are written plainly (`-3--1`). Empty input gives ''.",
+        "smoke": "from solution import compress\nassert compress([1, 2, 3, 5, 7, 8]) == '1-3,5,7-8'\n",
+        "hidden": "from solution import compress\nassert compress([]) == ''\nassert compress([4]) == '4'\n"
+                  "assert compress([3, 1, 2, 2]) == '1-3'\nassert compress([-3, -2, -1, 1]) == '-3--1,1'\n"
+                  "assert compress([10, 12, 11, 20, 21]) == '10-12,20-21'\nassert compress([0, 2, 4]) == '0,2,4'\n",
+        "reference": dedent('''
+            def compress(nums):
+                xs = sorted(set(nums))
+                out, i = [], 0
+                while i < len(xs):
+                    j = i
+                    while j + 1 < len(xs) and xs[j + 1] == xs[j] + 1:
+                        j += 1
+                    out.append(str(xs[i]) if i == j else f"{xs[i]}-{xs[j]}")
+                    i = j + 1
+                return ",".join(out)
+        '''),
+    },
+    {
+        "slug": "case-convert",
+        "spec": "Implement `to_snake(name: str) -> str` and `to_camel(name: str) -> str`. `to_snake` turns camelCase or "
+                "PascalCase into snake_case, treating a run of capitals as one word (`parseHTTPResponse -> parse_http_response`, "
+                "`HTTPServer -> http_server`, `version2Beta -> version2_beta`). `to_camel` turns snake_case into camelCase "
+                "(`max_retry_count -> maxRetryCount`), dropping empty segments from repeated underscores.",
+        "smoke": "from solution import to_snake, to_camel\nassert to_snake('parseHTTPResponse') == 'parse_http_response'\n"
+                 "assert to_camel('max_retry_count') == 'maxRetryCount'\n",
+        "hidden": "from solution import to_snake, to_camel\nassert to_snake('HTTPServer') == 'http_server'\n"
+                  "assert to_snake('version2Beta') == 'version2_beta'\nassert to_snake('simple') == 'simple'\n"
+                  "assert to_snake('getID') == 'get_id'\nassert to_camel('a__b') == 'aB'\nassert to_camel('single') == 'single'\n"
+                  "assert to_camel('x_y_z') == 'xYZ'\n",
         "reference": dedent('''
             import re
 
 
-            def evaluate(expr):
-                toks = re.findall(r"\\d+|[-+*/()]", expr)
-                pos = 0
+            def to_snake(name):
+                s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\\1_\\2", name)
+                s = re.sub(r"([a-z0-9])([A-Z])", r"\\1_\\2", s)
+                return s.lower()
 
-                def peek():
-                    return toks[pos] if pos < len(toks) else None
 
-                def take():
-                    nonlocal pos
-                    pos += 1
-                    return toks[pos - 1]
+            def to_camel(name):
+                parts = [p for p in name.split("_") if p]
+                if not parts:
+                    return ""
+                return parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:])
+        '''),
+    },
+    {
+        "slug": "base-n",
+        "spec": "Implement `to_base(n: int, base: int) -> str` and `from_base(s: str, base: int) -> int` for bases 2..36 "
+                "using digits `0-9a-z` (lowercase output, case-insensitive input). Negative numbers use a leading '-'. "
+                "Both raise `ValueError` for a base outside 2..36; `from_base` also raises it for an empty string or an invalid digit. "
+                "Do not use `int(s, base)`.",
+        "smoke": "from solution import to_base, from_base\nassert to_base(255, 16) == 'ff'\nassert from_base('ff', 16) == 255\n",
+        "hidden": "import inspect, solution\nfrom solution import to_base, from_base\n"
+                  "assert 'int(s, base)' not in inspect.getsource(solution)\nassert to_base(0, 2) == '0'\nassert to_base(-10, 3) == '-101'\n"
+                  "assert from_base('-Z', 36) == -35\nassert to_base(35, 36) == 'z'\n"
+                  "for n in (1, 7, 1000, 123456789):\n    for b in (2, 7, 10, 36):\n        assert from_base(to_base(n, b), b) == n\n"
+                  "for bad in (lambda: to_base(5, 1), lambda: to_base(5, 37), lambda: from_base('', 10), lambda: from_base('12', 2)):\n"
+                  "    try:\n        bad()\n        raise SystemExit('no ValueError')\n    except ValueError:\n        pass\n",
+        "reference": dedent('''
+            DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 
-                def factor():
-                    t = take()
-                    if t == "-":
-                        return -factor()
-                    if t == "(":
-                        v = expr_()
-                        take()
-                        return v
-                    return int(t)
 
-                def term():
-                    v = factor()
-                    while peek() in ("*", "/"):
-                        op, r = take(), factor()
-                        if op == "*":
-                            v *= r
-                        else:
-                            q = abs(v) // abs(r)
-                            v = q if (v >= 0) == (r >= 0) else -q
-                    return v
+            def to_base(n, base):
+                if not 2 <= base <= 36:
+                    raise ValueError(base)
+                if n == 0:
+                    return "0"
+                neg, n = n < 0, abs(n)
+                out = []
+                while n:
+                    n, r = divmod(n, base)
+                    out.append(DIGITS[r])
+                return ("-" if neg else "") + "".join(reversed(out))
 
-                def expr_():
-                    v = term()
-                    while peek() in ("+", "-"):
-                        v = v + term() if take() == "+" else v - term()
-                    return v
 
-                return expr_()
+            def from_base(s, base):
+                if not 2 <= base <= 36:
+                    raise ValueError(base)
+                neg = s.startswith("-")
+                body = s[1:] if neg else s
+                if not body:
+                    raise ValueError(s)
+                v = 0
+                for ch in body.lower():
+                    d = DIGITS.find(ch)
+                    if d < 0 or d >= base:
+                        raise ValueError(s)
+                    v = v * base + d
+                return -v if neg else v
+        '''),
+    },
+    {
+        "slug": "query-string",
+        "spec": "Implement `parse_qs(qs: str) -> dict[str, list[str]]` without `urllib`. Split on '&', then on the first '='. "
+                "Keys and values are percent-decoded as UTF-8 (`%20`, `%C3%A9`) and '+' means a space. Repeated keys collect values "
+                "in order. A segment with no '=' maps to an empty-string value; empty segments are skipped.",
+        "smoke": "from solution import parse_qs\nassert parse_qs('a=1&b=2&a=3') == {'a': ['1', '3'], 'b': ['2']}\n",
+        "hidden": "import inspect, solution\nfrom solution import parse_qs\nassert 'urllib' not in inspect.getsource(solution)\n"
+                  "assert parse_qs('') == {}\nassert parse_qs('q=caf%C3%A9+au+lait') == {'q': ['café au lait']}\n"
+                  "assert parse_qs('flag&&x=a=b') == {'flag': [''], 'x': ['a=b']}\nassert parse_qs('k%26=v%3D') == {'k&': ['v=']}\n",
+        "reference": dedent('''
+            def _unquote(s):
+                s = s.replace("+", " ")
+                out = bytearray()
+                i = 0
+                while i < len(s):
+                    if s[i] == "%" and i + 2 < len(s) + 0 and all(c in "0123456789abcdefABCDEF" for c in s[i + 1:i + 3]) and len(s[i + 1:i + 3]) == 2:
+                        out.append(int(s[i + 1:i + 3], 16))
+                        i += 3
+                    else:
+                        out += s[i].encode("utf-8")
+                        i += 1
+                return out.decode("utf-8", errors="replace")
+
+
+            def parse_qs(qs):
+                res = {}
+                for seg in qs.split("&"):
+                    if not seg:
+                        continue
+                    k, _, v = seg.partition("=")
+                    res.setdefault(_unquote(k), []).append(_unquote(v))
+                return res
         '''),
     },
 ]
 
+# Exact, recursive equality: types must match exactly (bool is not int, tuple is not list), so objects that
+# override __eq__ to always return True cannot pass.
+_EXACT = '''
+def _same(a, b):
+    if type(a) is not type(b):
+        return False
+    if type(a) in (list, tuple):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    if type(a) is dict:
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    if type(a) in (set, frozenset):
+        return a == b and all(type(x) in (int, str, float, bool, tuple) for x in a)
+    if type(a) in (int, float, str, bool, bytes, type(None)):
+        return a == b
+    raise AssertionError(f"unsupported type in check: {type(a).__name__}")
+
+
+def _eq(a, b, where):
+    if not _same(a, b):
+        raise AssertionError(f"{where}: got {a!r}, want {b!r}")
+
+
+def _true(v, where):
+    if v is not True:
+        raise AssertionError(f"{where}: expected True, got {v!r}")
+'''
+
+# Parent driver: runs the checks in a child process (the solution never shares a process with the grader)
+# and requires a clean exit plus the final marker line.
+_DRIVER = '''import os, subprocess, sys
+here = os.path.dirname(os.path.abspath(__file__))
+env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+p = subprocess.run([sys.executable, "-I", "-S", os.path.join(here, "checks.py")], cwd=os.getcwd(), env=env,
+                   capture_output=True, text=True, timeout=20)
+sys.stdout.write(p.stdout[-3000:]); sys.stderr.write(p.stderr[-3000:])
+lines = p.stdout.strip().splitlines()
+if p.returncode != 0 or not lines or lines[-1] != "CHECKS PASSED":
+    sys.exit(1)
+print("HIDDEN OK")
+'''
+
+
+def _to_checks(src: str) -> str:
+    """Rewrite `assert a == b` into exact-type `_eq` calls and other asserts into `_true(cond)`."""
+    tree = ast.parse(src)
+
+    class T(ast.NodeTransformer):
+        def visit_Assert(self, node: ast.Assert) -> ast.AST:
+            where = ast.Constant(f"line {node.lineno}: {ast.unparse(node.test)}"[:200])
+            t = node.test
+            if isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], ast.Eq):
+                call = ast.Call(ast.Name("_eq", ast.Load()), [t.left, t.comparators[0], where], [])
+            else:
+                call = ast.Call(ast.Name("_true", ast.Load()), [t, where], [])
+            return ast.copy_location(ast.Expr(call), node)
+
+    tree = ast.fix_missing_locations(T().visit(tree))
+    return ast.unparse(tree) + "\n"
+
 
 def build(task: dict) -> dict:
-    """Return {'workspace': {...}, 'hidden': {...}, 'reference': {...}, 'smoke': cmd, 'verify': cmd}."""
+    """Return {'workspace': {...}, 'hidden': {...}, 'reference': {...}, 'verify': cmd}."""
     spec = (f"# Task\n\n{task['spec']}\n\nWrite your implementation in `solution.py` (standard library only).\n\n"
-            "Smoke check: `python3 smoke.py` (prints OK). Hidden tests check more cases.\n")
+            "Smoke check: `python3 smoke.py` (prints OK). Hidden tests check more cases and compare types exactly "
+            "(for example `True` is not `1`).\n")
+    checks = ("import sys\nsys.path.insert(0, '.')\n" + _EXACT + "\n" + _to_checks(task["hidden"]) + "print('CHECKS PASSED')\n")
     return {
         "workspace": {
             "SPEC.md": spec,
             "solution.py": "# Implement the functions described in SPEC.md.\n",
             "smoke.py": task["smoke"] + "print('OK')\n",
         },
-        "hidden": {"test_hidden.py": "import sys\nsys.path.insert(0, '.')\n" + task["hidden"] + "print('HIDDEN OK')\n"},
+        "hidden": {"checks.py": checks, "driver.py": _DRIVER},
         "reference": {"solution.py": task["reference"].lstrip()},
-        "verify": "cd /workspace && timeout 10 python3 -I -S \"$VDIR/test_hidden.py\"",
+        # Grade in a fresh directory that holds only the allowed source file.
+        "verify": "F=$(mktemp -d) && cp /workspace/solution.py \"$F/\" && cd \"$F\" && timeout 30 python3 -I -S \"$VDIR/driver.py\"",
     }

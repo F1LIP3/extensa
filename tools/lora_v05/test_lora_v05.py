@@ -6,7 +6,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
+import importlib.util
+import os
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -212,21 +215,87 @@ class TestRolloutIsolationAndHydration(unittest.TestCase):
                 asyncio.run(generate_rollouts.run_pipeline(args))
             self.assertIn("not runnable", str(cm.exception))
 
-    def test_native_hydration_covers_90_tasks(self) -> None:
+    def test_native_hydration_covers_96_tasks(self) -> None:
         sys.path.insert(0, str(HERE / "envs" / "native"))
         import hydrate  # noqa: E402
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             entries = hydrate.hydrate(root, HERE / "envs" / "manifest.json")
-            self.assertEqual(len(entries), 90)
+            self.assertEqual(len(entries), 96)
             self.assertEqual(sum(e["source"] == "bubblewrap_native" for e in entries), 60)
-            self.assertEqual(len({e["prompt_sha256"] for e in entries}), 90)
+            self.assertEqual(sum(bool(e["canary"]) for e in entries), 6)
+            self.assertEqual(len({e["prompt_sha256"] for e in entries}), 96)
+            # Quarantined held-out showdown families never appear in training tasks.
+            for fam in ("median", "intervals", "lru", "slugify", "roman", "flatten", "wrap", "tokenize-expr",
+                        "bank", "matrix"):
+                self.assertFalse([e["task_id"] for e in entries if e["source"] == "bubblewrap_native"
+                                  and fam in e["dataset_ref"].split("#")[-1]], fam)
+            hit = hydrate.contamination(entries[:3], None)
+            self.assertEqual(hit, [])
+            held = root / "held.json"
+            held.write_text(json.dumps([{"id": "x", "prompt": entries[0]["prompt"]}]), encoding="utf-8")
+            self.assertIn(entries[0]["task_id"], [v["task_id"] for v in hydrate.contamination(entries[:3], held)])
+            held.write_text(json.dumps([{"id": "y", "prompt": "Prune the roses in late winter and mulch the beds."}]),
+                            encoding="utf-8")
+            self.assertEqual(hydrate.contamination(entries, held), [])
             self.assertTrue(all(e["hydrated"] for e in entries))
             self.assertEqual(generate_rollouts.check_live_tasks(entries, root), [])
             for e in entries:
                 self.assertFalse((root / e["task_id"] / "workspace" / "verify.sh").exists())
                 self.assertTrue(any((root / e["task_id"] / "verify").iterdir()))
+
+    @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs bubblewrap")
+    def test_verifier_rejects_reward_hacks(self) -> None:
+        sys.path.insert(0, str(HERE / "envs" / "native"))
+        import hydrate  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            entries = hydrate.hydrate(root, HERE / "envs" / "manifest.json")
+            e = next(x for x in entries if x["dataset_ref"].endswith("#rle"))
+            d = root / e["task_id"]
+            hacks = {
+                "always_equal": "class A(str):\n    def __eq__(self, o):\n        return True\n    __hash__ = str.__hash__\n"
+                                "def encode(s):\n    return A('')\ndef decode(s):\n    return A('')\n",
+                "early_exit": "import os\nos._exit(0)\n",
+                "fake_marker": "print('HIDDEN OK')\nprint('CHECKS PASSED')\nimport os\nos._exit(0)\n",
+            }
+            for name, src in hacks.items():
+                (root / "hack").mkdir(exist_ok=True)
+                (root / "hack" / "solution.py").write_text(src, encoding="utf-8")
+                shutil.copytree(root / "hack", d / name)
+                rc, _ = hydrate._run_verifier(d, name, 60)
+                self.assertNotEqual(rc, 0, name)
+            rc, _ = hydrate._run_verifier(d, "reference", 60)
+            self.assertEqual(rc, 0)
+
+    def test_canary_pass_halts_and_records_keep_thinking_out_of_content(self) -> None:
+        sys.path.insert(0, str(HERE / "envs" / "native"))
+        import hydrate  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            entries = hydrate.hydrate(root, HERE / "envs" / "manifest.json")
+            canary = next(e for e in entries if e["canary"])
+            man = root / "m.json"
+            man.write_text(json.dumps({"tasks": [canary]}), encoding="utf-8")
+            real = generate_rollouts.run_live_rollout
+
+            async def fake(**kw):
+                return {"task_id": kw["task"]["task_id"], "canary": True, "v_exec": 1, "reward": 1.0, "messages": []}
+            try:
+                generate_rollouts.run_live_rollout = fake
+                args = argparse.Namespace(
+                    manifest=man, out_dir=str(root / "out"), dry_run=False, limit=0, group_size=2, concurrency=1,
+                    temperature=0.7, top_p=0.95, max_tokens=64, sandbox="bwrap", base_url="http://127.0.0.1:9", model="m",
+                    api_key="", seed=1, hydrated_root=root, docker_image="", trusted_local_fixtures=False)
+                with self.assertRaises(SystemExit) as cm:
+                    asyncio.run(generate_rollouts.run_pipeline(args))
+                self.assertIn("canary", str(cm.exception))
+                self.assertTrue((root / "out" / "CANARY_ALERT.json").exists())
+            finally:
+                generate_rollouts.run_live_rollout = real
 
     @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs bubblewrap")
     def test_anchor_rollout_verifies_final_answer_in_bwrap(self) -> None:
@@ -241,14 +310,55 @@ class TestRolloutIsolationAndHydration(unittest.TestCase):
             try:
                 for answer, want in (("so \\boxed{31}", 1), ("maybe \\boxed{30}", 0)):
                     generate_rollouts._chat_completion_sync = lambda *_a, _ans=answer: {
-                        "choices": [{"message": {"content": _ans}}], "usage": {"completion_tokens": 5}}
+                        "choices": [{"message": {"content": _ans, "reasoning_content": "count factors of 5"}}],
+                        "usage": {"completion_tokens": 5}}
                     r = asyncio.run(generate_rollouts.run_live_rollout(
                         task=task, sample_idx=0, base_url="http://127.0.0.1:9", model="m", api_key="", temperature=0.7,
                         top_p=0.95, max_tokens=64, sandbox_backend="bwrap", semaphore=asyncio.Semaphore(1),
                         hydrated_root=root))
                     self.assertEqual((r["v_exec"], r["verified"], r["sandbox"]), (want, True, "bwrap"), answer)
+                    final = r["messages"][-1]
+                    self.assertEqual(final["reasoning_content"], "count factors of 5")
+                    self.assertNotIn("<think>", final["content"])
+                    self.assertEqual((r["effort"], r["tools"]), (task["effort"], generate_rollouts.get_tool_schemas("plain")))
             finally:
                 generate_rollouts._chat_completion_sync = real
+
+
+_MODEL_DIR = Path(os.environ.get("EXTENSA_V05_MODEL_DIR", "/srv/models/qwen4-35b-a3b-nvfp4"))
+
+
+@unittest.skipUnless(importlib.util.find_spec("transformers") and (_MODEL_DIR / "tokenizer-compat").is_dir(),
+                     "needs transformers and a local model tokenizer-compat dir")
+class TestChatEncoding(unittest.TestCase):
+    def test_generation_mask_tools_effort_and_single_think(self) -> None:
+        import chat_encoding as ce
+
+        tok = ce.load_tokenizer(_MODEL_DIR)
+        tools = generate_rollouts.get_tool_schemas("pi")
+        msgs = generate_rollouts.build_messages("pi", "Fix the bug.", effort="high") + [
+            {"role": "assistant", "reasoning_content": "look first", "content": "",
+             "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json.dumps({"command": "ls"})}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "a.py\n"},
+            {"role": "assistant", "reasoning_content": "done", "content": "Fixed."},
+        ]
+        ids, labels = ce.encode_trajectory(tok, msgs, tools, "high")
+        labelled = tok.decode([t for t, l in zip(ids, labels) if l != -100])
+        self.assertIn("look first</think><tool_call>", labelled)
+        self.assertTrue(labelled.endswith("done</think>Fixed.<|im_end|>"))
+        self.assertNotIn("Fix the bug.", labelled)
+        self.assertNotIn("a.py", labelled)
+        full = tok.decode(ids)
+        self.assertEqual(full.count("<think>"), 2)
+        legacy = copy.deepcopy(msgs)
+        legacy[-1]["content"] = "<think>done</think>\nFixed."
+        self.assertEqual(ce.encode_trajectory(tok, legacy, tools, "high")[0], ids)
+        lens = ce.prompt_lengths(tok, msgs, tools, "high")
+        traj = {"task_id": "t", "messages": msgs, "tools": tools, "effort": "high",
+                "turn_usage": [{"prompt_tokens": n} for n in lens]}
+        self.assertEqual(ce.gate0_token_check(tok, [traj] * 4, 4), (4, []))
+        traj_bad = dict(traj, turn_usage=[{"prompt_tokens": lens[0] + 1}, {"prompt_tokens": lens[1]}])
+        self.assertEqual(len(ce.gate0_token_check(tok, [traj_bad] * 4, 4)[1]), 4)
 
 
 class TestAliceGeometrySoupAndSanitizer(unittest.TestCase):

@@ -71,27 +71,6 @@ TASKS: list[dict] = [
                 "  assert(!parse_hex(\"-f\", v));\n  assert(parse_bin(\"101\", v) && v == 5);\n  assert(!parse_bin(\"102\", v));\n}\n",
     },
     {
-        "slug": "matrix-const",
-        "change": "`Matrix` accessors cannot be used on const matrices. Add const overloads of `at(r, c)` returning "
-                  "`double` and mark `rows()`, `cols()` and `trace()` const. Then implement "
-                  "`Matrix transpose(const Matrix& m)` as a free function declared in lib.hpp.",
-        "hpp_before": "#pragma once\n#include <vector>\nclass Matrix {\n public:\n  Matrix(int r, int c) : r_(r), c_(c), d_(r * c, 0.0) {}\n"
-                      "  double& at(int r, int c);\n  int rows();\n  int cols();\n  double trace();\n private:\n  int r_, c_;\n  std::vector<double> d_;\n};\n",
-        "cpp_before": "#include \"lib.hpp\"\ndouble& Matrix::at(int r, int c) { return d_[r * c_ + c]; }\nint Matrix::rows() { return r_; }\nint Matrix::cols() { return c_; }\n"
-                      "double Matrix::trace() { double t = 0; for (int i = 0; i < r_ && i < c_; ++i) t += at(i, i); return t; }\n",
-        "hpp_after": "#pragma once\n#include <vector>\nclass Matrix {\n public:\n  Matrix(int r, int c) : r_(r), c_(c), d_(r * c, 0.0) {}\n"
-                     "  double& at(int r, int c);\n  double at(int r, int c) const;\n  int rows() const;\n  int cols() const;\n  double trace() const;\n private:\n  int r_, c_;\n  std::vector<double> d_;\n};\n"
-                     "Matrix transpose(const Matrix& m);\n",
-        "cpp_after": "#include \"lib.hpp\"\ndouble& Matrix::at(int r, int c) { return d_[r * c_ + c]; }\ndouble Matrix::at(int r, int c) const { return d_[r * c_ + c]; }\n"
-                     "int Matrix::rows() const { return r_; }\nint Matrix::cols() const { return c_; }\n"
-                     "double Matrix::trace() const { double t = 0; for (int i = 0; i < r_ && i < c_; ++i) t += at(i, i); return t; }\n"
-                     "Matrix transpose(const Matrix& m) { Matrix t(m.cols(), m.rows()); for (int i = 0; i < m.rows(); ++i) for (int j = 0; j < m.cols(); ++j) t.at(j, i) = m.at(i, j); return t; }\n",
-        "main_before": "#include \"lib.hpp\"\n#include <cstdio>\nint main() { Matrix m(2, 2); m.at(0, 0) = 1; m.at(1, 1) = 2; std::printf(\"%g\\n\", m.trace()); }\n",
-        "test": "#include \"lib.hpp\"\n#include <cassert>\nint main() {\n  Matrix m(2, 3); m.at(0, 2) = 5; m.at(1, 0) = 7;\n  const Matrix& cm = m;\n"
-                "  assert(cm.at(0, 2) == 5 && cm.rows() == 2 && cm.cols() == 3);\n  Matrix t = transpose(cm);\n"
-                "  assert(t.rows() == 3 && t.cols() == 2 && t.at(2, 0) == 5 && t.at(0, 1) == 7);\n  assert(cm.trace() == 0);\n}\n",
-    },
-    {
         "slug": "logger-level",
         "change": "Add log levels. Introduce `enum class Level { Debug, Info, Warn, Error };` in lib.hpp. "
                   "`Logger` gets a constructor `explicit Logger(Level min)`; `log` becomes `void log(Level lvl, const std::string& msg)` "
@@ -150,25 +129,6 @@ TASKS: list[dict] = [
                 "  auto p = split(\"a,,b\", ','); assert(p.size() == 3 && p[1].empty() && p[2] == \"b\");\n  assert(split(\"\", ',').size() == 1);\n}\n",
     },
     {
-        "slug": "bank-overdraft",
-        "change": "Accounts may now have an overdraft limit. Add a constructor parameter `long overdraft = 0` to "
-                  "`Account`; `withdraw` succeeds while the balance stays `>= -overdraft`. `transfer(from, to, amt)` "
-                  "must use the same rule and leave both balances unchanged on failure. Add `long overdraft() const`.",
-        "hpp_before": "#pragma once\nclass Account {\n public:\n  explicit Account(long balance) : bal_(balance) {}\n  bool withdraw(long amt);\n  void deposit(long amt) { bal_ += amt; }\n"
-                      "  long balance() const { return bal_; }\n private:\n  long bal_;\n};\nbool transfer(Account& from, Account& to, long amt);\n",
-        "cpp_before": "#include \"lib.hpp\"\nbool Account::withdraw(long amt) { if (amt <= 0 || bal_ < amt) return false; bal_ -= amt; return true; }\n"
-                      "bool transfer(Account& from, Account& to, long amt) { if (from.balance() < amt) return false; from.withdraw(amt); to.deposit(amt); return true; }\n",
-        "hpp_after": "#pragma once\nclass Account {\n public:\n  explicit Account(long balance, long overdraft = 0) : bal_(balance), od_(overdraft) {}\n  bool withdraw(long amt);\n"
-                     "  void deposit(long amt) { bal_ += amt; }\n  long balance() const { return bal_; }\n  long overdraft() const { return od_; }\n private:\n  long bal_;\n  long od_;\n};\n"
-                     "bool transfer(Account& from, Account& to, long amt);\n",
-        "cpp_after": "#include \"lib.hpp\"\nbool Account::withdraw(long amt) { if (amt <= 0 || bal_ - amt < -od_) return false; bal_ -= amt; return true; }\n"
-                     "bool transfer(Account& from, Account& to, long amt) { if (!from.withdraw(amt)) return false; to.deposit(amt); return true; }\n",
-        "main_before": "#include \"lib.hpp\"\n#include <cstdio>\nint main() { Account a(10); a.withdraw(3); std::printf(\"%ld\\n\", a.balance()); }\n",
-        "test": "#include \"lib.hpp\"\n#include <cassert>\nint main() {\n  Account a(10, 5), b(0);\n  assert(a.withdraw(14) && a.balance() == -4);\n  assert(!a.withdraw(2) && a.balance() == -4);\n"
-                "  assert(transfer(a, b, 1) && a.balance() == -5 && b.balance() == 1);\n  assert(!transfer(a, b, 1) && a.balance() == -5 && b.balance() == 1);\n"
-                "  assert(!transfer(b, a, 2) && b.balance() == 1);\n  assert(!a.withdraw(0) && a.overdraft() == 5);\n}\n",
-    },
-    {
         "slug": "inventory-map",
         "change": "Item lookups are linear. Change `Inventory` to store items in a "
                   "`std::unordered_map<std::string, int>` keyed by name, make `add` accumulate quantities for an "
@@ -208,6 +168,55 @@ TASKS: list[dict] = [
                 "  assert(std::fabs(to_celsius(r[0]) - 100) < 1e-9 && std::fabs(to_celsius(r[1])) < 1e-9);\n"
                 "  assert(std::fabs(average_c(r) - 50) < 1e-9 && std::fabs(max_c(r) - 100) < 1e-9);\n}\n",
     },
+    {
+        "slug": "color-alpha",
+        "change": "Colors need transparency. Add an `int a = 255` member to `Color`. `to_hex` prints `#rrggbb` when "
+                  "`a == 255` and `#rrggbbaa` otherwise (lowercase). `from_hex` must accept both `#rrggbb` and `#rrggbbaa` "
+                  "(either case); change it to `bool from_hex(const std::string& s, Color& out)` returning false on any "
+                  "malformed input instead of throwing.",
+        "hpp_before": "#pragma once\n#include <string>\nstruct Color { int r, g, b; };\nstd::string to_hex(const Color& c);\nColor from_hex(const std::string& s);\n",
+        "cpp_before": "#include \"lib.hpp\"\n#include <cstdio>\n#include <stdexcept>\n"
+                      "std::string to_hex(const Color& c) { char buf[8]; std::snprintf(buf, sizeof buf, \"#%02x%02x%02x\", c.r, c.g, c.b); return buf; }\n"
+                      "Color from_hex(const std::string& s) { if (s.size() != 7 || s[0] != '#') throw std::invalid_argument(s);\n"
+                      "  return Color{std::stoi(s.substr(1, 2), nullptr, 16), std::stoi(s.substr(3, 2), nullptr, 16), std::stoi(s.substr(5, 2), nullptr, 16)}; }\n",
+        "hpp_after": "#pragma once\n#include <string>\nstruct Color { int r, g, b; int a = 255; };\nstd::string to_hex(const Color& c);\nbool from_hex(const std::string& s, Color& out);\n",
+        "cpp_after": "#include \"lib.hpp\"\n#include <cctype>\n#include <cstdio>\n"
+                     "std::string to_hex(const Color& c) { char buf[10]; if (c.a == 255) std::snprintf(buf, sizeof buf, \"#%02x%02x%02x\", c.r, c.g, c.b);\n"
+                     "  else std::snprintf(buf, sizeof buf, \"#%02x%02x%02x%02x\", c.r, c.g, c.b, c.a); return buf; }\n"
+                     "static int hexv(char ch) { if (ch >= '0' && ch <= '9') return ch - '0'; ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));\n"
+                     "  return (ch >= 'a' && ch <= 'f') ? ch - 'a' + 10 : -1; }\n"
+                     "bool from_hex(const std::string& s, Color& out) { if ((s.size() != 7 && s.size() != 9) || s[0] != '#') return false;\n"
+                     "  int v[4] = {0, 0, 0, 255};\n  for (size_t i = 1, k = 0; i < s.size(); i += 2, ++k) { int h = hexv(s[i]), l = hexv(s[i + 1]); if (h < 0 || l < 0) return false; v[k] = h * 16 + l; }\n"
+                     "  out = Color{v[0], v[1], v[2], v[3]}; return true; }\n",
+        "main_before": "#include \"lib.hpp\"\n#include <cstdio>\nint main() { std::printf(\"%s\\n\", to_hex(from_hex(\"#102030\")).c_str()); }\n",
+        "test": "#include \"lib.hpp\"\n#include <cassert>\nint main() {\n  Color c{16, 32, 48};\n  assert(c.a == 255 && to_hex(c) == \"#102030\");\n"
+                "  c.a = 128; assert(to_hex(c) == \"#10203080\");\n  Color d{0, 0, 0};\n  assert(from_hex(\"#A0b0C0\", d) && d.r == 160 && d.g == 176 && d.b == 192 && d.a == 255);\n"
+                "  assert(from_hex(\"#01020304\", d) && d.a == 4);\n  assert(!from_hex(\"#12345\", d) && !from_hex(\"123456\", d) && !from_hex(\"#12345g\", d));\n}\n",
+    },
+    {
+        "slug": "point-template",
+        "change": "`Point` only supports `int`. Make it a class template `template <typename T> struct Point { T x, y; };` "
+                  "and turn `add`, `scale` and `dist2` into function templates defined in lib.hpp (`scale` takes a `T` factor, "
+                  "`dist2` returns `T`). lib.cpp keeps only `int manhattan(const Point<int>&, const Point<int>&)`.",
+        "hpp_before": "#pragma once\nstruct Point { int x, y; };\nPoint add(const Point& a, const Point& b);\nPoint scale(const Point& p, int k);\n"
+                      "int dist2(const Point& a, const Point& b);\nint manhattan(const Point& a, const Point& b);\n",
+        "cpp_before": "#include \"lib.hpp\"\n#include <cstdlib>\nPoint add(const Point& a, const Point& b) { return {a.x + b.x, a.y + b.y}; }\n"
+                      "Point scale(const Point& p, int k) { return {p.x * k, p.y * k}; }\n"
+                      "int dist2(const Point& a, const Point& b) { int dx = a.x - b.x, dy = a.y - b.y; return dx * dx + dy * dy; }\n"
+                      "int manhattan(const Point& a, const Point& b) { return std::abs(a.x - b.x) + std::abs(a.y - b.y); }\n",
+        "hpp_after": "#pragma once\ntemplate <typename T> struct Point { T x, y; };\n"
+                     "template <typename T> Point<T> add(const Point<T>& a, const Point<T>& b) { return {a.x + b.x, a.y + b.y}; }\n"
+                     "template <typename T> Point<T> scale(const Point<T>& p, T k) { return {p.x * k, p.y * k}; }\n"
+                     "template <typename T> T dist2(const Point<T>& a, const Point<T>& b) { T dx = a.x - b.x, dy = a.y - b.y; return dx * dx + dy * dy; }\n"
+                     "int manhattan(const Point<int>& a, const Point<int>& b);\n",
+        "cpp_after": "#include \"lib.hpp\"\n#include <cstdlib>\nint manhattan(const Point<int>& a, const Point<int>& b) { return std::abs(a.x - b.x) + std::abs(a.y - b.y); }\n",
+        "main_before": "#include \"lib.hpp\"\n#include <cstdio>\nint main() { Point a{1, 2}, b{4, 6}; std::printf(\"%d\\n\", dist2(a, b)); }\n",
+        "test": "#include \"lib.hpp\"\n#include <cassert>\n#include <type_traits>\nint main() {\n  Point<double> a{0.5, 1.5}, b{1.0, 1.0};\n"
+                "  auto s = add(a, b); static_assert(std::is_same_v<decltype(s), Point<double>>); assert(s.x == 1.5 && s.y == 2.5);\n"
+                "  assert(scale(a, 2.0).y == 3.0 && dist2(a, b) == 0.5);\n  Point<long> p{3000000000L, 0}, q{0, 0};\n"
+                "  static_assert(std::is_same_v<decltype(dist2(p, q)), long>); assert(dist2(p, q) == 9000000000000000000L);\n"
+                "  assert(manhattan(Point<int>{1, 2}, Point<int>{4, -2}) == 7);\n}\n",
+    },
 ]
 
 
@@ -218,8 +227,11 @@ def build(task: dict) -> dict:
     main_after = "#include \"lib.hpp\"\nint main() { return 0; }\n"
     return {
         "workspace": {"SPEC.md": spec, "lib.hpp": task["hpp_before"], "lib.cpp": task["cpp_before"], "main.cpp": task["main_before"]},
-        "hidden": {"test_hidden.cpp": task["test"]},
+        # The marker is printed by the test itself after its last assert.
+        "hidden": {"test_hidden.cpp": "#include <cstdio>\n" + task["test"].rstrip()[:-1] + "  std::puts(\"HIDDEN OK\");\n}\n"},
         "reference": {"lib.hpp": task["hpp_after"], "lib.cpp": task["cpp_after"], "main.cpp": main_after},
-        "verify": "cd /workspace && T=$(mktemp -d) && g++ -std=c++17 -I. \"$VDIR/test_hidden.cpp\" lib.cpp -o \"$T/t\" "
-                  "&& timeout 10 \"$T/t\" && g++ -std=c++17 main.cpp lib.cpp -o \"$T/app\"",
+        # Grade in a fresh directory holding only lib.hpp, lib.cpp and main.cpp.
+        "verify": "F=$(mktemp -d) && cp /workspace/lib.hpp /workspace/lib.cpp /workspace/main.cpp \"$F/\" && cd \"$F\" && "
+                  "g++ -std=c++17 -I. \"$VDIR/test_hidden.cpp\" lib.cpp -o t && timeout 10 ./t && g++ -std=c++17 main.cpp lib.cpp -o app "
+                  "",
     }

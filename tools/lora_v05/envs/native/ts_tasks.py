@@ -59,15 +59,6 @@ TASKS: list[dict] = [
                   "eq(deepEqual({ a: undefined }, { b: undefined }), false);\neq(deepEqual([1], { 0: 1 }), false);\neq(deepEqual(null, {}), false);\n",
     },
     {
-        "slug": "slugify",
-        "mod": "slug",
-        "symptom": "`slugify('Hello  World!')` returns `hello--world-`; runs of separators should collapse and ends be trimmed.",
-        "buggy": "export function slugify(s: string): string {\n  return s.toLowerCase().replace(/[^a-z0-9]/g, '-');\n}\n",
-        "fixed": "export function slugify(s: string): string {\n  return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');\n}\n",
-        "smoke": "import { slugify } from '../src/slug';\neq(slugify('Hello  World!'), 'hello-world');\n",
-        "hidden": "import { slugify } from '../src/slug';\neq(slugify('  --A_b c--'), 'a-b-c');\neq(slugify(''), '');\neq(slugify('v1.2.3'), 'v1-2-3');\n",
-    },
-    {
         "slug": "range",
         "mod": "range",
         "symptom": "`range(5, 0, -2)` returns an empty array; negative steps must count down (exclusive end).",
@@ -125,6 +116,19 @@ TASKS: list[dict] = [
         "hidden": "import { memoize } from '../src/memo';\nlet n = 0; const g = memoize((s: string) => { n++; return s.length ? s : ''; });\n"
                   "eq(g(''), ''); eq(g(''), ''); eq(g('a'), 'a'); eq(g('a'), 'a'); eq(n, 2);\n",
     },
+    {
+        "slug": "csv-line",
+        "mod": "csv",
+        "symptom": "`parseLine('a,\"b,c\",d')` returns 4 fields; commas inside double quotes must not split, and `\"\"` inside quotes is a literal quote.",
+        "buggy": "export function parseLine(line: string): string[] {\n  return line.split(',').map(f => f.replace(/^\"|\"$/g, ''));\n}\n",
+        "fixed": "export function parseLine(line: string): string[] {\n  const out: string[] = [];\n  let cur = '', q = false;\n"
+                 "  for (let i = 0; i < line.length; i++) {\n    const ch = line[i];\n    if (q) {\n      if (ch === '\"' && line[i + 1] === '\"') { cur += '\"'; i++; }\n"
+                 "      else if (ch === '\"') q = false;\n      else cur += ch;\n    } else if (ch === '\"') q = true;\n    else if (ch === ',') { out.push(cur); cur = ''; }\n"
+                 "    else cur += ch;\n  }\n  out.push(cur);\n  return out;\n}\n",
+        "smoke": "import { parseLine } from '../src/csv';\neqj(parseLine('a,\"b,c\",d'), ['a', 'b,c', 'd']);\n",
+        "hidden": "import { parseLine } from '../src/csv';\neqj(parseLine(''), ['']);\neqj(parseLine('x,,y'), ['x', '', 'y']);\n"
+                  "eqj(parseLine('\"say \"\"hi\"\"\",2'), ['say \"hi\"', '2']);\neqj(parseLine('\"a,b\"'), ['a,b']);\n",
+    },
 ]
 
 _ASSERT = ("export function eq(a: unknown, b: unknown): void {\n  if (a !== b) { console.error(`expected ${String(b)}, got ${String(a)}`); process.exit(1); }\n}\n"
@@ -134,8 +138,8 @@ _DECL = "declare const process: { exit(code: number): never; argv: string[] };\n
 _TSC = "tsc --strict --target es2022 --module commonjs --lib es2022 --skipLibCheck"
 
 
-def _test(body: str) -> str:
-    return "import { eq, eqj } from './assert';\n" + body + "console.log('OK');\n"
+def _test(body: str, marker: str = "OK") -> str:
+    return "import { eq, eqj } from './assert';\n" + body + f"console.log('{marker}');\n"
 
 
 def build(task: dict) -> dict:
@@ -146,7 +150,7 @@ def build(task: dict) -> dict:
           "test/assert.ts": _ASSERT, "test/smoke.ts": _test(task["smoke"])}
     return {
         "workspace": ws,
-        "hidden": {"hidden.ts": _test(task["hidden"]), "assert.ts": _ASSERT, "env.d.ts": _DECL},
+        "hidden": {"hidden.ts": _test(task["hidden"], "HIDDEN OK"), "assert.ts": _ASSERT, "env.d.ts": _DECL},
         "reference": {f"src/{task['mod']}.ts": task["fixed"]},
         # Hidden tests and helpers come only from the verifier dir; the agent's test/ is ignored.
         "verify": f"cd /workspace && T=$(mktemp -d) && mkdir -p \"$T/test\" \"$T/src\" && "

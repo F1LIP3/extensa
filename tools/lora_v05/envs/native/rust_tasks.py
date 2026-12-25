@@ -123,24 +123,6 @@ TASKS: list[dict] = [
                   "assert_eq!(lower_bound(&[2, 2, 2], 2), 0);\nassert_eq!(lower_bound(&[1, 3, 5], 0), 0);\nassert_eq!(lower_bound(&[1, 3, 5], 4), 2);",
     },
     {
-        "slug": "word-wrap",
-        "fn": "wrap",
-        "report": "`wrap(\"aa bb cc\", 5)` returns `[\"aa\", \"bb\", \"cc\"]` but `\"aa bb\"` fits in 5 columns.",
-        "buggy": "/// Greedy word wrap: pack words into lines of at most `width` chars (a longer word gets its own line).\n"
-                 "pub fn wrap(text: &str, width: usize) -> Vec<String> {\n    let mut lines: Vec<String> = Vec::new();\n    let mut cur = String::new();\n"
-                 "    for w in text.split_whitespace() {\n        if !cur.is_empty() && cur.len() + 1 + w.len() >= width {\n"
-                 "            lines.push(std::mem::take(&mut cur));\n        }\n        if !cur.is_empty() {\n            cur.push(' ');\n        }\n"
-                 "        cur.push_str(w);\n    }\n    if !cur.is_empty() {\n        lines.push(cur);\n    }\n    lines\n}\n",
-        "fixed": "/// Greedy word wrap: pack words into lines of at most `width` chars (a longer word gets its own line).\n"
-                 "pub fn wrap(text: &str, width: usize) -> Vec<String> {\n    let mut lines: Vec<String> = Vec::new();\n    let mut cur = String::new();\n"
-                 "    for w in text.split_whitespace() {\n        if !cur.is_empty() && cur.len() + 1 + w.len() > width {\n"
-                 "            lines.push(std::mem::take(&mut cur));\n        }\n        if !cur.is_empty() {\n            cur.push(' ');\n        }\n"
-                 "        cur.push_str(w);\n    }\n    if !cur.is_empty() {\n        lines.push(cur);\n    }\n    lines\n}\n",
-        "smoke": "assert_eq!(wrap(\"a b\", 10), vec![\"a b\".to_string()]);",
-        "hidden": "assert_eq!(wrap(\"aa bb cc\", 5), vec![\"aa bb\", \"cc\"]);\nassert!(wrap(\"\", 4).is_empty());\n"
-                  "assert_eq!(wrap(\"longword x\", 3), vec![\"longword\", \"x\"]);\nassert_eq!(wrap(\"a b c d\", 3), vec![\"a b\", \"c d\"]);",
-    },
-    {
         "slug": "moving-average",
         "fn": "moving_average",
         "report": "`moving_average(&[1.0, 2.0, 3.0, 4.0], 2)` returns 2 values; it should return 3 (one per full window).",
@@ -228,20 +210,6 @@ TASKS: list[dict] = [
                   "assert_eq!(rotate_left(&[1, 2], 2), vec![1, 2]);",
     },
     {
-        "slug": "median",
-        "fn": "median",
-        "report": "`median(&[4.0, 1.0, 3.0, 2.0])` returns 3.0; for even lengths the median is the mean of the middle two of the sorted values (2.5).",
-        "buggy": "/// Median of the values (None for an empty slice). Input order is arbitrary.\n"
-                 "pub fn median(xs: &[f64]) -> Option<f64> {\n    if xs.is_empty() {\n        return None;\n    }\n    let mut v = xs.to_vec();\n"
-                 "    v.sort_by(|a, b| a.partial_cmp(b).unwrap());\n    Some(v[v.len() / 2])\n}\n",
-        "fixed": "/// Median of the values (None for an empty slice). Input order is arbitrary.\n"
-                 "pub fn median(xs: &[f64]) -> Option<f64> {\n    if xs.is_empty() {\n        return None;\n    }\n    let mut v = xs.to_vec();\n"
-                 "    v.sort_by(|a, b| a.partial_cmp(b).unwrap());\n    let m = v.len() / 2;\n"
-                 "    Some(if v.len() % 2 == 0 { (v[m - 1] + v[m]) / 2.0 } else { v[m] })\n}\n",
-        "smoke": "assert_eq!(median(&[3.0, 1.0, 2.0]), Some(2.0));",
-        "hidden": "assert_eq!(median(&[4.0, 1.0, 3.0, 2.0]), Some(2.5));\nassert_eq!(median(&[]), None);\nassert_eq!(median(&[7.0]), Some(7.0));",
-    },
-    {
         "slug": "checked-mean",
         "fn": "mean_i32",
         "report": "`mean_i32(&[i32::MAX, i32::MAX])` overflows (panics in debug builds); accumulate in i64.",
@@ -254,6 +222,33 @@ TASKS: list[dict] = [
         "smoke": "assert_eq!(mean_i32(&[1, 2, 3]), Some(2));",
         "hidden": "assert_eq!(mean_i32(&[i32::MAX, i32::MAX]), Some(i32::MAX));\nassert_eq!(mean_i32(&[i32::MIN, i32::MIN]), Some(i32::MIN));\n"
                   "assert_eq!(mean_i32(&[]), None);\nassert_eq!(mean_i32(&[-3, 2]), Some(0));",
+    },
+    {
+        "slug": "leap-year",
+        "fn": "days_in_month",
+        "report": "`days_in_month(1900, 2)` returns 29 and `days_in_month(2000, 2)` returns 28; Gregorian leap years are divisible by 4, except centuries, except multiples of 400.",
+        "buggy": "/// Days in `month` (1-12) of `year` (Gregorian). Returns 0 for an invalid month.\n"
+                 "pub fn days_in_month(year: i32, month: u32) -> u32 {\n    let leap = year % 4 == 0 && year % 100 != 0;\n    match month {\n"
+                 "        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,\n        4 | 6 | 9 | 11 => 30,\n        2 => if leap { 29 } else { 28 },\n        _ => 0,\n    }\n}\n",
+        "fixed": "/// Days in `month` (1-12) of `year` (Gregorian). Returns 0 for an invalid month.\n"
+                 "pub fn days_in_month(year: i32, month: u32) -> u32 {\n    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;\n    match month {\n"
+                 "        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,\n        4 | 6 | 9 | 11 => 30,\n        2 => if leap { 29 } else { 28 },\n        _ => 0,\n    }\n}\n",
+        "smoke": "assert_eq!(days_in_month(2023, 4), 30);",
+        "hidden": "assert_eq!(days_in_month(2000, 2), 29);\nassert_eq!(days_in_month(1900, 2), 28);\nassert_eq!(days_in_month(2024, 2), 29);\n"
+                  "assert_eq!(days_in_month(2023, 2), 28);\nassert_eq!(days_in_month(2023, 13), 0);\nassert_eq!(days_in_month(-400, 2), 29);",
+    },
+    {
+        "slug": "interleave",
+        "fn": "interleave",
+        "report": "`interleave(&[1, 2, 3], &[9])` returns `[1, 9]`; once the shorter slice runs out the rest of the longer one must be appended (`[1, 9, 2, 3]`).",
+        "buggy": "/// Alternate elements of `a` and `b`, starting with `a`.\npub fn interleave(a: &[i32], b: &[i32]) -> Vec<i32> {\n"
+                 "    let mut out = Vec::with_capacity(a.len() + b.len());\n    for (x, y) in a.iter().zip(b.iter()) {\n        out.push(*x);\n        out.push(*y);\n    }\n    out\n}\n",
+        "fixed": "/// Alternate elements of `a` and `b`, starting with `a`.\npub fn interleave(a: &[i32], b: &[i32]) -> Vec<i32> {\n"
+                 "    let mut out = Vec::with_capacity(a.len() + b.len());\n    let n = a.len().min(b.len());\n    for i in 0..n {\n        out.push(a[i]);\n        out.push(b[i]);\n    }\n"
+                 "    out.extend_from_slice(&a[n..]);\n    out.extend_from_slice(&b[n..]);\n    out\n}\n",
+        "smoke": "assert_eq!(interleave(&[1, 2], &[7, 8]), vec![1, 7, 2, 8]);",
+        "hidden": "assert_eq!(interleave(&[1, 2, 3], &[9]), vec![1, 9, 2, 3]);\nassert_eq!(interleave(&[], &[4, 5]), vec![4, 5]);\n"
+                  "assert!(interleave(&[], &[]).is_empty());\nassert_eq!(interleave(&[1], &[2, 3, 4]), vec![1, 2, 3, 4]);",
     },
 ]
 
@@ -268,12 +263,13 @@ def build(task: dict) -> dict:
     spec = (f"# Bug report\n\n{task['report']}\n\nThe bug is in `pub fn {task['fn']}` in `src/lib.rs` (around line {start}). "
             "The file is long: read only the range you need and make a minimal fix; do not rewrite other functions.\n\n"
             "Smoke check: `rustc --edition 2021 --test src/lib.rs -o /tmp/t && /tmp/t`. Hidden tests cover the reported case.\n")
-    hidden = ("#![allow(dead_code)]\n#[path = \"/workspace/src/lib.rs\"]\nmod lib;\nuse lib::*;\n\n#[test]\nfn hidden() {\n    "
-              + task["hidden"].replace("\n", "\n    ") + "\n}\n")
+    hidden = ("#![allow(dead_code)]\n#[path = \"lib.rs\"]\nmod lib;\nuse lib::*;\n\n#[test]\nfn hidden() {\n    "
+              + task["hidden"].replace("\n", "\n    ") + "\n    println!(\"\\nHIDDEN OK\");\n}\n")
     return {
         "workspace": {"SPEC.md": spec, "src/lib.rs": lib_before},
         "hidden": {"hidden.rs": hidden},
         "reference": {"src/lib.rs": _lib(task, "fixed")},
-        "verify": "cd /workspace && T=$(mktemp -d) && rustc --edition 2021 --test \"$VDIR/hidden.rs\" -o \"$T/h\" 2>&1 | tail -20 "
-                  "&& timeout 10 \"$T/h\" -q && rustc --edition 2021 --test src/lib.rs -o \"$T/s\" && timeout 10 \"$T/s\" -q",
+        # Grade in a fresh directory: only src/lib.rs is copied next to the hidden test.
+        "verify": "F=$(mktemp -d) && cp /workspace/src/lib.rs \"$F/lib.rs\" && cp \"$VDIR/hidden.rs\" \"$F/\" && cd \"$F\" && "
+                  "rustc --edition 2021 --test hidden.rs -o h && timeout 10 ./h --exact hidden --nocapture --test-threads 1",
     }
