@@ -957,7 +957,8 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev,
                                  int32_t rope_delta = 0,
                                  const int32_t* mrope_pos_3d_all_dev = nullptr,
                                  TreeSpecDesc tree = {},
-                                 const int32_t* base_pos_dev = nullptr);
+                                 const int32_t* base_pos_dev = nullptr,
+                                 const int32_t* rope_delta_dev = nullptr);
 
 // Wave 5B F5 (w5a-gdn-qsa-fusions): heterogeneous (n_prep_heads x (batch+1)) fusion of
 // qsa_prep_qkv_rope_i8_window + qsa_indexer_append_k_window in ONE PDL-v2 launch (the final grid
@@ -978,7 +979,7 @@ bool qsa_prep_qkv_rope_and_indexer_append_i8_window(
     float* idx_tail_3x128_dev = nullptr, float* idx_pooled_k_dev = nullptr, uint32_t idx_dim = 0,
     uint8_t* snap_base_dev = nullptr,
     uint64_t snap_stride_bytes = 0, uint64_t idx_tail_small_off_bytes = 0, float* save_k_raw_dev = nullptr,
-    uint64_t path_packed = 0ull);
+    uint64_t path_packed = 0ull, const int32_t* rope_delta_dev = nullptr);
 
 // Phase 8A: Prefill QSA prep reading compact BF16 q_full [batch, h_q, 2, head_dim], emitting pre-quantized
 // FP8-E4M3 Q [batch, h_q, head_dim] + per-head FP32 scales [batch, h_q] and writing INT4/INT8 K/V cache!
@@ -1034,7 +1035,8 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev,
                                  const int32_t* mrope_pos_3d_all_dev = nullptr,
                                  TreeSpecDesc tree = {},
                                  uint64_t path_packed = 0ull,
-                                 const int32_t* base_pos_dev = nullptr);
+                                 const int32_t* base_pos_dev = nullptr,
+                                 const int32_t* rope_delta_dev = nullptr);
 
 // Compact winning Branch B or arbitrary tree path (`path_packed`) INT8/INT4 K/V + scales in-place (dst <= src always!).
 bool qsa_compact_branch_b_kv(int8_t* k_cache_i8_dev,
@@ -1079,7 +1081,8 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                bool compact_blocks = false,
                                void* par_radix_scratch_dev = nullptr,
                                TreeSpecDesc tree = {},
-                               const int32_t* base_pos_dev = nullptr);
+                               const int32_t* base_pos_dev = nullptr,
+                               const int32_t* rope_delta_dev = nullptr);
 
 // Phase 8A: Split FP8-TC 16x64 batched indexer scorer & fast warp-aggregated radix top-k for prefill subprofiling
 // and compact block-base output (budget >> 2 int32s/token instead of expanded budget cell indices).

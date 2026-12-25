@@ -38,8 +38,10 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
                                                    const int32_t* __restrict__ mrope_pos_3d_all,
                                                    TreeSpecDesc tree,
                                                    uint64_t path_packed,
-                                                   const int32_t* __restrict__ base_pos_dev = nullptr) {
+                                                   const int32_t* __restrict__ base_pos_dev = nullptr,
+                                                   const int32_t* __restrict__ rope_delta_dev = nullptr) {
     if (base_pos_dev != nullptr) base_pos = *base_pos_dev;
+    if (rope_delta_dev != nullptr) rope_delta = *rope_delta_dev;
     const uint32_t d = threadIdx.x;
     // pdl_wait BEFORE the early return (steer/Opus review round 2): a PDL-launched kernel that exits without
     // synchronizing lets a downstream pdl_wait observe this kernel's completion while the predecessor is
@@ -680,8 +682,10 @@ qsa_indexer_score_fp8tc_window_kernel(const float* __restrict__ idx_qk_batch,
                                       int32_t rope_delta,
                                       const int32_t* __restrict__ mrope_pos_3d_all,
                                       TreeSpecDesc tree,
-                                      const int32_t* __restrict__ base_pos_dev = nullptr) {
+                                      const int32_t* __restrict__ base_pos_dev = nullptr,
+                                      const int32_t* __restrict__ rope_delta_dev = nullptr) {
     if (base_pos_dev != nullptr) orig_base_pos = *base_pos_dev;
+    if (rope_delta_dev != nullptr) rope_delta = *rope_delta_dev;
     constexpr uint32_t kStages = UseCpAsync ? 2u : 1u;
     struct IdxFp8TcSmem {
         alignas(16) uint8_t s_q[8][4][128];         // 4,096 B
@@ -2843,20 +2847,21 @@ static bool launch_idx_score_fp8tc_window(bool use_pdl,
                                           int32_t rope_delta,
                                           const int32_t* mrope_pos_3d_all_dev,
                                           TreeSpecDesc tree,
-                                          const int32_t* base_pos_dev) {
+                                          const int32_t* base_pos_dev,
+                                          const int32_t* rope_delta_dev = nullptr) {
     auto dispatch = [&](auto fn) -> bool {
         if (use_pdl) {
             return pdl_launch(name, err, fn, grid, dim3(256u), 0, cs,
                               idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev,
                               block_scores_batch_dev, scores_stride, orig_base_pos, step_off, batch, budget,
                               idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
-                              rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev);
+                              rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev, rope_delta_dev);
         }
         fn<<<grid, 256u, 0, cs>>>(
             idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev,
             block_scores_batch_dev, scores_stride, orig_base_pos, step_off, batch, budget,
             idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
-            rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev);
+            rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev, rope_delta_dev);
         return check_launch(name, err);
     };
     if (qmma_sf) {
@@ -2875,12 +2880,14 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev, uint32_t idx_qk_stride
                                  void* stream, std::string& err, QsaKvView kv,
                                  uint32_t branch_split, float* save_k_raw_dev,
                                  int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev,
-                                 TreeSpecDesc tree, uint64_t path_packed, const int32_t* base_pos_dev) {
+                                 TreeSpecDesc tree, uint64_t path_packed, const int32_t* base_pos_dev,
+                                 const int32_t* rope_delta_dev) {
     if (batch == 0) return true;
     EXTENSA_ASSERT(!kv.idx_fp8 || (idx_dim == 128u && kv.pages != nullptr));
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     auto cs = static_cast<cudaStream_t>(stream);
-    if (base_pos_dev == nullptr && batch >= 16u && snap_base_dev == nullptr && save_k_raw_dev == nullptr && branch_split == 0u &&
+    if (base_pos_dev == nullptr && rope_delta_dev == nullptr && batch >= 16u && snap_base_dev == nullptr &&
+        save_k_raw_dev == nullptr && branch_split == 0u &&
         !tree.has_branch() && path_packed == 0ull && base_pos >= 0 && idx_dim == 128u) {
         return launch_indexer_append_k_prefill(
             idx_qk_dev, idx_qk_stride, idx_k_off, idx_k_ln_dev, idx_tail_3x128_dev, idx_pooled_k_dev,
@@ -2891,7 +2898,7 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev, uint32_t idx_qk_stride
                       idx_qk_dev, idx_qk_stride, idx_k_off, idx_k_ln_dev, idx_tail_3x128_dev, idx_pooled_k_dev,
                       base_pos, batch, idx_dim, n_rot, eps, theta_scale,
                       snap_base_dev, snap_stride_bytes, idx_tail_small_off_bytes, kv, branch_split, save_k_raw_dev,
-                      rope_delta, mrope_pos_3d_all_dev, tree, path_packed, base_pos_dev);
+                      rope_delta, mrope_pos_3d_all_dev, tree, path_packed, base_pos_dev, rope_delta_dev);
 }
 
 bool qsa_indexer_score_fp8_prefill(const float* idx_qk_batch_dev,
@@ -3080,7 +3087,8 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                bool compact_blocks,
                                void* par_radix_scratch_dev,
                                TreeSpecDesc tree,
-                               const int32_t* base_pos_dev) {
+                               const int32_t* base_pos_dev,
+                               const int32_t* rope_delta_dev) {
     if (batch == 0) return true;
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     auto cs = static_cast<cudaStream_t>(stream);
@@ -3089,13 +3097,13 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
         const bool qmma_sf = use_qsa_qmma_sf();
         const uint32_t idx_target_splits = ops::large_blackwell_decode() ? 168u : 52u;
         if (base_pos_dev != nullptr && batch <= 8u) {
-            // Replay uses the device position for both scoring and per-node compaction.
+            // Replay uses the device position & rope_delta for both scoring and per-node compaction.
             if (!launch_idx_score_fp8tc_window(true, "qsa_indexer_score_fp8tc_window",
                                                dim3(idx_target_splits), cs, err, qmma_sf, true,
                                                idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev,
                                                block_scores_batch_dev, scores_stride, base_pos, 0u, batch, budget,
                                                idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
-                                               rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev)) {
+                                               rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev, rope_delta_dev)) {
                 return false;
             }
             return pdl_launch("qsa_indexer_radix_compact_window", err, qsa_indexer_radix_compact_window_kernel,

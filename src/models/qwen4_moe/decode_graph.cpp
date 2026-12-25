@@ -11,34 +11,69 @@ namespace extensa::models::qwen4_moe {
 
 namespace {
 std::atomic<int> g_decode_graph_override{-1};
+std::atomic<int> g_full_cuda_graph_override{-1};
 
 int decode_graph_env_mode() {
     const char* env = std::getenv("EXTENSA_DECODE_GRAPH");
     return env && env[0] != '\0' ? int(std::atoi(env) != 0) : -1;
 }
 
-bool resolve_graph_mode(int env_mode, bool all_vram) {
+int full_cuda_graph_env_mode() {
+    const char* env = std::getenv("EXTENSA_FULL_CUDA_GRAPH");
+    return env && env[0] != '\0' ? int(std::atoi(env) != 0) : -1;
+}
+
+bool resolve_full_mode(int env_mode, int full_env_mode, bool all_vram) {
+    // Explicit decode_graph=0 acts as master kill-switch for all decode graphs.
+    const int ov = g_decode_graph_override.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    if (ov < 0 && env_mode == 0) return false;
+    const int fov = g_full_cuda_graph_override.load(std::memory_order_relaxed);
+    if (fov >= 0) return fov != 0;
+    if (full_env_mode >= 0) return full_env_mode != 0;
+    // Default ON when safe (all_vram on sm_75+; or if decode_graph was explicitly forced on).
+    return ov > 0 || env_mode > 0 || all_vram;
+}
+
+bool resolve_graph_mode(int env_mode, int full_env_mode, bool all_vram) {
     const int ov = g_decode_graph_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    return env_mode >= 0 ? env_mode != 0 : all_vram;
+    if (env_mode >= 0) return env_mode != 0;
+    const int fov = g_full_cuda_graph_override.load(std::memory_order_relaxed);
+    if (fov > 0) return true;
+    if (fov < 0 && full_env_mode > 0) return true;
+    return all_vram;
 }
 }  // namespace
 
 bool decode_graph_enabled(bool all_vram) {
-    return resolve_graph_mode(decode_graph_env_mode(), all_vram);
+    return resolve_graph_mode(decode_graph_env_mode(), full_cuda_graph_env_mode(), all_vram);
+}
+
+bool full_cuda_graph_enabled(bool all_vram) {
+    return resolve_full_mode(decode_graph_env_mode(), full_cuda_graph_env_mode(), all_vram);
 }
 
 bool DecodeGraphManager::enabled(bool all_vram) const {
-    return resolve_graph_mode(env_mode_, all_vram);
+    return resolve_graph_mode(env_mode_, full_env_mode_, all_vram);
+}
+
+bool DecodeGraphManager::full_enabled(bool all_vram) const {
+    return resolve_full_mode(env_mode_, full_env_mode_, all_vram);
 }
 
 void decode_graph_set_override(int mode) {
     g_decode_graph_override.store(mode, std::memory_order_relaxed);
 }
 
+void full_cuda_graph_set_override(int mode) {
+    g_full_cuda_graph_override.store(mode, std::memory_order_relaxed);
+}
+
 bool DecodeGraphManager::init(std::string& err) {
     release();
     env_mode_ = decode_graph_env_mode();
+    full_env_mode_ = full_cuda_graph_env_mode();
     if (!params_vram_.init(256ull, err)) {
         return false;
     }
@@ -317,7 +352,7 @@ bool DecodeGraphManager::run_or_capture_layer_pre_moe(const DecodeGraphKey& key,
     if (bucket == nullptr) return false;
     LayerSlot& slot = bucket->layers[layer_idx];
 
-    const bool use_cond = use_conditionals_;
+    const bool use_cond = use_conditionals_ && !cbs.prefer_flat_linear;
     void*& target_exec = (!use_cond && cbs.is_qsa && is_sparse_now) ? slot.sparse_exec : slot.unified_exec;
 
     if (target_exec == nullptr) {
@@ -363,14 +398,22 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
     EXTENSA_ASSERT(cbs.record_pre_qsa && cbs.record_qsa_body && cbs.record_post_qsa);
     // Legacy dense-only keys never contain the sparse QSA body; callers must route their sparse rounds eager.
     EXTENSA_ASSERT(!(key.dense_only && is_sparse_now));
-    // The B=1 lm_head tail is part of the bucket key, so a cached graph always matches its tail callback.
-    const bool with_tail = (layer_end == kNumLayers && key.b1_lmhead_mode != 0u);
+    // Full-step prologue (embed->HC + L0 norm) and lm_head tails are part of the bucket key so cached graphs
+    // always match their callbacks.
+    const bool with_prologue = (layer_begin == 0u && key.full_step_prologue);
+    EXTENSA_ASSERT(!with_prologue || static_cast<bool>(cbs.record_prologue));
+    const bool with_b1_tail = (layer_end == kNumLayers && key.b1_lmhead_mode != 0u);
+    const bool with_verify_tail = (layer_end == kNumLayers && key.verify_lmhead_mode != 0u);
+    const bool with_tail = with_b1_tail || with_verify_tail;
     EXTENSA_ASSERT(key.b1_lmhead_mode <= 2u && (key.b1_lmhead_mode == 0u || !key.verify_mode));
+    EXTENSA_ASSERT(key.verify_lmhead_mode <= 3u && (key.verify_lmhead_mode == 0u || key.verify_mode));
+    EXTENSA_ASSERT(!(with_b1_tail && with_verify_tail));
     EXTENSA_ASSERT(!with_tail || static_cast<bool>(cbs.record_tail));
 
     // Execute the same callbacks without capture. Never repeat an earlier segment.
     auto enqueue_segment = [&]() {
         bool ok = true;
+        if (with_prologue) ok = cbs.record_prologue(err);
         for (uint32_t l = layer_begin; l < layer_end && ok; ++l) {
             const bool qsa = cbs.is_qsa_layer ? cbs.is_qsa_layer(l) : false;
             ok = cbs.record_pre_qsa(l, err);
@@ -412,6 +455,10 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
                 return true;
             };
 
+            if (with_prologue && !cap(graph, [&](std::string& e) { return cbs.record_prologue(e); })) {
+                cleanup();
+                return false;
+            }
             for (uint32_t l = layer_begin; l < layer_end; ++l) {
                 const bool qsa = cbs.is_qsa_layer ? cbs.is_qsa_layer(l) : false;
                 if (!cap(graph, [&](std::string& e) { return cbs.record_pre_qsa(l, e); })) {

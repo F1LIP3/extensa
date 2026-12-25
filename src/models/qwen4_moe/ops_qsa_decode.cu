@@ -260,8 +260,10 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
                                                    int32_t rope_delta,
                                                    const int32_t* __restrict__ mrope_pos_3d_all,
                                                    TreeSpecDesc tree,
-                                                   const int32_t* __restrict__ base_pos_dev = nullptr) {
+                                                   const int32_t* __restrict__ base_pos_dev = nullptr,
+                                                   const int32_t* __restrict__ rope_delta_dev = nullptr) {
     if (base_pos_dev != nullptr) base_pos = *base_pos_dev;
+    if (rope_delta_dev != nullptr) rope_delta = *rope_delta_dev;
     const uint32_t bid = blockIdx.x;
     const uint32_t t = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -292,8 +294,10 @@ __global__ void qsa_prep_qkv_rope_and_indexer_append_i8_window_kernel(
     const float* __restrict__ idx_qk, uint32_t idx_qk_stride, uint32_t idx_k_off,
     const float* __restrict__ idx_k_ln, float* __restrict__ idx_tail, float* __restrict__ idx_pooled_k,
     uint32_t idx_dim, uint8_t* __restrict__ snap_base, uint64_t snap_stride_bytes,
-    uint64_t idx_tail_small_off_bytes, float* __restrict__ save_k_raw, uint64_t path_packed) {
+    uint64_t idx_tail_small_off_bytes, float* __restrict__ save_k_raw, uint64_t path_packed,
+    const int32_t* __restrict__ rope_delta_dev = nullptr) {
     if (base_pos_dev != nullptr) base_pos = *base_pos_dev;
+    if (rope_delta_dev != nullptr) rope_delta = *rope_delta_dev;
     // 2D grid (n_prep_heads, batch+1): blockIdx.x = prep head, blockIdx.y = token row; the final row
     // (blockIdx.y == batch) runs the MQA indexer append in its head-0 block only. This replaces the old
     // 1D head=bid%n / b=bid/n split (head varies fastest) with a division-free mapping. Every block runs
@@ -2971,7 +2975,8 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev, const float* k_in_dev,
                                  uint32_t head_dim, uint32_t n_rot, float eps, double rope_theta,
                                  void* stream, std::string& err, QsaKvView kv, uint32_t branch_split,
                                  int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev,
-                                 TreeSpecDesc tree, const int32_t* base_pos_dev) {
+                                 TreeSpecDesc tree, const int32_t* base_pos_dev,
+                                 const int32_t* rope_delta_dev) {
     if (batch == 0) return true;
     EXTENSA_ASSERT(!kv.q4_kv || head_dim == 256u);
     EXTENSA_ASSERT(!kv.q4_kv || kv.pages == nullptr || kv.idx_fp8);
@@ -2981,7 +2986,7 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev, const float* k_in_dev,
                       q_full_dev, k_in_dev, v_in_dev, q_norm_dev, k_norm_dev, q_out_dev,
                       k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
                       base_pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv, branch_split,
-                      rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev);
+                      rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev, rope_delta_dev);
 }
 
 // Wave 5A F5 launcher: fused QSA prep + MQA indexer K append in ONE PDL-v2 launch. Grid (h_q+2*h_kv) x
@@ -2996,7 +3001,8 @@ bool qsa_prep_qkv_rope_and_indexer_append_i8_window(
     int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev, TreeSpecDesc tree, const int32_t* base_pos_dev,
     const float* idx_qk_dev, uint32_t idx_qk_stride, uint32_t idx_k_off, const float* idx_k_ln_dev,
     float* idx_tail_3x128_dev, float* idx_pooled_k_dev, uint32_t idx_dim, uint8_t* snap_base_dev,
-    uint64_t snap_stride_bytes, uint64_t idx_tail_small_off_bytes, float* save_k_raw_dev, uint64_t path_packed) {
+    uint64_t snap_stride_bytes, uint64_t idx_tail_small_off_bytes, float* save_k_raw_dev, uint64_t path_packed,
+    const int32_t* rope_delta_dev) {
     if (batch == 0) return true;
     EXTENSA_ASSERT(!kv.q4_kv || head_dim == 256u);
     EXTENSA_ASSERT(!kv.q4_kv || kv.pages == nullptr || kv.idx_fp8);
@@ -3016,7 +3022,8 @@ bool qsa_prep_qkv_rope_and_indexer_append_i8_window(
                       base_pos, batch, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv, branch_split,
                       rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev,
                       idx_qk_dev, idx_qk_stride, idx_k_off, idx_k_ln_dev, idx_tail_3x128_dev, idx_pooled_k_dev,
-                      idx_dim, snap_base_dev, snap_stride_bytes, idx_tail_small_off_bytes, save_k_raw_dev, path_packed);
+                      idx_dim, snap_base_dev, snap_stride_bytes, idx_tail_small_off_bytes, save_k_raw_dev, path_packed,
+                      rope_delta_dev);
 }
 
 bool qsa_prep_qkv_rope_bf16q_fp8_window(const uint16_t* q_full_bf16_dev, const float* k_in_dev, const float* v_in_dev,

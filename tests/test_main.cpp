@@ -1621,6 +1621,7 @@ int main(int argc, char** argv) {
     bool cpu_only = false;
     bool real_compact_only = false;
     bool real_dump_parity_only = false;
+    std::string filter;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cpu-only") == 0) {
             cpu_only = true;
@@ -1628,7 +1629,33 @@ int main(int argc, char** argv) {
             real_compact_only = true;
         } else if (std::strcmp(argv[i], "--real-dump-parity") == 0) {
             real_dump_parity_only = true;
+        } else if (std::strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
+            filter = argv[++i];
+        } else if (std::strncmp(argv[i], "--filter=", 9) == 0) {
+            filter = argv[i] + 9;
         }
+    }
+    if (!filter.empty()) {
+        size_t matched = 0u;
+        auto run_if = [&](const char* name, auto&& fn) {
+            if (std::string(name).find(filter) != std::string::npos) {
+                ++matched;
+                fn();
+            }
+        };
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        run_if("test_full_cuda_graph_b1_b8_parity", test_full_cuda_graph_b1_b8_parity);
+        run_if("test_blackwell_graph_d3_d5_parity", test_blackwell_graph_d3_d5_parity);
+        run_if("test_w5c_unified_spec_cpu", extensa::tests::test_w5c_unified_spec_cpu);
+        run_if("test_fused_moe_epilogue_cpu", extensa::tests::test_fused_moe_epilogue_cpu);
+        run_if("test_w100_wave2b_b1_cpu", extensa::tests::test_w100_wave2b_b1_cpu);
+#endif
+        if (matched == 0u) {
+            std::fprintf(stderr, "No tests matched --filter=%s\n", filter.c_str());
+            return 1;
+        }
+        std::printf("FILTERED EXTENSA UNIT TESTS PASSED (%zu matched)!\n", matched);
+        return 0;
     }
     if (real_dump_parity_only) {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -1748,6 +1775,7 @@ int main(int argc, char** argv) {
     test_prefill_phase7c_dense_floor_kernels();
     test_v08_b3_b7_vram_cache_parity();
     test_blackwell_graph_d3_d5_parity();
+    test_full_cuda_graph_b1_b8_parity();
     test_prefill_qsa_gdn_v4();
     test_qwen4_vision_and_multimodal();
 #ifdef ENABLE_EXPERIMENTAL_NPU_VISION
