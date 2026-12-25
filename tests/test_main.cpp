@@ -1672,6 +1672,7 @@ int main(int argc, char** argv) {
     test_sleeping_weights();
     test_p1_ple_cache_layout();
     test_track_bc_stoch_tree_tvd_cpu();
+    test_pillar3_suffix_prompt_lookup_cpu();
     extensa::tests::test_w3c_short_prefill_hybrid_threshold();
 #endif
     test_stop_sequence_filter_and_host_mem();

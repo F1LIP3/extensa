@@ -662,6 +662,12 @@ public:
     void record_suffix_cache_output(const int32_t* tokens, size_t count) {
         suffix_cache_.record_output(tokens, count);
     }
+    void record_suffix_cache_prompt(const int32_t* tokens, size_t count) {
+        suffix_cache_.record_prompt(tokens, count);
+    }
+    void record_suffix_cache_prompt(const uint32_t* tokens, size_t count) {
+        suffix_cache_.record_prompt(tokens, count);
+    }
 
     // Pre-warm the Unified VRAM Expert Cache from a saved 40x256 hot-expert profile (.extensa-warm-cache.bin).
     // Returns false only on CUDA error (missing file returns true with *out_loaded = 0).
@@ -893,6 +899,7 @@ private:
     CrossRequestSuffixCache suffix_cache_{};
     std::vector<int32_t> suffix_req_buf_;
     int32_t suffix_req_last_pos_{-1};
+    bool in_prefill_cached_{false};
     bool vram_reclaim_{true};
     uint32_t decode_pcie_stage_slots_{0u};
     uint32_t promo_max_burst_{72u};

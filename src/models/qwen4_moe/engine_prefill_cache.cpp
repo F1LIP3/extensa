@@ -66,6 +66,11 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         err = "KV cache context limit (" + std::to_string(max_ctx_) + ") exceeded";
         return false;
     }
+    if (!in_prefill_cached_ && compute_last_logits && !suffix_req_buf_.empty()) {
+        suffix_cache_.record_output(suffix_req_buf_);
+        suffix_req_buf_.clear();
+        suffix_req_last_pos_ = -1;
+    }
 
     // Auto-select full 248K draft vocab for non-ASCII / multilingual prompts, 40960 + dynamic 1024-token supplement otherwise!
     if (drafter_) {
@@ -137,6 +142,9 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
             }
             off += chunk;
         }
+        if (!in_prefill_cached_ && compute_last_logits) {
+            suffix_cache_.record_prompt(token_ids, count);
+        }
         return true;
     }
 
@@ -151,6 +159,9 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         const bool is_last = (off + chunk == count);
         if (!forward_chunk(token_ids + off, chunk, is_last && compute_last_logits, err)) return false;
         off += chunk;
+    }
+    if (!in_prefill_cached_ && compute_last_logits) {
+        suffix_cache_.record_prompt(token_ids, count);
     }
     return true;
 }
@@ -430,6 +441,30 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
         return false;
     }
 
+    if (!suffix_req_buf_.empty()) {
+        suffix_cache_.record_output(suffix_req_buf_);
+        suffix_req_buf_.clear();
+        suffix_req_last_pos_ = -1;
+    }
+    struct ScopedPrefillCachedGuard {
+        bool& flag;
+        bool prev;
+        explicit ScopedPrefillCachedGuard(bool& f) : flag(f), prev(f) { flag = true; }
+        ~ScopedPrefillCachedGuard() { flag = prev; }
+    } prefill_guard(in_prefill_cached_);
+
+    auto record_prompt_suffix = [&](size_t live_prefix_len) {
+        if (!suffix_cache_.is_enabled()) return;
+        if (live_prefix_len > 0u && suffix_cache_.prompt_recorded() > 0ull) {
+            if (live_prefix_len >= prompt_ids.size()) return;  // live exact-retry already indexed
+            constexpr size_t kOverlap = CrossRequestSuffixCache::kWindows.front();
+            const size_t start = (live_prefix_len > kOverlap) ? (live_prefix_len - kOverlap) : 0u;
+            suffix_cache_.record_prompt(prompt_ids.data() + start, prompt_ids.size() - start);
+            return;
+        }
+        suffix_cache_.record_prompt(prompt_ids);
+    };
+
     begin_prefix_lookup(prompt_ids, sys_prefix_hint);
     using Role = RadixPrefixCache::Role;
     auto save_prompt = [&]() { return save_checkpoint_entry(err, false, nullptr, Role::Prompt); };
@@ -527,7 +562,9 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
             if (!upload_cached_logits(cached_logits->data())) return false;
             out_cached_tokens = static_cast<uint32_t>(prompt_ids.size());
             radix_cache_.record_hit(out_cached_tokens);
-            return save_prompt();
+            if (!save_prompt()) return false;
+            record_prompt_suffix(prompt_ids.size());
+            return true;
         }
         if (disk_cache_.enabled() && !disk_cache_dir_.empty()) {
             std::vector<float> disk_logits;
@@ -538,7 +575,9 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                 if (!upload_cached_logits(disk_logits.data())) return false;
                 out_cached_tokens = static_cast<uint32_t>(prompt_ids.size());
                 radix_cache_.record_hit(out_cached_tokens);
-                return save_prompt();
+                if (!save_prompt()) return false;
+                record_prompt_suffix(prompt_ids.size());
+                return true;
             }
         }
     }
@@ -548,7 +587,9 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
         std::equal(history_tokens_.begin(), history_tokens_.end(), prompt_ids.begin())) {
         out_cached_tokens = static_cast<uint32_t>(history_tokens_.size());
         radix_cache_.record_hit(out_cached_tokens);
-        return prefill_tail_with_checkpoints(out_cached_tokens);
+        if (!prefill_tail_with_checkpoints(out_cached_tokens)) return false;
+        record_prompt_suffix(out_cached_tokens);
+        return true;
     }
 
     // 2. Auto-park the current live chat into the Radix Tree before switching away (~1-5 ms with KV page dedup!)
@@ -579,6 +620,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                 if (!upload_cached_logits(cached_logits->data())) return false;
                 out_cached_tokens = static_cast<uint32_t>(prompt_ids.size());
                 radix_cache_.record_hit(out_cached_tokens);
+                record_prompt_suffix(0u);
                 return true;
             }
         } else if (disk_cache_.enabled() && !disk_cache_dir_.empty() &&
@@ -596,6 +638,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                     if (!upload_cached_logits(disk_logits.data())) return false;
                     out_cached_tokens = disk_toks;
                     radix_cache_.record_hit(out_cached_tokens);
+                    record_prompt_suffix(0u);
                     return true;
                 }
                 if (!err.empty()) return false;
@@ -612,14 +655,18 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
         if (try_restore_disk_prefix(prompt_ids, /*allow_exact=*/false, ram_len, disk_toks, err, sys_prefix_hint, true)) {
             out_cached_tokens = disk_toks;
             radix_cache_.record_hit(out_cached_tokens);
-            return prefill_tail_with_checkpoints(out_cached_tokens);
+            if (!prefill_tail_with_checkpoints(out_cached_tokens)) return false;
+            record_prompt_suffix(0u);
+            return true;
         }
         if (!err.empty()) return false;
         if (best) {
             if (!restore_checkpoint_entry(*best, err)) return false;
             out_cached_tokens = static_cast<uint32_t>(best->tokens.size());
             radix_cache_.record_hit(out_cached_tokens);
-            return prefill_tail_with_checkpoints(out_cached_tokens);
+            if (!prefill_tail_with_checkpoints(out_cached_tokens)) return false;
+            record_prompt_suffix(0u);
+            return true;
         }
     }
 
@@ -635,7 +682,9 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
             }
         }
     }
-    return prefill_tail_with_checkpoints(0);
+    if (!prefill_tail_with_checkpoints(0)) return false;
+    record_prompt_suffix(0u);
+    return true;
 }
 
 bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
@@ -938,6 +987,18 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
         err = "this checkpoint does not include Qwen4 vision weights";
         return false;
     }
+
+    if (!suffix_req_buf_.empty()) {
+        suffix_cache_.record_output(suffix_req_buf_);
+        suffix_req_buf_.clear();
+        suffix_req_last_pos_ = -1;
+    }
+    struct ScopedPrefillCachedGuard {
+        bool& flag;
+        bool prev;
+        explicit ScopedPrefillCachedGuard(bool& f) : flag(f), prev(f) { flag = true; }
+        ~ScopedPrefillCachedGuard() { flag = prev; }
+    } prefill_guard(in_prefill_cached_);
 
     bool mm_cache_on = true;
     if (const char* env_mm = std::getenv("EXTENSA_MULTIMODAL_CACHE")) {
@@ -1316,6 +1377,7 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
 
     history_image_spans_ = std::move(cur_spans);
     if (mm_cache_on && !save_multimodal_checkpoint_entry(err, /*prompt_end=*/true)) return false;
+    suffix_cache_.record_prompt(unexpanded_prompt_ids);
     return true;
 }
 
