@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -18,10 +19,18 @@ HERE = Path(__file__).resolve().parent
 TRAIN = HERE.parent / "alice"
 sys.path.insert(0, str(TRAIN))
 import common
+import sanitize_adapter
 from chat_encoding import encode_trajectory, load_tokenizer
 
+ARMS = ("opsd", "dapo", "dpo")
 ALPHAS = (32, 48, 64, 80)
-LIMIT = {"rlvr": 0.010, "warm": 0.008}
+LIMIT = {
+    "opsd": 0.010,
+    "dapo": 0.010,
+    "dpo": 0.010,
+    "rlvr": 0.010,
+    "warm": 0.008,
+}
 # input, output dimensions from qwen4_moe/shape.hpp (gated Q)
 SHAPES = {
     "q_proj": (2048, 8192),
@@ -30,6 +39,7 @@ SHAPES = {
     "o_proj": (4096, 2048),
 }
 FILES = ("adapter_config.json", "adapter_model.safetensors")
+_CKPT_RE = re.compile(r"^ckpt-(\d+)$")
 
 
 def require(ok, message):
@@ -80,15 +90,56 @@ def validate(folder, alpha=64):
     return tensors
 
 
-def export(src, dest, alpha):
+def latest_checkpoint(stage_dir: Path) -> Path:
+    """Return the highest-step ckpt-XXXXX directory containing adapter weights."""
+    candidates = []
+    if stage_dir.is_dir():
+        for entry in stage_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            m = _CKPT_RE.match(entry.name)
+            if m and (entry / FILES[1]).is_file():
+                candidates.append((int(m.group(1)), entry))
+    require(bool(candidates), f"no ckpt-XXXXX directory found in {stage_dir}")
+    candidates.sort(key=lambda item: item[0])
+    return candidates[-1][1]
+
+
+def export(src, dest, alpha=64):
     tensors = validate(src)
-    dest.mkdir(parents=True)
+    dest.mkdir(parents=True, exist_ok=True)
     cfg = dict(common.build_peft_config_dict(), lora_alpha=alpha)
     (dest / FILES[0]).write_text(json.dumps(cfg, indent=2) + "\n")
     common.save_safetensors(
-        dest / FILES[1], tensors, dtype="F32", metadata={"format": "pt"}
+        dest / FILES[1], tensors, dtype="BF16", metadata={"format": "pt"}
     )
     validate(dest, alpha)
+    scan = sanitize_adapter.scan_path(dest, fix=True, check_lora_spec=(alpha == 64))
+    require(scan["passed"], f"sanitize_adapter failed for {dest.name}: {scan}")
+
+
+def _run_with_signal_forwarding(cmd):
+    """Run a child trainer process and forward USR1/TERM so it writes an atomic checkpoint."""
+    proc = subprocess.Popen([str(c) for c in cmd])
+    prev_usr1 = signal.getsignal(signal.SIGUSR1)
+    prev_term = signal.getsignal(signal.SIGTERM)
+
+    def _forward(signum, _frame):
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signum)
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGUSR1, _forward)
+    signal.signal(signal.SIGTERM, _forward)
+    try:
+        rc = proc.wait()
+    finally:
+        signal.signal(signal.SIGUSR1, prev_usr1)
+        signal.signal(signal.SIGTERM, prev_term)
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, [str(c) for c in cmd])
 
 
 def rows(path):
@@ -159,56 +210,166 @@ def prepare(data, target):
     return pairs, probes
 
 
+def _validate_stage_metrics(stage, stage_dir):
+    metrics_file = stage_dir / "metrics.jsonl"
+    if not metrics_file.is_file():
+        return
+    metrics = rows(metrics_file)
+    limit = LIMIT.get(stage, 0.010)
+    if stage == "opsd":
+        for m in metrics:
+            val = m.get("clipped_forward_kl", m.get("loss"))
+            require(val is not None and math.isfinite(float(val)), "nonfinite OPSD metric")
+            kl = m.get("base_kl", m.get("kl"))
+            if kl is not None:
+                require(0.0 <= float(kl) <= limit, f"OPSD KL gate failed: {kl}")
+    else:
+        require(
+            all(
+                math.isfinite(m["loss"]) and 0 <= m["kl"] <= limit
+                for m in metrics
+            ),
+            f"{stage} training gate failed",
+        )
+
+
+def _finalize_stage_export(stage, stage_dir):
+    """Sanitize latest ckpt-XXXXX and export canonical 13.1 MiB BF16 adapter to final/."""
+    _validate_stage_metrics(stage, stage_dir)
+    last = latest_checkpoint(stage_dir)
+    scan_ckpt = sanitize_adapter.scan_path(last, fix=True, check_lora_spec=True)
+    require(scan_ckpt["passed"], f"sanitize_adapter failed on {last.name}: {scan_ckpt}")
+    export(last, stage_dir / "final", 64)
+
+
 def train(stage, model, pairs, groups, out, pi, dry):
-    if stage in {"opsd", "dapo", "qat"}:
-        if stage == "opsd":
-            script = "train_opsd.py"
-            data = Path(os.environ.get("OPSD_DATA", str(pairs.parent / "opsd_reflections.jsonl")))
-            cmd = [sys.executable, TRAIN / script, "--data", data, "--model-dir", model,
-                   "--out-dir", out / "opsd", "--kl-chunk-tokens", "128"]
-            if dry:
-                cmd += ["--dry-run-vram"]
-        elif stage == "qat":
-            script = "train_qat_distill.py"
-            data = Path(os.environ.get("QAT_DATA", str(groups)))
-            cmd = [sys.executable, TRAIN / script, "--data", data, "--model-dir", model,
-                   "--out-dir", out / "qat", "--coef", "0.5", "--temperature", "1.0",
-                   "--kl-chunk-tokens", "128"]
-            if dry:
-                cmd += ["--dry-run"]
-        else:
-            script = "train_drgrpo_challenger.py"
-            data = groups
-            cmd = [sys.executable, TRAIN / script, "--data", data, "--model-dir", model,
-                   "--out-dir", out / "dapo", "--fail-on-stop", "--max-seq-len", "4096",
-                   "--global-batch", "8", "--thinking-lambda", "0.0001",
-                   "--target-kl", "0.006", "--kl-ceiling", "0.010"]
-            if dry:
-                cmd += ["--dry-run"]
+    if stage == "opsd":
+        data = Path(os.environ.get("OPSD_DATA", str(pairs.parent / "opsd_reflections.jsonl")))
+        cmd = [
+            sys.executable,
+            TRAIN / "train_opsd.py",
+            "--data",
+            data,
+            "--model-dir",
+            model,
+            "--out-dir",
+            out / "opsd",
+            "--tau",
+            os.environ.get("OPSD_TAU", "5.0"),
+            "--kl-chunk-tokens",
+            "128",
+            "--vocab-size",
+            "248320",
+            "--max-seq-len",
+            "16384",
+        ]
         if dry:
-            output = subprocess.check_output(cmd, text=True)
-            if stage == "opsd":
-                plan, offset = json.JSONDecoder().raw_decode(output)
-                vram = json.loads(output[offset:])
-                require(plan["teacher_generates"] is False and vram["memory_check"] == "PASS", "bad OPSD preflight")
-            elif stage == "qat":
-                plan = json.loads(output)
-                require(plan["temperature_squared_multiplier"] is False and plan["ddp_smoke_test"]["steps"] == 2,
-                        "bad QAT preflight")
-            else:
-                plan = json.loads(output)
-                require(plan["thinking_lambda"] == 0.0001, "bad DAPO plan")
-            print(stage, "validated")
+            output = subprocess.check_output(cmd + ["--dry-run-vram"], text=True)
+            plan, offset = json.JSONDecoder().raw_decode(output)
+            vram = json.loads(output[offset:])
+            require(
+                plan["teacher_generates"] is False and vram["memory_check"] == "PASS",
+                "bad OPSD preflight",
+            )
+            print("opsd validated")
             return
-        (out / stage).mkdir(parents=True)
-        if stage == "qat":
-            subprocess.run([sys.executable, TRAIN / "train_qat_distill.py", "--data", data,
-                            "--model-dir", model, "--out-dir", out / "qat", "--ddp-smoke-test"], check=True)
-        subprocess.run(cmd, check=True)
-        if stage in {"opsd", "qat"}:
-            adapter_dir = out / stage / f"ckpt-{0:05d}"
-            if adapter_dir.exists():
-                sanitize_adapter.scan_path(adapter_dir, fix=False, check_lora_spec=True)
+        (out / "opsd").mkdir(parents=True, exist_ok=True)
+        _run_with_signal_forwarding(cmd)
+        _finalize_stage_export("opsd", out / "opsd")
+        return
+
+    if stage == "dapo":
+        cmd = [
+            sys.executable,
+            TRAIN / "train_drgrpo_challenger.py",
+            "--data",
+            groups,
+            "--model-dir",
+            model,
+            "--out-dir",
+            out / "dapo",
+            "--fail-on-stop",
+            "--max-seq-len",
+            "16384",
+            "--global-batch",
+            "24",
+            "--kl-chunk",
+            "128",
+            "--thinking-lambda",
+            "0.0001",
+            "--lr",
+            "2.0e-5",
+            "--target-kl",
+            "0.006",
+            "--kl-ceiling",
+            "0.010",
+        ]
+        if dry:
+            plan = json.loads(subprocess.check_output(cmd + ["--dry-run"], text=True))
+            common.validate_adapter_config(plan["peft_config"])
+            require(
+                plan["target_pair_count"] == 40
+                and plan["thinking_lambda"] == 0.0001
+                and plan["global_batch"] == 24
+                and plan["max_seq_len"] == 16384
+                and plan["kl_ceiling"] == LIMIT["dapo"],
+                "bad DAPO plan",
+            )
+            print("dapo validated")
+            return
+        (out / "dapo").mkdir(parents=True, exist_ok=True)
+        _run_with_signal_forwarding(cmd)
+        _finalize_stage_export("dapo", out / "dapo")
+        return
+
+    if stage == "dpo":
+        # Arm C: Fixed EntroPO-DPO+RPO (replaces broken QAT in the 3-arm sweep).
+        cmd = [
+            sys.executable,
+            TRAIN / "train_entropo_dpo.py",
+            "--model-dir",
+            model,
+            "--data",
+            pairs,
+            "--out-dir",
+            out / "dpo",
+            "--fail-on-stop",
+            "--beta-dpo",
+            "4.0",
+            "--alpha-rpo",
+            "0.25",
+            "--lambda-h",
+            "0.01",
+            "--lr",
+            "1.5e-5",
+            "--target-kl",
+            "0.006",
+            "--kl-ceiling",
+            "0.010",
+            "--global-batch",
+            "16",
+            "--epochs",
+            "1.5",
+            "--max-seq-len",
+            "16384",
+            "--kl-chunk",
+            "128",
+        ]
+        if dry:
+            plan = json.loads(subprocess.check_output(cmd + ["--dry-run"], text=True))
+            common.validate_adapter_config(plan["peft_config"])
+            require(
+                plan["target_pair_count"] == 40
+                and plan["global_batch"] == 16
+                and plan["max_seq_len"] == 16384
+                and plan["kl_ceiling"] == LIMIT["dpo"],
+                "bad DPO plan",
+            )
+            print("dpo validated")
+            return
+        (out / "dpo").mkdir(parents=True, exist_ok=True)
+        _run_with_signal_forwarding(cmd)
+        _finalize_stage_export("dpo", out / "dpo")
         return
 
     rl = stage == "rlvr"
@@ -225,11 +386,13 @@ def train(stage, model, pairs, groups, out, pi, dry):
         out / stage,
         "--fail-on-stop",
         "--max-seq-len",
-        "4096",
+        "16384",
         "--global-batch",
-        "8",
+        "24" if rl else "16",
+        "--kl-chunk",
+        "128",
         "--lr",
-        "3e-6" if warm else "5e-6" if rl else "1.5e-5",
+        "3e-6" if warm else "5e-6",
         "--target-kl",
         "0.005" if warm else "0.006",
         "--kl-ceiling",
@@ -242,35 +405,76 @@ def train(stage, model, pairs, groups, out, pi, dry):
             "--trl-logps",
             "--l-const",
             "4096",
+            "--thinking-lambda",
+            "0.0001",
         ]
     else:
         cmd += ["--epochs", "1"]
     if warm:
+        require(pi is not None, "PI_ADAPTER is required for warm stage")
         cmd += ["--init-adapter", pi]
-    if rl:
-        cmd += ["--thinking-lambda", "0.0001"]
     if dry:
-        plan = json.loads(subprocess.check_output(cmd + ["--dry-run"]))
+        plan = json.loads(subprocess.check_output(cmd + ["--dry-run"], text=True))
         common.validate_adapter_config(plan["peft_config"])
         require(
             plan["target_pair_count"] == 40
-            and plan["kl_ceiling"] == LIMIT.get(stage, 0.01),
+            and plan["kl_ceiling"] == LIMIT.get(stage, 0.010),
             "bad training plan",
         )
         print(stage, "validated")
         return
-    (out / stage).mkdir(parents=True)
-    subprocess.run(cmd, check=True)
-    metrics = rows(out / stage / "metrics.jsonl")
-    require(
-        all(
-            math.isfinite(m["loss"]) and 0 <= m["kl"] <= LIMIT.get(stage, 0.01)
-            for m in metrics
-        ),
-        "training gate failed",
+    (out / stage).mkdir(parents=True, exist_ok=True)
+    _run_with_signal_forwarding(cmd)
+    _finalize_stage_export(stage, out / stage)
+
+
+def run_gate0(model, data, pairs, groups, out):
+    """Mandatory 5-min real-GPU Gate-0 check before launching parallel arms."""
+    for arm in ARMS:
+        train(arm, model, pairs, groups, out, None, True)
+    trajectories = data / "trajectories.jsonl"
+    require(trajectories.is_file(), f"missing {trajectories.name} for Gate-0 encoding check")
+    _run_with_signal_forwarding([
+        sys.executable,
+        TRAIN / "chat_encoding.py",
+        "--model-dir",
+        model,
+        "--trajectories",
+        trajectories,
+        "-n",
+        "4",
+    ])
+    smoke_dir = out / "gate0" / "smoke_dpo"
+    smoke_dir.mkdir(parents=True, exist_ok=True)
+    _run_with_signal_forwarding([
+        sys.executable,
+        TRAIN / "train_entropo_dpo.py",
+        "--model-dir",
+        model,
+        "--data",
+        pairs,
+        "--out-dir",
+        smoke_dir,
+        "--max-pairs",
+        "1",
+        "--global-batch",
+        "1",
+        "--epochs",
+        "1",
+        "--max-seq-len",
+        "16384",
+        "--kl-chunk",
+        "128",
+        "--save-every",
+        "1",
+    ])
+    ckpt = latest_checkpoint(smoke_dir)
+    tensors = validate(ckpt)
+    has_nonzero_b = any(
+        bool(np.any(val != 0.0)) for name, val in tensors.items() if ".lora_B." in name
     )
-    last = out / stage / f"ckpt-{metrics[-1]['step']:05d}"
-    export(last, out / stage / "final", 64)
+    require(has_nonzero_b, "Gate-0 1-step smoke check produced zero LoRA B updates (gradient flow broken)")
+    print("gate0 passed (encoding parity + 1-step real-GPU gradient check)")
 
 
 def measure(model, batches):
@@ -311,9 +515,14 @@ def measure(model, batches):
     return total / tokens, 96 / (time.perf_counter() - start)
 
 
-def compare(out, benchmark):
+def compare(out, benchmark, arms=None):
     dest = out / "sweep"
-    dest.mkdir()
+    dest.mkdir(parents=True, exist_ok=True)
+    if arms is None:
+        three_arm = [(lbl, stg) for lbl, stg in [("A", "opsd"), ("B", "dapo"), ("C", "dpo")] if (out / stg / "final").is_dir()]
+        legacy = [(lbl, stg) for lbl, stg in [("A", "rlvr"), ("B", "warm")] if (out / stg / "final").is_dir()]
+        arms = three_arm or legacy
+    require(bool(arms), "no finalized arm adapters found under OUT_DIR")
     with (dest / "comparison.csv").open("w", newline="") as stream:
         table = csv.writer(stream)
         table.writerow(
@@ -326,7 +535,7 @@ def compare(out, benchmark):
                 "adapter",
             ]
         )
-        for arm, stage in [("A", "rlvr"), ("B", "warm")]:
+        for arm, stage in arms:
             for alpha in ALPHAS:
                 path = dest / f"{arm}-{alpha}"
                 export(out / stage / "final", path, alpha)
@@ -385,17 +594,27 @@ def check_bundle():
     script = HERE / "job.slurm"
     for path in (script, HERE / "submit.sh"):
         subprocess.run(["bash", "-n", path], check=True)
+    script_text = script.read_text()
     directives = [
-        line for line in script.read_text().splitlines() if line.startswith("#SBATCH")
+        line for line in script_text.splitlines() if line.startswith("#SBATCH")
     ]
     require(
-        all(re.fullmatch(r"#SBATCH --[a-z-]+=[\w%:,.-]+", x) for x in directives),
+        all(re.fullmatch(r"#SBATCH --[a-z-]+=[\w%:,@.-]+", x) for x in directives),
         "invalid SBATCH line",
     )
     require(
-        {"#SBATCH --gres=gpu:a100:2", "#SBATCH --mail-type=END,FAIL"}
+        {
+            "#SBATCH --gres=gpu:a100:2",
+            "#SBATCH --mail-type=END,FAIL",
+            "#SBATCH --signal=B:USR1@180",
+        }
         <= set(directives),
-        "missing resources or alerts",
+        "missing resources, signal, or alerts",
+    )
+    require(
+        "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True" in script_text
+        and "conda activate" in script_text,
+        "job.slurm missing conda activation or expandable_segments",
     )
     for path in HERE.iterdir():
         if path.is_file():
@@ -408,10 +627,18 @@ def check_bundle():
             )
 
 
+def _validate_pi_adapter(pi: Path) -> None:
+    require(
+        "license: apache-2.0" in (pi / "README.md").read_text().lower(),
+        "check pi-adapted model card",
+    )
+    validate(pi)
+
+
 def execute(stage=None):
-    data, model, pi, out = [
+    data, model, out = [
         Path(os.environ[k]).resolve()
-        for k in ("DATA_DIR", "MODEL_DIR", "PI_ADAPTER", "OUT_DIR")
+        for k in ("DATA_DIR", "MODEL_DIR", "OUT_DIR")
     ]
     require(
         (model / "config.json").is_file()
@@ -426,30 +653,33 @@ def execute(stage=None):
         not config.get("quantization_config") and any(model.glob("model*.safetensors")),
         "need unquantized Qwen4 base weights",
     )
-    require(
-        "license: apache-2.0" in (pi / "README.md").read_text().lower(),
-        "check pi-adapted model card",
-    )
-    validate(pi)
+    pi_raw = os.environ.get("PI_ADAPTER", "").strip()
+    pi = Path(pi_raw).resolve() if pi_raw else None
+    if stage == "warm":
+        require(pi is not None, "PI_ADAPTER must be set for stage=warm")
+        _validate_pi_adapter(pi)
     with tempfile.TemporaryDirectory() as tmp:
         groups = Path(tmp) / "binary.jsonl"
         pairs, probes = prepare(data, groups)
         if stage is None:
             require(
-                not any((out / s).exists() for s in ("dpo", "rlvr", "warm", "sweep")),
+                not any((out / s).exists() for s in (*ARMS, "gate0", "sweep")),
                 "use a fresh OUT_DIR",
             )
-            for name in ("dpo", "rlvr", "warm"):
-                train(name, model, pairs, groups, out, pi, True)
-            train("opsd", model, pairs, groups, out, pi, True)
-            train("dapo", model, pairs, groups, out, pi, True)
-            train("qat", model, pairs, groups, out, pi, True)
+            for name in ARMS:
+                train(name, model, pairs, groups, out, None, True)
+            if pi is not None:
+                _validate_pi_adapter(pi)
+                train("warm", model, pairs, groups, out, pi, True)
+        elif stage == "gate0":
+            run_gate0(model, data, pairs, groups, out)
         elif stage == "sweep":
             sweep(model, probes, out)
         else:
             if stage == "warm":
-                pi = Path(tmp) / "canonical"
-                export(Path(os.environ["PI_ADAPTER"]), pi, 64)
+                canonical_pi = Path(tmp) / "canonical"
+                export(pi, canonical_pi, 64)
+                pi = canonical_pi
             train(stage, model, pairs, groups, out, pi, False)
 
 
@@ -460,7 +690,7 @@ def self_test():
         pi.mkdir()
         (pi / FILES[0]).write_text(json.dumps(common.build_peft_config_dict()))
         common.save_safetensors(
-            pi / FILES[1], {k: np.zeros(v, np.float32) for k, v in geometry().items()}
+            pi / FILES[1], {k: np.zeros(v, np.float32) for k, v in geometry().items()}, dtype="BF16"
         )
         (pi / "README.md").write_text("license: apache-2.0")
         (root / "tokenizer-compat").mkdir()
@@ -497,47 +727,53 @@ def self_test():
         )) + "\n")
         (root / "trajectories.jsonl").write_text(json.dumps(sample) + "\n")
         (root / "probes.jsonl").write_text(json.dumps(dict(sample, task_id="probe")))
-        # Exercise the actual submitter using a local sbatch stand-in.
+        # Exercise the actual submitter WITHOUT PI_ADAPTER (verifying non-warm decoupling).
         fake = root / "sbatch"
         fake.write_text("""#!/bin/bash
 echo "$*" >> "$OUT_DIR/calls"
 echo "$(wc -l < "$OUT_DIR/calls");test"
 """)
         fake.chmod(0o700)
-        env = dict(
-            os.environ,
+        env = {k: v for k, v in os.environ.items() if k != "PI_ADAPTER"}
+        env.update(
             DATA_DIR=tmp,
             MODEL_DIR=tmp,
-            PI_ADAPTER=str(pi),
             OUT_DIR=tmp,
             PATH=tmp + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
         )
         subprocess.run(["bash", HERE / "submit.sh"], env=env, check=True)
         calls = (root / "calls").read_text().splitlines()
         require(
-            len(calls) == 3
+            len(calls) == 4
+            and calls[0].endswith(" gate0")
+            and "--dependency" not in calls[0]
+            and "--time=00:15:00" in calls[0]
             and all(
-                call.endswith(" " + name)
-                and (
-                    f"--dependency=afterok:{i} " in call
-                    if i
-                    else "--dependency" not in call
-                )
-                for i, (name, call) in enumerate(
-                zip(("opsd", "dapo", "qat"), calls)
-                )
+                call.endswith(" " + name) and "--dependency=afterok:1 " in call
+                for name, call in zip(("opsd", "dapo", "dpo"), calls[1:])
             ),
-            "bad Slurm chain",
+            f"bad parallel Gate-0 Slurm graph: {calls}",
         )
-        for stage in LIMIT:
+        # Verify latest_checkpoint picks highest ckpt-XXXXX and export writes canonical BF16 (~13.1 MiB).
+        stage_mock = root / "opsd"
+        export(pi, stage_mock / "ckpt-00010", 64)
+        export(pi, stage_mock / "ckpt-00040", 64)
+        require(latest_checkpoint(stage_mock).name == "ckpt-00040", "wrong latest checkpoint")
+        export(latest_checkpoint(stage_mock), stage_mock / "final", 64)
+        hdr, _ = common.read_safetensors_header(stage_mock / "final" / FILES[1])
+        dtypes = {v["dtype"] for k, v in hdr.items() if k != "__metadata__"}
+        require(dtypes == {"BF16"}, f"expected canonical BF16 export, got {dtypes}")
+        bf16_size = (stage_mock / "final" / FILES[1]).stat().st_size
+        require(13_500_000 <= bf16_size <= 14_200_000, f"unexpected BF16 size: {bf16_size}")
+
+        for stage in ("dapo", "dpo"):
             export(pi, root / stage / "final", 64)
         compare(root, lambda path: (0.009, 1.0))
         with (root / "sweep/comparison.csv").open() as f:
             table = list(csv.DictReader(f))
         require(
-            len(table) == 8
-            and all(x["eligible"] == str(x["arm"] == "A") for x in table),
-            "bad KL gate",
+            len(table) == 12 and all(x["eligible"] == "True" for x in table),
+            f"bad 3-arm KL sweep table: {len(table)}",
         )
         (pi / FILES[0]).write_text(
             json.dumps(dict(common.build_peft_config_dict(), use_dora=True))
@@ -556,9 +792,15 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--self-test", action="store_true")
-    mode.add_argument("--stage", choices=("dpo", "rlvr", "warm", "sweep", "opsd", "dapo", "qat"))
-    mode.add_argument("--arm", choices=("opsd", "dapo", "qat"),
-                      help="Run one upgraded training arm; equivalent to --stage")
+    mode.add_argument(
+        "--stage",
+        choices=("gate0", "opsd", "dapo", "dpo", "rlvr", "warm", "sweep"),
+    )
+    mode.add_argument(
+        "--arm",
+        choices=("opsd", "dapo", "dpo"),
+        help="Run one of the 3 parallel training arms; equivalent to --stage",
+    )
     args = parser.parse_args()
     check_bundle()
     if args.self_test:

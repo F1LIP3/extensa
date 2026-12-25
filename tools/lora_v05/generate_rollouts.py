@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Electra RTX 5090 on-policy rollout generator for Extensa v05.
+"""Local GPU on-policy rollout generator for Extensa v05.
 
 Drives a local `extensa serve` OpenAI-compatible HTTP endpoint asynchronously
 (configurable concurrency, T=0.7, multi-turn tool loop, native `<think>`
@@ -43,7 +43,11 @@ from schemas import (  # noqa: E402
     get_tool_schemas,
     normalize_tool_call,
 )
-from failure_reflection import build_reflection_traces, sanitize_diagnostic  # noqa: E402
+from failure_reflection import (  # noqa: E402
+    build_opsd_reflections,
+    build_reflection_traces,
+    sanitize_diagnostic,
+)
 
 # Grace-zone length bounds per effort (track2-lora-v05.md section 2.4A).
 GRACE_BOUNDS: dict[str, tuple[int, int]] = {
@@ -69,6 +73,83 @@ def _first_token_temp(base_temperature: float, rollout_idx: int, group_size: int
         return base_temperature
     position = rollout_idx / float(group_size - 1)
     return max(0.01, base_temperature * (0.75 + 0.5 * position))
+
+
+def _rollout_temp(base_temperature: float, rollout_idx: int, group_size: int, effort: str = "high") -> float:
+    """Deterministic per-rollout temperature spread used when --no-first-token-diversify is active."""
+    base = min(base_temperature, 0.7) if effort == "off" else base_temperature
+    if group_size <= 1:
+        return max(0.01, base)
+    position = rollout_idx / float(group_size - 1)
+    return max(0.01, round(base * (0.85 + 0.30 * position), 4))
+
+
+def is_b5_corrupted_record(record: dict[str, Any]) -> tuple[bool, bool]:
+    """Check one trajectory record for B5 2-token EOS prefix corruption and double-assistant turns.
+
+    Returns ``(b5_corrupted, has_double_assistant)`` where ``b5_corrupted`` matches
+    ``messages[2].role == 'assistant'`` and ``turn_usage[0].completion_tokens <= 2``.
+    """
+    messages = record.get("messages") or []
+    turn_usage = record.get("turn_usage") or []
+    b5_corrupted = False
+    if (
+        isinstance(messages, list)
+        and len(messages) > 2
+        and isinstance(messages[2], dict)
+        and messages[2].get("role") == "assistant"
+        and isinstance(turn_usage, list)
+        and len(turn_usage) >= 1
+        and isinstance(turn_usage[0], dict)
+        and "completion_tokens" in turn_usage[0]
+        and int(turn_usage[0]["completion_tokens"]) <= 2
+    ):
+        b5_corrupted = True
+    has_double_assistant = isinstance(messages, list) and any(
+        isinstance(messages[i], dict)
+        and isinstance(messages[i + 1], dict)
+        and messages[i].get("role") == "assistant"
+        and messages[i + 1].get("role") == "assistant"
+        for i in range(len(messages) - 1)
+    )
+    return b5_corrupted, has_double_assistant
+
+
+def inspect_b5_trajectories(path: Path) -> dict[str, Any]:
+    """Inspect a trajectories.jsonl file for B5 double-assistant / 2-token EOS prefix corruption."""
+    total = 0
+    b5_corrupted = 0
+    double_assistant = 0
+    corrupted_samples: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            total += 1
+            is_b5, is_double = is_b5_corrupted_record(rec)
+            if is_double:
+                double_assistant += 1
+            if is_b5:
+                b5_corrupted += 1
+                usage0 = (rec.get("turn_usage") or [{}])[0]
+                corrupted_samples.append({
+                    "task_id": rec.get("task_id"),
+                    "sample_idx": rec.get("sample_idx", rec.get("rollout_idx")),
+                    "completion_tokens_0": int(usage0.get("completion_tokens", 0)),
+                    "double_assistant": is_double,
+                    "diversify_tokens": int(rec.get("diversify_tokens") or 0),
+                })
+    return {
+        "file": path.name,
+        "total": total,
+        "b5_corrupted": b5_corrupted,
+        "double_assistant": double_assistant,
+        "clean": total - b5_corrupted,
+        "passed": b5_corrupted == 0,
+        "corrupted_samples": corrupted_samples,
+    }
 
 
 def compute_grace_reward(
@@ -426,7 +507,12 @@ def _make_dry_run_trajectory(
         "diversify_tokens": diversify_tokens if first_token_diversify and group_size > 1 else 0,
         "first_token_temp": (
             _first_token_temp(temperature, sample_idx, group_size)
-            if first_token_diversify and group_size > 1 else temperature
+            if first_token_diversify and group_size > 1
+            else _rollout_temp(temperature, sample_idx, group_size, effort)
+        ),
+        "rollout_temp": (
+            temperature if (first_token_diversify and group_size > 1)
+            else _rollout_temp(temperature, sample_idx, group_size, effort)
         ),
         "v_exec": 1 if passed else 0,
         "reward": reward,
@@ -515,7 +601,12 @@ async def run_live_rollout(
     if not 1 <= diversify_tokens <= 2:
         raise ValueError("diversify_tokens must be 1 or 2 (only token positions 0..1 are eligible)")
     diversify = first_token_diversify and group_size > 1
-    first_temp = _first_token_temp(temperature, sample_idx, group_size) if diversify else temperature
+    rollout_temp = (
+        (temperature if effort != "off" else min(temperature, 0.7))
+        if diversify
+        else _rollout_temp(temperature, sample_idx, group_size, effort)
+    )
+    first_temp = _first_token_temp(temperature, sample_idx, group_size) if diversify else rollout_temp
     call_sigs: list[str] = []
     bad_schema = False
     pi_leak = False
@@ -561,6 +652,8 @@ async def run_live_rollout(
                 "preserve_thinking": True,
                 "seed": seed + sample_idx * 1009,
             }
+            if tools:
+                prefix_payload["tools"] = tools
             prefix_resp = await _call_llm(prefix_payload)
             prefix_usage = prefix_resp.get("usage") or {}
             turn_usage.append({
@@ -586,7 +679,7 @@ async def run_live_rollout(
             payload: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
-                "temperature": temperature if effort != "off" else min(temperature, 0.7),
+                "temperature": rollout_temp,
                 "top_p": top_p,
                 "max_tokens": max_tokens,
                 "reasoning_effort": effort,
@@ -705,6 +798,7 @@ async def run_live_rollout(
         "rollout_idx": sample_idx,
         "diversify_tokens": diversify_tokens if diversify else 0,
         "first_token_temp": first_temp,
+        "rollout_temp": rollout_temp,
         "v_exec": v_exec,
         "verified": verified,
         "sandbox": executor.backend,
@@ -721,6 +815,92 @@ async def run_live_rollout(
     }
 
 
+def _is_anchor_group(trajs: list[dict[str, Any]]) -> bool:
+    first = trajs[0]
+    return first.get("source") == "code_math_anchor" or first.get("harness") == "plain"
+
+
+def _stratify_moderate_first(
+    items: list[tuple[str, list[dict[str, Any]]]],
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Order groups moderate-difficulty first, round-robin stratified by (harness, effort)."""
+    bands: dict[int, dict[tuple[str, str], list[tuple[float, str, list[dict[str, Any]]]]]] = {
+        0: {},
+        1: {},
+        2: {},
+    }
+    for tid, trajs in items:
+        pass_rate = sum(int(t.get("v_exec", 0) == 1) for t in trajs) / float(max(1, len(trajs)))
+        dist = round(abs(pass_rate - 0.5), 6)
+        band = 0 if dist <= 0.20 else (1 if dist < 0.5 else 2)
+        key = (str(trajs[0].get("harness") or ""), str(trajs[0].get("effort") or ""))
+        bands[band].setdefault(key, []).append((dist, tid, trajs))
+
+    ordered: list[tuple[str, list[dict[str, Any]]]] = []
+    for band in (0, 1, 2):
+        buckets = bands[band]
+        if not buckets:
+            continue
+        sorted_keys = sorted(buckets.keys())
+        queues = {
+            k: [(tid, trajs) for _dist, tid, trajs in sorted(buckets[k], key=lambda x: (x[0], x[1]))]
+            for k in sorted_keys
+        }
+        idx = 0
+        while any(queues[k] for k in sorted_keys):
+            for k in sorted_keys:
+                if idx < len(queues[k]):
+                    ordered.append(queues[k][idx])
+            idx += 1
+            if all(idx >= len(queues[k]) for k in sorted_keys):
+                break
+    return ordered
+
+
+def order_task_groups(
+    groups_raw: dict[str, list[dict[str, Any]]],
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Uniformly interleave anchor groups across coding groups (moderate difficulty first, stratified)."""
+    coding_raw: list[tuple[str, list[dict[str, Any]]]] = []
+    anchor_raw: list[tuple[str, list[dict[str, Any]]]] = []
+    for tid, trajs in groups_raw.items():
+        if not trajs:
+            continue
+        if _is_anchor_group(trajs):
+            anchor_raw.append((tid, trajs))
+        else:
+            coding_raw.append((tid, trajs))
+
+    coding = _stratify_moderate_first(coding_raw)
+    anchors = _stratify_moderate_first(anchor_raw)
+    if not anchors:
+        return coding
+    if not coding:
+        return anchors
+
+    # Balanced uniform spacing: place each minor item at evenly spaced slots in the major stream.
+    if len(coding) >= len(anchors):
+        major, minor = coding, anchors
+    else:
+        major, minor = anchors, coding
+    n_major = len(major)
+    n_minor = len(minor)
+    slots: dict[int, list[tuple[str, list[dict[str, Any]]]]] = {}
+    for k, item in enumerate(minor):
+        pos = round((k + 1) * n_major / float(n_minor + 1))
+        pos = max(0, min(n_major, pos))
+        slots.setdefault(pos, []).append(item)
+
+    interleaved: list[tuple[str, list[dict[str, Any]]]] = []
+    for i, item in enumerate(major):
+        if i in slots:
+            interleaved.extend(slots[i])
+        interleaved.append(item)
+    if n_major in slots:
+        interleaved.extend(slots[n_major])
+    return interleaved
+
+
 def build_training_records(
     groups_raw: dict[str, list[dict[str, Any]]],
     min_std: float = DAPO_MIN_STD,
@@ -729,7 +909,7 @@ def build_training_records(
     grpo_groups: list[dict[str, Any]] = []
     dpo_pairs: list[dict[str, Any]] = []
 
-    for tid, trajs in sorted(groups_raw.items()):
+    for tid, trajs in order_task_groups(groups_raw):
         if len(trajs) < 2:
             continue
         rewards = [float(t["reward"]) for t in trajs]
@@ -811,7 +991,7 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     t0 = time.monotonic()
     groups_raw: dict[str, list[dict[str, Any]]] = {}
     reflection_records: list[dict[str, Any]] = []
-    first_token_diversify = bool(getattr(args, "first_token_diversify", args.group_size > 1))
+    first_token_diversify = bool(getattr(args, "first_token_diversify", False))
     diversify_tokens = int(getattr(args, "diversify_tokens", 2))
     adaptive_group = bool(getattr(args, "adaptive_group", False))
     group_by_task = bool(getattr(args, "group_by_task", True))
@@ -963,6 +1143,7 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                     groups_raw.setdefault(tid, []).append(traj)
         reflection_records = results
 
+    hydrated_root = getattr(args, "hydrated_root", None)
     grpo_groups, dpo_pairs = build_training_records(groups_raw, min_std=DAPO_MIN_STD)
     out_dir = Path(args.out_dir)
     grpo_path = out_dir / "grpo_groups.jsonl"
@@ -970,10 +1151,20 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     write_jsonl(grpo_path, grpo_groups)
     write_jsonl(dpo_path, dpo_pairs)
     reflection_out = getattr(args, "reflection_out", None)
-    if getattr(args, "emit_reflections", False) or reflection_out:
-        reflection_path = Path(reflection_out) if reflection_out else out_dir / "reflections.jsonl"
-        reflections = build_reflection_traces(reflection_records)
+    opsd_out = getattr(args, "opsd_out", None)
+    emit_ref = bool(getattr(args, "emit_reflections", False) or reflection_out)
+    reflection_path = Path(reflection_out) if reflection_out else out_dir / "reflections.jsonl"
+    opsd_path = (
+        Path(opsd_out)
+        if opsd_out
+        else (reflection_path.parent / "opsd_reflections.jsonl" if reflection_out else out_dir / "opsd_reflections.jsonl")
+    )
+    reflections: list[dict[str, Any]] = []
+    if emit_ref:
+        reflections = build_reflection_traces(reflection_records, hydrated_root=hydrated_root)
         write_jsonl(reflection_path, reflections)
+    opsd_reflections = build_opsd_reflections(reflection_records, hydrated_root=hydrated_root)
+    write_jsonl(opsd_path, opsd_reflections)
 
     elapsed = round(time.monotonic() - t0, 3)
     return {
@@ -987,8 +1178,10 @@ async def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         "dpo_pairs_built": len(dpo_pairs),
         "grpo_path": str(grpo_path),
         "dpo_path": str(dpo_path),
-        "reflection_path": str(reflection_path) if getattr(args, "emit_reflections", False) or reflection_out else "",
-        "reflection_traces": len(reflections) if getattr(args, "emit_reflections", False) or reflection_out else 0,
+        "reflection_path": str(reflection_path) if emit_ref else "",
+        "reflection_traces": len(reflections) if emit_ref else 0,
+        "opsd_reflection_path": str(opsd_path),
+        "opsd_reflection_traces": len(opsd_reflections),
         "elapsed_s": elapsed,
     }
 
@@ -1027,22 +1220,56 @@ def self_test() -> int:
             model="Qwen/Qwen4-35B-A3B",
             api_key="",
             seed=42,
-            first_token_diversify=True,
+            first_token_diversify=False,
             diversify_tokens=2,
-            emit_reflections=False,
+            emit_reflections=True,
             reflection_out=None,
+            opsd_out=None,
         )
         summary = asyncio.run(run_pipeline(args))
         assert summary["grpo_groups_kept"] == 8, summary
         assert summary["dpo_pairs_built"] >= 8, summary
+        assert summary["first_token_diversify"] is False, summary
+        assert summary["opsd_reflection_traces"] > 0, summary
         assert Path(summary["grpo_path"]).is_file()
         assert Path(summary["dpo_path"]).is_file()
+        assert Path(summary["opsd_reflection_path"]).is_file()
+        # Verify B5 corruption inspector flags 2-token EOS prefix turns and passes clean traces.
+        probe_traj = tmp / "probe_trajs.jsonl"
+        write_jsonl(probe_traj, [
+            {
+                "task_id": "bad-0", "sample_idx": 0, "diversify_tokens": 2,
+                "turn_usage": [{"prompt_tokens": 100, "completion_tokens": 2}],
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "ab"},
+                    {"role": "assistant", "content": "real"},
+                ],
+            },
+            {
+                "task_id": "ok-0", "sample_idx": 0, "diversify_tokens": 0,
+                "turn_usage": [{"prompt_tokens": 100, "completion_tokens": 42}],
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "complete answer"},
+                ],
+            },
+        ])
+        b5_report = inspect_b5_trajectories(probe_traj)
+        assert b5_report["b5_corrupted"] == 1 and b5_report["clean"] == 1 and not b5_report["passed"], b5_report
         print(json.dumps({"self_test": "OK", **summary}, indent=2))
     return 0
 
 
-def merge_shard_trajectories(shard_paths: list[Path], out_dir: Path, emit_reflections: bool = True) -> dict[str, Any]:
-    """Merge sharded trajectories.jsonl files and emit unified GRPO, DPO, and reflection records."""
+def merge_shard_trajectories(
+    shard_paths: list[Path],
+    out_dir: Path,
+    emit_reflections: bool = True,
+    hydrated_root: Path | None = None,
+) -> dict[str, Any]:
+    """Merge sharded trajectories.jsonl files and emit unified GRPO, DPO, reflection, and OPSD records."""
     all_records: list[dict[str, Any]] = []
     seen: set[tuple[str, int]] = set()
     for sp in shard_paths:
@@ -1068,8 +1295,10 @@ def merge_shard_trajectories(shard_paths: list[Path], out_dir: Path, emit_reflec
     write_jsonl(out_dir / "dpo_pairs.jsonl", dpo_pairs)
     reflections: list[dict[str, Any]] = []
     if emit_reflections:
-        reflections = build_reflection_traces(all_records)
+        reflections = build_reflection_traces(all_records, hydrated_root=hydrated_root)
         write_jsonl(out_dir / "reflections.jsonl", reflections)
+    opsd_reflections = build_opsd_reflections(all_records, hydrated_root=hydrated_root)
+    write_jsonl(out_dir / "opsd_reflections.jsonl", opsd_reflections)
     return {
         "mode": "merge",
         "shards": [str(p) for p in shard_paths],
@@ -1078,6 +1307,7 @@ def merge_shard_trajectories(shard_paths: list[Path], out_dir: Path, emit_reflec
         "grpo_groups_kept": len(grpo_groups),
         "dpo_pairs_built": len(dpo_pairs),
         "reflection_traces": len(reflections),
+        "opsd_reflection_traces": len(opsd_reflections),
         "out_dir": str(out_dir),
     }
 
@@ -1119,23 +1349,35 @@ def main() -> int:
     diversify = ap.add_mutually_exclusive_group()
     diversify.add_argument(
         "--first-token-diversify", dest="first_token_diversify", action="store_true",
-        help="Sample a distinct short prefix for each rollout in groups larger than one (default)",
+        help="Opt-in: sample a distinct short prefix for each rollout (off by default to avoid 2-token EOS turns)",
     )
     diversify.add_argument(
         "--no-first-token-diversify", dest="first_token_diversify", action="store_false",
-        help="Disable prefix diversification",
+        help="Disable prefix diversification and use per-rollout temperature/seed spread (default)",
     )
-    ap.set_defaults(first_token_diversify=True)
+    ap.set_defaults(first_token_diversify=False)
     ap.add_argument("--diversify-tokens", type=int, default=2, choices=(1, 2))
     ap.add_argument("--emit-reflections", action="store_true", help="Write failed-rollout recovery traces")
     ap.add_argument("--reflection-out", type=Path, help="Optional JSONL path; enables reflection output")
+    ap.add_argument("--opsd-out", type=Path, help="Optional output path for opsd_reflections.jsonl")
+    ap.add_argument("--inspect-b5", type=Path, default=None,
+                    help="Inspect an existing trajectories.jsonl for B5 2-token EOS / double-assistant corruption")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         return self_test()
+    if args.inspect_b5 is not None:
+        report = inspect_b5_trajectories(args.inspect_b5)
+        print(json.dumps(report, indent=2))
+        return 0 if report["passed"] else 1
     if args.merge_trajectories:
-        summary = merge_shard_trajectories(args.merge_trajectories, args.out_dir, emit_reflections=True)
+        summary = merge_shard_trajectories(
+            args.merge_trajectories,
+            args.out_dir,
+            emit_reflections=True,
+            hydrated_root=args.hydrated_root,
+        )
         print(json.dumps(summary, indent=2))
         return 0
     summary = asyncio.run(run_pipeline(args))
