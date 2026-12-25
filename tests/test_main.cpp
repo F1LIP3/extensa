@@ -15,6 +15,7 @@
 #include "test_w100_t1d_hc_shared.hpp"
 #include "test_w100_q6_b1_cpu.hpp"
 #include "test_w100_wave2a_b8_verify.hpp"
+#include "test_w100_wave2d_small_bw.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "extensa/models/qwen4_moe/lora.hpp"
 #include "test_w1_cpu.hpp"
@@ -1621,6 +1622,7 @@ int main(int argc, char** argv) {
     bool cpu_only = false;
     bool real_compact_only = false;
     bool real_dump_parity_only = false;
+    bool wave2d_only = false;
     std::string filter;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cpu-only") == 0) {
@@ -1633,7 +1635,20 @@ int main(int argc, char** argv) {
             filter = argv[++i];
         } else if (std::strncmp(argv[i], "--filter=", 9) == 0) {
             filter = argv[i] + 9;
+        } else if (std::strcmp(argv[i], "--wave2d") == 0) {
+            wave2d_only = true;
         }
+    }
+    if (wave2d_only) {
+        extensa::tests::test_w100_t1d_hc_shared_5090_cpu();
+        extensa::tests::test_w100_wave2d_small_bw_cpu();
+        if (!cpu_only) {
+            extensa::tests::test_w100_wave2d_router_pdl_gpu();
+            extensa::tests::test_w100_wave2d_hc_opt_gpu();
+            extensa::tests::test_w100_wave2d_shared_mxfp8_gpu();
+        }
+        std::printf("ALL WAVE2D SMALL-BLACKWELL TESTS PASSED!\n");
+        return 0;
     }
     if (!filter.empty()) {
         uint32_t matched = 0u;
@@ -1723,6 +1738,7 @@ int main(int argc, char** argv) {
     extensa::tests::test_w100_q6_b1_and_l2_hints_cpu();
     extensa::tests::test_w100_wave2a_b8_verify_cpu();
     extensa::tests::test_pillar1_l2_and_bitmask_cpu();
+    extensa::tests::test_w100_wave2d_small_bw_cpu();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_dflash2_bounds_cpu();
     extensa::tests::test_w5a_adaptive_v();
@@ -1755,6 +1771,9 @@ int main(int argc, char** argv) {
     extensa::tests::run_w2_lmhead_tests_and_microbench();
     extensa::tests::run_w2_prefill_tests_and_microbench();
     test_w5_router_top8_plan_parity();
+    extensa::tests::test_w100_wave2d_router_pdl_gpu();
+    extensa::tests::test_w100_wave2d_hc_opt_gpu();
+    extensa::tests::test_w100_wave2d_shared_mxfp8_gpu();
     test_w5_q6_fusion_parity();
     test_w5_gdn_qsa_parity();
     test_w5_spec_fold_parity();

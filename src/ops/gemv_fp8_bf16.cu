@@ -569,6 +569,96 @@ __global__ void gemv_bf16_batch_block_kernel(const uint16_t* __restrict__ w_bf16
     }
 }
 
+// Small-Blackwell / hybrid PDL variant of gemv_bf16_batch_block_kernel<B> for the [256, 2048] BF16 router
+// (cols == 2048 -> exactly two 8-BF16 chunks per thread and row). The router sits on the hybrid critical path
+// (router -> top-8 -> mapped publish -> host CPU misses), so:
+//   - every constant weight load of the CTA is issued before pdl_wait() (overlapping the predecessor hc.up
+//     epilogue and the launch gap); activations are read with coherent loads afterwards;
+//   - each CTA owns R rows and reuses every activation float4 across them (the legacy 1-row CTAs re-read the
+//     whole [B, 2048] FP32 activation block 256 times: 16 MiB of L1/L2 traffic at B=8).
+// Per (row, b) the FMA order (chunk tid, then tid + 128), the warp_sum tree and the cross-warp reduction are
+// identical to gemv_bf16_batch_block_kernel<B>, so the logits are bit-exact.
+template <int B, int R>
+__global__ void __launch_bounds__(128)
+gemv_bf16_batch_block_pdl_kernel(const uint16_t* __restrict__ w_bf16,
+                                 const float* __restrict__ x,
+                                 float* __restrict__ y,
+                                 uint32_t rows) {
+    constexpr uint32_t kCols = 2048u;
+    const uint32_t row0 = blockIdx.x * R;
+    const uint32_t tid = threadIdx.x;
+    uint4 w[R][2];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const uint4* w_vec = reinterpret_cast<const uint4*>(w_bf16 + static_cast<size_t>(row0 + r) * kCols);
+        w[r][0] = w_vec[tid];
+        w[r][1] = w_vec[tid + 128u];
+    }
+    ::extensa::pdl_wait();
+    asm volatile("" ::: "memory");
+
+    float acc[R][B];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int b = 0; b < B; ++b) acc[r][b] = 0.0f;
+    }
+#pragma unroll
+    for (uint32_t ci = 0; ci < 2u; ++ci) {
+        const uint32_t xoff = (tid + ci * 128u) * 8u;
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float* xb = x + static_cast<size_t>(b) * kCols + xoff;
+            const float4 x0 = ld_coherent_f4(xb);
+            const float4 x1 = ld_coherent_f4(xb + 4u);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint4 wb = w[r][ci];
+                const float2 a0 = bf16x2_to_f32x2(wb.x);
+                const float2 a1 = bf16x2_to_f32x2(wb.y);
+                const float2 a2 = bf16x2_to_f32x2(wb.z);
+                const float2 a3 = bf16x2_to_f32x2(wb.w);
+                float s = acc[r][b];
+                s = fmaf(a0.x, x0.x, s);
+                s = fmaf(a0.y, x0.y, s);
+                s = fmaf(a1.x, x0.z, s);
+                s = fmaf(a1.y, x0.w, s);
+                s = fmaf(a2.x, x1.x, s);
+                s = fmaf(a2.y, x1.y, s);
+                s = fmaf(a3.x, x1.z, s);
+                s = fmaf(a3.y, x1.w, s);
+                acc[r][b] = s;
+            }
+        }
+    }
+
+    // Early trigger: the dependent grid (router top-8 plan / publish) still blocks in pdl_wait() until this grid
+    // completes and its stores are visible; only its launch latency is hidden.
+    ::extensa::pdl_trigger();
+
+    __shared__ float smem[R][B][4];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float s = warp_sum(acc[r][b]);
+            if ((tid & 31u) == 0) smem[r][b][tid >> 5] = s;
+        }
+    }
+    __syncthreads();
+    if (tid < 32u) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                float total = (tid < 4u) ? smem[r][b][tid] : 0.0f;
+                total = warp_sum(total);
+                if (tid == 0) y[static_cast<size_t>(b) * rows + row0 + r] = total;
+            }
+        }
+    }
+}
+
 // Non-atomic paired BF16 GEMV for dual small-row matrices (e.g. gdn_in_a + gdn_in_b [32, 2048] -> 64 CTAs).
 // blockIdx.x in [0, rows) computes w_a -> y_a; blockIdx.x in [rows, 2*rows) computes w_b -> y_b.
 template <int B>
@@ -2006,6 +2096,270 @@ gemv_mxfp8_f16in_tc_batch_lb512_kernel(const uint8_t* __restrict__ w_data,
     if constexpr (PdlV2) ::extensa::pdl_trigger();
 }
 
+// =============================================================================
+// Wave 2D Phase 2: Small-Blackwell (< 128 SMs, PDL v2) Wave-Balanced MXFP8 Shared Expert
+//   1. shared_gate_up_splitk2_mxfp8_tc_sb_kernel: 129 CTAs (32 tiles x 2 g/u x 2 SplitK + 1 gate)
+//      = 4.96 waves on 26 SMs (25/26 SMs busy in wave 5 vs 7/26 in legacy 33-CTA kernel), full
+//      m16n8k16 TC, 2-stage software-pipelined MXFP8 loads with evict_first, partials in-place
+//      in idle out_dev (0 extra VRAM).
+//   2. shared_swiglu_reduce_splitk2_sb_kernel: 16-CTA L2-resident SwiGLU -> inter_f16 (PDL-chained).
+//   3. gemv_mxfp8_f16in_tc_batch_sb512_kernel: 256 CTAs (8-row HalfTile, 9.85 waves
+//      on 26 SMs, ~42 regs = 12 CTAs/SM), all 4 K-blocks preloaded before pdl_wait()
+//      with evict_first, exact 32-elem FP32 UE8M0 scaling, coalesced epilogue.
+// =============================================================================
+template <bool StreamHints>
+__global__ void __launch_bounds__(128, 6)
+shared_gate_up_splitk2_mxfp8_tc_sb_kernel(const uint8_t* __restrict__ gate_w,
+                                          const uint8_t* __restrict__ gate_sc,
+                                          const uint8_t* __restrict__ up_w,
+                                          const uint8_t* __restrict__ up_sc,
+                                          const uint16_t* __restrict__ exp_gate_bf16,
+                                          const float* __restrict__ x_f32,
+                                          const uint16_t* __restrict__ x_f16,
+                                          float* __restrict__ partials_out,
+                                          float* __restrict__ gate_scalar,
+                                          uint32_t batch,
+                                          uint32_t inter_size,
+                                          uint32_t hidden_size,
+                                          uint32_t n_row_tiles) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_gu_ctas = n_row_tiles * 4u;
+
+    if (blockIdx.x == n_gu_ctas) {
+        const uint32_t k_first = tid * 4u;
+        const uint2 pre_wb = (k_first < hidden_size)
+                                 ? *reinterpret_cast<const uint2*>(exp_gate_bf16 + k_first)
+                                 : make_uint2(0u, 0u);
+        ::extensa::pdl_wait();
+        const float* x_coh = pdl_coherent(x_f32);
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (uint32_t k = k_first; k < hidden_size; k += 128u * 4u) {
+            const uint2 wb = (k == k_first) ? pre_wb : *reinterpret_cast<const uint2*>(exp_gate_bf16 + k);
+            const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb.x));
+            const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb.y));
+#pragma unroll
+            for (uint32_t b = 0u; b < 8u; ++b) {
+                if (b < batch) {
+                    const float4 xv = ld_coherent_f4(x_coh + static_cast<size_t>(b) * hidden_size + k);
+                    acc[b] = fmaf(w01.x, xv.x, fmaf(w01.y, xv.y, fmaf(w23.x, xv.z, fmaf(w23.y, xv.w, acc[b]))));
+                }
+            }
+        }
+        ::extensa::pdl_trigger();
+        __shared__ float s_g[8][4];
+#pragma unroll
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            if (b < batch) {
+                const float ws = warp_sum(acc[b]);
+                if (lane == 0u) s_g[b][warp] = ws;
+            }
+        }
+        __syncthreads();
+        if (tid < batch) {
+            gate_scalar[tid] = (s_g[tid][0] + s_g[tid][1]) + (s_g[tid][2] + s_g[tid][3]);
+        }
+        return;
+    }
+
+    const uint32_t slot_idx = blockIdx.x / n_row_tiles;  // 0=g_lo, 1=g_hi, 2=u_lo, 3=u_hi
+    const bool is_up = (slot_idx >= 2u);
+    const uint32_t kh = slot_idx & 1u;
+    const uint32_t tile = blockIdx.x - slot_idx * n_row_tiles;
+
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint32_t row0 = tile * 16u;
+    const uint32_t r0 = row0 + g;
+    const uint32_t r1 = row0 + g + 8u;
+    const bool r0_ok = (r0 < inter_size);
+    const bool r1_ok = (r1 < inter_size);
+    const uint32_t r0_s = r0_ok ? r0 : (inter_size - 1u);
+    const uint32_t r1_s = r1_ok ? r1 : (inter_size - 1u);
+
+    const uint32_t n_kblk = hidden_size >> 5;
+    const uint32_t half_kblk = n_kblk >> 1;
+    const uint32_t blk_beg = kh ? half_kblk : 0u;
+    const uint32_t blk_end = kh ? n_kblk : half_kblk;
+    const uint64_t pol = stream_evict_policy<StreamHints>();
+
+    const uint8_t* w_base = is_up ? up_w : gate_w;
+    const uint8_t* s_base = is_up ? up_sc : gate_sc;
+    const uint8_t* w_r0 = w_base + static_cast<size_t>(r0_s) * hidden_size;
+    const uint8_t* w_r1 = w_base + static_cast<size_t>(r1_s) * hidden_size;
+    const uint8_t* s_r0 = s_base + static_cast<size_t>(r0_s) * n_kblk;
+    const uint8_t* s_r1 = s_base + static_cast<size_t>(r1_s) * n_kblk;
+
+    // Preload step-0 MXFP8 weights & scales BEFORE pdl_wait().
+    uint32_t blk0 = blk_beg + warp;
+    uint2 cur_w0 = make_uint2(0u, 0u), cur_w1 = make_uint2(0u, 0u);
+    uint8_t cur_s0 = 0u, cur_s1 = 0u;
+    if (blk0 < blk_end) {
+        const uint32_t k0 = blk0 << 5;
+        cur_w0 = ld_w_u2<StreamHints>(w_r0 + k0 + c * 8u, pol);
+        cur_w1 = ld_w_u2<StreamHints>(w_r1 + k0 + c * 8u, pol);
+        cur_s0 = s_r0[blk0];
+        cur_s1 = s_r1[blk0];
+    }
+
+    ::extensa::pdl_wait();
+    const uint16_t* x_g = (g < batch) ? (pdl_coherent(x_f16) + static_cast<size_t>(g) * hidden_size) : nullptr;
+
+    float d[4] = {0.f, 0.f, 0.f, 0.f};
+    for (uint32_t blk = blk0; blk < blk_end; blk += 4u) {
+        const uint32_t nxt_blk = blk + 4u;
+        uint2 nxt_w0 = cur_w0, nxt_w1 = cur_w1;
+        uint8_t nxt_s0 = cur_s0, nxt_s1 = cur_s1;
+        if (nxt_blk < blk_end) {
+            const uint32_t nk0 = nxt_blk << 5;
+            nxt_w0 = ld_w_u2<StreamHints>(w_r0 + nk0 + c * 8u, pol);
+            nxt_w1 = ld_w_u2<StreamHints>(w_r1 + nk0 + c * 8u, pol);
+            nxt_s0 = s_r0[nxt_blk];
+            nxt_s1 = s_r1[nxt_blk];
+        }
+
+        const uint32_t k0 = blk << 5;
+        uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+        if (x_g != nullptr) xv = ld_coherent_u4(x_g + k0 + c * 8u);
+
+        const uint32_t a0_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(cur_w0.x & 0xFFFFu));
+        const uint32_t a1_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(cur_w1.x & 0xFFFFu));
+        const uint32_t a2_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(cur_w0.x >> 16));
+        const uint32_t a3_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(cur_w1.x >> 16));
+        const uint32_t a0_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(cur_w0.y & 0xFFFFu));
+        const uint32_t a1_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(cur_w1.y & 0xFFFFu));
+        const uint32_t a2_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(cur_w0.y >> 16));
+        const uint32_t a3_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(cur_w1.y >> 16));
+
+        const float sc0 = ue8m0_to_f32(cur_s0);
+        const float sc1 = ue8m0_to_f32(cur_s1);
+
+        float t[4] = {0.f, 0.f, 0.f, 0.f};
+        mma_m16n8k16_f16(t, a0_0, a1_0, a2_0, a3_0, xv.x, xv.y);
+        mma_m16n8k16_f16(t, a0_1, a1_1, a2_1, a3_1, xv.z, xv.w);
+        d[0] = fmaf(t[0], sc0, d[0]);
+        d[1] = fmaf(t[1], sc0, d[1]);
+        d[2] = fmaf(t[2], sc1, d[2]);
+        d[3] = fmaf(t[3], sc1, d[3]);
+
+        cur_w0 = nxt_w0;
+        cur_w1 = nxt_w1;
+        cur_s0 = nxt_s0;
+        cur_s1 = nxt_s1;
+    }
+
+    ::extensa::pdl_trigger();
+
+    __shared__ float s_red[4][16][9];
+    const uint32_t col0 = 2u * c, col1 = 2u * c + 1u;
+    s_red[warp][g][col0] = d[0];
+    s_red[warp][g][col1] = d[1];
+    s_red[warp][g + 8u][col0] = d[2];
+    s_red[warp][g + 8u][col1] = d[3];
+    __syncthreads();
+
+    // 4-warp coalesced FP32 partial store into idle out_dev.
+    const uint32_t r = lane & 15u;
+    const uint32_t b = warp + ((lane >> 4) << 2);
+    if (b < batch && (row0 + r) < inter_size) {
+        const float sum = (s_red[0][r][b] + s_red[1][r][b]) + (s_red[2][r][b] + s_red[3][r][b]);
+        partials_out[(static_cast<size_t>(slot_idx) * batch + b) * inter_size + row0 + r] = sum;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+shared_swiglu_reduce_splitk2_sb_kernel(const float* __restrict__ partials,
+                                       uint16_t* __restrict__ inter_f16,
+                                       uint32_t total_elems) {
+    ::extensa::pdl_wait();
+    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    if (idx < total_elems) {
+        const float* p = pdl_coherent(partials);
+        const float gv = ld_coherent_f32(p + idx) + ld_coherent_f32(p + static_cast<size_t>(total_elems) + idx);
+        const float uv = ld_coherent_f32(p + static_cast<size_t>(total_elems) * 2u + idx) +
+                         ld_coherent_f32(p + static_cast<size_t>(total_elems) * 3u + idx);
+        inter_f16[idx] = f32_to_f16_clamped((gv / (1.0f + __expf(-gv))) * uv);
+    }
+    ::extensa::pdl_trigger();
+}
+
+template <bool StreamHints>
+__global__ void __launch_bounds__(128, 8)
+gemv_mxfp8_f16in_tc_batch_sb512_kernel(const uint8_t* __restrict__ w_data,
+                                       const uint8_t* __restrict__ w_scales,
+                                       const uint16_t* __restrict__ x_f16,
+                                       float* __restrict__ y,
+                                       uint32_t batch,
+                                       uint32_t rows) {
+    constexpr uint32_t kCols = 512u;
+    constexpr uint32_t kNKblk = 16u;  // 4 K-blocks per warp
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint32_t row0 = blockIdx.x * 8u;
+    const uint32_t r0 = row0 + g;
+    const bool r0_ok = (r0 < rows);
+    const uint32_t r0_s = r0_ok ? r0 : (rows - 1u);
+    const uint64_t pol = stream_evict_policy<StreamHints>();
+
+    const uint8_t* w_r0 = w_data + static_cast<size_t>(r0_s) * kCols;
+    const uint8_t* s_r0 = w_scales + static_cast<size_t>(r0_s) * kNKblk;
+
+    // Preload ALL 4 MXFP8 K-blocks & scales BEFORE pdl_wait() (8-row HalfTile -> ~42 regs, 256 CTAs).
+    uint2 w0[4];
+    uint8_t s0[4];
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t blk = warp + 4u * i;
+        const uint32_t k0 = blk << 5;
+        w0[i] = ld_w_u2<StreamHints>(w_r0 + k0 + c * 8u, pol);
+        s0[i] = s_r0[blk];
+    }
+
+    ::extensa::pdl_wait();
+    const uint16_t* x_g = (g < batch) ? (pdl_coherent(x_f16) + static_cast<size_t>(g) * kCols) : nullptr;
+
+    float d[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t k0 = (warp + 4u * i) << 5;
+        uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+        if (x_g != nullptr) xv = ld_coherent_u4(x_g + k0 + c * 8u);
+
+        const uint32_t a0_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0[i].x & 0xFFFFu));
+        const uint32_t a2_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0[i].x >> 16));
+        const uint32_t a0_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0[i].y & 0xFFFFu));
+        const uint32_t a2_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0[i].y >> 16));
+        const float sc0 = ue8m0_to_f32(s0[i]);
+
+        float t[4] = {0.f, 0.f, 0.f, 0.f};
+        mma_m16n8k16_f16(t, a0_0, 0u, a2_0, 0u, xv.x, xv.y);
+        mma_m16n8k16_f16(t, a0_1, 0u, a2_1, 0u, xv.z, xv.w);
+        d[0] = fmaf(t[0], sc0, d[0]);
+        d[1] = fmaf(t[1], sc0, d[1]);
+    }
+
+    ::extensa::pdl_trigger();
+
+    __shared__ float s_red[4][8][9];
+    const uint32_t col0 = 2u * c, col1 = 2u * c + 1u;
+    s_red[warp][g][col0] = d[0];
+    s_red[warp][g][col1] = d[1];
+    __syncthreads();
+
+    // 4-warp coalesced FP32 output store (32B sector transactions per token).
+    const uint32_t r = lane & 7u;
+    const uint32_t b = (warp << 1) + ((lane >> 3) & 1u);
+    if ((lane & 16u) == 0u && b < batch && (row0 + r) < rows) {
+        y[static_cast<size_t>(b) * rows + row0 + r] =
+            (s_red[0][r][b] + s_red[1][r][b]) + (s_red[2][r][b] + s_red[3][r][b]);
+    }
+}
+
 // Large-Blackwell wide-grid MXFP8 shared gate+up+SwiGLU + shared_expert_gate (batch <= 8):
 // 1 output row/CTA (inter_size + 1 = 513 CTAs on 170 SMs = 3.02 CTAs/SM vs 33 CTAs in the 16-row TC kernel!).
 // 128 threads/CTA: warps 0..1 accumulate gate[row], warps 2..3 accumulate up[row]. Each warp-step reads
@@ -3183,6 +3537,47 @@ bool hc_read_fused_fp8_batch(const Fp8Matrix& down,
     return true;
 }
 
+namespace {
+std::atomic<int> g_small_bw_router_pdl_override{-1};
+std::atomic<int> g_small_bw_shared_mxfp8_override{-1};
+}  // namespace
+
+bool small_bw_router_pdl_enabled() {
+    const int ov = g_small_bw_router_pdl_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* v = std::getenv("EXTENSA_SMALL_BW_ROUTER_PDL");
+        return !(v && v[0] != '\0' && std::atoi(v) == 0);
+    }();
+    return env_on;
+}
+
+void small_bw_router_pdl_set_override(int mode) {
+    g_small_bw_router_pdl_override.store(mode, std::memory_order_relaxed);
+}
+
+int small_bw_router_pdl_get_override() {
+    return g_small_bw_router_pdl_override.load(std::memory_order_relaxed);
+}
+
+bool small_bw_shared_mxfp8_enabled() {
+    const int ov = g_small_bw_shared_mxfp8_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* v = std::getenv("EXTENSA_SMALL_BW_SHARED_MXFP8");
+        return !(v && v[0] != '\0' && std::atoi(v) == 0);
+    }();
+    return env_on;
+}
+
+void small_bw_shared_mxfp8_set_override(int mode) {
+    g_small_bw_shared_mxfp8_override.store(mode, std::memory_order_relaxed);
+}
+
+int small_bw_shared_mxfp8_get_override() {
+    return g_small_bw_shared_mxfp8_override.load(std::memory_order_relaxed);
+}
+
 bool gemv_bf16(const uint16_t* w_bf16_dev,
                const float* x_dev,
                float* y_dev,
@@ -3226,6 +3621,9 @@ bool gemv_bf16_batch(const uint16_t* w_bf16_dev,
     }
     auto cs = static_cast<cudaStream_t>(stream);
     const bool use_splitk = (rows <= 32u && cols >= 2048u);
+    // Small Blackwell / hybrid (< 128 SMs): PDL weight-preload variant for cols == 2048 (the router).
+    const bool use_pdl_block = !use_splitk && cols == 2048u && small_bw_router_pdl_active(pdl_v2_enabled(),
+                                                                                          large_blackwell_decode());
     const uint32_t split_k = (rows <= 4u) ? 16u : 4u;
     if (use_splitk) {
         cudaError_t ze = cudaMemsetAsync(y_dev, 0, static_cast<size_t>(batch) * rows * sizeof(float), cs);
@@ -3252,6 +3650,29 @@ bool gemv_bf16_batch(const uint16_t* w_bf16_dev,
                 case 8: gemv_bf16_batch_splitk_kernel<8><<<grid, 128u, 0, cs>>>(w_bf16_dev, xb, yb, rows, cols, split_k); break;
                 default: break;
             }
+        } else if (use_pdl_block && b >= 2u) {
+            // R = rows per CTA: 2 for B >= 5 (activation reuse wins once the [B, 2048] block is >= 40 KB),
+            // 1 for B <= 4 (256 CTAs keep more weight bytes in flight). Measured on the 26-SM RTX 5060 Laptop.
+            const int rsel = small_bw_router_rows_per_cta(b);
+            auto launch_r = [&](auto r_tag) -> bool {
+                constexpr int RR = decltype(r_tag)::value;
+                auto launch = [&](auto kernel) {
+                    return ::extensa::pdl_launch("gemv_bf16_batch_block_pdl", err, kernel, dim3(rows / RR), dim3(128u),
+                                                 0, cs, w_bf16_dev, xb, yb, rows);
+                };
+                switch (b) {
+                    case 2: return launch(gemv_bf16_batch_block_pdl_kernel<2, RR>);
+                    case 3: return launch(gemv_bf16_batch_block_pdl_kernel<3, RR>);
+                    case 4: return launch(gemv_bf16_batch_block_pdl_kernel<4, RR>);
+                    case 5: return launch(gemv_bf16_batch_block_pdl_kernel<5, RR>);
+                    case 6: return launch(gemv_bf16_batch_block_pdl_kernel<6, RR>);
+                    case 7: return launch(gemv_bf16_batch_block_pdl_kernel<7, RR>);
+                    default: return launch(gemv_bf16_batch_block_pdl_kernel<8, RR>);
+                }
+            };
+            const bool ok = rsel == 2 ? launch_r(std::integral_constant<int, 2>{})
+                                      : launch_r(std::integral_constant<int, 1>{});
+            if (!ok) return false;
         } else {
             switch (b) {
                 case 1:
@@ -3578,6 +3999,53 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
         // with evict_first weight hints to saturate 170 SMs instead of starving 80% of the GPU on 33 CTAs.
         // Small / hybrid GPUs (e.g. RTX 5060 Laptop) and batch 9..16 keep the exact 16-row m16n8k16 TC kernels.
         const bool large_bw = large_blackwell_decode();
+        const bool pdl_v2 = pdl_v2_enabled();
+        if (small_bw_shared_mxfp8_active(pdl_v2, large_bw, batch, gate_w.rows, gate_w.cols)) {
+            if (!x_f16_ready) {
+                if (!::extensa::pdl_launch("f32_to_f16_vec", err, f32_to_f16_vec_pdl_kernel<true>,
+                                           dim3((total_x + 1023u) / 1024u), dim3(256u), 0, cs,
+                                           x_dev, x_f16_dev, total_x)) {
+                    return false;
+                }
+            }
+            const uint32_t n_row_tiles = gate_w.rows / 16u;
+            const uint32_t gu_grid = n_row_tiles * 4u + 1u;
+            if (!::extensa::pdl_launch("shared_gate_up_splitk2_mxfp8_tc_sb", err,
+                                       shared_gate_up_splitk2_mxfp8_tc_sb_kernel<true>,
+                                       dim3(gu_grid), dim3(128u), 0, cs,
+                                       gate_w.data, gate_w.scales, up_w.data, up_w.scales, expert_gate_bf16,
+                                       x_dev, static_cast<const uint16_t*>(x_f16_dev), out_dev, gate_scalar_dev,
+                                       batch, gate_w.rows, gate_w.cols, n_row_tiles)) {
+                return false;
+            }
+            const uint32_t sw_elems = batch * gate_w.rows;
+            if (!::extensa::pdl_launch("shared_swiglu_reduce_splitk2_sb", err,
+                                       shared_swiglu_reduce_splitk2_sb_kernel,
+                                       dim3((sw_elems + 255u) / 256u), dim3(256u), 0, cs,
+                                       static_cast<const float*>(out_dev), inter_f16_dev, sw_elems)) {
+                return false;
+            }
+            if (down_w.cols == 512u) {
+                const uint32_t n_dn_blocks = (down_w.rows + 7u) / 8u;
+                if (!::extensa::pdl_launch("gemv_mxfp8_f16in_tc_batch_sb512", err,
+                                           gemv_mxfp8_f16in_tc_batch_sb512_kernel<true>,
+                                           dim3(n_dn_blocks), dim3(128u), 0, cs,
+                                           down_w.data, down_w.scales, static_cast<const uint16_t*>(inter_f16_dev),
+                                           out_dev, batch, down_w.rows)) {
+                    return false;
+                }
+            } else {
+                const uint32_t n_dn_blocks = (down_w.rows + 15u) / 16u;
+                if (!::extensa::pdl_launch("gemv_mxfp8_f16in_tc_batch", err,
+                                           gemv_mxfp8_f16in_tc_batch_kernel<false, false, true>,
+                                           dim3(n_dn_blocks), dim3(128u), 0, cs,
+                                           down_w.data, down_w.scales, static_cast<const uint16_t*>(inter_f16_dev),
+                                           out_dev, batch, down_w.rows, down_w.cols)) {
+                    return false;
+                }
+            }
+            return true;
+        }
         const bool half_tile = false;
         const uint32_t tile_rows = half_tile ? 8u : 16u;
         auto run = [&](auto pdl_tag) -> bool {
