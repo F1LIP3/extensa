@@ -737,7 +737,9 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_qwen4(const std::vector<Chat
                 }
                 ++i;
             }
-            if (unresolved) {
+            bool has_images = false;
+            for (size_t k = run_start; k < i; ++k) has_images |= !messages[k].parts.empty();
+            if (unresolved || has_images) {
                 for (size_t k = run_start; k < i; ++k) order.push_back(k);
             } else {
                 std::stable_sort(run.begin(), run.end(),

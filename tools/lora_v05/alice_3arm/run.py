@@ -220,7 +220,7 @@ def _validate_stage_metrics(stage, stage_dir):
         for m in metrics:
             val = m.get("clipped_forward_kl", m.get("loss"))
             require(val is not None and math.isfinite(float(val)), "nonfinite OPSD metric")
-            kl = m.get("base_kl", m.get("kl"))
+            kl = m.get("unprivileged_base_kl", m.get("base_kl", m.get("kl")))
             if kl is not None:
                 require(0.0 <= float(kl) <= limit, f"OPSD KL gate failed: {kl}")
     else:
@@ -262,6 +262,7 @@ def train(stage, model, pairs, groups, out, pi, dry):
             "248320",
             "--max-seq-len",
             "16384",
+            "--fail-on-stop",
         ]
         if dry:
             output = subprocess.check_output(cmd + ["--dry-run-vram"], text=True)

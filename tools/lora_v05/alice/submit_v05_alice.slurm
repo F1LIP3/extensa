@@ -97,6 +97,16 @@ run_trainer() {
     return "$rc"
 }
 
+sanitize_latest() {
+    local ckpt
+    ckpt=$(find "$1" -maxdepth 1 -type d -name 'ckpt-*' | sort | tail -n1)
+    if [[ -z "$ckpt" ]]; then
+        echo "[alice-v05] ERROR: no ckpt-* directory found under $1" >&2
+        return 1
+    fi
+    python3 "$SCRIPT_DIR/sanitize_adapter.py" --fix "$ckpt"
+}
+
 case "$STAGE" in
     gate0)
         echo "[alice-v05] Gate 0: validate 40-pair attention-only spec & 3-arm dry-run plans"
@@ -132,7 +142,7 @@ case "$STAGE" in
             --global-batch 16 --epochs 1.5 \
             --max-seq-len "${MAX_SEQ_LEN:-16384}" \
             --kl-chunk "${KL_CHUNK_TOKENS:-128}"
-        python3 "$SCRIPT_DIR/sanitize_adapter.py" --fix "$OUT_DIR/v05_entropo_dpo"
+        sanitize_latest "$OUT_DIR/v05_entropo_dpo"
         ;;
     grpo)
         echo "[alice-v05] CHALLENGER: 1-epoch 40-pair attention-only Dr.GRPO + DAPO Clip-Higher"
@@ -145,7 +155,7 @@ case "$STAGE" in
             --lr 2.0e-5 --target-kl 0.006 --kl-ceiling 0.010 \
             --global-batch 24 --max-seq-len "${MAX_SEQ_LEN:-16384}" \
             --kl-chunk "${KL_CHUNK_TOKENS:-128}"
-        python3 "$SCRIPT_DIR/sanitize_adapter.py" --fix "$OUT_DIR/v05_drgrpo_1ep"
+        sanitize_latest "$OUT_DIR/v05_drgrpo_1ep"
         ;;
     opsd)
         echo "[alice-v05] ARM A: OPSD with frozen step-0 teacher and chunked clipped forward-KL"
@@ -153,8 +163,9 @@ case "$STAGE" in
             --data "${OPSD_DATA:-$DATA_DIR/opsd_reflections.jsonl}" \
             --model-dir "$MODEL_DIR" --out-dir "$OUT_DIR/v05_opsd" \
             --tau "${OPSD_TAU:-5.0}" --kl-chunk-tokens "${KL_CHUNK_TOKENS:-128}" \
-            --vocab-size 248320 --max-seq-len "${MAX_SEQ_LEN:-16384}"
-        python3 "$SCRIPT_DIR/sanitize_adapter.py" --fix "$OUT_DIR/v05_opsd"
+            --vocab-size 248320 --max-seq-len "${MAX_SEQ_LEN:-16384}" \
+            --fail-on-stop
+        sanitize_latest "$OUT_DIR/v05_opsd"
         ;;
     dapo)
         echo "[alice-v05] ARM B: DAPO token normalization and thinking-token shaping"
@@ -167,7 +178,7 @@ case "$STAGE" in
             --lr 2.0e-5 --target-kl 0.006 --kl-ceiling 0.010 \
             --global-batch 24 --max-seq-len "${MAX_SEQ_LEN:-16384}" \
             --kl-chunk "${KL_CHUNK_TOKENS:-128}"
-        python3 "$SCRIPT_DIR/sanitize_adapter.py" --fix "$OUT_DIR/v05_dapo"
+        sanitize_latest "$OUT_DIR/v05_dapo"
         ;;
     qat)
         echo "[alice-v05] CONDITIONAL post-winner polish only (swapped out of 3-arm sweep)"
@@ -176,7 +187,7 @@ case "$STAGE" in
             --out-dir "$OUT_DIR/v05_qat" --coef "${QAT_COEF:-1.0}" \
             --temperature "${QAT_TEMPERATURE:-1.0}" \
             --kl-chunk-tokens "${KL_CHUNK_TOKENS:-128}"
-        python3 "$SCRIPT_DIR/sanitize_adapter.py" --fix "$OUT_DIR/v05_qat"
+        sanitize_latest "$OUT_DIR/v05_qat"
         ;;
     bundle)
         echo "[alice-v05] Preflight 3-arm plans (OPSD, DAPO, EntroPO-DPO+RPO) before packaging"

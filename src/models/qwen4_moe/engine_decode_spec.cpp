@@ -106,8 +106,11 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         return true;
     }
 
-    // Fallback to single-token decode if no drafter, only 1 token left, or near context limit
-    if (!has_drafter() || max_new_tokens <= 1u || pos_ + 2 > static_cast<int32_t>(max_ctx_)) {
+    // Fallback to single-token decode if no drafter, only 1 token left, near context limit,
+    // or waiting for `</think>` under stochastic sampling (dropping drafted `</think>` before
+    // rejection sampling would bias P(</think>) downward).
+    if (!has_drafter() || max_new_tokens <= 1u || (wait_think_end >= 0 && params.temperature > 0.0f) ||
+        pos_ + 2 > static_cast<int32_t>(max_ctx_)) {
         if (!forward_token(anchor_tok, /*compute_logits=*/true, err)) return false;
         int32_t next_tok = -1;
         if (!sample_next(params, recent_tokens, next_tok, err, grammar, tool_choice)) return false;

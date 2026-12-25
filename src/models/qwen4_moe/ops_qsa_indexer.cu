@@ -1479,6 +1479,7 @@ qsa_radix_par_hist_kernel(const float* __restrict__ block_scores_batch,
 
     if (tid == 0u) {
         const uint32_t done = atomicAdd(&st->done_cnt, 1u) + 1u;
+        if (done == P) __threadfence();
         s_is_last = (done == P) ? 1u : 0u;
     }
     __syncthreads();
@@ -1623,6 +1624,7 @@ qsa_radix_par_count_kernel(const float* __restrict__ block_scores_batch,
         st->part_eq[p] = b_eq;
         __threadfence();
         const uint32_t done = atomicAdd(&st->done_cnt, 1u) + 1u;
+        if (done == P) __threadfence();
         s_is_last = (done == P) ? 1u : 0u;
     }
     __syncthreads();
@@ -2190,6 +2192,7 @@ qsa_gvr_collect_refine_kernel(const float* __restrict__ block_scores_batch,
 
     if (tid == 0u) {
         const uint32_t done = atomicAdd(&st->done_cnt, 1u) + 1u;
+        if (done == P) __threadfence();
         s_is_last = (done == P) ? 1u : 0u;
     }
     __syncthreads();
