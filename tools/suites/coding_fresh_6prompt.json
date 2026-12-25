@@ -1,0 +1,50 @@
+{
+  "name": "coding_fresh_6prompt",
+  "description": "Six cold, self-contained fresh coding prompts across C++/CUDA, Python, Rust, TypeScript, Systems/SQL, and Refactor/Debug. Designed for EXTENSA_SUFFIX_CACHE=0, --prefix-cache-disk-mib 0, fresh process per prompt, and lossless speculation (--spec-relaxed OFF).",
+  "temperature": 0.7,
+  "max_tokens": 256,
+  "recommended_max_tokens": 512,
+  "effort": "off",
+  "ctx": 131072,
+  "suffix_cache": false,
+  "spec_relaxed": false,
+  "prefix_cache_disk_mib": 0,
+  "prompts": [
+    {
+      "id": "cpp_cuda_reduce",
+      "category": "cpp_cuda",
+      "seed": 200,
+      "prompt": "Write a C++20/CUDA warp-level block reduction function for float32 sums using __shfl_down_sync and a single shared-memory array of at most 32 floats. Handle arbitrary non-power-of-two block sizes up to 1024 threads and explain why __syncthreads() is required once."
+    },
+    {
+      "id": "python_interval_merge",
+      "category": "python",
+      "seed": 201,
+      "prompt": "Implement a pure-Python function merge_weighted_intervals(intervals) that takes tuples of (start, end, weight) where intervals are half-open [start, end), splits overlaps into disjoint segments summing active weights, drops zero-weight segments, and includes type annotations and edge-case unit tests."
+    },
+    {
+      "id": "rust_bounded_channel",
+      "category": "rust",
+      "seed": 202,
+      "prompt": "Write a small Rust bounded multi-producer single-consumer queue backed by Mutex<VecDeque<T>> and two Condvar values (not_full, not_empty). Support send, recv, and close so blocked senders and receivers wake cleanly and return an error after close."
+    },
+    {
+      "id": "typescript_lru_ttl",
+      "category": "typescript",
+      "seed": 203,
+      "prompt": "Implement a generic TypeScript class TtlLruCache<K, V> using Map insertion order for O(1) get/set/delete. Support an injectable clock function () => number, per-entry TTL expiration checked lazily on read and eagerly via prune(), and eviction of the least recently used live entry."
+    },
+    {
+      "id": "systems_sql_window",
+      "category": "systems_sql",
+      "seed": 204,
+      "prompt": "Given a PostgreSQL table job_runs(id bigint, queue text, status text, started_at timestamptz, finished_at timestamptz), write a SQL query using CTEs and window functions to compute each queue's p95 duration over the last 24 hours, failure rate, and longest consecutive failure streak. Add the supporting index."
+    },
+    {
+      "id": "refactor_debug_retry",
+      "category": "refactor_debug",
+      "seed": 205,
+      "prompt": "A Python HTTP helper retries on all Exception types with fixed 1s sleeps, never closes response bodies, and multiplies timeout by attempt count instead of capping it. Write a clean refactored retry helper with exponential backoff plus jitter, retryable status filtering (429, 502, 503, 504), a total deadline, and proper resource cleanup."
+    }
+  ]
+}
