@@ -496,6 +496,9 @@ inline void run_fused_moe_epilogue_gpu_parity_tests() {
         for (uint32_t rep = 0u; rep < repeats; ++rep) {
             bool waited = false;
             if (use_aux_fork) {
+                // Poison d_shared (NaN) on the main stream so a missing join reads garbage instead of the
+                // identical data the aux copy writes.
+                EXTENSA_ASSERT(cudaMemsetAsync(d_shared, 0xFF, h_shared.size() * sizeof(float), stream) == cudaSuccess);
                 EXTENSA_ASSERT(cudaEventRecord(ev_fork, stream) == cudaSuccess);
                 EXTENSA_ASSERT(cudaStreamWaitEvent(aux_stream, ev_fork, 0) == cudaSuccess);
                 EXTENSA_ASSERT(cudaMemcpyAsync(d_shared, h_shared.data(), h_shared.size() * sizeof(float),
@@ -533,6 +536,8 @@ inline void run_fused_moe_epilogue_gpu_parity_tests() {
         EXTENSA_ASSERT(cudaMemcpy(h_R_ref.data(), d_R_ref, h_R_ref.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
         EXTENSA_ASSERT(cudaMemcpy(h_R_fused.data(), d_R_fused, h_R_fused.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
         for (size_t i = 0; i < h_R_ref.size(); ++i) {
+            EXTENSA_ASSERT_MSG(std::isfinite(h_R_ref[i]) && std::isfinite(h_R_fused[i]),
+                               "fused MoE epilogue R_new must be finite");
             EXTENSA_ASSERT_MSG(f32_bits_equal(h_R_ref[i], h_R_fused[i]),
                                "fused MoE epilogue R_new must be bit-identical to unfused reference");
         }
@@ -542,6 +547,8 @@ inline void run_fused_moe_epilogue_gpu_parity_tests() {
             EXTENSA_ASSERT(cudaMemcpy(h_xn_fused.data(), d_xn_fused, h_xn_fused.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
             float max_diff = 0.0f;
             for (size_t i = 0; i < h_xn_ref.size(); ++i) {
+                EXTENSA_ASSERT_MSG(std::isfinite(h_xn_ref[i]) && std::isfinite(h_xn_fused[i]),
+                                   "fused MoE epilogue xn must be finite");
                 max_diff = std::max(max_diff, std::fabs(h_xn_ref[i] - h_xn_fused[i]));
             }
             EXTENSA_ASSERT(max_diff <= 1e-5f);
@@ -595,6 +602,8 @@ inline void run_fused_moe_epilogue_gpu_parity_tests() {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         EXTENSA_ASSERT(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+        // Poison d_shared (NaN) inside the graph before the fork: only the joined aux copy makes it valid again.
+        EXTENSA_ASSERT(cudaMemsetAsync(d_shared, 0xFF, batch * H * sizeof(float), stream) == cudaSuccess);
         EXTENSA_ASSERT(cudaEventRecord(ev_fork, stream) == cudaSuccess);
         EXTENSA_ASSERT(cudaStreamWaitEvent(aux_stream, ev_fork, 0) == cudaSuccess);
         // Aux branch: non-aliasing D2D copy into d_shared to exercise forked graph branch joined before down_stream8_fused.
@@ -650,10 +659,12 @@ inline void run_fused_moe_epilogue_gpu_parity_tests() {
         EXTENSA_ASSERT(cudaMemcpy(h_xn_ref.data(), d_xn_ref, h_xn_ref.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
         EXTENSA_ASSERT(cudaMemcpy(h_xn_fused.data(), d_xn_fused, h_xn_fused.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
         for (size_t i = 0; i < h_R_ref.size(); ++i) {
+            EXTENSA_ASSERT(std::isfinite(h_R_ref[i]) && std::isfinite(h_R_fused[i]));
             EXTENSA_ASSERT(f32_bits_equal(h_R_ref[i], h_R_fused[i]));
         }
         float max_diff = 0.0f;
         for (size_t i = 0; i < h_xn_ref.size(); ++i) {
+            EXTENSA_ASSERT(std::isfinite(h_xn_ref[i]) && std::isfinite(h_xn_fused[i]));
             max_diff = std::max(max_diff, std::fabs(h_xn_ref[i] - h_xn_fused[i]));
         }
         EXTENSA_ASSERT(max_diff <= 1e-5f);
