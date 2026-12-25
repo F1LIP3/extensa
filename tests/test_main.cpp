@@ -426,7 +426,11 @@ static void test_agent_setup() {
         {
             std::ofstream out(cfg);
             out << "{\"env\":{\"ANTHROPIC_BASE_URL\":\"http://127.0.0.1:8087\","
-                   "\"ANTHROPIC_MODEL\":\"qwen4-35b-a3b\",\"ANTHROPIC_AUTH_TOKEN\":\"real-tok\"}}\n";
+                   "\"ANTHROPIC_MODEL\":\"qwen4-35b-a3b\",\"ANTHROPIC_AUTH_TOKEN\":\"real-tok\","
+                   "\"CLAUDE_CODE_ATTRIBUTION_HEADER\":\"0\","
+                   "\"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\":\"1\","
+                   "\"ANTHROPIC_DEFAULT_HAIKU_MODEL\":\"qwen4-35b-a3b\","
+                   "\"ANTHROPIC_SMALL_FAST_MODEL\":\"qwen4-35b-a3b\"}}\n";
         }
         SetupOptions oc = o;
         oc.mode = Mode::Check;
