@@ -160,21 +160,21 @@ void print_usage() {
     std::printf(
         "Extensa v%s — 8 GB+ Consumer GPU Inference Engine [models=%s]\n"
         "Usage:\n"
-        "  extensa inspect     <model_dir> [--ctx N] [--kv-mode auto|int8|int4]\n"
+        "  extensa inspect     <model_dir> [--ctx N] [--kv-mode auto|int8|int4|nvfp4]\n"
         "  extensa tokenize    <model_dir> --prompt TEXT [--prompt-file PATH] [--effort LEVEL]\n"
-        "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--buffered-ple|--direct-ple]\n"
+        "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4|nvfp4] [--buffered-ple|--direct-ple]\n"
         "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--image PATH]...\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]] [--max-tokens N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N] [--effort LEVEL]\n"
-        "                      [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple|--direct-ple] [--raw] [--profile]\n"
+        "                      [--ctx N] [--kv-mode auto|int8|int4|nvfp4] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple|--direct-ple] [--raw] [--profile]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N] [--json-object | --json-schema PATH]\n"
         "                      [--expert-profile PATH] [--deterministic-promotions]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
-        "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N] [--rows-from R] [--prefill-stride N]\n"
+        "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4|nvfp4] [--ple-cache-mb N] [--rows-from R] [--prefill-stride N]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
         "                      [--lazy-start] [--sse-keepalive-ms N]\n"
-        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
+        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4|nvfp4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "  extensa doctor      Print system diagnostics for bug reports\n"
         "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME] [--api-key KEY] [--ctx N] [--config-path PATH])\n"
@@ -483,6 +483,7 @@ int cmd_load_test_qwen4(const std::string& model_dir,
                         bool lora_allow_unapplied,
                         uint32_t ctx_tokens,
                         bool q4_kv,
+                        bool nvfp4_kv,
                         bool direct_ple,
                         const extensa::ExpertStoreOptions& expert_store) {
     using namespace extensa;
@@ -493,6 +494,7 @@ int cmd_load_test_qwen4(const std::string& model_dir,
     Qwen4Weights w;
     w.expert_store = expert_store;
     w.q4_kv = q4_kv;
+    w.nvfp4_kv = nvfp4_kv;
     w.lora_dir = lora_dir;
     w.lora_scale = lora_scale;
     w.lora_allow_unapplied = lora_allow_unapplied;
@@ -628,6 +630,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
                        const std::string& effort,
                        uint32_t ctx_tokens,
                        bool q4_kv,
+                       bool nvfp4_kv,
                        bool kv_mode_explicit,
                        uint32_t max_tokens,
                        float temperature,
@@ -726,6 +729,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
     const auto kv_sel = auto_select_kv_mode(kv_mode_explicit, q4_kv, dev.vram_total_bytes, ctx_tokens);
     q4_kv = kv_sel.q4_kv;
     w.q4_kv = q4_kv;
+    w.nvfp4_kv = nvfp4_kv;
     if (kv_sel.auto_selected) {
         std::fprintf(stderr,
                      "[extensa] auto-config: kv_mode=int4 (VRAM %.1f GiB <= 10 GiB, ctx=%u >= %u; override with --kv-mode int8)\n",
@@ -776,7 +780,8 @@ int cmd_generate_qwen4(const std::string& model_dir,
     const double warm_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_warm0).count();
     std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots (warm=%u in %.2fs) [KV=%s]%s%s\n",
                  w.dense_load_sec, w.experts_load_sec, w.expert_cache_slots, Qwen4A3BShape::kTotalExperts,
-                 warm_loaded, warm_sec, eng.q4_kv() ? "INT4" : "INT8", w.lora_loaded ? " [LoRA ON]" : "",
+                 warm_loaded, warm_sec, eng.nvfp4_kv() ? "NVFP4" : (eng.q4_kv() ? "INT4" : "INT8"),
+                 w.lora_loaded ? " [LoRA ON]" : "",
                  eng.has_drafter() ? " [DFlash2 ON]" : "");
 
     // Batched prefill prompt tokens (with on-demand GPU vision encoding when --image is given)
@@ -1010,6 +1015,7 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
                           uint32_t prefill_stride,
                           uint32_t ctx_tokens,
                           bool q4_kv,
+                          bool nvfp4_kv,
                           bool direct_ple,
                           uint32_t ple_cache_mb,
                           const extensa::ExpertStoreOptions& expert_store) {
@@ -1049,6 +1055,7 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
     Qwen4Weights w;
     w.expert_store = expert_store;
     w.q4_kv = q4_kv;
+    w.nvfp4_kv = nvfp4_kv;
     w.lora_dir = lora_dir;
     w.lora_scale = lora_scale;
     w.lora_allow_unapplied = lora_allow_unapplied;
@@ -1143,6 +1150,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                     const std::string& effort,
                     uint32_t ctx_tokens,
                     bool q4_kv,
+                    bool nvfp4_kv,
                     bool kv_mode_explicit,
                     bool direct_ple,
                     uint64_t vram_headroom_mib,
@@ -1258,6 +1266,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
             }
         }
         w->q4_kv = eff_q4_kv;
+        w->nvfp4_kv = nvfp4_kv;
 
         drafter = load_optional_drafter(dflash_dir, tok);
 
@@ -1295,7 +1304,8 @@ int cmd_serve_qwen4(const std::string& model_dir,
         const double warm_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_warm0).count();
         std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots (warm=%u in %.2fs) [KV=%s]%s%s\n",
                      w->dense_load_sec, w->experts_load_sec, w->expert_cache_slots, Qwen4A3BShape::kTotalExperts,
-                     warm_loaded, warm_sec, eng->q4_kv() ? "INT4" : "INT8", w->lora_loaded ? " [LoRA ON]" : "",
+                     warm_loaded, warm_sec, eng->nvfp4_kv() ? "NVFP4" : (eng->q4_kv() ? "INT4" : "INT8"),
+                     w->lora_loaded ? " [LoRA ON]" : "",
                      eng->has_drafter() ? " [DFlash2 ON]" : "");
         if (eng->disk_prefix_cache_enabled()) {
             const auto rc = eng->radix_cache_stats();
@@ -1548,6 +1558,7 @@ int main(int argc, char** argv) {
     bool direct_ple = true;
     bool ple_mode_explicit = false;  // --buffered-ple / --direct-ple override the high-RAM auto policy
     bool q4_kv = false;
+    bool nvfp4_kv = false;
     bool kv_mode_explicit = false;
     bool raw_prompt = false;
     bool profile = false;
@@ -1725,15 +1736,22 @@ int main(int argc, char** argv) {
             const std::string mode = argv[++i];
             if (mode == "int8") {
                 q4_kv = false;
+                nvfp4_kv = false;
                 kv_mode_explicit = true;
             } else if (mode == "int4") {
                 q4_kv = true;
+                nvfp4_kv = false;
+                kv_mode_explicit = true;
+            } else if (mode == "nvfp4") {
+                q4_kv = true;   // NVFP4 reuses the INT4 page geometry (4 expert slots/1K page)
+                nvfp4_kv = true;
                 kv_mode_explicit = true;
             } else if (mode == "auto") {
                 q4_kv = false;
+                nvfp4_kv = false;
                 kv_mode_explicit = false;
             } else {
-                std::fprintf(stderr, "invalid --kv-mode '%s' (expected 'auto', 'int8', or 'int4')\n", mode.c_str());
+                std::fprintf(stderr, "invalid --kv-mode '%s' (expected 'auto', 'int8', 'int4', or 'nvfp4')\n", mode.c_str());
                 return 2;
             }
         } else if (a == "--buffered-ple") {
@@ -1833,6 +1851,7 @@ int main(int argc, char** argv) {
     (void) direct_ple;
     (void) ple_mode_explicit;
     (void) q4_kv;
+    (void) nvfp4_kv;
     (void) kv_mode_explicit;
     (void) profile;
     (void) ple_cache_mb;
@@ -1913,7 +1932,7 @@ int main(int argc, char** argv) {
 #endif
         }
         if (cmd == "inspect") return cmd_inspect_qwen4(model_dir, ctx_tokens, q4_kv);
-        if (cmd == "load-test") return cmd_load_test_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, ctx_tokens, q4_kv, direct_ple, expert_store);
+        if (cmd == "load-test") return cmd_load_test_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, ctx_tokens, q4_kv, nvfp4_kv, direct_ple, expert_store);
         if (cmd == "generate") {
             if (prompt.empty() && pretokenized_ids.empty() && image_paths.empty()) {
                 std::fprintf(stderr, "generate requires --prompt TEXT, --prompt-file PATH, --prompt-ids-file PATH, or --image PATH\n");
@@ -1922,7 +1941,7 @@ int main(int argc, char** argv) {
             return cmd_generate_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, dflash_dir, spec_window,
                                       spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
                                       expert_profile, deterministic_promotions, prompt,
-                                      pretokenized_ids, image_paths, effort, ctx_tokens, q4_kv, kv_mode_explicit,
+                                      pretokenized_ids, image_paths, effort, ctx_tokens, q4_kv, nvfp4_kv, kv_mode_explicit,
                                       max_tokens, temperature, top_p, top_k, rep_penalty, seed, direct_ple, raw_prompt,
                                       profile, vram_headroom_mib, ple_cache_mb, json_object_mode, json_schema_file,
                                       expert_store, prefix_cache_opts);
@@ -1933,7 +1952,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             return cmd_dump_logits_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, prompt, pretokenized_ids, out_path,
-                                         rows_from, prefill_stride, ctx_tokens, q4_kv, direct_ple, ple_cache_mb, expert_store);
+                                         rows_from, prefill_stride, ctx_tokens, q4_kv, nvfp4_kv, direct_ple, ple_cache_mb, expert_store);
         }
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;
@@ -1941,7 +1960,7 @@ int main(int argc, char** argv) {
                                    spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
                                    expert_profile, host, port,
                                    eff_name, api_key_file, cors_origin, idle_sleep_sec, lazy_start, sse_keepalive_ms, serve_temp, top_p, top_k, effort,
-                                   ctx_tokens, q4_kv, kv_mode_explicit, direct_ple, vram_headroom_mib, ple_cache_mb,
+                                   ctx_tokens, q4_kv, nvfp4_kv, kv_mode_explicit, direct_ple, vram_headroom_mib, ple_cache_mb,
                                    expert_store, prefix_cache_opts, prefix_cache_explicit);
         }
 #else

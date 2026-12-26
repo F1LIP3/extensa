@@ -578,6 +578,7 @@ public:
     int32_t current_pos() const { return pos_; }
     uint32_t max_ctx() const { return max_ctx_; }
     bool q4_kv() const { return q4_kv_; }
+    bool nvfp4_kv() const { return nvfp4_kv_; }
     bool gdn_state_fp16() const { return gdn_state_fp16_; }
     uint32_t active_expert_slots() const { return active_expert_slots_; }
     uint32_t max_kv_pages() const { return max_kv_pages_; }
@@ -604,7 +605,7 @@ public:
     bool ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool allow_spill_unwritten = false);
     bool release_kv_pages(std::string& err, bool reclaim_host_pool = true);
     kernels::QsaKvView kv_view(uint32_t qsa_layer) const {
-        return kernels::QsaKvView{d_kv_page_ptrs_, qsa_layer, d_idx_page_ptrs_, q4_kv_, /*idx_fp8=*/true};
+        return kernels::QsaKvView{d_kv_page_ptrs_, qsa_layer, d_idx_page_ptrs_, q4_kv_, /*idx_fp8=*/true, nvfp4_kv_};
     }
     uint64_t kv_page_bytes() const { return kv_view(0u).page_bytes(); }
     uint64_t kv_layer_stride() const { return kv_view(0u).layer_stride(); }
@@ -959,6 +960,7 @@ private:
     std::vector<int32_t> h_nvme_cells_buf_;
     std::vector<uint8_t> h_nvme_spill_bounce_;
     bool q4_kv_{false};
+    bool nvfp4_kv_{false};
     uint32_t active_expert_slots_{0};
     // >4K chunked prefill low-water mark: while restore is deferred between 4K chunks, slots
     // [deferred_active_slots_ .. active_expert_slots_-1] hold scratch; 0xFFFFFFFF = clean.

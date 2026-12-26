@@ -254,7 +254,9 @@ bool Qwen4Engine::configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts
     DiskPrefixCacheContext ctx;
     ctx.model_fingerprint = model_fingerprint;
     // Tag bit 0x100 for Phase 9B FP16 transposed GDN state so legacy FP32 disk entries never corrupt FP16 state!
-    ctx.kv_mode = (q4_kv_ ? 1u : 0u) | (gdn_state_fp16_ ? 0x100u : 0u);
+    // kv_mode: 0 = INT8, 1 = INT4, 2 = NVFP4 (E2M1+E4M3). Distinct values so a stale on-disk prefix
+    // cache from another KV mode is rejected cleanly ("kv_mode mismatch") instead of mis-dequantized.
+    ctx.kv_mode = (nvfp4_kv_ ? 2u : (q4_kv_ ? 1u : 0u)) | (gdn_state_fp16_ ? 0x100u : 0u);
     ctx.state_bytes = state_zero_bytes_;
     ctx.kv_page_bytes = kv_page_bytes();
     ctx.dflash_ring_bytes = drafter_ ? drafter_->ring_checkpoint_bytes() : 0ull;

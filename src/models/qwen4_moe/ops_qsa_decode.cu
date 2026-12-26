@@ -5,6 +5,7 @@
 // Targets: sm_61 INT8/scalar fallback and sm_75-sm_120a split-KV i4/i8/2tok (owns decode >48 KiB SMEM carveouts).
 
 #include "ops_qsa_common.cuh"
+#include "ops_qsa_nvfp4.cuh"
 #include "extensa/ops/gemv.hpp"
 
 #include <mutex>
@@ -78,7 +79,13 @@ __global__ void qsa_prep_qkv_rope_i8_kernel(const float* __restrict__ q_full,
             const uint32_t upos = static_cast<uint32_t>(pos);
             uint8_t* pg = kv_layer_page_rw(kv, upos >> QsaKvView::kPageShift);
             const size_t row_idx = static_cast<size_t>(upos & QsaKvView::kPageMask) * h_kv + h;
-            if (kv.q4_kv) {
+            if (kv.nvfp4_kv) {
+                __syncthreads();  // RoPE reads of buf complete before the FWHT reuses it
+                val = nvfp4_fwht256(val, tid, buf);
+                quantize_256_nvfp4_group16(val, tid,
+                                           pg + QsaKvView::kQ4KDataOff + row_idx * 128,
+                                           pg + QsaKvView::kQ4KScaleOff + row_idx * 16);
+            } else if (kv.q4_kv) {
                 quantize_256_i4_group32(val, tid,
                                         pg + QsaKvView::kQ4KDataOff + row_idx * (head_dim >> 1),
                                         reinterpret_cast<uint16_t*>(pg + QsaKvView::kQ4KScaleOff) + row_idx * 8u);
@@ -99,12 +106,18 @@ __global__ void qsa_prep_qkv_rope_i8_kernel(const float* __restrict__ q_full,
         }
     } else {
         const uint32_t h = bid - (h_q + h_kv);
-        const float val = v_in[static_cast<size_t>(h) * head_dim + tid];
+        float val = v_in[static_cast<size_t>(h) * head_dim + tid];
         if (kv.pages != nullptr) {
             const uint32_t upos = static_cast<uint32_t>(pos);
             uint8_t* pg = kv_layer_page_rw(kv, upos >> QsaKvView::kPageShift);
             const size_t row_idx = static_cast<size_t>(upos & QsaKvView::kPageMask) * h_kv + h;
-            if (kv.q4_kv) {
+            if (kv.nvfp4_kv) {
+                __syncthreads();  // V has no RoPE; barrier keeps the block uniform before the FWHT
+                val = nvfp4_fwht256(val, tid, buf);
+                quantize_256_nvfp4_group16(val, tid,
+                                           pg + QsaKvView::kQ4VDataOff + row_idx * 128,
+                                           pg + QsaKvView::kQ4VScaleOff + row_idx * 16);
+            } else if (kv.q4_kv) {
                 quantize_256_i4_group32(val, tid,
                                         pg + QsaKvView::kQ4VDataOff + row_idx * (head_dim >> 1),
                                         reinterpret_cast<uint16_t*>(pg + QsaKvView::kQ4VScaleOff) + row_idx * 8u);
@@ -189,7 +202,13 @@ __device__ __forceinline__ void qsa_prep_qkv_rope_i8_window_body(
             const uint32_t upos = static_cast<uint32_t>(pos);
             uint8_t* pg = kv_layer_page_rw(kv, upos >> QsaKvView::kPageShift);
             const size_t row_idx = static_cast<size_t>(upos & QsaKvView::kPageMask) * h_kv + h;
-            if (kv.q4_kv) {
+            if (kv.nvfp4_kv) {
+                __syncthreads();  // RoPE reads of buf complete before the FWHT reuses it
+                val = nvfp4_fwht256(val, tid, buf);
+                quantize_256_nvfp4_group16(val, tid,
+                                           pg + QsaKvView::kQ4KDataOff + row_idx * 128,
+                                           pg + QsaKvView::kQ4KScaleOff + row_idx * 16);
+            } else if (kv.q4_kv) {
                 quantize_256_i4_group32(val, tid,
                                         pg + QsaKvView::kQ4KDataOff + row_idx * (head_dim >> 1),
                                         reinterpret_cast<uint16_t*>(pg + QsaKvView::kQ4KScaleOff) + row_idx * 8u);
@@ -210,12 +229,18 @@ __device__ __forceinline__ void qsa_prep_qkv_rope_i8_window_body(
         }
     } else {
         const uint32_t h = bid - (h_q + h_kv);
-        const float val = v_in[static_cast<size_t>(h) * head_dim + tid];
+        float val = v_in[static_cast<size_t>(h) * head_dim + tid];
         if (kv.pages != nullptr) {
             const uint32_t upos = static_cast<uint32_t>(pos);
             uint8_t* pg = kv_layer_page_rw(kv, upos >> QsaKvView::kPageShift);
             const size_t row_idx = static_cast<size_t>(upos & QsaKvView::kPageMask) * h_kv + h;
-            if (kv.q4_kv) {
+            if (kv.nvfp4_kv) {
+                __syncthreads();  // V has no RoPE; barrier keeps the block uniform before the FWHT
+                val = nvfp4_fwht256(val, tid, buf);
+                quantize_256_nvfp4_group16(val, tid,
+                                           pg + QsaKvView::kQ4VDataOff + row_idx * 128,
+                                           pg + QsaKvView::kQ4VScaleOff + row_idx * 16);
+            } else if (kv.q4_kv) {
                 quantize_256_i4_group32(val, tid,
                                         pg + QsaKvView::kQ4VDataOff + row_idx * (head_dim >> 1),
                                         reinterpret_cast<uint16_t*>(pg + QsaKvView::kQ4VScaleOff) + row_idx * 8u);
@@ -385,6 +410,10 @@ __global__ void qsa_prep_qkv_rope_bf16q_fp8_window_kernel(const uint16_t* __rest
         }
 
         if (is_q) {
+            if (kv.nvfp4_kv) {
+                __syncthreads();  // RoPE reads of buf complete before the FWHT reuses it
+                val = nvfp4_fwht256(val, tid, buf);  // rotate Q before FP8 so scores match rotated K/V
+            }
             const float wm = warp_max(fabsf(val));
             if ((tid & 31u) == 0u) smem[tid >> 5] = wm;
             __syncthreads();
@@ -403,7 +432,13 @@ __global__ void qsa_prep_qkv_rope_bf16q_fp8_window_kernel(const uint16_t* __rest
             const uint32_t upos = static_cast<uint32_t>(pos);
             uint8_t* pg = kv_layer_page_rw(kv, upos >> QsaKvView::kPageShift);
             const size_t row_idx = static_cast<size_t>(upos & QsaKvView::kPageMask) * h_kv + h;
-            if (kv.q4_kv) {
+            if (kv.nvfp4_kv) {
+                __syncthreads();  // RoPE reads of buf complete before the FWHT reuses it
+                val = nvfp4_fwht256(val, tid, buf);
+                quantize_256_nvfp4_group16(val, tid,
+                                           pg + QsaKvView::kQ4KDataOff + row_idx * 128,
+                                           pg + QsaKvView::kQ4KScaleOff + row_idx * 16);
+            } else if (kv.q4_kv) {
                 quantize_256_i4_group32(val, tid,
                                         pg + QsaKvView::kQ4KDataOff + row_idx * (head_dim >> 1),
                                         reinterpret_cast<uint16_t*>(pg + QsaKvView::kQ4KScaleOff) + row_idx * 8u);
@@ -424,12 +459,18 @@ __global__ void qsa_prep_qkv_rope_bf16q_fp8_window_kernel(const uint16_t* __rest
         }
     } else {
         const uint32_t h = bid - (h_q + h_kv);
-        const float val = v_in[static_cast<size_t>(h) * head_dim + tid];
+        float val = v_in[static_cast<size_t>(h) * head_dim + tid];
         if (kv.pages != nullptr) {
             const uint32_t upos = static_cast<uint32_t>(pos);
             uint8_t* pg = kv_layer_page_rw(kv, upos >> QsaKvView::kPageShift);
             const size_t row_idx = static_cast<size_t>(upos & QsaKvView::kPageMask) * h_kv + h;
-            if (kv.q4_kv) {
+            if (kv.nvfp4_kv) {
+                __syncthreads();  // V has no RoPE; barrier keeps the block uniform before the FWHT
+                val = nvfp4_fwht256(val, tid, buf);
+                quantize_256_nvfp4_group16(val, tid,
+                                           pg + QsaKvView::kQ4VDataOff + row_idx * 128,
+                                           pg + QsaKvView::kQ4VScaleOff + row_idx * 16);
+            } else if (kv.q4_kv) {
                 quantize_256_i4_group32(val, tid,
                                         pg + QsaKvView::kQ4VDataOff + row_idx * (head_dim >> 1),
                                         reinterpret_cast<uint16_t*>(pg + QsaKvView::kQ4VScaleOff) + row_idx * 8u);
@@ -563,8 +604,20 @@ __global__ void qsa_gqa_decode_i8_gated_kernel(const float* __restrict__ q,
     const float inv_sqrt_d = rsqrtf(static_cast<float>(head_dim));
 
     const float* q_ptr = q + static_cast<size_t>(qh) * head_dim + d0;
-    const float4 q0 = *reinterpret_cast<const float4*>(q_ptr);
-    const float4 q1 = *reinterpret_cast<const float4*>(q_ptr + 4u);
+    float4 q0 = *reinterpret_cast<const float4*>(q_ptr);
+    float4 q1 = *reinterpret_cast<const float4*>(q_ptr + 4u);
+    __shared__ float rot[256];
+    if (kv.nvfp4_kv) {
+        // NVFP4 stores K/V in the FWHT-rotated basis: rotate Q (H/16, self-inverse) so Q.K^T
+        // matches the rotated K. Thread tid loads dim tid; the butterfly leaves the full rotated
+        // vector in rot[], and each lane reads back its own 8 dims (d0..d0+7).
+        nvfp4_fwht256(q[static_cast<size_t>(qh) * head_dim + tid], tid, rot);
+        const float inv16 = 0.0625f;
+        q0.x = rot[d0 + 0u] * inv16; q0.y = rot[d0 + 1u] * inv16;
+        q0.z = rot[d0 + 2u] * inv16; q0.w = rot[d0 + 3u] * inv16;
+        q1.x = rot[d0 + 4u] * inv16; q1.y = rot[d0 + 5u] * inv16;
+        q1.z = rot[d0 + 6u] * inv16; q1.w = rot[d0 + 7u] * inv16;
+    }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610 || __CUDA_ARCH__ == 750)
     // sm_61: per-64-dim-group q8 quantization on the SAME log2(e)/sqrt(d)-pre-scaled values as the
     // window/split2 kernels (bit-identical words -> exact cross-kernel parity); ln2 folds back into
@@ -597,7 +650,42 @@ __global__ void qsa_gqa_decode_i8_gated_kernel(const float* __restrict__ q,
         float k_sc = 0.0f;
         float v_sc_base = 0.0f;
         float fv0, fv1, fv2, fv3, fv4, fv5, fv6, fv7;
-        if (kv.q4_kv) {
+        if (kv.nvfp4_kv) {
+            // NVFP4: 16-dim groups of E2M1 codes + E4M3 group scales in paged KV (engine guarantee).
+            // Each lane owns 8 dims (d0 = lane*8) falling entirely inside ONE 16-dim group
+            // (grp16 = lane>>1); even lanes read group bytes 0-3, odd lanes bytes 4-7. Codes are
+            // dequantized unscaled; the group scale multiplies the partial dot (K) / v_sc (V).
+            float dot = 0.0f;
+            const uint32_t ut = static_cast<uint32_t>(t);
+            const uint8_t* pg = kv_layer_page_ro(kv, ut >> QsaKvView::kPageShift);
+            const size_t row_idx = static_cast<size_t>(ut & QsaKvView::kPageMask) * h_kv + kh;
+            const uint8_t* k_row_ptr = pg + QsaKvView::kQ4KDataOff + row_idx * 128;
+            const uint8_t* ks_ptr = pg + QsaKvView::kQ4KScaleOff + row_idx * 16;
+            const uint8_t* v_row_ptr = pg + QsaKvView::kQ4VDataOff + row_idx * 128;
+            const uint8_t* vs_ptr = pg + QsaKvView::kQ4VScaleOff + row_idx * 16;
+            const uint32_t grp16 = d0 >> 4;
+            const uint32_t byte_off = grp16 * 8u + ((lane & 1u) * 4u);
+            k_sc = nvfp4_e4m3_value(ks_ptr[grp16]);
+            const uint32_t pk = *reinterpret_cast<const uint32_t*>(k_row_ptr + byte_off);
+            float kvals[8];
+            dequant_nvfp4_u32_unscaled(pk, kvals);
+            dot = fmaf(q0.x, kvals[0], dot);
+            dot = fmaf(q0.y, kvals[1], dot);
+            dot = fmaf(q0.z, kvals[2], dot);
+            dot = fmaf(q0.w, kvals[3], dot);
+            dot = fmaf(q1.x, kvals[4], dot);
+            dot = fmaf(q1.y, kvals[5], dot);
+            dot = fmaf(q1.z, kvals[6], dot);
+            dot = fmaf(q1.w, kvals[7], dot);
+            dot *= k_sc;
+            score = warp_sum(dot) * inv_sqrt_d;
+            v_sc_base = nvfp4_e4m3_value(vs_ptr[grp16]);
+            const uint32_t pv = *reinterpret_cast<const uint32_t*>(v_row_ptr + byte_off);
+            float vvals[8];
+            dequant_nvfp4_u32_unscaled(pv, vvals);
+            fv0 = vvals[0]; fv1 = vvals[1]; fv2 = vvals[2]; fv3 = vvals[3];
+            fv4 = vvals[4]; fv5 = vvals[5]; fv6 = vvals[6]; fv7 = vvals[7];
+        } else if (kv.q4_kv) {
             float dot = 0.0f;
             const uint8_t* k_row_ptr;
             const uint16_t* ks_ptr;
@@ -752,8 +840,12 @@ __global__ void qsa_gqa_decode_i8_gated_kernel(const float* __restrict__ q,
         }
     }
     const float attn_d = (g_l > 0.0f) ? (g_o / g_l) : 0.0f;
+    // NVFP4: o_stored = (H/16) o_true (V was rotated before the dot); rotate back with the same
+    // self-inverse FWHT before the sigmoid gate. Uniform branch: every thread of the block calls it.
+    float o_true = attn_d;
+    if (kv.nvfp4_kv) o_true = nvfp4_fwht256(attn_d, tid, rot);
     const float gate_raw = q_full[static_cast<size_t>(qh) * 2u * head_dim + head_dim + tid];
-    out[static_cast<size_t>(qh) * head_dim + tid] = attn_d * sigmoidf(gate_raw);
+    out[static_cast<size_t>(qh) * head_dim + tid] = o_true * sigmoidf(gate_raw);
 }
 
 // Batched exact causal GQA decode over INT8 KV cache + fused sigmoid gate: Grid (h_q, batch), Block 256!
@@ -792,8 +884,18 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
     const int32_t n_cells = use_sparse ? (((budget - total_tail) & ~3) + total_tail) : seq_len;
 
     const float* q_ptr = q_all + (static_cast<size_t>(step) * h_q + qh) * head_dim + d0;
-    const float4 q0 = *reinterpret_cast<const float4*>(q_ptr);
-    const float4 q1 = *reinterpret_cast<const float4*>(q_ptr + 4u);
+    float4 q0 = *reinterpret_cast<const float4*>(q_ptr);
+    float4 q1 = *reinterpret_cast<const float4*>(q_ptr + 4u);
+    __shared__ float rot[256];
+    if (kv.nvfp4_kv) {
+        // NVFP4: rotate Q into the FWHT basis (see qsa_gqa_decode_i8_gated_kernel for details).
+        nvfp4_fwht256(q_all[(static_cast<size_t>(step) * h_q + qh) * head_dim + tid], tid, rot);
+        const float inv16 = 0.0625f;
+        q0.x = rot[d0 + 0u] * inv16; q0.y = rot[d0 + 1u] * inv16;
+        q0.z = rot[d0 + 2u] * inv16; q0.w = rot[d0 + 3u] * inv16;
+        q1.x = rot[d0 + 4u] * inv16; q1.y = rot[d0 + 5u] * inv16;
+        q1.z = rot[d0 + 6u] * inv16; q1.w = rot[d0 + 7u] * inv16;
+    }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610 || __CUDA_ARCH__ == 750)
     // sm_61: same per-64-dim-group q8 quantization as qsa_gqa_decode_i8_gated_kernel (bit-identical
     // words -> exact parity); ln2 folds back for this kernel's natural-log expf softmax.
@@ -824,7 +926,42 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
         float k_sc = 0.0f;
         float v_sc_base = 0.0f;
         float fv0, fv1, fv2, fv3, fv4, fv5, fv6, fv7;
-        if (kv.q4_kv) {
+        if (kv.nvfp4_kv) {
+            // NVFP4: 16-dim groups of E2M1 codes + E4M3 group scales in paged KV (engine guarantee).
+            // Each lane owns 8 dims (d0 = lane*8) inside ONE 16-dim group (grp16 = lane>>1); even
+            // lanes read group bytes 0-3, odd lanes bytes 4-7. Unscaled dequant; the group scale
+            // folds into the partial dot (K) / v_sc (V) exactly as the INT8/INT4 paths do.
+            float dot = 0.0f;
+            const uint32_t ut = static_cast<uint32_t>(t);
+            const uint8_t* pg = kv_layer_page_ro(kv, ut >> QsaKvView::kPageShift);
+            const size_t row_idx = static_cast<size_t>(ut & QsaKvView::kPageMask) * h_kv + kh;
+            const uint8_t* k_row_ptr = pg + QsaKvView::kQ4KDataOff + row_idx * 128;
+            const uint8_t* ks_ptr = pg + QsaKvView::kQ4KScaleOff + row_idx * 16;
+            const uint8_t* v_row_ptr = pg + QsaKvView::kQ4VDataOff + row_idx * 128;
+            const uint8_t* vs_ptr = pg + QsaKvView::kQ4VScaleOff + row_idx * 16;
+            const uint32_t grp16 = d0 >> 4;
+            const uint32_t byte_off = grp16 * 8u + ((lane & 1u) * 4u);
+            k_sc = nvfp4_e4m3_value(ks_ptr[grp16]);
+            const uint32_t pk = *reinterpret_cast<const uint32_t*>(k_row_ptr + byte_off);
+            float kvals[8];
+            dequant_nvfp4_u32_unscaled(pk, kvals);
+            dot = fmaf(q0.x, kvals[0], dot);
+            dot = fmaf(q0.y, kvals[1], dot);
+            dot = fmaf(q0.z, kvals[2], dot);
+            dot = fmaf(q0.w, kvals[3], dot);
+            dot = fmaf(q1.x, kvals[4], dot);
+            dot = fmaf(q1.y, kvals[5], dot);
+            dot = fmaf(q1.z, kvals[6], dot);
+            dot = fmaf(q1.w, kvals[7], dot);
+            dot *= k_sc;
+            score = warp_sum(dot) * inv_sqrt_d;
+            v_sc_base = nvfp4_e4m3_value(vs_ptr[grp16]);
+            const uint32_t pv = *reinterpret_cast<const uint32_t*>(v_row_ptr + byte_off);
+            float vvals[8];
+            dequant_nvfp4_u32_unscaled(pv, vvals);
+            fv0 = vvals[0]; fv1 = vvals[1]; fv2 = vvals[2]; fv3 = vvals[3];
+            fv4 = vvals[4]; fv5 = vvals[5]; fv6 = vvals[6]; fv7 = vvals[7];
+        } else if (kv.q4_kv) {
             float dot = 0.0f;
             const uint8_t* k_row_ptr;
             const uint16_t* ks_ptr;
@@ -977,9 +1114,12 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
         }
     }
     const float attn_d = (g_l > 0.0f) ? (g_o / g_l) : 0.0f;
+    // NVFP4: rotate o_stored = (H/16) o_true back before the sigmoid gate (self-inverse FWHT).
+    float o_true = attn_d;
+    if (kv.nvfp4_kv) o_true = nvfp4_fwht256(attn_d, tid, rot);
     const float* q_full = q_full_all + static_cast<size_t>(step) * h_q * 2u * head_dim;
     const float gate_raw = q_full[static_cast<size_t>(qh) * 2u * head_dim + head_dim + tid];
-    out_all[(static_cast<size_t>(step) * h_q + qh) * head_dim + tid] = attn_d * sigmoidf(gate_raw);
+    out_all[(static_cast<size_t>(step) * h_q + qh) * head_dim + tid] = o_true * sigmoidf(gate_raw);
 }
 
 // Phase 10 Zero-Barrier 4-Head-Per-Warp Split-KV QSA Attention (Grid (h_q/4, batch), Block 256):
@@ -2894,7 +3034,7 @@ bool qsa_gqa_decode_i8_gated(const float* q_dev, const int8_t* k_cache_i8_dev,
                              QsaKvView kv, float* split_scratch_dev, uint32_t split_scratch_floats) {
     auto cs = static_cast<cudaStream_t>(stream);
     if (!is_sm61_qsa() && split_scratch_dev != nullptr && split_scratch_floats > 0u &&
-        head_dim == 256u && h_q == 16u && h_kv == 2u && n_cells > 0) {
+        head_dim == 256u && h_q == 16u && h_kv == 2u && n_cells > 0 && !kv.nvfp4_kv) {
         const uint32_t n_splits = choose_qsa_tc_splits(1u, h_q, static_cast<uint32_t>(n_cells), split_scratch_floats);
         if (n_splits >= 1u) {
             EXTENSA_ASSERT(static_cast<uint64_t>(h_q) * n_splits * QsaKvView::kSplitStrideFloats <= split_scratch_floats);
@@ -3063,7 +3203,7 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
     auto cs = static_cast<cudaStream_t>(stream);
     // Prefill fast paths for INT4 KV: Phase 8A 4Q/CTA dense TC & pipelined 2Q/CTA sparse TC.
     const bool qmma_sf = use_qsa_qmma_sf();
-    if (base_pos_dev == nullptr && !is_sm61_qsa() && batch >= 16u && branch_split == 0u && !tree.has_branch() && kv.q4_kv && head_dim == 256u && h_q == 16u && h_kv == 2u) {
+    if (base_pos_dev == nullptr && !is_sm61_qsa() && batch >= 16u && branch_split == 0u && !tree.has_branch() && kv.q4_kv && !kv.nvfp4_kv && head_dim == 256u && h_q == 16u && h_kv == 2u) {
         const bool all_dense =
             (selected_cells_batch == nullptr) || (budget <= 0) ||
             (base_pos + static_cast<int32_t>(batch) <= budget);
@@ -3073,7 +3213,7 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
     }
     // 2-Token Packed m16n8k32 Dense QSA Verify (pos <= 2048, BOTH non-graph & CUDA Graph base_pos_dev!)
     // Graph replay also caps active splits dynamically at the actual context length.
-    if (!is_sm61_qsa() && kv.q4_kv && head_dim == 256u && h_q == 16u && h_kv == 2u &&
+    if (!is_sm61_qsa() && kv.q4_kv && !kv.nvfp4_kv && head_dim == 256u && h_q == 16u && h_kv == 2u &&
         branch_split == 0u && !tree.has_branch() && batch >= 2u && batch < 16u) {
         const bool graph_dense = (base_pos_dev != nullptr && selected_cells_batch == nullptr && budget == 0);
         const bool host_dense = (base_pos_dev == nullptr) &&
@@ -3138,7 +3278,7 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
         }
     }
     if (!is_sm61_qsa() && split_scratch_dev != nullptr && split_scratch_floats > 0u &&
-        head_dim == 256u && h_q == 16u && h_kv == 2u) {
+        head_dim == 256u && h_q == 16u && h_kv == 2u && !kv.nvfp4_kv) {
         const uint32_t max_seq = (base_pos_dev != nullptr)
             ? static_cast<uint32_t>(budget > 0 ? budget : 2048)
             : static_cast<uint32_t>(std::max<int32_t>(1, base_pos + static_cast<int32_t>(batch)));

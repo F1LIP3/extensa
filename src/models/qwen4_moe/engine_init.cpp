@@ -559,7 +559,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     w_ = weights;
     drafter_ = (drafter && drafter->is_loaded()) ? drafter : nullptr;
     max_ctx_ = max_ctx;
-    q4_kv_ = q4_kv || (w_ != nullptr && w_->q4_kv);
+    nvfp4_kv_ = (w_ != nullptr && w_->nvfp4_kv);
+    q4_kv_ = q4_kv || (w_ != nullptr && w_->q4_kv) || nvfp4_kv_;  // NVFP4 reuses the INT4 page geometry
     // Wave 5B: read EXTENSA_W5_F1..F6 once here (before any W5 scratch allocation); never in the loop.
     w5_fusions_init();
     // Wave 5C: read EXTENSA_UNIFIED_SPEC_GRAPH once here (same discipline); never in the loop.

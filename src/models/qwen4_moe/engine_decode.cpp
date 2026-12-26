@@ -2877,6 +2877,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                               d_verify_gdn_qkv_,
                               use_gpu_q8_f16_key};
         gkey.verify_mode = verify_mode;
+        gkey.nvfp4_kv = nvfp4_kv_;
         gkey.branch_split = branch_split;
         gkey.single_segment = all_vram_g && ple_ram_round;
         gkey.b1_lmhead_mode = b1_lmhead_mode;

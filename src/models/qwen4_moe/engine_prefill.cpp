@@ -2368,7 +2368,10 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                     L.off_g_meta - L.off_moe_inter >= (4ull << 20) + 1024 * sizeof(float) &&
                     T * 4u >= 1024u;
                 const uint32_t kQsaSuper = wide_qsa ? 1024u : 512u;
-                if (kv.q4_kv) {
+                // NVFP4 KV reuses the INT4 page geometry but takes the INT8 super-tile path
+                // below: its i8-window prep writes NVFP4 K/V into pages and its attention
+                // falls through to the SIMT window kernel, which handles NVFP4 end-to-end.
+                if (kv.q4_kv && !kv.nvfp4_kv) {
                     // Phase 8A: L2-compact BF16 Q/gate + pre-quantized FP8 Q + BF16 attn out + 512-tok batched 16x64 indexer!
                     // Total active layout: 21.00 MiB <= 32 MiB, leaving 11.00 MiB for 512-tok indexer scores (0 extra n_borrow!).
                     uint8_t* d_mx_fp8 = ex;                                                       //  1.00 MiB (512 x 2048)

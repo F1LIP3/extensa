@@ -270,6 +270,9 @@ struct Qwen4Weights : Qwen4HostWeights {
 
     // Set before load(): optional Sign-Magnitude Group-32 INT4 KV cache (4 expert slots/1K page vs 7 for INT8).
     bool q4_kv{false};
+    // Set before load(): optional NVFP4 (E2M1 code + E4M3 group-16 scale) KV cache. Implies q4_kv (same page
+    // geometry); the QSA kernels swap quantize/dequantize arithmetic only. Opt-in via --kv-mode nvfp4.
+    bool nvfp4_kv{false};
 
     // Set before load(): optional PEFT LoRA adapter directory merged on GPU into dense BF16 weights before quantization.
     std::string lora_dir;
