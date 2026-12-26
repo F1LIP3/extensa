@@ -889,7 +889,7 @@ struct QsaColdMirrorView {
 struct QsaColdBlockMirror {
     uint32_t* counter_dev{nullptr};    // [2]: [0] = claimed slots, [1] = gathered watermark
     uint32_t* block_to_slot{nullptr};  // [map_len]: 0 = unmirrored, >0 = (slot + 1)
-    uint8_t* want_dev{nullptr};        // [map_len]: per-tile dedup mark scratch
+    uint32_t* want_dev{nullptr};       // [(map_len + 31) / 32]: atomic per-tile dedup bitset
     uint32_t* unique_blocks{nullptr};  // [max_slots]: global 4-token block IDs
     uint8_t* k{nullptr};
     uint16_t* ks{nullptr};
@@ -919,7 +919,7 @@ inline bool qsa_cold_mirror_init(void* scratch_dev,
     auto align256 = [](uint64_t x) -> uint64_t { return (x + 255ull) & ~255ull; };
     const uint64_t counter_bytes = 256ull;
     const uint64_t map_bytes = align256(static_cast<uint64_t>(map_len) * sizeof(uint32_t));
-    const uint64_t want_bytes = align256(static_cast<uint64_t>(map_len) * sizeof(uint8_t));
+    const uint64_t want_bytes = align256(((static_cast<uint64_t>(map_len) + 31ull) >> 5) * sizeof(uint32_t));
     const uint64_t header_bytes = counter_bytes + map_bytes + want_bytes;
     constexpr uint64_t kAlignSlack = 5ull * 256ull;
     if (scratch_bytes <= header_bytes + kAlignSlack) return false;
@@ -941,7 +941,7 @@ inline bool qsa_cold_mirror_init(void* scratch_dev,
     };
     out.counter_dev = reinterpret_cast<uint32_t*>(take(counter_bytes));
     out.block_to_slot = reinterpret_cast<uint32_t*>(take(map_bytes));
-    out.want_dev = take(want_bytes);
+    out.want_dev = reinterpret_cast<uint32_t*>(take(want_bytes));
     out.unique_blocks = reinterpret_cast<uint32_t*>(take(static_cast<uint64_t>(max_slots) * sizeof(uint32_t)));
     out.k = take(static_cast<uint64_t>(max_slots) * k_blk_bytes);
     out.ks = reinterpret_cast<uint16_t*>(take(static_cast<uint64_t>(max_slots) * s_blk_bytes));

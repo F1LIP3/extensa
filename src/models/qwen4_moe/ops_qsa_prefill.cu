@@ -3594,7 +3594,7 @@ __global__ void qsa_cold_mirror_mark_kernel(const int32_t* __restrict__ selected
                                             QsaColdPageMask cold_pages,
                                             uint32_t* __restrict__ counter_dev,
                                             const uint32_t* __restrict__ block_to_slot,
-                                            uint8_t* __restrict__ want_dev) {
+                                            uint32_t* __restrict__ want_dev) {
     if (blockIdx.x == 0u && threadIdx.x == 0u) {
         const uint32_t cur = counter_dev[0];
         counter_dev[1] = (cur < max_slots) ? cur : max_slots;
@@ -3610,7 +3610,7 @@ __global__ void qsa_cold_mirror_mark_kernel(const int32_t* __restrict__ selected
             const uint32_t nb = min(active_blocks, static_cast<uint32_t>(seq_len) >> 2);
             for (uint32_t b = threadIdx.x; b < nb; b += blockDim.x) {
                 if (cold_pages.test(b >> QsaKvView::kPageIdxShift) && block_to_slot[b] == 0u) {
-                    want_dev[b] = 1u;
+                    atomicOr(&want_dev[b >> 5], 1u << (b & 31u));
                 }
             }
         } else {
@@ -3622,7 +3622,7 @@ __global__ void qsa_cold_mirror_mark_kernel(const int32_t* __restrict__ selected
                 if (abs_base >= 0) {
                     const uint32_t b = static_cast<uint32_t>(abs_base) >> 2;
                     if (b < active_blocks && cold_pages.test(b >> QsaKvView::kPageIdxShift) && block_to_slot[b] == 0u) {
-                        want_dev[b] = 1u;
+                        atomicOr(&want_dev[b >> 5], 1u << (b & 31u));
                     }
                 }
             }
@@ -3630,7 +3630,7 @@ __global__ void qsa_cold_mirror_mark_kernel(const int32_t* __restrict__ selected
     }
 }
 
-__global__ void qsa_cold_mirror_compact_kernel(const uint8_t* __restrict__ want_dev,
+__global__ void qsa_cold_mirror_compact_kernel(const uint32_t* __restrict__ want_dev,
                                                uint32_t active_blocks,
                                                uint32_t max_slots,
                                                uint32_t* __restrict__ counter_dev,
@@ -3643,9 +3643,12 @@ __global__ void qsa_cold_mirror_compact_kernel(const uint8_t* __restrict__ want_
     const uint32_t n_warps = (active_blocks + 31u) >> 5;
     for (uint32_t w = warp_global; w < n_warps; w += total_warps) {
         const uint32_t b = (w << 5) + lane;
-        const bool want = (b < active_blocks) && (want_dev[b] != 0u);
-        const uint32_t mask = __ballot_sync(0xffffffffu, want);
+        const uint32_t valid_mask = (w + 1u < n_warps || (active_blocks & 31u) == 0u)
+                                        ? 0xffffffffu
+                                        : ((1u << (active_blocks & 31u)) - 1u);
+        const uint32_t mask = want_dev[w] & valid_mask;
         if (mask != 0u) {
+            const bool want = ((mask >> lane) & 1u) != 0u;
             uint32_t base_slot = 0u;
             if (lane == 0u) {
                 base_slot = atomicAdd(&counter_dev[0], static_cast<uint32_t>(__popc(mask)));
@@ -3906,7 +3909,8 @@ bool qsa_cold_mirror_update(const QsaColdBlockMirror& mirror,
     if (active_blocks == 0u) return true;
 
     auto cs = static_cast<cudaStream_t>(stream);
-    const cudaError_t ce = cudaMemsetAsync(mirror.want_dev, 0, active_blocks, cs);
+    const uint32_t want_words = (active_blocks + 31u) >> 5;
+    const cudaError_t ce = cudaMemsetAsync(mirror.want_dev, 0, static_cast<size_t>(want_words) * sizeof(uint32_t), cs);
     if (ce != cudaSuccess) {
         err = std::string("qsa_cold_mirror_update: cudaMemsetAsync(want) failed: ") + cudaGetErrorString(ce);
         return false;
