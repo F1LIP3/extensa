@@ -62,6 +62,13 @@ class InstallTest(unittest.TestCase):
             self.assertTrue((self.root / ".local/share/extensa" / name / "config.json").exists())
         self.assertFalse(self.binary.exists())
         self.assertFalse((self.root / "downloaded").exists())
+        # Placeholder owner/* check must be case-insensitive without Bash 4+ ${var,,}.
+        bad = subprocess.run(["bash", INSTALL, "--fetch", "base"], text=True, capture_output=True, env={
+            "HOME": str(self.root), "PATH": f"{self.root}:/usr/bin:/bin",
+            "EXTENSA_BASE_REPO": "OWNER/placeholder-model",
+        })
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("placeholder", bad.stderr)
 
     def test_select_and_verify(self):
         for cap, driver, arch in (("8.6", "570", "86"), ("8.9", "570", "89"), ("12.0", "580", "120a")):

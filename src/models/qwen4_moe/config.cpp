@@ -76,6 +76,11 @@ bool Qwen4Config::matches_a3b_shape(std::string& mismatch) const {
     if (moe_intermediate_size != S::kMoeInter) { mismatch = "moe_intermediate_size mismatch"; return false; }
     if (vocab_size != S::kVocabSize) { mismatch = "vocab_size mismatch"; return false; }
     if (hc_count != S::kHcCount || hc_lowrank != S::kHcLowRank) { mismatch = "hc shape mismatch"; return false; }
+    if (indexer_compress_ratio != S::kIdxCompressRatio) { mismatch = "indexer_compress_ratio mismatch"; return false; }
+    if (indexer_budget == 0u || indexer_budget > S::kIdxBudget || (indexer_budget % S::kIdxCompressRatio) != 0u) {
+        mismatch = "indexer_budget out of supported range (1.." + std::to_string(S::kIdxBudget) + ")";
+        return false;
+    }
     if (is_full_attn.size() != S::kNumLayers) { mismatch = "layer_types count mismatch"; return false; }
     for (uint32_t i = 0; i < S::kNumLayers; ++i) {
         if (is_full_attn[i] != S::is_qsa_layer(i)) {

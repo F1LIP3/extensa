@@ -41,8 +41,8 @@ jobs:
       - name: Install Ninja & PCRE2 (vcpkg ${{ matrix.triplet }})
         shell: cmd
         run: |
-          choco install -y ninja
-          vcpkg install pcre2:${{ matrix.triplet }}
+          choco install -y ninja || exit /b 1
+          vcpkg install pcre2:${{ matrix.triplet }} || exit /b 1
 
       - name: Install CUDA Toolkit
         uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
@@ -53,17 +53,20 @@ jobs:
       - name: Configure Ninja build (MSVC + NVCC, ${{ matrix.name }})
         shell: cmd
         run: |
-          python configure.py --models=qwen4_moe --cuda-arch=${{ matrix.cuda_arch }} --pcre2-dir "%VCPKG_INSTALLATION_ROOT%\installed\${{ matrix.triplet }}" ${{ matrix.extra_flags }}
+          python configure.py --models=qwen4_moe --cuda-arch=${{ matrix.cuda_arch }} --pcre2-dir "%VCPKG_INSTALLATION_ROOT%\installed\${{ matrix.triplet }}" ${{ matrix.extra_flags }} || exit /b 1
 
       - name: Build extensa.exe and extensa-test.exe
         shell: cmd
         run: |
-          ninja
-          dir build\extensa.exe build\extensa-test.exe
+          ninja || exit /b 1
+          if not exist build\extensa.exe exit /b 1
+          if not exist build\extensa-test.exe exit /b 1
+          dir build\extensa.exe || exit /b 1
+          dir build\extensa-test.exe || exit /b 1
 
       - name: Run CPU-only unit, adversarial and loopback HTTP tests
         shell: cmd
         run: |
-          python -B scripts\check_env_docs.py
-          set PATH=%VCPKG_INSTALLATION_ROOT%\installed\${{ matrix.triplet }}\bin;%PATH%
-          build\extensa-test.exe --cpu-only
+          python -B scripts\check_env_docs.py || exit /b 1
+          set "PATH=%VCPKG_INSTALLATION_ROOT%\installed\${{ matrix.triplet }}\bin;%PATH%"
+          build\extensa-test.exe --cpu-only || exit /b 1

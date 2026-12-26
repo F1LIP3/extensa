@@ -182,7 +182,7 @@ int print_doctor(bool json_output) {
         driver_api_status == cudaSuccess && driver_api >= CUDART_VERSION;
     const int sm = gpu.major * 10 + gpu.minor;
     const bool isa_ok = gpu_status == cudaSuccess && sm >= 61 && sm <= 121;
-    const bool vram_ok = gpu_status == cudaSuccess && gpu.totalGlobalMem >= (8ull << 30);
+    const bool vram_ok = gpu_status == cudaSuccess && extensa::doctor_vram_ok(gpu.totalGlobalMem);
     const bool cuda_ok = runtime_status == cudaSuccess && driver_floor_ok && isa_ok && vram_ok;
 
     std::error_code fs_err;

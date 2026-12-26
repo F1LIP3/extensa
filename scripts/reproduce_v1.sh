@@ -33,6 +33,8 @@ SERVER_PID=""
 PEAK_VRAM_MIB=0
 PREFILL_TOKS="n/a"
 RECEIPT_ROW=0
+BYTES_PER_TOK_GB=""
+MEM_BW_GBS=""
 KLD_MEAN="n/a"
 KLD_P95="n/a"
 KLD_MAX="n/a"
@@ -67,6 +69,8 @@ Options:
   --skip-kld               Skip Track 3 (KLD accuracy check)
   --skip-sleep             Skip Track 4 (0 MiB sleep/wake check)
   --receipt-row            Print one redacted Markdown leaderboard row
+  --bytes-per-tok-gb NUM   Optional decode bytes streamed per token (GB) for roofline receipt
+  --mem-bw-gbs NUM         Optional advertised GPU memory bandwidth (GB/s) for roofline receipt
   --keep-workdir           Keep temporary logs and logit dumps on exit
   --dry-run                Print exact commands and exit 0 without touching GPU or weights
   --print-receipt-sample   Print a Markdown receipt with unmeasured sample fields and exit
@@ -92,10 +96,15 @@ print_receipt() {
     printf '| %-30s | %-74s |\n' "Lazy-start / idle-sleep VRAM" "$idle_vram / $sleep_vram MiB"
     printf '| %-30s | %-74s |\n' "Parity / gate" "$gate"
     printf '| %-30s | %-74s |\n' "KLD mean / p95 / max" "$KLD_MEAN / $KLD_P95 / $KLD_MAX"
+    local bytes_disp=${BYTES_PER_TOK_GB:+${BYTES_PER_TOK_GB} GB/tok}
+    local bw_disp=${MEM_BW_GBS:+${MEM_BW_GBS} GB/s}
+    bytes_disp=${bytes_disp:-n/a}
+    bw_disp=${bw_disp:-n/a}
+    printf '| %-30s | %-74s |\n' "Roofline (bytes/tok / mem BW)" "$bytes_disp / $bw_disp"
     if (( RECEIPT_ROW )); then
-        printf '\n| %s | %s | %s | %s | %s / %s / %s | %s |\n' \
+        printf '\n| %s | %s | %s | %s | %s / %s | %s / %s / %s | %s |\n' \
             "$GPU_LINE" "$EXTENSA_VERSION" "$plain_decode" "$dflash_sampled" \
-            "$KLD_MEAN" "$KLD_P95" "$KLD_MAX" "$sleep_vram"
+            "$bytes_disp" "$bw_disp" "$KLD_MEAN" "$KLD_P95" "$KLD_MAX" "$sleep_vram"
     fi
 }
 
@@ -164,8 +173,10 @@ while (( $# > 0 )); do
         --kld-quick)       KLD_QUICK=1; shift ;;
         --skip-kld)        SKIP_KLD=1; shift ;;
         --skip-sleep)      SKIP_SLEEP=1; shift ;;
-        --receipt-row)     RECEIPT_ROW=1; shift ;;
-        --keep-workdir)    KEEP_WORKDIR=1; shift ;;
+        --receipt-row)      RECEIPT_ROW=1; shift ;;
+        --bytes-per-tok-gb) [[ $# -ge 2 ]] || die "--bytes-per-tok-gb requires a value"; BYTES_PER_TOK_GB=$2; shift 2 ;;
+        --mem-bw-gbs)       [[ $# -ge 2 ]] || die "--mem-bw-gbs requires a value"; MEM_BW_GBS=$2; shift 2 ;;
+        --keep-workdir)     KEEP_WORKDIR=1; shift ;;
         --dry-run)         DRY_RUN=1; shift ;;
         --print-receipt-sample) DRY_RUN=1; shift ;;
         -h|--help)         usage; exit 0 ;;
@@ -181,6 +192,12 @@ esac
 for num_name in CTX MAX_TOKENS PORT IDLE_SLEEP; do
     num_val=${!num_name}
     [[ "$num_val" =~ ^[0-9]+$ ]] && (( num_val > 0 )) || die "$num_name must be a positive integer"
+done
+for flt_name in BYTES_PER_TOK_GB MEM_BW_GBS; do
+    flt_val=${!flt_name}
+    if [[ -n "$flt_val" ]]; then
+        [[ "$flt_val" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "$flt_name must be a positive number"
+    fi
 done
 
 # Auto-locate binary if not explicitly provided.
@@ -221,7 +238,9 @@ GPU_LINE="unavailable (nvidia-smi not found)"
 CUDA_VERSION="n/a"
 DRIVER_VERSION="n/a"
 NVIDIA_SMI_AVAILABLE=0
-if command -v nvidia-smi >/dev/null 2>&1; then
+if (( DRY_RUN )); then
+    GPU_LINE="not queried (dry-run)"
+elif command -v nvidia-smi >/dev/null 2>&1; then
     GPU_META=$(nvidia-smi "${NVIDIA_SMI_ARGS[@]}" --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>/dev/null | head -n 1 || true)
     if [[ -n "$GPU_META" ]]; then
         NVIDIA_SMI_AVAILABLE=1

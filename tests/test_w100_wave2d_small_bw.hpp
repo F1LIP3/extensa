@@ -362,7 +362,7 @@ inline void test_w100_wave2d_hc_opt_gpu() {
     double worst_res_diff = 0.0;
     {
         float *d_rin = nullptr, *d_rout = nullptr, *d_bout = nullptr, *d_inj_in = nullptr, *d_gam = nullptr;
-        std::vector<float> h_rin(kMaxB * kCols), h_bout(kMaxB * kHidden), h_inj_in(kMaxB * 4u), h_gam(kHidden);
+        std::vector<float> h_rin(kMaxB * kCols), h_bout(kMaxB * kHidden), h_inj_in(kMaxB * 4u), h_gam(kCols);
         for (auto& v : h_rin) v = rnd() * 1.5f;
         for (auto& v : h_bout) v = rnd() * 0.5f;
         for (auto& v : h_inj_in) v = rnd() * 2.0f;

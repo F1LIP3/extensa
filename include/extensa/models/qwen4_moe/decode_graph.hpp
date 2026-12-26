@@ -99,6 +99,9 @@ struct DecodeGraphKey {
     const void* verify_out_ptr{nullptr};
     const void* verify_out_vals_ptr{nullptr};
     bool flat_hybrid_graph{false};
+    // Sparse graph indexer dispatch mode: true when graph-mode multi-CTA GVR is selected
+    // (always true on large Blackwell; flips at base_pos >= 16384 on smaller GPUs).
+    bool sparse_idx_gvr{false};
 
     bool operator==(const DecodeGraphKey& o) const {
         return batch == o.batch && q4_kv == o.q4_kv && gdn_fp16 == o.gdn_fp16 &&
@@ -119,7 +122,8 @@ struct DecodeGraphKey {
                verify_topk_k == o.verify_topk_k &&
                verify_out_ptr == o.verify_out_ptr &&
                verify_out_vals_ptr == o.verify_out_vals_ptr &&
-               flat_hybrid_graph == o.flat_hybrid_graph;
+               flat_hybrid_graph == o.flat_hybrid_graph &&
+               sparse_idx_gvr == o.sparse_idx_gvr;
     }
 };
 

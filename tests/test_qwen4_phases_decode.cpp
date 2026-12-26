@@ -620,8 +620,42 @@ static void test_w4_shared_expert_mxfp8_b1_b8() {
     const w4b1::Cmp c8 = verify(8u, o8p1, g8p1, "B=8 PDL1");
     verify(8u, o8p0, g8p0, "B=8 PDL0");
     verify(1u, o1r, g1r, "B=1 x_f16_ready");
-    EXTENSA_ASSERT_MSG(o1p0 == o1p1 && g1p0 == g1p1, "B=1 shared expert PDL0 vs PDL1 not bit-exact");
-    EXTENSA_ASSERT_MSG(o8p0 == o8p1 && g8p0 == g8p1, "B=8 shared expert PDL0 vs PDL1 not bit-exact");
+    ops::pdl_v2_set_override(1);
+    const bool sb_wave2d_b1 = ops::small_bw_shared_mxfp8_active(
+        ops::pdl_v2_enabled(), ops::large_blackwell_decode(), 1u, Ii, Hd);
+    const bool sb_wave2d_b8 = ops::small_bw_shared_mxfp8_active(
+        ops::pdl_v2_enabled(), ops::large_blackwell_decode(), 8u, Ii, Hd);
+    if (!sb_wave2d_b1) {
+        EXTENSA_ASSERT_MSG(o1p0 == o1p1 && g1p0 == g1p1, "B=1 shared expert PDL0 vs PDL1 not bit-exact");
+    } else {
+        // On small Blackwell (<128 SMs), PDL1 enables Wave 2D Split-K=2 while PDL0 uses the legacy 16-row TC kernel
+        // (~1 ULP reduction-order diff; both already passed FP32 reference parity). Verify tight cross-path parity
+        // AND verify bit-exactness of legacy PDL0 vs PDL1 with the Wave 2D switch disabled.
+        const w4b1::Cmp cp1 = w4b1::compare(o1p0.data(), o1p1.data(), Hd);
+        EXTENSA_ASSERT_MSG(cp1.max_abs <= 2e-3 && cp1.cos >= 0.999995 && g1p0 == g1p1,
+                           "B=1 shared expert small-BW Wave2D PDL1 vs legacy PDL0 parity failed");
+        const int saved_sb = ops::small_bw_shared_mxfp8_get_override();
+        ops::small_bw_shared_mxfp8_set_override(0);
+        std::vector<float> o1p1_leg, g1p1_leg;
+        run(1u, 1, false, o1p1_leg, g1p1_leg);
+        ops::small_bw_shared_mxfp8_set_override(saved_sb);
+        EXTENSA_ASSERT_MSG(o1p0 == o1p1_leg && g1p0 == g1p1_leg,
+                           "B=1 shared expert legacy PDL0 vs PDL1 not bit-exact");
+    }
+    if (!sb_wave2d_b8) {
+        EXTENSA_ASSERT_MSG(o8p0 == o8p1 && g8p0 == g8p1, "B=8 shared expert PDL0 vs PDL1 not bit-exact");
+    } else {
+        const w4b1::Cmp cp8 = w4b1::compare(o8p0.data(), o8p1.data(), 8u * Hd);
+        EXTENSA_ASSERT_MSG(cp8.max_abs <= 2e-3 && cp8.cos >= 0.999995 && g8p0 == g8p1,
+                           "B=8 shared expert small-BW Wave2D PDL1 vs legacy PDL0 parity failed");
+        const int saved_sb = ops::small_bw_shared_mxfp8_get_override();
+        ops::small_bw_shared_mxfp8_set_override(0);
+        std::vector<float> o8p1_leg, g8p1_leg;
+        run(8u, 1, false, o8p1_leg, g8p1_leg);
+        ops::small_bw_shared_mxfp8_set_override(saved_sb);
+        EXTENSA_ASSERT_MSG(o8p0 == o8p1_leg && g8p0 == g8p1_leg,
+                           "B=8 shared expert legacy PDL0 vs PDL1 not bit-exact");
+    }
     EXTENSA_ASSERT_MSG(o1r == o1p1, "B=1 x_f16_ready=true result differs");
     double cross = 0.0;
     for (uint32_t r = 0; r < Hd; ++r) cross = std::max(cross, static_cast<double>(std::fabs(o1p1[r] - o8p1[r])));

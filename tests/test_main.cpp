@@ -17,6 +17,8 @@
 #include "test_w100_wave2a_b8_verify.hpp"
 #include "test_w100_wave2d_small_bw.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "extensa/models/qwen4_moe/config.hpp"
+#include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/lora.hpp"
 #include "test_w1_cpu.hpp"
 #include "test_w2_sc6.hpp"
@@ -158,6 +160,70 @@ static void test_sleeping_weights() {
         EXTENSA_ASSERT(!cache.present());
     }
     std::printf("[PASS] sleeping weights ownership, fingerprint, pressure, fatal error and shutdown\n");
+}
+#endif
+
+static void test_doctor_vram_floor_cpu() {
+    EXTENSA_ASSERT(!extensa::doctor_vram_ok(0ull));
+    EXTENSA_ASSERT(!extensa::doctor_vram_ok(6144ull << 20));
+    EXTENSA_ASSERT(!extensa::doctor_vram_ok(7399ull << 20));
+    EXTENSA_ASSERT(extensa::doctor_vram_ok(7400ull << 20));
+    EXTENSA_ASSERT(extensa::doctor_vram_ok(7767ull << 20));  // RTX 5060 Laptop 8 GB
+    EXTENSA_ASSERT(extensa::doctor_vram_ok(8192ull << 20));
+    std::printf("[PASS] doctor_vram_floor_cpu (8 GB class GPUs >= 7400 MiB pass, 6 GB fail)\n");
+}
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+static void test_qwen4_config_indexer_budget_and_graph_key_cpu() {
+    using namespace extensa::models::qwen4_moe;
+    using S = Qwen4A3BShape;
+    Qwen4Config cfg{};
+    cfg.model_type = "qwen4_moe";
+    cfg.hidden_size = S::kHiddenSize;
+    cfg.num_hidden_layers = S::kNumLayers;
+    cfg.num_attention_heads = S::kQsaQHeads;
+    cfg.num_key_value_heads = S::kQsaKvHeads;
+    cfg.head_dim = S::kQsaHeadDim;
+    cfg.num_experts = S::kNumExperts;
+    cfg.num_experts_per_tok = S::kTopK;
+    cfg.moe_intermediate_size = S::kMoeInter;
+    cfg.vocab_size = S::kVocabSize;
+    cfg.hc_count = S::kHcCount;
+    cfg.hc_lowrank = S::kHcLowRank;
+    cfg.indexer_budget = S::kIdxBudget;
+    cfg.indexer_compress_ratio = S::kIdxCompressRatio;
+    cfg.is_full_attn.resize(S::kNumLayers, false);
+    for (uint32_t i = 0; i < S::kNumLayers; ++i) cfg.is_full_attn[i] = S::is_qsa_layer(i);
+
+    std::string mismatch;
+    EXTENSA_ASSERT_MSG(cfg.matches_a3b_shape(mismatch), mismatch.c_str());
+
+    // Smaller valid aligned budget <= compiled kIdxBudget passes.
+    cfg.indexer_budget = 1024u;
+    EXTENSA_ASSERT_MSG(cfg.matches_a3b_shape(mismatch), mismatch.c_str());
+
+    // Over-budget, zero, unaligned, and wrapped negative values must be rejected to protect d_idx_cells_.
+    for (uint32_t bad : {0u, 2047u, 2052u, 4096u, 0xFFFFFFFFu}) {
+        cfg.indexer_budget = bad;
+        mismatch.clear();
+        EXTENSA_ASSERT(!cfg.matches_a3b_shape(mismatch));
+        EXTENSA_ASSERT(mismatch.find("indexer_budget") != std::string::npos);
+    }
+    cfg.indexer_budget = S::kIdxBudget;
+    cfg.indexer_compress_ratio = 8u;
+    mismatch.clear();
+    EXTENSA_ASSERT(!cfg.matches_a3b_shape(mismatch));
+    EXTENSA_ASSERT(mismatch.find("indexer_compress_ratio") != std::string::npos);
+
+    // DecodeGraphKey must distinguish sparse radix vs GVR crossover bit.
+    DecodeGraphKey k0{};
+    DecodeGraphKey k1{};
+    EXTENSA_ASSERT(k0 == k1);
+    k1.sparse_idx_gvr = true;
+    EXTENSA_ASSERT(!(k0 == k1));
+    k0.sparse_idx_gvr = true;
+    EXTENSA_ASSERT(k0 == k1);
+    std::printf("[PASS] qwen4_config_indexer_budget_and_graph_key_cpu (budget bounds + sparse_idx_gvr key)\n");
 }
 #endif
 
@@ -1775,6 +1841,7 @@ int main(int argc, char** argv) {
 
     // Pure CPU-only unit, security, adversarial & loopback HTTP tests (safe in GPU-less CI & ASan/UBSan).
     test_json();
+    test_doctor_vram_floor_cpu();
     test_warm_cache_paths();
     test_reasoning_effort_table();
     test_agent_setup();
@@ -1792,6 +1859,7 @@ int main(int argc, char** argv) {
     test_p1_iouring_timeout_and_pread_fallback();
     test_b0_a2_pcie_link_calibration();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+    test_qwen4_config_indexer_budget_and_graph_key_cpu();
     test_lora_partial_cpu();
     test_decode_abort_and_restore();
     test_sleeping_weights();

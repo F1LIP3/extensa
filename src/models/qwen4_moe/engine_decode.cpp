@@ -3187,6 +3187,10 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         gkey.verify_out_ptr = verify_lmhead_out_ptr;
         gkey.verify_out_vals_ptr = verify_lmhead_vals_ptr;
         gkey.flat_hybrid_graph = flat_hybrid_g;
+        gkey.sparse_idx_gvr = (ops::large_blackwell_decode() || base_pos >= 16384);
+        // If a previous eager sparse round left an async KV-prefetch feedback D2H reading d_idx_cells_,
+        // wait on stream_ outside graph capture before any sparse graph capture/replay overwrites d_idx_cells_.
+        if (is_sparse_now_g && !wait_kv_cells_d2h_before_select(err)) return false;
         // The 64 B TreeSpecDesc is passed by value into tree-aware kernels, so its bytes are baked into the graph.
         static_assert(sizeof(TreeSpecDesc) == sizeof(gkey.tree_bytes));
         // det_mask only steers the GPU stochastic acceptance pass (verify_accept_stochastic_kernel), which runs outside

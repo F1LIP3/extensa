@@ -107,6 +107,12 @@ inline constexpr uint64_t align_up(uint64_t x, uint64_t a) {
     return (x + (a - 1)) & ~(a - 1);
 }
 
+// Minimum GPU VRAM for `extensa doctor` (8 GB class GPUs report ~7,700-8,192 MiB after firmware/driver reservation).
+inline constexpr uint64_t kDoctorMinVramBytes = 7400ull << 20;
+inline constexpr bool doctor_vram_ok(uint64_t total_global_mem_bytes) {
+    return total_global_mem_bytes >= kDoctorMinVramBytes;
+}
+
 // Monotonic 256-byte-aligned VRAM bump arena (owns one cudaMalloc slab).
 class VramArena {
 public:

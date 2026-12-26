@@ -44,9 +44,10 @@ draft=${EXTENSA_DRAFT_REPO:-dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2}
 lora=${EXTENSA_LORA_REPO:-dialectmaterial/Qwen4-35B-A3B-Extensa-Coding-LoRA}
 # Python-free download of one Hugging Face repository with curl (resumable, -C -).
 curl_download() {
-    local repo=$1 dest=$2 auth=() files file
+    local repo=$1 dest=$2 repo_lc auth=() files file
     [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "Invalid repository ID $repo."
-    [[ ${repo,,} != owner/* ]] || die "Repository ID '$repo' is a placeholder; set a published Hugging Face repository."
+    repo_lc=$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')
+    [[ $repo_lc != owner/* ]] || die "Repository ID '$repo' is a placeholder; set a published Hugging Face repository."
     [[ -n ${HF_TOKEN:-} ]] && auth=(-H "Authorization: Bearer $HF_TOKEN")
     files=$(curl -fsSL --proto '=https' --retry 2 "${auth[@]}" "https://huggingface.co/api/models/$repo" |
         grep -o '"rfilename":"[^"]*"' | sed 's/^"rfilename":"//; s/"$//') ||
