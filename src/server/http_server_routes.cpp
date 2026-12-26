@@ -61,7 +61,12 @@ void handle_chat_completions(InferenceSocket fd,
 
     GenerationParams gen;
     for (const auto& m : msgs_val->as_array()) {
-        if (!m.is_object()) continue;
+        if (!m.is_object()) {
+            send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
+                                "invalid_request_error", "each messages entry must be an object",
+                                cfg.cors_origin);
+            return;
+        }
         tokenizer::ChatMessage cm;
         cm.role = m.get("role") ? m.get("role")->as_string_or("user") : "user";
         if (cm.role == "developer") cm.role = "system";

@@ -3636,8 +3636,8 @@ __global__ void qsa_cold_mirror_compact_kernel(const uint32_t* __restrict__ want
                                                uint32_t* __restrict__ counter_dev,
                                                uint32_t* __restrict__ block_to_slot,
                                                uint32_t* __restrict__ unique_blocks) {
-    if (counter_dev[0] >= max_slots) return;
     const uint32_t lane = threadIdx.x & 31u;
+    if (__shfl_sync(0xffffffffu, (lane == 0u) ? atomicAdd(&counter_dev[0], 0u) : 0u, 0) >= max_slots) return;
     const uint32_t warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const uint32_t total_warps = (gridDim.x * blockDim.x) >> 5;
     const uint32_t n_warps = (active_blocks + 31u) >> 5;

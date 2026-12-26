@@ -20,6 +20,9 @@
 #include <mutex>
 #include <numeric>
 #include <unordered_set>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace extensa::models::qwen4_moe {
 namespace {
@@ -180,6 +183,9 @@ bool PrefixLogitCache::save_to_disk(const std::string& dir,
         err = "failed to open logit sidecar for write: " + tmp_path;
         return false;
     }
+#ifndef _WIN32
+    (void) ::chmod(tmp_path.c_str(), 0600);
+#endif
     const char magic[8] = {'E', 'X', 'L', 'G', '0', '0', '0', '2'};
     const uint32_t tok_cnt = static_cast<uint32_t>(tokens.size());
     const uint32_t voc_cnt = static_cast<uint32_t>(vocab_size);

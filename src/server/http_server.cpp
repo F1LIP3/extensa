@@ -75,14 +75,18 @@ public:
     enum class PushStatus { Ok, Full, Closed };
     enum class PopStatus { Ok, Timeout, Closed };
 
-    explicit BoundedQueue(size_t cap) : cap_(cap) {}
+    explicit BoundedQueue(size_t cap, size_t max_bytes = 0) : cap_(cap), max_bytes_(max_bytes) {}
 
-    PushStatus push(T item) {
+    PushStatus push(T item, size_t item_bytes = 0) {
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (closed_) return PushStatus::Closed;
             if (q_.size() >= cap_) return PushStatus::Full;
-            q_.push_back(std::move(item));
+            if (max_bytes_ > 0 && !q_.empty() && (queued_bytes_ > max_bytes_ || item_bytes > max_bytes_ - queued_bytes_)) {
+                return PushStatus::Full;
+            }
+            q_.push_back(Entry{std::move(item), item_bytes});
+            queued_bytes_ += item_bytes;
             approx_size_.store(q_.size(), std::memory_order_release);
         }
         cv_.notify_one();
@@ -94,7 +98,8 @@ public:
         const bool woke = cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
                                        [&]() { return !q_.empty() || closed_; });
         if (!q_.empty()) {
-            out = std::move(q_.front());
+            out = std::move(q_.front().item);
+            queued_bytes_ -= q_.front().bytes;
             q_.pop_front();
             approx_size_.store(q_.size(), std::memory_order_release);
             return PopStatus::Ok;
@@ -119,17 +124,24 @@ public:
     void drain(Fn&& fn) {
         std::lock_guard<std::mutex> lk(mu_);
         while (!q_.empty()) {
-            fn(q_.front());
+            fn(q_.front().item);
             q_.pop_front();
         }
+        queued_bytes_ = 0;
         approx_size_.store(0u, std::memory_order_release);
     }
 
 private:
+    struct Entry {
+        T item;
+        size_t bytes{0};
+    };
     size_t cap_;
+    size_t max_bytes_{0};
+    size_t queued_bytes_{0};
     std::mutex mu_;
     std::condition_variable cv_;
-    std::deque<T> q_;
+    std::deque<Entry> q_;
     std::atomic<size_t> approx_size_{0};
     bool closed_{false};
 };
@@ -211,9 +223,10 @@ int run_openai_server(const ServerHooks& hooks,
     }
 
     constexpr size_t kMaxQueuedConnections = 64u;
+    constexpr size_t kMaxQueuedBodyBytes = 128ull << 20;  // Aggregate queued body cap (prevents 64x32 MiB DoS)
     constexpr size_t kReaderThreads = 4u;
     BoundedQueue<socket_t> io_queue(kMaxQueuedConnections);
-    BoundedQueue<ParsedWorkItem> gpu_queue(kMaxQueuedConnections);
+    BoundedQueue<ParsedWorkItem> gpu_queue(kMaxQueuedConnections, kMaxQueuedBodyBytes);
     detail::Metrics metrics{hooks, cfg};
     metrics.publish();
     std::atomic<bool> sleeping_flag{hooks.is_awake ? !hooks.is_awake() : false};
@@ -384,7 +397,19 @@ int run_openai_server(const ServerHooks& hooks,
                     continue;
                 }
 
-                const auto gp = gpu_queue.push(ParsedWorkItem{cfd, std::move(req)});
+                // Reject malformed JSON before queueing or waking a --lazy-start sleeping engine.
+                {
+                    const auto parsed_body = json::parse(req.body);
+                    if (!parsed_body.ok || !parsed_body.value.is_object()) {
+                        detail::send_error_response(cfd, is_anthropic_path, 400, "Bad Request",
+                                                    "invalid_request_error", "invalid JSON body", cfg.cors_origin);
+                        compat::close_socket(cfd);
+                        continue;
+                    }
+                }
+
+                const size_t body_bytes = req.body.size();
+                const auto gp = gpu_queue.push(ParsedWorkItem{cfd, std::move(req)}, body_bytes);
                 if (gp == BoundedQueue<ParsedWorkItem>::PushStatus::Full) {
                     detail::send_error_response(cfd, is_anthropic_path, 503, "Service Unavailable",
                                                 "overloaded_error", "server request queue full", cfg.cors_origin);

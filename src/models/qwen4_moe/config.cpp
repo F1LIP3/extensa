@@ -31,6 +31,24 @@ bool load_config(const std::string& model_dir, Qwen4Config& out, std::string& er
         const auto* v = tc->get(k);
         return v ? static_cast<uint32_t>(v->as_i64(def)) : def;
     };
+    auto u32_exact = [&](std::string_view k, uint32_t def, uint32_t& dst) -> bool {
+        const auto* v = tc->get(k);
+        if (!v) {
+            dst = def;
+            return true;
+        }
+        if (!v->is_int()) {
+            err = "config.json field '" + std::string(k) + "' must be an integer";
+            return false;
+        }
+        const int64_t val = v->as_i64(-1);
+        if (val < 0 || val > static_cast<int64_t>(UINT32_MAX)) {
+            err = "config.json field '" + std::string(k) + "' out of uint32 range";
+            return false;
+        }
+        dst = static_cast<uint32_t>(val);
+        return true;
+    };
 
     out.hidden_size = u32("hidden_size");
     out.num_hidden_layers = u32("num_hidden_layers");
@@ -45,8 +63,8 @@ bool load_config(const std::string& model_dir, Qwen4Config& out, std::string& er
     out.hc_count = u32("hc_count", 4);
     out.hc_lowrank = u32("hc_lowrank", 256);
     out.max_position_embeddings = u32("max_position_embeddings", 1048576);
-    out.indexer_budget = u32("indexer_budget", 2048);
-    out.indexer_compress_ratio = u32("indexer_compress_ratio", 4);
+    if (!u32_exact("indexer_budget", 2048u, out.indexer_budget)) return false;
+    if (!u32_exact("indexer_compress_ratio", 4u, out.indexer_compress_ratio)) return false;
     out.split_ngram_parts = u32("split_ngram_parts", 128);
     if (const auto* v = tc->get("rms_norm_eps")) out.rms_norm_eps = static_cast<float>(v->as_f64(1e-6));
     if (const auto* v = tc->get("partial_rotary_factor")) out.partial_rotary_factor = static_cast<float>(v->as_f64(0.25));

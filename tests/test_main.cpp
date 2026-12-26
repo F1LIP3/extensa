@@ -215,6 +215,32 @@ static void test_qwen4_config_indexer_budget_and_graph_key_cpu() {
     EXTENSA_ASSERT(!cfg.matches_a3b_shape(mismatch));
     EXTENSA_ASSERT(mismatch.find("indexer_compress_ratio") != std::string::npos);
 
+    // load_config must reject uint32-wrapping, negative, float, and string indexer_budget before narrowing.
+    {
+        namespace fs = std::filesystem;
+        const auto dir = fs::temp_directory_path() / ("extensa_cfg_budget_" + std::to_string(extensa::compat::current_pid()));
+        fs::create_directories(dir);
+        auto try_load = [&](const char* budget_json, Qwen4Config& out, std::string& lerr) {
+            std::ofstream(dir / "config.json") << R"({"model_type":"qwen4_moe","text_config":{"indexer_budget":)"
+                                               << budget_json << R"(}})";
+            lerr.clear();
+            return load_config(dir.string(), out, lerr);
+        };
+        for (const char* bad_json : {"4294969344", "2048.5", "-1", "\"2048\""}) {
+            Qwen4Config tmp{};
+            std::string lerr;
+            EXTENSA_ASSERT_MSG(!try_load(bad_json, tmp, lerr), bad_json);
+            EXTENSA_ASSERT(lerr.find("indexer_budget") != std::string::npos);
+        }
+        {
+            Qwen4Config tmp{};
+            std::string lerr;
+            EXTENSA_ASSERT_MSG(try_load("2048", tmp, lerr), lerr.c_str());
+            EXTENSA_ASSERT(tmp.indexer_budget == 2048u);
+        }
+        fs::remove_all(dir);
+    }
+
     // DecodeGraphKey must distinguish sparse radix vs GVR crossover bit.
     DecodeGraphKey k0{};
     DecodeGraphKey k1{};
