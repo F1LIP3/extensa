@@ -3888,27 +3888,74 @@ void test_real_qwen4_dump_hidden_parity() {
         return mean;
     };
 
+    // Mean cosine across final hidden rows between two dumps of the same sequence.
+    auto final_mean_cos = [&](const HiddenDumpOutput& a, const HiddenDumpOutput& b) {
+        constexpr uint32_t H = Qwen4A3BShape::kHiddenSize;
+        EXTENSA_ASSERT(a.final_hidden_bf16.size() == b.final_hidden_bf16.size());
+        EXTENSA_ASSERT((a.final_hidden_bf16.size() % H) == 0u);
+        const size_t n_rows = a.final_hidden_bf16.size() / H;
+        if (n_rows == 0u) return 1.0;
+        double sum = 0.0;
+        for (size_t r = 0u; r < n_rows; ++r) {
+            const size_t row = r * H;
+            double ab = 0.0, aa = 0.0, bb = 0.0;
+            for (uint32_t i = 0u; i < H; ++i) {
+                const double x = bf16_to_f32(a.final_hidden_bf16[row + i]);
+                const double y = bf16_to_f32(b.final_hidden_bf16[row + i]);
+                ab += x * y;
+                aa += x * x;
+                bb += y * y;
+            }
+            sum += ab / (std::sqrt(aa * bb) + 1e-30);
+        }
+        return sum / static_cast<double>(n_rows);
+    };
+
+    const bool all_vram = (eng.active_expert_slots() >= Qwen4A3BShape::kTotalExperts);
+
     // 1. Decode determinism (B = 8 parity reference, twice).
+    // All-VRAM GPUs have static residency (bit-identical); hybrid 8-16 GB GPUs promote experts into VRAM between runs
+    // (exempt from bitwise identity per docs/STABILITY.md), so assert tight cosine parity instead.
     const auto ids_long = make_tokens(112u, 20261225u);
     const auto dec8_a = run(ids_long, true, 8u);
     const auto dec8_b = run(ids_long, true, 8u);
-    EXTENSA_ASSERT_MSG(dec8_a.taps_bf16 == dec8_b.taps_bf16 && dec8_a.final_hidden_bf16 == dec8_b.final_hidden_bf16,
-                       "parity decode (forward_chunk B=8) is not bit-identical run to run");
+    if (all_vram) {
+        EXTENSA_ASSERT_MSG(dec8_a.taps_bf16 == dec8_b.taps_bf16 &&
+                           dec8_a.final_hidden_bf16 == dec8_b.final_hidden_bf16,
+                           "parity decode (forward_chunk B=8) is not bit-identical run to run");
+    } else {
+        EXTENSA_ASSERT(dec8_a.taps_bf16.size() == dec8_b.taps_bf16.size());
+        for (const double c : tap_mean_cos(dec8_a, dec8_b)) {
+            EXTENSA_ASSERT_MSG(c >= 0.9999, "hybrid parity decode tap cosine < 0.9999 run to run");
+        }
+        EXTENSA_ASSERT_MSG(final_mean_cos(dec8_a, dec8_b) >= 0.9999,
+                           "hybrid parity decode final hidden cosine < 0.9999 run to run");
+    }
 
-    // 2. Tail path (< 96 tokens) vs parity decode: bit-identical, so tap cos == 1 and logit KLD == 0.
+    // 2. Tail path (< 96 tokens) vs parity decode: bit-identical on all-VRAM, >= 0.9999 cosine on hybrid GPUs.
     const auto ids_short = make_tokens(64u, 7u);
     const auto pf_short = run(ids_short, false, 8u);
     const auto dec_short = run(ids_short, true, 8u);
     EXTENSA_ASSERT(pf_short.gpu_prefill_rows == 0u && pf_short.chunk_rows == 64u);
-    EXTENSA_ASSERT_MSG(pf_short.taps_bf16 == dec_short.taps_bf16 &&
-                       pf_short.final_hidden_bf16 == dec_short.final_hidden_bf16,
-                       "dump-hidden tail rows differ from the parity-decode reference");
+    if (all_vram) {
+        EXTENSA_ASSERT_MSG(pf_short.taps_bf16 == dec_short.taps_bf16 &&
+                           pf_short.final_hidden_bf16 == dec_short.final_hidden_bf16,
+                           "dump-hidden tail rows differ from the parity-decode reference");
+    } else {
+        EXTENSA_ASSERT(pf_short.taps_bf16.size() == dec_short.taps_bf16.size());
+        for (const double c : tap_mean_cos(pf_short, dec_short)) {
+            EXTENSA_ASSERT_MSG(c >= 0.9999, "hybrid dump-hidden tail tap cosine < 0.9999 vs parity decode");
+        }
+        EXTENSA_ASSERT_MSG(final_mean_cos(pf_short, dec_short) >= 0.9999,
+                           "hybrid dump-hidden tail final hidden cosine < 0.9999 vs parity decode");
+    }
     for (const double c : tap_mean_cos(pf_short, dec_short)) EXTENSA_ASSERT(c >= 0.999);
 
     // 3. GPU prefill vs the decode noise floor.
     const auto pf_long = run(ids_long, false, 8u);
     if (pf_long.gpu_prefill_rows == 0u) {
-        std::printf("[PASS] real_qwen4_dump_hidden_parity (decode repeat + tail exact; no GPU prefill on this GPU)\n");
+        std::printf("[PASS] real_qwen4_dump_hidden_parity (decode repeat + tail %s; no GPU prefill on this GPU)\n",
+                    all_vram ? "bit-exact" : "hybrid cos>=0.9999");
         return;
     }
     const auto dec1 = run(ids_long, true, 1u);
@@ -3920,7 +3967,8 @@ void test_real_qwen4_dump_hidden_parity() {
         std::printf("  tap %u: prefill vs B=8 cos %.5f | B=1 vs B=8 floor %.5f\n", taps[k], pf_cos[k], floor_cos[k]);
         EXTENSA_ASSERT_MSG(pf_gap <= 2.0 * floor_gap + 0.002, "prefill tap diverges beyond 2x the decode noise floor");
     }
-    std::printf("[PASS] real_qwen4_dump_hidden_parity (decode repeat + tail bit-exact; prefill within 2x decode floor)\n");
+    std::printf("[PASS] real_qwen4_dump_hidden_parity (decode repeat + tail %s; prefill within 2x decode floor)\n",
+                all_vram ? "bit-exact" : "hybrid cos>=0.9999");
 }
 
 void test_full_cuda_graph_b1_b8_parity() {
