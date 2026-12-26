@@ -23,7 +23,7 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 |---|---|
 | `src/main.cpp` | CLI entry: `inspect`, `tokenize`, `load-test`, `generate`, `dump-logits`, `serve`, `setup`, `--help`, `--version` |
 | `src/core/` | Shared runtime: safetensors loader, device memory arenas (`memory.cu`), expert store (RAM/mmap), `io_uring`/IOCP NVMe reads, radix prefix cache, JSON |
-| `src/core/agent_setup.cpp`, `include/extensa/core/agent_setup.hpp` | Zero-dependency `extensa setup` CLI helper (`pi`, `omp`, `claude-code`, `codex`, `opencode`; dry-run, atomic `0600` apply, conflict guard, check, uninstall) |
+| `src/core/agent_setup*.cpp`, `include/extensa/core/agent_setup.hpp` | Zero-dependency `extensa setup` CLI helper (`agent_setup.cpp` shared atomic `0600` I/O & CLI, `agent_setup_codex.cpp` TOML, `agent_setup_omp.cpp` YAML, `agent_setup_json.cpp` `pi`/`omp`/Claude Code/OpenCode) |
 | `src/ops/` | Shared CUDA/CPU compute plus Qwen4-specific kernels, grouped below |
 | `src/ops/gemv_q6.cu` | Q6 decode GEMV: single/batch-8 tensor-core GEMVs, gather, fused GDN/QSA input projections, `hc` down/up Q6 paths |
 | `src/ops/gemv_q6_lmhead.cu` | Q6 `lm_head`: argmax/top-k, bit-plane repack and registry, screened `lm_head` |
@@ -53,7 +53,7 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/models/qwen4_moe/dflash2.cpp`, `dflash2_ops.cu`, `spec_tree.cpp` | DFlash2 drafter and speculation trees |
 | `src/models/qwen4_moe/weights.cpp`, `config.cpp`, `lora*.{cpp,cu}` | Weight loading/packing, config parsing, LoRA |
 | `src/models/qwen4_moe/vision.cpp`, `vision_ops.cu`, `vision_npu.cpp` | Vision encoder; `vision_npu.cpp` is built only with `--enable-npu-vision` |
-| `src/server/` | OpenAI/Anthropic-compatible HTTP server (`http_server.cpp`), Anthropic protocol, tool calling, JSON grammar |
+| `src/server/` | OpenAI/Anthropic-compatible HTTP server (`http_server.cpp` lifecycle/queues, `http_server_parse.cpp` HTTP/1.1 & auth/framing, `http_server_sse.cpp` generation loop/keepalive/metrics, `http_server_routes.cpp` `/v1/{chat/completions,messages,responses}`), Anthropic protocol, tool calling, JSON grammar |
 | `src/tokenizer/` | tiktoken-style BPE tokenizer (`tiktoken_bpe.cpp`, PCRE2) |
 | `src/core/cache_paths.hpp` | Shared `extensa_cache_root()` & XDG warm-profile path builder (optional LoRA key, legacy fallback) |
 | `tests/` | `extensa-test` sources: `test_main.cpp` (CLI/agent_setup/warm-path tests + registry), `test_core_server_{cache,protocol,serve}.cpp` (CPU-only), `test_qwen4_kernels_{phase,graph}.cpp` & `test_qwen4_phases_{vision_lora,decode,prefill,track}.cpp` (GPU parity), `test_prefill_qsa.cu` |
