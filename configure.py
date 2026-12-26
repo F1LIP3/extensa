@@ -23,6 +23,9 @@ def git_revision():
 CORE_CXX = [
     "src/core/json.cpp",
     "src/core/agent_setup.cpp",
+    "src/core/agent_setup_codex.cpp",
+    "src/core/agent_setup_omp.cpp",
+    "src/core/agent_setup_json.cpp",
     "src/core/up.cpp",
     "src/core/safetensors.cpp",
     "src/core/expert_store.cpp",
@@ -33,6 +36,9 @@ CORE_CXX = [
     "src/tokenizer/tiktoken_bpe.cpp",
     "src/server/json_grammar.cpp",
     "src/server/http_server.cpp",
+    "src/server/http_server_parse.cpp",
+    "src/server/http_server_sse.cpp",
+    "src/server/http_server_routes.cpp",
     "src/server/tool_calling.cpp",
     "src/server/anthropic_protocol.cpp",
 ]

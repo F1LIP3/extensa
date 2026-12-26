@@ -53,7 +53,7 @@
 #endif
 
 namespace extensa::server {
-// Defined in http_server.cpp: per-engine fused forward + sample decode step for the non-speculative loop
+// Defined in http_server_sse.cpp: per-engine fused forward + sample decode step for the non-speculative loop
 // (ServeEngine has no slot for it). Register after binding an engine; clear before tearing it down.
 using DecodeStepFn = bool (*)(void* ctx, int32_t token, const SamplingParams& params,
                               const std::vector<int32_t>& recent_tokens, int32_t& out_token, std::string& err,

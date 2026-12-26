@@ -17,7 +17,9 @@ class UpTest(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.exe = Path(tmp.name) / "extensa"
         subprocess.run(["c++", "-std=c++20", "-Iinclude", "-x", "c++", "-",
-                        *[f"src/core/{name}.cpp" for name in ("up", "agent_setup", "json", "safetensors")],
+                        *[f"src/core/{name}.cpp" for name in (
+                            "up", "agent_setup", "agent_setup_codex", "agent_setup_omp",
+                            "agent_setup_json", "json", "safetensors")],
                         "-o", cls.exe], cwd=ROOT, check=True, text=True, input="""
 #include "extensa/core/up.hpp"
 #include <cstdlib>

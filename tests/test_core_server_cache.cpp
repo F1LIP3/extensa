@@ -276,9 +276,9 @@ void test_stop_sequence_filter_and_host_mem() {
 
     using extensa::PinnedArena;
     std::vector<PinnedArena::RegisteredSlab> slabs;
-    EXTENSA_ASSERT(PinnedArena::slabs_to_keep_after_failure(slabs) == 0);
+    EXTENSA_ASSERT(PinnedArena::slabs_to_keep_after_failure(slabs) == 0u);
     slabs.push_back({0, 64 * mib});
-    EXTENSA_ASSERT(PinnedArena::slabs_to_keep_after_failure(slabs) == 1);
+    EXTENSA_ASSERT(PinnedArena::slabs_to_keep_after_failure(slabs) == 1u);
     slabs.clear();
     uint64_t offset = 0;
     for (unsigned i = 0; i < 33; ++i) {
@@ -286,8 +286,10 @@ void test_stop_sequence_filter_and_host_mem() {
         slabs.push_back({offset, bytes});
         offset += bytes;
     }
-    EXTENSA_ASSERT(PinnedArena::slabs_to_keep_after_failure(slabs) == 1);
-    std::printf("[PASS] WDDM pin ceiling and one-slab unwind reserve\n");
+    EXTENSA_ASSERT(PinnedArena::slabs_to_keep_after_failure(slabs) == 1u);
+    slabs.pop_back();
+    EXTENSA_ASSERT(PinnedArena::slabs_to_keep_after_failure(slabs) == 1u);
+    std::printf("[PASS] WDDM pin ceiling and one-slab failure unwind reserve\n");
 
     const auto hmem = extensa::query_host_mem_info();
     EXTENSA_ASSERT(hmem.total_bytes > 0);
