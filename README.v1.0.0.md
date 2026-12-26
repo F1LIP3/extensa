@@ -214,7 +214,7 @@ python3 configure.py --models=qwen4_moe --cuda-arch=89 --portable
 ninja
 ```
 
-**Windows (native MSVC + Ninja + IOCP):** From an x64 Native Tools Command Prompt for VS 2022/2026:
+**Windows (native MSVC + Ninja + IOCP):** From an x64 Native Tools Command Prompt for VS 2022 (MSVC 14.4x; required for CUDA 12.8 because CUDA 12.8 `cudafe++` crashes on VS 2026 / MSVC 14.52 STL headers):
 
 ```bat
 vcpkg install pcre2:x64-windows-static

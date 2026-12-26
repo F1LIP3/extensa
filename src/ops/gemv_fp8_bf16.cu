@@ -1,6 +1,8 @@
 #include "gemv_common.cuh"
 #include "extensa/ops/detail/large_blackwell_grid.hpp"
 
+#include <atomic>
+#include <cstdlib>
 #include <type_traits>
 
 namespace extensa::ops {

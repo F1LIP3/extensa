@@ -31,6 +31,7 @@
 #endif
 
 #include <cstring>
+#include <string_view>
 
 void test_pin_unwind_reserve_cpu();
 

@@ -105,24 +105,29 @@ inline void test_kv_prefetch_3l_cpu() {
         EXTENSA_ASSERT(p_floor.slots_per_buf == 0u && p_floor.borrowed_expert_slots == 0u);
     }
 
-    // 4. Verify EXTENSA_KV_PREFETCH_3L env parser (restore previous env value cleanly).
-#ifndef _WIN32
+    // 4. Verify EXTENSA_KV_PREFETCH_3L env parser on both POSIX and Windows MSVC (restore previous env cleanly).
     {
+        auto set_env_var = [](const char* k, const char* v) {
+#ifdef _WIN32
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) setenv(k, v, 1);
+            else unsetenv(k);
+#endif
+        };
         const char* prev = std::getenv("EXTENSA_KV_PREFETCH_3L");
         const std::string saved = prev ? std::string(prev) : std::string();
         const bool had_prev = (prev != nullptr);
-        unsetenv("EXTENSA_KV_PREFETCH_3L");
+        set_env_var("EXTENSA_KV_PREFETCH_3L", nullptr);
         EXTENSA_ASSERT(read_kv_prefetch_3l_env());
-        setenv("EXTENSA_KV_PREFETCH_3L", "", 1);
+        set_env_var("EXTENSA_KV_PREFETCH_3L", "");
         EXTENSA_ASSERT(read_kv_prefetch_3l_env());
-        setenv("EXTENSA_KV_PREFETCH_3L", "0", 1);
+        set_env_var("EXTENSA_KV_PREFETCH_3L", "0");
         EXTENSA_ASSERT(!read_kv_prefetch_3l_env());
-        setenv("EXTENSA_KV_PREFETCH_3L", "1", 1);
+        set_env_var("EXTENSA_KV_PREFETCH_3L", "1");
         EXTENSA_ASSERT(read_kv_prefetch_3l_env());
-        if (had_prev) setenv("EXTENSA_KV_PREFETCH_3L", saved.c_str(), 1);
-        else unsetenv("EXTENSA_KV_PREFETCH_3L");
+        set_env_var("EXTENSA_KV_PREFETCH_3L", had_prev ? saved.c_str() : nullptr);
     }
-#endif
 
     std::printf("[PASS] kv_prefetch_3l_cpu (schedule=10 QSA layers, ranking/immutability, staging planner, env gate)\n");
 }

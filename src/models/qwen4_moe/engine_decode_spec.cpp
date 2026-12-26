@@ -23,6 +23,7 @@
 #include <cstring>
 #include <fstream>
 #include <numeric>
+#include <string_view>
 
 namespace extensa::models::qwen4_moe {
 

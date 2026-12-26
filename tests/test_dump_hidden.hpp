@@ -9,6 +9,7 @@
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/hidden_dump.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>

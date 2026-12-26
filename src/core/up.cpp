@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <set>
+#include <string_view>
 
 namespace extensa::setup {
 namespace {
@@ -124,7 +125,7 @@ int prepare_up(int argc, char** argv, unsigned (*vram_mib)(), unsigned ram_mib, 
         std::fprintf(stderr, "up: set HOME or EXTENSA_MODEL_DIR\n");
         return 1;
     }
-    const fs::path root = models && *models ? fs::path(models) : fs::path(home) / ".local/share/extensa";
+    const fs::path root = models && *models ? fs::path(models) : fs::path(home) / ".local" / "share" / "extensa";
     const unsigned mib = vram_mib();
     const bool laptop = mib <= (AutoConfigPolicy::kLowVramThresholdBytes >> 20);
     const char* store = std::getenv("EXTENSA_EXPERT_STORE");

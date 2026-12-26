@@ -7,6 +7,7 @@
 #include "ops_qsa_common.cuh"
 #include "extensa/ops/gemv.hpp"
 
+#include <algorithm>
 #include <mutex>
 #include <unordered_map>
 

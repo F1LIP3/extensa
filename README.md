@@ -56,14 +56,14 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/extensa/df
   - Arch / Omarchy: `sudo pacman -S ninja liburing pcre2`
   - Ubuntu / Debian: `sudo apt install ninja-build liburing-dev libpcre2-dev`
   - Fedora: `sudo dnf install ninja-build liburing-devel pcre2-devel`
-- **Windows (native MSVC + Ninja + IOCP — full walkthrough in [`docs/WINDOWS.md`](docs/WINDOWS.md)):** Open an x64 Native Tools Command Prompt for VS 2022:
+- **Windows (native MSVC + Ninja + IOCP — full walkthrough in [`docs/WINDOWS.md`](docs/WINDOWS.md)):** Open an x64 Native Tools Command Prompt for VS 2022 (MSVC 14.4x; required for CUDA 12.8 because CUDA 12.8 `cudafe++` crashes on VS 2026 / MSVC 14.52 STL headers):
   ```bat
   vcpkg install pcre2:x64-windows-static
   python configure.py --models=qwen4_moe --static --pcre2-dir C:\vcpkg\installed\x64-windows-static
   ninja
   build\extensa-test.exe --cpu-only
   ```
-  For a dynamic `/MD` build, install `pcre2:x64-windows` and omit `--static`.
+  Run `build\extensa-test.exe` without `--cpu-only` to include GPU parity tests. For a dynamic `/MD` build, install `pcre2:x64-windows` and omit `--static`.
 
 </details>
 
