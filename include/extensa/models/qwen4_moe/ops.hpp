@@ -851,6 +851,124 @@ struct QsaKvView {
     // prefetched VRAM slice (already offset to layer_idx, no layer_stride add). Writes always use `pages`.
     uint8_t* const* prefetch_layer_pages{nullptr};
 };
+
+// Bitmask of up to 1,024 KV pages marking cold (non-VRAM: pinned host RAM or NVMe-staged) pages.
+struct QsaColdPageMask {
+    uint64_t bits[16]{};
+
+    EXTENSA_QSA_HD inline bool test(uint32_t page_id) const {
+        if (page_id >= 1024u) return false;
+        // Constant-offset unrolled read keeps the 128 B struct in constant memory (STACK:0 in nvcc).
+        const uint32_t w_idx = page_id >> 6;
+        uint64_t w = bits[0];
+#ifdef __CUDA_ARCH__
+#pragma unroll
+#endif
+        for (uint32_t i = 1u; i < 16u; ++i) {
+            w = (w_idx == i) ? bits[i] : w;
+        }
+        return ((w >> (page_id & 63u)) & 1ull) != 0ull;
+    }
+    inline void set(uint32_t page_id) {
+        if (page_id < 1024u) bits[page_id >> 6] |= (1ull << (page_id & 63u));
+    }
+};
+
+// Compact read-only view of the 1-layer VRAM cold-block mirror passed to sparse QSA prefill kernels.
+// Kept separate from QsaKvView so decode/indexer kernels see zero parameter or register changes.
+struct QsaColdMirrorView {
+    const uint32_t* block_to_slot{nullptr};  // [map_len]: 0 = not mirrored, >0 = (slot + 1)
+    const uint8_t* k{nullptr};               // [max_slots][4][2][128 or 256]
+    const uint16_t* ks{nullptr};             // [max_slots][4][2][8 or 4]
+    const uint8_t* v{nullptr};               // [max_slots][4][2][128 or 256]
+    const uint16_t* vs{nullptr};             // [max_slots][4][2][8 or 4]
+    uint32_t map_len{0u};                    // number of 4-token blocks covered by block_to_slot
+};
+
+// 1-layer VRAM cold-block mirror state aliased onto dead temporary prefill scratch (0 B permanent VRAM).
+struct QsaColdBlockMirror {
+    uint32_t* counter_dev{nullptr};    // [2]: [0] = claimed slots, [1] = gathered watermark
+    uint32_t* block_to_slot{nullptr};  // [map_len]: 0 = unmirrored, >0 = (slot + 1)
+    uint8_t* want_dev{nullptr};        // [map_len]: per-tile dedup mark scratch
+    uint32_t* unique_blocks{nullptr};  // [max_slots]: global 4-token block IDs
+    uint8_t* k{nullptr};
+    uint16_t* ks{nullptr};
+    uint8_t* v{nullptr};
+    uint16_t* vs{nullptr};
+    uint32_t map_len{0u};
+    uint32_t max_slots{0u};
+    bool q4_kv{false};
+
+    inline bool active() const { return block_to_slot != nullptr && max_slots > 0u && map_len > 0u; }
+    inline QsaColdMirrorView view() const {
+        if (!active()) return {};
+        return QsaColdMirrorView{block_to_slot, k, ks, v, vs, map_len};
+    }
+};
+
+// Partition a caller-owned dead VRAM scratch range [scratch_dev, scratch_dev + scratch_bytes) into a
+// 1-layer cold-block mirror covering [0, map_len) 4-token blocks. Returns false (leaving out empty)
+// if scratch_bytes cannot hold at least 1 cold block plus metadata.
+inline bool qsa_cold_mirror_init(void* scratch_dev,
+                                 uint64_t scratch_bytes,
+                                 uint32_t map_len,
+                                 bool q4_kv,
+                                 QsaColdBlockMirror& out) {
+    out = {};
+    if (scratch_dev == nullptr || map_len == 0u) return false;
+    auto align256 = [](uint64_t x) -> uint64_t { return (x + 255ull) & ~255ull; };
+    const uint64_t counter_bytes = 256ull;
+    const uint64_t map_bytes = align256(static_cast<uint64_t>(map_len) * sizeof(uint32_t));
+    const uint64_t want_bytes = align256(static_cast<uint64_t>(map_len) * sizeof(uint8_t));
+    const uint64_t header_bytes = counter_bytes + map_bytes + want_bytes;
+    constexpr uint64_t kAlignSlack = 5ull * 256ull;
+    if (scratch_bytes <= header_bytes + kAlignSlack) return false;
+
+    const uint64_t k_blk_bytes = q4_kv ? 1024ull : 2048ull;
+    const uint64_t s_blk_bytes = q4_kv ? 128ull : 64ull;
+    const uint64_t per_slot = sizeof(uint32_t) + 2ull * (k_blk_bytes + s_blk_bytes);
+    const uint64_t avail = scratch_bytes - header_bytes - kAlignSlack;
+    const uint32_t max_slots = static_cast<uint32_t>(avail / per_slot);
+    if (max_slots == 0u) return false;
+
+    auto* base = static_cast<uint8_t*>(scratch_dev);
+    uint64_t off = 0ull;
+    auto take = [&](uint64_t bytes) -> uint8_t* {
+        off = align256(off);
+        uint8_t* p = base + off;
+        off += bytes;
+        return p;
+    };
+    out.counter_dev = reinterpret_cast<uint32_t*>(take(counter_bytes));
+    out.block_to_slot = reinterpret_cast<uint32_t*>(take(map_bytes));
+    out.want_dev = take(want_bytes);
+    out.unique_blocks = reinterpret_cast<uint32_t*>(take(static_cast<uint64_t>(max_slots) * sizeof(uint32_t)));
+    out.k = take(static_cast<uint64_t>(max_slots) * k_blk_bytes);
+    out.ks = reinterpret_cast<uint16_t*>(take(static_cast<uint64_t>(max_slots) * s_blk_bytes));
+    out.v = take(static_cast<uint64_t>(max_slots) * k_blk_bytes);
+    out.vs = reinterpret_cast<uint16_t*>(take(static_cast<uint64_t>(max_slots) * s_blk_bytes));
+    out.map_len = map_len;
+    out.max_slots = max_slots;
+    out.q4_kv = q4_kv;
+    return off <= scratch_bytes;
+}
+
+// Clear counter_dev + block_to_slot (once per QSA layer or on periodic refresh).
+bool qsa_cold_mirror_reset(const QsaColdBlockMirror& mirror, void* stream, std::string& err);
+
+// Mark newly selected cold 4-token blocks for [base_pos, base_pos + batch), compact unique IDs,
+// and gather each unique cold block ONCE over PCIe into the VRAM mirror (zero CPU-GPU sync).
+// Overflow blocks beyond mirror.max_slots stay unmirrored (slot=0) and fall back to kv.pages.
+bool qsa_cold_mirror_update(const QsaColdBlockMirror& mirror,
+                            const int32_t* selected_batch_dev,
+                            int32_t base_pos,
+                            uint32_t batch,
+                            int32_t budget,
+                            bool compact_blocks,
+                            QsaColdPageMask cold_pages,
+                            QsaKvView kv,
+                            void* stream,
+                            std::string& err);
 #undef EXTENSA_QSA_HD
 
 // QSA prep: extract Q from q_full [h_q, 2, head_dim], RMSNorm Q & K, apply partial RoPE (n_rot=64),
@@ -1187,7 +1305,8 @@ bool qsa_prefill_i8_tc_window(const float* q_dev,
                               std::string& err,
                               const int32_t* selected_cells_batch = nullptr,
                               int32_t budget = 0,
-                              QsaKvView kv = {});
+                              QsaKvView kv = {},
+                              QsaColdMirrorView cold_mirror = {});
 
 // Phase 8A: Prefill INT4-KV FP8-TC attention reading pre-quantized FP8 Q + compact BF16 gate + optional compact
 // block list (stride budget >> 2), writing BF16 gated output directly (4Q/CTA dense, pipelined 2Q/CTA sparse).
@@ -1209,7 +1328,8 @@ bool qsa_prefill_i4_tc_fp8q_bf16_window(const uint8_t* q_fp8_dev,
                                         const int32_t* selected_blocks_batch,
                                         int32_t budget,
                                         QsaKvView kv,
-                                        bool compact_blocks = true);
+                                        bool compact_blocks = true,
+                                        QsaColdMirrorView cold_mirror = {});
 
 // Wave 2 runtime toggle (default 1; override <0 = env/default, 0 = off, >0 = on):
 bool fuse_router_hc_enabled();

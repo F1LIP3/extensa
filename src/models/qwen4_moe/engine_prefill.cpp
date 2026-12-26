@@ -75,11 +75,12 @@ bool qsa_prefill_attn_i8_window(const float* q_dev, const int8_t* k_cache_i8_dev
                                 const float* q_full_dev, float* out_dev, int32_t base_pos, uint32_t batch,
                                 uint32_t h_q, uint32_t h_kv, uint32_t head_dim, void* stream, std::string& err,
                                 const int32_t* selected_cells_batch, int32_t budget, kernels::QsaKvView kv,
-                                float* split_scratch_dev, uint32_t branch_split, uint32_t split_scratch_floats) {
+                                float* split_scratch_dev, uint32_t branch_split, uint32_t split_scratch_floats,
+                                kernels::QsaColdMirrorView cold_mirror = {}) {
     if (branch_split == 0u && batch >= 16u && kernels::qsa_prefill_i8_tc_window_supported(h_q, h_kv, head_dim, kv)) {
         return kernels::qsa_prefill_i8_tc_window(q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev,
                                                  v_scales_f16_dev, q_full_dev, out_dev, base_pos, batch, h_q, h_kv,
-                                                 head_dim, stream, err, selected_cells_batch, budget, kv);
+                                                 head_dim, stream, err, selected_cells_batch, budget, kv, cold_mirror);
     }
     return kernels::qsa_gqa_decode_i8_gated_window(q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev,
                                                    v_scales_f16_dev, q_full_dev, out_dev, base_pos, batch, h_q, h_kv,
@@ -1585,6 +1586,71 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     uint32_t gdn_idx = 0;
     uint32_t qsa_idx = 0;
 
+    // 1-Layer Cold-Block KV Mirror metadata (0 B permanent or extra borrowed VRAM; completely bypassed when
+    // host_kv_pages_ == 0 && nvme_spilled_pages_ == 0). Page residency is immutable for the entire chunk.
+    kernels::QsaColdPageMask cold_page_mask{};
+    uint32_t n_cold_kv_pages = 0u;
+    if (need_sparse_qsa && (host_kv_pages_ > 0u || nvme_spilled_pages_ > 0u)) {
+        const uint32_t max_pid = std::min<uint32_t>(allocated_kv_pages_, 1024u);
+        for (uint32_t pid = 0u; pid < max_pid; ++pid) {
+            if (!kv_pages_[pid].in_vram) {
+                cold_page_mask.set(pid);
+                ++n_cold_kv_pages;
+            }
+        }
+    }
+    const uint32_t cold_mirror_map_len =
+        (n_cold_kv_pages > 0u && base_pos + static_cast<int32_t>(batch) > 0)
+            ? (static_cast<uint32_t>(base_pos + static_cast<int32_t>(batch)) >> 2)
+            : 0u;
+    const uint64_t moe_inter_scratch_bytes =
+        static_cast<uint64_t>(kMaxWavePairs) * S::kMoeInter * sizeof(uint16_t);
+    const uint64_t idx_scores_scratch_bytes =
+        need_sparse_qsa
+            ? (static_cast<uint64_t>(idx_score_rows) * sparse_scores_stride * sizeof(float))
+            : 0ull;
+    const uint64_t q4_dead_tile_scratch_bytes =
+        (!pf_f32 && L.off_w_primary > L.off_t_hc_lo) ? (L.off_w_primary - L.off_t_hc_lo) : 0ull;
+    const uint64_t q4_per_tile_scratch_bytes =
+        (!pf_f32 && L.off_w_primary > L.off_t_emb) ? (L.off_w_primary - L.off_t_emb) : 0ull;
+
+    // Configure 1-layer cold-block mirror on dead scratch (0 B permanent or extra borrowed VRAM):
+    // - If all cold blocks in the current context fit in the layer-persistent buffer, keep the mirror
+    //   persistent across all super-tiles of the QSA layer (zero overflow, each cold block gathered <= 1x/layer).
+    // - Otherwise, refresh per super-tile (`per_tile_reset = true`) and alias onto the largest buffer
+    //   dead during sparse attention (including d_t_idx_scores [up to 64 MiB at 1M] and d_t_emb..d_t_xn).
+    auto init_layer_cold_mirror = [&](void* persist_ptr, uint64_t persist_bytes,
+                                      void* per_tile_ptr, uint64_t per_tile_bytes,
+                                      bool q4_kv, kernels::QsaColdBlockMirror& out_mirror,
+                                      bool& out_per_tile_reset) -> bool {
+        out_mirror = {};
+        out_per_tile_reset = false;
+        if (cold_mirror_map_len == 0u) return true;
+        const uint32_t n_cold_blks = n_cold_kv_pages * 256u;
+        kernels::QsaColdBlockMirror cand{};
+        if (kernels::qsa_cold_mirror_init(persist_ptr, persist_bytes, cold_mirror_map_len, q4_kv, cand) &&
+            n_cold_blks <= cand.max_slots) {
+            out_mirror = cand;
+            out_per_tile_reset = false;
+            return kernels::qsa_cold_mirror_reset(out_mirror, stream_, err);
+        }
+        // Cold context exceeds layer-persistent capacity: refresh per super-tile using largest dead-during-attn buffer.
+        void* best_ptr = persist_ptr;
+        uint64_t best_bytes = persist_bytes;
+        if (per_tile_ptr != nullptr && per_tile_bytes > best_bytes) {
+            best_ptr = per_tile_ptr;
+            best_bytes = per_tile_bytes;
+        }
+        if (d_t_idx_scores != nullptr && idx_scores_scratch_bytes > best_bytes) {
+            best_ptr = d_t_idx_scores;
+            best_bytes = idx_scores_scratch_bytes;
+        }
+        if (kernels::qsa_cold_mirror_init(best_ptr, best_bytes, cold_mirror_map_len, q4_kv, out_mirror)) {
+            out_per_tile_reset = true;
+        }
+        return true;
+    };
+
     double pf_setup_ms = 0.0, pf_pref_ms = 0.0;
     double pf_ple_ms = 0.0, pf_hc_ms = 0.0, pf_gdn_ms = 0.0, pf_qsa_ms = 0.0, pf_moe_ms = 0.0, pf_rest_ms = 0.0;
 
@@ -2350,6 +2416,16 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                 if (!blas_.dequant_q6_to_f32(lw.qsa_v, w_v_f32, stream_, err)) return fail();
                 if (!blas_.dequant_q6_to_f32(lw.idx_qk, w_idx_f32, stream_, err)) return fail();
 
+                const auto kv_layer = kv_view(qsa_idx);
+                kernels::QsaColdBlockMirror cold_mirror{};
+                bool cm_per_tile_reset = false;
+                if (cold_mirror_map_len > 0u &&
+                    kernels::qsa_prefill_i8_tc_window_supported(S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, kv_layer)) {
+                    if (!init_layer_cold_mirror(d_m_moe_inter, moe_inter_scratch_bytes,
+                                                nullptr, 0ull, kv_layer.q4_kv, cold_mirror, cm_per_tile_reset))
+                        return fail();
+                }
+
                 for (uint32_t off = 0; off < batch; off += T) {
                     const uint32_t tc = std::min<uint32_t>(T, batch - off);
                     const int32_t cur_base = base_pos + static_cast<int32_t>(off);
@@ -2358,7 +2434,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                     if (!blas_.gemm_f32_raw(w_k_f32, mx_f32, d_t_tmp512_c, tc, S::kQsaKvDim, S::kHiddenSize, stream_, err)) return fail();
                     if (!blas_.gemm_f32_raw(w_v_f32, mx_f32, d_t_tmp512_b, tc, S::kQsaKvDim, S::kHiddenSize, stream_, err)) return fail();
                     if (!blas_.gemm_f32_raw(w_idx_f32, mx_f32, d_t_tmp512, tc, S::kIdxProjOut, S::kHiddenSize, stream_, err)) return fail();
-                    const auto kv = kv_view(qsa_idx);
+                    const auto kv = kv_layer;
                     if (!kernels::qsa_prep_qkv_rope_i8_window(d_t_tmp8192, d_t_tmp512_c, d_t_tmp512_b,
                                                               lw.qsa_q_norm, lw.qsa_k_norm, d_t_hc_gate,
                                                               nullptr, nullptr, nullptr, nullptr,
@@ -2401,12 +2477,22 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                         if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_t_idx_cells, tc * static_cast<uint32_t>(budget),
                                                        false, static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                             return fail();
+                        kernels::QsaColdMirrorView cm_view{};
+                        if (cold_mirror.active() && tc >= 16u) {
+                            if (cm_per_tile_reset) {
+                                if (!kernels::qsa_cold_mirror_reset(cold_mirror, stream_, err)) return fail();
+                            }
+                            if (!kernels::qsa_cold_mirror_update(cold_mirror, d_t_idx_cells, cur_base, tc, budget,
+                                                                 /*compact_blocks=*/false, cold_page_mask, kv, stream_, err))
+                                return fail();
+                            cm_view = cold_mirror.view();
+                        }
                         if (!qsa_prefill_attn_i8_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                      d_t_tmp8192, d_t_tmp4096,
                                                                      cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                                      S::kQsaHeadDim, stream_, err,
                                                                      d_t_idx_cells, budget, kv,
-                                                                     d_t_xn, 0u, pf_split_floats))
+                                                                     d_t_xn, 0u, pf_split_floats, cm_view))
                             return fail();
                     }
                     if (!blas_.gemm_f32_raw(w_o_f32, d_t_tmp4096, d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
@@ -2468,6 +2554,23 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                         d_o_bf16_super = reinterpret_cast<uint16_t*>(ex + (12ull << 20)); // 12..20
                         d_o_in_fp8 = reinterpret_cast<uint8_t*>(d_m_moe_inter);
                         d_o_in_sc = reinterpret_cast<float*>(d_o_in_fp8 + (4ull << 20));
+                    }
+
+                    // 1-layer VRAM cold-block mirror aliased onto dead dense-tile scratch [off_t_hc_lo..off_w_primary)
+                    // (~28.15 MiB persistent) or [off_t_emb..off_w_primary) (~37.65 MiB per-tile) / d_t_idx_scores (up to 64 MiB).
+                    kernels::QsaColdBlockMirror cold_mirror{};
+                    bool cm_per_tile_reset = false;
+                    if (cold_mirror_map_len > 0u) {
+                        void* persist_ptr = borrow_base + L.off_t_hc_lo;
+                        uint64_t persist_bytes = q4_dead_tile_scratch_bytes;
+                        if (!wide_qsa && moe_inter_scratch_bytes > persist_bytes) {
+                            persist_ptr = d_m_moe_inter;
+                            persist_bytes = moe_inter_scratch_bytes;
+                        }
+                        if (!init_layer_cold_mirror(persist_ptr, persist_bytes,
+                                                    borrow_base + L.off_t_emb, q4_per_tile_scratch_bytes,
+                                                    /*q4_kv=*/true, cold_mirror, cm_per_tile_reset))
+                            return fail();
                     }
 
                     for (uint32_t off = 0u; off < batch; off += kQsaSuper) {
@@ -2567,11 +2670,21 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                                                            /*compact_blocks=*/true,
                                                            static_cast<uint32_t>(cur_base + static_cast<int32_t>(sc) - 1), err))
                                 return fail();
+                            kernels::QsaColdMirrorView cm_view{};
+                            if (cold_mirror.active()) {
+                                if (cm_per_tile_reset) {
+                                    if (!kernels::qsa_cold_mirror_reset(cold_mirror, stream_, err)) return fail();
+                                }
+                                if (!kernels::qsa_cold_mirror_update(cold_mirror, d_t_idx_cells, cur_base, sc, budget,
+                                                                     /*compact_blocks=*/true, cold_page_mask, kv, stream_, err))
+                                    return fail();
+                                cm_view = cold_mirror.view();
+                            }
                             if (!kernels::qsa_prefill_i4_tc_fp8q_bf16_window(
                                     d_q_fp8_super, d_q_sc_super, nullptr, nullptr, nullptr, nullptr,
                                     d_q_super_bf16, d_o_bf16_super, cur_base, sc,
                                     S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim,
-                                    stream_, err, d_t_idx_cells, budget, kv, /*compact_blocks=*/true))
+                                    stream_, err, d_t_idx_cells, budget, kv, /*compact_blocks=*/true, cm_view))
                                 return fail();
                             qsa_sub_add(ts_att, qsa_sub_attn_sparse_ms);
                         }
@@ -2606,6 +2719,14 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                         d_o_in_sc = reinterpret_cast<float*>(ex + (11ull << 20));
                     }
                     const uint32_t pf_split_floats = T * S::kHcStreamDim;
+                    kernels::QsaColdBlockMirror cold_mirror{};
+                    bool cm_per_tile_reset = false;
+                    if (cold_mirror_map_len > 0u &&
+                        kernels::qsa_prefill_i8_tc_window_supported(S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, kv)) {
+                        if (!init_layer_cold_mirror(d_m_moe_inter, moe_inter_scratch_bytes,
+                                                    nullptr, 0ull, /*q4_kv=*/false, cold_mirror, cm_per_tile_reset))
+                            return fail();
+                    }
                     for (uint32_t off = 0u; off < batch; off += kQsaSuper) {
                         const uint32_t sc = std::min<uint32_t>(kQsaSuper, batch - off);
                         const auto ts_proj = pf_t0();
@@ -2714,16 +2835,26 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                                 if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_t_idx_cells, tc * stride,
                                                                compact, static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                                     return fail();
+                                kernels::QsaColdMirrorView cm_view{};
+                                if (cold_mirror.active() && (compact || tc >= 16u)) {
+                                    if (cm_per_tile_reset) {
+                                        if (!kernels::qsa_cold_mirror_reset(cold_mirror, stream_, err)) return fail();
+                                    }
+                                    if (!kernels::qsa_cold_mirror_update(cold_mirror, d_t_idx_cells, cur_base, tc, budget,
+                                                                         compact, cold_page_mask, kv, stream_, err))
+                                        return fail();
+                                    cm_view = cold_mirror.view();
+                                }
                                 if (compact) {
                                     if (!kernels::qsa_internal::qsa_prefill_i8_tc_compact_window(
                                             d_t_hc_gate, nullptr, nullptr, nullptr, nullptr, q_sub, attn_out,
                                             cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim,
-                                            stream_, err, d_t_idx_cells, budget, kv))
+                                            stream_, err, d_t_idx_cells, budget, kv, cm_view))
                                         return fail();
                                 } else if (!qsa_prefill_attn_i8_window(
                                                d_t_hc_gate, nullptr, nullptr, nullptr, nullptr, q_sub, attn_out,
                                                cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim,
-                                               stream_, err, d_t_idx_cells, budget, kv, d_t_xn, 0u, pf_split_floats))
+                                               stream_, err, d_t_idx_cells, budget, kv, d_t_xn, 0u, pf_split_floats, cm_view))
                                     return fail();
                                 qsa_sub_add(ts_att, qsa_sub_attn_sparse_ms);
                             }
@@ -2755,6 +2886,16 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                 if (!blas_.dequant_q6_to_bf16(lw.qsa_v, w_v, stream_, err)) return fail();
                 if (!blas_.dequant_q6_to_bf16(lw.idx_qk, w_idx, stream_, err)) return fail();
 
+                const auto kv_layer = kv_view(qsa_idx);
+                kernels::QsaColdBlockMirror cold_mirror{};
+                bool cm_per_tile_reset = false;
+                if (cold_mirror_map_len > 0u &&
+                    kernels::qsa_prefill_i8_tc_window_supported(S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, kv_layer)) {
+                    if (!init_layer_cold_mirror(d_m_moe_inter, moe_inter_scratch_bytes,
+                                                nullptr, 0ull, kv_layer.q4_kv, cold_mirror, cm_per_tile_reset))
+                        return fail();
+                }
+
                 for (uint32_t off = 0; off < batch; off += T) {
                     const uint32_t tc = std::min<uint32_t>(T, batch - off);
                     const int32_t cur_base = base_pos + static_cast<int32_t>(off);
@@ -2763,7 +2904,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                     if (!blas_.gemm_bf16_raw(w_k, mx_bf16, d_t_tmp512_c, tc, S::kQsaKvDim, S::kHiddenSize, stream_, err)) return fail();
                     if (!blas_.gemm_bf16_raw(w_v, mx_bf16, d_t_tmp512_b, tc, S::kQsaKvDim, S::kHiddenSize, stream_, err)) return fail();
                     if (!blas_.gemm_bf16_raw(w_idx, mx_bf16, d_t_tmp512, tc, S::kIdxProjOut, S::kHiddenSize, stream_, err)) return fail();
-                    const auto kv = kv_view(qsa_idx);
+                    const auto kv = kv_layer;
                     if (!kernels::qsa_prep_qkv_rope_i8_window(d_t_tmp8192, d_t_tmp512_c, d_t_tmp512_b,
                                                               lw.qsa_q_norm, lw.qsa_k_norm, d_t_hc_gate,
                                                               nullptr, nullptr, nullptr, nullptr,
@@ -2806,12 +2947,22 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                         if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_t_idx_cells, tc * static_cast<uint32_t>(budget),
                                                        false, static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                             return fail();
+                        kernels::QsaColdMirrorView cm_view{};
+                        if (cold_mirror.active() && tc >= 16u) {
+                            if (cm_per_tile_reset) {
+                                if (!kernels::qsa_cold_mirror_reset(cold_mirror, stream_, err)) return fail();
+                            }
+                            if (!kernels::qsa_cold_mirror_update(cold_mirror, d_t_idx_cells, cur_base, tc, budget,
+                                                                 /*compact_blocks=*/false, cold_page_mask, kv, stream_, err))
+                                return fail();
+                            cm_view = cold_mirror.view();
+                        }
                         if (!qsa_prefill_attn_i8_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                      d_t_tmp8192, d_t_tmp4096,
                                                                      cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                                      S::kQsaHeadDim, stream_, err,
                                                                      d_t_idx_cells, budget, kv,
-                                                                     d_t_xn, 0u, pf_split_floats))
+                                                                     d_t_xn, 0u, pf_split_floats, cm_view))
                             return fail();
                     }
                     if (!blas_.convert_f32_to_bf16(d_t_tmp4096, d_t_x_bf16, tc * (S::kQsaQHeads * S::kQsaHeadDim), stream_, err))

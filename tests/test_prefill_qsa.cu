@@ -912,7 +912,7 @@ static void test_i8_compact_prefill(cudaStream_t stream) {
             auto launch = compact ? K::qsa_internal::qsa_prefill_i8_tc_compact_window : K::qsa_prefill_i8_tc_window;
             EXTENSA_ASSERT(cudaMemsetAsync(out, 0xff, bytes, stream) == cudaSuccess);
             EXTENSA_ASSERT_MSG(launch(dq, nullptr, nullptr, nullptr, nullptr, dg, out, base, n, heads, 2u, dim,
-                                      stream, err, selection, budget, kv), err.c_str());
+                                      stream, err, selection, budget, kv, K::QsaColdMirrorView{}), err.c_str());
             EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
             EXTENSA_ASSERT(cudaMemcpy(compact ? got.data() : ref.data(), out, bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
             if (compact) EXTENSA_ASSERT(std::memcmp(ref.data(), got.data(), bytes) == 0);
@@ -1012,6 +1012,462 @@ static void test_gdn_scan_tiles(cudaStream_t stream) {
     std::printf("[PASS] GDN V4 256 vs 128 CTAs (%s state)\n", HalfState ? "FP16" : "FP32");
 }
 
+// -----------------------------------------------------------------------------------------------
+// 1-Layer Cold-Block KV Mirror GPU parity (INT4 + INT8, full-hit, incremental reuse, overflow
+// fallback, transition tile) over real pinned GPU-mapped host RAM cold pages + hot VRAM pages.
+// -----------------------------------------------------------------------------------------------
+static void test_qsa_cold_block_mirror(cudaStream_t stream) {
+    using namespace extensa;
+    std::string err;
+
+    constexpr uint32_t kHq = 16u;
+    constexpr uint32_t kHkv = 2u;
+    constexpr uint32_t kD = 256u;
+    constexpr int32_t kBudget = 2048;
+    constexpr uint32_t kNeedBlocks = static_cast<uint32_t>(kBudget) >> 2;  // 512
+    constexpr uint32_t kBatch = 512u;
+    constexpr uint32_t kPages = 12u;                                       // 12,288 tokens
+    constexpr uint32_t kSeqMax = kPages * K::QsaKvView::kPageTokens;       // 12,288
+    constexpr uint32_t kLayerIdx = 3u;                                     // non-zero QSA layer offset check!
+
+    Rng rng(0xC01DB10C2026ull);
+
+    // Pages 0 and 11 live in VRAM; pages 1..10 live in pinned GPU-mapped host RAM (cold!).
+    K::QsaColdPageMask cold_mask{};
+    for (uint32_t p = 1u; p < kPages - 1u; ++p) cold_mask.set(p);
+
+    // Helper: build sorted sparse block selections [batch x kNeedBlocks] spanning hot + cold pages
+    // with ~85% cross-query overlap (realistic QSA prefill locality).
+    auto build_selections = [&](int32_t base_pos, uint32_t batch, uint64_t seed) {
+        Rng r(seed);
+        std::vector<int32_t> blk_sel(static_cast<size_t>(batch) * kNeedBlocks, -1);
+        const uint32_t max_nb0 = static_cast<uint32_t>(std::max<int32_t>(base_pos, kBudget)) >> 2;
+        std::vector<int32_t> cur(kNeedBlocks);
+        for (uint32_t j = 0u; j < kNeedBlocks; ++j) {
+            // Mix sinks (page 0), cold host pages (1..10), and recent blocks.
+            cur[j] = static_cast<int32_t>((static_cast<uint64_t>(j) * max_nb0) / kNeedBlocks);
+        }
+        std::sort(cur.begin(), cur.end());
+        for (uint32_t j = 1u; j < kNeedBlocks; ++j) {
+            if (cur[j] <= cur[j - 1u]) cur[j] = cur[j - 1u] + 1;
+        }
+        for (uint32_t t = 0u; t < batch; ++t) {
+            const int32_t sl = base_pos + static_cast<int32_t>(t) + 1;
+            if (sl <= kBudget) continue;
+            const uint32_t nb = static_cast<uint32_t>(sl) >> 2;
+            const uint32_t need = (static_cast<uint32_t>(kBudget) - (static_cast<uint32_t>(sl) & 3u)) >> 2;
+            for (int m = 0; m < 8; ++m) {
+                const uint32_t idx = r.next_u32() % kNeedBlocks;
+                const int32_t cand = static_cast<int32_t>(r.next_u32() % nb);
+                if (!std::binary_search(cur.begin(), cur.end(), cand)) {
+                    cur[idx] = cand;
+                    std::sort(cur.begin(), cur.end());
+                }
+            }
+            int32_t* dst = blk_sel.data() + static_cast<size_t>(t) * kNeedBlocks;
+            for (uint32_t j = 0u; j < need; ++j) dst[j] = cur[j] << 2;
+        }
+        return blk_sel;
+    };
+
+    auto expand_to_cells = [&](const std::vector<int32_t>& blks) {
+        std::vector<int32_t> cells(blks.size() * 4u, -1);
+        for (size_t i = 0; i < blks.size(); ++i) {
+            if (blks[i] >= 0) {
+                for (int32_t j = 0; j < 4; ++j) cells[4u * i + j] = blks[i] + j;
+            }
+        }
+        return cells;
+    };
+
+    // ---- 1. INT4 KV (qsa_prefill_i4_tc_fp8q_bf16_window): full, incremental, overflow, transition ----
+    {
+        K::QsaKvView kv{};
+        kv.q4_kv = true;
+        kv.idx_fp8 = true;
+        kv.layer_idx = kLayerIdx;
+        const uint64_t page_bytes = kv.page_bytes();
+        const uint64_t layer_stride = kv.layer_stride();
+
+        std::vector<void*> host_allocs;
+        std::vector<uint8_t*> vram_allocs;
+        std::vector<uint8_t*> h_page_ptrs(kPages, nullptr);
+        std::vector<uint8_t> init_slice(static_cast<size_t>(layer_stride), 0u);
+        for (uint32_t p = 0u; p < kPages; ++p) {
+            // Fill layer kLayerIdx with deterministic non-zero INT4 K/V + FP16 scales.
+            for (size_t i = 0; i < K::QsaKvView::kQ4KScaleOff; ++i) {
+                const int a = static_cast<int>(rng.next_u32() % 15u) - 7;
+                const int b = static_cast<int>(rng.next_u32() % 15u) - 7;
+                init_slice[K::QsaKvView::kQ4KDataOff + i] = pack_i4_pair_host(a, b);
+                const int c = static_cast<int>(rng.next_u32() % 15u) - 7;
+                const int d = static_cast<int>(rng.next_u32() % 15u) - 7;
+                init_slice[K::QsaKvView::kQ4VDataOff + i] = pack_i4_pair_host(c, d);
+            }
+            auto* ks = reinterpret_cast<uint16_t*>(init_slice.data() + K::QsaKvView::kQ4KScaleOff);
+            auto* vs = reinterpret_cast<uint16_t*>(init_slice.data() + K::QsaKvView::kQ4VScaleOff);
+            for (size_t i = 0; i < 1024u * kHkv * 8u; ++i) {
+                ks[i] = f32_to_f16_host(rng.uniform(0.05f, 0.25f));
+                vs[i] = f32_to_f16_host(rng.uniform(0.05f, 0.25f));
+            }
+            if (cold_mask.test(p)) {
+                void* hp = nullptr;
+                void* dp = nullptr;
+                EXTENSA_ASSERT_MSG(cuda_alloc_pinned_mapped(hp, dp, page_bytes, err), err.c_str());
+                std::memset(hp, 0, static_cast<size_t>(page_bytes));
+                std::memcpy(static_cast<uint8_t*>(hp) + static_cast<size_t>(kLayerIdx) * layer_stride,
+                            init_slice.data(), static_cast<size_t>(layer_stride));
+                host_allocs.push_back(hp);
+                h_page_ptrs[p] = static_cast<uint8_t*>(dp);
+            } else {
+                uint8_t* dp = nullptr;
+                EXTENSA_ASSERT(cudaMalloc(&dp, page_bytes) == cudaSuccess);
+                EXTENSA_ASSERT(cudaMemset(dp, 0, page_bytes) == cudaSuccess);
+                EXTENSA_ASSERT(cudaMemcpy(dp + static_cast<size_t>(kLayerIdx) * layer_stride,
+                                          init_slice.data(), static_cast<size_t>(layer_stride),
+                                          cudaMemcpyHostToDevice) == cudaSuccess);
+                vram_allocs.push_back(dp);
+                h_page_ptrs[p] = dp;
+            }
+        }
+        uint8_t** d_page_ptrs = nullptr;
+        EXTENSA_ASSERT(cudaMalloc(&d_page_ptrs, kPages * sizeof(uint8_t*)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_page_ptrs, h_page_ptrs.data(), kPages * sizeof(uint8_t*),
+                                  cudaMemcpyHostToDevice) == cudaSuccess);
+        kv.pages = d_page_ptrs;
+
+        std::vector<uint8_t> h_q_fp8(static_cast<size_t>(kBatch) * kHq * kD);
+        std::vector<float> h_q_sc(static_cast<size_t>(kBatch) * kHq);
+        std::vector<uint16_t> h_qfull(static_cast<size_t>(kBatch) * kHq * 512u);
+        for (size_t i = 0; i < h_q_fp8.size(); ++i) {
+            h_q_fp8[i] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(rng.uniform(-2.0f, 2.0f), __NV_SATFINITE, __NV_E4M3));
+        }
+        for (size_t i = 0; i < h_q_sc.size(); ++i) h_q_sc[i] = rng.uniform(0.01f, 0.08f);
+        for (size_t i = 0; i < h_qfull.size(); ++i) h_qfull[i] = f32_to_bf16_host(rng.uniform(-2.0f, 2.0f));
+
+        uint8_t* d_q_fp8 = nullptr;
+        float* d_q_sc = nullptr;
+        uint16_t *d_qfull = nullptr, *d_out_ref = nullptr, *d_out_mir = nullptr;
+        int32_t *d_blks0 = nullptr, *d_blks1 = nullptr, *d_cells0 = nullptr, *d_trans = nullptr;
+        void* d_scratch = nullptr;
+        const size_t out_elems = static_cast<size_t>(kBatch) * kHq * kD;
+        constexpr uint64_t kFullScratchBytes = 16ull << 20;
+
+        const auto h_blks0 = build_selections(9216, kBatch, 0x1111ull);
+        const auto h_blks1 = build_selections(9728, kBatch, 0x2222ull);
+        const auto h_cells0 = expand_to_cells(h_blks0);
+        const auto h_trans = build_selections(1900, kBatch, 0x3333ull);  // 148 dense + 364 sparse!
+
+        EXTENSA_ASSERT(cudaMalloc(&d_q_fp8, h_q_fp8.size()) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_q_sc, h_q_sc.size() * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_qfull, h_qfull.size() * sizeof(uint16_t)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_out_ref, out_elems * sizeof(uint16_t)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_out_mir, out_elems * sizeof(uint16_t)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_blks0, h_blks0.size() * sizeof(int32_t)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_blks1, h_blks1.size() * sizeof(int32_t)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_cells0, h_cells0.size() * sizeof(int32_t)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_trans, h_trans.size() * sizeof(int32_t)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_scratch, kFullScratchBytes) == cudaSuccess);
+
+        EXTENSA_ASSERT(cudaMemcpy(d_q_fp8, h_q_fp8.data(), h_q_fp8.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_q_sc, h_q_sc.data(), h_q_sc.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_qfull, h_qfull.data(), h_qfull.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_blks0, h_blks0.data(), h_blks0.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_blks1, h_blks1.data(), h_blks1.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_cells0, h_cells0.data(), h_cells0.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_trans, h_trans.data(), h_trans.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        auto assert_bit_exact_bf16 = [&](const char* label) {
+            EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+            std::vector<uint16_t> hr(out_elems), hm(out_elems);
+            EXTENSA_ASSERT(cudaMemcpy(hr.data(), d_out_ref, out_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(hm.data(), d_out_mir, out_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXTENSA_ASSERT_MSG(hr == hm, label);
+        };
+
+        // 1a. Full-capacity mirror + incremental tile 0 -> tile 1 (compact=true)
+        K::QsaColdBlockMirror mirror{};
+        EXTENSA_ASSERT(K::qsa_cold_mirror_init(d_scratch, kFullScratchBytes, kSeqMax >> 2, true, mirror));
+        EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_reset(mirror, stream, err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
+                               d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_ref,
+                               9216, kBatch, kHq, kHkv, kD, stream, err, d_blks0, kBudget, kv, true),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_update(mirror, d_blks0, 9216, kBatch, kBudget, true, cold_mask, kv, stream, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
+                               d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_mir,
+                               9216, kBatch, kHq, kHkv, kD, stream, err, d_blks0, kBudget, kv, true, mirror.view()),
+                           err.c_str());
+        assert_bit_exact_bf16("INT4 cold mirror tile0 mismatch");
+        uint32_t cnt0[2]{};
+        EXTENSA_ASSERT(cudaMemcpy(cnt0, mirror.counter_dev, sizeof(cnt0), cudaMemcpyDeviceToHost) == cudaSuccess);
+        EXTENSA_ASSERT(cnt0[0] > 0u && cnt0[0] <= mirror.max_slots && cnt0[1] == 0u);
+
+        // Incremental tile 1 (no reset!): watermark advances to cnt0[0], only new cold blocks gathered!
+        EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
+                               d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_ref,
+                               9728, kBatch, kHq, kHkv, kD, stream, err, d_blks1, kBudget, kv, true),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_update(mirror, d_blks1, 9728, kBatch, kBudget, true, cold_mask, kv, stream, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
+                               d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_mir,
+                               9728, kBatch, kHq, kHkv, kD, stream, err, d_blks1, kBudget, kv, true, mirror.view()),
+                           err.c_str());
+        assert_bit_exact_bf16("INT4 cold mirror incremental tile1 mismatch");
+        uint32_t cnt1[2]{};
+        EXTENSA_ASSERT(cudaMemcpy(cnt1, mirror.counter_dev, sizeof(cnt1), cudaMemcpyDeviceToHost) == cudaSuccess);
+        EXTENSA_ASSERT(cnt1[1] == cnt0[0] && cnt1[0] >= cnt0[0]);
+
+        // 1b. Expanded cells (compact=false) bit-exact check
+        EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_reset(mirror, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
+                               d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_ref,
+                               9216, kBatch, kHq, kHkv, kD, stream, err, d_cells0, kBudget, kv, false),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_update(mirror, d_cells0, 9216, kBatch, kBudget, false, cold_mask, kv, stream, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
+                               d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_mir,
+                               9216, kBatch, kHq, kHkv, kD, stream, err, d_cells0, kBudget, kv, false, mirror.view()),
+                           err.c_str());
+        assert_bit_exact_bf16("INT4 cold mirror expanded cells mismatch");
+
+        // 1c. Transition super-tile (cur_base=1900 < budget=2048 < 1900+512): dense + sparse rows mixed!
+        EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_reset(mirror, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
+                               d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_ref,
+                               1900, kBatch, kHq, kHkv, kD, stream, err, d_trans, kBudget, kv, true),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_update(mirror, d_trans, 1900, kBatch, kBudget, true, cold_mask, kv, stream, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
+                               d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_mir,
+                               1900, kBatch, kHq, kHkv, kD, stream, err, d_trans, kBudget, kv, true, mirror.view()),
+                           err.c_str());
+        assert_bit_exact_bf16("INT4 cold mirror transition tile mismatch");
+
+        // 1d. Intentional overflow fallback (tiny scratch holding only ~100 slots << cnt0[0])!
+        K::QsaColdBlockMirror tiny_mirror{};
+        constexpr uint64_t kTinyScratchBytes = 256ull * 1024ull;  // ~100 INT4 slots -> guaranteed overflow!
+        EXTENSA_ASSERT(K::qsa_cold_mirror_init(d_scratch, kTinyScratchBytes, kSeqMax >> 2, true, tiny_mirror));
+        EXTENSA_ASSERT(tiny_mirror.max_slots > 0u && tiny_mirror.max_slots < cnt0[0]);
+        EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_reset(tiny_mirror, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
+                               d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_ref,
+                               9216, kBatch, kHq, kHkv, kD, stream, err, d_blks0, kBudget, kv, true),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_update(tiny_mirror, d_blks0, 9216, kBatch, kBudget, true, cold_mask, kv, stream, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
+                               d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_mir,
+                               9216, kBatch, kHq, kHkv, kD, stream, err, d_blks0, kBudget, kv, true, tiny_mirror.view()),
+                           err.c_str());
+        assert_bit_exact_bf16("INT4 cold mirror overflow fallback mismatch");
+        uint32_t cnt_ov[2]{};
+        EXTENSA_ASSERT(cudaMemcpy(cnt_ov, tiny_mirror.counter_dev, sizeof(cnt_ov), cudaMemcpyDeviceToHost) == cudaSuccess);
+        EXTENSA_ASSERT(cnt_ov[0] > tiny_mirror.max_slots);
+        // Second tile after overflow must also stay bit-exact (early-out update + full fallback for unmirrored).
+        EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
+                               d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_ref,
+                               9728, kBatch, kHq, kHkv, kD, stream, err, d_blks1, kBudget, kv, true),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_update(tiny_mirror, d_blks1, 9728, kBatch, kBudget, true, cold_mask, kv, stream, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
+                               d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_mir,
+                               9728, kBatch, kHq, kHkv, kD, stream, err, d_blks1, kBudget, kv, true, tiny_mirror.view()),
+                           err.c_str());
+        assert_bit_exact_bf16("INT4 cold mirror post-overflow tile1 mismatch");
+
+        // 1e. Micro-timing: direct host-RAM sparse QSA vs mirrored (including reset + mark + compact + gather!)
+        const float ms_direct = time_cuda_ms(stream, 2, 10, [&]() {
+            EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
+                                   d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_ref,
+                                   9216, kBatch, kHq, kHkv, kD, stream, err, d_blks0, kBudget, kv, true),
+                               err.c_str());
+        });
+        const float ms_mirrored = time_cuda_ms(stream, 2, 10, [&]() {
+            EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_reset(mirror, stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_update(mirror, d_blks0, 9216, kBatch, kBudget, true, cold_mask, kv, stream, err),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
+                                   d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_mir,
+                                   9216, kBatch, kHq, kHkv, kD, stream, err, d_blks0, kBudget, kv, true, mirror.view()),
+                               err.c_str());
+        });
+        std::printf("[PASS] qsa_cold_block_mirror INT4 (unique=%u/%u ov=%u/%u: 100%% BIT-EXACT; "
+                    "host-RAM tile: %.3f ms -> %.3f ms [%.2fx])\n",
+                    cnt0[0], mirror.max_slots, cnt_ov[0], tiny_mirror.max_slots,
+                    ms_direct, ms_mirrored, ms_direct / std::max(1e-4f, ms_mirrored));
+
+        (void) cudaFree(d_scratch);
+        (void) cudaFree(d_trans);
+        (void) cudaFree(d_cells0);
+        (void) cudaFree(d_blks1);
+        (void) cudaFree(d_blks0);
+        (void) cudaFree(d_out_mir);
+        (void) cudaFree(d_out_ref);
+        (void) cudaFree(d_qfull);
+        (void) cudaFree(d_q_sc);
+        (void) cudaFree(d_q_fp8);
+        (void) cudaFree(d_page_ptrs);
+        for (auto* p : vram_allocs) (void) cudaFree(p);
+        for (auto* p : host_allocs) cuda_free_pinned_small(p);
+    }
+
+    // ---- 2. INT8 KV (qsa_prefill_i8_tc_window & compact): full-hit + overflow fallback ----
+    {
+        K::QsaKvView kv{};
+        kv.q4_kv = false;
+        kv.idx_fp8 = true;
+        kv.layer_idx = kLayerIdx;
+        if (K::qsa_prefill_i8_tc_window_supported(kHq, kHkv, kD, kv)) {
+            const uint64_t page_bytes = kv.page_bytes();
+            const uint64_t layer_stride = kv.layer_stride();
+
+            std::vector<void*> host_allocs;
+            std::vector<uint8_t*> vram_allocs;
+            std::vector<uint8_t*> h_page_ptrs(kPages, nullptr);
+            std::vector<uint8_t> init_slice(static_cast<size_t>(layer_stride), 0u);
+            for (uint32_t p = 0u; p < kPages; ++p) {
+                auto* kd = reinterpret_cast<int8_t*>(init_slice.data() + K::QsaKvView::kKDataOff);
+                auto* vd = reinterpret_cast<int8_t*>(init_slice.data() + K::QsaKvView::kVDataOff);
+                for (size_t i = 0; i < 1024u * kHkv * kD; ++i) {
+                    kd[i] = static_cast<int8_t>(static_cast<int>(rng.next_u32() % 255u) - 127);
+                    vd[i] = static_cast<int8_t>(static_cast<int>(rng.next_u32() % 255u) - 127);
+                }
+                auto* ks = reinterpret_cast<uint16_t*>(init_slice.data() + K::QsaKvView::kKScaleOff);
+                auto* vs = reinterpret_cast<uint16_t*>(init_slice.data() + K::QsaKvView::kVScaleOff);
+                for (size_t i = 0; i < 1024u * kHkv * 4u; ++i) {
+                    ks[i] = f32_to_f16_host(rng.uniform(0.01f, 0.1f));
+                    vs[i] = f32_to_f16_host(rng.uniform(0.01f, 0.1f));
+                }
+                if (cold_mask.test(p)) {
+                    void* hp = nullptr;
+                    void* dp = nullptr;
+                    EXTENSA_ASSERT_MSG(cuda_alloc_pinned_mapped(hp, dp, page_bytes, err), err.c_str());
+                    std::memset(hp, 0, static_cast<size_t>(page_bytes));
+                    std::memcpy(static_cast<uint8_t*>(hp) + static_cast<size_t>(kLayerIdx) * layer_stride,
+                                init_slice.data(), static_cast<size_t>(layer_stride));
+                    host_allocs.push_back(hp);
+                    h_page_ptrs[p] = static_cast<uint8_t*>(dp);
+                } else {
+                    uint8_t* dp = nullptr;
+                    EXTENSA_ASSERT(cudaMalloc(&dp, page_bytes) == cudaSuccess);
+                    EXTENSA_ASSERT(cudaMemset(dp, 0, page_bytes) == cudaSuccess);
+                    EXTENSA_ASSERT(cudaMemcpy(dp + static_cast<size_t>(kLayerIdx) * layer_stride,
+                                              init_slice.data(), static_cast<size_t>(layer_stride),
+                                              cudaMemcpyHostToDevice) == cudaSuccess);
+                    vram_allocs.push_back(dp);
+                    h_page_ptrs[p] = dp;
+                }
+            }
+            uint8_t** d_page_ptrs = nullptr;
+            EXTENSA_ASSERT(cudaMalloc(&d_page_ptrs, kPages * sizeof(uint8_t*)) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(d_page_ptrs, h_page_ptrs.data(), kPages * sizeof(uint8_t*),
+                                      cudaMemcpyHostToDevice) == cudaSuccess);
+            kv.pages = d_page_ptrs;
+
+            const size_t q_elems = static_cast<size_t>(kBatch) * kHq * kD;
+            std::vector<float> h_q(q_elems), h_qfull(q_elems * 2u);
+            for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = rng.uniform(-1.5f, 1.5f);
+            for (size_t i = 0; i < h_qfull.size(); ++i) h_qfull[i] = rng.uniform(-2.0f, 2.0f);
+            const auto h_blks0 = build_selections(9216, kBatch, 0x4444ull);
+            const auto h_cells0 = expand_to_cells(h_blks0);
+
+            float *d_q = nullptr, *d_qfull = nullptr, *d_out_ref = nullptr, *d_out_mir = nullptr;
+            int32_t *d_blks0 = nullptr, *d_cells0 = nullptr;
+            void* d_scratch = nullptr;
+            constexpr uint64_t kFullScratchBytes = 16ull << 20;
+            EXTENSA_ASSERT(cudaMalloc(&d_q, q_elems * sizeof(float)) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMalloc(&d_qfull, h_qfull.size() * sizeof(float)) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMalloc(&d_out_ref, q_elems * sizeof(float)) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMalloc(&d_out_mir, q_elems * sizeof(float)) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMalloc(&d_blks0, h_blks0.size() * sizeof(int32_t)) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMalloc(&d_cells0, h_cells0.size() * sizeof(int32_t)) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMalloc(&d_scratch, kFullScratchBytes) == cudaSuccess);
+
+            EXTENSA_ASSERT(cudaMemcpy(d_q, h_q.data(), q_elems * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(d_qfull, h_qfull.data(), h_qfull.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(d_blks0, h_blks0.data(), h_blks0.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(d_cells0, h_cells0.data(), h_cells0.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+
+            auto assert_bit_exact_f32 = [&](const char* label) {
+                EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+                std::vector<float> hr(q_elems), hm(q_elems);
+                EXTENSA_ASSERT(cudaMemcpy(hr.data(), d_out_ref, q_elems * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                EXTENSA_ASSERT(cudaMemcpy(hm.data(), d_out_mir, q_elems * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                EXTENSA_ASSERT_MSG(std::memcmp(hr.data(), hm.data(), q_elems * sizeof(float)) == 0, label);
+            };
+
+            K::QsaColdBlockMirror mirror{};
+            EXTENSA_ASSERT(K::qsa_cold_mirror_init(d_scratch, kFullScratchBytes, kSeqMax >> 2, false, mirror));
+            EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_reset(mirror, stream, err), err.c_str());
+
+            // Compact INT8 full mirror
+            EXTENSA_ASSERT_MSG(K::qsa_internal::qsa_prefill_i8_tc_compact_window(
+                                   d_q, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_ref,
+                                   9216, kBatch, kHq, kHkv, kD, stream, err, d_blks0, kBudget, kv, K::QsaColdMirrorView{}),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_update(mirror, d_blks0, 9216, kBatch, kBudget, true, cold_mask, kv, stream, err),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(K::qsa_internal::qsa_prefill_i8_tc_compact_window(
+                                   d_q, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_mir,
+                                   9216, kBatch, kHq, kHkv, kD, stream, err, d_blks0, kBudget, kv, mirror.view()),
+                               err.c_str());
+            assert_bit_exact_f32("INT8 cold mirror compact mismatch");
+
+            // Expanded cells INT8 overflow fallback
+            K::QsaColdBlockMirror tiny_mirror{};
+            EXTENSA_ASSERT(K::qsa_cold_mirror_init(d_scratch, 384ull * 1024ull, kSeqMax >> 2, false, tiny_mirror));
+            EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_reset(tiny_mirror, stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(K::qsa_prefill_i8_tc_window(
+                                   d_q, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_ref,
+                                   9216, kBatch, kHq, kHkv, kD, stream, err, d_cells0, kBudget, kv),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_update(tiny_mirror, d_cells0, 9216, kBatch, kBudget, false, cold_mask, kv, stream, err),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(K::qsa_prefill_i8_tc_window(
+                                   d_q, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_mir,
+                                   9216, kBatch, kHq, kHkv, kD, stream, err, d_cells0, kBudget, kv, tiny_mirror.view()),
+                               err.c_str());
+            assert_bit_exact_f32("INT8 cold mirror overflow fallback mismatch");
+
+            const float ms_direct = time_cuda_ms(stream, 2, 10, [&]() {
+                EXTENSA_ASSERT_MSG(K::qsa_internal::qsa_prefill_i8_tc_compact_window(
+                                       d_q, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_ref,
+                                       9216, kBatch, kHq, kHkv, kD, stream, err, d_blks0, kBudget, kv, K::QsaColdMirrorView{}),
+                                   err.c_str());
+            });
+            const float ms_mirrored = time_cuda_ms(stream, 2, 10, [&]() {
+                EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_reset(mirror, stream, err), err.c_str());
+                EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_update(mirror, d_blks0, 9216, kBatch, kBudget, true, cold_mask, kv, stream, err),
+                                   err.c_str());
+                EXTENSA_ASSERT_MSG(K::qsa_internal::qsa_prefill_i8_tc_compact_window(
+                                       d_q, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_mir,
+                                       9216, kBatch, kHq, kHkv, kD, stream, err, d_blks0, kBudget, kv, mirror.view()),
+                                   err.c_str());
+            });
+            std::printf("[PASS] qsa_cold_block_mirror INT8 (compact + overflow: 100%% BIT-EXACT; "
+                        "host-RAM tile: %.3f ms -> %.3f ms [%.2fx])\n",
+                        ms_direct, ms_mirrored, ms_direct / std::max(1e-4f, ms_mirrored));
+
+            (void) cudaFree(d_scratch);
+            (void) cudaFree(d_cells0);
+            (void) cudaFree(d_blks0);
+            (void) cudaFree(d_out_mir);
+            (void) cudaFree(d_out_ref);
+            (void) cudaFree(d_qfull);
+            (void) cudaFree(d_q);
+            (void) cudaFree(d_page_ptrs);
+            for (auto* p : vram_allocs) (void) cudaFree(p);
+            for (auto* p : host_allocs) cuda_free_pinned_small(p);
+        }
+    }
+}
+
 static void run_w1_qsa_gdn_suite() {
     cudaStream_t stream = nullptr;
     EXTENSA_ASSERT(cudaStreamCreate(&stream) == cudaSuccess);
@@ -1021,6 +1477,7 @@ static void run_w1_qsa_gdn_suite() {
     test_w1_gvr_topk_and_52cta_indexer(stream);
     test_wide_prefill_topk(stream);
     test_i8_compact_prefill(stream);
+    test_qsa_cold_block_mirror(stream);
     test_gdn_scan_tiles<true>(stream);
     test_gdn_scan_tiles<false>(stream);
     (void) cudaStreamDestroy(stream);
