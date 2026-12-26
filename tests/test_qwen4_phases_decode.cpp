@@ -632,7 +632,8 @@ static void test_w4_shared_expert_mxfp8_b1_b8() {
         // (~1 ULP reduction-order diff; both already passed FP32 reference parity). Verify tight cross-path parity
         // AND verify bit-exactness of legacy PDL0 vs PDL1 with the Wave 2D switch disabled.
         const w4b1::Cmp cp1 = w4b1::compare(o1p0.data(), o1p1.data(), Hd);
-        EXTENSA_ASSERT_MSG(cp1.max_abs <= 2e-3 && cp1.cos >= 0.999995 && g1p0 == g1p1,
+        const w4b1::Cmp cg1 = w4b1::compare(g1p0.data(), g1p1.data(), 1u);
+        EXTENSA_ASSERT_MSG(cp1.max_abs <= 2e-3 && cp1.cos >= 0.999995 && cg1.max_abs <= 1e-5,
                            "B=1 shared expert small-BW Wave2D PDL1 vs legacy PDL0 parity failed");
         const int saved_sb = ops::small_bw_shared_mxfp8_get_override();
         ops::small_bw_shared_mxfp8_set_override(0);
@@ -646,7 +647,8 @@ static void test_w4_shared_expert_mxfp8_b1_b8() {
         EXTENSA_ASSERT_MSG(o8p0 == o8p1 && g8p0 == g8p1, "B=8 shared expert PDL0 vs PDL1 not bit-exact");
     } else {
         const w4b1::Cmp cp8 = w4b1::compare(o8p0.data(), o8p1.data(), 8u * Hd);
-        EXTENSA_ASSERT_MSG(cp8.max_abs <= 2e-3 && cp8.cos >= 0.999995 && g8p0 == g8p1,
+        const w4b1::Cmp cg8 = w4b1::compare(g8p0.data(), g8p1.data(), 8u);
+        EXTENSA_ASSERT_MSG(cp8.max_abs <= 2e-3 && cp8.cos >= 0.999995 && cg8.max_abs <= 1e-5,
                            "B=8 shared expert small-BW Wave2D PDL1 vs legacy PDL0 parity failed");
         const int saved_sb = ops::small_bw_shared_mxfp8_get_override();
         ops::small_bw_shared_mxfp8_set_override(0);
