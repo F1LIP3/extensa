@@ -470,7 +470,7 @@ TASKS.append(_t("uri-template", "implement", '''
     import { expand } from '../src/uritemplate';
     async function main(): Promise<void> {
       const v = { var: 'value', hello: 'Hello World!', path: '/foo/bar', empty: '', x: '1024', y: '768',
-                  semi: ';', dub: 'me/too', base: 'http://example.com/home/', who: 'fred', num: 42, uni: 'ü€😀' };
+                  semi: ';', dub: 'me/too', base: 'http://example.com/site/', who: 'fred', num: 42, uni: 'ü€😀' };
       const cases: [string, string][] = [
         ['{var}', 'value'], ['{hello}', 'Hello%20World%21'], ['{+hello}', 'Hello%20World!'], ['{+path}/here', '/foo/bar/here'],
         ['here?ref={+path}', 'here?ref=/foo/bar'], ['X{#var}', 'X#value'], ['X{#hello}', 'X#Hello%20World!'],
@@ -483,7 +483,7 @@ TASKS.append(_t("uri-template", "implement", '''
         ['{.var:3}', '.val'], ['{/var:1,var}', '/v/value'], ['{;hello:5}', ';hello=Hello'], ['{?var:3}', '?var=val'],
         ['{undef}', ''], ['{?undef}', ''], ['{?undef,x}', '?x=1024'], ['{/undef,undef2}', ''], ['{#undef}', ''], ['x{;undef}y', 'xy'],
         ['{empty}', ''], ['{.empty}', '.'], ['{semi}', '%3B'], ['{+semi}', ';'], ['{dub}', 'me%2Ftoo'], ['{+dub}', 'me/too'],
-        ['{+base}index', 'http://example.com/home/index'], ['{num}', '42'], ['{uni}', '%C3%BC%E2%82%AC%F0%9F%98%80'],
+        ['{+base}index', 'http://example.com/site/index'], ['{num}', '42'], ['{uni}', '%C3%BC%E2%82%AC%F0%9F%98%80'],
         ['{uni:1}', '%C3%BC'], ['{+uni}', '%C3%BC%E2%82%AC%F0%9F%98%80'], ['a b{var}', 'a%20b' + 'value'], ['%2F{var}', '%2Fvalue'],
         ['100%{var}', '100%25value'], ['{who}{who}', 'fredfred'], ['', ''], ['é', '%C3%A9'],
       ];
@@ -705,7 +705,7 @@ TASKS.append(_t("cookie-jar", "multi-bug", '''
       eq(j.setCookie('c=1; Domain=ample.com', 'https://www.example.com/', 1000), false);
       eq(j.setCookie('c=1; Domain=', 'https://h.test/', 1000), true);
       eq(j.getCookieHeader('https://sub.h.test/', 2000), '');
-      eq(j.setCookie('ip=1; Domain=0.1', 'http://10.0.0.1/', 1000), false);
+      eq(j.setCookie('ip=1; Domain=2.1', 'http://192.0.2.1/', 1000), false);
       eq(j.setCookie('noequals', 'https://h.test/', 1000), false); eq(j.setCookie('=v', 'https://h.test/', 1000), false);
       const p = new CookieJar();
       p.setCookie('root=r; Path=/', 'https://p.test/', 10);
@@ -1039,7 +1039,7 @@ TASKS.append(_t("ipv4-cidr", "implement", '''
     - `parseIp(s)`: dotted quad of four decimal octets `0..255` without leading zeros (`01` is invalid), nothing
       else (no spaces, no empty parts). `formatIp(n)` is the inverse (`RangeError` outside the range or for
       non-integers). Invalid input to the parsers throws `Error`.
-    - `parseCidr("a.b.c.d/p")`: `p` is `0..32` without leading zeros; host bits must be zero (`10.0.0.1/8` throws).
+    - `parseCidr("a.b.c.d/p")`: `p` is `0..32` without leading zeros; host bits must be zero (`20.0.0.1/8` throws).
     - `contains(cidr, ip)`.
     - `rangeToCidrs(first, last)`: the minimal list of CIDR blocks that covers exactly the inclusive range, in
       ascending order (`RangeError` if `first > last` or either is not an address). Must handle the full range
@@ -1048,39 +1048,39 @@ TASKS.append(_t("ipv4-cidr", "implement", '''
       (overlapping, duplicate, nested and adjacent blocks merge; `[]` gives `[]`).
 ''', {"src/cidr.ts": _CIDR_STUB}, {"src/cidr.ts": _CIDR_FIX}, '''
     import { formatIp, parseIp } from '../src/cidr';
-    if (formatIp(parseIp('192.168.1.10')) !== '192.168.1.10') process.exit(1);
+    if (formatIp(parseIp('203.0.113.10')) !== '203.0.113.10') process.exit(1);
     console.log('OK');
 ''', '''
     import { aggregate, contains, Cidr, formatIp, parseCidr, parseIp, rangeToCidrs } from '../src/cidr';
     const show = (cs: Cidr[]) => cs.map((c) => `${formatIp(c.base)}/${c.prefix}`);
     async function main(): Promise<void> {
-      eq(parseIp('255.255.255.255'), 4294967295); eq(parseIp('0.0.0.0'), 0); eq(parseIp('10.1.2.3'), 167838211);
-      eq(formatIp(4294967295), '255.255.255.255'); eq(formatIp(167838211), '10.1.2.3');
+      eq(parseIp('255.255.255.255'), 4294967295); eq(parseIp('0.0.0.0'), 0); eq(parseIp('20.1.2.3'), 335610371);
+      eq(formatIp(4294967295), '255.255.255.255'); eq(formatIp(335610371), '20.1.2.3');
       for (const bad of ['1.2.3', '1.2.3.4.5', '256.1.1.1', '01.2.3.4', '1.2.3.-4', '1..3.4', ' 1.2.3.4', '1.2.3.4 ', 'a.b.c.d', '1.2.3.4/8', '']) {
         throws(() => parseIp(bad), bad);
       }
       throws(() => formatIp(-1)); throws(() => formatIp(2 ** 32)); throws(() => formatIp(1.5));
-      eq(parseCidr('10.0.0.0/8'), { base: 167772160, prefix: 8 }); eq(parseCidr('0.0.0.0/0'), { base: 0, prefix: 0 });
+      eq(parseCidr('20.0.0.0/8'), { base: 335544320, prefix: 8 }); eq(parseCidr('0.0.0.0/0'), { base: 0, prefix: 0 });
       eq(parseCidr('255.255.255.255/32'), { base: 4294967295, prefix: 32 }); eq(parseCidr('128.0.0.0/1'), { base: 2147483648, prefix: 1 });
-      for (const bad of ['10.0.0.1/8', '10.0.0.0/33', '10.0.0.0/08', '10.0.0.0', '10.0.0.0/', '10.0.0.0/-1', '10.0.0.0/8/1', '/8']) {
+      for (const bad of ['20.0.0.1/8', '20.0.0.0/33', '20.0.0.0/08', '20.0.0.0', '20.0.0.0/', '20.0.0.0/-1', '20.0.0.0/8/1', '/8']) {
         throws(() => parseCidr(bad), bad);
       }
-      const c = parseCidr('192.168.0.0/16');
-      eq(contains(c, parseIp('192.168.255.255')), true); eq(contains(c, parseIp('192.169.0.0')), false);
+      const c = parseCidr('203.0.0.0/16');
+      eq(contains(c, parseIp('203.0.255.255')), true); eq(contains(c, parseIp('203.1.0.0')), false);
       eq(contains(parseCidr('0.0.0.0/0'), 4294967295), true); eq(contains(parseCidr('128.0.0.0/1'), 2147483647), false);
-      eq(show(rangeToCidrs(parseIp('10.0.0.0'), parseIp('10.0.0.255'))), ['10.0.0.0/24']);
-      eq(show(rangeToCidrs(parseIp('10.0.0.1'), parseIp('10.0.0.6'))), ['10.0.0.1/32', '10.0.0.2/31', '10.0.0.4/31', '10.0.0.6/32']);
+      eq(show(rangeToCidrs(parseIp('20.0.0.0'), parseIp('20.0.0.255'))), ['20.0.0.0/24']);
+      eq(show(rangeToCidrs(parseIp('20.0.0.1'), parseIp('20.0.0.6'))), ['20.0.0.1/32', '20.0.0.2/31', '20.0.0.4/31', '20.0.0.6/32']);
       eq(show(rangeToCidrs(0, 4294967295)), ['0.0.0.0/0']);
       eq(show(rangeToCidrs(1, 4294967295)).length, 32);
       eq(show(rangeToCidrs(4294967295, 4294967295)), ['255.255.255.255/32']);
-      eq(show(rangeToCidrs(parseIp('192.168.1.100'), parseIp('192.168.3.7'))),
-         ['192.168.1.100/30', '192.168.1.104/29', '192.168.1.112/28', '192.168.1.128/25', '192.168.2.0/24', '192.168.3.0/29']);
+      eq(show(rangeToCidrs(parseIp('203.0.1.100'), parseIp('203.0.3.7'))),
+         ['203.0.1.100/30', '203.0.1.104/29', '203.0.1.112/28', '203.0.1.128/25', '203.0.2.0/24', '203.0.3.0/29']);
       throws(() => rangeToCidrs(5, 4)); throws(() => rangeToCidrs(0, 2 ** 32));
       eq(aggregate([]), []);
-      eq(show(aggregate(['10.0.1.0/24', '10.0.0.0/24', '10.0.0.128/25', '10.0.2.0/23', '10.0.0.0/24'].map(parseCidr))), ['10.0.0.0/22']);
+      eq(show(aggregate(['20.0.1.0/24', '20.0.0.0/24', '20.0.0.128/25', '20.0.2.0/23', '20.0.0.0/24'].map(parseCidr))), ['20.0.0.0/22']);
       eq(show(aggregate(['0.0.0.0/1', '128.0.0.0/1'].map(parseCidr))), ['0.0.0.0/0']);
-      eq(show(aggregate(['10.0.0.0/32', '10.0.0.2/32', '10.0.0.3/32'].map(parseCidr))), ['10.0.0.0/32', '10.0.0.2/31']);
-      eq(show(aggregate(['10.0.0.1/32', '10.0.0.2/32'].map(parseCidr))), ['10.0.0.1/32', '10.0.0.2/32']);
+      eq(show(aggregate(['20.0.0.0/32', '20.0.0.2/32', '20.0.0.3/32'].map(parseCidr))), ['20.0.0.0/32', '20.0.0.2/31']);
+      eq(show(aggregate(['20.0.0.1/32', '20.0.0.2/32'].map(parseCidr))), ['20.0.0.1/32', '20.0.0.2/32']);
       eq(show(aggregate(['255.255.255.254/31', '255.255.255.255/32', '0.0.0.0/32'].map(parseCidr))), ['0.0.0.0/32', '255.255.255.254/31']);
     }
 '''))

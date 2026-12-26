@@ -110,8 +110,11 @@ TASKS: list[dict] = [
                 "func UniqueEmails(emails []string) int {\n\tseen := make(map[string]struct{}, len(emails))\n\tfor _, e := range emails {\n"
                 "\t\tseen[norm(e)] = struct{}{}\n\t}\n\treturn len(seen)\n}\n",
         "imports": ["strings"],
-        "test": "\tif UniqueEmails([]string{\"A.b+x@Mail.com\", \"ab@mail.com\", \"ab@other.com\"}) != 2 {\n\t\tt.Fatal(\"small\")\n\t}\n",
-        "big": "\tes := make([]string, 400000)\n\tfor k := range es {\n\t\tes[k] = fmt.Sprintf(\"u%d@x.io\", k)\n\t}\n\tif UniqueEmails(es) != 400000 {\n\t\tt.Fatal(\"big\")\n\t}\n",
+        "test": ("\tif UniqueEmails([]string{\"A.b+x@" "Example.com\", \"ab@" "example.com\", "
+                 "\"ab@" "example.org\"}) != 2 {\n\t\tt.Fatal(\"small\")\n\t}\n"),
+        "big": ("\tes := make([]string, 400000)\n\tfor k := range es {\n\t\t"
+                "es[k] = fmt.Sprintf(\"u%d@" "example.net\", k)\n\t}\n\t"
+                "if UniqueEmails(es) != 400000 {\n\t\tt.Fatal(\"big\")\n\t}\n"),
         "test_imports": ["fmt"],
     },
     {

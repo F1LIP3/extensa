@@ -23,11 +23,11 @@ Loss (whole-anchor chunked, anchors_per_chunk = loss_chunk // 7 = 73 for B=8):
 
 Usage:
   python3 tools/train_dflash2_local.py \\
-      --shards-dir /srv/datasets/dflash2-v05-cache \\
-      --lm-head /srv/datasets/dflash2-v05-cache/lm_head.bf16 \\
+      --shards-dir /path/to/dflash2-v05-cache \\
+      --lm-head /path/to/dflash2-v05-cache/lm_head.bf16 \\
       --base-model /path/to/Qwen4-35B-A3B-NVFP4 \\
       --init-drafter /path/to/qwen4-35b-a3b-dflash2-incoai \\
-      --out-dir /srv/checkpoints/dflash2-v05-local
+      --out-dir /path/to/dflash2-v05-local
 
   # Self-test (runs full PyTorch STE/loss/81-tensor test if torch is installed,
   # or pure-NumPy shard + NVFP4 4/6 + WTV/EAL + param-group + provenance test otherwise):

@@ -7,25 +7,26 @@
 - OS: Linux x86_64 (`io_uring`, `AVX2`+`FMA`+`F16C`, auto `AVX-VNNI`) and Windows x64 (native MSVC + Ninja + IOCP).
 - Host RAM: 32 GB recommended for 8–16 GB GPUs; `--expert-store mmap` fallback on 16 GB Linux hosts.
 
-## Model Checkpoints (Raw Hugging Face Safetensors)
-- Target (~44 GB raw safetensors on disk): `RadixArk/Qwen4-35B-A3B-NVFP4`
-- Drafter (~2 GB, recommended): `RadixArk/Qwen4-35B-A3B-Dflash2`
+## Model Checkpoints (Raw Hugging Face Safetensors, v1.0.0 Coding Stack)
+- Target (~44 GB raw safetensors on disk, `~/.local/share/extensa/base`): `RadixArk/Qwen4-35B-A3B-NVFP4`
+- Coding LoRA (`v05`, 40 full-attention pairs, `13.1 MiB` BF16, 0 MiB persistent VRAM, `~/.local/share/extensa/lora`): `dialectmaterial/Qwen4-35B-A3B-Extensa-Coding-LoRA` (fallback: `EXTENSA_LORA_REPO=harness-hub/Qwen4-35B-A3B-pi-adapted`)
+- Matched Drafter (`B=8` NVFP4 4/6 QAT, 81 BF16 tensors, `~/.local/share/extensa/dflash2-b8`): `dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2`
 
 ## Install & Build
-- Prebuilt Linux binaries: https://github.com/dialectmaterial/extensa/releases/latest
+- Prebuilt Linux binaries (`sm_86`, `sm_89`, `sm_120a`): https://github.com/dialectmaterial/extensa/releases/latest
+- Zero-Python Linux install: `bash install.sh --preset coding` (uses `hf` when present, else plain `curl`; `--binary-only` skips weights)
 - From source (Linux needs `ninja`, `liburing`, `pcre2`, CUDA): `python3 configure.py --models=qwen4_moe && ninja`
 - Models: `qwen4_moe` is the sole model target; `--models=...` selects sources at configure time, with no virtual dispatch in the token loop.
-- CLI probe: `./build/extensa --help` and `./build/extensa --version` (both exit 0)
+- CLI probes: `./build/extensa --help`, `./build/extensa --version`, and `./build/extensa doctor`
 
 ## Serve & Connect Coding Agents
-- Start server: `./build/extensa serve <model_dir> --dflash <dflash_dir> --ctx 131072 --lazy-start --idle-sleep 300`
-- Configure a coding agent: `./build/extensa setup --list`, then `./build/extensa setup claude-code --ctx 131072 --apply`
-- Install the published coding preset: `bash install.sh --preset coding` (Extensa LoRA + matched DFlash2 defaults); override with `EXTENSA_LORA_REPO=harness-hub/Qwen4-35B-A3B-pi-adapted` for the fallback adapter.
-  - Binds `http://127.0.0.1:8087`, advertises model `qwen4-35b-a3b`, auto-selects `--kv-mode int4` on <= 10 GiB GPUs.
+- One-command coding preset launcher: `./build/extensa up --harness all --dry-run`, then `./build/extensa up --harness claude-code --port 8087`
+- Manual server startup: `./build/extensa serve ~/.local/share/extensa/base --lora ~/.local/share/extensa/lora --dflash ~/.local/share/extensa/dflash2-b8 --ctx 131072 --lazy-start --idle-sleep 300`
+  - Binds `http://127.0.0.1:8087`, advertises model `qwen4-35b-a3b`, auto-selects `--kv-mode int4` on <= 10 GiB GPUs at `--ctx >= 32768`.
 - Wire coding agents automatically (dry-run default, atomic `0600` writes, refuses to overwrite conflicting non-Extensa URLs unless `--force`):
   - `./build/extensa setup --list`
-  - `./build/extensa setup <pi|omp|claude-code|codex|opencode>` (preview)
-  - `./build/extensa setup <pi|omp|claude-code|codex|opencode> --apply`
+  - `./build/extensa setup <pi|omp|claude-code|codex|opencode> --ctx 131072` (preview)
+  - `./build/extensa setup <pi|omp|claude-code|codex|opencode> --ctx 131072 --apply`
   - `./build/extensa setup <agent> --check` | `--uninstall`
 
 ## HTTP API Endpoints
@@ -35,6 +36,7 @@
 
 ## Verification & Documentation
 - Unit tests: `./build/extensa-test` (`--cpu-only` for GPU-less CI)
+- Independent local GPU verification (zero Python deps): `./scripts/reproduce_v1.sh --bin ./extensa --model ~/.local/share/extensa/base --dflash ~/.local/share/extensa/dflash2-b8 --lora ~/.local/share/extensa/lora` (`--dry-run` previews exact commands)
 - CI: Linux CUDA 12.8 `sm_89`, CUDA 13.1 `sm_120a`, ASan/UBSan, and Vulkan iGPU compile coverage; 3 Windows MSVC configs. No GPU CI runner.
-- Benchmarks & KLD: `tools/bench_suite.py`, `tools/bench_ab.py`, `tools/eval_kld.py`, `tools/lora_eval_gate.py`, `tools/suites/chat_6prompt.json`
+- Benchmarks & KLD: `scripts/reproduce_v1.sh`, `tools/verify_v1.py`, `tools/bench_suite.py`, `tools/bench_ab.py`, `tools/eval_kld.py`, `tools/lora_eval_gate.py`, `tools/suites/chat_6prompt.json`
 - Docs: `README.md`, `README.v1.0.0.md`, `AGENTS.md`, `docs/STABILITY.md`, `docs/WINDOWS.md`, `docs/ENV.md`, `docs/HISTORY.md`, `docs/SM61_DP4A_REPORT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE` (Apache-2.0)

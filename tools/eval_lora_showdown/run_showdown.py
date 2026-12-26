@@ -5,13 +5,13 @@ Dev-only, stdlib-only. One server per contestant (`--lora` is a server flag), st
 GPU (`gpu-run`). This script never starts a server or touches the GPU itself.
 
     # 1. hydrate the suite once (CPU)
-    python3 tools/eval_lora_showdown/suite.py --out /srv/datasets/lora_showdown_v1 --validate
+    python3 tools/eval_lora_showdown/suite.py --out ./data/lora_showdown_v1 --validate
     # 2. per contestant: start its server, then
-    python3 tools/eval_lora_showdown/run_showdown.py run --suite /srv/datasets/lora_showdown_v1 \\
-        --out /srv/research/showdown --name v05-armb --url http://127.0.0.1:8087 --model extensa-qwen4 \\
-        --api-key-file /srv/apps/extensa/api-key
+    python3 tools/eval_lora_showdown/run_showdown.py run --suite ./data/lora_showdown_v1 \\
+        --out ./results/showdown --name v05-armb --url http://127.0.0.1:8087 --model extensa-qwen4 \\
+        --api-key-file /path/to/api-key
     # 3. leaderboard over every finished contestant
-    python3 tools/eval_lora_showdown/run_showdown.py report --out /srv/research/showdown
+    python3 tools/eval_lora_showdown/run_showdown.py report --out ./results/showdown
     # retention KL (<= 0.010) needs dump-logits on the GPU: this only writes the prompt files and a script
     python3 tools/eval_lora_showdown/run_showdown.py kl --suite ... --model-dir ... --lora v05-armb=DIR --work DIR
 
@@ -659,8 +659,8 @@ def self_test() -> int:
         assert c["a_only"] == 4 and c["b_only"] == 0 and abs(c["mcnemar_p"] - 0.125) < 1e-12 and c["diff"] == 1.0
         assert c["speedup"] > 1.2, c
         assert "| 1 | v05-mock | 4/4 (100.0%)" in md, md
-        ns = build_parser().parse_args(["kl", "--suite", str(suite_dir), "--model-dir", "/srv/models/x",
-                                        "--lora", "v05-armb=/srv/loras/armb", "--work", str(root / "kl")])
+        ns = build_parser().parse_args(["kl", "--suite", str(suite_dir), "--model-dir", "/path/to/model",
+                                        "--lora", "v05-armb=/path/to/armb", "--work", str(root / "kl")])
         assert cmd_kl(ns) == 0
         sh = (root / "kl" / "run_kl.sh").read_text()
         assert sh.count("dump-logits") == 40 and "--limit 0.010" in sh

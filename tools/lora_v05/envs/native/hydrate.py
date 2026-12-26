@@ -11,7 +11,7 @@ and <out>/manifest_native.json: the 90 tasks with real prompts, `hydrated: true`
 `--validate` runs every verifier inside the same bubblewrap sandbox the rollouts use and requires
 (a) the untouched workspace FAILS and (b) the workspace plus the reference PASSES. Dev-only, stdlib-only.
 
-    python3 tools/lora_v05/envs/native/hydrate.py --out /srv/datasets/lora_v05_native --validate
+    python3 tools/lora_v05/envs/native/hydrate.py --out ./data/lora_v05_native --validate
 """
 
 from __future__ import annotations

@@ -47,11 +47,11 @@ DFlash2 only proposes candidate tokens. With Extensa's default speculative verif
 ```bash
 hf download RadixArk/Qwen4-35B-A3B-NVFP4                      --local-dir ~/.local/share/extensa/base
 hf download dialectmaterial/Qwen4-35B-A3B-Extensa-Coding-LoRA --local-dir ~/.local/share/extensa/lora
-hf download dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2     --local-dir ~/.local/share/extensa/dflash2
+hf download dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2     --local-dir ~/.local/share/extensa/dflash2-b8
 
 extensa serve ~/.local/share/extensa/base \
   --lora ~/.local/share/extensa/lora \
-  --dflash ~/.local/share/extensa/dflash2 \
+  --dflash ~/.local/share/extensa/dflash2-b8 \
   --ctx 131072 --lazy-start --idle-sleep 300
 ```
 

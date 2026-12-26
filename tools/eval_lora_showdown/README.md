@@ -33,18 +33,18 @@ write-from-scratch or a refactor under hidden edge cases (races, crash safety, U
 # Every sandboxed command runs with a 1.5 GiB /tmp, its own PID namespace and, when a user systemd manager is
 # available, a 4G MemoryMax / 512 TasksMax scope, so --jobs 4 stays under about 16 GB in the worst case.
 LSD1_OLD_SHOWDOWN_JSON=PATH/TO/v05_heldout_showdown.json uv run --no-project --with pyarrow python \
-    tools/eval_lora_showdown/suite.py --out /srv/datasets/lora_showdown_v1 --validate --contamination \
+    tools/eval_lora_showdown/suite.py --out ./data/lora_showdown_v1 --validate --contamination \
     --report /tmp/showdown_validate.json --jobs 4
 
 # One contestant at a time: start its server under gpu-run (e.g. extensa serve MODEL --lora DIR --dflash DIR), then
-python3 tools/eval_lora_showdown/run_showdown.py run --suite /srv/datasets/lora_showdown_v1 --out RESULTS \
-    --name v05-armb --url http://127.0.0.1:8087 --model extensa-qwen4 --api-key-file /srv/apps/extensa/api-key
+python3 tools/eval_lora_showdown/run_showdown.py run --suite ./data/lora_showdown_v1 --out RESULTS \
+    --name v05-armb --url http://127.0.0.1:8087 --model extensa-qwen4 --api-key-file /path/to/api-key
 # ... repeat for base, pi-adapted, v05-armw (same flags, same --seed). Then:
 python3 tools/eval_lora_showdown/run_showdown.py report --out RESULTS   # writes LEADERBOARD.md + leaderboard.json
 
 # Retention KL: writes prompt files and run_kl.sh (dump-logits base vs each LoRA, eval_kld.py --limit 0.010)
-python3 tools/eval_lora_showdown/run_showdown.py kl --suite /srv/datasets/lora_showdown_v1 \
-    --model-dir /srv/models/qwen4-35b-a3b-nvfp4 --lora v05-armb=DIR --lora v05-armw=DIR --work /tmp/kl
+python3 tools/eval_lora_showdown/run_showdown.py kl --suite ./data/lora_showdown_v1 \
+    --model-dir ~/.local/share/extensa/base --lora v05-armb=DIR --lora v05-armw=DIR --work /tmp/kl
 gpu-run bash /tmp/kl/run_kl.sh
 ```
 
@@ -77,9 +77,9 @@ It exits 2 if any canary passed.
   `heldout_index.json` lists them under `scaffold`.
 - **all text** (prompt, SPEC, sources, hidden tests, reference): any shared 13-gram against
   - the hydrated v05 tasks;
-  - `/srv/datasets/lora_v05_native`;
-  - the rollout trajectories in `/srv/datasets/lora_v05_rollouts`;
-  - OpenFrontier-10K (default, rollouts and preferences parquets; needs pyarrow, hence `uv run --with pyarrow`).
+  - `$EXTENSA_V05_NATIVE_DIR` (when set);
+  - the rollout trajectories in `$EXTENSA_V05_ROLLOUTS_DIR` (when set);
+  - OpenFrontier-10K in `$EXTENSA_OPENFRONTIER_DIR` (default, rollouts and preferences parquets; needs pyarrow, hence `uv run --with pyarrow`).
 
   Shared harness boilerplate and all-numeric n-grams are excluded.
 

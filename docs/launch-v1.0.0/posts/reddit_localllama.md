@@ -72,7 +72,7 @@ extensa doctor
 ./scripts/reproduce_v1.sh \
   --bin ~/.local/bin/extensa \
   --model ~/.local/share/extensa/base \
-  --dflash ~/.local/share/extensa/dflash2
+  --dflash ~/.local/share/extensa/dflash2-b8
 ```
 
 For decode, compare measured bytes streamed per generated token with advertised GPU memory bandwidth; publish the inputs and receipt together. Day-1 measurements belong in a receipt-backed PR to [lifeidle/qwen4-35b-a3b-benchmarks](https://github.com/lifeidle/qwen4-35b-a3b-benchmarks), not an unmatched third-party speed comparison.

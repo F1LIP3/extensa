@@ -29,7 +29,7 @@ binary_only=0
 while (( $# )); do
     case $1 in
         --fetch) artifact=${2:?missing artifact}; shift 2 ;;
-        --help) usage; exit 0 ;;
+        -h|--help) usage; exit 0 ;;
         --preset)
             [[ ${2:-} == coding ]] || { usage >&2; exit 2; }
             coding=1
@@ -78,7 +78,7 @@ if (( coding && binary_only )); then
     die '--preset coding downloads weights; drop --binary-only or the preset.'
 fi
 [[ $(uname -sm) == 'Linux x86_64' ]] || die 'Prebuilt releases require Linux x86_64.'
-for tool in nvidia-smi getconf awk df curl tar gzip sha256sum mv grep sed; do
+for tool in nvidia-smi getconf awk df curl tar gzip sha256sum mv grep sed mktemp sort wc dirname; do
     command -v "$tool" >/dev/null || die "Missing $tool. Install it first."
 done
 use_hf=0

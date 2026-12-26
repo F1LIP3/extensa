@@ -210,7 +210,7 @@ else
     if [[ -n "$LORA_DIR" && ! -d "$LORA_DIR" ]]; then
         die "lora directory not found: $LORA_DIR"
     fi
-    for tool in awk curl grep mktemp sed; do
+    for tool in awk curl date grep head mktemp sed wc; do
         need_cmd "$tool"
     done
 fi
@@ -256,6 +256,13 @@ fi
 fmt_cmd() {
     local out="" arg
     for arg in "$@"; do
+        if (( DRY_RUN )); then
+            if [[ "$arg" == "$REPO_ROOT" ]]; then
+                arg="."
+            elif [[ "$arg" == "$REPO_ROOT"/* ]]; then
+                arg="./${arg#"$REPO_ROOT"/}"
+            fi
+        fi
         out+=$(printf '%q ' "$arg")
     done
     printf '%s\n' "${out% }"

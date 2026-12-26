@@ -10,6 +10,7 @@ from __future__ import annotations
 import collections
 import hashlib
 import json
+import os
 import shutil
 import sys
 import unittest
@@ -87,7 +88,10 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(run_showdown.self_test(), 0)
 
 
-@unittest.skipUnless(Path("/srv/datasets/lora_v05_native").is_dir(), "needs the local v05 datasets")
+_V05_NATIVE_ENV = os.environ.get("EXTENSA_V05_NATIVE_DIR", "")
+
+
+@unittest.skipUnless(bool(_V05_NATIVE_ENV) and Path(_V05_NATIVE_ENV).is_dir(), "needs EXTENSA_V05_NATIVE_DIR")
 class Contamination(unittest.TestCase):
     def test_zero_hits_against_v05(self) -> None:
         import contamination

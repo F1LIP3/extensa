@@ -59,7 +59,7 @@ extensa serve ~/.local/share/extensa/base \
   --ctx 131072 --lazy-start --idle-sleep 300
 ```
 
-Add `--lora ~/.local/share/extensa/lora --dflash ~/.local/share/extensa/dflash2` to enable the `v05` coding LoRA and matched `B=8` DFlash2 drafter.
+Add `--lora ~/.local/share/extensa/lora --dflash ~/.local/share/extensa/dflash2-b8` to enable the `v05` coding LoRA and matched `B=8` DFlash2 drafter.
 
 Wire a local coding agent without editing config files by hand:
 
@@ -87,7 +87,7 @@ All numbers below are measured with `--spec-relaxed` strictly OFF and cold promp
 Anyone with an NVIDIA GPU and local weights can reproduce plain decode, DFlash2 speed, KLD vs BF16-dense + INT8 KV gold (`EXTENSA_DENSE_BF16=1` on `Qwen4-35B-A3B-NVFP4`; routed experts remain NVFP4), and 0 MiB sleep/wake with:
 
 ```bash
-./scripts/reproduce_v1.sh --bin ./extensa --model ~/.local/share/extensa/base --dflash ~/.local/share/extensa/dflash2
+./scripts/reproduce_v1.sh --bin ./extensa --model ~/.local/share/extensa/base --dflash ~/.local/share/extensa/dflash2-b8
 ```
 
 For the full 6-track release verification protocol, see `tools/verify_v1.py` and `docs/STABILITY.md` in the Extensa repository.

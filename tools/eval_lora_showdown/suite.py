@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build, hydrate and validate the held-out LoRA showdown suite (dev-only, stdlib-only, CPU-only).
 
-    python3 tools/eval_lora_showdown/suite.py --out /srv/datasets/lora_showdown_v1 --validate --contamination
+    python3 tools/eval_lora_showdown/suite.py --out ./data/lora_showdown_v1 --validate --contamination
 
 Writes, for each of the 84 items (60 agentic coding tasks, 20 retention checks, 4 refusal canaries):
   <out>/<id>/workspace/        agent-visible files (SPEC.md, sources, smoke tests); empty for retention checks

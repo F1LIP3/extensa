@@ -65,7 +65,7 @@ extensa doctor
 ```bash
 extensa serve ~/.local/share/extensa/base \
   --lora ~/.local/share/extensa/lora \
-  --dflash ~/.local/share/extensa/dflash2 \
+  --dflash ~/.local/share/extensa/dflash2-b8 \
   --ctx 131072 --lazy-start --idle-sleep 300
 ```
 
@@ -156,7 +156,7 @@ Run the standalone zero-dependency bash verifier to check plain decode, DFlash2 
 ./scripts/reproduce_v1.sh \
   --bin ./extensa \
   --model ~/.local/share/extensa/base \
-  --dflash ~/.local/share/extensa/dflash2 \
+  --dflash ~/.local/share/extensa/dflash2-b8 \
   --lora ~/.local/share/extensa/lora
 ```
 

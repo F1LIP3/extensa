@@ -9,8 +9,8 @@ Two independent tests, both must report zero hits:
    and the 20 quarantined v05 held-out showdown prompts.
 2. Text and code level: every showdown token 13-gram (prompt, workspace, reference solution, hidden tests) is
    looked up in every training document: the hydrated v05 tasks (generated in memory and the copy on disk in
-   /srv/datasets/lora_v05_native), the v05 rollout trajectories (every message and tool call), and OpenFrontier-10K
-   (prompt, reasoning, solution, completion, chosen, rejected; needs pyarrow, run via `uv run --with pyarrow`).
+   $EXTENSA_V05_NATIVE_DIR), the v05 rollout trajectories ($EXTENSA_V05_ROLLOUTS_DIR, every message and tool call), and OpenFrontier-10K
+   ($EXTENSA_OPENFRONTIER_DIR; prompt, reasoning, solution, completion, chosen, rejected; needs pyarrow, run via `uv run --with pyarrow`).
 
 Shared scaffolding is excluded by construction: the anchor-builder sentences that wrap every single-turn problem
 ("Return only one fenced ```python code block ..."), the grader helper files that are identical in every task
@@ -40,9 +40,9 @@ from schemas import normalize_text_for_dedup  # noqa: E402
 N_TEXT = 13
 DEFAULT_SOURCES = {
     "manifest": V05 / "envs" / "manifest.json",
-    "native_dir": Path("/srv/datasets/lora_v05_native"),
-    "rollouts": Path("/srv/datasets/lora_v05_rollouts"),
-    "openfrontier": Path("/srv/datasets/openfrontier-10k/data"),
+    "native_dir": Path(os.environ.get("EXTENSA_V05_NATIVE_DIR", "")),
+    "rollouts": Path(os.environ.get("EXTENSA_V05_ROLLOUTS_DIR", "")),
+    "openfrontier": Path(os.environ.get("EXTENSA_OPENFRONTIER_DIR", "")),
     # The 20 earlier v05 held-out showdown prompts are private and live outside the repo: point this at them.
     "old_showdown": Path(os.environ.get("LSD1_OLD_SHOWDOWN_JSON", "")),
 }
@@ -172,17 +172,17 @@ def training_documents(sources: dict, include_openfrontier: bool) -> Iterator[tu
     for tid, built in _v05_canaries():
         yield "v05-canaries", tid, "\n".join(str(v) for k in ("workspace", "reference") for v in built.get(k, {}).values())
     nd = Path(sources["native_dir"])
-    if nd.is_dir():
+    if str(nd) not in ("", ".") and nd.is_dir():
         for doc, text in _texts_of_tree(nd):
             if Path(doc).name in SHARED_FILES:
                 continue
             yield "lora_v05_native", doc, strip_scaffold(text)
     rd = Path(sources["rollouts"])
-    if rd.is_dir():
+    if str(rd) not in ("", ".") and rd.is_dir():
         for doc, text in _rollout_texts(rd):
             yield "lora_v05_rollouts", doc, strip_scaffold(text)
     of = Path(sources["openfrontier"])
-    if include_openfrontier and of.is_dir():
+    if include_openfrontier and str(of) not in ("", ".") and of.is_dir():
         for doc, text in _openfrontier_texts(of):
             yield "openfrontier-10k", doc, text
 

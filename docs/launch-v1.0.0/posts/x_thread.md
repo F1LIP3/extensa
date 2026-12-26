@@ -57,5 +57,5 @@ extensa setup claude-code --ctx 131072 --apply
 
 Reproduce plain decode, DFlash2 speed, KLD vs BF16-dense + INT8 KV gold, and 0 MiB sleep/wake on your own GPU:
 ```
-./scripts/reproduce_v1.sh --bin ./extensa --model ~/.local/share/extensa/base --dflash ~/.local/share/extensa/dflash2
+./scripts/reproduce_v1.sh --bin ./extensa --model ~/.local/share/extensa/base --dflash ~/.local/share/extensa/dflash2-b8
 ```

@@ -43,7 +43,7 @@ Or pull the raw Hugging Face safetensors yourself with the Hugging Face CLI (`hf
 
 ```bash
 hf download RadixArk/Qwen4-35B-A3B-NVFP4   --local-dir ~/.local/share/extensa/base
-hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/extensa/dflash2
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/extensa/dflash2-b8
 ```
 
 <details>
@@ -100,7 +100,7 @@ From an unpacked prebuilt release archive:
 
 ```bash
 ./extensa serve ~/.local/share/extensa/base \
-  --dflash ~/.local/share/extensa/dflash2 \
+  --dflash ~/.local/share/extensa/dflash2-b8 \
   --ctx 131072 --idle-sleep 300
 ```
 
@@ -108,7 +108,7 @@ Or from a source build (`./build/extensa`):
 
 ```bash
 ./build/extensa serve ~/.local/share/extensa/base \
-  --dflash ~/.local/share/extensa/dflash2 \
+  --dflash ~/.local/share/extensa/dflash2-b8 \
   --ctx 131072 --idle-sleep 300
 ```
 
@@ -171,7 +171,7 @@ Determinism applies specifically to `dump-logits` all-VRAM batched prefill. Hybr
 
 ```bash
 ./build/extensa generate ~/.local/share/extensa/base \
-  --dflash ~/.local/share/extensa/dflash2 \
+  --dflash ~/.local/share/extensa/dflash2-b8 \
   --prompt "Write a C++20 lock-free ring buffer." --effort low --temp 0.0 --max-tokens 512
 
 ./build/extensa inspect ~/.local/share/extensa/base --ctx 16384

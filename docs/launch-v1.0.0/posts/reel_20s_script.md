@@ -10,7 +10,7 @@ Set these in the recording shell before capture. Their values stay out of the re
 export PS1='$ '
 export EXTENSA_BIN=./build/extensa
 export EXTENSA_MODEL_DIR=/path/to/local/model
-export EXTENSA_DFLASH_DIR=/path/to/local/dflash2
+export EXTENSA_DFLASH_DIR=/path/to/local/dflash2-b8
 ```
 
 Record the full reproduction run once; it captures the measured prefill/decode rates, DFlash2 mean accepted tokens per round, parity gate, and lazy-start/sleep VRAM values in its final Markdown receipt:
