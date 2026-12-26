@@ -3224,41 +3224,74 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
             const int32_t abs_base = (static_cast<int32_t>(b_idx) < nb_t) ? sm.kv.s_blk[src_buf][b_idx] : -1;
             // abs_base < 0 (empty slot or invalid selection) loads zeros instead of indexing out of bounds.
             if (abs_base >= 0) {
-                const uint32_t mslot1 = qsa_cold_mirror_slot<HasColdMirror>(abs_base, cold_mirror);
-                const uint8_t* pg = (mslot1 == 0u && kv.pages != nullptr)
-                                        ? kv_layer_page_ro(kv, static_cast<uint32_t>(abs_base) >> QsaKvView::kPageShift)
-                                        : nullptr;
-                const int8_t* d_base = (mslot1 != 0u)
-                                           ? reinterpret_cast<const int8_t*>(is_v ? cold_mirror.v : cold_mirror.k)
-                                           : (pg ? reinterpret_cast<const int8_t*>(
-                                                       pg + (is_v ? QsaKvView::kVDataOff : QsaKvView::kKDataOff))
-                                                 : (is_v ? v_cache : k_cache));
-                const uint16_t* s_base = (mslot1 != 0u)
-                                             ? (is_v ? cold_mirror.vs : cold_mirror.ks)
-                                             : (pg ? reinterpret_cast<const uint16_t*>(
-                                                         pg + (is_v ? QsaKvView::kVScaleOff : QsaKvView::kKScaleOff))
-                                                   : (is_v ? v_scales : k_scales));
-                const uint32_t loc_base = (mslot1 != 0u)
-                                              ? ((mslot1 - 1u) << 2)
-                                              : (pg ? (static_cast<uint32_t>(abs_base) & QsaKvView::kPageMask)
-                                                    : static_cast<uint32_t>(abs_base));
+                if constexpr (HasColdMirror) {
+                    const uint32_t mslot1 = qsa_cold_mirror_slot<true>(abs_base, cold_mirror);
+                    const uint8_t* pg = (mslot1 == 0u && kv.pages != nullptr)
+                                            ? kv_layer_page_ro(kv, static_cast<uint32_t>(abs_base) >> QsaKvView::kPageShift)
+                                            : nullptr;
+                    const int8_t* d_base = (mslot1 != 0u)
+                                               ? reinterpret_cast<const int8_t*>(is_v ? cold_mirror.v : cold_mirror.k)
+                                               : (pg ? reinterpret_cast<const int8_t*>(
+                                                           pg + (is_v ? QsaKvView::kVDataOff : QsaKvView::kKDataOff))
+                                                     : (is_v ? v_cache : k_cache));
+                    const uint16_t* s_base = (mslot1 != 0u)
+                                                 ? (is_v ? cold_mirror.vs : cold_mirror.ks)
+                                                 : (pg ? reinterpret_cast<const uint16_t*>(
+                                                             pg + (is_v ? QsaKvView::kVScaleOff : QsaKvView::kKScaleOff))
+                                                       : (is_v ? v_scales : k_scales));
+                    const uint32_t loc_base = (mslot1 != 0u)
+                                                  ? ((mslot1 - 1u) << 2)
+                                                  : (pg ? (static_cast<uint32_t>(abs_base) & QsaKvView::kPageMask)
+                                                        : static_cast<uint32_t>(abs_base));
 #pragma unroll
-                for (int32_t j = 0; j < 4; ++j) {
-                    const int32_t t = abs_base + j;
-                    if (t < max_valid_tok) {
-                        const size_t ridx = static_cast<size_t>(loc_base + static_cast<uint32_t>(j)) * h_kv + kvh;
-                        reg[step_b][j] = *reinterpret_cast<const uint2*>(d_base + ridx * 256u + lane * 8u);
-                    } else {
-                        reg[step_b][j] = make_uint2(0u, 0u);
+                    for (int32_t j = 0; j < 4; ++j) {
+                        const int32_t t = abs_base + j;
+                        if (t < max_valid_tok) {
+                            const size_t ridx = static_cast<size_t>(loc_base + static_cast<uint32_t>(j)) * h_kv + kvh;
+                            reg[step_b][j] = *reinterpret_cast<const uint2*>(d_base + ridx * 256u + lane * 8u);
+                        } else {
+                            reg[step_b][j] = make_uint2(0u, 0u);
+                        }
                     }
-                }
-                if (lane < 4u) {
-                    const int32_t t = abs_base + static_cast<int32_t>(lane);
-                    if (t < max_valid_tok) {
-                        const size_t ridx = static_cast<size_t>(loc_base + lane) * h_kv + kvh;
-                        sc[step_b] = *reinterpret_cast<const uint2*>(s_base + ridx * 4u);
-                    } else {
-                        sc[step_b] = make_uint2(0u, 0u);
+                    if (lane < 4u) {
+                        const int32_t t = abs_base + static_cast<int32_t>(lane);
+                        if (t < max_valid_tok) {
+                            const size_t ridx = static_cast<size_t>(loc_base + lane) * h_kv + kvh;
+                            sc[step_b] = *reinterpret_cast<const uint2*>(s_base + ridx * 4u);
+                        } else {
+                            sc[step_b] = make_uint2(0u, 0u);
+                        }
+                    }
+                } else {
+                    const uint8_t* pg = (kv.pages != nullptr)
+                                            ? kv_layer_page_ro(kv, static_cast<uint32_t>(abs_base) >> QsaKvView::kPageShift)
+                                            : nullptr;
+                    const int8_t* d_base = pg ? reinterpret_cast<const int8_t*>(
+                                                    pg + (is_v ? QsaKvView::kVDataOff : QsaKvView::kKDataOff))
+                                              : (is_v ? v_cache : k_cache);
+                    const uint16_t* s_base = pg ? reinterpret_cast<const uint16_t*>(
+                                                      pg + (is_v ? QsaKvView::kVScaleOff : QsaKvView::kKScaleOff))
+                                                : (is_v ? v_scales : k_scales);
+#pragma unroll
+                    for (int32_t j = 0; j < 4; ++j) {
+                        const int32_t t = abs_base + j;
+                        if (t < max_valid_tok) {
+                            const size_t ridx = static_cast<size_t>(pg ? (static_cast<uint32_t>(t) & QsaKvView::kPageMask)
+                                                                       : static_cast<uint32_t>(t)) * h_kv + kvh;
+                            reg[step_b][j] = *reinterpret_cast<const uint2*>(d_base + ridx * 256u + lane * 8u);
+                        } else {
+                            reg[step_b][j] = make_uint2(0u, 0u);
+                        }
+                    }
+                    if (lane < 4u) {
+                        const int32_t t = abs_base + static_cast<int32_t>(lane);
+                        if (t < max_valid_tok) {
+                            const size_t ridx = static_cast<size_t>(pg ? (static_cast<uint32_t>(t) & QsaKvView::kPageMask)
+                                                                       : static_cast<uint32_t>(t)) * h_kv + kvh;
+                            sc[step_b] = *reinterpret_cast<const uint2*>(s_base + ridx * 4u);
+                        } else {
+                            sc[step_b] = make_uint2(0u, 0u);
+                        }
                     }
                 }
             } else {
@@ -3549,7 +3582,7 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
 }
 
 // 1-Layer Cold-Block KV Mirror kernels (Mark -> Compact -> Gather) for host-offloaded sparse QSA prefill.
-// Deduplicates cold host-RAM/NVMe-staged 4-token blocks across all query groups in a super-tile (and incrementally
+// Deduplicates cold host-RAM 4-token blocks across all query groups in a super-tile (and incrementally
 // across super-tiles of a QSA layer) so each unique cold block is read ONCE over PCIe into temporary VRAM scratch.
 template <bool CompactBlocks>
 __global__ void qsa_cold_mirror_mark_kernel(const int32_t* __restrict__ selected_batch,
@@ -3633,6 +3666,7 @@ __global__ void qsa_cold_mirror_compact_kernel(const uint8_t* __restrict__ want_
 template <bool Q4Kv>
 __global__ void qsa_cold_mirror_gather_kernel(const uint32_t* __restrict__ counter_dev,
                                               const uint32_t* __restrict__ unique_blocks,
+                                              uint32_t* __restrict__ block_to_slot,
                                               uint32_t max_slots,
                                               QsaKvView kv,
                                               uint8_t* __restrict__ k_dst,
@@ -3650,8 +3684,17 @@ __global__ void qsa_cold_mirror_gather_kernel(const uint32_t* __restrict__ count
         const uint32_t b = unique_blocks[s];
         const uint32_t pid = b >> QsaKvView::kPageIdxShift;
         const uint32_t loc_blk = b & QsaKvView::kPageIdxMask;
-        const uint8_t* pg = kv_layer_page_ro(kv, pid);
-        if (pg == nullptr) continue;
+        const uint8_t* pg = (kv.prefetch_layer_pages != nullptr) ? kv.prefetch_layer_pages[pid] : nullptr;
+        if (pg == nullptr && kv.pages != nullptr) {
+            const uint8_t* raw = kv.pages[pid];
+            if (raw != nullptr) {
+                pg = raw + static_cast<size_t>(kv.layer_idx) * kv.layer_stride();
+            }
+        }
+        if (pg == nullptr) {
+            if (threadIdx.x == 0u) block_to_slot[b] = 0u;
+            continue;
+        }
         if constexpr (Q4Kv) {
             const uint4* src_d = reinterpret_cast<const uint4*>(
                 pg + (is_v ? QsaKvView::kQ4VDataOff : QsaKvView::kQ4KDataOff) + static_cast<size_t>(loc_blk) * 1024u);
@@ -3889,11 +3932,11 @@ bool qsa_cold_mirror_update(const QsaColdBlockMirror& mirror,
     const uint32_t gather_grid = std::min<uint32_t>(mirror.max_slots, 256u);
     if (mirror.q4_kv) {
         qsa_cold_mirror_gather_kernel<true><<<gather_grid, 128u, 0, cs>>>(
-            mirror.counter_dev, mirror.unique_blocks, mirror.max_slots, kv,
+            mirror.counter_dev, mirror.unique_blocks, mirror.block_to_slot, mirror.max_slots, kv,
             mirror.k, mirror.ks, mirror.v, mirror.vs);
     } else {
         qsa_cold_mirror_gather_kernel<false><<<gather_grid, 128u, 0, cs>>>(
-            mirror.counter_dev, mirror.unique_blocks, mirror.max_slots, kv,
+            mirror.counter_dev, mirror.unique_blocks, mirror.block_to_slot, mirror.max_slots, kv,
             mirror.k, mirror.ks, mirror.v, mirror.vs);
     }
     return check_launch("qsa_cold_mirror_gather", err);

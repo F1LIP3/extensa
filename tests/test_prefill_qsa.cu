@@ -1281,7 +1281,35 @@ static void test_qsa_cold_block_mirror(cudaStream_t stream) {
                            err.c_str());
         assert_bit_exact_bf16("INT4 cold mirror post-overflow tile1 mismatch");
 
-        // 1e. Micro-timing: direct host-RAM sparse QSA vs mirrored (including reset + mark + compact + gather!)
+        // 1e. Null cold-page defensive guard: if kv.pages[pid] is nullptr, gather must clear block_to_slot[b] = 0u.
+        {
+            std::vector<uint8_t*> h_ptrs_null = h_page_ptrs;
+            h_ptrs_null[1] = nullptr;
+            uint8_t** d_ptrs_null = nullptr;
+            EXTENSA_ASSERT(cudaMalloc(&d_ptrs_null, kPages * sizeof(uint8_t*)) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(d_ptrs_null, h_ptrs_null.data(), kPages * sizeof(uint8_t*), cudaMemcpyHostToDevice) == cudaSuccess);
+            K::QsaKvView kv_null = kv;
+            kv_null.pages = d_ptrs_null;
+            EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_reset(mirror, stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(K::qsa_cold_mirror_update(mirror, d_blks0, 9216, kBatch, kBudget, true, cold_mask, kv_null, stream, err),
+                               err.c_str());
+            EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+            std::vector<uint32_t> h_b2s(mirror.map_len, 0u);
+            EXTENSA_ASSERT(cudaMemcpy(h_b2s.data(), mirror.block_to_slot, h_b2s.size() * sizeof(uint32_t),
+                                      cudaMemcpyDeviceToHost) == cudaSuccess);
+            constexpr uint32_t kBlksPerPage = 1u << K::QsaKvView::kPageIdxShift;
+            for (uint32_t b = kBlksPerPage; b < 2u * kBlksPerPage; ++b) {
+                EXTENSA_ASSERT_MSG(h_b2s[b] == 0u, "gather_kernel left stale non-zero slot for nullptr cold page");
+            }
+            bool has_page2_mirror = false;
+            for (uint32_t b = 2u * kBlksPerPage; b < 3u * kBlksPerPage; ++b) {
+                if (h_b2s[b] != 0u) { has_page2_mirror = true; break; }
+            }
+            EXTENSA_ASSERT_MSG(has_page2_mirror, "valid cold page 2 should still populate mirror slots");
+            (void) cudaFree(d_ptrs_null);
+        }
+
+        // 1f. Micro-timing: direct host-RAM sparse QSA vs mirrored (including reset + mark + compact + gather!)
         const float ms_direct = time_cuda_ms(stream, 2, 10, [&]() {
             EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
                                    d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_ref,

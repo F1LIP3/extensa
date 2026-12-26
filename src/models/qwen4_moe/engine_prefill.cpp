@@ -1587,13 +1587,15 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     uint32_t qsa_idx = 0;
 
     // 1-Layer Cold-Block KV Mirror metadata (0 B permanent or extra borrowed VRAM; completely bypassed when
-    // host_kv_pages_ == 0 && nvme_spilled_pages_ == 0). Page residency is immutable for the entire chunk.
+    // host_kv_pages_ == 0). Restrict strictly to immutable pinned host-RAM pages (nvme_slot < 0) so
+    // NVMe-spilled pages stay exclusively owned by stage_nvme_kv_pages().
     kernels::QsaColdPageMask cold_page_mask{};
     uint32_t n_cold_kv_pages = 0u;
-    if (need_sparse_qsa && (host_kv_pages_ > 0u || nvme_spilled_pages_ > 0u)) {
+    if (need_sparse_qsa && host_kv_pages_ > 0u) {
         const uint32_t max_pid = std::min<uint32_t>(allocated_kv_pages_, 1024u);
         for (uint32_t pid = 0u; pid < max_pid; ++pid) {
-            if (!kv_pages_[pid].in_vram) {
+            const auto& pm = kv_pages_[pid];
+            if (!pm.in_vram && pm.host_ptr != nullptr && pm.nvme_slot < 0) {
                 cold_page_mask.set(pid);
                 ++n_cold_kv_pages;
             }
