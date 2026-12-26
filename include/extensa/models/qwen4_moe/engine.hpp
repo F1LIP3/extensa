@@ -301,7 +301,7 @@ uint32_t prefill_plan_slots(uint32_t active_expert_slots, bool host_released);
 void warn_chunked_prefill_fallback_once(uint32_t active_expert_slots, uint32_t batch);
 // True on >= 48 GiB RAM hosts (with >= 32 GiB available) whose experts are RAM-resident (not mmap/file-backed):
 // selects buffered PLE reads and the 256 MiB PLE row cache by default.
-bool high_ram_ple_host(bool experts_file_backed);
+bool high_ram_ple_host(bool experts_file_backed, bool all_vram = false);
 
 struct PrefillMoeSplit {
     uint32_t cpu_experts{0u};

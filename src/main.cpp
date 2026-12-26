@@ -2582,16 +2582,28 @@ int main(int argc, char** argv) {
         const std::string eff_name = model_name.empty() ? "qwen4-35b-a3b" : model_name;
         // High-RAM auto policy: buffered PLE reads. Never for inspect (no PLE I/O) or dump-logits (KLD gold stays on
         // the deterministic O_DIRECT path with the default row cache).
+        bool all_vram_ple_candidate = false;
         if (!ple_mode_explicit && cmd != "inspect" && cmd != "dump-logits" && cmd != "dump-hidden" &&
-            extensa::models::qwen4_moe::high_ram_ple_host(expert_store.mode == extensa::ExpertStoreMode::Mmap)) {
+            !extensa::models::qwen4_moe::high_ram_ple_host(expert_store.mode == extensa::ExpertStoreMode::Mmap, false) &&
+            extensa::models::qwen4_moe::high_ram_ple_host(expert_store.mode == extensa::ExpertStoreMode::Mmap, true)) {
+            extensa::DeviceInfo ple_dev{};
+            std::string ple_dev_err;
+            if (extensa::query_device_info(0, ple_dev, ple_dev_err) && ple_dev.vram_total_bytes >= (24ull << 30)) {
+                all_vram_ple_candidate = true;
+            }
+        }
+        if (!ple_mode_explicit && cmd != "inspect" && cmd != "dump-logits" && cmd != "dump-hidden" &&
+            extensa::models::qwen4_moe::high_ram_ple_host(expert_store.mode == extensa::ExpertStoreMode::Mmap,
+                                                           all_vram_ple_candidate)) {
             direct_ple = false;
             const bool auto_cache = (ple_cache_mb == 0u) && (std::getenv("EXTENSA_PLE_CACHE_MB") == nullptr);
+            const char* policy_label = all_vram_ple_candidate ? ">= 28 GiB RAM all-VRAM auto policy" : ">= 48 GiB RAM auto policy";
 #ifndef _WIN32
-            std::fprintf(stderr, "[extensa] PLE: buffered page-cache reads%s (>= 48 GiB RAM auto policy; "
-                                 "--direct-ple forces O_DIRECT)\n", auto_cache ? " + 256 MiB row cache" : "");
+            std::fprintf(stderr, "[extensa] PLE: buffered page-cache reads%s (%s; "
+                                 "--direct-ple forces O_DIRECT)\n", auto_cache ? " + 256 MiB row cache" : "", policy_label);
 #else
-            std::fprintf(stderr, "[extensa] PLE: buffered page-cache reads%s (>= 48 GiB RAM auto policy; "
-                                 "--direct-ple forces unbuffered reads)\n", auto_cache ? " + 256 MiB row cache" : "");
+            std::fprintf(stderr, "[extensa] PLE: buffered page-cache reads%s (%s; "
+                                 "--direct-ple forces unbuffered reads)\n", auto_cache ? " + 256 MiB row cache" : "", policy_label);
 #endif
         }
         if (cmd == "inspect") return cmd_inspect_qwen4(model_dir, ctx_tokens, q4_kv);

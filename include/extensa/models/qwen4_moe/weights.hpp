@@ -36,13 +36,13 @@ struct PleShardLoc {
 };
 
 // Host-memory gate shared by the buffered-PLE auto policy (high_ram_ple_host) and the RAM-resident PLE path:
-// >= 48 GiB total, >= 32 GiB available, and RAM-resident (non-mmap) experts. Pure, so tests can probe laptop sizes.
-bool high_ram_ple_policy(uint64_t mem_total_bytes, uint64_t mem_avail_bytes, bool experts_file_backed);
+// >= 48 GiB total, >= 32 GiB available on hybrid hosts, or >= 28 GiB total, >= 22 GiB available when all_vram
+// frees the 16.4 GiB host expert arena (e.g. 32 GiB RAM + 24/32 GB GPU). Pure, so tests can probe host sizes.
+bool high_ram_ple_policy(uint64_t mem_total_bytes, uint64_t mem_avail_bytes, bool experts_file_backed, bool all_vram = false);
 
-// Pre-spawn gate for the PLE RAM warmer. Real-sized tables (>= 1 GiB) need MemAvailable >= table + 8 GiB so
-// warming never evicts earlier shards (or the experts) from the page cache; smaller synthetic tables always pass
-// and rely on the warmer's in-loop ram_warm_min_avail_bytes floor. Pure, so tests can probe host sizes.
-bool ple_ram_warm_mem_ok(uint64_t total_bytes, uint64_t mem_avail_bytes);
+// Pre-spawn gate for the PLE RAM warmer. Real-sized tables (>= 1 GiB) need MemAvailable >= table + headroom
+// (8 GiB hybrid; 4 GiB all_vram after host expert arena release) so warming never evicts earlier shards from page cache.
+bool ple_ram_warm_mem_ok(uint64_t total_bytes, uint64_t mem_avail_bytes, bool all_vram = false);
 
 struct PleTableStore {
     PleTableStore();
@@ -79,7 +79,7 @@ struct PleTableStore {
     // read from the mapping only once is_ram_resident() is true, so cold NVMe pages never take synchronous faults.
     bool open_ram_mappings(const std::vector<std::string>& paths, std::string& err);
     bool has_ram_mappings() const;
-    void start_ram_warm();
+    void start_ram_warm(bool all_vram = false);
     void stop_ram_warm();   // Cancels and joins the warmer; keeps an already-reached resident state.
     bool ram_warm_running() const;  // A warmer thread exists and has not finished yet.
     // mincore() residency probe over kRamProbePagesPerShard evenly spaced pages per non-empty shard. Returns false

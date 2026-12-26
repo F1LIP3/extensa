@@ -1944,14 +1944,23 @@ static void test_ple_ram_policy_and_graph_key() {
     EXTENSA_ASSERT(!high_ram_ple_policy(47 * G, 40 * G, false));   // just below the 48 GiB total floor
     EXTENSA_ASSERT(high_ram_ple_policy(60 * G + G / 2, 51 * G, false));  // Synthetic high-memory host (60.5 GiB / 51 GiB)
     EXTENSA_ASSERT(high_ram_ple_policy(48 * G, 32 * G, false));    // inclusive thresholds
+    // M-D: 32 GiB RAM + 24/32 GB all-VRAM GPU frees the 16.4 GiB host expert arena -> >= 28 GiB total / >= 22 GiB avail.
+    EXTENSA_ASSERT(high_ram_ple_policy(31 * G, 25 * G, false, /*all_vram=*/true));   // 32 GiB RAM + 5090 all-VRAM
+    EXTENSA_ASSERT(high_ram_ple_policy(28 * G, 22 * G, false, /*all_vram=*/true));   // inclusive all-VRAM thresholds
+    EXTENSA_ASSERT(!high_ram_ple_policy(27 * G, 24 * G, false, /*all_vram=*/true));  // below 28 GiB total floor
+    EXTENSA_ASSERT(!high_ram_ple_policy(32 * G, 21 * G, false, /*all_vram=*/true));  // below 22 GiB avail floor
+    EXTENSA_ASSERT(!high_ram_ple_policy(32 * G, 28 * G, true, /*all_vram=*/true));   // --expert-store mmap stays off
+    EXTENSA_ASSERT(!high_ram_ple_policy(32 * G, 28 * G, false, /*all_vram=*/false)); // 32 GiB hybrid laptop stays off
 
-    // Warmer pre-spawn gate: real tables need MemAvailable >= table + 8 GiB; synthetic (< 1 GiB) tables always pass.
+    // Warmer pre-spawn gate: real tables need MemAvailable >= table + 8 GiB (4 GiB when all_vram); synthetic (< 1 GiB) always pass.
     EXTENSA_ASSERT(ple_ram_warm_mem_ok(4ull << 20, 0));                   // synthetic test table
     EXTENSA_ASSERT(ple_ram_warm_mem_ok(G - 1u, 0));                       // just below the real-table floor
     EXTENSA_ASSERT(!ple_ram_warm_mem_ok(G, 8 * G));                       // 1 GiB table needs 9 GiB
     EXTENSA_ASSERT(ple_ram_warm_mem_ok(G, 9 * G));                        // inclusive
     EXTENSA_ASSERT(!ple_ram_warm_mem_ok(10 * G, 17 * G));                 // 48 GiB hybrid host, experts resident
     EXTENSA_ASSERT(ple_ram_warm_mem_ok(10 * G, 51 * G));                  // Synthetic high-memory host
+    EXTENSA_ASSERT(!ple_ram_warm_mem_ok(19 * G, 22 * G, /*all_vram=*/true));  // 19 GiB table needs 23 GiB (all_vram 4 GiB headroom)
+    EXTENSA_ASSERT(ple_ram_warm_mem_ok(19 * G, 23 * G, /*all_vram=*/true));   // inclusive all-VRAM warm gate
     EXTENSA_ASSERT(!ple_ram_warm_mem_ok(UINT64_MAX - G, UINT64_MAX));     // no overflow in table + headroom
 
     // A default-constructed store is never RAM resident and has no mapping/warmer.

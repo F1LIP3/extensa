@@ -28,25 +28,29 @@
 
 namespace extensa::models::qwen4_moe {
 
-bool high_ram_ple_policy(uint64_t mem_total_bytes, uint64_t mem_avail_bytes, bool experts_file_backed) {
+bool high_ram_ple_policy(uint64_t mem_total_bytes, uint64_t mem_avail_bytes, bool experts_file_backed, bool all_vram) {
     constexpr uint64_t kHighRamPleTotalBytes = 48ull << 30;
     constexpr uint64_t kHighRamPleAvailBytes = 32ull << 30;
+    constexpr uint64_t kAllVramPleTotalBytes = 28ull << 30;
+    constexpr uint64_t kAllVramPleAvailBytes = 22ull << 30;
     if (experts_file_backed) return false;
-    return mem_total_bytes >= kHighRamPleTotalBytes && mem_avail_bytes >= kHighRamPleAvailBytes;
+    const uint64_t min_total = all_vram ? kAllVramPleTotalBytes : kHighRamPleTotalBytes;
+    const uint64_t min_avail = all_vram ? kAllVramPleAvailBytes : kHighRamPleAvailBytes;
+    return mem_total_bytes >= min_total && mem_avail_bytes >= min_avail;
 }
 
-static bool high_ram_ple_host_now(bool experts_file_backed) {
+static bool high_ram_ple_host_now(bool experts_file_backed, bool all_vram = false) {
     uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
     compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
-    return high_ram_ple_policy(mem_tot, mem_avail, experts_file_backed);
+    return high_ram_ple_policy(mem_tot, mem_avail, experts_file_backed, all_vram);
 }
 
-bool ple_ram_warm_mem_ok(uint64_t total_bytes, uint64_t mem_avail_bytes) {
+bool ple_ram_warm_mem_ok(uint64_t total_bytes, uint64_t mem_avail_bytes, bool all_vram) {
     constexpr uint64_t kRealTableBytes = 1ull << 30;
-    constexpr uint64_t kHeadroomBytes = 8ull << 30;
+    const uint64_t headroom_bytes = all_vram ? (4ull << 30) : (8ull << 30);
     if (total_bytes < kRealTableBytes) return true;
-    if (total_bytes > UINT64_MAX - kHeadroomBytes) return false;
-    return mem_avail_bytes >= total_bytes + kHeadroomBytes;
+    if (total_bytes > UINT64_MAX - headroom_bytes) return false;
+    return mem_avail_bytes >= total_bytes + headroom_bytes;
 }
 
 // Read-only page-cache mappings of the PLE shard files plus the background warmer. Owned through a unique_ptr so
@@ -104,7 +108,7 @@ bool PleTableStore::open_ram_mappings(const std::vector<std::string>& /*paths*/,
     return false;
 }
 
-void PleTableStore::start_ram_warm() {}
+void PleTableStore::start_ram_warm(bool) {}
 
 bool PleTableStore::probe_ram_residency(uint32_t& sampled, uint32_t& resident) const {
     sampled = 0;
@@ -196,7 +200,7 @@ bool PleTableStore::probe_ram_residency(uint32_t& sampled, uint32_t& resident) c
     return sampled > 0u;
 }
 
-void PleTableStore::start_ram_warm() {
+void PleTableStore::start_ram_warm(bool all_vram) {
     if (!has_ram_mappings() || is_ram_resident()) return;
     if (ram_->warm_thread_.joinable()) {
         // Still running: no-op. Finished (aborted, I/O error, unverified): join so a retry can respawn it.
@@ -223,7 +227,7 @@ void PleTableStore::start_ram_warm() {
     if (total_bytes >= (1ull << 30)) {
         uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
         compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
-        if (!ple_ram_warm_mem_ok(total_bytes, mem_avail)) {
+        if (!ple_ram_warm_mem_ok(total_bytes, mem_avail, all_vram)) {
             std::fprintf(stderr, "[extensa] PLE: RAM warm skipped (%.1f GiB available for a %.2f GiB table); "
                                  "staying on io_uring reads\n",
                          static_cast<double>(mem_avail) / static_cast<double>(1ull << 30),
@@ -235,7 +239,7 @@ void PleTableStore::start_ram_warm() {
     // c. Background warmer: sequential pread through the page cache into one 4 MiB scratch buffer, then a
     //    post-warm mincore() verification before the table is marked resident.
     RamState* st = ram_.get();
-    const uint64_t min_avail = ram_warm_min_avail_bytes;
+    const uint64_t min_avail = all_vram ? std::min<uint64_t>(ram_warm_min_avail_bytes, 6ull << 30) : ram_warm_min_avail_bytes;
     st->warm_thread_ = std::thread([this, st, min_avail]() {
         using S = Qwen4A3BShape;
         struct DoneGuard {

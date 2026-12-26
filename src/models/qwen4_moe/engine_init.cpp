@@ -237,11 +237,11 @@ uint32_t compute_promo_burst_limit(float round_miss_rate,
 // direct-mapped row cache. Smaller or memory-pressured hosts (16-32 GiB laptops) and file-backed mmap expert stores
 // keep O_DIRECT + the 8/64 MiB defaults so page cache never competes with expert pages. Called by main.cpp (PLE open
 // mode) and Qwen4Engine::init (row cache size).
-bool high_ram_ple_host(bool experts_file_backed) {
+bool high_ram_ple_host(bool experts_file_backed, bool all_vram) {
     if (experts_file_backed) return false;
     uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
     compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
-    return high_ram_ple_policy(mem_tot, mem_avail, experts_file_backed);
+    return high_ram_ple_policy(mem_tot, mem_avail, experts_file_backed, all_vram);
 }
 
 uint32_t default_ple_cache_mb_for_host_ram(uint64_t total_host_ram_bytes) {
@@ -1492,13 +1492,14 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     }
 #endif  // ENABLE_EXPERIMENTAL_VK_IGPU
 
-    // 6. Initialize direct-mapped in-RAM PLE row cache (256 MiB on >= 48 GiB RAM with RAM experts unless --direct-ple,
+    // 6. Initialize direct-mapped in-RAM PLE row cache (256 MiB on high-RAM or 28+ GiB all-VRAM hosts unless --direct-ple,
     //    64 MiB on >= 24 GiB, else 8 MiB; 1..256 MiB power-of-2)
+    const bool all_vram_ple = (w_->pinned_experts.host_base() == nullptr && active_expert_slots_ >= S::kTotalExperts);
     uint32_t req_ple_mb = ple_cache_mb;
     if (req_ple_mb == 0u) {
         uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
         compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
-        req_ple_mb = (!direct_ple_explicit && high_ram_ple_host(w_->expert_store.mode == ExpertStoreMode::Mmap))
+        req_ple_mb = (!direct_ple_explicit && high_ram_ple_host(w_->expert_store.mode == ExpertStoreMode::Mmap, all_vram_ple))
                          ? PleCacheLayout::kMaxMb
                          : default_ple_cache_mb_for_host_ram(mem_tot);
         if (const char* env_ple = std::getenv("EXTENSA_PLE_CACHE_MB"); env_ple && env_ple[0] != '\0') {
@@ -1511,14 +1512,13 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     }
     ple_cache_layout_ = compute_ple_cache_layout(req_ple_mb);
 #ifndef _WIN32
-    // 6b. RAM-resident PLE on high-RAM hosts (buffered PLE only; never --direct-ple / dump-logits / mmap experts).
-    //     Runs after the optional 16.88 GiB host expert arena release above, so the page-cache warmer never contends
-    //     with weight load. Fetches stay on io_uring until the warmer (or the mincore probe) marks the table resident.
+    // 6b. RAM-resident PLE on high-RAM hosts (or >= 28 GiB RAM all-VRAM hosts after freeing the 16.88 GiB host arena;
+    //     buffered PLE only, never --direct-ple / dump-logits / mmap experts).
     if (!direct_ple_explicit && !w_->ple.direct_io_requested && !w_->ple.paths.empty() &&
-        high_ram_ple_host(w_->expert_store.mode == ExpertStoreMode::Mmap)) {
+        high_ram_ple_host(w_->expert_store.mode == ExpertStoreMode::Mmap, all_vram_ple)) {
         std::string map_err;
         if (w_->ple.open_ram_mappings(w_->ple.paths, map_err)) {
-            w_->ple.start_ram_warm();
+            w_->ple.start_ram_warm(all_vram_ple);
         } else {
             std::fprintf(stderr, "[extensa] PLE: RAM mapping unavailable (%s); using io_uring reads\n", map_err.c_str());
         }
