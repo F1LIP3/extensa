@@ -358,8 +358,12 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     auto& p = plan_;
     if (verify_enabled())
         recent_.reserve(max_ctx() + 4);
-    if (suffix_enabled_ && lookup_drafter_ == &suffix_)
-        set_lookup_drafter(std::make_unique<LookupDrafterAdapter>());
+    if (suffix_enabled_ && lookup_drafter_ == &suffix_) {
+        auto adapter = std::make_unique<LookupDrafterAdapter>();
+        std::string codec_err;
+        (void)attach_tekken_vocab_codec(*adapter, dir, codec_err);
+        set_lookup_drafter(std::move(adapter));
+    }
     p.expert_cache_slots = std::min<uint64_t>(
         {opts.cache_slots, p.total_expert_slots, (dev.vram_free_bytes - p.fixed_vram_bytes()) / p.expert_slot_bytes});
     p.expert_cache_vram_bytes = p.expert_cache_slots * p.expert_slot_bytes;

@@ -10,6 +10,10 @@
 #include <string_view>
 #include <vector>
 
+namespace extensa::tokenizer {
+class TiktokenTokenizer;
+}  // namespace extensa::tokenizer
+
 namespace extensa::models::mistral5 {
 
 // Which lookup strategy produced a draft (reported through LookupDrafter::draft's out_strategy
@@ -51,6 +55,9 @@ public:
   // drafter degrades gracefully to the suffix and cycle strategies.
   void set_vocab_codec(std::function<std::string_view(int32_t)> decode,
                        std::function<bool(std::string_view, std::vector<int32_t>&)> encode);
+
+  // True once both codec halves are installed (i.e. the table strategy can run).
+  bool has_vocab_codec() const { return static_cast<bool>(decode_) && static_cast<bool>(encode_); }
 
   // Proposes up to min(max_draft, kMaxDraft, budget) tokens into out_tokens and returns the
   // count; 0 means no confident pattern (hand off to native MTP / DFlash2 with zero wasted
@@ -132,6 +139,16 @@ public:
   LookupDrafter& inner() { return inner_; }
   const LookupDrafter& inner() const { return inner_; }
 
+  // Forwards a token<->text codec to the inner drafter. Called off the hot path.
+  void set_vocab_codec(std::function<std::string_view(int32_t)> decode,
+                       std::function<bool(std::string_view, std::vector<int32_t>&)> encode) {
+    inner_.set_vocab_codec(std::move(decode), std::move(encode));
+  }
+  bool has_vocab_codec() const { return inner_.has_vocab_codec(); }
+
+  // Strategy of the most recent draft() call (LookupStrategy), for tuning and tests.
+  uint8_t last_strategy() const { return last_strategy_; }
+
   void clear() override {
     inner_.reset();
     fed_ = 0;
@@ -180,6 +197,35 @@ private:
   int32_t last_tok_{0};
   uint8_t last_strategy_{0};
 };
+
+// Installs a precomputed Tekken token<->text codec on the adapter so the table / numeric-step
+// strategy (LookupStrategy::kTable) fires on structured JSON/CSV/markdown streams. Built once,
+// off the hot path, from the loaded tokenizer; the hot path then performs zero allocations:
+// decode is a flat table lookup and encode is a trie walk plus a precomputed digit-run table
+// (digits 0..9, 00..99, 000..999, which reproduces Tekken's groups-of-three digit splitting
+// exactly). Returns false and leaves the adapter unchanged when the tokenizer is not a Mistral
+// Tekken vocab. The model_dir overload loads <model_dir>/tekken.json itself.
+bool attach_tekken_vocab_codec(LookupDrafterAdapter& adapter,
+                               const tokenizer::TiktokenTokenizer& tok, std::string& err);
+bool attach_tekken_vocab_codec(LookupDrafterAdapter& adapter, const std::string& model_dir,
+                               std::string& err);
+
+// Mistral Tekken pins its control tokens (the tokenizer loader rejects a vocab that moves
+// them): </s> is always id 2 and serves as both EOS and EOT.
+constexpr int32_t kTekkenStopTokenId = 2;
+
+// Ends a multi-token speculative emission AT the first stop token (inclusive) so a verify round
+// that sampled past EOS never emits tokens beyond it. Returns the new size. Kept here (next to
+// the drafter, not in the engine) so the CPU-only tests can exercise the exact production logic.
+inline size_t truncate_emission_at_stop(std::vector<int32_t>& out, int32_t stop_id) {
+  for (size_t i = 0; i < out.size(); ++i) {
+    if (out[i] == stop_id) {
+      out.resize(i + 1);
+      break;
+    }
+  }
+  return out.size();
+}
 
 }  // namespace extensa::models::mistral5
 

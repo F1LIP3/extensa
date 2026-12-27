@@ -1,7 +1,10 @@
 #include "extensa/models/mistral5/lookup_drafter.hpp"
+#include "extensa/tokenizer/tiktoken_bpe.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <memory>
 
 namespace extensa::models::mistral5 {
 namespace {
@@ -725,6 +728,240 @@ int LookupDrafter::draft_table(int budget, int32_t* out, int& score) const {
     score = best_score;
   }
   return best_count;
+}
+
+namespace {
+
+// Precomputed Tekken token<->text tables behind the LookupDrafter vocab codec. Built once at
+// attach time; the hot path only reads them, so draft() stays allocation-free.
+struct TekkenCodecState {
+  // decode: token id -> byte range in blob_.
+  std::string blob_;
+  std::vector<uint32_t> off_;  // off_.size() == vocab + 1
+
+  // encode: greedy longest-match trie over the base-vocab pieces (special tokens excluded so
+  // the drafter never proposes them). One node's edges are contiguous and sorted by byte.
+  struct Edge {
+    uint8_t byte;
+    uint32_t child;
+  };
+  struct Node {
+    uint32_t first_edge;
+    uint32_t num_edges;
+    int32_t token_id;  // -1 when the prefix is not a vocab piece
+  };
+  std::vector<Edge> edges_;
+  std::vector<Node> nodes_;
+
+  // Exact tokenization of every 1-3 digit chunk. Tekken's pre-tokenizer splits digit runs into
+  // groups of three from the right and each group is an isolated piece, so a chunk's isolated
+  // encoding is exactly its in-context encoding.
+  std::vector<int32_t> digit_seqs_;
+  std::vector<uint32_t> digit_off_;  // 1 + 10 + 100 + 1000 + 1 entries
+
+  static constexpr size_t kMaxWalk = 64;
+
+  std::string_view decode(int32_t id) const {
+    if (id < 0 || static_cast<size_t>(id) + 1 >= off_.size()) return {};
+    const size_t u = static_cast<size_t>(id);
+    return std::string_view(blob_.data() + off_[u], off_[u + 1] - off_[u]);
+  }
+
+  void append_digit_chunk(std::string_view chunk, std::vector<int32_t>& out) const {
+    int value = 0;
+    for (char c : chunk) value = value * 10 + (c - '0');
+    const size_t base = chunk.size() == 1 ? 0 : (chunk.size() == 2 ? 10 : 110);
+    const size_t idx = base + static_cast<size_t>(value);
+    out.insert(out.end(), digit_seqs_.begin() + digit_off_[idx],
+               digit_seqs_.begin() + digit_off_[idx + 1]);
+  }
+
+  // Greedy longest-match encoding. ASCII digit runs go through the precomputed chunk table
+  // (exact Tekken digit splitting); everything else walks the vocab trie. Appends to out and
+  // returns false only when no piece matches (unreachable: all 256 single bytes are pieces).
+  bool encode(std::string_view text, std::vector<int32_t>& out) const {
+    size_t pos = 0;
+    while (pos < text.size()) {
+      const char c = text[pos];
+      if (c >= '0' && c <= '9') {
+        size_t end = pos + 1;
+        while (end < text.size() && text[end] >= '0' && text[end] <= '9') ++end;
+        size_t group = (end - pos) % 3;
+        if (group == 0) group = 3;
+        for (size_t p = pos; p < end; p += group, group = 3)
+          append_digit_chunk(text.substr(p, group), out);
+        pos = end;
+        continue;
+      }
+      uint32_t node = 0;
+      size_t best_len = 0;
+      int32_t best_tok = -1;
+      const size_t max_len = std::min(kMaxWalk, text.size() - pos);
+      for (size_t len = 1; len <= max_len; ++len) {
+        const Node& nd = nodes_[node];
+        const uint8_t want = static_cast<uint8_t>(text[pos + len - 1]);
+        uint32_t lo = nd.first_edge, hi = nd.first_edge + nd.num_edges;
+        while (lo < hi) {
+          const uint32_t mid = lo + (hi - lo) / 2;
+          if (edges_[mid].byte < want)
+            lo = mid + 1;
+          else
+            hi = mid;
+        }
+        if (lo >= nd.first_edge + nd.num_edges || edges_[lo].byte != want) break;
+        node = edges_[lo].child;
+        if (nodes_[node].token_id >= 0) {
+          best_len = len;
+          best_tok = nodes_[node].token_id;
+        }
+      }
+      if (best_len == 0) return false;
+      out.push_back(best_tok);
+      pos += best_len;
+    }
+    return true;
+  }
+};
+
+bool build_tekken_codec(const tokenizer::TiktokenTokenizer& tok, TekkenCodecState& st,
+                        std::string& err) {
+  if (tok.kind() != tokenizer::TokenizerKind::MistralTekken) {
+    err = "lookup drafter vocab codec requires a Mistral Tekken tokenizer";
+    return false;
+  }
+  const size_t vocab = tok.vocab_size();
+  const int32_t specials = tok.chat_format().num_leading_specials;
+  const size_t num_special = specials > 0 ? static_cast<size_t>(specials) : 0;
+  if (num_special >= vocab) {
+    err = "tekken vocab has no base pieces";
+    return false;
+  }
+
+  // decode table (blob_ is final before any string_view into it is taken).
+  st.off_.reserve(vocab + 1);
+  for (size_t id = 0; id < vocab; ++id) {
+    st.off_.push_back(static_cast<uint32_t>(st.blob_.size()));
+    st.blob_ += tok.decode_token(static_cast<int32_t>(id));
+  }
+  st.off_.push_back(static_cast<uint32_t>(st.blob_.size()));
+
+  // digit table: exact isolated encoding of every 1-3 digit chunk.
+  st.digit_off_.reserve(1112);
+  char buf[4];
+  for (int len = 1; len <= 3; ++len) {
+    const int count = len == 1 ? 10 : (len == 2 ? 100 : 1000);
+    for (int v = 0; v < count; ++v) {
+      std::snprintf(buf, sizeof buf, "%0*d", len, v);
+      const std::vector<int32_t> ids = tok.encode(buf, false);
+      if (ids.empty()) {
+        err = "failed to encode a digit chunk";
+        return false;
+      }
+      st.digit_off_.push_back(static_cast<uint32_t>(st.digit_seqs_.size()));
+      st.digit_seqs_.insert(st.digit_seqs_.end(), ids.begin(), ids.end());
+    }
+  }
+  st.digit_off_.push_back(static_cast<uint32_t>(st.digit_seqs_.size()));
+
+  // encode trie over the base pieces. Pieces are processed in sorted order, so every trie
+  // extension creates a fresh node and each node's children are created in ascending byte
+  // order; the build therefore needs no child lookups, only append-only sibling lists.
+  struct BuildEdge {
+    uint8_t byte;
+    uint32_t child;
+    int32_t next;  // previous sibling edge, -1 at the tail
+  };
+  struct BuildNode {
+    int32_t first_edge = -1;
+    int32_t token_id = -1;
+  };
+  std::vector<BuildEdge> bedges;
+  std::vector<BuildNode> bnodes(1);
+  std::vector<std::pair<std::string_view, int32_t>> pieces;
+  pieces.reserve(vocab - num_special);
+  for (size_t id = num_special; id < vocab; ++id) {
+    const std::string_view piece = st.decode(static_cast<int32_t>(id));
+    if (!piece.empty()) pieces.emplace_back(piece, static_cast<int32_t>(id));
+  }
+  std::sort(pieces.begin(), pieces.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  std::vector<uint32_t> path(1, 0);
+  std::string_view prev;
+  for (size_t i = 0; i < pieces.size(); ++i) {
+    const std::string_view piece = pieces[i].first;
+    size_t common = 0;
+    if (i > 0) {
+      const size_t n = std::min(piece.size(), prev.size());
+      while (common < n && piece[common] == prev[common]) ++common;
+    }
+    path.resize(common + 1);
+    for (size_t d = common; d < piece.size(); ++d) {
+      const uint32_t parent = path.back();
+      const uint32_t child = static_cast<uint32_t>(bnodes.size());
+      bnodes.emplace_back();
+      bedges.push_back(BuildEdge{static_cast<uint8_t>(piece[d]), child, bnodes[parent].first_edge});
+      bnodes[parent].first_edge = static_cast<int32_t>(bedges.size() - 1);
+      path.push_back(child);
+    }
+    bnodes[path.back()].token_id = pieces[i].second;
+    prev = piece;
+  }
+
+  // Flatten breadth-first into contiguous, ascending-by-byte edge ranges.
+  st.nodes_.assign(1, TekkenCodecState::Node{0, 0, -1});
+  st.nodes_.reserve(bnodes.size());
+  st.edges_.clear();
+  st.edges_.reserve(bedges.size());
+  std::vector<uint32_t> remap(bnodes.size(), UINT32_MAX);
+  remap[0] = 0;
+  std::vector<uint32_t> queue(1, 0);
+  struct Sib {
+    uint8_t byte;
+    uint32_t child;
+  };
+  Sib sib[256];
+  for (size_t qi = 0; qi < queue.size(); ++qi) {
+    const uint32_t bn = queue[qi];
+    int n = 0;
+    for (int32_t e = bnodes[bn].first_edge; e >= 0; e = bedges[static_cast<size_t>(e)].next) {
+      sib[n].byte = bedges[static_cast<size_t>(e)].byte;
+      sib[n].child = bedges[static_cast<size_t>(e)].child;
+      ++n;
+    }
+    TekkenCodecState::Node& fnode = st.nodes_[remap[bn]];
+    fnode.first_edge = static_cast<uint32_t>(st.edges_.size());
+    fnode.num_edges = static_cast<uint32_t>(n);
+    fnode.token_id = bnodes[bn].token_id;
+    for (int k = n - 1; k >= 0; --k) {  // sibling list is descending; emit ascending
+      const uint32_t cb = sib[static_cast<size_t>(k)].child;
+      if (remap[cb] == UINT32_MAX) {
+        remap[cb] = static_cast<uint32_t>(st.nodes_.size());
+        st.nodes_.emplace_back();
+        queue.push_back(cb);
+      }
+      st.edges_.push_back(TekkenCodecState::Edge{sib[static_cast<size_t>(k)].byte, remap[cb]});
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool attach_tekken_vocab_codec(LookupDrafterAdapter& adapter,
+                               const tokenizer::TiktokenTokenizer& tok, std::string& err) {
+  auto state = std::make_shared<TekkenCodecState>();
+  if (!build_tekken_codec(tok, *state, err)) return false;
+  adapter.set_vocab_codec(
+      [state](int32_t id) { return state->decode(id); },
+      [state](std::string_view text, std::vector<int32_t>& out) { return state->encode(text, out); });
+  return true;
+}
+
+bool attach_tekken_vocab_codec(LookupDrafterAdapter& adapter, const std::string& model_dir,
+                               std::string& err) {
+  tokenizer::TiktokenTokenizer tok;
+  if (!tok.load(model_dir, err)) return false;
+  return attach_tekken_vocab_codec(adapter, tok, err);
 }
 
 }  // namespace extensa::models::mistral5

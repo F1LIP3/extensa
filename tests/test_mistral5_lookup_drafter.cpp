@@ -1,14 +1,20 @@
 // CPU-only standalone tests for the Mistral 5 lookup drafter (suffix / cycle / table strategies,
-// B <= 32 verify window). Build and run from the repo root:
-//   g++ -O2 -std=c++20 -Iinclude src/models/mistral5/lookup_drafter.cpp
-//       tests/test_mistral5_lookup_drafter.cpp -o /tmp/test_lookup32 && /tmp/test_lookup32
+// B <= 32 verify window, Tekken vocab codec, EOS emission truncation). Build and run from the
+// repo root (the Tekken codec tests build a synthetic tekken.json and need the tokenizer):
+//   g++ -O2 -std=c++20 -Iinclude src/models/mistral5/lookup_drafter.cpp src/tokenizer/tiktoken_bpe.cpp
+//       src/core/json.cpp tests/test_mistral5_lookup_drafter.cpp -lpcre2-8 -o /tmp/test_lookup32
+//   /tmp/test_lookup32
 #include "extensa/models/mistral5/lookup_drafter.hpp"
+#include "extensa/tokenizer/tiktoken_bpe.hpp"
 
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -17,7 +23,11 @@
 namespace {
 
 using extensa::models::mistral5::LookupDrafter;
+using extensa::models::mistral5::LookupDrafterAdapter;
 using extensa::models::mistral5::LookupStrategy;
+using extensa::models::mistral5::attach_tekken_vocab_codec;
+using extensa::models::mistral5::kTekkenStopTokenId;
+using extensa::models::mistral5::truncate_emission_at_stop;
 
 int g_failures = 0;
 
@@ -598,6 +608,351 @@ void test_engine_adapter() {
   CHECK(adapter.inner().context_size() == 0);
 }
 
+// ---------------------------------------------------- Tekken codec fixture ----
+
+std::string b64_encode(const std::string& in) {
+  static const char* const kChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  for (size_t i = 0; i < in.size(); i += 3) {
+    uint32_t v = 0;
+    for (size_t k = 0; k < 3; ++k) v = (v << 8) | (i + k < in.size() ? static_cast<uint8_t>(in[i + k]) : 0u);
+    for (size_t k = 0; k < 4; ++k) out += i + k > in.size() ? '=' : kChars[(v >> (18 - 6 * k)) & 63u];
+  }
+  return out;
+}
+
+std::string json_str(const std::string& s) {
+  std::string out = "\"";
+  for (char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (static_cast<unsigned char>(c) < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof buf, "\\u%04x", c);
+          out += buf;
+        } else {
+          out += c;
+        }
+    }
+  }
+  out += '"';
+  return out;
+}
+
+// Real Tekken v15 pre-tokenizer pattern (same as tests/test_mistral5_tekken.cpp).
+const char* const kTekkenPattern =
+    R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+)"
+    R"(|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*)"
+    R"(|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+
+// Control tokens the tokenizer loader pins to fixed ids.
+const std::pair<int, const char*> kTekkenControls[] = {
+    {0, "<unk>"}, {1, "<s>"}, {2, "</s>"}, {3, "[INST]"}, {4, "[/INST]"}, {5, "[AVAILABLE_TOOLS]"},
+    {6, "[/AVAILABLE_TOOLS]"}, {7, "[TOOL_RESULTS]"}, {8, "[/TOOL_RESULTS]"}, {9, "[TOOL_CALLS]"},
+    {10, "[IMG]"}, {17, "[SYSTEM_PROMPT]"}, {18, "[/SYSTEM_PROMPT]"}, {32, "[ARGS]"}, {33, "[CALL_ID]"},
+    {34, "[THINK]"}, {35, "[/THINK]"}, {36, "[MODEL_SETTINGS]"}, {37, "[/MODEL_SETTINGS]"}};
+
+// Synthetic tekken.json: the 256 single bytes, every 2- and 3-digit string, plus the given extra
+// pieces, over 1000 special slots holding the pinned control tokens.
+std::string tekken_fixture_json(const std::vector<std::string>& extra) {
+  std::vector<std::string> vocab;
+  for (int i = 0; i < 256; ++i) vocab.emplace_back(1, static_cast<char>(i));
+  for (int v = 0; v < 100; ++v) {
+    char buf[3];
+    std::snprintf(buf, sizeof buf, "%02d", v);
+    vocab.emplace_back(buf);
+  }
+  for (int v = 0; v < 1000; ++v) {
+    char buf[4];
+    std::snprintf(buf, sizeof buf, "%03d", v);
+    vocab.emplace_back(buf);
+  }
+  for (const auto& p : extra) vocab.push_back(p);
+  const size_t num_special = 1000;
+  std::string out = "{\n\"config\": {\"pattern\": " + json_str(kTekkenPattern) +
+                    ", \"default_vocab_size\": " + std::to_string(num_special + vocab.size()) +
+                    ", \"default_num_special_tokens\": " + std::to_string(num_special) +
+                    ", \"version\": \"v15\"},\n\"vocab\": [";
+  for (size_t r = 0; r < vocab.size(); ++r) {
+    out += std::string(r ? "," : "") + "{\"rank\": " + std::to_string(r) + ", \"token_bytes\": \"" +
+           b64_encode(vocab[r]) + "\"}";
+  }
+  out += "],\n\"special_tokens\": [";
+  for (size_t i = 0; i < sizeof(kTekkenControls) / sizeof(kTekkenControls[0]); ++i) {
+    out += std::string(i ? ", " : "") + "{\"rank\": " + std::to_string(kTekkenControls[i].first) +
+           ", \"token_str\": " + json_str(kTekkenControls[i].second) + ", \"is_control\": true}";
+  }
+  out += "]}\n";
+  return out;
+}
+
+struct TempDir {
+  std::filesystem::path path;
+  TempDir() {
+    std::random_device rd;
+    path = std::filesystem::temp_directory_path() /
+           ("extensa-lookup-" + std::to_string(rd()) + "-" + std::to_string(rd()));
+    std::filesystem::create_directories(path);
+  }
+  ~TempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
+
+bool load_fixture_tokenizer(const std::vector<std::string>& extra, TempDir& dir,
+                            extensa::tokenizer::TiktokenTokenizer& tok, std::string& err) {
+  {
+    std::ofstream f(dir.path / "tekken.json", std::ios::binary);
+    f << tekken_fixture_json(extra);
+  }
+  return tok.load(dir.path.string(), err);
+}
+
+// Simulates speculative decoding rounds along a real token stream, the way Mistral5Engine
+// drives the adapter: draft(history, anchor) -> the target accepts the whole draft plus one
+// bonus token -> history grows by [anchor, drafts...] and the bonus becomes the next anchor.
+// Every drafted token is checked against the real continuation.
+struct SimResult {
+  std::vector<int> sizes;
+  std::vector<uint8_t> strategies;
+};
+
+SimResult simulate_lookup_rounds(LookupDrafterAdapter& adapter, const std::vector<int32_t>& all,
+                                 size_t prompt_len, int rounds) {
+  SimResult res;
+  std::vector<int32_t> history(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(prompt_len));
+  size_t pos = prompt_len;
+  if (pos >= all.size()) return res;
+  int32_t anchor = all[pos++];
+  for (int r = 0; r < rounds && pos < all.size(); ++r) {
+    std::array<int32_t, 32> out{};
+    const uint32_t k = adapter.draft(history, anchor, out);
+    res.sizes.push_back(static_cast<int>(k));
+    res.strategies.push_back(adapter.last_strategy());
+    if (k == 0) {  // no lookup draft: the engine would take a plain single-token step
+      history.push_back(anchor);
+      anchor = all[pos++];
+      continue;
+    }
+    CHECK(pos + k < all.size());
+    if (pos + k >= all.size()) break;
+    for (uint32_t j = 0; j < k; ++j) CHECK(out[j] == all[pos + j]);
+    pos += k;
+    const int32_t bonus = all[pos++];
+    adapter.report(k, k);  // the target accepted the whole draft
+    history.push_back(anchor);
+    history.insert(history.end(), out.begin(), out.begin() + k);
+    anchor = bonus;
+  }
+  return res;
+}
+
+// Attaches the Tekken codec and runs the round simulation on a structured stream, asserting
+// that the table strategy fires immediately and ramps to >= 12-token drafts.
+void check_structured_stream(const char* name, const std::vector<std::string>& extra_pieces,
+                             const std::string& full, const std::string& prompt, int rounds,
+                             int min_ramped) {
+  std::printf("  stream %s\n", name);
+  TempDir dir;
+  extensa::tokenizer::TiktokenTokenizer tok;
+  std::string err;
+  if (!load_fixture_tokenizer(extra_pieces, dir, tok, err)) {
+    std::printf("  fixture load failed: %s\n", err.c_str());
+    CHECK(false);
+    return;
+  }
+  const std::vector<int32_t> all = tok.encode(full, false);
+  const std::vector<int32_t> prompt_toks = tok.encode(prompt, false);
+  CHECK(prompt_toks.size() >= 8);
+  CHECK(prompt_toks.size() < all.size());
+  CHECK(std::equal(prompt_toks.begin(), prompt_toks.end(), all.begin()));
+
+  LookupDrafterAdapter adapter;
+  CHECK(attach_tekken_vocab_codec(adapter, tok, err));
+  CHECK(adapter.has_vocab_codec());
+
+  const SimResult sim = simulate_lookup_rounds(adapter, all, prompt_toks.size(), rounds);
+  CHECK(sim.sizes.size() >= 6);
+  int ramped = 0;
+  for (size_t i = 0; i < sim.sizes.size(); ++i) {
+    CHECK(sim.sizes[i] >= 1);  // fires immediately on structured rows
+    CHECK(sim.strategies[i] == static_cast<uint8_t>(LookupStrategy::kTable));
+    if (sim.sizes[i] >= 12) ++ramped;
+    std::printf("    round %zu: k=%d strategy=%d\n", i, sim.sizes[i], sim.strategies[i]);
+  }
+  CHECK(ramped >= min_ramped);
+  CHECK(sim.sizes.back() >= 12);
+}
+
+void test_tekken_json_rows() {
+  std::printf("test_tekken_json_rows\n");
+  std::string full, prompt;
+  for (int i = 0; i < 40; ++i) {
+    char row[64];
+    std::snprintf(row, sizeof row, "{\"id\": %d, \"v\": %d}\n", 100 + i, 10 * (i + 1));
+    full += row;
+    if (i < 3) prompt += row;
+  }
+  // Extra pieces must be real pre-tokenizer pieces of the stream (the loader pattern splits
+  // `, "v": ` into `,` / ` "` / `v` / `:` / ` `, so `"v` is NOT a piece and must not be added:
+  // a vocab entry that spans piece boundaries would divert the greedy encoder from the real
+  // tokenization).
+  check_structured_stream("json", {"{\"", "id", "\":", "}\n"}, full, prompt, 10, 4);
+}
+
+void test_tekken_csv_rows() {
+  std::printf("test_tekken_csv_rows\n");
+  std::string full, prompt;
+  for (int i = 0; i < 60; ++i) {
+    char row[32];
+    std::snprintf(row, sizeof row, "row,%d\n", 10 * (i + 1));
+    full += row;
+    if (i < 3) prompt += row;
+  }
+  check_structured_stream("csv", {"row"}, full, prompt, 8, 3);
+}
+
+void test_tekken_markdown_table() {
+  std::printf("test_tekken_markdown_table\n");
+  std::string full, prompt;
+  for (int i = 0; i < 30; ++i) {
+    char row[48];
+    std::snprintf(row, sizeof row, "| %d | %d |\n", i + 1, 10 * (i + 1));
+    full += row;
+    if (i < 3) prompt += row;
+  }
+  check_structured_stream("markdown", {"|\n"}, full, prompt, 8, 3);
+}
+
+// Periodic Tekken-tokenized stream: the cycle strategy must project it with exact tokens.
+void test_tekken_cycle_stream() {
+  std::printf("test_tekken_cycle_stream\n");
+  TempDir dir;
+  extensa::tokenizer::TiktokenTokenizer tok;
+  std::string err;
+  CHECK(load_fixture_tokenizer({"abc"}, dir, tok, err));
+  std::string full, prompt;
+  for (int i = 0; i < 30; ++i) {
+    full += "abc: def\n";
+    if (i < 8) prompt += "abc: def\n";
+  }
+  const std::vector<int32_t> all = tok.encode(full, false);
+  const std::vector<int32_t> prompt_toks = tok.encode(prompt, false);
+  CHECK(std::equal(prompt_toks.begin(), prompt_toks.end(), all.begin()));
+
+  LookupDrafterAdapter adapter;
+  CHECK(attach_tekken_vocab_codec(adapter, tok, err));
+  const SimResult sim = simulate_lookup_rounds(adapter, all, prompt_toks.size(), 8);
+  bool saw_cycle = false;
+  int best = 0;
+  for (size_t i = 0; i < sim.sizes.size(); ++i) {
+    CHECK(sim.sizes[i] >= 1);
+    if (sim.strategies[i] == static_cast<uint8_t>(LookupStrategy::kCycle)) saw_cycle = true;
+    best = std::max(best, sim.sizes[i]);
+    std::printf("    round %zu: k=%d strategy=%d\n", i, sim.sizes[i], sim.strategies[i]);
+  }
+  CHECK(saw_cycle);
+  CHECK(best >= 12);
+}
+
+// Codec attach guards: non-Tekken tokenizers and missing tekken.json are rejected cleanly.
+void test_tekken_codec_attach_guard() {
+  std::printf("test_tekken_codec_attach_guard\n");
+  extensa::tokenizer::TiktokenTokenizer unloaded;  // never loaded: Qwen4 kind, empty vocab
+  LookupDrafterAdapter adapter;
+  std::string err;
+  CHECK(!attach_tekken_vocab_codec(adapter, unloaded, err));
+  CHECK(!adapter.has_vocab_codec());
+  CHECK(!err.empty());
+  TempDir dir;  // no tekken.json inside
+  CHECK(!attach_tekken_vocab_codec(adapter, dir.path.string(), err));
+  CHECK(!adapter.has_vocab_codec());
+}
+
+// Hot-path latency of draft() with the Tekken codec attached on a structured context.
+void test_tekken_codec_latency() {
+  std::printf("test_tekken_codec_latency\n");
+  TempDir dir;
+  extensa::tokenizer::TiktokenTokenizer tok;
+  std::string err;
+  CHECK(load_fixture_tokenizer({"{\"", "id", "\":", "}\n"}, dir, tok, err));
+  std::string full;
+  for (int i = 0; i < 12; ++i) {
+    char row[64];
+    std::snprintf(row, sizeof row, "{\"id\": %d, \"v\": %d}\n", 100 + i, 10 * (i + 1));
+    full += row;
+  }
+  const std::vector<int32_t> all = tok.encode(full, false);
+
+  LookupDrafterAdapter adapter;
+  CHECK(attach_tekken_vocab_codec(adapter, tok, err));
+  LookupDrafter& d = adapter.inner();
+  d.feed_prompt(all.data(), all.size());
+  ramp_to_max(d);
+
+  int32_t out[31];
+  uint8_t strat = 0;
+  const int iters = 1000;
+  const auto t0 = std::chrono::steady_clock::now();
+  int total = 0;
+  for (int i = 0; i < iters; ++i) total += d.draft(31, out, &strat);
+  const auto t1 = std::chrono::steady_clock::now();
+  const double avg_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+  std::printf("  tekken json context (%zu tokens): draft avg %.2f us (strategy %d, count %d)\n",
+              all.size(), avg_us, strat, total / iters);
+  CHECK(strat == static_cast<uint8_t>(LookupStrategy::kTable));
+  CHECK(total / iters >= 12);
+  CHECK(avg_us < 30.0);
+}
+
+// EOS emission truncation: a verify round that sampled past the stop token must end AT it.
+void test_eos_truncation() {
+  std::printf("test_eos_truncation\n");
+  CHECK(kTekkenStopTokenId == 2);  // Tekken pins </s> at id 2 (EOS and EOT coincide)
+
+  // Multi-token round that verified past EOS: emission ends AT the stop token, inclusive.
+  std::vector<int32_t> out = {10, 11, kTekkenStopTokenId, 12, 13};
+  CHECK(truncate_emission_at_stop(out, kTekkenStopTokenId) == 3);
+  CHECK((out == std::vector<int32_t>{10, 11, kTekkenStopTokenId}));
+
+  // Stop token first: nothing past it survives.
+  out = {kTekkenStopTokenId, 5};
+  CHECK(truncate_emission_at_stop(out, kTekkenStopTokenId) == 1);
+  CHECK(out.size() == 1 && out[0] == kTekkenStopTokenId);
+
+  // No stop token / empty: unchanged.
+  out = {1, 3, 5};
+  CHECK(truncate_emission_at_stop(out, kTekkenStopTokenId) == 3);
+  out.clear();
+  CHECK(truncate_emission_at_stop(out, kTekkenStopTokenId) == 0);
+
+  // Repeated stop tokens: ends at the FIRST one.
+  out = {7, kTekkenStopTokenId, kTekkenStopTokenId, 9};
+  CHECK(truncate_emission_at_stop(out, kTekkenStopTokenId) == 2);
+
+  // Caller-loop simulation (main.cpp / http_server.cpp emit-until-EOS pattern): exactly the
+  // pre-stop tokens are emitted and the loop stops.
+  out = {20, 21, kTekkenStopTokenId, 22};
+  truncate_emission_at_stop(out, kTekkenStopTokenId);
+  std::vector<int32_t> emitted;
+  bool stopped = false;
+  for (int32_t t : out) {
+    if (t == kTekkenStopTokenId) {
+      stopped = true;
+      break;
+    }
+    emitted.push_back(t);
+  }
+  CHECK(stopped);
+  CHECK((emitted == std::vector<int32_t>{20, 21}));
+}
+
 int run_lookup_drafter_tests() {
   g_failures = 0;
   test_suffix_code_edit();
@@ -615,6 +970,13 @@ int run_lookup_drafter_tests() {
   test_reset_and_wrap();
   test_benchmark_16k();
   test_engine_adapter();
+  test_tekken_json_rows();
+  test_tekken_csv_rows();
+  test_tekken_markdown_table();
+  test_tekken_cycle_stream();
+  test_tekken_codec_attach_guard();
+  test_tekken_codec_latency();
+  test_eos_truncation();
 
   if (g_failures == 0) {
     std::printf("Mistral 5 lookup drafter tests passed\n");
