@@ -200,7 +200,7 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     DeviceInfo dev;
     if (!query_device_info(0, dev, err) || !cuda_stream_create(stream_, err, -1) ||
         !cuda_stream_create(moe_aux_stream_, err) || !cuda_stream_create(copy_stream_, err) ||
-        !cuda_stream_create(evict_stream_, err) || !cuda_event_create_disable_timing(copied_, err) ||
+        !cuda_stream_create(evict_stream_, err) || !cuda_stream_create(scan_stream_, err, -1) || !cuda_event_create_disable_timing(copied_, err) ||
         !cuda_event_create_disable_timing(evicted_, err) ||
         !cuda_event_create_disable_timing(ready_, err) || !cuda_event_create_disable_timing(done_, err) ||
         !blas_.init(stream_, err) || !query_vram_usage(dev.vram_free_bytes, dev.vram_total_bytes, err))
@@ -674,7 +674,9 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
     uint64_t vram_free = 0, vram_total = 0;
     if (!query_vram_usage(vram_free, vram_total, err))
         return false;
-    const uint64_t usable = vram_free - std::min(vram_free, opts.headroom_bytes);
+    // CUDA graphs and cuBLAS allocate during the first tokens. MTP adds a second cuBLAS handle.
+    const uint64_t runtime = vram_total < (23ull << 30) ? 0 : (plan_.mtp_enabled ? 192ull : 64ull) << 20;
+    const uint64_t usable = vram_free - std::min(vram_free, opts.headroom_bytes + runtime);
     if (plan_.expert_cache_vram_bytes > usable) {
         plan_.expert_cache_slots = usable / plan_.expert_slot_bytes;
         plan_.expert_cache_vram_bytes = plan_.expert_cache_slots * plan_.expert_slot_bytes;
@@ -776,8 +778,6 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         if (bulk_wanted && tokens >= kBulkMinTokens && bulk_slots(tokens) <= (cold_index_.empty() ? active / 4 : lent_host_.size())) {
             const uint64_t entries = cfg_.moe.num_experts + pairs / kBulkPiece;
             if (!bulk_host_.init(16ull * pairs + 16ull * entries, false, err))
-                return false;
-            if (!cuda_stream_create(scan_stream_, err, -1))
                 return false;
             for (auto e : {&bulk_ready_[0], &bulk_ready_[1], &bulk_done_[0], &bulk_done_[1], &scan_ready_[0],
                            &scan_ready_[1], &scan_done_[0], &scan_done_[1]})
