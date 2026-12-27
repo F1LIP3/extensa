@@ -1,4 +1,5 @@
 #include "extensa/models/mistral5/engine.hpp"
+#include "extensa/models/mistral5/lookup_drafter.hpp"
 #include "extensa/models/mistral5/ops_moe_m5.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/core/win_compat.hpp"
@@ -124,19 +125,31 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     reserve(normalized_, b * l);
     reserve(slot_table_, std::max(e, uint64_t(m.top_k) * window_rows()));
     keep(dev_slots_, cfg_.total_routed_slots(true));
-    const uint64_t entries = bulk_n_ ? e + pairs / kBulkPiece : e;
+    const uint64_t entries = e;
     reserve(unique_, entries);
     reserve(off_, entries);
     reserve(count_, entries);
     reserve(pair_tok_, pairs);
+    if (!bulk_n_)
+        reserve(pair_pos_, pairs);
+    else
+        pair_pos_ = nullptr;
     reserve(num_unique_, 1);
     reserve(pair_w_, pairs);
     if (!bulk_n_)
         scratch(routing_, ops::routing_plan_scratch_bytes(pairs, e));
     else
         routing_ = nullptr;
-    scratch(experts_,
-            std::max(gpu::mxfp4_decode_scratch_bytes(m.top_k, l, i), gpu::mxfp4_grouped_scratch_bytes(all, bulk_n_ ? std::min(pairs, kBulkPairs) : pairs, l, i)));
+    const gpu::MxFp4Path grouped_path =
+        bulk_n_ ? ((gpu::mxfp4_prefill_moe_v2_enabled() && (l % 128 == 0) && (i % 128 == 0))
+                       ? gpu::MxFp4Path::BlackwellW4A8
+                       : gpu::MxFp4Path::Auto)
+                : gpu::MxFp4Path::PortableW4A16;
+    const uint64_t decode_tc_bytes =
+        !bulk_n_ ? gpu::mxfp4_decode_tc_scratch_bytes(window_rows(), window_rows() * m.top_k, l, i) : 0ull;
+    const uint64_t grouped_bytes =
+        gpu::mxfp4_grouped_scratch_bytes(all, bulk_n_ ? std::min(pairs, kBulkPairs) : pairs, l, i, grouped_path);
+    scratch(experts_, std::max({gpu::mxfp4_decode_scratch_bytes(m.top_k, l, i), decode_tc_bytes, grouped_bytes}));
     keep(stage_, m.top_k * plan_.expert_slot_bytes);
     ws_elements_ = std::max({dim * (g_.qkv_channels() + g_.z_dim()), dim * cfg_.hidden_dim, dim * i, dim * l,
                              dim * qdim, dim * d.indexer_heads * 128, dim * 4096});
@@ -321,6 +334,8 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     auto& p = plan_;
     if (verify_enabled())
         recent_.reserve(max_ctx() + 4);
+    if (suffix_enabled_ && lookup_drafter_ == &suffix_)
+        set_lookup_drafter(std::make_unique<LookupDrafterAdapter>());
     p.expert_cache_slots = std::min<uint64_t>(
         {opts.cache_slots, p.total_expert_slots, (dev.vram_free_bytes - p.fixed_vram_bytes()) / p.expert_slot_bytes});
     p.expert_cache_vram_bytes = p.expert_cache_slots * p.expert_slot_bytes;
@@ -347,7 +362,7 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     cold_.resize(size_t(m.top_k) * window_rows());
     requests_.resize(m.top_k);
     return load_weights(ar, refs, adapter, err) && adapter.verify_all_applied(err) && cuda_sync(err) &&
-           init_store(ar, dir, opts, err) && reset(err);
+           kernels::dsa_gvr_init_scratch(err) && init_store(ar, dir, opts, err) && reset(err);
 }
 
 bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap& r, Mistral5LoraAdapter& adapter,
@@ -837,7 +852,7 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         warm_profile_out_ = opts.warm_profile_out;
         const uint32_t tokens = std::min(kBulkTokens, max_ctx()), pairs = tokens * k;
         if (bulk_wanted && tokens >= kBulkMinTokens && bulk_slots(tokens) <= (cold_index_.empty() ? active / 4 : lent_host_.size())) {
-            const uint64_t entries = cfg_.moe.num_experts + pairs / kBulkPiece;
+            const uint64_t entries = cfg_.moe.num_experts;
             if (!bulk_host_.init(16ull * pairs + 16ull * entries, false, err))
                 return false;
             for (auto e : {&bulk_ready_[0], &bulk_ready_[1], &bulk_done_[0], &bulk_done_[1], &down_done_,

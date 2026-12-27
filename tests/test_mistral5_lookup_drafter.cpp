@@ -567,9 +567,39 @@ void test_benchmark_16k() {
   }
 }
 
-}  // namespace
+void test_engine_adapter() {
+  std::printf("test_engine_adapter\n");
+  extensa::models::mistral5::LookupDrafterAdapter adapter(4096, 16384);
+  extensa::models::mistral5::TokenLookupDrafter* iface = &adapter;
+  std::vector<int32_t> hist = {10, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30};
+  std::array<int32_t, 16> out{};
+  uint32_t k = iface->draft(hist, 40, out);
+  CHECK(k >= 4);
+  CHECK(out[0] == 50 && out[1] == 60 && out[2] == 70 && out[3] == 80);
+  iface->report(k, k);
+  // Advance history as Mistral5Engine::verify() does and verify incremental feed.
+  hist.push_back(40);
+  hist.push_back(50);
+  hist.push_back(60);
+  hist.push_back(70);
+  hist.push_back(80);
+  hist.push_back(10);
+  hist.push_back(20);
+  hist.push_back(30);
+  k = iface->draft(hist, 40, out);
+  CHECK(k >= 4);
+  CHECK(out[0] == 50 && out[1] == 60);
+  // Divergence recovery (new conversation without explicit clear).
+  std::vector<int32_t> other = {1, 2, 3, 4, 5, 6, 1, 2, 3};
+  k = iface->draft(other, 4, out);
+  CHECK(k >= 2);
+  CHECK(out[0] == 5 && out[1] == 6);
+  iface->clear();
+  CHECK(adapter.inner().context_size() == 0);
+}
 
-int main() {
+int run_lookup_drafter_tests() {
+  g_failures = 0;
   test_suffix_code_edit();
   test_suffix_chaining();
   test_cycle();
@@ -584,11 +614,22 @@ int main() {
   test_budget_controller();
   test_reset_and_wrap();
   test_benchmark_16k();
+  test_engine_adapter();
 
   if (g_failures == 0) {
-    std::printf("ALL TESTS PASSED\n");
+    std::printf("Mistral 5 lookup drafter tests passed\n");
     return 0;
   }
-  std::printf("%d FAILURES\n", g_failures);
+  std::fprintf(stderr, "Mistral 5 lookup drafter tests failed: %d checks\n", g_failures);
   return 1;
 }
+
+}  // namespace
+
+void test_mistral5_lookup_drafter() {
+  if (run_lookup_drafter_tests() != 0) std::abort();
+}
+
+#if !defined(EXTENSA_TEST_NO_MAIN) && !defined(EXTENSA_MODEL_MISTRAL5)
+int main() { return run_lookup_drafter_tests(); }
+#endif

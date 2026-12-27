@@ -143,7 +143,7 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
     const auto& m = cfg_.moe;
     const uint32_t pairs = n * m.top_k, limit = std::min(bulk_n_ * m.top_k, kBulkPairs);
     const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
-    const uint64_t entries = m.num_experts + uint64_t(bulk_max_) * m.top_k / kBulkPiece;
+    const uint64_t entries = m.num_experts;
     auto* ids = reinterpret_cast<int32_t*>(bulk_host_.host_base());
     auto* weights = reinterpret_cast<float*>(ids + uint64_t(bulk_max_) * m.top_k);
     auto* tok = reinterpret_cast<uint32_t*>(weights + uint64_t(bulk_max_) * m.top_k);
@@ -188,11 +188,11 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
                 cold.push_back(base + id);
             }
             next[id] = pair;
-            for (uint32_t done = 0; done < uses[id]; done += kBulkPiece, ++entry, ++w.entries) {
-                slot[entry] = src;
-                off[entry] = w.pairs + done;
-                count[entry] = std::min(kBulkPiece, uses[id] - done);
-            }
+            slot[entry] = src;
+            off[entry] = w.pairs;
+            count[entry] = uses[id];
+            ++entry;
+            ++w.entries;
             w.pairs += uses[id];
             pair += uses[id];
             (resident ? stats_.expert_cache_hits : stats_.expert_cache_misses) += uses[id];
@@ -232,7 +232,7 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
         if (!gpu::mxfp4_experts_batch_grouped(unique_ + w.entry, off_ + w.entry, count_ + w.entry, w.entries,
                                               pair_tok_ + w.pair, pair_w_ + w.pair, latent_, experts_, gpu_, n,
                                               w.pairs, layout_, cfg_.squared_relu_tanh_clamp_scale, s, err,
-                                              bulk_path_, j == 0) ||
+                                              bulk_path_, j == 0, nullptr, j > 0) ||
             (w.colds && !cuda_event_record(bulk_done_[buf], s, err)))
             return false;
     }

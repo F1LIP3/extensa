@@ -45,9 +45,14 @@ bool Mistral5Engine::linear(const Matrix& w, const float* x, float* y, uint32_t 
     }
     // A verify window must use the same FP32 activations and reductions as decode.
     if (verifying_) {
+        auto s = stream ? stream : stream_;
+        if (w.bf)
+            return gpu::gemv_bf16_batch_exact(w.bf, x, y, n, w.rows, w.cols, s, err);
+        if (w.q6.blocks)
+            return gpu::gemv_q6_batch_exact(w.q6, x, y, n, s, err);
         // This batch kernel runs the single-row arithmetic for each row. Small wide matrices use another one.
         if (w.mx.data && !(w.rows <= 512 && w.cols >= 2048))
-            return gpu::gemv_mxfp8_batch(w.mx, x, y, n, stream ? stream : stream_, err);
+            return gpu::gemv_mxfp8_batch(w.mx, x, y, n, s, err);
         for (uint32_t row = 0; row < n; ++row)
             if (!linear(w, x + size_t(row) * w.cols, y + size_t(row) * w.rows, 1, err, stream))
                 return false;
@@ -303,21 +308,32 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
     if (!cuda_event_record(ready_, stream_, err) || !cuda_stream_wait_event(s, ready_, err) ||
         !ops::router_gemv_topk_m5(b.gate, b.bias, x, router_, routes_, route_w_, n, m.num_experts, k, cfg_.dim, space,
                                   m.routed_scale, s, err) ||
-        !linear(b.down, x, latent_, n, err, s) ||
-        !ops::moe_resolve_slots_m5(routes_, dev_slots_ + cfg_.expert_slot_id(layer, 0), slot_table_,
-                                   mail_dev_ + ops::kRouteMailboxWords * (1 + layer), mail_dev_, stage_,
-                                   m.num_experts, n * k, s, err))
+        !linear(b.down, x, latent_, n, err, s))
         return false;
-    if (!capturing_)
-        routes_queued_.push_back({layer, n});
-    // One launch per row keeps the single-token arithmetic and summation order.
-    for (uint32_t row = 0; row < n; ++row)
-        if (!gpu::mxfp4_experts_topk_decode(slot_table_ + row * k, route_w_ + row * k,
-                                            latent_ + size_t(row) * layout_.latent_dim, experts_,
-                                            gpu_ + size_t(row) * layout_.latent_dim, k, layout_,
-                                            cfg_.squared_relu_tanh_clamp_scale, s, err, gpu::MxFp4Path::PortableW4A16,
-                                            true))
+    if (n == 1) {
+        if (!ops::moe_resolve_slots_m5(routes_, dev_slots_ + cfg_.expert_slot_id(layer, 0), slot_table_,
+                                       mail_dev_ + ops::kRouteMailboxWords * (1 + layer), mail_dev_, stage_,
+                                       m.num_experts, k, s, err))
             return false;
+        if (!capturing_)
+            routes_queued_.push_back({layer, n});
+        if (!gpu::mxfp4_experts_decode_tc(slot_table_, route_w_, latent_, experts_, gpu_, k, layout_,
+                                          cfg_.squared_relu_tanh_clamp_scale, s, err, true))
+            return false;
+    } else {
+        if (!ops::moe_resolve_and_group_slots_m5(routes_, route_w_, dev_slots_ + cfg_.expert_slot_id(layer, 0),
+                                                 mail_dev_ + ops::kRouteMailboxWords * (1 + layer), mail_dev_, stage_,
+                                                 n, k, m.num_experts, unique_, off_, count_, pair_tok_, nullptr,
+                                                 pair_pos_, num_unique_, s, err, nullptr))
+            return false;
+        if (!capturing_)
+            routes_queued_.push_back({layer, n});
+        const uint32_t max_unique = std::min(m.num_experts, n * k);
+        if (!gpu::mxfp4_experts_grouped_decode_tc(unique_, off_, count_, max_unique, pair_tok_, pair_pos_, route_w_,
+                                                  latent_, experts_, gpu_, n, k, layout_,
+                                                  cfg_.squared_relu_tanh_clamp_scale, s, err, true, num_unique_))
+            return false;
+    }
     if (!cuda_event_record(done_, s, err))
         return false;
     return !serial_ || (serve_routes(0, true, err) && cuda_event_sync(done_, err));
@@ -433,9 +449,8 @@ bool Mistral5Engine::decode_experts(uint32_t base, std::string& err) {
     auto launch = [&](uint32_t count, const float* weights, bool clear) {
         return cuda_copy_h2d_async(slot_table_, table_.data(), count * sizeof(uint8_t*), s, err) &&
                cuda_copy_h2d_async(route_w_, weights, 4 * count, s, err) &&
-               gpu::mxfp4_experts_topk_decode(slot_table_, route_w_, latent_, experts_, gpu_, count, layout_,
-                                              cfg_.squared_relu_tanh_clamp_scale, s, err, gpu::MxFp4Path::PortableW4A16,
-                                              clear);
+               gpu::mxfp4_experts_decode_tc(slot_table_, route_w_, latent_, experts_, gpu_, count, layout_,
+                                            cfg_.squared_relu_tanh_clamp_scale, s, err, clear);
     };
     if (hits && !launch(hits, weights_.data(), true))
         return false;
@@ -958,7 +973,16 @@ bool Mistral5Engine::verify(std::span<const int32_t> window, const SamplingParam
 // to the best kDraftTopK tokens, which overestimates it slightly.
 bool Mistral5Engine::draft_token(int32_t& token, float& prob, std::string& err) {
     double mass = 0;
-    if (draft_topk_) {
+    if (screen_ && head_.q6.blocks) {
+        std::array<float, kDraftTopK> top;
+        if (!gpu::gemv_q6_lmhead_screened_topk_batch(head_.q6, draft_hidden_, 1, kDraftTopK, screen_, routes_, route_w_,
+                                                     stream_, err) ||
+            !cuda_copy_d2h_async(&token, routes_, 4, stream_, err) ||
+            !cuda_copy_d2h_async(top.data(), route_w_, sizeof(top), stream_, err) || !finish_sync(err))
+            return false;
+        for (float v : top)
+            mass += std::exp(double(v) - top[0]);
+    } else if (draft_topk_) {
         std::array<float, kDraftTopK> top;
         if (!gpu::gemv_q6_lmhead_topk_batch(head_.q6, draft_hidden_, 1, kDraftTopK, draft_topk_, routes_, route_w_,
                                             stream_, err) ||

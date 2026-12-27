@@ -1684,6 +1684,7 @@ void test_mistral5_tekken();
 void test_mistral5_config_weights();
 void test_mistral5_cpu_mxfp4();
 void test_mistral5_mtp_lora();
+void test_mistral5_lookup_drafter();
 void test_mistral5_gdp_kernels();
 void test_mistral5_dsa_res_kernels();
 void test_mistral5_mxfp4_moe_kernels();
@@ -1700,6 +1701,7 @@ void test_mistral5_engine();
     test_mistral5_config_weights();
     test_mistral5_cpu_mxfp4();
     test_mistral5_mtp_lora();
+    test_mistral5_lookup_drafter();
 #endif
 
     if (cpu_only) {

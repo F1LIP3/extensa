@@ -11,6 +11,7 @@
 #include "extensa/ops/cpu_mxfp4.hpp"
 #include "extensa/ops/gemm.hpp"
 #include "extensa/ops/gemv_moe_mxfp4.hpp"
+#include "extensa/ops/gemv_moe_mxfp4_decode_tc.hpp"
 #include "extensa/server/engine_iface.hpp"
 
 namespace extensa::models::mistral5 {
@@ -43,11 +44,11 @@ class Mistral5Engine {
     uint32_t active_expert_slots() const { return plan_.expert_cache_slots; }
     // Suffix/lookup drafts stay available when MTP is disabled or gated off.
     bool has_drafter() const { return plan_.mtp_enabled || suffix_enabled_; }
-    void set_lookup_drafter(LookupDrafter* drafter) {
+    void set_lookup_drafter(TokenLookupDrafter* drafter) {
         owned_lookup_.reset();
         lookup_drafter_ = drafter ? drafter : &suffix_;
     }
-    void set_lookup_drafter(std::unique_ptr<LookupDrafter> drafter) {
+    void set_lookup_drafter(std::unique_ptr<TokenLookupDrafter> drafter) {
         owned_lookup_ = std::move(drafter);
         lookup_drafter_ = owned_lookup_ ? owned_lookup_.get() : &suffix_;
     }
@@ -224,7 +225,6 @@ class Mistral5Engine {
     static constexpr uint32_t kBulkTokens = 16384, kBulkRows = 2048, kBulkMinTokens = 128;
     static constexpr uint32_t kBulkPairs = 16384;  // pairs per expert launch, at least kBulkTokens
     static constexpr uint32_t kBulkStage = 32;     // cold experts per staging buffer, two buffers
-    static constexpr uint32_t kBulkPiece = 32;     // tokens per launched expert entry, keeps popular experts parallel
     static constexpr uint32_t kScoreRows = 256;    // rows of indexer scores held at once
     static constexpr uint64_t kBulkBlasWsBytes = 16ull << 20;
     extensa::ops::MxFp4Path bulk_path_{extensa::ops::MxFp4Path::Auto};
@@ -262,8 +262,8 @@ class Mistral5Engine {
     Mistral5MtpDrafter drafter_;
     static constexpr uint32_t kDraftTopK = 16, kMaxWindow = 32, kGateRounds = 16;
     SuffixDrafter suffix_;
-    std::unique_ptr<LookupDrafter> owned_lookup_;
-    LookupDrafter* lookup_drafter_{&suffix_};
+    std::unique_ptr<TokenLookupDrafter> owned_lookup_;
+    TokenLookupDrafter* lookup_drafter_{&suffix_};
     void* draft_topk_{};
     bool verifying_{}, gated_{}, automatic_{}, expand_up_{}, suffix_enabled_{};
     uint32_t verify_layer_{}, timed_rounds_{};
@@ -286,7 +286,7 @@ class Mistral5Engine {
     int32_t *selected_{}, *routes_{};
     float *router_{}, *route_w_{}, *latent_{}, *gpu_{}, *cpu_out_{}, *normalized_{};
     const uint8_t **slot_table_{}, **unique_{};
-    uint32_t *off_{}, *count_{}, *pair_tok_{}, *num_unique_{};
+    uint32_t *off_{}, *count_{}, *pair_tok_{}, *pair_pos_{}, *num_unique_{};
     float* pair_w_{};
     void *wy_{}, *routing_{}, *experts_{}, *screen_{}, *split_{};
 };

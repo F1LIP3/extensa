@@ -102,9 +102,9 @@ private:
 
 // Pluggable interface for zero-GPU-cost token lookup drafters (suffix, cycle, numeric-step, table-column).
 // Supports verify windows up to B <= 32 (up to 31 drafted tokens + 1 anchor).
-class LookupDrafter {
+class TokenLookupDrafter {
 public:
-    virtual ~LookupDrafter() = default;
+    virtual ~TokenLookupDrafter() = default;
     virtual void clear() = 0;
     // Fill out with the likely continuation of history + anchor and return its length, 0 without a good match.
     // History may only grow between calls, or be cleared together with this object.
@@ -114,7 +114,7 @@ public:
 };
 
 // Drafts by copying what followed the latest earlier occurrence of the current suffix. Costs no GPU time.
-class SuffixDrafter : public LookupDrafter {
+class SuffixDrafter : public TokenLookupDrafter {
 public:
     static constexpr uint32_t kGram = 4;
     void clear() override;

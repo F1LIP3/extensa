@@ -1,5 +1,7 @@
 #pragma once
 
+#include "extensa/models/mistral5/mtp.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -118,6 +120,65 @@ private:
   mutable std::string expected_;
   mutable std::vector<size_t> tok_off_;
   mutable std::vector<int32_t> enc_scratch_;
+};
+
+// Adapter plugging the concrete LookupDrafter into Mistral5Engine::set_lookup_drafter(...).
+// Incrementally feeds history + anchor into LookupDrafter with zero hot-path allocations.
+class LookupDrafterAdapter final : public TokenLookupDrafter {
+public:
+  explicit LookupDrafterAdapter(size_t ring_capacity = 65536, size_t table_capacity = 262144)
+      : inner_(ring_capacity, table_capacity) {}
+
+  LookupDrafter& inner() { return inner_; }
+  const LookupDrafter& inner() const { return inner_; }
+
+  void clear() override {
+    inner_.reset();
+    fed_ = 0;
+    last_tok_ = 0;
+    last_strategy_ = 0;
+  }
+
+  uint32_t draft(std::span<const int32_t> history, int32_t anchor, std::span<int32_t> out) override {
+    if (out.empty()) return 0;
+    const size_t n = history.size();
+    const bool diverged =
+        (fed_ > n + 1) ||
+        (fed_ == n + 1 && anchor != last_tok_) ||
+        (fed_ > 0 && fed_ <= n && history[fed_ - 1] != last_tok_);
+    if (diverged) {
+      inner_.reset();
+      fed_ = 0;
+    }
+    if (fed_ == 0) {
+      if (n > 0) inner_.feed_prompt(history.data(), n);
+      inner_.feed_token(anchor);
+      fed_ = n + 1;
+      last_tok_ = anchor;
+    } else if (fed_ <= n) {
+      for (size_t i = fed_; i < n; ++i) inner_.feed_token(history[i]);
+      inner_.feed_token(anchor);
+      fed_ = n + 1;
+      last_tok_ = anchor;
+    }
+    const int cap = static_cast<int>(
+        out.size() < static_cast<size_t>(LookupDrafter::kMaxDraft) ? out.size()
+                                                                   : static_cast<size_t>(LookupDrafter::kMaxDraft));
+    uint8_t strat = 0;
+    const int k = inner_.draft(cap, out.data(), &strat);
+    last_strategy_ = strat;
+    return k > 0 ? static_cast<uint32_t>(k) : 0u;
+  }
+
+  void report(uint32_t drafted, uint32_t accepted) override {
+    inner_.record_outcome(static_cast<int>(drafted), static_cast<int>(accepted), last_strategy_);
+  }
+
+private:
+  LookupDrafter inner_;
+  size_t fed_{0};
+  int32_t last_tok_{0};
+  uint8_t last_strategy_{0};
 };
 
 }  // namespace extensa::models::mistral5
