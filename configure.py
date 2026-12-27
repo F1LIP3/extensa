@@ -103,6 +103,7 @@ MODEL_SOURCES = {
         "cu": [
             "src/ops/gemv_moe_mxfp4.cu",
             "src/ops/gemv_moe_mxfp4_decode_tc.cu",
+            "src/ops/gemv_q2_lmhead.cu",
             "src/models/mistral5/ops_gdp.cu",
             "src/models/mistral5/ops_dsa.cu",
             "src/models/mistral5/ops_wide_res.cu",
