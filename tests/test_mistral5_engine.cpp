@@ -378,7 +378,7 @@ void lora_test(const fs::path& dir) {
 } // namespace
 
 void test_mistral5_engine() {
-    Env serial("EXTENSA_M5_SERIAL_MOE"), dma("EXTENSA_CPU_OFF_ON_FAST_LINK");
+    Env serial("EXTENSA_M5_SERIAL_MOE"), dma("EXTENSA_CPU_OFF_ON_FAST_LINK"), graph("EXTENSA_DECODE_GRAPH");
     compat::set_env(dma.key, "0");
     auto dir = fs::temp_directory_path() /
                ("extensa-m5-engine-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -404,6 +404,11 @@ void test_mistral5_engine() {
     for (uint32_t slots : {8, 12}) {
         opt.cache_slots = slots;
         auto a = exercise(dir, opt, false), b = exercise(dir, opt, true);
+        // Graph replay and eager launches of the same kernels must agree exactly, including on misses.
+        compat::set_env(graph.key, "0");
+        EXTENSA_ASSERT(exercise(dir, opt, false) == a);
+        compat::set_env(graph.key, "1");
+        EXTENSA_ASSERT(exercise(dir, opt, false) == a);
         opt.cache_slots = 16;
         auto full = exercise(dir, opt, true);
         float diff = 0;

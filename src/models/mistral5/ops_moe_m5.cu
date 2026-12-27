@@ -292,6 +292,36 @@ router_topk_m5_kernel(const float* __restrict__ logits_f32,
     }
 }
 
+// One thread. Volatile accesses bypass L1, so table entries written by the copy engine become visible.
+__global__ void __launch_bounds__(1)
+resolve_slots_m5_kernel(const int32_t* topk_ids,
+                        const uint8_t* const volatile* expert_slots,
+                        const uint8_t** slot_table,
+                        volatile uint32_t* mailbox,
+                        volatile uint32_t* control,
+                        const uint8_t* fallback,
+                        uint32_t num_experts,
+                        uint32_t top_k) {
+    for (uint32_t j = 0u; j < top_k; ++j) mailbox[1u + j] = static_cast<uint32_t>(topk_ids[j]);
+    __threadfence_system();
+    mailbox[0] = 1u;
+    constexpr long long kMaxWaitCycles = 1ll << 33;  // about 3 s
+    const long long start = clock64();
+    for (uint32_t j = 0u; j < top_k; ++j) {
+        const uint32_t id = static_cast<uint32_t>(topk_ids[j]);
+        const uint8_t* slot = nullptr;
+        if (id < num_experts) {
+            while ((slot = expert_slots[id]) == nullptr && control[0] == 0u) {
+                if (clock64() - start > kMaxWaitCycles) {
+                    control[1] = 1u;
+                    break;
+                }
+            }
+        }
+        slot_table[j] = slot ? slot : fallback;
+    }
+}
+
 // =============================================================================
 // 4. General-E (E=512+) GPU Grouped Routing Plan Builder
 // =============================================================================
@@ -566,6 +596,26 @@ bool router_gemv_topk_m5(const uint16_t* w_gate_bf16_dev,
     }
     return router_topk_m5(logits_f32_dev, bias_f32_dev, topk_ids_dev, topk_weights_dev,
                           batch, num_experts, top_k, bias_space, routed_scale, stream, err);
+}
+
+bool moe_resolve_slots_m5(const int32_t* topk_ids_dev,
+                          const uint8_t* const* expert_slots_dev,
+                          const uint8_t** slot_table_dev,
+                          uint32_t* mailbox_mapped,
+                          uint32_t* control_mapped,
+                          const uint8_t* fallback_slot_dev,
+                          uint32_t num_experts,
+                          uint32_t top_k,
+                          void* stream,
+                          std::string& err) {
+    if (top_k == 0u || top_k >= kRouteMailboxWords) {
+        err = "moe_resolve_slots_m5 requires 1 <= top_k < mailbox words";
+        return false;
+    }
+    resolve_slots_m5_kernel<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(
+        topk_ids_dev, expert_slots_dev, slot_table_dev, mailbox_mapped, control_mapped, fallback_slot_dev,
+        num_experts, top_k);
+    return check_cuda("moe_resolve_slots_m5", err);
 }
 
 uint64_t routing_plan_scratch_bytes(uint32_t /*total_pairs*/, uint32_t num_experts) {

@@ -1,6 +1,7 @@
 #include "extensa/models/mistral5/engine.hpp"
 #include "extensa/models/mistral5/ops_moe_m5.hpp"
 #include "extensa/ops/gemv.hpp"
+#include "extensa/core/win_compat.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -24,6 +25,9 @@ Mistral5Engine::~Mistral5Engine() {
     for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_})
         if (s)
             cuda_stream_sync(s, ignored);
+    for (auto g : graphs_)
+        cuda_graph_exec_destroy(g);
+    cuda_free_pinned_small(mail_);
     if (head_.q6.blocks)
         gpu::q6_unregister_bitplane(head_.q6.blocks);
     if (residual_blas_)
@@ -58,6 +62,7 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     reserve(h_, 3 * b * dim);
     reserve(emb_, b * dim);
     reserve(x_, b * dim);
+    reserve(route_x_, b * dim);
     reserve(delta_, b * dim);
     reserve(hidden_, b * std::max<uint64_t>(i, cfg_.hidden_dim));
     reserve(q_, b * std::max(qdim, g_.qkv_channels() + g_.z_dim()));
@@ -97,6 +102,7 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     reserve(cpu_out_, l);
     reserve(normalized_, b * l);
     reserve(slot_table_, e);
+    reserve(dev_slots_, cfg_.total_routed_slots(true));
     reserve(unique_, e);
     reserve(off_, e);
     reserve(count_, e);
@@ -117,6 +123,9 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
 }
 
 bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std::string& err) {
+    // Lazy loading synchronizes the device at a kernel's first launch. That deadlocks against a routing kernel
+    // that waits for the host, so load everything up front. CUDA reads this once, when it starts.
+    compat::set_env("CUDA_MODULE_LOADING", "EAGER");
     SafeTensorsArchive ar;
     WeightMap refs;
     if (stream_) {
@@ -169,6 +178,8 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     if (!std::getenv("EXTENSA_CPU_OFF_ON_FAST_LINK") && dev.cc_major == 12 &&
         dev.pcie_gen >= 5 && dev.pcie_width >= 16 && opts.expert_store.mode == ExpertStoreMode::Ram)
         dma_ = true;
+    // Trade a little expert cache for not expanding every up projection on every token.
+    expand_up_ = dev.vram_total_bytes >= (23ull << 30);
     MemoryPlanOptions o;
     o.ctx_tokens = opts.ctx_tokens;
     o.dense_mode = opts.dense_mode;
@@ -209,6 +220,11 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
                            : select_dense_format(p.dense_mode, t.role, t.cols, t.has_qscale);
             (t.mtp ? p.mtp_dense_vram_bytes : p.dense_vram_bytes) +=
                 (dense_format_bytes(fmt, t.rows, t.cols) + 255) & ~255ull;
+        }
+        if (expand_up_) {
+            const uint64_t up = (2ull * c.dim * m.expert_latent_dim + 255) & ~255ull;
+            p.dense_vram_bytes += c.num_moe_layers * up;
+            p.mtp_dense_vram_bytes += p.mtp_enabled ? up : 0;
         }
         p.workspace_vram_bytes =
             workspace(nullptr) + 2 * p.kv_pages * sizeof(uint8_t*) + 4096 + 512ull * c.num_blocks();
@@ -382,9 +398,19 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
                floats(d.idx_q_norm_weight, b.qgamma) && floats(d.idx_q_norm_bias, b.qbias) &&
                floats(d.idx_k_norm_weight, b.kgamma) && floats(d.idx_k_norm_bias, b.kbias);
     };
+    // Same values the epilogue would otherwise expand per token.
+    auto expand_up = [&](Block& b) {
+        if (!expand_up_ || b.up.bf)
+            return true;
+        b.up_exact = static_cast<uint16_t*>(arena_.alloc(2ull * b.up.rows * b.up.cols));
+        return cuda_sync(err) &&
+               (b.up.mx.data ? blas_.dequant_mxfp8_to_bf16(b.up.mx, b.up_exact, stream_, err)
+                             : blas_.dequant_q6_to_bf16(b.up.q6, b.up_exact, stream_, err)) &&
+               cuda_stream_sync(stream_, err);
+    };
     auto load_moe = [&](const MoeRefs& m, Block& b) {
         return matrix(m.shared_w1, b.w1) && matrix(m.shared_w2, b.w2) && matrix(m.down_proj, b.down) &&
-               matrix(m.up_proj, b.up) && exact(m.gate.weight, b.gate) && exact(m.routed_expert_norm, b.latent_norm) &&
+               matrix(m.up_proj, b.up) && expand_up(b) && exact(m.gate.weight, b.gate) && exact(m.routed_expert_norm, b.latent_norm) &&
                floats(m.router_biases, b.bias);
     };
     if (plan_.mtp_enabled) {
@@ -696,6 +722,7 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
                 spare_host_[j] = uint32_t(s.num_slots - active) + j;
         }
         swaps_.reserve(cfg_.moe.num_experts);
+        victims_.reserve(cfg_.moe.num_experts);
         // Circular list with a sentinel at num_slots: next = least recent, prev = most recent.
         const uint32_t end = s.num_slots;
         lru_next_.assign(end + 1, end);
@@ -705,6 +732,22 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
             lru_touch(id);
         }
         warm_profile_out_ = opts.warm_profile_out;
+    }
+    gpu_route_ = lru_ || active == s.num_slots;
+    if (gpu_route_) {
+        const uint64_t bytes = 4ull * ops::kRouteMailboxWords * (layers + 1);
+        void *host = nullptr, *mapped = nullptr;
+        if (!cuda_alloc_pinned_mapped(host, mapped, bytes, err))
+            return false;
+        mail_ = static_cast<uint32_t*>(host);
+        mail_dev_ = static_cast<uint32_t*>(mapped);
+        std::fill_n(mail_, bytes / 4, 0u);
+        routes_queued_.reserve(kMaxQueuedRoutes + layers);
+        // Replay needs the host-free routing above. Small GPUs always stay eager: graphs regressed there.
+        const char* env = std::getenv("EXTENSA_DECODE_GRAPH");
+        const bool wanted = env && *env ? std::atoi(env) != 0 : vram_total >= (23ull << 30);
+        graph_ = wanted && vram_total > (12ull << 30) && !serial_;
+        graphs_.resize(blocks_.size());
     }
     if (!dma_ && active_expert_slots() < s.num_slots) {
         cpu_.init(std::min(8u, std::max(1u, std::thread::hardware_concurrency())));

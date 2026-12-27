@@ -1644,9 +1644,10 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
     }
     if (profile) {
         const auto& stats = engine.stats();
-        std::fprintf(stderr, "\n[m5] decode hits=%llu misses=%llu accepted=%llu/%llu\n",
+        std::fprintf(stderr, "\n[m5] decode hits=%llu misses=%llu accepted=%llu/%llu graphs=%llu\n",
                      (unsigned long long)stats.decode_expert_hits, (unsigned long long)stats.decode_expert_misses,
-                     (unsigned long long)stats.spec_accepted, (unsigned long long)stats.spec_drafted);
+                     (unsigned long long)stats.spec_accepted, (unsigned long long)stats.spec_drafted,
+                     (unsigned long long)engine.graph_replays());
     }
     double pp = std::chrono::duration<double>(ready - start).count();
     double tg = std::chrono::duration<double>(Clock::now() - ready).count();

@@ -82,6 +82,26 @@ bool router_gemv_topk_m5(const uint16_t* w_gate_bf16_dev,
                          void* stream,
                          std::string& err);
 
+// Resolve one token's routed experts to VRAM slots without a host round trip.
+// expert_slots_dev is this layer's row of the residency table (null = not resident). The kernel posts the
+// IDs to the host-mapped mailbox (word 0 = ready, words 1.. = IDs), then waits until every ID is resident.
+// The host answers a miss by copying the expert and then its table entry, in that order, on one stream.
+// A nonzero control_mapped[0] ends the wait. A wait of several seconds ends by itself and sets
+// control_mapped[1]. In both cases unresolved entries point at fallback_slot_dev and the output is garbage.
+// While this kernel may wait, the host must not make CUDA calls that need an idle device: lazy kernel
+// loading, graph instantiation, allocation.
+inline constexpr uint32_t kRouteMailboxWords = 64;
+bool moe_resolve_slots_m5(const int32_t* topk_ids_dev,
+                          const uint8_t* const* expert_slots_dev,
+                          const uint8_t** slot_table_dev,
+                          uint32_t* mailbox_mapped,
+                          uint32_t* control_mapped,
+                          const uint8_t* fallback_slot_dev,
+                          uint32_t num_experts,
+                          uint32_t top_k,
+                          void* stream,
+                          std::string& err);
+
 // =============================================================================
 // 3. General-E (E=512+) GPU Grouped Routing Plan Builder
 //    Groups [batch, top_k] (expert_id, weight) pairs by expert into dense slices

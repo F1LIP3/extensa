@@ -3,7 +3,10 @@
 #include "extensa/ops/gemv.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/tool_choice.hpp"
+#include <immintrin.h>
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cmath>
 #include <random>
 #include <chrono>
@@ -13,13 +16,32 @@ namespace extensa::models::mistral5 {
 using namespace kernels;
 namespace gpu = extensa::ops;
 
-bool Mistral5Engine::linear(const Matrix& w, const float* x, float* y, uint32_t n, std::string& err) {
+namespace {
+// Runs its action on every early return while armed.
+template <class F> struct RouteGuard {
+    F action;
+    bool armed = true;
+    bool finish(bool ok) {
+        armed = !ok;
+        return ok;
+    }
+    ~RouteGuard() {
+        if (armed)
+            action();
+    }
+};
+template <class F> RouteGuard(F) -> RouteGuard<F>;
+} // namespace
+
+bool Mistral5Engine::linear(const Matrix& w, const float* x, float* y, uint32_t n, std::string& err,
+                            void* stream) {
     if (n == 1) {
+        auto s = stream ? stream : stream_;
         if (w.bf)
-            return gpu::gemv_bf16(w.bf, x, y, w.rows, w.cols, stream_, err);
+            return gpu::gemv_bf16(w.bf, x, y, w.rows, w.cols, s, err);
         if (w.mx.data)
-            return gpu::gemv_mxfp8(w.mx, x, y, stream_, err);
-        return gpu::gemv_q6(w.q6, x, y, stream_, err);
+            return gpu::gemv_mxfp8(w.mx, x, y, s, err);
+        return gpu::gemv_q6(w.q6, x, y, s, err);
     }
     // A verify window must use the same FP32 activations and reductions as decode.
     if (verifying_) {
@@ -94,16 +116,18 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
     return linear(b.wo, out_, delta_, n, err);
 }
 
-bool Mistral5Engine::route(const Block& b, uint32_t layer, uint32_t n, std::string& err) {
+bool Mistral5Engine::route(const Block& b, const float* x, uint32_t layer, uint32_t n, std::string& err) {
+    if (n == 1 && gpu_route_)
+        return queue_experts(b, x, layer, err);
     auto& m = cfg_.moe;
     auto space =
         m.router_bias_space == RouterBiasSpace::Score ? ops::RouterBiasSpace::Score : ops::RouterBiasSpace::Logit;
-    if (!ops::router_gemv_topk_m5(b.gate, b.bias, x_, router_, routes_, route_w_, n, m.num_experts, m.top_k, cfg_.dim,
+    if (!ops::router_gemv_topk_m5(b.gate, b.bias, x, router_, routes_, route_w_, n, m.num_experts, m.top_k, cfg_.dim,
                                   space, m.routed_scale, stream_, err) ||
-        !linear(b.down, x_, latent_, n, err) ||
+        !linear(b.down, x, latent_, n, err) ||
         !cuda_copy_d2h_async(ids_.data(), routes_, 4 * n * m.top_k, stream_, err))
         return false;
-    if (n == 1 && !lru_ &&
+    if (n == 1 &&
         (!cuda_copy_d2h_async(weights_.data(), route_w_, 4 * m.top_k, stream_, err) ||
          (!dma_ && !cuda_copy_d2h_async(host_x_.data(), latent_, 4 * m.expert_latent_dim, stream_, err))))
         return false;
@@ -185,6 +209,9 @@ void Mistral5Engine::plan_swap(uint32_t id) {
         cold_index_[victim] = host;
         host = cold_index_[id];
     }
+    if (swaps_.empty())
+        victims_.clear();
+    victims_.push_back(victim);
     slots_[id] = spare;
     slots_[victim] = nullptr;
     spare = evicted;
@@ -216,6 +243,139 @@ bool Mistral5Engine::run_swaps(uint32_t begin, uint32_t end, void* stream, std::
     return cuda_event_record(evicted_, evict_stream_, err);
 }
 
+// Prefill moves experts without updating the GPU's residency table. Refresh it before the next resolve.
+bool Mistral5Engine::upload_slots(std::string& err) {
+    if (slots_dirty_ &&
+        !cuda_copy_h2d_async(dev_slots_, slots_.data(), slots_.size() * sizeof(uint8_t*), stream_, err))
+        return false;
+    slots_dirty_ = false;
+    return true;
+}
+
+// Launch one token's router and experts on the auxiliary stream, next to the mixer. The slot pointers are
+// resolved on the GPU. x must stay intact until finish_moe().
+bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t layer, std::string& err) {
+    const auto& m = cfg_.moe;
+    const uint32_t k = m.top_k;
+    const auto space =
+        m.router_bias_space == RouterBiasSpace::Score ? ops::RouterBiasSpace::Score : ops::RouterBiasSpace::Logit;
+    auto s = moe_aux_stream_;
+    // A captured layer is queued by run_graph() each time it is launched.
+    if (!capturing_) {
+        // The mailbox holds one token: serve this layer's previous row before posting the next.
+        auto open = std::find(routes_queued_.begin() + routes_served_, routes_queued_.end(), layer);
+        size_t keep = open == routes_queued_.end() ? kMaxQueuedRoutes - 1 : routes_queued_.end() - open - 1;
+        if (!serve_routes(std::min(keep, kMaxQueuedRoutes - 1), true, err) || !upload_slots(err))
+            return false;
+    }
+    if (!cuda_event_record(ready_, stream_, err) || !cuda_stream_wait_event(s, ready_, err) ||
+        !ops::router_gemv_topk_m5(b.gate, b.bias, x, router_, routes_, route_w_, 1, m.num_experts, k, cfg_.dim, space,
+                                  m.routed_scale, s, err) ||
+        !linear(b.down, x, latent_, 1, err, s) ||
+        !ops::moe_resolve_slots_m5(routes_, dev_slots_ + cfg_.expert_slot_id(layer, 0), slot_table_,
+                                   mail_dev_ + ops::kRouteMailboxWords * (1 + layer), mail_dev_, stage_,
+                                   m.num_experts, k, s, err))
+        return false;
+    if (!capturing_)
+        routes_queued_.push_back(layer);
+    if (!gpu::mxfp4_experts_topk_decode(slot_table_, route_w_, latent_, experts_, gpu_, k, layout_,
+                                        cfg_.squared_relu_tanh_clamp_scale, s, err, gpu::MxFp4Path::PortableW4A16,
+                                        true) ||
+        !cuda_event_record(done_, s, err))
+        return false;
+    return !serial_ || (serve_routes(0, true, err) && cuda_event_sync(done_, err));
+}
+
+// Replay posted routes in launch order until at most `keep` remain. Without `block`, stop at the first layer
+// the GPU has not reached yet.
+bool Mistral5Engine::serve_routes(size_t keep, bool block, std::string& err) {
+    using Clock = std::chrono::steady_clock;
+    const uint32_t k = cfg_.moe.top_k;
+    while (routes_queued_.size() - routes_served_ > keep) {
+        const uint32_t layer = routes_queued_[routes_served_];
+        auto* mail = mail_ + ops::kRouteMailboxWords * (1 + layer);
+        std::atomic_ref<uint32_t> posted(*mail);
+        if (!posted.load(std::memory_order_acquire)) {
+            if (!block)
+                return true;
+            auto start = Clock::now();
+            for (uint32_t spins = 1; !posted.load(std::memory_order_acquire); ++spins) {
+                _mm_pause();
+                // A dead GPU never posts. Do not hang on it.
+                if (!(spins & 0xfffff) && Clock::now() - start > std::chrono::seconds(10)) {
+                    err = "timed out waiting for a routed expert layer";
+                    return false;
+                }
+            }
+        }
+        posted.store(0, std::memory_order_relaxed);
+        ++routes_served_;
+        const uint32_t base = cfg_.expert_slot_id(layer, 0);
+        uint32_t miss = 0;
+        for (uint32_t j = 0; j < k; ++j) {
+            if (mail[1 + j] >= cfg_.moe.num_experts) {
+                err = "invalid router index";
+                return false;
+            }
+            const uint32_t id = base + mail[1 + j];
+            if (!slots_[id])
+                cold_[miss++] = id;
+            else if (lru_)
+                lru_touch(id);
+        }
+        stats_.expert_cache_hits += k - miss;
+        stats_.expert_cache_misses += miss;
+        stats_.decode_expert_hits += k - miss;
+        stats_.decode_expert_misses += miss;
+        if (!miss)
+            continue;
+        swaps_.clear();
+        for (uint32_t j = 0; j < miss; ++j)
+            plan_swap(cold_[j]);
+        // The kernel leaves its wait once every entry is set, so victims must be cleared before that.
+        const uint8_t* none = nullptr;
+        if (!run_swaps(0, miss, copy_stream_, err))
+            return false;
+        for (uint32_t j = 0; j < miss; ++j)
+            if (!cuda_copy_h2d_async(dev_slots_ + victims_[j], &none, sizeof(none), copy_stream_, err))
+                return false;
+        for (uint32_t j = 0; j < miss; ++j)
+            if (!cuda_copy_h2d_async(dev_slots_ + cold_[j], &slots_[cold_[j]], sizeof(none), copy_stream_, err))
+                return false;
+    }
+    if (routes_served_ == routes_queued_.size()) {
+        routes_queued_.clear();
+        routes_served_ = 0;
+    }
+    return true;
+}
+
+// Wait for the token's results and reject them if a kernel gave up waiting for an expert.
+bool Mistral5Engine::finish_sync(std::string& err) {
+    if (!cuda_stream_sync(stream_, err))
+        return false;
+    if (!gpu_route_ || !std::atomic_ref<uint32_t>(mail_[1]).load(std::memory_order_acquire))
+        return true;
+    abort_routes();
+    logits_valid_ = false;
+    err = "GPU timed out waiting for a routed expert";
+    return false;
+}
+
+// Release kernels still waiting for an expert after a failure, so that stream syncs cannot hang.
+void Mistral5Engine::abort_routes() {
+    if (!gpu_route_)
+        return;
+    std::atomic_ref<uint32_t>(*mail_).store(1, std::memory_order_release);
+    std::string ignored;
+    for (auto s : {moe_aux_stream_, stream_, copy_stream_})
+        cuda_stream_sync(s, ignored);
+    std::fill_n(mail_, size_t(ops::kRouteMailboxWords) * (cfg_.num_moe_layers + 1 + unsigned(plan_.mtp_enabled)), 0u);
+    routes_queued_.clear();
+    routes_served_ = 0;
+    slots_dirty_ = true;
+}
+
 bool Mistral5Engine::decode_experts(uint32_t base, std::string& err) {
     uint32_t hits = 0, miss = 0;
     for (uint32_t j = 0; j < cfg_.moe.top_k; j++) {
@@ -238,27 +398,6 @@ bool Mistral5Engine::decode_experts(uint32_t base, std::string& err) {
                                               cfg_.squared_relu_tanh_clamp_scale, s, err, gpu::MxFp4Path::PortableW4A16,
                                               clear);
     };
-    if (lru_) {
-        // One launch in router order keeps the FP32 expert sum independent of what is cached. The router
-        // left its weights in route_w_.
-        const uint32_t k = cfg_.moe.top_k;
-        for (uint32_t j = 0; j < k; ++j)
-            if (slots_[base + ids_[j]])
-                lru_touch(base + ids_[j]);
-        swaps_.clear();
-        for (uint32_t j = 0; j < miss; ++j)
-            plan_swap(cold_[j]);
-        if (miss && (!run_swaps(0, miss, copy_stream_, err) || !cuda_event_record(ready_, copy_stream_, err) ||
-                     !cuda_stream_wait_event(s, ready_, err)))
-            return false;
-        for (uint32_t j = 0; j < k; ++j)
-            table_[j] = slots_[base + ids_[j]];
-        return cuda_copy_h2d_async(slot_table_, table_.data(), k * sizeof(uint8_t*), s, err) &&
-               gpu::mxfp4_experts_topk_decode(slot_table_, route_w_, latent_, experts_, gpu_, k, layout_,
-                                              cfg_.squared_relu_tanh_clamp_scale, s, err,
-                                              gpu::MxFp4Path::PortableW4A16, true) &&
-               cuda_event_record(done_, s, err) && (!serial_ || cuda_event_sync(done_, err));
-    }
     if (hits && !launch(hits, weights_.data(), true))
         return false;
     if (miss) {
@@ -295,7 +434,7 @@ bool Mistral5Engine::finish_moe(const Block& b, uint32_t n, std::string& err) {
     if (n == 1 && !cuda_stream_wait_event(stream_, done_, err))
         return false;
     // The epilogue consumes BF16 weights. Expand only this layer's packed up projection.
-    auto up = b.up.bf;
+    auto up = b.up.bf ? b.up.bf : b.up_exact;
     if (!up) {
         if (b.up.mx.data) {
             if (!blas_.dequant_mxfp8_to_bf16(b.up.mx, ws_w_, stream_, err))
@@ -306,6 +445,98 @@ bool Mistral5Engine::finish_moe(const Block& b, uint32_t n, std::string& err) {
     }
     return ops::moe_latent_epilogue_m5(gpu_, cpu, nullptr, b.latent_norm, up, delta_, normalized_, x_, n,
                                        layout_.latent_dim, cfg_.dim, cfg_.norm_eps, stream_, err);
+}
+
+bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
+    auto d = cfg_.dim;
+    auto read = [&](const Connection& c) {
+        return wide_res_read_rmsnorm(h_, c.read, c.norm, nullptr, x_, d, n, cfg_.norm_eps, stream_, err);
+    };
+    auto write = [&](const Connection& c, float* delta) {
+        return wide_res_write(h_, delta, nullptr, false, c.write, c.retention, d, n,
+                              cfg_.wide_residual.retention_max_forget, stream_, err);
+    };
+    auto& b = blocks_[j];
+    auto& desc = cfg_.blocks[j];
+    bool moe = desc.ffn == FfnKind::Moe;
+    verify_layer_ = desc.gdp_index;
+    if (moe && (!wide_res_read_rmsnorm(h_, b.shortcut, b.pre_norm, nullptr, verifying_ ? shortcut_rows_ : route_x_, d, n,
+                                       cfg_.norm_eps, stream_, err) ||
+                (!verifying_ && !route(b, route_x_, desc.moe_index, n, err))))
+        return false;
+    if (!read(b.mix) || !(b.state ? mix_gdp(b, n, err) : mix_dsa(b, n, current_pos(), err)) ||
+        !write(b.mix, delta_))
+        return false;
+    if (desc.ffn == FfnKind::None)
+        return true;
+    if (!read(b.ffn) || !shared_ffn(b, n, err))
+        return false;
+    if (moe && verifying_) {
+        // Preserve decode's hot/cold split and accumulation order for each row.
+        if (!cuda_copy_d2d_async(shared_rows_, delta_, 4ull * n * d, stream_, err))
+            return false;
+        for (uint32_t row = 0; row < n; ++row) {
+            if (!cuda_copy_d2d_async(route_x_, shortcut_rows_ + row * d, 4ull * d, stream_, err) ||
+                !route(b, route_x_, desc.moe_index, 1, err) ||
+                !cuda_copy_d2d_async(delta_, shared_rows_ + row * d, 4ull * d, stream_, err) ||
+                !finish_moe(b, 1, err) ||
+                !cuda_copy_d2d_async(shortcut_rows_ + row * d, x_, 4ull * d, stream_, err))
+                return false;
+        }
+        if (!write(b.ffn, shortcut_rows_))
+            return false;
+    } else if ((moe && !finish_moe(b, n, err)) || !write(b.ffn, moe ? x_ : delta_))
+        return false;
+    return true;
+}
+
+// Replay blocks [begin, end) of a single-token step, capturing them on first use.
+bool Mistral5Engine::run_graph(size_t begin, size_t end, std::string& err) {
+    auto& exec = graphs_[begin];
+    auto eager = [&] {
+        for (size_t j = begin; j < end; ++j)
+            if (!run_block(j, 1, err))
+                return false;
+        return true;
+    };
+    if (!exec) {
+        // Instantiation can need an idle device, so no kernel may still be waiting for the host.
+        if (!serve_routes(0, true, err))
+            return false;
+        capturing_ = true;
+        bool ok = cuda_stream_begin_capture(stream_, err);
+        if (ok) {
+            ok = eager();
+            std::string end_err;
+            if (!cuda_stream_end_capture_instantiate(stream_, exec, end_err) && ok) {
+                err = end_err;
+                ok = false;
+            }
+        }
+        capturing_ = false;
+        if (!ok) {
+            // Nothing ran during capture, so the same blocks can still run eagerly.
+            cuda_graph_exec_destroy(exec);
+            exec = nullptr;
+            graph_ = false;
+            std::fprintf(stderr, "[m5] decode graph capture failed, using eager decode: %s\n", err.c_str());
+            if (!cuda_stream_recover_capture(stream_, err) || !cuda_stream_recover_capture(moe_aux_stream_, err))
+                return false;
+            err.clear();
+            return eager();
+        }
+    }
+    size_t layers = 0;
+    for (size_t j = begin; j < end; ++j)
+        layers += cfg_.blocks[j].ffn == FfnKind::Moe;
+    if (!serve_routes(kMaxQueuedRoutes - std::min(kMaxQueuedRoutes, layers), true, err) || !upload_slots(err) ||
+        !cuda_graph_launch(exec, stream_, err))
+        return false;
+    ++graph_replays_;
+    for (size_t j = begin; j < end; ++j)
+        if (cfg_.blocks[j].ffn == FfnKind::Moe)
+            routes_queued_.push_back(cfg_.blocks[j].moe_index);
+    return true;
 }
 
 bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::string& err) {
@@ -323,59 +554,34 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
         std::copy_n(embedding_.data() + size_t(tokens[j]) * d, d, input_.data() + size_t(j) * d);
     }
     logits_valid_ = false;
+    RouteGuard guard{[this] { abort_routes(); }};
     if (!cuda_copy_h2d_async(emb_, input_.data(), 2ull * n * d, stream_, err) ||
         !wide_res_init(emb_, h_, d, n, stream_, err))
         return false;
-    auto read = [&](const Connection& c) {
-        return wide_res_read_rmsnorm(h_, c.read, c.norm, nullptr, x_, d, n, cfg_.norm_eps, stream_, err);
-    };
-    auto write = [&](const Connection& c, float* delta) {
-        return wide_res_write(h_, delta, nullptr, false, c.write, c.retention, d, n,
-                              cfg_.wide_residual.retention_max_forget, stream_, err);
-    };
-    for (uint32_t j = 0; j < blocks_.size(); j++) {
-        auto& b = blocks_[j];
-        auto& desc = cfg_.blocks[j];
-        bool moe = desc.ffn == FfnKind::Moe;
-        verify_layer_ = desc.gdp_index;
-        if (moe && (!wide_res_read_rmsnorm(h_, b.shortcut, b.pre_norm, nullptr, verifying_ ? shortcut_rows_ : x_, d, n,
-                                           cfg_.norm_eps, stream_, err) ||
-                    (!verifying_ && !route(b, desc.moe_index, n, err))))
+    for (size_t j = 0; j < blocks_.size();) {
+        size_t end = j;
+        if (graph_ && n == 1 && !verifying_)
+            while (end < blocks_.size() && blocks_[end].state)
+                ++end;
+        if (end > j ? !run_graph(j, end, err) : !run_block(j, n, err))
             return false;
-        if (!read(b.mix) || !(b.state ? mix_gdp(b, n, err) : mix_dsa(b, n, current_pos(), err)) ||
-            !write(b.mix, delta_))
-            return false;
-        if (desc.ffn == FfnKind::None)
-            continue;
-        if (!read(b.ffn) || !shared_ffn(b, n, err))
-            return false;
-        if (moe && verifying_) {
-            // Preserve decode's hot/cold split and accumulation order for each row.
-            if (!cuda_copy_d2d_async(shared_rows_, delta_, 4ull * n * d, stream_, err))
-                return false;
-            for (uint32_t row = 0; row < n; ++row) {
-                if (!cuda_copy_d2d_async(x_, shortcut_rows_ + row * d, 4ull * d, stream_, err) ||
-                    !route(b, desc.moe_index, 1, err) ||
-                    !cuda_copy_d2d_async(delta_, shared_rows_ + row * d, 4ull * d, stream_, err) ||
-                    !finish_moe(b, 1, err) ||
-                    !cuda_copy_d2d_async(shortcut_rows_ + row * d, x_, 4ull * d, stream_, err))
-                    return false;
-            }
-            if (!write(b.ffn, shortcut_rows_))
-                return false;
-        } else if ((moe && !finish_moe(b, n, err)) || !write(b.ffn, moe ? x_ : delta_))
+        j = std::max(end, j + 1);
+        // Answer misses early while the GPU is still working on submitted layers.
+        if (!serve_routes(0, false, err))
             return false;
     }
     if (has_drafter()) {
         if (!wide_res_read_rmsnorm(h_, readout_, final_norm_, nullptr, trunk_, d, n, cfg_.norm_eps, stream_, err))
             return false;
         if (verifying_)
-            return linear(head_, trunk_, device_logits_, n, err);
+            return guard.finish(serve_routes(0, true, err) && linear(head_, trunk_, device_logits_, n, err));
         if (!catchup(tokens, err) || (logits && !linear(head_, last_hidden_, device_logits_, 1, err)))
             return false;
     } else if (logits && (!wide_res_read_rmsnorm(h_ + 3ull * (n - 1) * d, readout_, final_norm_, nullptr, x_, d, 1,
                                                  cfg_.norm_eps, stream_, err) ||
                           !linear(head_, x_, device_logits_, 1, err)))
+        return false;
+    if (!guard.finish(serve_routes(0, true, err)))
         return false;
     history_.insert(history_.end(), tokens.begin(), tokens.end());
     stats_.tokens_processed += n;
@@ -391,7 +597,7 @@ bool Mistral5Engine::copy_logits_to_host(std::vector<float>& row, std::string& e
     }
     row.resize(cfg_.vocab_size);
     return cuda_copy_d2h_async(row.data(), device_logits_, row.size() * sizeof(float), stream_, err) &&
-           cuda_stream_sync(stream_, err);
+           finish_sync(err);
 }
 
 bool Mistral5Engine::forward_token_and_sample(int32_t id, const SamplingParams& p, const std::vector<int32_t>& recent,
@@ -403,7 +609,7 @@ bool Mistral5Engine::forward_token_and_sample(int32_t id, const SamplingParams& 
                wide_res_read_rmsnorm(h_, readout_, final_norm_, nullptr, x_, cfg_.dim, 1, cfg_.norm_eps, stream_,
                                      err) &&
                gpu::gemv_q6_lmhead_screened_argmax_batch(head_.q6, x_, 1, screen_, routes_, stream_, err) &&
-               cuda_copy_d2h_async(&result, routes_, 4, stream_, err) && cuda_stream_sync(stream_, err);
+               cuda_copy_d2h_async(&result, routes_, 4, stream_, err) && finish_sync(err);
     }
     return forward_token(id, true, err) && sample_next(p, recent, result, err, grammar, tc);
 }
@@ -488,6 +694,7 @@ bool Mistral5Engine::shared_ffn(const Block& b, uint32_t n, std::string& err) {
 
 bool Mistral5Engine::mtp_step(int32_t token, uint32_t pos, const float* previous, MtpStepMode mode, std::string& err) {
     auto d = cfg_.dim;
+    RouteGuard guard{[this] { abort_routes(); }};
     auto rms = [&](const float* in, const float* gamma, float* dst) {
         return ops::moe_latent_sum_rmsnorm_m5(in, nullptr, gamma, nullptr, dst, 1, d, cfg_.norm_eps, stream_, err);
     };
@@ -506,15 +713,16 @@ bool Mistral5Engine::mtp_step(int32_t token, uint32_t pos, const float* previous
         !rms(residual_, mtp_.mix.norm, x_))
         return false;
     if (mode == MtpStepMode::KeysOnly)
-        return mix_dsa(mtp_, 1, pos, err, true);
+        return guard.finish(mix_dsa(mtp_, 1, pos, err, true));
     bool shortcut = cfg_.mtp.shortcut_moe;
-    if (shortcut && (!rms(residual_, mtp_.pre_norm, x_) || !route(mtp_, cfg_.num_moe_layers, 1, err) ||
+    if (shortcut && (!rms(residual_, mtp_.pre_norm, route_x_) || !route(mtp_, route_x_, cfg_.num_moe_layers, 1, err) ||
                      !rms(residual_, mtp_.mix.norm, x_)))
         return false;
-    return mix_dsa(mtp_, 1, pos, err) && add(delta_) && rms(residual_, mtp_.ffn.norm, x_) &&
-           (shortcut || route(mtp_, cfg_.num_moe_layers, 1, err)) && shared_ffn(mtp_, 1, err) &&
-           finish_moe(mtp_, 1, err) && add(x_) && rms(residual_, mtp_norm_, draft_hidden_) &&
-           linear(head_, draft_hidden_, device_logits_, 1, err);
+    return guard.finish(
+        mix_dsa(mtp_, 1, pos, err) && add(delta_) && rms(residual_, mtp_.ffn.norm, x_) &&
+        (shortcut || route(mtp_, x_, cfg_.num_moe_layers, 1, err)) && shared_ffn(mtp_, 1, err) &&
+        finish_moe(mtp_, 1, err) && add(x_) && rms(residual_, mtp_norm_, draft_hidden_) &&
+        linear(head_, draft_hidden_, device_logits_, 1, err) && serve_routes(0, true, err));
 }
 
 // Row i pairs trunk hidden i with token i+1. Both caches use absolute positions:
@@ -543,7 +751,7 @@ bool Mistral5Engine::verify(std::span<const int32_t> window, const SamplingParam
         int32_t token;
         if (!cuda_copy_d2h_async(logits_.data(), device_logits_ + j * cfg_.vocab_size, 4ull * cfg_.vocab_size, stream_,
                                  err) ||
-            !cuda_stream_sync(stream_, err) || !sample_row(p, recent_, p.seed + history_.size() + j + 1, token, err))
+            !finish_sync(err) || !sample_row(p, recent_, p.seed + history_.size() + j + 1, token, err))
             return false;
         out.push_back(token);
         if (j + 1 == window.size() || token != window[j + 1])
@@ -607,7 +815,7 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
         if (!mtp_step(window[n], history_.size() - 1 + n, n ? draft_hidden_ : last_hidden_, MtpStepMode::FullDraft,
                       err) ||
             !cuda_copy_d2h_async(logits_.data(), device_logits_, 4ull * cfg_.vocab_size, stream_, err) ||
-            !cuda_stream_sync(stream_, err))
+            !finish_sync(err))
             return false;
         auto best = std::max_element(logits_.begin(), logits_.end());
         double mass = 0;

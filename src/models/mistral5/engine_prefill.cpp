@@ -17,6 +17,7 @@ bool Mistral5Engine::grouped_experts(uint32_t base, uint32_t n, std::string& err
     // Admission needs room for every expert this layer uses at once, so that no victim is among them.
     const bool admit = lru_ && active_expert_slots() >= used;
     swaps_.clear();
+    slots_dirty_ = true;
     if (lru_)
         for (uint32_t j = 0; j < used; j++)
             if (slots_[base + ids_[j]])

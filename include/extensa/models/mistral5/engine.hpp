@@ -39,6 +39,7 @@ class Mistral5Engine {
     int32_t current_pos() const { return static_cast<int32_t>(history_.size()); }
     uint32_t active_expert_slots() const { return plan_.expert_cache_slots; }
     bool has_drafter() const { return plan_.mtp_enabled && !gated_; }
+    uint64_t graph_replays() const { return graph_replays_; }
     const server::ServeEngineStats& stats() const { return stats_; }
     RadixCacheStats radix_cache_stats() const { return {}; }
     uint32_t kv_page_tokens() const { return kKvPageTokens; }
@@ -73,7 +74,7 @@ class Mistral5Engine {
         Matrix qkv_gate, decay_beta, wo, wq, wk, wv, iq, ik, w1, w2, down, up;
         float *conv{}, *onorm{}, *alog{}, *dt{}, *state{}, *ring{};
         float *qgamma{}, *qbias{}, *kgamma{}, *kbias{};
-        uint16_t *idx_weights{}, *gate{}, *latent_norm{};
+        uint16_t *idx_weights{}, *gate{}, *latent_norm{}, *up_exact{};
         float *bias{}, *shortcut{}, *pre_norm{};
         kernels::DsaKvView kv;
         kernels::DsaIdxKvView index;
@@ -81,7 +82,7 @@ class Mistral5Engine {
     bool load_weights(const SafeTensorsArchive&, const WeightMap&, Mistral5LoraAdapter&, std::string&);
     bool init_store(const SafeTensorsArchive&, const std::string&, const EngineOptions&, std::string&);
     uint64_t workspace(uint8_t*);
-    bool linear(const Matrix&, const float*, float*, uint32_t, std::string&);
+    bool linear(const Matrix&, const float*, float*, uint32_t, std::string&, void* stream = nullptr);
     bool run(std::span<const int32_t>, bool, std::string&);
     bool mix_gdp(const Block&, uint32_t, std::string&);
     bool mix_dsa(const Block&, uint32_t, uint32_t, std::string&, bool keys_only = false);
@@ -92,8 +93,15 @@ class Mistral5Engine {
     bool sample_row(const SamplingParams&, std::span<const int32_t>, uint64_t, int32_t&, std::string&,
                     const server::JsonGrammarRunner* = nullptr, server::ToolChoiceRunner* = nullptr);
     bool shared_ffn(const Block&, uint32_t, std::string&);
-    bool route(const Block&, uint32_t, uint32_t, std::string&);
+    bool route(const Block&, const float*, uint32_t, uint32_t, std::string&);
+    bool run_block(size_t, uint32_t, std::string&);
+    bool run_graph(size_t, size_t, std::string&);
     bool decode_experts(uint32_t, std::string&);
+    bool queue_experts(const Block&, const float*, uint32_t, std::string&);
+    bool serve_routes(size_t, bool, std::string&);
+    void abort_routes();
+    bool upload_slots(std::string&);
+    bool finish_sync(std::string&);
     bool grouped_experts(uint32_t, uint32_t, std::string&);
     bool stage_slots(uint32_t, void*, std::string&);
     std::vector<uint32_t> initial_hot_set(uint32_t num_slots, uint32_t layers, const std::string& profile) const;
@@ -135,17 +143,31 @@ class Mistral5Engine {
         uint8_t* writeback{};       // spare host slot receiving the victim
     };
     bool lru_{};
+    // GPU-resolved decode routing. Each layer's resolve kernel posts its expert IDs to a mapped mailbox and
+    // continues on its own when all are resident. The host replays the mailboxes in layer order, so the LRU sees
+    // the same sequence as a per-layer sync would, and touches the GPU only for misses.
+    // A missing expert stalls the GPU in that layer, so no later layer can be reading the victim.
+    static constexpr size_t kMaxQueuedRoutes = 12; // keeps queued launches far below the driver's queue depth
+    bool gpu_route_{}, slots_dirty_{true}, capturing_{};
+    const uint8_t** dev_slots_{};
+    uint32_t *mail_{}, *mail_dev_{};       // block 0 = abort and timeout flags, block 1 + layer = mailbox
+    std::vector<uint32_t> routes_queued_;  // MoE layers in launch order
+    size_t routes_served_{};
+    // CUDA graphs of consecutive GDP blocks, indexed by first block. DSA kernels take the position by value.
+    bool graph_{};
+    uint64_t graph_replays_{};
+    std::vector<void*> graphs_;
     std::string warm_profile_out_;
     uint32_t spare_cursor_{};
     std::vector<uint8_t*> spare_vram_;
-    std::vector<uint32_t> spare_host_, lru_next_, lru_prev_;
+    std::vector<uint32_t> spare_host_, victims_, lru_next_, lru_prev_;
     std::vector<Swap> swaps_;
     uint8_t *io_base_{}, *stage_{};
     Matrix head_, mtp_linear_;
     Block mtp_;
     Mistral5MtpDrafter drafter_;
     void* residual_blas_{};
-    bool verifying_{}, gated_{}, automatic_{};
+    bool verifying_{}, gated_{}, automatic_{}, expand_up_{};
     uint32_t verify_layer_{}, timed_rounds_{};
     MtpSpecCost cost_;
     double emitted_{};
@@ -155,7 +177,7 @@ class Mistral5Engine {
     float *readout_{}, *final_norm_{};
     uint16_t *h_{}, *emb_{}, *ws_w_{}, *ws_x_{};
     uint64_t ws_elements_{};
-    float *x_{}, *delta_{}, *hidden_{}, *q_{}, *k_{}, *v_{}, *out_{}, *conv_{}, *ab_{};
+    float *x_{}, *route_x_{}, *delta_{}, *hidden_{}, *q_{}, *k_{}, *v_{}, *out_{}, *conv_{}, *ab_{};
     float *iq_{}, *ik_{}, *norm_{}, *raw_{}, *scaled_{}, *scores_{}, *device_logits_{};
     uint8_t* fp8_{};
     int32_t *selected_{}, *routes_{};

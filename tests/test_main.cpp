@@ -1621,6 +1621,8 @@ static void test_cli_flag_parsing(const char* argv0) {
 #endif
 
 int main(int argc, char** argv) {
+    // Mistral 5 decode needs every kernel loaded before it runs, and CUDA reads this only once.
+    extensa::compat::set_env("CUDA_MODULE_LOADING", "EAGER");
     bool cpu_only = false;
     bool real_compact_only = false;
     for (int i = 1; i < argc; ++i) {
