@@ -365,6 +365,12 @@ bool Mistral5Engine::sample_row(const SamplingParams& p, std::span<const int32_t
         result = *std::min_element(first, first + count, cmp);
         return true;
     }
+    if (min_p_ > 0.0f) {
+        const float peak_raw = logits_[*std::min_element(first, first + count, cmp)];
+        const float floor_logit = peak_raw + p.temperature * std::log(min_p_) - 1e-3f;
+        count = static_cast<size_t>(
+            std::partition(first, first + count, [&](int id) { return logits_[id] >= floor_logit; }) - first);
+    }
     auto k = p.top_k > 0 ? std::min<size_t>(count, p.top_k) : count;
     std::partial_sort(first, first + k, first + count, cmp);
     float peak = logits_[order_[0]];
