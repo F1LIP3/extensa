@@ -54,6 +54,7 @@ Conventions:
 | `EXTENSA_MOE_STREAM8` | on for `sm_89`+ | Boolean. Streams decode MoE experts in groups of eight. | `src/ops/gemv_moe_nvfp4_decode.cu` |
 | `EXTENSA_LMHEAD_TOPK_PIPE` | on | Boolean. Pipelined `lm_head` top-k. | `src/ops/gemv_q6_lmhead.cu` |
 | `EXTENSA_LMHEAD_SCREEN_TOPK` | on | Boolean. Bit-plane `p0`-screened exact `lm_head` top-k (`gemv_q6_lmhead_screened_topk_batch`); `=0` falls back to unscreened `gemv_q6_lmhead_topk_batch`. | `src/ops/gemv_q6_lmhead.cu` |
+| `EXTENSA_Q6_DP4A` | off | Boolean. Opt-in `q8_1` per-32 symmetric INT8 activation quantization (inline in SMEM, zero extra launch) + `__dp4a` Q6_32 dense GEMV in `gemv_q6` (B=1) and `gemv_q6_batch_exact` (B=2..32+). Off by default keeps the untouched FP32 SIMT `gemv_q6_warp_kernel` path. | `src/ops/gemv_q6.cu` |
 | `EXTENSA_CPU_THREADS` | physical-core count from topology discovery | Worker threads for CPU-side MoE experts. `qwen4_moe`: at least 1, clamped to the hardware thread count. Setting it also turns off the hybrid thread-count auto-probe. | `src/models/qwen4_moe/engine_init.cpp` |
 | `EXTENSA_CPU_SPIN_MODE` | `auto` | How CPU workers wait: `auto`, `hybrid`, `short`, `tpause` (also `umwait`, `waitpkg`) or `legacy`. Unknown values mean `auto`. | `src/ops/cpu_nvfp4.cpp`, `src/ops/cpu_nvfp4_kernels.cpp` |
 | `EXTENSA_PCORE_SPIN_US` | 35 | Microseconds a P-core busy-spins before a low-power wait. CPU pool: 0–20000; decode device join: clamped to 0–500. | `src/ops/cpu_nvfp4_kernels.cpp`, `src/models/qwen4_moe/engine_decode.cpp` |

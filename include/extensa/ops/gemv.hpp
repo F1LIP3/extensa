@@ -68,12 +68,20 @@ bool gemv_q6_batch(const Q6Matrix& w,
 // Bit-exact FP32 batched Q6_32 GEMV for verify windows (batch >= 1; B=1 routes untouched to gemv_q6):
 // Reads Q6 weights once per <=8-row tile (and L2-interleaved single launch for B=9..32+),
 // preserving bit-identical FP32 dot4 parenthesization and warp reduction to gemv_q6_warp_kernel.
+// When EXTENSA_Q6_DP4A=1, both gemv_q6 and gemv_q6_batch_exact use the bit-matched q8_1 __dp4a path.
 bool gemv_q6_batch_exact(const Q6Matrix& w,
                          const float* x_dev,
                          float* y_dev,
                          uint32_t batch,
                          void* stream,
                          std::string& err);
+
+// Opt-in q8_1 INT8-activation __dp4a Q6_32 dense GEMV (EXTENSA_Q6_DP4A=0|1, default 0):
+// Quantizes FP32 activations on the fly in SMEM (per-32 symmetric INT8 + FP32 scale) and
+// runs 4x __dp4a per 16 Q6 weights in gemv_q6 (B=1) and gemv_q6_batch_exact (B=2..32+).
+bool q6_dp4a_enabled();
+void q6_dp4a_set_override(int mode);
+int q6_dp4a_get_override();
 
 // Fused multi-projection GDN input decode GEMV (1 launch instead of 3 -> -60 launches/round!):
 //   y_qkv = w_qkv @ x,  y_z = w_z @ x,  y_a = w_in_a_bf16 @ x,  y_b = w_in_b_bf16 @ x

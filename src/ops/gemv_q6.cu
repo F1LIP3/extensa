@@ -4,7 +4,8 @@
 //   gemv_q6_gather_batch, hc_read_fused_q6_fp8_batch (B=1 hc.up mix kernel),
 //   hc_read_fused_q6_fp8_batch_with_residual (F1 fused residual+RMSNorm prologue),
 //   gemv_q6_gdn_out_norm_gate_b1 (F3 fused GDN-out norm+gate+Q6 GEMV), gemv_q6_ple_key_val_fused (F6-PLE1),
-//   q6_fuse_inputs_{enabled,set_override}, pdl_v2_{enabled,set_override}, pdl_early_trigger_enabled (P1).
+//   q6_fuse_inputs_{enabled,set_override}, pdl_v2_{enabled,set_override}, pdl_early_trigger_enabled (P1),
+//   q6_dp4a_{enabled,set_override,get_override} (EXTENSA_Q6_DP4A=0|1 q8_1 INT8-activation __dp4a path).
 // Targets: sm_75+ FP16/FP8-TC decode & batch<=8 (PDL v2 on sm_120a; sm_61 falls back to gemv_sm61.cu).
 
 #include "gemv_q6_internal.cuh"
@@ -362,6 +363,323 @@ gemv_q6_warp_batch_exact_tiled_kernel(const uint8_t* __restrict__ blocks,
             if (lane == 0u) y[static_cast<size_t>(b0 + static_cast<uint32_t>(b)) * rows + row] = sum * rsc;
         }
     }
+}
+
+// =============================================================================
+// q8_1 INT8-Activation __dp4a Q6Block1024 Dense GEMV (B=1, B=2..8, B=9..32+)
+// =============================================================================
+// Opt-in via EXTENSA_Q6_DP4A=1 (default off until GPU-gated). Quantizes FP32 x on the fly
+// into per-32 symmetric INT8 + FP32 scale in SMEM (0 extra kernel launches, 0 global scratch,
+// 0 SMEM bank conflicts, CUDA-graph safe, PDL-v2 blk=0 weight preload), then executes 4x __dp4a
+// per 16 weights (8x __dp4a per 32-weight group vs 32 I2F + 32 FFMA). B=1, B=2..8, and B>=9
+// share bit-identical quantization, dp4a order, FMA order, and warp reduction for exact verify parity.
+
+__global__ void __launch_bounds__(128)
+gemv_q6_warp_dp4a_kernel(const uint8_t* __restrict__ blocks,
+                         const float* __restrict__ r_scales,
+                         const float* __restrict__ x,
+                         float* __restrict__ y,
+                         uint32_t rows,
+                         uint32_t cols,
+                         uint32_t tile_blks) {
+    const uint32_t lane = threadIdx.x;
+    const uint32_t warp = threadIdx.y;
+    const uint32_t row = blockIdx.x * 4u + warp;
+    const bool row_ok = (row < rows);
+    const uint32_t nblk = cols >> 10;
+    const auto* row_blks = row_ok
+        ? reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(row) * nblk * 800ull)
+        : nullptr;
+
+    const uint32_t p = lane >> 2;
+    const uint32_t c = lane & 3u;
+
+    // Preload blk=0 constant weights before pdl_wait() to hide GDDR7 cold latency.
+    uint2 cur_hi = make_uint2(0u, 0u);
+    uint32_t cur_gs = 0u;
+    uint2 cur_lo0 = make_uint2(0u, 0u);
+    uint2 cur_lo1 = make_uint2(0u, 0u);
+    if (row_ok) {
+        cur_hi = row_blks[0].hi_pair[lane];
+        cur_gs = reinterpret_cast<const uint32_t*>(row_blks[0].gs)[p];
+        cur_lo0 = row_blks[0].lo[p * 8u + c];
+        cur_lo1 = row_blks[0].lo[p * 8u + 4u + c];
+    }
+
+    ::extensa::pdl_wait();
+    const float* x_coh = pdl_coherent(x);
+
+    extern __shared__ __align__(16) uint8_t s_q8_raw[];
+    auto* s_x = reinterpret_cast<q6_internal::Q6XBlkQ8Smem*>(s_q8_raw);
+
+    float acc = 0.0f;
+    for (uint32_t blk0 = 0u; blk0 < nblk; blk0 += tile_blks) {
+        const uint32_t t_end = min(tile_blks, nblk - blk0);
+        for (uint32_t ti = 0u; ti < t_end; ++ti) {
+            q6_internal::quantize_x_blk_q8_1(x_coh + static_cast<size_t>(blk0 + ti) * 1024u, s_x[ti], warp, lane);
+        }
+        __syncthreads();
+
+        if (row_ok) {
+            for (uint32_t ti = 0u; ti < t_end; ++ti) {
+                const uint32_t blk = blk0 + ti;
+                uint2 nxt_hi = cur_hi;
+                uint32_t nxt_gs = cur_gs;
+                uint2 nxt_lo0 = cur_lo0;
+                uint2 nxt_lo1 = cur_lo1;
+                if (blk + 1u < nblk) {
+                    const Q6Block1024Pod* bp_nxt = row_blks + blk + 1u;
+                    nxt_hi = bp_nxt->hi_pair[lane];
+                    nxt_gs = reinterpret_cast<const uint32_t*>(bp_nxt->gs)[p];
+                    nxt_lo0 = bp_nxt->lo[p * 8u + c];
+                    nxt_lo1 = bp_nxt->lo[p * 8u + 4u + c];
+                }
+
+                const float gs0 = ue4m3_to_f32(static_cast<uint8_t>((cur_gs >> ((c >> 1) * 8u)) & 0xFFu));
+                const float gs1 = ue4m3_to_f32(static_cast<uint8_t>((cur_gs >> ((2u + (c >> 1)) * 8u)) & 0xFFu));
+
+                int w02x, w13x, w02y, w13y;
+                q6_internal::q6_unpack_u6x16_to_dp4a(cur_lo0, cur_hi.x, w02x, w13x, w02y, w13y);
+                acc = q6_internal::q6_dp4a_chunk16_accum(
+                    w02x, w13x, w02y, w13y, s_x[ti].q8[lane], s_x[ti].meta[lane], gs0, acc);
+
+                q6_internal::q6_unpack_u6x16_to_dp4a(cur_lo1, cur_hi.y, w02x, w13x, w02y, w13y);
+                acc = q6_internal::q6_dp4a_chunk16_accum(
+                    w02x, w13x, w02y, w13y, s_x[ti].q8[32u + lane], s_x[ti].meta[32u + lane], gs1, acc);
+
+                cur_hi = nxt_hi;
+                cur_gs = nxt_gs;
+                cur_lo0 = nxt_lo0;
+                cur_lo1 = nxt_lo1;
+            }
+        }
+        if (blk0 + tile_blks < nblk) {
+            __syncthreads();
+        }
+    }
+
+    if (row_ok) {
+        acc = warp_sum(acc);
+        if (lane == 0u) y[row] = acc * r_scales[row];
+    }
+    ::extensa::pdl_trigger();
+}
+
+template <int B>
+__global__ void __launch_bounds__(128, 6)
+gemv_q6_warp_batch_dp4a_kernel(const uint8_t* __restrict__ blocks,
+                               const float* __restrict__ r_scales,
+                               const float* __restrict__ x,
+                               float* __restrict__ y,
+                               uint32_t rows,
+                               uint32_t cols,
+                               uint32_t tile_blks) {
+    constexpr bool kPipe = (B <= 3);
+    const uint32_t lane = threadIdx.x;
+    const uint32_t warp = threadIdx.y;
+    const uint32_t row = blockIdx.x * 4u + warp;
+    const bool row_ok = (row < rows);
+    const uint32_t nblk = cols >> 10;
+    const auto* row_blks = row_ok
+        ? reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(row) * nblk * 800ull)
+        : nullptr;
+
+    const uint32_t p = lane >> 2;
+    const uint32_t c = lane & 3u;
+
+    uint2 cur_hi = make_uint2(0u, 0u);
+    uint32_t cur_gs = 0u;
+    uint2 cur_lo0 = make_uint2(0u, 0u);
+    uint2 cur_lo1 = make_uint2(0u, 0u);
+    if constexpr (kPipe) {
+        if (row_ok) {
+            cur_hi = row_blks[0].hi_pair[lane];
+            cur_gs = reinterpret_cast<const uint32_t*>(row_blks[0].gs)[p];
+            cur_lo0 = row_blks[0].lo[p * 8u + c];
+            cur_lo1 = row_blks[0].lo[p * 8u + 4u + c];
+        }
+    }
+
+    ::extensa::pdl_wait();
+    const float* x_coh = pdl_coherent(x);
+
+    extern __shared__ __align__(16) uint8_t s_q8_raw[];
+    auto* s_x = reinterpret_cast<q6_internal::Q6XBlkQ8Smem*>(s_q8_raw);
+
+    float acc[B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) acc[b] = 0.0f;
+
+    for (uint32_t blk0 = 0u; blk0 < nblk; blk0 += tile_blks) {
+        const uint32_t t_end = min(tile_blks, nblk - blk0);
+        for (uint32_t ti = 0u; ti < t_end; ++ti) {
+            const uint32_t col_off = (blk0 + ti) * 1024u;
+#pragma unroll 1
+            for (int b = 0; b < B; ++b) {
+                q6_internal::quantize_x_blk_q8_1(
+                    x_coh + static_cast<size_t>(b) * cols + col_off,
+                    s_x[ti * static_cast<uint32_t>(B) + static_cast<uint32_t>(b)], warp, lane);
+            }
+        }
+        __syncthreads();
+
+        if (row_ok) {
+            for (uint32_t ti = 0u; ti < t_end; ++ti) {
+                const uint32_t blk = blk0 + ti;
+                uint2 hi_use, lo0_use, lo1_use;
+                uint32_t gs_use;
+                uint2 nxt_hi = cur_hi, nxt_lo0 = cur_lo0, nxt_lo1 = cur_lo1;
+                uint32_t nxt_gs = cur_gs;
+                if constexpr (kPipe) {
+                    hi_use = cur_hi;
+                    gs_use = cur_gs;
+                    lo0_use = cur_lo0;
+                    lo1_use = cur_lo1;
+                    if (blk + 1u < nblk) {
+                        const Q6Block1024Pod* bp_nxt = row_blks + blk + 1u;
+                        nxt_hi = bp_nxt->hi_pair[lane];
+                        nxt_gs = reinterpret_cast<const uint32_t*>(bp_nxt->gs)[p];
+                        nxt_lo0 = bp_nxt->lo[p * 8u + c];
+                        nxt_lo1 = bp_nxt->lo[p * 8u + 4u + c];
+                    }
+                } else {
+                    const Q6Block1024Pod* bp = row_blks + blk;
+                    hi_use = bp->hi_pair[lane];
+                    gs_use = reinterpret_cast<const uint32_t*>(bp->gs)[p];
+                    lo0_use = bp->lo[p * 8u + c];
+                    lo1_use = bp->lo[p * 8u + 4u + c];
+                }
+
+                const float gs0 = ue4m3_to_f32(static_cast<uint8_t>((gs_use >> ((c >> 1) * 8u)) & 0xFFu));
+                const float gs1 = ue4m3_to_f32(static_cast<uint8_t>((gs_use >> ((2u + (c >> 1)) * 8u)) & 0xFFu));
+                const uint32_t sb_base = ti * static_cast<uint32_t>(B);
+
+                int w02x, w13x, w02y, w13y;
+                q6_internal::q6_unpack_u6x16_to_dp4a(lo0_use, hi_use.x, w02x, w13x, w02y, w13y);
+#pragma unroll
+                for (int b = 0; b < B; ++b) {
+                    const q6_internal::Q6XBlkQ8Smem& sx = s_x[sb_base + static_cast<uint32_t>(b)];
+                    acc[b] = q6_internal::q6_dp4a_chunk16_accum(
+                        w02x, w13x, w02y, w13y, sx.q8[lane], sx.meta[lane], gs0, acc[b]);
+                }
+
+                q6_internal::q6_unpack_u6x16_to_dp4a(lo1_use, hi_use.y, w02x, w13x, w02y, w13y);
+#pragma unroll
+                for (int b = 0; b < B; ++b) {
+                    const q6_internal::Q6XBlkQ8Smem& sx = s_x[sb_base + static_cast<uint32_t>(b)];
+                    acc[b] = q6_internal::q6_dp4a_chunk16_accum(
+                        w02x, w13x, w02y, w13y, sx.q8[32u + lane], sx.meta[32u + lane], gs1, acc[b]);
+                }
+
+                if constexpr (kPipe) {
+                    cur_hi = nxt_hi;
+                    cur_gs = nxt_gs;
+                    cur_lo0 = nxt_lo0;
+                    cur_lo1 = nxt_lo1;
+                }
+            }
+        }
+        if (blk0 + tile_blks < nblk) {
+            __syncthreads();
+        }
+    }
+
+    if (row_ok) {
+        const float rsc = (lane == 0u) ? r_scales[row] : 0.0f;
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float sum = warp_sum(acc[b]);
+            if (lane == 0u) y[static_cast<size_t>(b) * rows + row] = sum * rsc;
+        }
+    }
+    ::extensa::pdl_trigger();
+}
+
+__global__ void __launch_bounds__(128)
+gemv_q6_warp_batch_dp4a_tiled_kernel(const uint8_t* __restrict__ blocks,
+                                     const float* __restrict__ r_scales,
+                                     const float* __restrict__ x,
+                                     float* __restrict__ y,
+                                     uint32_t batch,
+                                     uint32_t rows,
+                                     uint32_t cols,
+                                     uint32_t n_tiles) {
+    const uint32_t tile = blockIdx.x % n_tiles;
+    const uint32_t row_blk = blockIdx.x / n_tiles;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t warp = threadIdx.y;
+    const uint32_t row = row_blk * 4u + warp;
+    const bool row_ok = (row < rows);
+
+    const uint32_t b0 = tile * 8u;
+    const uint32_t b_cnt = min(8u, batch - b0);
+    const uint32_t nblk = cols >> 10;
+    const auto* row_blks = row_ok
+        ? reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(row) * nblk * 800ull)
+        : nullptr;
+
+    const uint32_t p = lane >> 2;
+    const uint32_t c = lane & 3u;
+
+    ::extensa::pdl_wait();
+    const float* x_coh = pdl_coherent(x) + static_cast<size_t>(b0) * cols;
+
+    __shared__ q6_internal::Q6XBlkQ8Smem s_x[8];
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t blk = 0u; blk < nblk; ++blk) {
+        const uint32_t col_off = blk * 1024u;
+#pragma unroll 1
+        for (uint32_t b = 0u; b < b_cnt; ++b) {
+            q6_internal::quantize_x_blk_q8_1(x_coh + static_cast<size_t>(b) * cols + col_off, s_x[b], warp, lane);
+        }
+        __syncthreads();
+
+        if (row_ok) {
+            const Q6Block1024Pod* bp = row_blks + blk;
+            const uint2 hi_use = bp->hi_pair[lane];
+            const uint32_t gs_use = reinterpret_cast<const uint32_t*>(bp->gs)[p];
+            const uint2 lo0_use = bp->lo[p * 8u + c];
+            const uint2 lo1_use = bp->lo[p * 8u + 4u + c];
+
+            const float gs0 = ue4m3_to_f32(static_cast<uint8_t>((gs_use >> ((c >> 1) * 8u)) & 0xFFu));
+            const float gs1 = ue4m3_to_f32(static_cast<uint8_t>((gs_use >> ((2u + (c >> 1)) * 8u)) & 0xFFu));
+
+            int w02x, w13x, w02y, w13y;
+            q6_internal::q6_unpack_u6x16_to_dp4a(lo0_use, hi_use.x, w02x, w13x, w02y, w13y);
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                if (static_cast<uint32_t>(b) < b_cnt) {
+                    acc[b] = q6_internal::q6_dp4a_chunk16_accum(
+                        w02x, w13x, w02y, w13y, s_x[b].q8[lane], s_x[b].meta[lane], gs0, acc[b]);
+                }
+            }
+
+            q6_internal::q6_unpack_u6x16_to_dp4a(lo1_use, hi_use.y, w02x, w13x, w02y, w13y);
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                if (static_cast<uint32_t>(b) < b_cnt) {
+                    acc[b] = q6_internal::q6_dp4a_chunk16_accum(
+                        w02x, w13x, w02y, w13y, s_x[b].q8[32u + lane], s_x[b].meta[32u + lane], gs1, acc[b]);
+                }
+            }
+        }
+        if (blk + 1u < nblk) {
+            __syncthreads();
+        }
+    }
+
+    if (row_ok) {
+        const float rsc = (lane == 0u) ? r_scales[row] : 0.0f;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            if (static_cast<uint32_t>(b) < b_cnt) {
+                const float sum = warp_sum(acc[b]);
+                if (lane == 0u) y[static_cast<size_t>(b0 + static_cast<uint32_t>(b)) * rows + row] = sum * rsc;
+            }
+        }
+    }
+    ::extensa::pdl_trigger();
 }
 
 // Bit-exact FP32 batched BF16 GEMV matching gemv_bf16_warp_kernel (32-lane stride, 4 warps/block)
@@ -2383,6 +2701,15 @@ hc_up_mix_fp8_b1_kernel(const uint8_t* __restrict__ up_data,
 std::atomic<int> g_q6_fuse_inputs_override{-1};
 std::atomic<int> g_pdl_v2_override{-1};
 std::atomic<int> g_pdl_early_trigger_override{-1};
+std::atomic<int> g_q6_dp4a_override{-1};
+
+// Choose dynamic SMEM tile depth in 1024-col blocks (<= 9 KiB for B=1..3, 1 blk for B=4..8 -> <= 12 KiB).
+// Keeps default 48 KiB SMEM occupancy high while completing cols <= 6144 (B=1) / cols <= 3072 (B=2) in 1 barrier.
+inline uint32_t q6_dp4a_tile_blks(uint32_t nblk, uint32_t batch) {
+    const uint32_t max_blks = std::max(1u, 9216u / (batch * static_cast<uint32_t>(sizeof(q6_internal::Q6XBlkQ8Smem))));
+    if (nblk <= max_blks) return nblk;
+    return (max_blks >= 4u) ? 4u : max_blks;
+}
 
 // Device attributes are immutable. Publish only the derived hint, shared by
 // model loading and decode threads. No property queries during graph capture.
@@ -2422,11 +2749,26 @@ bool gemv_q6(const Q6Matrix& w, const float* x_dev, float* y_dev, void* stream, 
         err = "gemv_q6 requires cols % 1024 == 0";
         return false;
     }
+    if (w.rows == 0u || w.cols == 0u) return true;
     auto cs = static_cast<cudaStream_t>(stream);
     const dim3 block(32u, 4u);
     const dim3 grid((w.rows + 3u) / 4u);
     if (!q6_internal::try_launch_bp_warp(w, x_dev, y_dev, grid, block, cs)) {
-        if (pdl_v2_enabled() && large_blackwell_decode()) {
+        if (q6_dp4a_enabled()) {
+            const uint32_t nblk = w.cols >> 10;
+            const uint32_t tile_blks = q6_dp4a_tile_blks(nblk, 1u);
+            const size_t smem_bytes = static_cast<size_t>(tile_blks) * sizeof(q6_internal::Q6XBlkQ8Smem);
+            if (pdl_v2_enabled() && large_blackwell_decode()) {
+                if (!::extensa::pdl_launch("gemv_q6_warp_dp4a", err, gemv_q6_warp_dp4a_kernel,
+                                           grid, block, smem_bytes, cs,
+                                           w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols, tile_blks)) {
+                    return false;
+                }
+            } else {
+                gemv_q6_warp_dp4a_kernel<<<grid, block, smem_bytes, cs>>>(
+                    w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols, tile_blks);
+            }
+        } else if (pdl_v2_enabled() && large_blackwell_decode()) {
             // PDL-v2 warp variant: blk=0 weights preloaded before griddepcontrol.wait.
             // Intended for the 10x qsa_o B == 1 GEMV; per the Wave 5A spec it dispatches
             // every non-bitplane B == 1 Q6 GEMV on large Blackwell. The kernel is
@@ -2615,6 +2957,7 @@ bool gemv_q6_batch_exact(const Q6Matrix& w,
         err = "gemv_q6_batch_exact requires cols % 1024 == 0";
         return false;
     }
+    if (w.cols == 0u) return true;
     auto cs = static_cast<cudaStream_t>(stream);
     bool launched = false;
     if (!q6_internal::try_launch_bp_batch_exact(w, x_dev, y_dev, batch, cs, err, launched)) {
@@ -2624,6 +2967,54 @@ bool gemv_q6_batch_exact(const Q6Matrix& w,
 
     const dim3 block(32u, 4u);
     const uint32_t row_blks = (w.rows + 3u) / 4u;
+    if (q6_dp4a_enabled()) {
+        const bool use_pdl = pdl_v2_enabled() && large_blackwell_decode();
+        const uint32_t nblk = w.cols >> 10;
+        auto launch_b = [&]<int B>() -> bool {
+            const uint32_t tile_blks = q6_dp4a_tile_blks(nblk, static_cast<uint32_t>(B));
+            const size_t smem_bytes = static_cast<size_t>(tile_blks) * static_cast<size_t>(B) *
+                                      sizeof(q6_internal::Q6XBlkQ8Smem);
+            if (use_pdl) {
+                return ::extensa::pdl_launch("gemv_q6_batch_dp4a", err, gemv_q6_warp_batch_dp4a_kernel<B>,
+                                             dim3(row_blks), block, smem_bytes, cs,
+                                             w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols, tile_blks);
+            }
+            gemv_q6_warp_batch_dp4a_kernel<B><<<dim3(row_blks), block, smem_bytes, cs>>>(
+                w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols, tile_blks);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                err = std::string("gemv_q6_batch_dp4a launch: ") + cudaGetErrorString(e);
+                return false;
+            }
+            return true;
+        };
+        switch (batch) {
+            case 2u: return launch_b.template operator()<2>();
+            case 3u: return launch_b.template operator()<3>();
+            case 4u: return launch_b.template operator()<4>();
+            case 5u: return launch_b.template operator()<5>();
+            case 6u: return launch_b.template operator()<6>();
+            case 7u: return launch_b.template operator()<7>();
+            case 8u: return launch_b.template operator()<8>();
+            default: {
+                const uint32_t n_tiles = (batch + 7u) >> 3;
+                if (use_pdl) {
+                    return ::extensa::pdl_launch("gemv_q6_batch_dp4a_tiled", err,
+                                                 gemv_q6_warp_batch_dp4a_tiled_kernel,
+                                                 dim3(row_blks * n_tiles), block, 0, cs,
+                                                 w.blocks, w.row_scales, x_dev, y_dev, batch, w.rows, w.cols, n_tiles);
+                }
+                gemv_q6_warp_batch_dp4a_tiled_kernel<<<dim3(row_blks * n_tiles), block, 0, cs>>>(
+                    w.blocks, w.row_scales, x_dev, y_dev, batch, w.rows, w.cols, n_tiles);
+                const cudaError_t e = cudaGetLastError();
+                if (e != cudaSuccess) {
+                    err = std::string("gemv_q6_batch_dp4a_tiled launch: ") + cudaGetErrorString(e);
+                    return false;
+                }
+                return true;
+            }
+        }
+    }
     switch (batch) {
         case 2u:
             gemv_q6_warp_batch_exact_kernel<2><<<dim3(row_blks), block, 0, cs>>>(
@@ -2910,6 +3301,24 @@ bool pdl_early_trigger_enabled() {
 
 void pdl_early_trigger_set_override(int mode) {
     g_pdl_early_trigger_override.store(mode, std::memory_order_relaxed);
+}
+
+bool q6_dp4a_enabled() {
+    const int ov = g_q6_dp4a_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* env_v = std::getenv("EXTENSA_Q6_DP4A");
+        return env_v && env_v[0] != '\0' && std::atoi(env_v) != 0;
+    }();
+    return env_on;
+}
+
+void q6_dp4a_set_override(int mode) {
+    g_q6_dp4a_override.store(mode, std::memory_order_relaxed);
+}
+
+int q6_dp4a_get_override() {
+    return g_q6_dp4a_override.load(std::memory_order_relaxed);
 }
 
 
