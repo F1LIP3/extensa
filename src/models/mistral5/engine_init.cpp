@@ -354,7 +354,9 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
     if (!load_exact(r.tok_embeddings, embedding_) || !matrix(r.lm_head, head_) || !floats(r.readout_logit, readout_) ||
         !floats(r.final_norm, final_norm_))
         return false;
-    if (head_.q6.blocks && gpu::screened_lmhead_enabled() && !gpu::q6_repack_bitplane_inplace(head_.q6, stream_, err))
+    // GPU quantization runs on the default stream, which does not order kernels on stream_.
+    if (head_.q6.blocks && gpu::screened_lmhead_enabled() &&
+        (!cuda_sync(err) || !gpu::q6_repack_bitplane_inplace(head_.q6, stream_, err)))
         return false;
     auto pages = [&](uint64_t stride, uint8_t**& dst) {
         std::vector<uint8_t*> ptrs(plan_.kv_pages);
