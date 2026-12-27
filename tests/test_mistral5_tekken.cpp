@@ -665,6 +665,14 @@ int run_mistral5_tekken_tests(const std::string& real_dir) {
     return g_failures;
 }
 
-#ifndef EXTENSA_TEST_NO_MAIN
+void test_mistral5_tekken() {
+    const int rc = run_mistral5_tekken_tests("");
+    if (rc != 0) {
+        std::fprintf(stderr, "test_mistral5_tekken failed (rc=%d)\n", rc);
+        std::abort();
+    }
+}
+
+#if !defined(EXTENSA_TEST_NO_MAIN) && !defined(EXTENSA_MODEL_MISTRAL5)
 int main(int argc, char** argv) { return run_mistral5_tekken_tests(argc > 1 ? argv[1] : "") == 0 ? 0 : 1; }
 #endif

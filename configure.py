@@ -33,6 +33,7 @@ CORE_CXX = [
     "src/server/json_grammar.cpp",
     "src/server/http_server.cpp",
     "src/server/tool_calling.cpp",
+    "src/server/mistral_protocol.cpp",
     "src/server/anthropic_protocol.cpp",
 ]
 
@@ -58,7 +59,14 @@ TEST_CXX = [
 ]
 
 TEST_CXX_BY_MODEL = {
-    "mistral5": [],
+    "mistral5": [
+        "tests/test_mistral5_tekken.cpp",
+        "tests/test_mistral5_config_weights.cpp",
+        "tests/test_mistral5_cpu_mxfp4.cpp",
+        "tests/test_mistral5_gdp.cpp",
+        "tests/test_mistral5_dsa_res.cpp",
+        "tests/test_mistral5_mxfp4_moe.cpp",
+    ],
     "qwen4_moe": [
         "tests/test_qwen4_kernels_phase.cpp",
         "tests/test_qwen4_kernels_graph.cpp",
@@ -77,7 +85,21 @@ TEST_CU_BY_MODEL = {
 }
 
 MODEL_SOURCES = {
-    "mistral5": {"cxx": [], "cu": [], "define": "EXTENSA_MODEL_MISTRAL5=1"},
+    "mistral5": {
+        "cxx": [
+            "src/ops/cpu_mxfp4.cpp",
+            "src/models/mistral5/config.cpp",
+            "src/models/mistral5/weights.cpp",
+        ],
+        "cu": [
+            "src/ops/gemv_moe_mxfp4.cu",
+            "src/models/mistral5/ops_gdp.cu",
+            "src/models/mistral5/ops_dsa.cu",
+            "src/models/mistral5/ops_wide_res.cu",
+            "src/models/mistral5/ops_moe_m5.cu",
+        ],
+        "define": "EXTENSA_MODEL_MISTRAL5=1",
+    },
     "qwen4_moe": {
         "cxx": [
             "src/models/qwen4_moe/config.cpp",

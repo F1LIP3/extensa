@@ -926,7 +926,7 @@ void test_batched_grouped_prefill() {
 
 }  // namespace
 
-int main() {
+void test_mistral5_mxfp4_moe_kernels() {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     std::printf("=== Mistral 5 MXFP4 MoE & Ops Unit Test ===\n");
@@ -939,6 +939,12 @@ int main() {
     run_single_token_decode_test("Flash", 1536u, 7168u, 5632u, 10u);
     test_batched_grouped_prefill();
 
-    std::printf("\nALL TESTS PASSED!\n");
+    std::printf("[PASS] ALL MISTRAL 5 MXFP4 MOE GPU TESTS PASSED!\n");
+}
+
+#if !defined(EXTENSA_TEST_NO_MAIN) && !defined(EXTENSA_MODEL_MISTRAL5)
+int main() {
+    test_mistral5_mxfp4_moe_kernels();
     return 0;
 }
+#endif

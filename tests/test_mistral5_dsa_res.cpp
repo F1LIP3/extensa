@@ -1132,7 +1132,7 @@ void test_dsa_sparse_mqa() {
 
 }  // namespace
 
-int main() {
+void test_mistral5_dsa_res_kernels() {
     int dev = 0;
     cudaDeviceProp prop{};
     CHECK_CUDA(cudaGetDevice(&dev));
@@ -1144,6 +1144,12 @@ int main() {
     test_dsa_indexer_and_topk();
     test_dsa_sparse_mqa();
 
-    std::printf("\nALL MISTRAL 5 DSA & WIDE-RESIDUAL GPU PARITY TESTS PASSED!\n");
+    std::printf("[PASS] ALL MISTRAL 5 DSA & WIDE-RESIDUAL GPU PARITY TESTS PASSED!\n");
+}
+
+#if !defined(EXTENSA_TEST_NO_MAIN) && !defined(EXTENSA_MODEL_MISTRAL5)
+int main() {
+    test_mistral5_dsa_res_kernels();
     return 0;
 }
+#endif

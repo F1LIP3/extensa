@@ -337,25 +337,31 @@ void test_batch_bf16_and_pool() {
 
 }  // namespace
 
+void test_mistral5_cpu_mxfp4() {
+    std::cout << "CPU MXFP4 available:";
+    for (CpuMxfp4Isa isa : {CpuMxfp4Isa::Scalar, CpuMxfp4Isa::Avx2Fma,
+                            CpuMxfp4Isa::AvxVnni, CpuMxfp4Isa::Avx512Vnni}) {
+        if (cpu_mxfp4_isa_supported(isa)) std::cout << ' ' << cpu_mxfp4_isa_name(isa);
+    }
+    std::cout << '\n';
+    test_scale_and_activation_edges();
+    run_case(768u, 4096u, 1u, 1u);
+    run_case(768u, 4096u, 10u, 1u);
+    run_case(1536u, 7168u, 1u, 1u);
+    run_case(1536u, 7168u, 10u, 1u);
+    run_case(64u, 128u, 10u, 4u);
+    test_batch_bf16_and_pool();
+    std::cout << "[PASS] All CPU MXFP4 tests passed\n";
+}
+
+#if !defined(EXTENSA_TEST_NO_MAIN) && !defined(EXTENSA_MODEL_MISTRAL5)
 int main() {
     try {
-        std::cout << "CPU MXFP4 available:";
-        for (CpuMxfp4Isa isa : {CpuMxfp4Isa::Scalar, CpuMxfp4Isa::Avx2Fma,
-                                CpuMxfp4Isa::AvxVnni, CpuMxfp4Isa::Avx512Vnni}) {
-            if (cpu_mxfp4_isa_supported(isa)) std::cout << ' ' << cpu_mxfp4_isa_name(isa);
-        }
-        std::cout << '\n';
-        test_scale_and_activation_edges();
-        run_case(768u, 4096u, 1u, 1u);
-        run_case(768u, 4096u, 10u, 1u);
-        run_case(1536u, 7168u, 1u, 1u);
-        run_case(1536u, 7168u, 10u, 1u);
-        run_case(64u, 128u, 10u, 4u);
-        test_batch_bf16_and_pool();
-        std::cout << "All CPU MXFP4 tests passed\n";
+        test_mistral5_cpu_mxfp4();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "CPU MXFP4 test failure: " << error.what() << '\n';
         return 1;
     }
 }
+#endif

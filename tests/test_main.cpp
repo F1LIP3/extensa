@@ -1677,10 +1677,24 @@ int main(int argc, char** argv) {
     test_top3_json_schema_grammar();
     test_track_a_security_and_protocols();
     EXTENSA_ASSERT(extensa::tests::test_fp16_scalar_rounding());
+#ifdef EXTENSA_MODEL_MISTRAL5
+void test_mistral5_tekken();
+void test_mistral5_config_weights();
+void test_mistral5_cpu_mxfp4();
+void test_mistral5_gdp_kernels();
+void test_mistral5_dsa_res_kernels();
+void test_mistral5_mxfp4_moe_kernels();
+#endif
+
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_dflash2_bounds_cpu();
     extensa::tests::test_w5a_adaptive_v();
     extensa::tests::test_w5c_unified_spec_cpu();
+#endif
+#ifdef EXTENSA_MODEL_MISTRAL5
+    test_mistral5_tekken();
+    test_mistral5_config_weights();
+    test_mistral5_cpu_mxfp4();
 #endif
 
     if (cpu_only) {
@@ -1693,6 +1707,11 @@ int main(int argc, char** argv) {
     test_expert_store_file_backed_arena();
     test_stage1_fixes();
     test_phase11_auto_config();
+#ifdef EXTENSA_MODEL_MISTRAL5
+    test_mistral5_gdp_kernels();
+    test_mistral5_dsa_res_kernels();
+    test_mistral5_mxfp4_moe_kernels();
+#endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_idle_think_compact_gpu();
     test_stage2_stochastic_gpu_and_block_verify();
