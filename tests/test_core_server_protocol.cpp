@@ -589,6 +589,472 @@ void test_tool_choice_runner() {
 }
 
 
+// Mistral 5 (Tekken v15) over the real HTTP server, with a scripted engine and a synthetic byte-level vocabulary.
+namespace {
+
+namespace mistral_http {
+
+using namespace extensa::server;
+using namespace extensa::tokenizer;
+
+constexpr int32_t kEos = 2, kCalls = 9, kArgs = 32, kThink = 34, kThinkEnd = 35;
+
+std::string base64_text(const std::string& in) {
+    static const char* kChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (size_t i = 0; i < in.size(); i += 3) {
+        uint32_t v = 0;
+        for (size_t k = 0; k < 3; ++k) v = (v << 8) | (i + k < in.size() ? static_cast<uint8_t>(in[i + k]) : 0u);
+        for (size_t k = 0; k < 4; ++k) out += i + k > in.size() ? '=' : kChars[(v >> (18 - 6 * k)) & 63u];
+    }
+    return out;
+}
+
+// 1000 special IDs, then one token per byte, then a few merges.
+void load_tekken(TiktokenTokenizer& tok) {
+    std::vector<std::string> vocab;
+    for (int i = 0; i < 256; ++i) vocab.emplace_back(1, static_cast<char>(i));
+    for (const char* m : {"ge", "get", "_t", "\"}"}) vocab.emplace_back(m);
+    std::string text = "{\"config\": {\"pattern\": " + json_quote(R"([\p{L}_]+|\p{N}|[^\p{L}\p{N}_]+)") +
+                       ", \"num_vocab_tokens\": 9, \"default_vocab_size\": " + std::to_string(vocab.size() + 1000) +
+                       ", \"default_num_special_tokens\": 1000, \"version\": \"v15\"}, \"vocab\": [";
+    for (size_t r = 0; r < vocab.size(); ++r) {
+        text += std::string(r ? "," : "") + "{\"rank\": " + std::to_string(r) + ", \"token_bytes\": \"" +
+                base64_text(vocab[r]) + "\", \"token_str\": null}";
+    }
+    text += "], \"special_tokens\": [";
+    const std::vector<std::pair<int, const char*>> named = {
+        {0, "<unk>"}, {1, "<s>"}, {2, "</s>"}, {3, "[INST]"}, {4, "[/INST]"}, {5, "[AVAILABLE_TOOLS]"},
+        {6, "[/AVAILABLE_TOOLS]"}, {7, "[TOOL_RESULTS]"}, {8, "[/TOOL_RESULTS]"}, {9, "[TOOL_CALLS]"}, {10, "[IMG]"},
+        {17, "[SYSTEM_PROMPT]"}, {18, "[/SYSTEM_PROMPT]"}, {32, "[ARGS]"}, {33, "[CALL_ID]"}, {34, "[THINK]"},
+        {35, "[/THINK]"}, {36, "[MODEL_SETTINGS]"}, {37, "[/MODEL_SETTINGS]"}};
+    for (size_t i = 0; i < named.size(); ++i) {
+        text += std::string(i ? "," : "") + "{\"rank\": " + std::to_string(named[i].first) + ", \"token_str\": \"" +
+                named[i].second + "\", \"is_control\": true}";
+    }
+    text += "]}";
+
+    std::random_device rd;
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("extensa-mistral-http-" + std::to_string(rd()) + "-" + std::to_string(rd()));
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / "tekken.json", std::ios::binary) << text;
+    std::string err;
+    const bool ok = tok.load(dir.string(), err);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    EXTENSA_ASSERT_MSG(ok, err.c_str());
+}
+
+// Returns scripted tokens, one per sample; </s> once the script ends.
+struct ScriptedEngine {
+    std::vector<int32_t> script;
+    size_t samples{0};
+    std::vector<int32_t> prompt;
+    std::vector<uint32_t> ckpt_hints;
+    uint32_t sys_hint{0};
+    std::vector<std::pair<int32_t, bool>> forwarded;  // token, compute_logits
+    std::vector<bool> grammar_active;                 // per sample
+    ServeEngineStats stats{};
+};
+
+ServeEngine bind(ScriptedEngine* st) {
+    ServeEngine e;
+    e.ctx = st;
+    e.max_ctx_fn = [](const void*) -> uint32_t { return 8192u; };
+    e.current_pos_fn = [](const void*) -> int32_t { return 0; };
+    e.active_expert_slots_fn = [](const void*) -> uint32_t { return 0u; };
+    e.get_stats_fn = [](const void* p) { return static_cast<const ScriptedEngine*>(p)->stats; };
+    e.is_cuda_healthy_fn = [](const void*) { return true; };
+    // Present, so only the chat format keeps idle compaction from running.
+    e.compact_prefix_fn = [](void*, const std::vector<int32_t>&, const std::vector<int32_t>&, extensa::CancelCheck,
+                             bool&, std::string&) -> CompactPrefixStatus {
+        EXTENSA_ASSERT_MSG(false, "Tekken history must keep its thinking");
+        return CompactPrefixStatus::Error;
+    };
+    e.prefill_cached_fn = [](void* p, const std::vector<int32_t>& ids, uint32_t& cached, std::string&, uint32_t sys_hint,
+                             const std::vector<uint32_t>& hints, extensa::CancelCheck, bool*) -> bool {
+        auto* s = static_cast<ScriptedEngine*>(p);
+        s->prompt = ids;
+        s->sys_hint = sys_hint;
+        s->ckpt_hints = hints;
+        cached = 0;
+        return true;
+    };
+    e.forward_token_fn = [](void* p, int32_t t, bool logits, std::string&) -> bool {
+        static_cast<ScriptedEngine*>(p)->forwarded.emplace_back(t, logits);
+        return true;
+    };
+    e.sample_next_fn = [](void* p, const extensa::SamplingParams&, const std::vector<int32_t>&, int32_t& out, std::string&,
+                          const JsonGrammarRunner* grammar, ToolChoiceRunner* tool_choice) -> bool {
+        EXTENSA_ASSERT(tool_choice == nullptr);  // the Qwen4 XML runner must never reach a Tekken model
+        auto* s = static_cast<ScriptedEngine*>(p);
+        s->grammar_active.push_back(grammar != nullptr && grammar->is_active());
+        out = s->samples < s->script.size() ? s->script[s->samples] : kEos;
+        ++s->samples;
+        return true;
+    };
+    return e;
+}
+
+std::string roundtrip(uint16_t port, const std::string& path, const std::string& body) {
+    EXTENSA_ASSERT(extensa::compat::ensure_sockets_initialized());
+    const socket_t fd = static_cast<socket_t>(::socket(AF_INET, SOCK_STREAM, 0));
+    EXTENSA_ASSERT(fd != kInvalidSocket);
+    extensa::compat::set_socket_timeout_ms(fd, SO_RCVTIMEO, 10000);
+    extensa::compat::set_socket_timeout_ms(fd, SO_SNDTIMEO, 10000);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    EXTENSA_ASSERT(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+    EXTENSA_ASSERT(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    const std::string req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n" +
+                            "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    for (size_t sent = 0; sent < req.size();) {
+        const auto n = extensa::compat::socket_send(fd, req.data() + sent, req.size() - sent);
+        EXTENSA_ASSERT(n > 0);
+        sent += static_cast<size_t>(n);
+    }
+    std::string resp;
+    char buf[4096];
+    for (;;) {
+        const auto n = extensa::compat::socket_recv(fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    extensa::compat::close_socket(fd);
+    return resp;
+}
+
+std::string str(const extensa::json::Value* v) { return v ? v->as_string_or("") : std::string{}; }
+
+// Renders a reply as "|think:..|text:..|call:name|args:..|<finish reason>", merging deltas, so the streaming and
+// non-streaming forms of one turn compare equal.
+struct Rendered {
+    std::string out;
+    std::string last;
+    void delta(const std::string& kind, const std::string& text) {
+        if (text.empty()) return;
+        if (kind != last) out += "|" + kind + ":";
+        out += text;
+        last = kind;
+    }
+    void mark(const std::string& text) {
+        out += "|" + text;
+        last.clear();
+    }
+};
+
+void render_openai_message(const extensa::json::Value& m, Rendered& r) {
+    r.delta("think", str(m.get("reasoning_content")));
+    r.delta("text", str(m.get("content")));
+    if (const auto* calls = m.get("tool_calls")) {
+        for (const auto& c : calls->as_array()) {
+            const auto* fn = c.get("function");
+            if (fn->get("name")) {
+                EXTENSA_ASSERT(str(c.get("id")).starts_with("call_") && str(c.get("type")) == "function");
+                r.mark("call:" + str(fn->get("name")));
+            }
+            r.delta("args", str(fn->get("arguments")));
+        }
+    }
+}
+
+void render_anthropic_block(const extensa::json::Value& b, Rendered& r) {
+    r.delta("think", str(b.get("thinking")));
+    r.delta("text", str(b.get("text")));
+    if (str(b.get("type")) == "tool_use") {
+        EXTENSA_ASSERT(str(b.get("id")).starts_with("toolu_"));
+        r.mark("call:" + str(b.get("name")));
+    }
+    r.delta("args", str(b.get("partial_json")));
+}
+
+std::string render(const std::string& raw) {
+    EXTENSA_ASSERT_MSG(raw.starts_with("HTTP/1.1 200"), raw.c_str());
+    const std::string body = raw.substr(raw.find("\r\n\r\n") + 4);
+    Rendered r;
+    std::string reason;
+    const auto on_json = [&](const std::string& text) {
+        const auto p = extensa::json::parse(text);
+        EXTENSA_ASSERT_MSG(p.ok, text.c_str());
+        const auto& v = p.value;
+        if (const auto* ch = v.get("choices")) {
+            const auto& c = ch->as_array().at(0);
+            render_openai_message(*(c.get("delta") ? c.get("delta") : c.get("message")), r);
+            if (const auto f = str(c.get("finish_reason")); !f.empty()) reason = f;
+            return;
+        }
+        if (const auto* blocks = v.get("content")) {
+            size_t at = 0;
+            for (const auto& b : blocks->as_array()) {
+                render_anthropic_block(b, r);
+                if (!b.get("input")) continue;
+                // Raw text, since json::Value sorts keys. Test arguments are flat objects.
+                at = text.find("\"input\":", at) + 8;
+                r.delta("args", text.substr(at, text.find('}', at) + 1 - at));
+            }
+            reason = str(v.get("stop_reason"));
+            return;
+        }
+        if (const auto* b = v.get("content_block")) render_anthropic_block(*b, r);
+        if (const auto* d = v.get("delta")) {
+            render_anthropic_block(*d, r);
+            if (const auto f = str(d->get("stop_reason")); !f.empty()) reason = f;
+        }
+    };
+    if (raw.find("text/event-stream") == std::string::npos) {
+        on_json(body);
+    } else {
+        for (size_t at = body.find("data: "); at != std::string::npos; at = body.find("data: ", at + 1)) {
+            const std::string data = body.substr(at + 6, body.find("\n\n", at) - at - 6);
+            if (data != "[DONE]") on_json(data);
+        }
+    }
+    return r.out + "|" + reason;
+}
+
+void expect_eq(const std::string& got, const std::string& want, int line) {
+    if (got == want) return;
+    std::fprintf(stderr, "mistral_http line %d\n  got:  %s\n  want: %s\n", line, got.c_str(), want.c_str());
+    EXTENSA_ASSERT(got == want);
+}
+#define MISTRAL_EQ(got, want) mistral_http::expect_eq((got), (want), __LINE__)
+
+}  // namespace mistral_http
+
+void test_mistral_http_server() {
+    using namespace mistral_http;
+    TiktokenTokenizer tok;
+    load_tekken(tok);
+    ScriptedEngine st;
+    ServeEngine eng = bind(&st);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    uint16_t port = 0;
+    ServerConfig cfg;
+    cfg.port = 0;
+    cfg.model_id = "mistral5-nano";
+    cfg.default_effort = "high";
+    ServerHooks hooks;
+    hooks.ensure_awake = [&](std::string&) -> ServeEngine* { return &eng; };
+    hooks.is_awake = [] { return true; };
+    hooks.peek_engine = [&]() -> ServeEngine* { return &eng; };
+    hooks.on_listening = [&](uint16_t p) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            port = p;
+        }
+        cv.notify_all();
+    };
+    std::string srv_err;
+    int srv_rc = -1;
+    std::thread srv([&] { srv_rc = run_openai_server(hooks, tok, cfg, srv_err); });
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        EXTENSA_ASSERT(cv.wait_for(lk, std::chrono::seconds(5), [&] { return port != 0; }));
+    }
+
+    // Script pieces: control IDs and text, which is tokenized without special tokens.
+    struct Piece {
+        int32_t control{-1};
+        std::string text;
+        Piece(int32_t c) : control(c) {}
+        Piece(const char* t) : text(t) {}
+    };
+    const auto ids_of = [&](const std::vector<Piece>& pieces) {
+        std::vector<int32_t> ids;
+        for (const auto& p : pieces) {
+            if (p.control >= 0) {
+                ids.push_back(p.control);
+                continue;
+            }
+            const auto t = tok.encode(p.text);
+            ids.insert(ids.end(), t.begin(), t.end());
+        }
+        return ids;
+    };
+    const auto post = [&](const char* path, const std::string& body, const std::vector<int32_t>& script) {
+        st = ScriptedEngine{};
+        st.script = script;
+        return roundtrip(port, path, body);
+    };
+    const auto chat = [&](const std::string& fields, const std::vector<int32_t>& script) {
+        return post("/v1/chat/completions", "{" + fields + "}", script);
+    };
+    const auto anthropic = [&](const std::string& fields, const std::vector<int32_t>& script) {
+        return post("/v1/messages", "{\"max_tokens\":500," + fields + "}", script);
+    };
+    const std::string hi = R"("messages":[{"role":"user","content":"hi"}])";
+    const std::string tools = R"("tools":[{"type":"function","function":{"strict":true,"parameters":{"type":"object","properties":{"z":{},"a":{}}},"name":"get"}},{"type":"function","function":{"name":"get_time","description":"d"}}])";
+    const std::string tools_text =
+        R"([AVAILABLE_TOOLS][{"type": "function", "function": {"name": "get", "description": "", "parameters": {"type": "object", "properties": {"z": {}, "a": {}}}}}, )"
+        R"({"type": "function", "function": {"name": "get_time", "description": "d", "parameters": {}}}][/AVAILABLE_TOOLS])";
+    const auto settings = [](const std::string& level) {
+        return "[MODEL_SETTINGS]{\"reasoning_effort\": \"" + level + "\"}[/MODEL_SETTINGS]";
+    };
+
+    // --- Prompts: OpenAI ---
+    for (const auto& [effort, want] : std::vector<std::pair<std::string, std::string>>{
+             {"low", "low"}, {"high", "high"}, {"max", "max"}, {"none", "low"}, {"medium", "high"}}) {
+        chat(hi + ",\"reasoning_effort\":\"" + effort + "\"", ids_of({"ok"}));
+        MISTRAL_EQ(tok.decode(st.prompt), "<s>" + settings(want) + "[INST]hi[/INST]");  // never opens [THINK]
+    }
+    chat(tools + R"(,"messages":[{"role":"system","content":"S"},{"role":"user","content":"go"},
+        {"role":"assistant","content":null,"reasoning_content":"why [ARGS]","tool_calls":[
+          {"id":"c1","type":"function","function":{"name":"get","arguments":"{\"z\":1,  \"a\": {\"y\":2,\"b\":[1.50]}}"}},
+          {"id":"c2","type":"function","function":{"name":"get_time","arguments":""}}]},
+        {"role":"tool","tool_call_id":"c2","content":"noon"},{"role":"tool","tool_call_id":"c1","content":"R"},
+        {"role":"assistant","content":"done","reasoning_content":"t2"},{"role":"user","content":"more"}])",
+         ids_of({"ok"}));
+    const std::string history_head = "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT]" + tools_text;
+    const std::string history = history_head + settings("high") +
+        "[INST]go[/INST][THINK]why [ARGS][/THINK][TOOL_CALLS]get[ARGS]{\"z\":1,  \"a\": {\"y\":2,\"b\":[1.50]}}"
+        "[TOOL_CALLS]get_time[ARGS]{}</s>[TOOL_RESULTS]R[/TOOL_RESULTS][TOOL_RESULTS]noon[/TOOL_RESULTS]"
+        "[THINK]t2[/THINK]done</s>";
+    MISTRAL_EQ(tok.decode(st.prompt), history + "[INST]more[/INST]");
+    // Cache checkpoints: after system + tools, and just before the last user turn.
+    MISTRAL_EQ(tok.decode({st.prompt.begin(), st.prompt.begin() + st.sys_hint}), history_head);
+    EXTENSA_ASSERT(st.ckpt_hints.size() == 1);
+    MISTRAL_EQ(tok.decode({st.prompt.begin(), st.prompt.begin() + st.ckpt_hints[0]}), history);
+    EXTENSA_ASSERT(chat(hi + R"(,"tools":[{"type":"function","function":{"name":"f","parameters":[]}}])", {})
+                       .starts_with("HTTP/1.1 400"));
+
+    // --- Prompts: Anthropic and Responses render the same conversation ---
+    const std::string a_tools = R"("tools":[{"name":"get","input_schema":{"type":"object","properties":{"z":{},"a":{}}}}])";
+    const std::string a_tools_text =
+        R"([AVAILABLE_TOOLS][{"type": "function", "function": {"name": "get", "description": "", "parameters": {"type": "object", "properties": {"z": {}, "a": {}}}}}][/AVAILABLE_TOOLS])";
+    const std::string a_history = a_tools + R"(,"system":"S","messages":[{"role":"user","content":"go"},
+        {"role":"assistant","content":[{"type":"thinking","thinking":"why","signature":"x"},{"type":"text","text":"T"},
+          {"type":"tool_use","id":"u1","name":"get","input":{"z":1,"a":{"y":2,"b":3}}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"u1","content":"R"},{"type":"text","text":"more"}]}])";
+    const std::string a_want = "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT]" + a_tools_text + settings("max") +
+        "[INST]go[/INST][THINK]why[/THINK]T[TOOL_CALLS]get[ARGS]{\"z\":1,\"a\":{\"y\":2,\"b\":3}}</s>"
+        "[TOOL_RESULTS]R[/TOOL_RESULTS][INST]more[/INST]";
+    anthropic(a_history + R"(,"output_config":{"effort":"max"})", ids_of({"ok"}));
+    MISTRAL_EQ(tok.decode(st.prompt), a_want);
+    const size_t a_len = st.prompt.size();
+    const std::string counted = post("/v1/messages/count_tokens", "{" + a_history + "}", {});
+    EXTENSA_ASSERT_MSG(counted.find("{\"input_tokens\":" + std::to_string(a_len + 1) + "}") != std::string::npos,
+                       counted.c_str());  // effort "high" is one byte longer than "max"
+    post("/v1/responses", R"({"instructions":"S","reasoning":{"effort":"max"},
+        "tools":[{"type":"function","name":"get","parameters":{"type":"object","properties":{"z":{},"a":{}}}}],
+        "input":[{"role":"user","content":"go"},{"type":"reasoning","summary":[{"type":"summary_text","text":"why"}]},
+        {"role":"assistant","content":[{"type":"output_text","text":"T"}]},
+        {"type":"function_call","call_id":"u1","name":"get","arguments":"{\"z\":1,\"a\":{\"y\":2,\"b\":3}}"},
+        {"type":"function_call_output","call_id":"u1","output":"R"},{"role":"user","content":"more"}]})", ids_of({"ok"}));
+    MISTRAL_EQ(tok.decode(st.prompt), a_want);
+
+    // --- Generation: streaming and non-streaming, both protocols ---
+    struct Case {
+        std::string fields;  // OpenAI
+        std::vector<int32_t> script;
+        std::string want;  // finish reason excluded
+        std::string openai_reason, anthropic_reason;
+    };
+    const std::vector<int32_t> full = ids_of({kThink, "plan é汉", kThinkEnd, "Ok [ARGS].", kCalls, "get", kArgs,
+                                              R"({"b":1,"a":2})", kCalls, "get_time", kArgs, R"({"q":"[TOOL_CALLS]"})"});
+    const std::vector<Case> cases = {
+        {"", full, R"(|think:plan é汉|text:Ok [ARGS].|call:get|args:{"b":1,"a":2}|call:get_time|args:{"q":"[TOOL_CALLS]"})",
+         "tool_calls", "tool_use"},
+        {"", ids_of({"hello"}), "|text:hello", "stop", "end_turn"},
+        {"", ids_of({kThink, "a", kThinkEnd, "b"}), "|think:a|text:b", "stop", "end_turn"},
+        {"", ids_of({kCalls, "get", kArgs, "{}\n"}), "|call:get|args:{}", "tool_calls", "tool_use"},
+        {"", ids_of({kCalls, "get"}), "", "stop", "end_turn"},  // never reached [ARGS]
+    };
+    const std::string a_two = R"("tools":[{"name":"get","input_schema":{}},{"name":"get_time","input_schema":{}}])";
+    for (const auto& c : cases) {
+        for (const char* stream : {",\"stream\":false", ",\"stream\":true"}) {
+            MISTRAL_EQ(render(chat(hi + "," + tools + stream, c.script)), c.want + "|" + c.openai_reason);
+            MISTRAL_EQ(render(anthropic(hi + "," + a_two + stream, c.script)), c.want + "|" + c.anthropic_reason);
+        }
+    }
+    {
+        const std::string raw = chat(hi + "," + tools, full);
+        EXTENSA_ASSERT(raw.find("\"model\":\"mistral5-nano\"") != std::string::npos);
+        const std::string n = std::to_string(tok.encode("plan é汉").size());
+        EXTENSA_ASSERT_MSG(raw.find("\"reasoning_tokens\":" + n + "}") != std::string::npos, raw.c_str());
+        const std::string resp = post("/v1/responses", "{\"input\":\"hi\"," + tools + "}", full);
+        EXTENSA_ASSERT_MSG(resp.find(R"("arguments":"{\"b\":1,\"a\":2}")") != std::string::npos, resp.c_str());
+    }
+
+    // Stop sequences see visible text only, even when split across tokens.
+    MISTRAL_EQ(render(chat(hi + R"(,"stop":["END"],"stream":true)", ids_of({kThink, "END", kThinkEnd, "xEND", "y"}))),
+               "|think:END|text:x|stop");
+    // Held-back text is released before a tool call.
+    MISTRAL_EQ(render(chat(hi + "," + tools + R"(,"stop":["END"],"stream":true)", ids_of({"xEN", kCalls, "get", kArgs, "{}"}))),
+               "|text:xEN|call:get|args:{}|tool_calls");
+    // Cut off inside the arguments: reported as a length stop.
+    MISTRAL_EQ(render(chat(hi + "," + tools + R"(,"max_tokens":5,"stream":true)", ids_of({kCalls, "get", kArgs, "{\"a\":1}"}))),
+               "|call:get|args:{\"|length");
+    // Without declared tools a call is plain text.
+    MISTRAL_EQ(render(chat(hi + "," + tools + R"(,"tool_choice":"none")", ids_of({kCalls, "get", kArgs, "{}"}))),
+               "|text:[TOOL_CALLS]get[ARGS]{}|stop");
+    EXTENSA_ASSERT(tok.decode(st.prompt).find("[AVAILABLE_TOOLS]") == std::string::npos);
+    // Parallel calls disabled: decoding stops at the closing brace of the first call.
+    MISTRAL_EQ(render(chat(hi + "," + tools + R"(,"parallel_tool_calls":false,"stream":true)", full)),
+               R"(|think:plan é汉|text:Ok [ARGS].|call:get|args:{"b":1,"a":2}|tool_calls)");
+    EXTENSA_ASSERT(st.samples < full.size() - 10);
+    MISTRAL_EQ(render(anthropic(hi + "," + a_two + R"(,"tool_choice":{"type":"auto","disable_parallel_tool_use":true})", full)),
+               R"(|think:plan é汉|text:Ok [ARGS].|call:get|args:{"b":1,"a":2}|tool_use)");
+
+    // --- Forced tool_choice ---
+    const std::string named = tools + R"(,"tool_choice":{"type":"function","function":{"name":"get"}},"stream":true)";
+    const std::string required = tools + R"(,"tool_choice":"required")";
+    // The model wants plain text: the whole prefix is forced, computing logits only once it is free again.
+    MISTRAL_EQ(render(chat(hi + "," + named, ids_of({"x", "{\"b\":1}"}))), "|call:get|args:{\"b\":1}|tool_calls");
+    {
+        const auto prefix = ids_of({kCalls, "get", kArgs});
+        EXTENSA_ASSERT(prefix.size() == 3 && st.forwarded.size() > prefix.size());
+        for (size_t i = 0; i < prefix.size(); ++i) {
+            EXTENSA_ASSERT(st.forwarded[i] == std::make_pair(prefix[i], i + 1 == prefix.size()));
+        }
+    }
+    // It may reason first; [TOOL_CALLS] or </s> inside the reasoning closes it.
+    MISTRAL_EQ(render(chat(hi + "," + named, ids_of({kThink, "p", kThinkEnd, "{}"}))), "|think:p|call:get|args:{}|tool_calls");
+    for (const int32_t early : {kCalls, kEos}) {
+        MISTRAL_EQ(render(chat(hi + "," + named, ids_of({kThink, "p", early, "{}"}))),
+                   "|think:p|call:get|args:{}|tool_calls");
+    }
+    // Two candidate names: the model picks, "_time" is forced once it is the only match, and illegal samples are redrawn.
+    MISTRAL_EQ(render(chat(hi + "," + required, ids_of({kCalls, "get", "x", kEos, "_t", "{}"}))),
+               "|call:get_time|args:{}|tool_calls");
+    MISTRAL_EQ(render(chat(hi + "," + required, ids_of({kCalls, "get", kArgs, "{}"}))), "|call:get|args:{}|tool_calls");
+    // A model that never offers a declared name still gets a legal one.
+    {
+        std::vector<int32_t> stubborn(18, tok.encode("x").at(0));  // Start, then one draw and 16 redraws
+        const auto args = ids_of({"{}"});
+        stubborn[17] = kEos;
+        stubborn.insert(stubborn.end(), args.begin(), args.end());
+        MISTRAL_EQ(render(chat(hi + "," + required, stubborn)), "|call:get|args:{}|tool_calls");
+    }
+    MISTRAL_EQ(render(anthropic(hi + "," + a_two + R"(,"tool_choice":{"type":"tool","name":"get_time"},"stream":true)",
+                                ids_of({"x", "{\"b\":1,\"a\":2}"}))),
+               "|call:get_time|args:{\"b\":1,\"a\":2}|tool_use");
+    MISTRAL_EQ(render(anthropic(hi + "," + a_two + R"(,"tool_choice":{"type":"any"})", ids_of({kCalls, "get", kArgs, "{}"}))),
+               "|call:get|args:{}|tool_use");
+
+    // --- response_format: the grammar waits for [/THINK], or starts at once when the model does not reason ---
+    const std::string json_mode = hi + R"(,"response_format":{"type":"json_object"})";
+    MISTRAL_EQ(render(chat(json_mode, ids_of({kThink, "p", kThinkEnd, "{}"}))), "|think:p|text:{}|stop");
+    EXTENSA_ASSERT(!st.grammar_active[0] && !st.grammar_active[2] && st.grammar_active[3]);
+    MISTRAL_EQ(render(chat(json_mode, ids_of({"{", "{}"}))), "|text:{}|stop");  // the first token is drawn twice
+    EXTENSA_ASSERT(!st.grammar_active[0] && st.grammar_active[1]);
+
+    request_server_stop();
+    srv.join();
+    EXTENSA_ASSERT_MSG(srv_rc == 0, srv_err.c_str());
+    // A stopped server leaves the process-wide stop flag set, which would abort the direct socket reads of later
+    // tests. A start that fails to bind clears it.
+    cfg.host = "invalid";
+    EXTENSA_ASSERT(run_openai_server(hooks, tok, cfg, srv_err) == 1);
+    std::printf("[PASS] mistral_http_server (Tekken prompts, OpenAI/Anthropic/Responses, SSE, tool_choice, grammar)\n");
+}
+#undef MISTRAL_EQ
+
+}  // namespace
+
 void test_anthropic_protocol() {
     using namespace extensa::server;
 
@@ -1057,6 +1523,7 @@ void test_http_transport_helpers() {
     }
 
     std::printf("[PASS] http_transport_helpers (chunked, auth Bearer+x-api-key, 100-continue, 413, disconnect, stop_filter)\n");
+    test_mistral_http_server();
 }
 
 
