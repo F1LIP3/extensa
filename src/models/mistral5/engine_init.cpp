@@ -13,10 +13,31 @@
 #include <filesystem>
 #include <fstream>
 #include <bit>
+#include <string_view>
 
 namespace extensa::models::mistral5 {
 namespace gpu = extensa::ops;
 using namespace kernels;
+
+namespace {
+
+// Sensitive projections that HybridQ6MxFp8 keeps in checkpoint-native format
+// (BF16 for indexer.wk, down_proj, up_proj; checkpoint-QAT MXFP8 for indexer.wq_b)
+// instead of downgrading to Q6 or lossy MXFP8 + expand_up_.
+bool is_hybrid_keep_native_tensor(std::string_view name) {
+    return name.ends_with(".attention.indexer.wk.weight") || name.ends_with(".attention.indexer.wq_b.weight") ||
+           name.ends_with(".routed_expert_down_proj.weight") || name.ends_with(".routed_expert_up_proj.weight");
+}
+
+bool hybrid_keep_bf16_enabled(DenseQuantMode mode, uint64_t vram_total_bytes) {
+    if (mode != DenseQuantMode::HybridQ6MxFp8)
+        return false;
+    if (const char* env = std::getenv("EXTENSA_M5_HYBRID_KEEP_BF16"); env && *env)
+        return std::atoi(env) != 0;
+    return vram_total_bytes > kSmallVramBytes;
+}
+
+}  // namespace
 
 Mistral5Engine::~Mistral5Engine() {
     save_warm_profile();
@@ -300,21 +321,24 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         chunk_ = std::min({std::max(opts.chunk_tokens, window_rows()), max_ctx(), 256u});
         // Budget the exact BF16 router even in all-MXFP8 mode, and the FP32
         // versions of small weights consumed by the recurrent and residual kernels.
+        const bool keep_bf16 = hybrid_keep_bf16_enabled(p.dense_mode, dev.vram_total_bytes);
         p.dense_vram_bytes = p.mtp_dense_vram_bytes = 0;
         for (auto& t : dense_tensor_specs(c)) {
             if ((t.mtp && !p.mtp_enabled) || t.role == DenseRole::HostEmbedding)
                 continue;
+            const DenseQuantMode eff_mode =
+                (keep_bf16 && is_hybrid_keep_native_tensor(t.name)) ? DenseQuantMode::CheckpointNative : p.dense_mode;
             auto fmt = t.role == DenseRole::RouterGate ? DenseFormat::Bf16
                        : t.role == DenseRole::ExactBf16
                            ? DenseFormat::F32
-                           : select_dense_format(p.dense_mode, t.role, t.cols, t.has_qscale);
+                           : select_dense_format(eff_mode, t.role, t.cols, t.has_qscale);
             (t.mtp ? p.mtp_dense_vram_bytes : p.dense_vram_bytes) +=
                 (dense_format_bytes(fmt, t.rows, t.cols) + 255) & ~255ull;
-        }
-        if (expand_up_) {
-            const uint64_t up = (2ull * c.dim * m.expert_latent_dim + 255) & ~255ull;
-            p.dense_vram_bytes += c.num_moe_layers * up;
-            p.mtp_dense_vram_bytes += p.mtp_enabled ? up : 0;
+            if (expand_up_ && fmt != DenseFormat::Bf16 &&
+                std::string_view(t.name).ends_with(".routed_expert_up_proj.weight")) {
+                (t.mtp ? p.mtp_dense_vram_bytes : p.dense_vram_bytes) +=
+                    (dense_format_bytes(DenseFormat::Bf16, t.rows, t.cols) + 255) & ~255ull;
+            }
         }
         p.workspace_vram_bytes =
             workspace(nullptr) + 2 * p.kv_pages * sizeof(uint8_t*) + 4096 + 512ull * c.num_blocks();
@@ -444,19 +468,26 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
         }
         return true;
     };
+    uint64_t vram_free = 0, vram_total = 0;
+    if (!query_vram_usage(vram_free, vram_total, err))
+        return false;
+    const bool keep_bf16 = hybrid_keep_bf16_enabled(plan_.dense_mode, vram_total);
     auto matrix = [&](const DenseRef& src, Matrix& w) {
+        const DenseQuantMode eff_mode = (keep_bf16 && is_hybrid_keep_native_tensor(src.weight->name))
+                                            ? DenseQuantMode::CheckpointNative
+                                            : plan_.dense_mode;
         HostDenseMatrix h;
         if (targeted(src.weight)) {
             // Keep the checkpoint format decision, but never read its stale scales.
             h.rows = src.weight->shape[0];
             h.cols = src.weight->shape[1];
-            h.format = select_dense_format(plan_.dense_mode, DenseRole::Projection, h.cols, src.qscale != nullptr);
+            h.format = select_dense_format(eff_mode, DenseRole::Projection, h.cols, src.qscale != nullptr);
             std::vector<float> fp;
             return load_bf16_tensor(ar, *src.weight, h.bf16, err) &&
                    adapter.merge_to_fp32(src.weight->name, h.bf16, h.rows, h.cols, fp, err) &&
                    adapter.was_merged(src.weight->name) && pack(h, w, fp);
         }
-        return load_dense_matrix(ar, src, DenseRole::Projection, plan_.dense_mode, DynamicQuantSite::Gpu, h, err) &&
+        return load_dense_matrix(ar, src, DenseRole::Projection, eff_mode, DynamicQuantSite::Gpu, h, err) &&
                pack(h, w);
     };
     auto connection = [&](const ConnectionRefs& src, const TensorInfo* norm, Connection& dst) {
