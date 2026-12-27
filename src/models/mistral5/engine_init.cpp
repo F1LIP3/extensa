@@ -509,7 +509,11 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
     if (!store_spec(ar, cfg_, plan_.mtp_enabled, s, err))
         return false;
     plan_.host_experts_bytes = s.payload_bytes();
-    if (plan_.host_tier == HostExpertTier::ThreeTierMmapNvme) {
+    const bool prefer_mmap_store =
+        plan_.host_tier == HostExpertTier::ThreeTierMmapNvme ||
+        (s.payload_bytes() >= (4ull << 30) && query_host_mem_available() < s.payload_bytes() + (16ull << 30));
+    if (prefer_mmap_store) {
+        plan_.host_tier = HostExpertTier::ThreeTierMmapNvme;
         uint64_t fp;
         if (!expert_store_fingerprint(s, fp, err))
             return false;
