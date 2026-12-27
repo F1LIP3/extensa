@@ -46,6 +46,11 @@ struct Mistral5MxFp8Matrix {
     std::vector<uint8_t> ue8m0;  // one fresh scale per contiguous block of 32 weights
 };
 
+bool pack_merged_mxfp8(std::span<const float> merged, uint32_t rows, uint32_t cols,
+                       Mistral5MxFp8Matrix& out, std::string& err);
+bool pack_merged_q6(std::span<const float> merged, uint32_t rows, uint32_t cols,
+                    std::vector<uint8_t>& blocks, std::vector<float>& scales, std::string& err);
+
 class Mistral5LoraAdapter {
 public:
     Mistral5LoraAdapter() = default;
@@ -65,6 +70,7 @@ public:
     size_t pair_count() const { return pairs_.size(); }
     size_t skipped_tensor_count() const { return skipped_tensor_count_; }
     const Mistral5LoraPair* find(std::string_view target_weight_name) const;
+    bool verify_all_applied(std::string& err) const;
     bool was_merged(std::string_view target_weight_name) const;
 
     // The base remains BF16; the returned merged values stay FP32 all the way to quantization.

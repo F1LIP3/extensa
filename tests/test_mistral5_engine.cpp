@@ -10,6 +10,33 @@
 #include <map>
 #include <random>
 
+namespace extensa::models::mistral5 {
+struct MtpEngineTest {
+    static bool force(Mistral5Engine& e, std::span<const int32_t> window, std::vector<int32_t>& out, std::string& err) {
+        return e.verify(window, {}, {}, out, err);
+    }
+    static std::vector<uint8_t> cache(Mistral5Engine& e, uint32_t rows) {
+        std::string err;
+        std::vector<uint8_t> bytes(rows * sizeof(MtpKvRow));
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(e.stream_, err) &&
+                               cuda_copy_d2h(bytes.data(), e.mtp_.kv.contiguous, rows * 1024, err) &&
+                               cuda_copy_d2h(bytes.data() + rows * 1024, e.mtp_.index.contiguous, rows * 132, err),
+                           err.c_str());
+        return bytes;
+    }
+    static void keys(Mistral5Engine& e, int32_t token) {
+        std::string err;
+        auto pos = e.current_pos() - 1;
+        EXTENSA_ASSERT_MSG(e.mtp_step(token, pos, e.last_hidden_, MtpStepMode::FullDraft, err), err.c_str());
+        auto full = cache(e, pos + 1);
+        EXTENSA_ASSERT_MSG(cuda_memset_zero_async(e.mtp_.kv.contiguous + pos * 1024, 1024, e.stream_, err) &&
+                               cuda_memset_zero_async(e.mtp_.index.contiguous + pos * 132, 132, e.stream_, err) &&
+                               e.mtp_step(token, pos, e.last_hidden_, MtpStepMode::KeysOnly, err),
+                           err.c_str());
+        EXTENSA_ASSERT(full == cache(e, pos + 1));
+    }
+};
+} // namespace extensa::models::mistral5
 namespace {
 using namespace extensa;
 using namespace extensa::models::mistral5;
@@ -29,14 +56,27 @@ constexpr char params[] = R"({
 "experts_fake_quant":"mxfp4","router_bias_space":"score","use_load_balancing_bias":true,"expert_latent_rms_norm":true},
 "residual":{"wide_residual":{"num_residuals":3,"wide_embedding":false,"write_init_scale":1,
 "retention":{"init":0.999,"max_forget":0.1}}},
+"mtp":{"n_layers":1,"depth":3,"is_moe":true,"shortcut_moe":true,
+"dsa":{"topk":8,"n_heads":4,"head_dim":128,"fp8_indexer":true,"fp8_kv_cache":false}},
 "quantization":{"qformat_weight":"fp8_e4m3","qscheme_weight":"BLOCK","block_size_in":32,"block_size_out":1,
 "use_ue8m0_for_qscales":true,"quantize_attn_projections":true,"quantize_indexer_q_projection":true}
 })";
 
-void checkpoint(const fs::path& dir, bool q6 = false) {
+const std::map<std::string, std::pair<int, int>> targets{
+    {"layers.3.attention.wq", {1024, 256}},          {"layers.3.attention.wo", {256, 1024}},
+    {"layers.3.routed_expert_down_proj", {64, 256}}, {"layers.3.routed_expert_up_proj", {256, 64}},
+    {"layers.3.shared_experts.w1", {128, 256}},      {"layers.0.attention.wk", {768, 256}}};
+// Offsets in the second GDP block's six-way, head-major in_proj B.
+const std::map<std::string, uint32_t> fused_offsets{
+    {"layers.2.attention.wq", 0},         {"layers.2.attention.wk", 256},       {"layers.2.attention.wv", 1024},
+    {"layers.2.attention.wo_gate", 1408}, {"layers.2.attention.w_decay", 1536}, {"layers.2.attention.w_beta", 1538}};
+float sign(uint32_t j) { return ((j * 2654435761u) >> 31) ? 1.f : -1.f; }
+void checkpoint(const fs::path& dir, bool q6 = false, bool merged = false) {
     std::string json = params;
-    if (q6)
+    if (q6) {
         json.replace(json.find("256"), 3, "1024");
+        json.replace(json.find("true", json.find("\"shortcut_moe\"")), 4, "false");
+    }
     std::ofstream(dir / "params.json") << json;
     Mistral5Config cfg;
     std::string err;
@@ -48,6 +88,9 @@ void checkpoint(const fs::path& dir, bool q6 = false) {
     std::vector<uint8_t> data;
     for (auto& [name, t] : sorted) {
         auto start = data.size();
+        auto module = name.substr(0, name.rfind('.'));
+        bool target = !q6 && (targets.contains(module) || fused_offsets.contains(module));
+        uint32_t offset = fused_offsets.contains(module) ? fused_offsets.at(module) : 0;
         bool bytes = t.dtype == DType::U8, f32 = t.dtype == DType::F32;
         for (uint32_t j = 0; j < t.rows * std::max(1u, t.cols); j++) {
             if (bytes) {
@@ -66,6 +109,13 @@ void checkpoint(const fs::path& dir, bool q6 = false) {
                 v = 0.5f * r;
             if (name.ends_with("router_biases"))
                 v = j == 0 || j == 9 ? 1.f : 0.f;
+            if (target && name.ends_with(".weight")) {
+                v = std::round(v * 1024) / 1024;
+                if (merged)
+                    v += sign(j / t.cols + offset) * sign(j % t.cols) / 16;
+            }
+            if (target && merged && name.ends_with(".qscale_weight"))
+                v = 1.f / 4096;
             uint32_t bits = std::bit_cast<uint32_t>(v);
             for (int byte = f32 ? 0 : 2; byte < 4; byte++)
                 data.push_back(bits >> (8 * byte));
@@ -156,6 +206,175 @@ Rows exercise(const fs::path& dir, EngineOptions opt, bool serial) {
     EXTENSA_ASSERT(se.reset(err) && se.current_pos() == 0);
     return rows;
 }
+void spec_test(const fs::path& dir) {
+    EngineOptions opt;
+    opt.ctx_tokens = 64;
+    opt.draft_k = 3;
+    opt.min_draft_prob = 0;
+    Mistral5Engine spec, plain, mirror;
+    std::string err;
+    EXTENSA_ASSERT_MSG(spec.init(dir.string(), opt, err), err.c_str());
+    EXTENSA_ASSERT_MSG(mirror.init(dir.string(), opt, err), err.c_str());
+    opt.draft_k = 0;
+    EXTENSA_ASSERT_MSG(plain.init(dir.string(), opt, err), err.c_str());
+    auto se = server::bind_serve_engine(&spec);
+    EXTENSA_ASSERT(se.has_drafter() && spec.active_expert_slots() == 32 && !plain.has_drafter());
+    std::vector<int32_t> prompt{7, 20, 33, 46};
+    EXTENSA_ASSERT_MSG(spec.prefill(prompt, err) && plain.prefill(prompt, err) && mirror.prefill(prompt, err),
+                       err.c_str());
+    int32_t anchor = 12;
+    std::vector<int32_t> out;
+    auto compare = [&] {
+        std::vector<float> x, y;
+        EXTENSA_ASSERT(spec.current_pos() == plain.current_pos());
+        auto rows = spec.current_pos() - 1;
+        EXTENSA_ASSERT(MtpEngineTest::cache(spec, rows) == MtpEngineTest::cache(mirror, rows));
+        EXTENSA_ASSERT_MSG(spec.copy_logits_to_host(x, err) && plain.copy_logits_to_host(y, err), err.c_str());
+        double xx = 0, yy = 0, xy = 0;
+        float diff = 0;
+        for (size_t j = 0; j < x.size(); ++j) {
+            xx += x[j] * x[j];
+            yy += y[j] * y[j];
+            xy += x[j] * y[j];
+            diff = std::max(diff, std::abs(x[j] - y[j]));
+        }
+        double cos = xy / std::sqrt(xx * yy);
+        std::printf("M5 MTP pos=%d emitted=%zu max_abs=%.9g cos=%.10f\n", spec.current_pos(), out.size(), diff, cos);
+        EXTENSA_ASSERT(diff < 1e-4 && cos > 0.99999);
+        anchor = out.back();
+    };
+    for (unsigned accept : {0, 1, 2, 3, 0, 1, 2, 3}) {
+        MtpEngineTest::keys(spec, anchor);
+        std::array<int32_t, 4> window{anchor};
+        std::vector<int32_t> expected;
+        for (unsigned j = 0; j <= accept; ++j) {
+            int32_t next;
+            EXTENSA_ASSERT_MSG(mirror.forward_token(window[j], false, err) &&
+                                   plain.forward_token(window[j], true, err) && plain.sample_next({}, {}, next, err),
+                               err.c_str());
+            expected.push_back(next);
+            if (j < 3)
+                window[j + 1] = (next + (j == accept)) % 256;
+        }
+        EXTENSA_ASSERT_MSG(MtpEngineTest::force(spec, window, out, err), err.c_str());
+        EXTENSA_ASSERT(expected == out);
+        compare();
+    }
+    EXTENSA_ASSERT(se.stats().spec_rounds == 8 && se.stats().spec_drafted == 24 && se.stats().spec_accepted == 12);
+    std::vector<int32_t> recent{anchor};
+    SamplingParams p;
+    for (int round = 0; round < 6; ++round) {
+        if (round == 2) {
+            p.temperature = 0.8f;
+            p.repetition_penalty = 1.1f;
+        }
+        EXTENSA_ASSERT_MSG(se.speculative_step(anchor, 4, p, recent, out, err), err.c_str());
+        for (auto t : out) {
+            int32_t next;
+            EXTENSA_ASSERT_MSG(mirror.forward_token(anchor, false, err) && plain.forward_token(anchor, true, err) &&
+                                   plain.sample_next(p, recent, next, err),
+                               err.c_str());
+            EXTENSA_ASSERT(t == next);
+            recent.push_back(t);
+            anchor = t;
+        }
+        compare();
+    }
+    EXTENSA_ASSERT(se.stats().spec_drafted == 42);
+    std::printf("M5 MTP keys_only and committed KV/indexer rows bit-exact through %d tokens\n", spec.current_pos());
+    EXTENSA_ASSERT_MSG(se.speculative_step(anchor, 1, p, recent, out, err) && out.size() == 1, err.c_str());
+}
+
+void lora_test(const fs::path& dir) {
+    auto adapter = dir / "adapter", merged = dir / "merged";
+    EXTENSA_ASSERT(fs::create_directory(adapter) && fs::create_directory(merged));
+    checkpoint(merged, false, true);
+    std::ofstream(adapter / "adapter_config.json")
+        << R"({"peft_type":"LORA","r":1,"lora_alpha":2,"target_modules":["wq","wo","wk","w1","routed_expert_down_proj","routed_expert_up_proj"]})";
+    auto modules = targets;
+    modules["layers.2.attention.in_proj"] = {1544, 256};
+    modules["layers.3.experts.0.w1"] = {128, 64};
+    std::vector<float> data;
+    std::string header = "{";
+    for (auto& [name, shape] : modules) {
+        for (bool a : {true, false}) {
+            if (data.size())
+                header += ",";
+            auto start = data.size() * 4;
+            int rows = a ? 1 : shape.first, cols = a ? shape.second : 1;
+            for (int j = 0; j < rows * cols; ++j)
+                data.push_back(sign(j) * 0.25f);
+            header += "\"base_model.model." + name + (a ? ".lora_A" : ".lora_B") +
+                      ".weight\":{\"dtype\":\"F32\",\"shape\":[" + std::to_string(rows) + "," + std::to_string(cols) +
+                      "],\"data_offsets\":[" + std::to_string(start) + "," + std::to_string(data.size() * 4) + "]}";
+        }
+    }
+    header += "}";
+    while (header.size() % 8)
+        header += " ";
+    uint64_t len = header.size();
+    std::ofstream f(adapter / "adapter_model.safetensors", std::ios::binary);
+    f.write(reinterpret_cast<char*>(&len), 8);
+    f << header;
+    f.write(reinterpret_cast<char*>(data.data()), 4 * data.size());
+    f.close();
+    EngineOptions opt;
+    opt.ctx_tokens = 64;
+    opt.draft_k = 0;
+    opt.dense_mode = DenseQuantMode::AllMxFp8;
+    opt.lora_dir = adapter.string();
+    opt.lora_scale = 0.5f;
+    std::string err;
+    Mistral5Engine strict;
+    EXTENSA_ASSERT(!strict.init(dir.string(), opt, err) && err.find("routed-expert") != std::string::npos);
+    auto eval = [&](auto path) {
+        Mistral5Engine engine;
+        std::vector<float> row;
+        std::vector<int32_t> ids{7, 20, 33, 46, 59, 72, 85, 98, 111};
+        std::string error;
+        EXTENSA_ASSERT_MSG(engine.init(path.string(), opt, error) && engine.prefill(ids, error) &&
+                               engine.copy_logits_to_host(row, error),
+                           error.c_str());
+        return row;
+    };
+    opt.lora_partial = true;
+    auto actual = eval(dir);
+    opt.lora_dir.clear();
+    auto gold = eval(merged), base = eval(dir);
+    double xx = 0, yy = 0, xy = 0;
+    float diff = 0, change = 0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        xx += actual[i] * actual[i];
+        yy += gold[i] * gold[i];
+        xy += actual[i] * gold[i];
+        diff = std::max(diff, std::abs(actual[i] - gold[i]));
+        change = std::max(change, std::abs(actual[i] - base[i]));
+    }
+    auto top = [](auto& v) { return std::max_element(v.begin(), v.end()) - v.begin(); };
+    double cos = xy / std::sqrt(xx * yy);
+    std::printf("M5 LoRA cos=%.10f max_abs=%.9g top=%td/%td change=%.9g\n", cos, diff, top(actual), top(gold), change);
+    EXTENSA_ASSERT(cos > 0.9999 && top(actual) == top(gold) && change > 0.001f);
+    // Compare the FP32 host packer with the existing GPU packer on BF16-exact inputs.
+    std::vector<float> fp(4096);
+    std::vector<uint16_t> bf(fp.size());
+    for (size_t j = 0; j < fp.size(); ++j) {
+        fp[j] = float(int((j * 97) % 63) - 31) * std::ldexp(1.f, -int(j / 32 % 5));
+        bf[j] = std::bit_cast<uint32_t>(fp[j]) >> 16;
+    }
+    VramArena arena;
+    EXTENSA_ASSERT(arena.init(16384, err));
+    auto src = arena.alloc(8192);
+    auto packed = static_cast<uint8_t*>(arena.alloc(3200));
+    auto scales = static_cast<float*>(arena.alloc(8));
+    std::vector<uint8_t> qb, reference(3200);
+    std::vector<float> qs, reference_scales(2);
+    EXTENSA_ASSERT_MSG(pack_merged_q6(fp, 2, 2048, qb, qs, err) && cuda_copy_h2d(src, bf.data(), 8192, err) &&
+                           extensa::ops::quantize_bf16_to_q6_32(src, packed, scales, 2, 2048, err) &&
+                           cuda_copy_d2h(reference.data(), packed, 3200, err) &&
+                           cuda_copy_d2h(reference_scales.data(), scales, 8, err),
+                       err.c_str());
+    EXTENSA_ASSERT(qb == reference && qs == reference_scales);
+}
 } // namespace
 
 void test_mistral5_engine() {
@@ -165,8 +384,11 @@ void test_mistral5_engine() {
                ("extensa-m5-engine-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     EXTENSA_ASSERT(fs::create_directory(dir));
     checkpoint(dir);
+    spec_test(dir);
+    lora_test(dir);
     EngineOptions opt;
     opt.ctx_tokens = 64;
+    opt.draft_k = 0;
     for (uint32_t slots : {16, 8}) {
         opt.cache_slots = slots;
         auto a = exercise(dir, opt, false), b = exercise(dir, opt, true);
@@ -204,6 +426,9 @@ void test_mistral5_engine() {
                                engine.sample_next({}, ids, full, err),
                            err.c_str());
         EXTENSA_ASSERT(screened == full);
+        EXTENSA_ASSERT(engine.has_drafter());
+        std::vector<int32_t> step;
+        EXTENSA_ASSERT_MSG(engine.speculative_step(full, 3, {}, ids, step, err) && !step.empty(), err.c_str());
         std::printf("M5 Q6 screened/full top=%d/%d\n", screened, full);
     }
     fs::remove_all(dir);

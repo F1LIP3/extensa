@@ -361,6 +361,7 @@ bool Mistral5LoraAdapter::load(const std::string& lora_dir,
         return false;
     }
 
+    lora_scale_ = lora_scale;
     for (const auto& [target_weight, raw] : raw_pairs) {
         if (!raw.a || !raw.b) {
             err = "incomplete LoRA pair for target '" + target_weight + "'";
@@ -420,7 +421,6 @@ bool Mistral5LoraAdapter::load(const std::string& lora_dir,
         }
     }
     dir_ = lora_dir;
-    lora_scale_ = lora_scale;
     loaded_ = true;
     return true;
 }
@@ -517,16 +517,24 @@ bool Mistral5LoraAdapter::merge_to_fp32(std::string_view target_weight_name,
         err = "failed to read LoRA tensors for '" + canonical + "': " + read_err;
         return false;
     }
+    // Decode A once and accumulate contiguous rows, preserving rank order.
+    std::vector<float> a_fp32(size_t(pair.rank) * cols), delta(cols);
+    for (size_t i = 0; i < a_fp32.size(); ++i) a_fp32[i] = tensor_value(a, i, pair.a->dtype);
     for (uint32_t row = 0; row < rows; ++row) {
+        std::fill(delta.begin(), delta.end(), 0.f);
+        for (uint32_t rank = 0; rank < pair.rank; ++rank) {
+            const size_t b_index = static_cast<size_t>(pair.b_row_offset + row) * pair.rank + rank;
+            const float coefficient = tensor_value(b, b_index, pair.b->dtype);
+            const float* a_row = a_fp32.data() + size_t(rank) * cols;
+            for (uint32_t col = 0; col < cols; ++col) delta[col] += coefficient * a_row[col];
+        }
         for (uint32_t col = 0; col < cols; ++col) {
-            float delta = 0.0f;
-            for (uint32_t rank = 0; rank < pair.rank; ++rank) {
-                const size_t a_index = static_cast<size_t>(rank) * cols + col;
-                const size_t b_index = static_cast<size_t>(pair.b_row_offset + row) * pair.rank + rank;
-                delta += tensor_value(b, b_index, pair.b->dtype) * tensor_value(a, a_index, pair.a->dtype);
-            }
             const size_t index = static_cast<size_t>(row) * cols + col;
-            merged[index] += pair.scale * delta;
+            merged[index] += pair.scale * delta[col];
+            if (!std::isfinite(merged[index])) {
+                err = "non-finite merged LoRA weight: " + canonical;
+                return false;
+            }
         }
     }
     merged_.insert(canonical);
@@ -550,6 +558,65 @@ bool Mistral5LoraAdapter::quantize_merged_mxfp8(std::string_view target_weight_n
     }
     std::vector<float> merged;
     if (!merge_to_fp32(canonical, base_bf16, rows, cols, merged, err)) return false;
+    return pack_merged_mxfp8(merged, rows, cols, out, err);
+}
+
+bool Mistral5LoraAdapter::verify_all_applied(std::string& err) const {
+    for (const auto& [name, pair] : pairs_) {
+        if (!was_merged(name)) {
+            err = "unapplied Mistral 5 LoRA target: " + name;
+            return false;
+        }
+    }
+    return true;
+}
+
+// Same physical layout as fp8_pack.cu, with no intermediate BF16 rounding.
+bool pack_merged_q6(std::span<const float> merged, uint32_t rows, uint32_t cols,
+                    std::vector<uint8_t>& blocks, std::vector<float>& scales, std::string& err) {
+    if (!cols || cols % 1024 || merged.size() != size_t(rows) * cols) {
+        err = "invalid merged Q6 dimensions";
+        return false;
+    }
+    blocks.assign(merged.size() / 1024 * 800, 0);
+    scales.resize(rows);
+    for (size_t r = 0; r < rows; ++r) {
+        auto row = merged.subspan(r * cols, cols);
+        float peak = 0;
+        for (float v : row) {
+            if (!std::isfinite(v)) {
+                err = "non-finite merged Q6 weight";
+                return false;
+            }
+            peak = std::max(peak, std::abs(v));
+        }
+        scales[r] = peak ? std::max(peak / (31.f * 256), 1e-30f) : 1.f;
+        float inv = 1.f / scales[r];
+        for (size_t c = 0; c < cols; c += 32) {
+            auto block = blocks.data() + (r * cols + c) / 1024 * 800;
+            float amax = 0;
+            for (size_t j = 0; j < 32; ++j) amax = std::max(amax, std::abs(row[c+j] * inv));
+            auto gs = block[768 + c % 1024 / 32] = f32_to_e4m3(amax / 31.f);
+            float scale = e4m3_to_f32(gs);
+            for (unsigned j = 0; j < 32; ++j) {
+                unsigned u = 32 + (scale ? std::clamp(int(std::nearbyint(row[c+j] * inv / scale)), -31, 31) : 0);
+                unsigned chunk = (c % 1024 + j) / 16;
+                unsigned pair = (chunk / 8 * 4 + chunk % 4) * 2 + chunk % 8 / 4;
+                unsigned lane = j % 8 / 2 + j % 2 * 4;
+                block[chunk * 8 + j % 16 / 8 * 4 + lane / 2] |= (u & 15) << (lane % 2 * 4);
+                block[512 + pair * 4 + j % 2 * 2 + j % 16 / 8] |= (u >> 4) << (j % 8 / 2 * 2);
+            }
+        }
+    }
+    return true;
+}
+
+bool pack_merged_mxfp8(std::span<const float> merged, uint32_t rows, uint32_t cols,
+                       Mistral5MxFp8Matrix& out, std::string& err) {
+    if (!cols || cols % 32 || merged.size() != size_t(rows) * cols) {
+        err = "invalid merged MXFP8 dimensions";
+        return false;
+    }
     Mistral5MxFp8Matrix quantized;
     quantized.rows = rows;
     quantized.cols = cols;

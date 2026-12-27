@@ -39,6 +39,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -200,6 +201,7 @@ void print_usage() {
         "  minimal->low and medium->high and maps numbers onto those levels.\n"
         "  Warm expert profile (generate/serve, override with --expert-profile): $XDG_CACHE_HOME/extensa/warm-cache/<model>-<hash>.bin\n"
         "  (~/.cache/... without XDG_CACHE_HOME), read fallback <model_dir>/.extensa-warm-cache.bin.\n"
+        "  Mistral 5: --mtp | --no-mtp | --spec-draft-k 0..3 (default auto), --lora-partial skips routed experts.\n"
         "  --lora-allow-unapplied: skip unsupported routed-expert tensors in --lora (default: strict).\n"
         "  --dflash: if the optional drafter fails to load, warn and continue without speculation.\n"
         "  --spec-relaxed (qwen4_moe): bare, 1, on or true = preset 0.5/1.2; 1.0 = tau 1; 0 or off disables.\n"
@@ -282,7 +284,7 @@ bool normalize_bind_host_cli(std::string& host, bool& loopback, std::string& err
 bool cli_flag_takes_value(std::string_view a) {
     static constexpr std::string_view kValueFlags[] = {
         "--ctx", "--prompt", "--prompt-file", "--prompt-ids-file", "--image", "--out", "--lora", "--lora-scale",
-        "--dflash", "--spec-window", "--expert-profile", "--effort", "--max-tokens", "--temp", "--top-p", "--top-k",
+        "--dflash", "--spec-window", "--spec-draft-k", "--expert-profile", "--effort", "--max-tokens", "--temp", "--top-p", "--top-k",
         "--rep-penalty", "--seed", "--host", "--port", "--model-name", "--api-key-file", "--cors-origin",
         "--idle-sleep", "--sse-keepalive-ms", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
         "--min-p", "--dense-mode", "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from", "--prefill-stride",
@@ -1609,15 +1611,29 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
     std::vector<int32_t> generated;
     limit = std::min<uint32_t>(limit, engine.max_ctx() - ids.size() + 1);
     generated.reserve(limit);
-    int32_t token = -1;
-    for (uint32_t j = 0; j < limit; ++j) {
-        if (j == 0) {
-            if (!engine.sample_next(sampling, generated, token, err)) return 1;
-        } else if (!engine.forward_token_and_sample(generated.back(), sampling, generated, token, err)) return 1;
-        if (token == tok.eos_token_id() || token == tok.eot_token_id()) break;
-        generated.push_back(token);
-        auto piece = tok.decode_token(token);
-        std::fwrite(piece.data(), 1, piece.size(), stdout);
+    std::vector<int32_t> step;
+    step.reserve(4);
+    bool stop = false;
+    while (!stop && generated.size() < limit) {
+        step.clear();
+        if (generated.empty()) {
+            step.resize(1);
+            if (!engine.sample_next(sampling, generated, step.front(), err)) return 1;
+        } else if (engine.has_drafter()) {
+            if (!engine.speculative_step(generated.back(), limit - generated.size(), sampling, generated, step, err)) return 1;
+        } else {
+            step.resize(1);
+            if (!engine.forward_token_and_sample(generated.back(), sampling, generated, step.front(), err)) return 1;
+        }
+        for (auto token : step) {
+            if (token == tok.eos_token_id() || token == tok.eot_token_id()) {
+                stop = true;
+                break;
+            }
+            generated.push_back(token);
+            auto piece = tok.decode_token(token);
+            std::fwrite(piece.data(), 1, piece.size(), stdout);
+        }
         std::fflush(stdout);
     }
     double pp = std::chrono::duration<double>(ready - start).count();
@@ -1679,6 +1695,7 @@ int main(int argc, char** argv) {
     std::string lora_dir;
     float lora_scale = 1.0f;
     bool lora_allow_unapplied = false;
+    std::optional<uint32_t> mtp_depth;
     std::string dflash_dir;
     uint32_t spec_window = 8;
     bool spec_relaxed_set = false;
@@ -1739,7 +1756,16 @@ int main(int argc, char** argv) {
             out_path = argv[++i];
         } else if (a == "--lora" && i + 1 < argc) {
             lora_dir = argv[++i];
-        } else if (a == "--lora-allow-unapplied") {
+        } else if (a == "--mtp" || a == "--no-mtp") {
+            mtp_depth = a == "--mtp" ? UINT32_MAX : 0u;
+        } else if (a == "--spec-draft-k" && i + 1 < argc) {
+            uint32_t k;
+            if (!parse_u32_cli(argv[++i], k, 0, 3)) {
+                std::fprintf(stderr, "invalid --spec-draft-k (expected 0..3)\n");
+                return 2;
+            }
+            mtp_depth = k;
+        } else if (a == "--lora-allow-unapplied" || a == "--lora-partial") {
             lora_allow_unapplied = true;
         } else if (a == "--lora-scale" && i + 1 < argc) {
             if (!parse_f32_cli(argv[++i], lora_scale)) {
@@ -2063,9 +2089,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (mtp_depth && arch != ModelArch::Mistral5) {
+        std::fprintf(stderr, "MTP options require Mistral 5\n");
+        return 2;
+    }
     if (arch == ModelArch::Mistral5) {
 #ifdef EXTENSA_MODEL_MISTRAL5
-        if ((kv_mode_explicit && !fp8_kv && !bf16_kv) || !lora_dir.empty() || !dflash_dir.empty() ||
+        if ((kv_mode_explicit && !fp8_kv && !bf16_kv) || !dflash_dir.empty() ||
             !image_paths.empty() || json_object_mode || !json_schema_file.empty()) {
             std::fprintf(stderr, "unsupported Mistral 5 option (text only, fp8 or bf16 KV)\n");
             return 2;
@@ -2075,6 +2105,10 @@ int main(int argc, char** argv) {
             return 2;
         }
         m5::EngineOptions opt;
+        opt.draft_k = mtp_depth;
+        opt.lora_dir = lora_dir;
+        opt.lora_scale = lora_scale;
+        opt.lora_partial = lora_allow_unapplied;
         opt.ctx_tokens = ctx_tokens;
         opt.expert_store = expert_store;
         opt.bf16_kv = bf16_kv;

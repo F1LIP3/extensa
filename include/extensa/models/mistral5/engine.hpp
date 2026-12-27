@@ -1,6 +1,8 @@
 #pragma once
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/models/mistral5/weights.hpp"
+#include "extensa/models/mistral5/mtp.hpp"
+#include "extensa/models/mistral5/lora.hpp"
 #include "extensa/models/mistral5/ops_gdp.hpp"
 #include "extensa/models/mistral5/ops_dsa.hpp"
 #include "extensa/ops/cpu_mxfp4.hpp"
@@ -17,11 +19,16 @@ struct EngineOptions {
     ExpertStoreOptions expert_store;
     bool bf16_kv = false;
     float min_p = 0;
+    std::string lora_dir;
+    float lora_scale = 1;
+    bool lora_partial = false;
+    std::optional<uint32_t> draft_k; // absent: auto, 0: disabled
+    float min_draft_prob = 0.05f;
     uint64_t headroom_bytes = 256ull << 20;
 };
 
 class Mistral5Engine {
-public:
+  public:
     ~Mistral5Engine();
     bool init(const std::string&, const EngineOptions&, std::string&);
     const Mistral5MemoryPlan& plan() const { return plan_; }
@@ -29,7 +36,7 @@ public:
     uint32_t max_ctx() const { return plan_.ctx_tokens; }
     int32_t current_pos() const { return static_cast<int32_t>(history_.size()); }
     uint32_t active_expert_slots() const { return plan_.expert_cache_slots; }
-    bool has_drafter() const { return false; }
+    bool has_drafter() const { return plan_.mtp_enabled && !gated_; }
     const server::ServeEngineStats& stats() const { return stats_; }
     RadixCacheStats radix_cache_stats() const { return {}; }
     uint32_t kv_page_tokens() const { return kKvPageTokens; }
@@ -46,12 +53,10 @@ public:
     bool forward_token_and_sample(int32_t, const SamplingParams&, const std::vector<int32_t>&, int32_t&, std::string&,
                                   const server::JsonGrammarRunner* = nullptr, server::ToolChoiceRunner* = nullptr);
     bool speculative_step(int32_t, uint32_t, const SamplingParams&, const std::vector<int32_t>&, std::vector<int32_t>&,
-                          std::string& err, server::JsonGrammarRunner*, server::ToolChoiceRunner*) {
-        err = "Mistral 5 drafter unavailable";
-        return false;
-    }
+                          std::string& err, server::JsonGrammarRunner* = nullptr, server::ToolChoiceRunner* = nullptr);
 
-private:
+  private:
+    friend struct MtpEngineTest;
     struct Matrix {
         uint32_t rows{}, cols{};
         uint16_t* bf{};
@@ -71,13 +76,20 @@ private:
         kernels::DsaKvView kv;
         kernels::DsaIdxKvView index;
     };
-    bool load_weights(const SafeTensorsArchive&, const WeightMap&, std::string&);
+    bool load_weights(const SafeTensorsArchive&, const WeightMap&, Mistral5LoraAdapter&, std::string&);
     bool init_store(const SafeTensorsArchive&, const std::string&, const EngineOptions&, std::string&);
     uint64_t workspace(uint8_t*);
     bool linear(const Matrix&, const float*, float*, uint32_t, std::string&);
     bool run(std::span<const int32_t>, bool, std::string&);
     bool mix_gdp(const Block&, uint32_t, std::string&);
-    bool mix_dsa(const Block&, uint32_t, std::string&);
+    bool mix_dsa(const Block&, uint32_t, uint32_t, std::string&, bool keys_only = false);
+    bool mtp_step(int32_t, uint32_t, const float*, MtpStepMode, std::string&);
+    bool catchup(std::span<const int32_t>, std::string&);
+    bool verify(std::span<const int32_t>, const SamplingParams&, const std::vector<int32_t>&, std::vector<int32_t>&,
+                std::string&);
+    bool sample_row(const SamplingParams&, std::span<const int32_t>, uint64_t, int32_t&, std::string&,
+                    const server::JsonGrammarRunner* = nullptr, server::ToolChoiceRunner* = nullptr);
+    bool shared_ffn(const Block&, uint32_t, std::string&);
     bool route(const Block&, uint32_t, uint32_t, std::string&);
     bool decode_experts(uint32_t, std::string&);
     bool grouped_experts(uint32_t, uint32_t, std::string&);
@@ -106,7 +118,17 @@ private:
     std::vector<uint32_t> cold_;
     std::vector<IoReadReq> requests_;
     uint8_t *io_base_{}, *stage_{};
-    Matrix head_;
+    Matrix head_, mtp_linear_;
+    Block mtp_;
+    Mistral5MtpDrafter drafter_;
+    void* residual_blas_{};
+    bool verifying_{}, gated_{}, automatic_{};
+    uint32_t verify_layer_{}, timed_rounds_{};
+    MtpSpecCost cost_;
+    double emitted_{};
+    std::vector<int32_t> recent_;
+    float *norm_e_{}, *norm_h_{}, *mtp_norm_{}, *concat_{}, *residual_{}, *draft_hidden_{};
+    float *last_hidden_{}, *trunk_{}, *verify_qkv_{}, *verify_ab_{}, *shortcut_rows_{}, *shared_rows_{};
     float *readout_{}, *final_norm_{};
     uint16_t *h_{}, *emb_{}, *ws_w_{}, *ws_x_{};
     uint64_t ws_elements_{};
