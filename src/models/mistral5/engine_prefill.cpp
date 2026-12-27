@@ -68,20 +68,331 @@ bool Mistral5Engine::grouped_experts(uint32_t base, uint32_t n, std::string& err
     return true;
 }
 
+// Workspace of a bulk pass over n tokens. Leaves the live pointers alone.
+uint64_t Mistral5Engine::bulk_bytes(uint32_t n) {
+    bulk_n_ = n;
+    // Sizing run: workspace() overwrites its pointers, so point them back at the regular allocation.
+    const uint64_t bytes = workspace(nullptr);
+    bulk_n_ = 0;
+    workspace(ws_base_);
+    return bytes;
+}
+
+uint32_t Mistral5Engine::bulk_slots(uint32_t n) {
+    return uint32_t((bulk_bytes(n) + layout_.slot_bytes - 1) / layout_.slot_bytes);
+}
+
+// Move the experts out of the first `count` cache slots. The LRU order is untouched, so reclaim_slots() restores
+// the exact previous state.
+bool Mistral5Engine::lend_slots(uint32_t count, std::string& err) {
+    if (!cuda_stream_sync(copy_stream_, err) || !cuda_stream_sync(evict_stream_, err))
+        return false;
+    lent_base_ = cache_.base();
+    lent_.assign(count, UINT32_MAX);
+    const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
+    const uint32_t first = lent_host_.empty() ? 0 : spare_host_base_ + spare_vram_.size();
+    for (uint32_t id = 0; id < slots_.size(); ++id) {
+        if (slots_[id] < lent_base_ || slots_[id] >= lent_base_ + count * layout_.slot_bytes)
+            continue;
+        const uint32_t j = (slots_[id] - lent_base_) / layout_.slot_bytes;
+        lent_[j] = id;
+        if (lent_host_.empty())
+            continue;
+        // An expert that stayed put since the last pass still has its copy.
+        if (lent_host_[j] != id &&
+            !cuda_copy_d2h_async(host_.host_base() + (first + j) * stride, slots_[id], layout_.slot_bytes,
+                                 evict_stream_, err))
+            return false;
+        lent_host_[j] = id;
+    }
+    if (!cuda_stream_sync(evict_stream_, err)) {
+        std::fill(lent_host_.begin(), lent_host_.end(), UINT32_MAX);
+        return false;
+    }
+    for (uint32_t j = 0; j < count; ++j)
+        if (lent_[j] != UINT32_MAX) {
+            slots_[lent_[j]] = nullptr;
+            if (!lent_host_.empty())
+                cold_index_[lent_[j]] = first + j;
+        }
+    return true;
+}
+
+bool Mistral5Engine::reclaim_slots(std::string& err) {
+    const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
+    bool ok = true;
+    for (uint32_t j = 0; j < lent_.size(); ++j) {
+        const uint32_t id = lent_[j];
+        if (id == UINT32_MAX)
+            continue;
+        auto* dst = lent_base_ + j * layout_.slot_bytes;
+        ok = ok && cuda_copy_h2d_async(dst, host_.host_base() + (cold_index_.empty() ? id : cold_index_[id]) * stride,
+                                       layout_.slot_bytes, copy_stream_, err);
+        slots_[id] = dst;
+    }
+    lent_.clear();
+    std::string sync_err;
+    if (!cuda_stream_sync(copy_stream_, ok ? err : sync_err))
+        ok = false;
+    return ok;
+}
+
+// Run one layer's experts for a whole pass on the auxiliary stream. Resident experts start at once while the cold
+// ones stream through two staging buffers. The plan is built on the host, which has to see the routes anyway.
+bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err) {
+    const auto& m = cfg_.moe;
+    const uint32_t pairs = n * m.top_k, limit = std::min(bulk_n_ * m.top_k, kBulkPairs);
+    const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
+    const uint64_t entries = m.num_experts + uint64_t(bulk_max_) * m.top_k / kBulkPiece;
+    auto* ids = reinterpret_cast<int32_t*>(bulk_host_.host_base());
+    auto* weights = reinterpret_cast<float*>(ids + uint64_t(bulk_max_) * m.top_k);
+    auto* tok = reinterpret_cast<uint32_t*>(weights + uint64_t(bulk_max_) * m.top_k);
+    auto* pair_w = reinterpret_cast<float*>(tok + uint64_t(bulk_max_) * m.top_k);
+    auto* slot = reinterpret_cast<const uint8_t**>(pair_w + uint64_t(bulk_max_) * m.top_k);
+    auto* off = reinterpret_cast<uint32_t*>(slot + entries);
+    auto* count = off + entries;
+    if (!cuda_copy_d2h_async(ids, routes_, 4ull * pairs, stream_, err) ||
+        !cuda_copy_d2h_async(weights, route_w_, 4ull * pairs, stream_, err) || !cuda_stream_sync(stream_, err))
+        return false;
+
+    std::vector<uint32_t> uses(m.num_experts), next(m.num_experts);
+    for (uint32_t j = 0; j < pairs; ++j) {
+        if (uint32_t(ids[j]) >= m.num_experts) {
+            err = "invalid router index";
+            return false;
+        }
+        ++uses[ids[j]];
+    }
+    struct Wave {
+        uint32_t entry, entries, pair, pairs, cold, colds;
+    };
+    std::vector<Wave> waves;
+    std::vector<uint32_t> cold;
+    uint32_t entry = 0, pair = 0;
+    for (bool resident : {true, false}) {
+        bool open = false;
+        for (uint32_t id = 0; id < m.num_experts; ++id) {
+            if (!uses[id] || bool(slots_[base + id]) != resident)
+                continue;
+            if (!open || waves.back().pairs + uses[id] > limit || waves.back().colds == kBulkStage)
+                waves.push_back({entry, 0, pair, 0, uint32_t(cold.size()), 0});
+            open = true;
+            auto& w = waves.back();
+            const uint8_t* src = slots_[base + id];
+            if (!resident) {
+                src = bulk_stage_ + (((bulk_wave_ + waves.size()) & 1) * kBulkStage + w.colds++) * layout_.slot_bytes;
+                cold.push_back(base + id);
+            }
+            next[id] = pair;
+            for (uint32_t done = 0; done < uses[id]; done += kBulkPiece, ++entry, ++w.entries) {
+                slot[entry] = src;
+                off[entry] = w.pairs + done;
+                count[entry] = std::min(kBulkPiece, uses[id] - done);
+            }
+            w.pairs += uses[id];
+            pair += uses[id];
+            (resident ? stats_.expert_cache_hits : stats_.expert_cache_misses) += uses[id];
+        }
+    }
+    for (uint32_t j = 0; j < pairs; ++j) {
+        const uint32_t dst = next[ids[j]]++;
+        tok[dst] = j / m.top_k;
+        pair_w[dst] = weights[j];
+    }
+    auto s = moe_aux_stream_;
+    if (!cuda_copy_h2d_async(pair_tok_, tok, 4ull * pairs, s, err) ||
+        !cuda_copy_h2d_async(pair_w_, pair_w, 4ull * pairs, s, err) ||
+        !cuda_copy_h2d_async(unique_, slot, 8ull * entry, s, err) ||
+        !cuda_copy_h2d_async(off_, off, 4ull * entry, s, err) ||
+        !cuda_copy_h2d_async(count_, count, 4ull * entry, s, err))
+        return false;
+    for (size_t j = 0; j < waves.size(); ++j) {
+        const auto& w = waves[j];
+        const uint32_t buf = (bulk_wave_ + j + 1) & 1;
+        if (w.colds) {
+            if (!cuda_stream_wait_event(copy_stream_, bulk_done_[buf], err))
+                return false;
+            for (uint32_t c = 0; c < w.colds; ++c) {
+                const uint32_t id = cold[w.cold + c];
+                if (!cuda_copy_h2d_async(bulk_stage_ + (buf * kBulkStage + c) * layout_.slot_bytes,
+                                         host_.host_base() + (cold_index_.empty() ? id : cold_index_[id]) * stride,
+                                         layout_.slot_bytes, copy_stream_, err))
+                    return false;
+            }
+            if (!cuda_event_record(bulk_ready_[buf], copy_stream_, err) ||
+                !cuda_stream_wait_event(s, bulk_ready_[buf], err))
+                return false;
+        }
+        if (!gpu::mxfp4_experts_batch_grouped(unique_ + w.entry, off_ + w.entry, count_ + w.entry, w.entries,
+                                              pair_tok_ + w.pair, pair_w_ + w.pair, latent_, experts_, gpu_, n,
+                                              w.pairs, layout_, cfg_.squared_relu_tanh_clamp_scale, s, err,
+                                              bulk_path_, j == 0) ||
+            (w.colds && !cuda_event_record(bulk_done_[buf], s, err)))
+            return false;
+    }
+    bulk_wave_ += waves.size();
+    return cuda_event_record(done_, s, err);
+}
+
+bool Mistral5Engine::bulk_block(size_t j, uint32_t n, std::string& err) {
+    const auto& b = blocks_[j];
+    const auto& desc = cfg_.blocks[j];
+    const auto& m = cfg_.moe;
+    const uint64_t d = cfg_.dim;
+    const bool moe = desc.ffn == FfnKind::Moe;
+    auto rows = [&](auto&& body) {
+        for (uint32_t t = 0; t < n; t += kBulkRows)
+            if (!body(t, std::min(kBulkRows, n - t), h_ + 3 * d * t))
+                return false;
+        return true;
+    };
+    auto read = [&](const Connection& c, const uint16_t* h, uint32_t count) {
+        return kernels::wide_res_read_rmsnorm(h, c.read, c.norm, nullptr, x_, d, count, cfg_.norm_eps, stream_, err);
+    };
+    auto write = [&](const Connection& c, uint16_t* h, const float* delta, uint32_t count,
+                     const float* add = nullptr) {
+        return kernels::wide_res_write(h, delta, add, false, c.write, c.retention, d, count,
+                                       cfg_.wide_residual.retention_max_forget, stream_, err);
+    };
+    if (moe) {
+        const auto space =
+            m.router_bias_space == RouterBiasSpace::Score ? ops::RouterBiasSpace::Score : ops::RouterBiasSpace::Logit;
+        if (!rows([&](uint32_t t, uint32_t count, uint16_t* h) {
+                return kernels::wide_res_read_rmsnorm(h, b.shortcut, b.pre_norm, nullptr, route_x_, d, count,
+                                                      cfg_.norm_eps, stream_, err) &&
+                       ops::router_gemv_topk_m5(b.gate, b.bias, route_x_, router_, routes_ + t * m.top_k,
+                                                route_w_ + t * m.top_k, count, m.num_experts, m.top_k, d, space,
+                                                m.routed_scale, stream_, err) &&
+                       linear(b.down, route_x_, latent_ + uint64_t(t) * m.expert_latent_dim, count, err);
+            }) ||
+            !bulk_experts(cfg_.expert_slot_id(desc.moe_index, 0), n, err))
+            return false;
+    }
+    if (!rows([&](uint32_t t, uint32_t count, uint16_t* h) {
+            return read(b.mix, h, count) &&
+                   (b.state ? mix_gdp(b, count, err) : mix_dsa(b, count, current_pos() + t, err)) &&
+                   write(b.mix, h, delta_, count);
+        }))
+        return false;
+    if (desc.ffn == FfnKind::None)
+        return true;
+    if (moe && !cuda_stream_wait_event(stream_, done_, err))
+        return false;
+    const auto* up = b.up.bf ? b.up.bf : b.up_exact;
+    return rows([&](uint32_t t, uint32_t count, uint16_t* h) {
+        if (!read(b.ffn, h, count) || !shared_ffn(b, count, err))
+            return false;
+        if (!moe)
+            return write(b.ffn, h, delta_, count);
+        return ops::moe_latent_sum_rmsnorm_m5(gpu_ + uint64_t(t) * m.expert_latent_dim, nullptr, nullptr, b.latent_norm,
+                                              normalized_, count, m.expert_latent_dim, cfg_.norm_eps, stream_, err) &&
+               (up ? blas_.gemm_bf16_batch(up, normalized_, x_, count, d, m.expert_latent_dim, ws_x_, stream_, err)
+                   : linear(b.up, normalized_, x_, count, err)) &&
+               write(b.ffn, h, x_, count, delta_);
+    });
+}
+
+bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err, CancelCheck cancel, bool* cancelled) {
+    const uint32_t n = tokens.size();
+    const uint64_t d = cfg_.dim;
+    for (auto token : tokens)
+        if (uint32_t(token) >= cfg_.vocab_size) {
+            err = "token outside vocabulary";
+            return false;
+        }
+    logits_valid_ = false;
+    if (!cuda_stream_sync(stream_, err) || !cuda_stream_sync(moe_aux_stream_, err) || !lend_slots(bulk_slots(n), err))
+        return false;
+    bulk_n_ = n;
+    workspace(lent_base_);
+    auto pass = [&] {
+        std::vector<uint16_t> input(std::min<uint64_t>(n, kBulkRows) * d);
+        for (uint32_t t = 0; t < n; t += kBulkRows) {
+            const uint32_t rows = std::min(kBulkRows, n - t);
+            for (uint32_t j = 0; j < rows; ++j)
+                std::copy_n(embedding_.data() + size_t(tokens[t + j]) * d, d, input.data() + j * d);
+            // The source is reused, so wait for the copy.
+            if (!cuda_copy_h2d_async(emb_, input.data(), 2ull * rows * d, stream_, err) ||
+                !cuda_stream_sync(stream_, err) ||
+                !kernels::wide_res_init(emb_, h_ + 3 * d * t, d, rows, stream_, err))
+                return false;
+        }
+        for (size_t j = 0; j < blocks_.size(); ++j) {
+            if (cancel.is_cancelled()) {
+                if (cancelled)
+                    *cancelled = true;
+                err = "prefill cancelled";
+                return false;
+            }
+            if (!bulk_block(j, n, err))
+                return false;
+        }
+        for (uint32_t t = 0; has_drafter() && t < n; t += kBulkRows) {
+            const auto part = tokens.subspan(t, std::min(kBulkRows, n - t));
+            if (!kernels::wide_res_read_rmsnorm(h_ + 3 * d * t, readout_, final_norm_, nullptr, trunk_, d, part.size(),
+                                                cfg_.norm_eps, stream_, err) ||
+                !catchup(part, err))
+                return false;
+            history_.insert(history_.end(), part.begin(), part.end());
+        }
+        return true;
+    };
+    const size_t before = history_.size();
+    bool ok = pass();
+    // Nothing may still touch the borrowed slots when their experts return.
+    std::string restore_err;
+    for (auto s : {copy_stream_, moe_aux_stream_, stream_})
+        if (!cuda_stream_sync(s, restore_err) && ok) {
+            err = restore_err;
+            ok = false;
+        }
+    bulk_n_ = 0;
+    workspace(ws_base_);
+    if (!reclaim_slots(restore_err) && ok) {
+        err = restore_err;
+        ok = false;
+    }
+    if (!ok) {
+        // The recurrent state is part way through the pass.
+        reset(restore_err);
+        return false;
+    }
+    history_.resize(before);
+    history_.insert(history_.end(), tokens.begin(), tokens.end());
+    stats_.tokens_processed += n;
+    return true;
+}
+
+bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& err, CancelCheck cancel,
+                                    bool* cancelled) {
+    while (!ids.empty()) {
+        if (cancel.is_cancelled()) {
+            if (cancelled)
+                *cancelled = true;
+            err = "prefill cancelled";
+            return false;
+        }
+        size_t n = std::min<size_t>(chunk_, ids.size());
+        if (bulk_max_ && ids.size() > kBulkMinTokens) {
+            // The last token takes the regular path, which leaves its logits in the regular workspace.
+            n = std::min<size_t>(bulk_max_, ids.size() - 1);
+            if (n % kBulkRows == 1)
+                --n;  // single rows select the decode kernels
+            if (!run_bulk(ids.first(n), err, cancel, cancelled))
+                return false;
+        } else if (!run(ids.first(n), n == ids.size(), err))
+            return false;
+        ids = ids.subspan(n);
+    }
+    return cuda_stream_sync(stream_, err);
+}
+
 bool Mistral5Engine::prefill(std::span<const int32_t> ids, std::string& err) {
     if (ids.empty() || ids.size() > max_ctx()) {
         err = "empty or oversized prompt";
         return false;
     }
-    if (!reset(err))
-        return false;
-    while (!ids.empty()) {
-        auto n = std::min<size_t>(chunk_, ids.size());
-        if (!run(ids.first(n), n == ids.size(), err))
-            return false;
-        ids = ids.subspan(n);
-    }
-    return cuda_stream_sync(stream_, err);
+    return reset(err) && prefill_tokens(ids, err);
 }
 
 bool Mistral5Engine::prefill_cached(const std::vector<int32_t>& ids, uint32_t& cached, std::string& err, uint32_t,
@@ -99,19 +410,6 @@ bool Mistral5Engine::prefill_cached(const std::vector<int32_t>& ids, uint32_t& c
         cached = history_.size();
     else if (!reset(err))
         return false;
-    auto remaining = std::span(ids).subspan(cached);
-    while (!remaining.empty()) {
-        if (cancel.is_cancelled()) {
-            if (cancelled)
-                *cancelled = true;
-            err = "prefill cancelled";
-            return false;
-        }
-        auto n = std::min<size_t>(chunk_, remaining.size());
-        if (!run(remaining.first(n), n == remaining.size(), err))
-            return false;
-        remaining = remaining.subspan(n);
-    }
-    return cuda_stream_sync(stream_, err);
+    return prefill_tokens(std::span(ids).subspan(cached), err, cancel, cancelled);
 }
 } // namespace extensa::models::mistral5

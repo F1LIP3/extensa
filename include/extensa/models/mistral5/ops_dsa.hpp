@@ -154,6 +154,16 @@ bool dsa_indexer_topk_select(const float* scores_f32_dev,
                              void* stream,
                              std::string& err);
 
+// Same selection for one row of seq_len scores, spread over many CTAs. Worth it for long contexts.
+uint64_t dsa_select_tiled_workspace_bytes(uint64_t max_seq);
+bool dsa_indexer_topk_select_tiled(const float* scores_f32_dev,
+                                   int32_t* out_indices_dev,
+                                   uint64_t seq_len,
+                                   uint32_t topk,
+                                   void* ws_dev,
+                                   void* stream,
+                                   std::string& err);
+
 // Append main DSA K, V [batch, 256] (BF16 or FP32) at positions [base_pos .. base_pos + batch - 1]
 // into either 528 B/tok fp8_ds_mla (amax_floor = 0.0) or 1024 B/tok BF16 KV cache.
 bool dsa_kv_append(const void* k_in_dev,

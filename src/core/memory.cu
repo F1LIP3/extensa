@@ -1255,9 +1255,9 @@ bool cuda_sync(std::string& err) {
     return check_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize", err);
 }
 
-bool cuda_stream_create(void*& out_stream, std::string& err) {
+bool cuda_stream_create(void*& out_stream, std::string& err, int priority) {
     cudaStream_t s = nullptr;
-    if (!check_cuda(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "cudaStreamCreate", err)) return false;
+    if (!check_cuda(cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, priority), "cudaStreamCreate", err)) return false;
     out_stream = static_cast<void*>(s);
     return true;
 }

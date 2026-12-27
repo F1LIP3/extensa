@@ -110,6 +110,14 @@ class Mistral5Engine {
     void plan_swap(uint32_t);
     bool run_swaps(uint32_t, uint32_t, void*, std::string&);
     bool finish_moe(const Block&, uint32_t, std::string&);
+    bool prefill_tokens(std::span<const int32_t>, std::string&, CancelCheck = {}, bool* = nullptr);
+    uint64_t bulk_bytes(uint32_t);
+    uint32_t bulk_slots(uint32_t);
+    bool lend_slots(uint32_t, std::string&);
+    bool reclaim_slots(std::string&);
+    bool run_bulk(std::span<const int32_t>, std::string&, CancelCheck, bool*);
+    bool bulk_block(size_t, uint32_t, std::string&);
+    bool bulk_experts(uint32_t, uint32_t, std::string&);
 
     Mistral5Config cfg_;
     Mistral5MemoryPlan plan_;
@@ -157,6 +165,24 @@ class Mistral5Engine {
     bool graph_{};
     uint64_t graph_replays_{};
     std::vector<void*> graphs_;
+    // Bulk prefill runs up to kBulkTokens through one layer at a time, so each cold expert crosses PCIe once per
+    // pass. Its workspace is borrowed from a contiguous run of expert cache slots and returned afterwards.
+    // Dense layers and mixers still work on kBulkRows at a time.
+    static constexpr uint32_t kBulkTokens = 16384, kBulkRows = 2048, kBulkMinTokens = 128;
+    static constexpr uint32_t kBulkPairs = 16384;  // pairs per expert launch, at least kBulkTokens
+    static constexpr uint32_t kBulkStage = 48;     // cold experts per staging buffer, two buffers
+    static constexpr uint32_t kBulkPiece = 32;     // tokens per launched expert entry, keeps popular experts parallel
+    static constexpr uint32_t kScoreRows = 256;    // rows of indexer scores held at once
+    extensa::ops::MxFp4Path bulk_path_{extensa::ops::MxFp4Path::Auto};
+    uint8_t* ws_base_{};
+    uint32_t spare_host_base_{};
+    uint32_t bulk_n_{}, bulk_max_{}, bulk_wave_{};
+    uint8_t* bulk_stage_{};
+    kernels::DsaBf16KvRow* kv_ws_{};  // BF16 copy of one layer's KV for tensor-core attention, bulk passes only
+    void *bulk_ready_[2]{}, *bulk_done_[2]{};
+    PinnedArena bulk_host_;
+    std::vector<uint32_t> lent_, lent_host_;  // expert per borrowed slot, expert whose copy each host slot holds
+    uint8_t* lent_base_{};
     std::string warm_profile_out_;
     uint32_t spare_cursor_{};
     std::vector<uint8_t*> spare_vram_;
@@ -164,6 +190,9 @@ class Mistral5Engine {
     std::vector<Swap> swaps_;
     // Decode attention is split along the KV rows once there are enough of them to share out.
     static constexpr uint32_t kDsaSplits = 16, kDsaSplitMinPos = 256;
+    // Single rows this long select their KV entries with the tiled kernels.
+    static constexpr uint32_t kTiledSelectMinSeq = 8192;
+    void* select_{};
     uint8_t *io_base_{}, *stage_{};
     Matrix head_, mtp_linear_;
     Block mtp_;

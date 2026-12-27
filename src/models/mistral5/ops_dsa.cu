@@ -38,6 +38,9 @@ namespace {
 constexpr uint32_t kMaxRegChunksLn = 12u;  // covers dim<=3072 @ 256T & dim<=6144 @ 512T with 0-stack regs
 constexpr uint32_t kMaxIdxHeads = 16u;
 constexpr uint32_t kRadixRegCacheMaxSeq = 4096u;  // 16 keys/thread * 256 threads
+constexpr uint32_t kSelectTileKeys = 4096u;       // keys per CTA of the tiled selector (16 per thread)
+constexpr uint32_t kSelectBins = 4096u;           // top 12 order-key bits: sign, exponent, 3 mantissa bits
+constexpr uint32_t kSelectBinShift = 20u;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -625,20 +628,110 @@ dsa_indexer_score_fp8_kernel(const uint8_t* __restrict__ q_fp8,
 // ============================================================================
 // 6. Deterministic (score, ~idx) Top-K Causal Selector + Ascending Position Sort
 // ============================================================================
+// Tiled prefilter for one long row. Pass 1: every tile histograms its keys and stores how many reach each bin.
+__global__ void __launch_bounds__(256)
+dsa_select_hist_kernel(const float* __restrict__ scores,
+                       uint64_t seq_len,
+                       uint32_t* __restrict__ global_hist,
+                       uint32_t* __restrict__ tile_reach) {
+    __shared__ uint32_t s_hist[kSelectBins];
+    __shared__ uint32_t s_sum[256];
+    const uint32_t tid = threadIdx.x;
+    constexpr uint32_t kPer = kSelectBins / 256u;
+    for (uint32_t i = 0u; i < kPer; ++i) s_hist[tid * kPer + i] = 0u;
+    __syncthreads();
+    const uint64_t base = static_cast<uint64_t>(blockIdx.x) * kSelectTileKeys;
+    for (uint32_t i = 0u; i < kSelectTileKeys / 256u; ++i) {
+        const uint64_t pos = base + i * 256u + tid;
+        if (pos < seq_len) atomicAdd(&s_hist[f32_to_order_key(scores[pos]) >> kSelectBinShift], 1u);
+    }
+    __syncthreads();
+    uint32_t sum = 0u;
+    for (uint32_t i = 0u; i < kPer; ++i) sum += s_hist[tid * kPer + i];
+    s_sum[tid] = sum;
+    __syncthreads();
+    uint32_t reach = 0u;
+    for (uint32_t t = tid + 1u; t < 256u; ++t) reach += s_sum[t];
+    uint32_t* out = tile_reach + static_cast<size_t>(blockIdx.x) * kSelectBins;
+    for (uint32_t i = kPer; i-- > 0u;) {
+        const uint32_t bin = tid * kPer + i;
+        const uint32_t c = s_hist[bin];
+        if (c != 0u) atomicAdd(global_hist + bin, c);
+        reach += c;
+        out[bin] = reach;
+    }
+}
+
+// Pass 2: keep every key at or above the bin holding the k-th largest, packed in position order.
+__global__ void __launch_bounds__(256)
+dsa_select_compact_kernel(const float* __restrict__ scores,
+                          uint64_t seq_len,
+                          uint32_t topk,
+                          const uint32_t* __restrict__ global_hist,
+                          const uint32_t* __restrict__ tile_reach,
+                          float* __restrict__ cand_scores,
+                          int32_t* __restrict__ cand_pos,
+                          uint32_t* __restrict__ cand_count) {
+    __shared__ uint32_t s_sum[256];
+    __shared__ uint32_t s_meta[8];
+    __shared__ uint32_t s_cut;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    constexpr uint32_t kPer = kSelectBins / 256u;
+    uint32_t sum = 0u;
+    for (uint32_t i = 0u; i < kPer; ++i) sum += global_hist[tid * kPer + i];
+    s_sum[tid] = sum;
+    if (tid == 0u) s_cut = 0u;
+    __syncthreads();
+    uint32_t reach = 0u;
+    for (uint32_t t = tid + 1u; t < 256u; ++t) reach += s_sum[t];
+    if (reach < topk && reach + sum >= topk) {
+        uint32_t bin = tid * kPer + kPer;
+        while (reach < topk) reach += global_hist[--bin];
+        s_cut = bin;
+    }
+    __syncthreads();
+    const uint32_t cut = s_cut;
+    uint32_t before = 0u;
+    for (uint32_t t = tid; t < blockIdx.x; t += 256u) before += tile_reach[static_cast<size_t>(t) * kSelectBins + cut];
+    s_sum[tid] = before;
+    __syncthreads();
+    uint32_t off = 0u;
+    for (uint32_t t = 0u; t < 256u; ++t) off += s_sum[t];
+    const uint64_t base = static_cast<uint64_t>(blockIdx.x) * kSelectTileKeys;
+    for (uint32_t i = 0u; i < kSelectTileKeys / 256u; ++i) {
+        const uint64_t pos = base + i * 256u + tid;
+        const float v = (pos < seq_len) ? scores[pos] : 0.0f;
+        const bool take = pos < seq_len && (f32_to_order_key(v) >> kSelectBinShift) >= cut;
+        uint32_t taken = 0u;
+        const uint32_t rank = block_exclusive_scan_bool_256(take, wid, lane, s_meta, taken);
+        if (take) {
+            cand_scores[off + rank] = v;
+            cand_pos[off + rank] = static_cast<int32_t>(pos);
+        }
+        off += taken;
+    }
+    if (tid == 0u && blockIdx.x + 1u == gridDim.x) *cand_count = off;
+}
+
+// With a candidate list, row 0 holds *cand_count packed scores and cand_pos maps them back to positions.
 __global__ void __launch_bounds__(256, 4)
 dsa_indexer_topk_select_kernel(const float* __restrict__ scores_all,
                                uint64_t scores_stride,
                                int32_t* __restrict__ out_indices_all,
                                uint64_t base_pos,
-                               uint32_t topk) {
+                               uint32_t topk,
+                               const uint32_t* __restrict__ cand_count,
+                               const int32_t* __restrict__ cand_pos) {
     const uint64_t t = blockIdx.x;
-    const uint64_t seq_len = base_pos + t + 1ull;
+    const uint64_t seq_len = cand_count ? *cand_count : base_pos + t + 1ull;
     const uint32_t tid = threadIdx.x;
     const uint32_t wid = tid >> 5;
     const uint32_t lane = tid & 31u;
 
     ::extensa::pdl_wait();
-    if (seq_len <= static_cast<uint64_t>(topk) || topk == 0u) {
+    if ((!cand_count && seq_len <= static_cast<uint64_t>(topk)) || topk == 0u) {
         ::extensa::pdl_trigger();
         return;
     }
@@ -754,7 +847,7 @@ dsa_indexer_topk_select_kernel(const float* __restrict__ scores_all,
                 uint32_t chunk_take = 0u;
                 const uint32_t take_rank = block_exclusive_scan_bool_256(take, wid, lane, s_meta, chunk_take);
                 if (take && (out_n + take_rank) < topk) {
-                    out_idx[out_n + take_rank] = static_cast<int32_t>(pos);
+                    out_idx[out_n + take_rank] = cand_pos ? cand_pos[pos] : static_cast<int32_t>(pos);
                 }
                 out_n += chunk_take;
             }
@@ -843,7 +936,7 @@ dsa_indexer_topk_select_kernel(const float* __restrict__ scores_all,
             uint32_t chunk_take = 0u;
             const uint32_t take_rank = block_exclusive_scan_bool_256(take, wid, lane, s_meta, chunk_take);
             if (take && (out_n + take_rank) < topk) {
-                out_idx[out_n + take_rank] = static_cast<int32_t>(pos);
+                out_idx[out_n + take_rank] = cand_pos ? cand_pos[pos] : static_cast<int32_t>(pos);
             }
             out_n += chunk_take;
         }
@@ -1637,8 +1730,47 @@ bool dsa_indexer_topk_select(const float* scores_f32_dev,
         return false;
     }
     dsa_indexer_topk_select_kernel<<<batch, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
-        scores_f32_dev, scores_stride, out_indices_dev, base_pos, topk);
+        scores_f32_dev, scores_stride, out_indices_dev, base_pos, topk, nullptr, nullptr);
     return check_launch("dsa_indexer_topk_select", err);
+}
+
+uint64_t dsa_select_tiled_workspace_bytes(uint64_t max_seq) {
+    const uint64_t tiles = (max_seq + kSelectTileKeys - 1ull) / kSelectTileKeys;
+    return 4ull * (kSelectBins * (tiles + 1ull) + 2ull * tiles * kSelectTileKeys + 64ull);
+}
+
+bool dsa_indexer_topk_select_tiled(const float* scores_f32_dev,
+                                   int32_t* out_indices_dev,
+                                   uint64_t seq_len,
+                                   uint32_t topk,
+                                   void* ws_dev,
+                                   void* stream,
+                                   std::string& err) {
+    if (topk == 0u || seq_len <= static_cast<uint64_t>(topk)) return true;
+    if (scores_f32_dev == nullptr || out_indices_dev == nullptr || ws_dev == nullptr || seq_len > 0x7fffffffull) {
+        err = "dsa_indexer_topk_select_tiled: invalid argument";
+        return false;
+    }
+    const uint32_t tiles = static_cast<uint32_t>((seq_len + kSelectTileKeys - 1ull) / kSelectTileKeys);
+    auto s = static_cast<cudaStream_t>(stream);
+    auto* cand_count = static_cast<uint32_t*>(ws_dev);
+    auto* global_hist = cand_count + 64u;
+    auto* tile_reach = global_hist + kSelectBins;
+    auto* cand_scores = reinterpret_cast<float*>(tile_reach + static_cast<size_t>(tiles) * kSelectBins);
+    auto* cand_pos = reinterpret_cast<int32_t*>(cand_scores + static_cast<size_t>(tiles) * kSelectTileKeys);
+    const cudaError_t e = cudaMemsetAsync(global_hist, 0, kSelectBins * sizeof(uint32_t), s);
+    if (e != cudaSuccess) {
+        err = std::string("dsa_indexer_topk_select_tiled memset: ") + cudaGetErrorString(e);
+        return false;
+    }
+    dsa_select_hist_kernel<<<tiles, 256u, 0, s>>>(scores_f32_dev, seq_len, global_hist, tile_reach);
+    if (!check_launch("dsa_select_hist", err)) return false;
+    dsa_select_compact_kernel<<<tiles, 256u, 0, s>>>(scores_f32_dev, seq_len, topk, global_hist, tile_reach,
+                                                     cand_scores, cand_pos, cand_count);
+    if (!check_launch("dsa_select_compact", err)) return false;
+    dsa_indexer_topk_select_kernel<<<1u, 256u, 0, s>>>(cand_scores, 0ull, out_indices_dev, 0ull, topk, cand_count,
+                                                       cand_pos);
+    return check_launch("dsa_indexer_topk_select(candidates)", err);
 }
 
 bool dsa_kv_append(const void* k_in_dev,

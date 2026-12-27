@@ -100,10 +100,18 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
         if (!dsa_layernorm(x_, false, b.qgamma, b.qbias, nullptr, norm_, cfg_.dim, n, d.indexer_eps, s, err) ||
             !linear(b.iq, norm_, iq_, n, err) ||
             !dsa_indexer_weights_proj_f32(x_, false, b.idx_weights, raw_, cfg_.dim, heads, n, s, err) ||
-            !dsa_indexer_prep_q(iq_, false, raw_, fp8_, scaled_, heads, n, s, err) ||
-            !dsa_indexer_score_fp8(fp8_, scaled_, b.index, scores_, max_ctx(), pos, n, heads, topk, s, err) ||
-            !dsa_indexer_topk_select(scores_, max_ctx(), selected_, pos, n, topk, s, err))
+            !dsa_indexer_prep_q(iq_, false, raw_, fp8_, scaled_, heads, n, s, err))
             return false;
+        for (uint32_t t = 0; t < n; t += kScoreRows) {
+            const uint32_t rows = std::min(kScoreRows, n - t);
+            if (!dsa_indexer_score_fp8(fp8_ + size_t(t) * heads * 128, scaled_ + size_t(t) * heads, b.index, scores_,
+                                       max_ctx(), pos + t, rows, heads, topk, s, err) ||
+                !(n == 1 && pos + 1 >= kTiledSelectMinSeq
+                      ? dsa_indexer_topk_select_tiled(scores_, selected_, pos + 1, topk, select_, s, err)
+                      : dsa_indexer_topk_select(scores_, max_ctx(), selected_ + size_t(t) * topk, pos + t, rows, topk,
+                                                s, err)))
+                return false;
+        }
         selection = selected_;
     }
     if (n == 1 || verifying_) {
@@ -113,7 +121,7 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
                             split_, splits, s, err))
             return false;
     } else if (!dsa_mqa_prefill(q_, false, b.kv, selection, out_, false, pos, n, d.n_heads, topk,
-                                kDsaDefaultSoftmaxScale, nullptr, s, err))
+                                kDsaDefaultSoftmaxScale, bulk_n_ ? kv_ws_ : nullptr, s, err))
         return false;
     return linear(b.wo, out_, delta_, n, err);
 }

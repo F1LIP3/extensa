@@ -762,6 +762,39 @@ void test_dsa_indexer_and_topk() {
         }
     }
 
+    // 2e. The tiled selector must match a host sort on long rows, including ties, skewed scores and NaNs.
+    for (uint32_t L : {2049u, 4097u, 8192u, 20001u, 131072u}) {
+        for (uint32_t kind = 0u; kind < 4u; ++kind) {
+            const uint32_t topk = 2048u;
+            std::vector<float> sc(L);
+            for (uint32_t i = 0; i < L; ++i) {
+                const float v = dist(rng);
+                sc[i] = kind == 0u ? v : kind == 1u ? std::exp(8.0f * v) : kind == 2u ? std::floor(2.0f * v) : 0.0f;
+                if (kind == 0u && i % 97u == 0u) sc[i] = std::nanf("");
+                if (kind == 3u && i % 1000u == 999u) sc[i] = 1.0f;
+            }
+            auto key = [&](uint32_t i) { return std::isnan(sc[i]) ? -INFINITY : sc[i]; };
+            std::vector<uint32_t> ord(L);
+            std::iota(ord.begin(), ord.end(), 0u);
+            std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
+                return key(a) != key(b) ? key(a) > key(b) : a < b;
+            });
+            ord.resize(topk);
+            std::sort(ord.begin(), ord.end());
+            DevBuf<float> d_sc(L);
+            DevBuf<int32_t> d_sel(topk);
+            DevBuf<uint8_t> d_ws(dsa_select_tiled_workspace_bytes(L));
+            d_sc.upload(sc);
+            CHECK_OK(dsa_indexer_topk_select_tiled(d_sc.ptr, d_sel.ptr, L, topk, d_ws.ptr, nullptr, err));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            const auto got = d_sel.download();
+            for (uint32_t i = 0; i < topk; ++i)
+                CHECK_COND(got[i] == static_cast<int32_t>(ord[i]), "tiled L=%u kind=%u idx %u got %d exp %u", L, kind,
+                           i, got[i], ord[i]);
+        }
+    }
+    std::printf("  [PASS] Tiled top-k matches host sort (L=2049..131072, 4 score shapes)\n");
+
     // 2d. Adversarial deterministic (score, ~idx) tie-breaking tests (reg-cached L=4096 AND streaming L=8192!)
     for (uint32_t L : {2049u, 4096u, 8192u}) {
         const uint32_t topk = 2048u;
