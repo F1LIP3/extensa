@@ -880,7 +880,11 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         for (auto& gv : graphs_)
             gv.resize(blocks_.size());
     }
-    if (!dma_ && active_expert_slots() < s.num_slots) {
+    // Hybrid cold-miss execution: DMA mode keeps the pinned host store and the VRAM expert
+    // cache, but computes cold misses on the CPU pool instead of stalling on PCIe weight DMA.
+    const char* cpu_miss_env = std::getenv("EXTENSA_M5_DMA_CPU_MISS");
+    dma_cpu_miss_ = dma_ && cpu_miss_env && std::atoi(cpu_miss_env) != 0;
+    if ((!dma_ || dma_cpu_miss_) && active_expert_slots() < s.num_slots) {
         cpu_.init(std::min(8u, std::max(1u, std::thread::hardware_concurrency())));
         // Reserve the pool's per-job storage at the maximum decode shape before generation.
         std::fill(misses_.begin(), misses_.end(), host_.host_base());
