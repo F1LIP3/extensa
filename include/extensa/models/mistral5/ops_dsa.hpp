@@ -176,8 +176,15 @@ bool dsa_indexer_topk_select_tiled(const float* scores_f32_dev,
 // Explicit 2-launch bit-exact GVR Top-K workspace size for up to `max_rows` concurrent rows.
 uint64_t dsa_gvr_workspace_bytes(uint32_t max_rows);
 
+// Optional init-time pre-allocator for the 64-row per-device GVR scratch buffer (~1.0 MiB).
+// Call ONCE during engine init (before any concurrent routing/MoE kernels run) if callers rely on
+// dsa_indexer_topk_select / dsa_indexer_topk_gvr with ws_dev == nullptr. Hot paths NEVER call cudaMalloc.
+bool dsa_gvr_init_scratch(std::string& err);
+
 // Explicit 2-launch bit-exact GVR Top-K causal selector + logical-position ascending sort.
-// ws_dev may be nullptr (uses a small per-device lazy scratch buffer of <= 64 rows, falling back to radix on OOM).
+// Pass a pre-allocated ws_dev (>= dsa_gvr_workspace_bytes(min(batch, 64))) from the engine workspace
+// arena, or pass nullptr after calling dsa_gvr_init_scratch() at init. If ws_dev == nullptr and no
+// init-time scratch was pre-allocated, cleanly falls back to single-CTA radix with zero cudaMalloc.
 bool dsa_indexer_topk_gvr(const float* scores_f32_dev,
                           uint64_t scores_stride,
                           int32_t* out_indices_dev,

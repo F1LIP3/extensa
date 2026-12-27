@@ -3354,26 +3354,26 @@ inline uint32_t choose_dsa_gvr_p(uint32_t batch, uint64_t max_seq) {
     return std::max<uint32_t>(1u, std::min<uint32_t>(target_p, max_useful));
 }
 
-// Per-device lazy GVR row-state scratch (~1.0 MiB for 64 rows), allocated only when caller passes ws_dev == nullptr
-// on long contexts (> 4096). Never allocates inside a CUDA stream capture; falls back to radix on OOM.
-inline DsaGvrRowState* get_lazy_gvr_scratch(cudaStream_t stream) {
-    static std::mutex mu;
-    static std::unordered_map<int, DsaGvrRowState*> cached;
+// Per-device GVR row-state scratch (~1.0 MiB for 64 rows), strictly pre-allocated ONLY via explicit
+// init-time dsa_gvr_init_scratch() — NEVER lazily cudaMalloc'd on hot paths (avoids R3 device-sync
+// deadlock against in-flight resolve_slots_m5_kernel and R4 post-init VRAM budget drift).
+struct DsaGvrScratchRegistry {
+    std::mutex mu;
+    std::unordered_map<int, DsaGvrRowState*> per_dev;
+};
+
+inline DsaGvrScratchRegistry& dsa_gvr_scratch_registry() {
+    static DsaGvrScratchRegistry reg;
+    return reg;
+}
+
+inline DsaGvrRowState* get_preallocated_gvr_scratch() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
-    std::lock_guard<std::mutex> lk(mu);
-    if (const auto it = cached.find(dev); it != cached.end()) return it->second;
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
-        return nullptr;
-    }
-    DsaGvrRowState* ptr = nullptr;
-    if (cudaMalloc(&ptr, static_cast<size_t>(kDsaGvrMaxLazyRows) * sizeof(DsaGvrRowState)) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return nullptr;
-    }
-    cached.emplace(dev, ptr);
-    return ptr;
+    auto& reg = dsa_gvr_scratch_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    const auto it = reg.per_dev.find(dev);
+    return (it != reg.per_dev.end()) ? it->second : nullptr;
 }
 
 template <uint32_t HIdx, bool UseQmmaSf>
@@ -3597,6 +3597,26 @@ uint64_t dsa_gvr_workspace_bytes(uint32_t max_rows) {
     return static_cast<uint64_t>(max_rows) * sizeof(DsaGvrRowState);
 }
 
+bool dsa_gvr_init_scratch(std::string& err) {
+    int dev = 0;
+    cudaError_t e = cudaGetDevice(&dev);
+    if (e != cudaSuccess) {
+        err = std::string("dsa_gvr_init_scratch: cudaGetDevice: ") + cudaGetErrorString(e);
+        return false;
+    }
+    auto& reg = dsa_gvr_scratch_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    if (reg.per_dev.find(dev) != reg.per_dev.end()) return true;
+    DsaGvrRowState* ptr = nullptr;
+    e = cudaMalloc(&ptr, static_cast<size_t>(kDsaGvrMaxLazyRows) * sizeof(DsaGvrRowState));
+    if (e != cudaSuccess) {
+        err = std::string("dsa_gvr_init_scratch: cudaMalloc: ") + cudaGetErrorString(e);
+        return false;
+    }
+    reg.per_dev.emplace(dev, ptr);
+    return true;
+}
+
 bool dsa_indexer_topk_gvr(const float* scores_f32_dev,
                           uint64_t scores_stride,
                           int32_t* out_indices_dev,
@@ -3623,13 +3643,13 @@ bool dsa_indexer_topk_gvr(const float* scores_f32_dev,
     auto* states = static_cast<DsaGvrRowState*>(ws_dev);
     uint32_t chunk_cap = batch;
     if (states == nullptr) {
-        states = get_lazy_gvr_scratch(s);
+        states = get_preallocated_gvr_scratch();
         chunk_cap = kDsaGvrMaxLazyRows;
     }
     if (states == nullptr) {
         dsa_indexer_topk_select_kernel<<<batch, 256u, 0, s>>>(
             scores_f32_dev, scores_stride, out_indices_dev, base_pos, topk, nullptr, nullptr);
-        return check_launch("dsa_indexer_topk_select(gvr_oom_fb)", err);
+        return check_launch("dsa_indexer_topk_select(gvr_no_ws_fb)", err);
     }
 
     // Use kScoreRows=64 chunking when context > 32K to keep active GVR working set L2-resident!
