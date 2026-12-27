@@ -900,14 +900,14 @@ void test_memory_plan() {
     eo.host_ram_bytes = 64ull << 30;
     const auto e = m5::compute_memory_plan(nano, electra, eo);
     m5::print_memory_plan(e, electra);
-    EXTENSA_ASSERT(e.fits && e.dense_mode == M::AllMxFp8 && !e.gdp_state_fp16);
+    EXTENSA_ASSERT(e.fits && e.dense_mode == M::HybridQ6MxFp8 && !e.gdp_state_fp16);
     EXTENSA_ASSERT(e.host_tier == m5::HostExpertTier::TwoTierRamPinned);
-    EXTENSA_ASSERT(e.expert_cache_slots > 8300 && e.expert_cache_slots < 8600);
+    EXTENSA_ASSERT(e.expert_cache_slots > 8550 && e.expert_cache_slots < 8900);
     EXTENSA_ASSERT(e.kv_pages == 32 && e.kv_vram_bytes == 165ull << 20);
     EXTENSA_ASSERT(e.fixed_vram_bytes() + e.expert_cache_vram_bytes <= electra.vram_total_bytes);
     EXTENSA_ASSERT(near(gib(e.host_experts_bytes), 44.625, 1e-9) && near(gib(e.host_embed_bytes), 1.5, 1e-9));
-    eo.dense_mode = M::HybridQ6MxFp8;
-    EXTENSA_ASSERT(m5::compute_memory_plan(nano, electra, eo).expert_cache_slots > e.expert_cache_slots + 250);
+    eo.dense_mode = M::AllMxFp8;
+    EXTENSA_ASSERT(m5::compute_memory_plan(nano, electra, eo).expert_cache_slots < e.expert_cache_slots - 250);
     eo.dense_mode = M::CheckpointNative;
     EXTENSA_ASSERT(m5::compute_memory_plan(nano, electra, eo).expert_cache_slots > 7000);
     eo.dense_mode.reset();

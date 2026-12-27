@@ -511,7 +511,7 @@ Mistral5MemoryPlan compute_memory_plan(const Mistral5Config& cfg, const DeviceIn
     EXTENSA_ASSERT_MSG(!cfg.blocks.empty(), "compute_memory_plan needs a parsed config");
     const bool small_gpu = dev.vram_total_bytes <= kSmallVramBytes;
     Mistral5MemoryPlan p;
-    p.dense_mode = opts.dense_mode.value_or(small_gpu ? DenseQuantMode::HybridQ6MxFp8 : DenseQuantMode::AllMxFp8);
+    p.dense_mode = opts.dense_mode.value_or(DenseQuantMode::HybridQ6MxFp8);
     p.gdp_state_fp16 = opts.gdp_state_fp16.value_or(small_gpu);
     p.mtp_enabled = opts.enable_mtp && cfg.mtp.n_layers > 0;
     p.ctx_tokens = std::min(opts.ctx_tokens, cfg.max_position_embeddings);

@@ -399,6 +399,21 @@ void test_mistral5_engine() {
         std::printf("M5 slots=%u overlap vs serial max_abs=%.9g\n", slots, diff);
         EXTENSA_ASSERT(diff < 1e-5f);
     }
+    // Runtime LRU admission over DMA: the resident set changes, the decoded logits must not.
+    compat::set_env(dma.key, "1");
+    for (uint32_t slots : {8, 12}) {
+        opt.cache_slots = slots;
+        auto a = exercise(dir, opt, false), b = exercise(dir, opt, true);
+        opt.cache_slots = 16;
+        auto full = exercise(dir, opt, true);
+        float diff = 0;
+        for (size_t j = 0; j < a.size(); j++)
+            for (size_t k = 0; k < a[j].size(); k++)
+                diff = std::max({diff, std::abs(a[j][k] - b[j][k]), std::abs(a[j][k] - full[j][k])});
+        std::printf("M5 LRU slots=%u vs serial and fully resident max_abs=%.9g\n", slots, diff);
+        EXTENSA_ASSERT(diff < 1e-5f);
+    }
+    opt.cache_slots = 8;
     opt.bf16_kv = true;
     opt.chunk_tokens = 5;
     opt.dense_mode = DenseQuantMode::CheckpointNative;

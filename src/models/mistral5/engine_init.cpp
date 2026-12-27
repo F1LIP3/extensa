@@ -15,7 +15,7 @@ Mistral5Engine::~Mistral5Engine() {
         cpu_.wait();
     cpu_.shutdown();
     std::string ignored;
-    for (auto s : {stream_, moe_aux_stream_, copy_stream_})
+    for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_})
         if (s)
             cuda_stream_sync(s, ignored);
     if (head_.q6.blocks)
@@ -23,10 +23,10 @@ Mistral5Engine::~Mistral5Engine() {
     if (residual_blas_)
         cublasDestroy(static_cast<cublasHandle_t>(residual_blas_));
     blas_.release();
-    for (auto e : {ready_, done_})
+    for (auto e : {ready_, done_, copied_, evicted_})
         if (e)
             cuda_event_destroy(e);
-    for (auto s : {stream_, moe_aux_stream_, copy_stream_})
+    for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_})
         if (s)
             cuda_stream_destroy(s);
 }
@@ -155,9 +155,14 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     DeviceInfo dev;
     if (!query_device_info(0, dev, err) || !cuda_stream_create(stream_, err) ||
         !cuda_stream_create(moe_aux_stream_, err) || !cuda_stream_create(copy_stream_, err) ||
+        !cuda_stream_create(evict_stream_, err) || !cuda_event_create_disable_timing(copied_, err) ||
+        !cuda_event_create_disable_timing(evicted_, err) ||
         !cuda_event_create_disable_timing(ready_, err) || !cuda_event_create_disable_timing(done_, err) ||
         !blas_.init(stream_, err) || !query_vram_usage(dev.vram_free_bytes, dev.vram_total_bytes, err))
         return false;
+    if (!std::getenv("EXTENSA_CPU_OFF_ON_FAST_LINK") && dev.cc_major == 12 &&
+        dev.pcie_gen >= 5 && dev.pcie_width >= 16 && opts.expert_store.mode == ExpertStoreMode::Ram)
+        dma_ = true;
     MemoryPlanOptions o;
     o.ctx_tokens = opts.ctx_tokens;
     o.dense_mode = opts.dense_mode;
@@ -240,6 +245,7 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     partial_.resize(host_x_.size());
     table_.resize(m.num_experts);
     misses_.resize(m.top_k);
+    missing_.resize(ids_.size());
     miss_weights_.resize(m.top_k);
     cold_.resize(m.top_k);
     requests_.resize(m.top_k);
@@ -541,6 +547,15 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
     } else if (!host_.init(s.payload_bytes(), false, err) ||
                !pack_expert_slots(ar, s, host_.host_base(), s.payload_bytes(), 4, err))
         return false;
+    // The plan predates CUDA, cuBLAS and MTP runtime allocations. Size the cache to what is really left.
+    uint64_t vram_free = 0, vram_total = 0;
+    if (!query_vram_usage(vram_free, vram_total, err))
+        return false;
+    const uint64_t usable = vram_free - std::min(vram_free, opts.headroom_bytes);
+    if (plan_.expert_cache_vram_bytes > usable) {
+        plan_.expert_cache_slots = usable / plan_.expert_slot_bytes;
+        plan_.expert_cache_vram_bytes = plan_.expert_cache_slots * plan_.expert_slot_bytes;
+    }
     if (active_expert_slots() && !cache_.init(plan_.expert_cache_vram_bytes, err))
         return false;
     slots_.resize(s.num_slots);
@@ -585,7 +600,8 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         if (opts.expert_store.mode == ExpertStoreMode::Ram && bytes && active_expert_slots() &&
             query_host_mem_available() >= bytes + (16ull << 30)) {
             host_.release();
-            if (!host_.init(bytes, false, err))
+            // Spare host slots receive evicted experts while the missing ones are still being read.
+            if (!host_.init(bytes + cfg_.moe.top_k * s.slot_bytes, false, err))
                 return false;
             if (host_.is_pinned() && !(reinterpret_cast<uintptr_t>(host_.host_base()) & 4095)) {
                 cold_index_.resize(s.num_slots);
@@ -602,6 +618,31 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
                     return false;
             }
         }
+    }
+    if (!host_.is_pinned() && !std::getenv("EXTENSA_CPU_OFF_ON_FAST_LINK"))
+        dma_ = false;
+    const uint32_t k = cfg_.moe.top_k, active = active_expert_slots();
+    lru_ = dma_ && host_.is_pinned() && !io_base_ && active >= 2 * k && active < s.num_slots;
+    if (lru_) {
+        spare_vram_.resize(k);
+        for (uint32_t j = 0; j < k; ++j)
+            spare_vram_[j] = stage_ + j * layout_.slot_bytes;
+        if (!cold_index_.empty()) {
+            spare_host_.resize(k);
+            for (uint32_t j = 0; j < k; ++j)
+                spare_host_[j] = uint32_t(s.num_slots - active) + j;
+        }
+        swaps_.reserve(cfg_.moe.num_experts);
+        // Circular list with a sentinel at num_slots: next = least recent, prev = most recent.
+        const uint32_t end = s.num_slots;
+        lru_next_.assign(end + 1, end);
+        lru_prev_.assign(end + 1, end);
+        for (uint32_t id = 0; id < end; ++id)
+            if (slots_[id]) {
+                lru_next_[id] = id;
+                lru_prev_[id] = id;
+                lru_touch(id);
+            }
     }
     if (!dma_ && active_expert_slots() < s.num_slots) {
         cpu_.init(std::min(8u, std::max(1u, std::thread::hardware_concurrency())));
@@ -621,7 +662,8 @@ bool Mistral5Engine::reset(std::string& err) {
         cpu_.wait();
         cpu_pending_ = false;
     }
-    if (!cuda_stream_sync(copy_stream_, err) || !cuda_stream_sync(moe_aux_stream_, err))
+    if (!cuda_stream_sync(copy_stream_, err) || !cuda_stream_sync(moe_aux_stream_, err) ||
+        !cuda_stream_sync(evict_stream_, err))
         return false;
     history_.clear();
     logits_valid_ = false;

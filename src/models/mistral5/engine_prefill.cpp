@@ -14,11 +14,28 @@ bool Mistral5Engine::grouped_experts(uint32_t base, uint32_t n, std::string& err
     std::sort(first, first + pairs);
     uint32_t used = std::unique(first, first + pairs) - first;
     uint32_t cold = 0;
+    // Admission needs room for every expert this layer uses at once, so that no victim is among them.
+    const bool admit = lru_ && active_expert_slots() >= used;
+    swaps_.clear();
+    if (lru_)
+        for (uint32_t j = 0; j < used; j++)
+            if (slots_[base + ids_[j]])
+                lru_touch(base + ids_[j]);
     for (uint32_t j = 0; j < used; j++) {
         auto id = ids_[j];
         auto slot = slots_[base + id];
-        table_[id] = slot ? slot : stage_ + (cold++ % m.top_k) * layout_.slot_bytes;
+        missing_[j] = !slot;
+        if (!slot && admit) {
+            plan_swap(base + id);
+            slot = slots_[base + id];
+        } else if (!slot) {
+            slot = lru_ ? spare_vram_[cold++ % m.top_k] : stage_ + (cold++ % m.top_k) * layout_.slot_bytes;
+        }
+        table_[id] = slot;
     }
+    if (cold && lru_ && !cuda_stream_wait_event(stream_, evicted_, err))
+        return false;
+    uint32_t swapped = 0;
     if (!cuda_copy_h2d_async(slot_table_, table_.data(), table_.size() * sizeof(uint8_t*), stream_, err) ||
         !ops::moe_build_routing_plan_m5(routes_, route_w_, slot_table_, n, m.top_k, m.num_experts, routing_, unique_,
                                         off_, count_, pair_tok_, pair_w_, num_unique_, stream_, err))
@@ -27,7 +44,7 @@ bool Mistral5Engine::grouped_experts(uint32_t base, uint32_t n, std::string& err
         uint32_t end = begin, miss = 0;
         while (end < used) {
             auto id = base + ids_[end];
-            if (!slots_[id]) {
+            if (missing_[end]) {
                 if (miss == m.top_k)
                     break;
                 cold_[miss++] = id;
@@ -37,8 +54,9 @@ bool Mistral5Engine::grouped_experts(uint32_t base, uint32_t n, std::string& err
         // A direct read must not overwrite pinned data still being copied.
         if (miss && io_base_ && begin && !cuda_stream_sync(stream_, err))
             return false;
-        if (miss && !stage_slots(miss, stream_, err))
+        if (miss && !(admit ? run_swaps(swapped, swapped + miss, stream_, err) : stage_slots(miss, stream_, err)))
             return false;
+        swapped += miss;
         if (!gpu::mxfp4_experts_batch_grouped(unique_ + begin, off_ + begin, count_ + begin, end - begin, pair_tok_,
                                               pair_w_, latent_, experts_, gpu_, n, pairs, layout_,
                                               cfg_.squared_relu_tanh_clamp_scale, stream_, err,

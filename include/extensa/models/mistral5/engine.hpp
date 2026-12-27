@@ -94,6 +94,9 @@ class Mistral5Engine {
     bool decode_experts(uint32_t, std::string&);
     bool grouped_experts(uint32_t, uint32_t, std::string&);
     bool stage_slots(uint32_t, void*, std::string&);
+    void lru_touch(uint32_t);
+    void plan_swap(uint32_t);
+    bool run_swaps(uint32_t, uint32_t, void*, std::string&);
     bool finish_moe(const Block&, uint32_t, std::string&);
 
     Mistral5Config cfg_;
@@ -106,7 +109,7 @@ class Mistral5Engine {
     IoUringStore io_;
     extensa::ops::CpuMxfp4Pool cpu_;
     extensa::ops::BlasContext blas_;
-    void *stream_{}, *moe_aux_stream_{}, *copy_stream_{}, *ready_{}, *done_{};
+    void *stream_{}, *moe_aux_stream_{}, *copy_stream_{}, *evict_stream_{}, *ready_{}, *done_{}, *copied_{}, *evicted_{};
     bool serial_{}, dma_{}, cpu_pending_{}, logits_valid_{};
     float min_p_{};
     uint32_t chunk_{};
@@ -116,7 +119,22 @@ class Mistral5Engine {
     std::vector<float> logits_, weights_, host_x_, partial_, miss_weights_;
     std::vector<const uint8_t*> slots_, table_, misses_;
     std::vector<uint32_t> cold_, cold_index_;
+    std::vector<uint8_t> missing_;
     std::vector<IoReadReq> requests_;
+    // Runtime VRAM expert cache. A miss lands in a spare VRAM slot and becomes resident; the least recently
+    // used expert's slot becomes the next spare. When host RAM holds only the cold experts, the victim is
+    // written back to a spare host slot in the opposite PCIe direction.
+    struct Swap {
+        const uint8_t* src{};       // pinned host payload of the missing expert
+        uint8_t* dst{};             // spare VRAM slot it becomes resident in
+        const uint8_t* victim{};    // evicted VRAM slot, null when host RAM already holds a copy
+        uint8_t* writeback{};       // spare host slot receiving the victim
+    };
+    bool lru_{};
+    uint32_t spare_cursor_{};
+    std::vector<uint8_t*> spare_vram_;
+    std::vector<uint32_t> spare_host_, lru_next_, lru_prev_;
+    std::vector<Swap> swaps_;
     uint8_t *io_base_{}, *stage_{};
     Matrix head_, mtp_linear_;
     Block mtp_;

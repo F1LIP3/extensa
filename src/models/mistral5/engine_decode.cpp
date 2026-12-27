@@ -103,8 +103,9 @@ bool Mistral5Engine::route(const Block& b, uint32_t layer, uint32_t n, std::stri
         !linear(b.down, x_, latent_, n, err) ||
         !cuda_copy_d2h_async(ids_.data(), routes_, 4 * n * m.top_k, stream_, err))
         return false;
-    if (n == 1 && (!cuda_copy_d2h_async(weights_.data(), route_w_, 4 * m.top_k, stream_, err) ||
-                   (!dma_ && !cuda_copy_d2h_async(host_x_.data(), latent_, 4 * m.expert_latent_dim, stream_, err))))
+    if (n == 1 && !lru_ &&
+        (!cuda_copy_d2h_async(weights_.data(), route_w_, 4 * m.top_k, stream_, err) ||
+         (!dma_ && !cuda_copy_d2h_async(host_x_.data(), latent_, 4 * m.expert_latent_dim, stream_, err))))
         return false;
     if (!cuda_stream_sync(stream_, err))
         return false;
@@ -147,7 +148,7 @@ bool Mistral5Engine::stage_slots(uint32_t count, void* stream, std::string& err)
         return false;
     if (stream)
         for (uint32_t j = 0; j < count; j++) {
-            auto dst = stage_ + j * layout_.slot_bytes;
+            auto dst = lru_ ? spare_vram_[j] : stage_ + j * layout_.slot_bytes;
             if (io_base_) {
                 if (!cuda_copy_h2d_async(dst, misses_[j], layout_.slot_bytes, stream, err))
                     return false;
@@ -155,6 +156,64 @@ bool Mistral5Engine::stage_slots(uint32_t count, void* stream, std::string& err)
                 return false;
         }
     return true;
+}
+
+// Move a resident (or self-linked new) expert to the most recently used end.
+void Mistral5Engine::lru_touch(uint32_t id) {
+    const uint32_t end = lru_next_.size() - 1;
+    lru_next_[lru_prev_[id]] = lru_next_[id];
+    lru_prev_[lru_next_[id]] = lru_prev_[id];
+    lru_prev_[id] = lru_prev_[end];
+    lru_next_[id] = end;
+    lru_next_[lru_prev_[end]] = id;
+    lru_prev_[end] = id;
+}
+
+// Make a missing expert resident and queue its copies. Callers first touch every expert this layer uses, so
+// the victim is never read by the pending kernel; route() already waited for all earlier layers.
+void Mistral5Engine::plan_swap(uint32_t id) {
+    const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
+    const uint32_t victim = lru_next_[lru_next_.size() - 1];
+    auto& spare = spare_vram_[spare_cursor_];
+    auto* evicted = const_cast<uint8_t*>(slots_[victim]);
+    Swap swap{host_.host_base() + (cold_index_.empty() ? id : cold_index_[id]) * stride, spare, nullptr, nullptr};
+    if (!cold_index_.empty()) {
+        // The victim takes the spare host slot; the slot being read becomes the next spare.
+        auto& host = spare_host_[spare_cursor_];
+        swap.victim = evicted;
+        swap.writeback = host_.host_base() + host * stride;
+        cold_index_[victim] = host;
+        host = cold_index_[id];
+    }
+    slots_[id] = spare;
+    slots_[victim] = nullptr;
+    spare = evicted;
+    spare_cursor_ = (spare_cursor_ + 1) % spare_vram_.size();
+    lru_next_[lru_prev_[victim]] = lru_next_[victim];
+    lru_prev_[lru_next_[victim]] = lru_prev_[victim];
+    lru_next_[id] = lru_prev_[id] = id;
+    lru_touch(id);
+    swaps_.push_back(swap);
+}
+
+// Issue at most top_k planned swaps. Spares are recycled in FIFO order, so one generation of events covers
+// them: uploads wait for the previous write-backs, write-backs wait for the previous uploads.
+bool Mistral5Engine::run_swaps(uint32_t begin, uint32_t end, void* stream, std::string& err) {
+    const bool writeback = !cold_index_.empty();
+    if (writeback && (!cuda_stream_wait_event(stream, evicted_, err) ||
+                      !cuda_stream_wait_event(evict_stream_, copied_, err)))
+        return false;
+    for (uint32_t j = begin; j < end; ++j)
+        if (!cuda_copy_h2d_async(swaps_[j].dst, swaps_[j].src, layout_.slot_bytes, stream, err))
+            return false;
+    if (!writeback)
+        return true;
+    if (!cuda_event_record(copied_, stream, err))
+        return false;
+    for (uint32_t j = begin; j < end; ++j)
+        if (!cuda_copy_d2h_async(swaps_[j].writeback, swaps_[j].victim, layout_.slot_bytes, evict_stream_, err))
+            return false;
+    return cuda_event_record(evicted_, evict_stream_, err);
 }
 
 bool Mistral5Engine::decode_experts(uint32_t base, std::string& err) {
@@ -179,6 +238,27 @@ bool Mistral5Engine::decode_experts(uint32_t base, std::string& err) {
                                               cfg_.squared_relu_tanh_clamp_scale, s, err, gpu::MxFp4Path::PortableW4A16,
                                               clear);
     };
+    if (lru_) {
+        // One launch in router order keeps the FP32 expert sum independent of what is cached. The router
+        // left its weights in route_w_.
+        const uint32_t k = cfg_.moe.top_k;
+        for (uint32_t j = 0; j < k; ++j)
+            if (slots_[base + ids_[j]])
+                lru_touch(base + ids_[j]);
+        swaps_.clear();
+        for (uint32_t j = 0; j < miss; ++j)
+            plan_swap(cold_[j]);
+        if (miss && (!run_swaps(0, miss, copy_stream_, err) || !cuda_event_record(ready_, copy_stream_, err) ||
+                     !cuda_stream_wait_event(s, ready_, err)))
+            return false;
+        for (uint32_t j = 0; j < k; ++j)
+            table_[j] = slots_[base + ids_[j]];
+        return cuda_copy_h2d_async(slot_table_, table_.data(), k * sizeof(uint8_t*), s, err) &&
+               gpu::mxfp4_experts_topk_decode(slot_table_, route_w_, latent_, experts_, gpu_, k, layout_,
+                                              cfg_.squared_relu_tanh_clamp_scale, s, err,
+                                              gpu::MxFp4Path::PortableW4A16, true) &&
+               cuda_event_record(done_, s, err) && (!serial_ || cuda_event_sync(done_, err));
+    }
     if (hits && !launch(hits, weights_.data(), true))
         return false;
     if (miss) {

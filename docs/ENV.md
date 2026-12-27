@@ -147,6 +147,6 @@ and stream8 on 8 GB `sm_120`. These changes are independent of F1–F6 and
 
 | Key | Default | Effect | Source |
 |---|---|---|---|
-| `EXTENSA_M5_DENSE_MODE` | auto (`hybrid_q6` <=12 GiB VRAM, `mxfp8` >12 GiB) | Override Mistral 5 dense weight quantization mode (`native`, `mxfp8`, `hybrid_q6`). | `src/main.cpp` |
+| `EXTENSA_M5_DENSE_MODE` | `hybrid` | Override Mistral 5 dense weight quantization mode (`native`, `mxfp8`, `hybrid`). | `src/main.cpp` |
 | `EXTENSA_M5_SERIAL_MOE` | off | Disable `shortcut_moe_pos1` cross-stream / CPU overlap and execute routed MXFP4 experts serially after the sequence mixer (for parity testing and A/B debugging). | `src/models/mistral5/engine_init.cpp` |
-| `EXTENSA_CPU_OFF_ON_FAST_LINK` | off | Disable CPU MXFP4 miss execution on fast PCIe links and stream cold experts to GPU via H2D DMA instead (for Electra RTX 5090 PCIe 5 x16 A/B testing). | `src/models/mistral5/engine_init.cpp` |
+| `EXTENSA_CPU_OFF_ON_FAST_LINK` | auto | Mistral 5 uses GPU DMA for pinned experts on SM 12.x PCIe 5 x16 or faster, and keeps the most recently used experts in VRAM (LRU). Set 0 to force CPU decode misses or 1 to force DMA. | `src/models/mistral5/engine_init.cpp` |
