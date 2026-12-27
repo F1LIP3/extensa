@@ -72,8 +72,6 @@ struct ExpertStoreHeader {
 };
 static_assert(sizeof(ExpertStoreHeader) <= kExpertStoreHeaderBytes);
 
-// Slots assembled per worker buffer (32 x 1.69 MiB = 54 MiB for the Qwen4 slot).
-constexpr uint64_t kGroupSlots = 32;
 // Source ranges at least this large are dropped from the page cache after reading.
 constexpr uint32_t kDropSrcMinBytes = 64u << 10;
 
@@ -336,8 +334,9 @@ bool expert_store_build(const std::string& path, const ExpertStoreSpec& spec, ui
     std::sort(ops.begin(), ops.end(), [](const ExpertStoreCopyOp& a, const ExpertStoreCopyOp& b) {
         return a.dst_off < b.dst_off;
     });
-    const uint64_t group_bytes = kGroupSlots * spec.slot_bytes;
-    const uint64_t n_groups = (spec.num_slots + kGroupSlots - 1) / kGroupSlots;
+    const uint64_t group_slots = std::max<uint64_t>(1, (64ull << 20) / spec.slot_bytes);
+    const uint64_t group_bytes = group_slots * spec.slot_bytes;
+    const uint64_t n_groups = (spec.num_slots + group_slots - 1) / group_slots;
     num_threads = std::max<uint32_t>(1, std::min<uint32_t>(num_threads, static_cast<uint32_t>(n_groups)));
 
     std::atomic<uint64_t> next_group{0};

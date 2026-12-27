@@ -21,7 +21,8 @@ struct IoReadReq {
 
 // High-throughput asynchronous SSD reader built on Linux io_uring or Windows IOCP.
 // Supports unbuffered direct I/O (O_DIRECT on Linux, FILE_FLAG_NO_BUFFERING on Windows)
-// via pre-allocated 4 KiB-aligned bounce slabs, or buffered async reads.
+// directly into 4 KiB-aligned destinations when offset and size are also aligned.
+// Otherwise the aligned span must fit a 16 KiB bounce slot. Buffered reads have no such limit.
 class IoUringStore {
 public:
     IoUringStore();
@@ -60,6 +61,7 @@ private:
     static constexpr size_t kBlockAlign = 4096;
     static constexpr size_t kMaxBounceBytes = 16384;  // Fits any unaligned read up to 12 KiB
 
+    static bool needs_bounce(const IoReadReq& r);
     bool pread_one(const IoReadReq& r, std::string& err) const;
     bool read_batch_pread(const IoReadReq* reqs, size_t count, std::string& err) const;
 

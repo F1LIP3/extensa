@@ -55,21 +55,29 @@ TEST_CXX = [
     "tests/test_core_server_cache.cpp",
     "tests/test_core_server_protocol.cpp",
     "tests/test_core_server_serve.cpp",
-    "tests/test_qwen4_kernels_phase.cpp",
-    "tests/test_qwen4_kernels_graph.cpp",
-    "tests/test_qwen4_phases_vision_lora.cpp",
-    "tests/test_qwen4_phases_decode.cpp",
-    "tests/test_qwen4_phases_prefill.cpp",
-    "tests/test_qwen4_phases_track.cpp",
 ]
 
+TEST_CXX_BY_MODEL = {
+    "mistral5": [],
+    "qwen4_moe": [
+        "tests/test_qwen4_kernels_phase.cpp",
+        "tests/test_qwen4_kernels_graph.cpp",
+        "tests/test_qwen4_phases_vision_lora.cpp",
+        "tests/test_qwen4_phases_decode.cpp",
+        "tests/test_qwen4_phases_prefill.cpp",
+        "tests/test_qwen4_phases_track.cpp",
+    ],
+}
+
 TEST_CU_BY_MODEL = {
+    "mistral5": [],
     "qwen4_moe": [
         "tests/test_prefill_qsa.cu",
     ],
 }
 
 MODEL_SOURCES = {
+    "mistral5": {"cxx": [], "cu": [], "define": "EXTENSA_MODEL_MISTRAL5=1"},
     "qwen4_moe": {
         "cxx": [
             "src/models/qwen4_moe/config.cpp",
@@ -411,7 +419,7 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, exper
     lines.append(f"build {main_obj}: cxx src/main.cpp")
     lines.append(f'  cxxflags = $cxxflags /DEXTENSA_REVISION=\\"{git_revision()}\\"')
     test_objs = []
-    for src in TEST_CXX:
+    for src in TEST_CXX + [src for m in models for src in TEST_CXX_BY_MODEL[m]]:
         obj = f"build/obj/{src}.obj"
         test_objs.append(obj)
         lines.append(f"build {obj}: cxx {src}")
@@ -524,7 +532,7 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
     lines.append(f"build {main_obj}: cxx src/main.cpp")
     lines.append(f'  cxxflags = $cxxflags -DEXTENSA_REVISION=\\"{git_revision()}\\"')
     test_objs = []
-    for src in TEST_CXX:
+    for src in TEST_CXX + [src for m in models for src in TEST_CXX_BY_MODEL[m]]:
         obj = f"build/obj/{src}.o"
         test_objs.append(obj)
         lines.append(f"build {obj}: cxx {src}")

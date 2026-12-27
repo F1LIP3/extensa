@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <random>
 #ifndef _WIN32
 #include <sys/stat.h>
 #endif
@@ -2174,10 +2175,11 @@ void test_platform_compat_and_async_store() {
     // 3. IoUringStore (io_uring on Linux, IOCP on Windows): unaligned multi-read batch + EOF tail read
     const auto tmp_file =
         tmp_dir / ("extensa-async-store-test-" + std::to_string(compat::current_pid()) + ".bin");
-    constexpr size_t kFileBytes = 65536u + 333u;  // Deliberately non-sector-aligned EOF!
+    constexpr uint32_t kSlotBytes = 816u * 4096u;
+    constexpr size_t kFileBytes = 4096u + kSlotBytes + 333u;  // Deliberately non-sector-aligned EOF!
     std::vector<uint8_t> golden(kFileBytes);
     for (size_t i = 0; i < kFileBytes; ++i) {
-        golden[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+        golden[i] = static_cast<uint8_t>((i * 131u + 17u) ^ (i >> 12));
     }
     {
         std::ofstream ofs(tmp_file, std::ios::binary | std::ios::trunc);
@@ -2206,6 +2208,19 @@ void test_platform_compat_and_async_store() {
         for (size_t i = 0; i < kNumReqs; ++i) {
             EXTENSA_ASSERT(std::memcmp(bufs[i].data(), golden.data() + offsets[i], lengths[i]) == 0);
         }
+
+        // Reuse a previously bounced queue entry for a full, aligned Nano expert slot.
+        void* dst = compat::aligned_alloc_bytes(4096, kSlotBytes);
+        EXTENSA_ASSERT(dst != nullptr);
+        const IoReadReq slot{0u, 4096u, kSlotBytes, dst};
+        if (try_direct && !store.direct_io()) std::printf("[SKIP] direct slot read (filesystem fallback)\n");
+        for (bool force_sync : {false, true}) {
+            if (force_sync) store.set_timeout_ms(0);
+            std::memset(dst, 0, kSlotBytes);
+            EXTENSA_ASSERT_MSG(store.read_batch(&slot, 1, err), err.c_str());
+            EXTENSA_ASSERT(std::memcmp(dst, golden.data() + slot.file_offset, kSlotBytes) == 0);
+        }
+        compat::aligned_free_bytes(dst);
     }
 
     std::error_code ec;

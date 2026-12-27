@@ -1459,6 +1459,19 @@ static void test_cli_flag_parsing(const char* argv0) {
             EXTENSA_ASSERT(false);
         }
     };
+    const auto model = fs::temp_directory_path() / ("extensa-arch-" + std::to_string(extensa::compat::current_pid()));
+    EXTENSA_ASSERT(fs::create_directory(model));
+    const std::string inspect = "inspect '" + model.string() + "' --kv-mode fp8";
+    std::ofstream(model / "params.json") << R"({"hybrid_layer_pattern":"M*E","gdp":{}})";
+    expect(inspect, 1, "Mistral 5", "invalid --kv-mode");
+    for (const char* type : {"nemochonk", "mistral5"}) {
+        std::ofstream(model / "config.json") << R"({"model_type":")" << type << R"("})";
+        expect(inspect, 1, "Mistral 5", nullptr);
+    }
+    std::ofstream(model / "config.json") << R"({"model_type":"qwen4_moe"})";
+    expect(inspect, 2, "not supported by qwen4_moe", nullptr);
+    fs::remove_all(model);
+
     // --effort: shared table, case-insensitive, numerics in [0, 1]; unknown and missing values rejected.
     for (const char* ok : {"off", "none", "disabled", "minimal", "low", "medium", "high", "xhigh", "MAX", "0", "0.5", "1"}) {
         expect(gen + "--effort " + ok, 1, nullptr, "invalid --effort");
@@ -1474,9 +1487,9 @@ static void test_cli_flag_parsing(const char* argv0) {
     expect(gen + "--effort", 2, "missing value for --effort", "unknown flag");
     expect(gen + "--temp", 2, "missing value for --temp", "unknown flag");
     // --spec-relaxed: optional value; a following flag is not consumed, a negative number is.
+#ifdef EXTENSA_MODEL_QWEN4_MOE
     expect(gen + "--spec-relaxed", 1, nullptr, "unknown flag");
     expect(gen + "--spec-relaxed --temp 0", 1, nullptr, "unknown flag");
-#ifdef EXTENSA_MODEL_QWEN4_MOE
     expect(gen + "--spec-relaxed -0.3", 2, "invalid --spec-relaxed '-0.3'", "unknown flag");
     expect(gen + "--spec-relaxed 0.5/1.2", 1, nullptr, "invalid --spec-relaxed");
     expect(gen + "--spec-relaxed ''", 2, "invalid --spec-relaxed ''", nullptr);
@@ -1628,6 +1641,12 @@ int main(int argc, char** argv) {
     }
 
     // Pure CPU-only unit, security, adversarial & loopback HTTP tests (safe in GPU-less CI & ASan/UBSan).
+    for (const auto& [name, dt] : {std::pair{"F8_E8M0", extensa::DType::F8_E8M0},
+                                  std::pair{"F8_E5M2", extensa::DType::F8_E5M2}}) {
+        EXTENSA_ASSERT(extensa::parse_dtype(name) == dt);
+        EXTENSA_ASSERT(extensa::dtype_bytes(dt) == 1);
+        EXTENSA_ASSERT(std::string_view(extensa::dtype_name(dt)) == name);
+    }
     test_json();
     test_warm_cache_paths();
     test_reasoning_effort_table();

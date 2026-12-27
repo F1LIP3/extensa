@@ -51,6 +51,8 @@ const char* dtype_name(DType dt) {
         case DType::BF16: return "BF16";
         case DType::F16: return "F16";
         case DType::F32: return "F32";
+        case DType::F8_E8M0: return "F8_E8M0";
+        case DType::F8_E5M2: return "F8_E5M2";
         case DType::F8_E4M3: return "F8_E4M3";
         case DType::U8: return "U8";
         case DType::I8: return "I8";
@@ -67,6 +69,8 @@ size_t dtype_bytes(DType dt) {
         case DType::F32:
         case DType::I32: return 4;
         case DType::I64: return 8;
+        case DType::F8_E8M0:
+        case DType::F8_E5M2:
         case DType::F8_E4M3:
         case DType::U8:
         case DType::I8: return 1;
@@ -78,6 +82,8 @@ DType parse_dtype(std::string_view s) {
     if (s == "BF16") return DType::BF16;
     if (s == "F16") return DType::F16;
     if (s == "F32") return DType::F32;
+    if (s == "F8_E8M0") return DType::F8_E8M0;
+    if (s == "F8_E5M2") return DType::F8_E5M2;
     if (s == "F8_E4M3") return DType::F8_E4M3;
     if (s == "U8") return DType::U8;
     if (s == "I8") return DType::I8;

@@ -9,7 +9,9 @@
 #include "extensa/ops/l2.cuh"
 // Wave 5B review B3: EXTENSA_W5_F6 selects the W5A fused screened lm_head chain; the legacy
 // 77dec51 chain runs otherwise.
+#ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "extensa/models/qwen4_moe/w5_fusions.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -2860,7 +2862,11 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
     // switch off the legacy 77dec51 chain runs (prep_x, pass1, seed_merge, eval, compact,
     // rescore, finalize -- same kernels and launch order, launched via pdl_launch). Both chains
     // share one scratch layout (the legacy chain leaves the done_ctr slot unused).
+#ifdef EXTENSA_MODEL_QWEN4_MOE
     const bool f6_chain = extensa::models::qwen4_moe::w5_fusion_switches().f6;
+#else
+    constexpr bool f6_chain = false;
+#endif
 
     for (uint32_t off = 0u; off < batch; off += 8u) {
         const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);

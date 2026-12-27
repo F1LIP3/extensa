@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -49,29 +50,30 @@
 #include <unistd.h>
 #endif
 
-namespace extensa::server {
-// Defined in http_server.cpp: per-engine fused forward + sample decode step for the non-speculative loop
-// (ServeEngine has no slot for it). Register after binding an engine; clear before tearing it down.
-using DecodeStepFn = bool (*)(void* ctx, int32_t token, const SamplingParams& params,
-                              const std::vector<int32_t>& recent_tokens, int32_t& out_token, std::string& err,
-                              const JsonGrammarRunner* grammar, ToolChoiceRunner* tool_choice);
-void set_decode_step_hook(const void* ctx, DecodeStepFn fn);
-}  // namespace extensa::server
-
 namespace {
 
 enum class ModelArch : uint8_t {
     Unknown = 0,
     Qwen4Moe = 1,
+    Mistral5 = 2,
 };
 
 ModelArch detect_model_arch(const std::string& model_dir, std::string& raw_type, std::string& err) {
-    const auto parsed = extensa::json::parse_file(model_dir + "/config.json");
+    std::error_code ec;
+    const bool params = !std::filesystem::exists(model_dir + "/config.json", ec) && !ec &&
+                        std::filesystem::exists(model_dir + "/params.json", ec);
+    const auto path = model_dir + (params ? "/params.json" : "/config.json");
+    const auto parsed = extensa::json::parse_file(path);
     if (!parsed.ok || !parsed.value.is_object()) {
-        err = "failed to parse " + model_dir + "/config.json: " + parsed.error;
+        err = "failed to parse " + path + ": " + parsed.error;
         return ModelArch::Unknown;
     }
     const auto& root = parsed.value;
+    if (params && (root.get("gdp") || root.get("hybrid_layer_pattern") ||
+                   root.get("dsa") || root.get("wide_residual"))) {
+        raw_type = "mistral5";
+        return ModelArch::Mistral5;
+    }
     if (const auto* mt = root.get("model_type"); mt && mt->is_string()) {
         raw_type = mt->as_string();
     } else if (const auto* tc = root.get("text_config"); tc && tc->is_object()) {
@@ -80,6 +82,7 @@ ModelArch detect_model_arch(const std::string& model_dir, std::string& raw_type,
         }
     }
 
+    if (raw_type == "mistral5" || raw_type == "nemochonk") return ModelArch::Mistral5;
     if (raw_type == "qwen4_moe" || raw_type == "qwen4_moe_text" || raw_type == "qwen3_5_moe") {
         return ModelArch::Qwen4Moe;
     }
@@ -88,11 +91,13 @@ ModelArch detect_model_arch(const std::string& model_dir, std::string& raw_type,
         for (const auto& a : archs->as_array()) {
             if (!a.is_string()) continue;
             const std::string& s = a.as_string();
+            if (s.find("Mistral5") != std::string::npos || s.find("NemoChonk") != std::string::npos)
+                return ModelArch::Mistral5;
             if (s.find("Qwen4") != std::string::npos) return ModelArch::Qwen4Moe;
         }
     }
 
-    err = "unrecognized model_type '" + raw_type + "' in " + model_dir + "/config.json";
+    err = "unrecognized model_type '" + raw_type + "' in " + path;
     return ModelArch::Unknown;
 }
 
@@ -101,6 +106,10 @@ std::string compiled_models_list() {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     if (!s.empty()) s += ",";
     s += "qwen4_moe";
+#endif
+#ifdef EXTENSA_MODEL_MISTRAL5
+    if (!s.empty()) s += ",";
+    s += "mistral5";
 #endif
     return s.empty() ? "(none)" : s;
 }
@@ -160,21 +169,21 @@ void print_usage() {
     std::printf(
         "Extensa v%s — 8 GB+ Consumer GPU Inference Engine [models=%s]\n"
         "Usage:\n"
-        "  extensa inspect     <model_dir> [--ctx N] [--kv-mode auto|int8|int4]\n"
+        "  extensa inspect     <model_dir> [--ctx N] [--kv-mode auto|int8|int4|fp8]\n"
         "  extensa tokenize    <model_dir> --prompt TEXT [--prompt-file PATH] [--effort LEVEL]\n"
-        "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--buffered-ple|--direct-ple]\n"
+        "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4|fp8] [--buffered-ple|--direct-ple]\n"
         "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--image PATH]...\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]] [--max-tokens N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N] [--effort LEVEL]\n"
-        "                      [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple|--direct-ple] [--raw] [--profile]\n"
+        "                      [--ctx N] [--kv-mode auto|int8|int4|fp8] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple|--direct-ple] [--raw] [--profile]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N] [--json-object | --json-schema PATH]\n"
         "                      [--expert-profile PATH] [--deterministic-promotions]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
-        "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N] [--rows-from R] [--prefill-stride N]\n"
+        "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4|fp8] [--ple-cache-mb N] [--rows-from R] [--prefill-stride N]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
         "                      [--lazy-start] [--sse-keepalive-ms N]\n"
-        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
+        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4|fp8] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "  extensa doctor      Print system diagnostics for bug reports\n"
         "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME] [--api-key KEY] [--ctx N] [--config-path PATH])\n"
@@ -301,6 +310,7 @@ bool parse_f32_cli(std::string_view s, float& out) {
     return true;
 }
 
+#ifdef EXTENSA_MODEL_QWEN4_MOE
 bool load_api_key_file(const std::string& path, std::vector<std::string>& out_keys, std::string& err) {
     out_keys.clear();
 #ifndef _WIN32
@@ -391,6 +401,8 @@ void prefetch_dflash_async(const std::string& dflash_dir) {
     (void) dflash_dir;
 #endif
 }
+
+#endif
 
 int cmd_tokenize(const std::string& model_dir, const std::string& prompt, const std::string& effort) {
     extensa::tokenizer::TiktokenTokenizer tok;
@@ -1309,14 +1321,6 @@ int cmd_serve_qwen4(const std::string& model_dir,
         weights = std::move(w);
         engine = std::move(eng);
         facade = server::bind_serve_engine(engine.get());
-        server::set_decode_step_hook(engine.get(),
-                                     [](void* p, int32_t token, const SamplingParams& sp,
-                                        const std::vector<int32_t>& recent, int32_t& out, std::string& derr,
-                                        const server::JsonGrammarRunner* grammar,
-                                        server::ToolChoiceRunner* tool_choice) -> bool {
-                                         return static_cast<Qwen4Engine*>(p)->forward_token_and_sample(
-                                             token, sp, recent, out, derr, grammar, tool_choice);
-                                     });
         const auto& store = weights->pinned_experts;
         if (store.capacity()) facade.host_pin_ratio = double(store.pinned_bytes()) / store.capacity();
         facade.validate_image_fn = [](const void*, server::RawImagePayload& img, std::string& derr) -> bool {
@@ -1406,7 +1410,6 @@ int cmd_serve_qwen4(const std::string& model_dir,
         if (engine || weights || drafter) {
             flush_before_teardown();
             std::fprintf(stderr, "[extensa] idle-sleep triggered: releasing VRAM...\n");
-            server::set_decode_step_hook(nullptr, nullptr);
             facade = server::ServeEngine{};
             engine.reset();
             drafter.reset();
@@ -1465,7 +1468,6 @@ int cmd_serve_qwen4(const std::string& model_dir,
         std::fprintf(stderr, "server error: %s\n", err.c_str());
     }
     flush_before_teardown();
-    server::set_decode_step_hook(nullptr, nullptr);
     facade = server::ServeEngine{};
     engine.reset();
     drafter.reset();
@@ -1549,6 +1551,7 @@ int main(int argc, char** argv) {
     bool ple_mode_explicit = false;  // --buffered-ple / --direct-ple override the high-RAM auto policy
     bool q4_kv = false;
     bool kv_mode_explicit = false;
+    bool fp8_kv = false;
     bool raw_prompt = false;
     bool profile = false;
     bool json_object_mode = false;
@@ -1723,7 +1726,8 @@ int main(int argc, char** argv) {
             prefix_cache_disk_mib = argv[++i];
         } else if (a == "--kv-mode" && i + 1 < argc) {
             const std::string mode = argv[++i];
-            if (mode == "int8") {
+            fp8_kv = mode == "fp8";
+            if (mode == "int8" || fp8_kv) {
                 q4_kv = false;
                 kv_mode_explicit = true;
             } else if (mode == "int4") {
@@ -1733,7 +1737,7 @@ int main(int argc, char** argv) {
                 q4_kv = false;
                 kv_mode_explicit = false;
             } else {
-                std::fprintf(stderr, "invalid --kv-mode '%s' (expected 'auto', 'int8', or 'int4')\n", mode.c_str());
+                std::fprintf(stderr, "invalid --kv-mode '%s' (expected 'auto', 'int8', 'int4', or 'fp8')\n", mode.c_str());
                 return 2;
             }
         } else if (a == "--buffered-ple") {
@@ -1833,6 +1837,9 @@ int main(int argc, char** argv) {
     (void) direct_ple;
     (void) ple_mode_explicit;
     (void) q4_kv;
+    (void) temp_set;
+    (void) raw_prompt;
+    (void) json_object_mode;
     (void) kv_mode_explicit;
     (void) profile;
     (void) ple_cache_mb;
@@ -1895,7 +1902,20 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (arch == ModelArch::Mistral5) {
+#ifdef EXTENSA_MODEL_MISTRAL5
+        std::fprintf(stderr, "error: Mistral 5 engine not yet wired in this Wave 0 stub\n");
+#else
+        std::fprintf(stderr, "error: Mistral 5 (mistral5) was not compiled into this binary\n");
+#endif
+        return 1;
+    }
+
     if (arch == ModelArch::Qwen4Moe) {
+        if (fp8_kv) {
+            std::fprintf(stderr, "error: --kv-mode fp8 is not supported by qwen4_moe\n");
+            return 2;
+        }
 #ifdef EXTENSA_MODEL_QWEN4_MOE
         const std::string eff_name = model_name.empty() ? "qwen4-35b-a3b" : model_name;
         // High-RAM auto policy: buffered PLE reads. Never for inspect (no PLE I/O) or dump-logits (KLD gold stays on

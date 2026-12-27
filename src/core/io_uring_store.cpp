@@ -2,6 +2,14 @@
 
 #include "extensa/core/assert.hpp"
 
+bool extensa::IoUringStore::needs_bounce(const IoReadReq& r) {
+    if (r.file_offset % kBlockAlign == 0 && r.nbytes % kBlockAlign == 0 &&
+        reinterpret_cast<uintptr_t>(r.dst) % kBlockAlign == 0) return false;
+    EXTENSA_ASSERT_MSG(r.nbytes <= kMaxBounceBytes - r.file_offset % kBlockAlign,
+                       "large direct reads require 4 KiB-aligned offset, size and destination");
+    return true;
+}
+
 #ifdef _WIN32
 
 #include "extensa/core/win_compat.hpp"
@@ -163,7 +171,7 @@ bool IoUringStore::pread_one(const IoReadReq& r, std::string& err) const {
     OVERLAPPED ov{};
     ov.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<uintptr_t>(ev) | 1u);
 
-    if (direct_io_) {
+    if (direct_io_ && needs_bounce(r)) {
         const uint64_t aligned_off = r.file_offset & ~(static_cast<uint64_t>(kBlockAlign) - 1);
         const size_t head_skip = static_cast<size_t>(r.file_offset - aligned_off);
         const uint64_t aligned_end =
@@ -216,7 +224,7 @@ bool IoUringStore::pread_one(const IoReadReq& r, std::string& err) const {
     }
     ::CloseHandle(ev);
     if (static_cast<uint32_t>(xfer) != r.nbytes) {
-        err = "short buffered sync fallback read";
+        err = "short sync fallback read";
         return false;
     }
     return true;
@@ -292,7 +300,7 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
             uint64_t read_off = 0;
             uint32_t read_len = 0;
 
-            if (direct_io_) {
+            if (direct_io_ && needs_bounce(r)) {
                 const uint64_t aligned_off = r.file_offset & ~(static_cast<uint64_t>(kBlockAlign) - 1);
                 const size_t head_skip = static_cast<size_t>(r.file_offset - aligned_off);
                 const uint64_t aligned_end =
@@ -382,7 +390,7 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
                     }
                     continue;
                 }
-                if (direct_io_) {
+                if (slot->bounce_ptr) {
                     if (static_cast<uint64_t>(xfer) < slot->head_skip + r.nbytes) {
                         if (batch_ok) {
                             err = "short direct IOCP read";
@@ -393,7 +401,7 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
                     std::memcpy(r.dst, slot->bounce_ptr + slot->head_skip, r.nbytes);
                 } else if (static_cast<uint32_t>(xfer) != r.nbytes) {
                     if (batch_ok) {
-                        err = "short buffered IOCP read";
+                        err = "short IOCP read";
                         batch_ok = false;
                     }
                     continue;
@@ -613,7 +621,7 @@ struct IoUringStore::MtPool {
                                 break;
                             }
                             const int fd_arg = fixed_files ? static_cast<int>(r.file_index) : fds[r.file_index];
-                            if (direct_io) {
+                            if (direct_io && needs_bounce(r)) {
                                 const uint64_t aligned_off =
                                     r.file_offset & ~(static_cast<uint64_t>(kBlockAlign) - 1ull);
                                 const size_t head_skip = static_cast<size_t>(r.file_offset - aligned_off);
@@ -687,7 +695,7 @@ struct IoUringStore::MtPool {
                                     w.err = std::string("worker io_uring read failed: ") + std::strerror(-res);
                                     w.ok = false;
                                 }
-                            } else if (direct_io) {
+                            } else if (p.bounce_ptr) {
                                 if (static_cast<uint64_t>(res) < p.head_skip + r.nbytes) {
                                     if (w.ok) {
                                         w.err = "short O_DIRECT worker io_uring read";
@@ -698,7 +706,7 @@ struct IoUringStore::MtPool {
                                 }
                             } else if (static_cast<uint32_t>(res) != r.nbytes) {
                                 if (w.ok) {
-                                    w.err = "short buffered worker io_uring read";
+                                    w.err = "short worker io_uring read";
                                     w.ok = false;
                                 }
                             }
@@ -914,7 +922,7 @@ bool IoUringStore::pread_one(const IoReadReq& r, std::string& err) const {
     if (r.nbytes == 0) return true;
 
     const int fd = fds_[r.file_index];
-    if (direct_io_) {
+    if (direct_io_ && needs_bounce(r)) {
         const uint64_t aligned_off = r.file_offset & ~(static_cast<uint64_t>(kBlockAlign) - 1);
         const size_t head_skip = static_cast<size_t>(r.file_offset - aligned_off);
         const uint64_t aligned_end =
@@ -955,7 +963,7 @@ bool IoUringStore::pread_one(const IoReadReq& r, std::string& err) const {
             return false;
         }
         if (n == 0) {
-            err = "short buffered pread fallback read";
+            err = "short pread fallback read";
             return false;
         }
         got += static_cast<size_t>(n);
@@ -1137,7 +1145,7 @@ bool IoUringStore::submit_batch(const IoReadReq* reqs, size_t count, std::string
                 return false;
             }
             const int fd_arg = fixed_files_ ? static_cast<int>(r.file_index) : fds_[r.file_index];
-            if (direct_io_) {
+            if (direct_io_ && needs_bounce(r)) {
                 const uint64_t aligned_off = r.file_offset & ~(static_cast<uint64_t>(kBlockAlign) - 1);
                 const size_t head_skip = static_cast<size_t>(r.file_offset - aligned_off);
                 const size_t span = (head_skip + r.nbytes + kBlockAlign - 1) & ~(kBlockAlign - 1);
@@ -1151,6 +1159,7 @@ bool IoUringStore::submit_batch(const IoReadReq* reqs, size_t count, std::string
                     io_uring_prep_read(sqe, fd_arg, slot, read_len, aligned_off);
                 }
             } else {
+                pending_[i] = {i, 0u, r.nbytes, nullptr};
                 io_uring_prep_read(sqe, fd_arg, r.dst, r.nbytes, r.file_offset);
             }
             if (fixed_files_) sqe->flags |= IOSQE_FIXED_FILE;
@@ -1223,7 +1232,7 @@ bool IoUringStore::wait_batch(std::string& err) {
             }
             const auto& p = pending_[slot_idx];
             const auto& r = reqs[slot_idx];
-            if (direct_io_) {
+            if (p.bounce_ptr) {
                 if (static_cast<uint64_t>(res) < p.head_skip + r.nbytes) {
                     if (batch_ok) {
                         batch_ok = false;
@@ -1237,7 +1246,7 @@ bool IoUringStore::wait_batch(std::string& err) {
             } else if (static_cast<uint32_t>(res) != r.nbytes) {
                 if (batch_ok) {
                     batch_ok = false;
-                    batch_err = "short buffered io_uring read";
+                    batch_err = "short io_uring read";
                 }
                 continue;
             }

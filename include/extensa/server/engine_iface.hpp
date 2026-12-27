@@ -87,6 +87,9 @@ struct ServeEngine {
                                       CancelCheck,
                                       bool*){nullptr};
     bool (*forward_token_fn)(void*, int32_t, bool, std::string&){nullptr};
+    // Optional fused forward and sample for non-speculative decode.
+    bool (*decode_step_fn)(void*, int32_t, const SamplingParams&, const std::vector<int32_t>&,
+                           int32_t&, std::string&, const JsonGrammarRunner*, ToolChoiceRunner*){nullptr};
     bool (*sample_next_fn)(void*,
                            const SamplingParams&,
                            const std::vector<int32_t>&,
@@ -255,6 +258,15 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
     se.forward_token_fn = [](void* p, int32_t tok, bool logits, std::string& err) {
         return static_cast<EngineT*>(p)->forward_token(tok, logits, err);
     };
+    if constexpr (requires(EngineT& e, int32_t tok, const SamplingParams& sp, const std::vector<int32_t>& recent,
+                           std::string& err, const JsonGrammarRunner* gram, ToolChoiceRunner* tc) {
+        e.forward_token_and_sample(tok, sp, recent, tok, err, gram, tc);
+    }) {
+        se.decode_step_fn = [](void* p, int32_t tok, const SamplingParams& sp, const std::vector<int32_t>& recent,
+                               int32_t& out_tok, std::string& err, const JsonGrammarRunner* gram, ToolChoiceRunner* tc) {
+            return static_cast<EngineT*>(p)->forward_token_and_sample(tok, sp, recent, out_tok, err, gram, tc);
+        };
+    }
     se.sample_next_fn = [](void* p,
                            const SamplingParams& sp,
                            const std::vector<int32_t>& recent,
