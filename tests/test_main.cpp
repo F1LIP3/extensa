@@ -1707,6 +1707,7 @@ int main(int argc, char** argv) {
     EXTENSA_ASSERT(extensa::tests::test_fp16_scalar_rounding());
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_npu_probe_cpu();
+    test_adaptive_pin_budget_and_elastic_eviction_cpu();
     test_dflash2_bounds_cpu();
     extensa::tests::test_w5a_adaptive_v();
     extensa::tests::test_w5c_unified_spec_cpu();

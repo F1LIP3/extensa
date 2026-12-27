@@ -1923,6 +1923,101 @@ void test_phase6_disk_prefix_cache() {
 }
 
 
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+void test_adaptive_pin_budget_and_elastic_eviction_cpu() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using KV = kernels::QsaKvView;
+
+    // 1. Adaptive WDDM pin budget: monotonic sizing, zero oscillation at mid-prefill, and safe floor/ceiling clamping.
+    {
+        constexpr uint64_t kPageBytes = KV::kI8Fp8PageBytes;
+        const uint64_t kWddmCeiling = (32ull << 30) / 2ull - (512ull << 20);
+        const uint64_t kCurPin = 14500ull << 20;
+        const uint64_t kPinFloor = 5ull << 30;
+        const uint64_t kAvail = 11ull << 30;
+
+        const auto b150 = compute_adaptive_pin_budget(
+            150000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, kAvail);
+        const auto b200 = compute_adaptive_pin_budget(
+            200000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, kAvail);
+        const auto b400 = compute_adaptive_pin_budget(
+            400000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, kAvail);
+        EXTENSA_ASSERT(b150.max_host_kv_pages < b200.max_host_kv_pages);
+        EXTENSA_ASSERT(b200.max_host_kv_pages < b400.max_host_kv_pages);
+        EXTENSA_ASSERT(b150.target_expert_pin_bytes > b200.target_expert_pin_bytes);
+        EXTENSA_ASSERT(b200.target_expert_pin_bytes > b400.target_expert_pin_bytes);
+        EXTENSA_ASSERT(b400.target_expert_pin_bytes >= kPinFloor);
+        EXTENSA_ASSERT(b400.max_host_kv_pages == 313u);
+
+        // Regression: mid-prefill with 300 resident host pages must NOT double-count lock quota or oscillate!
+        const auto b400_mid = compute_adaptive_pin_budget(
+            400000u, 1024u, kPageBytes, 78u, 300u, b400.target_expert_pin_bytes, kCurPin, kPinFloor,
+            kWddmCeiling, kAvail - 300ull * kPageBytes);
+        EXTENSA_ASSERT(b400_mid.max_host_kv_pages == b400.max_host_kv_pages);
+        EXTENSA_ASSERT(b400_mid.target_expert_pin_bytes == b400.target_expert_pin_bytes);
+
+        // Tight physical RAM caps host pages and preserves already-pinned pages on mid-prefill calls.
+        const auto bTight = compute_adaptive_pin_budget(
+            400000u, 1024u, kPageBytes, 78u, 0u, kCurPin, kCurPin, kPinFloor, kWddmCeiling, 4ull << 30);
+        EXTENSA_ASSERT(bTight.max_host_kv_pages < 120u);
+        const auto bTightMid = compute_adaptive_pin_budget(
+            400000u, 1024u, kPageBytes, 78u, bTight.max_host_kv_pages, bTight.target_expert_pin_bytes,
+            kCurPin, kPinFloor, kWddmCeiling, 4ull << 30);
+        EXTENSA_ASSERT(bTightMid.max_host_kv_pages >= bTight.max_host_kv_pages);
+
+        // Regression: floor > ceiling_target (e.g. partial pin < 5 GiB) and tiny WDDM ceilings must never UB/clamp-invert.
+        const auto bSmallPin = compute_adaptive_pin_budget(
+            400000u, 1024u, kPageBytes, 78u, 0u, 2ull << 30, 2ull << 30, kPinFloor, kWddmCeiling, kAvail);
+        EXTENSA_ASSERT(bSmallPin.target_expert_pin_bytes <= (2ull << 30));
+        const auto bTinyCeil = compute_adaptive_pin_budget(
+            400000u, 1024u, kPageBytes, 78u, 0u, 2ull << 30, 2ull << 30, kPinFloor, 512ull << 20, kAvail);
+        EXTENSA_ASSERT(bTinyCeil.target_expert_pin_bytes <= (512ull << 20));
+        EXTENSA_ASSERT(bTinyCeil.max_host_kv_pages == 0u);
+    }
+
+    // 2. Regression: acquiring shared ancestor pages before reserve() eviction prevents use-after-free
+    //    when an unprotected ancestor is evicted to make room for an oversized descendant.
+    {
+        RadixPrefixCache rc;
+        constexpr uint64_t kPgBytes = 4096ull;
+        auto anc = std::make_unique<PrefixCheckpoint>();
+        anc->tokens = {1, 2, 3, 4};
+        anc->pos = 2048;
+        anc->kv_pages = 2u;
+        anc->state_bytes.assign(64u, 0x11);
+        for (uint32_t i = 0; i < 2u; ++i) {
+            anc->kv_page_data.push_back(std::make_shared<std::vector<uint8_t>>(kPgBytes, static_cast<uint8_t>(0xA0 + i)));
+        }
+        PrefixCheckpoint* anc_ptr = rc.insert(std::move(anc));
+        EXTENSA_ASSERT(anc_ptr != nullptr);
+
+        // Descendant shares 2 ancestor pages and needs 2 new pages; cap only fits the descendant (evicts ancestor).
+        auto desc = std::make_unique<PrefixCheckpoint>();
+        desc->tokens = {1, 2, 3, 4, 5, 6};
+        desc->pos = 4096;
+        desc->kv_pages = 4u;
+        desc->kv_page_data.resize(4u);
+        for (uint32_t i = 0; i < 2u; ++i) desc->kv_page_data[i] = anc_ptr->kv_page_data[i];
+        const uint64_t new_bytes = 64u + 2ull * kPgBytes;
+        const uint64_t cap = desc->metadata_bytes() + 4ull * kPgBytes + 128u;
+        EXTENSA_ASSERT(rc.reserve(*desc, new_bytes, RadixPrefixCache::Role::Prompt, 8u, cap));
+        desc->state_bytes.assign(64u, 0x22);
+        for (uint32_t i = 2; i < 4u; ++i) {
+            desc->kv_page_data[i] = std::make_shared<std::vector<uint8_t>>(kPgBytes, static_cast<uint8_t>(0xB0 + i));
+        }
+        PrefixCheckpoint* stored = rc.insert(std::move(desc));
+        EXTENSA_ASSERT(stored != nullptr && stored->kv_page_data.size() == 4u);
+        EXTENSA_ASSERT((*stored->kv_page_data[0])[0] == 0xA0u);
+        EXTENSA_ASSERT((*stored->kv_page_data[1])[0] == 0xA1u);
+        EXTENSA_ASSERT((*stored->kv_page_data[2])[0] == 0xB2u);
+        EXTENSA_ASSERT((*stored->kv_page_data[3])[0] == 0xB3u);
+    }
+
+    std::printf("[PASS] adaptive_pin_budget_and_elastic_eviction_cpu\n");
+}
+#endif
+
 void test_phase11_auto_config() {
     using namespace extensa;
     namespace fs = std::filesystem;

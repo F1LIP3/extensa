@@ -272,7 +272,7 @@ bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushe
 
     uint32_t flushed = 0u;
 
-    // 1. Capture live engine state into RAM (or force-flush streaming directly to disk if > 1.5 GiB).
+    // 1. Capture live engine state into RAM (or force-flush streaming directly to disk above the elastic RAM budget).
     // Sleep and stop can run right after a failed request, before the next-request reset. Every forward
     // path commits prev_tok1_/prev_tok2_ before touching layer state and advances pos_/history only on
     // success, so a partial layer failure breaks this invariant: skip capture of such dirty live state.
@@ -420,14 +420,37 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     const uint64_t new_bytes = state_zero_bytes_ + static_cast<uint64_t>(new_pages) * page_bytes +
                                (drafter_ ? drafter_->ring_checkpoint_bytes() : 0ull);
 
-    const bool fits_ram =
+    uint64_t reserve_cap = ram_cap;
+    bool fits_ram =
         (new_bytes <= ram_cap) &&
         (hmem.total_bytes == 0 || hmem.available_bytes + hmem.swap_free_bytes >= new_bytes + (512ull << 20));
+    bool elastic_admitted = false;
+    uint64_t elastic_min_os_reserve = 0ull;
+    if (!fits_ram && new_bytes > ram_cap && hmem.total_bytes > 0) {
+        // Elastic per-snapshot admission: admit a large KV snapshot (e.g. 200K INT8 ~2 GiB) above
+        // the steady-state budget iff physical RAM holds it plus a strict OS reserve, capped at
+        // kMaxHighMemCheckpointRamBytes. Do NOT evict before acquiring shared ancestor pages into `cp`;
+        // radix_cache_.reserve() will evict only what is needed using the true retained-byte union.
+        elastic_min_os_reserve =
+            std::max<uint64_t>(2ull << 30, (hmem.total_bytes * 6ull) / 100ull);
+        if (hmem.available_bytes >= new_bytes + elastic_min_os_reserve &&
+            hmem.available_bytes + hmem.swap_free_bytes >= new_bytes + (1ull << 30)) {
+            const uint64_t avail_above_reserve = hmem.available_bytes - elastic_min_os_reserve;
+            const uint64_t bounded_elastic_cap =
+                std::min<uint64_t>(kMaxHighMemCheckpointRamBytes, std::max<uint64_t>(ram_cap, avail_above_reserve));
+            if (new_bytes <= bounded_elastic_cap) {
+                reserve_cap = bounded_elastic_cap;
+                fits_ram = true;
+                elastic_admitted = true;
+            }
+        }
+    }
+    const uint64_t eff_protect_cap = RadixPrefixCache::protect_cap_for(reserve_cap);
     auto stream_live = [&]() -> bool {
         if (skip_disk_save) return true;
         if (role != RadixPrefixCache::Role::Optional)
             std::fprintf(stderr, "[extensa] prefix-cache: no RAM admission for checkpoint at %d\n", pos_);
-        // Phase 13A + v3: Stream large checkpoints (> 1.5 GiB RAM cap, e.g. 256K-1M!) directly from live
+        // Phase 13A + v3: Stream large checkpoints (above the elastic RAM budget, e.g. 256K-1M) directly from live
         // kv_pages_ to NVMe DiskPrefixCache using 1 reusable page buffer (0 RAM doubling!).
         // In lazy mode, throttle active streaming saves to at most once per >= 16,384 new tokens AND >= 60s
         // (bypassed on --idle-sleep/shutdown via force_streaming_flush=true).
@@ -508,11 +531,20 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     for (uint32_t p = 0; p < shared_full_pages; ++p) {
         cp->kv_page_data[p] = parent_cp->kv_page_data[p];  // ZERO copy, ZERO extra RAM!
     }
-    if (!radix_cache_.reserve(*cp, new_bytes, role, kMaxCheckpoints, ram_cap, make_ram_evict_cb(&history_tokens_))) {
+    if (!radix_cache_.reserve(*cp, new_bytes, role, kMaxCheckpoints, reserve_cap, make_ram_evict_cb(&history_tokens_))) {
         if (prompt) return stream_live();
         if (role != RadixPrefixCache::Role::Optional)
             std::fprintf(stderr, "[extensa] prefix-cache: insufficient RAM for protected checkpoint at %d\n", pos_);
         return true;
+    }
+    if (elastic_admitted && profile_) {
+        std::fprintf(stderr,
+                     "[extensa] prefix-cache: elastic RAM admission for %.0f MiB checkpoint "
+                     "(cap %.0f MiB, avail phys %.0f MiB, reserve floor %.0f MiB)\n",
+                     static_cast<double>(new_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(reserve_cap) / (1024.0 * 1024.0),
+                     static_cast<double>(hmem.available_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(elastic_min_os_reserve) / (1024.0 * 1024.0));
     }
     cp->state_bytes.resize(state_zero_bytes_);
     if (!cuda_copy_d2h_async(cp->state_bytes.data(), d_state_base_, state_zero_bytes_, stream_, err)) return false;
@@ -553,7 +585,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
 
     PrefixCheckpoint* stored = radix_cache_.insert(std::move(cp));
     if (prompt && stored) disk_cache_.commit_prompt(stored->tokens);
-    radix_cache_.protect(role, stored, protect_cap);
+    radix_cache_.protect(role, stored, eff_protect_cap);
     // Lazy write-back (default): keep in RAM only during active turns (0 SSD writes!).
     // Eager mode (EXTENSA_PREFIX_CACHE_WRITE_MODE=eager): persist immediately per turn for testing/rollback.
     if (!skip_disk_save && stored && disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
@@ -742,7 +774,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         (hmem.total_bytes > 0 && hmem.available_bytes + hmem.swap_free_bytes < cand_file_bytes + (512ull << 20));
 
     if (use_streaming) {
-        // Phase 13A: Stream large disk checkpoints (> 1.5 GiB) directly into live kv_pages_ (0 RAM doubling!).
+        // Phase 13A: Stream large disk checkpoints (above the RAM budget) directly into live kv_pages_ (0 RAM doubling!).
         DiskCheckpointHeaderInfo info{};
         std::string derr;
         uint64_t file_bytes = 0;
