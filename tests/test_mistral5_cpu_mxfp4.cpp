@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -335,6 +336,84 @@ void test_batch_bf16_and_pool() {
     require(compare(asynchronous, bf16_gold).max_relative < 1.0e-5, "BF16 input conversion differs from gold");
 }
 
+// Benchmark sparse w2 zero-block skipping at controlled ReLU^2 sparsity levels.
+// W1 rows are filled with all-positive (nibble=1, +0.5) or all-negative
+// (nibble=9, -0.5) E2M1 weights; with positive inputs, negative rows produce
+// negative pre-activations that Clamped ReLU^2 zeroes exactly, giving precise
+// group-level sparsity control.
+void test_sparse_w2_benchmark() {
+    constexpr uint32_t kLatent = 768u;
+    constexpr uint32_t kInter = 4096u;
+    constexpr uint32_t kGroups = kInter / 32u;  // 128 groups
+
+    std::cout << "\nSparse w2 benchmark (shape=" << kLatent << "x" << kInter << "):\n";
+    std::cout << "  sparsity  isa        us/expert  (relative to 0%)\n";
+
+    for (CpuMxfp4Isa isa : {CpuMxfp4Isa::Scalar, CpuMxfp4Isa::Avx2Fma,
+                            CpuMxfp4Isa::AvxVnni, CpuMxfp4Isa::Avx512Vnni}) {
+        if (!cpu_mxfp4_isa_supported(isa)) continue;
+        double baseline_us = 0.0;
+        for (uint32_t sparse_pct : {0u, 50u, 70u, 85u}) {
+            const uint32_t zero_groups = (kGroups * sparse_pct) / 100u;
+            ExpertSet set;
+            set.latent = kLatent;
+            set.inter = kInter;
+            set.slot_bytes = cpu_mxfp4_expert_slot_bytes(kLatent, kInter);
+            set.storage.resize(1u);
+            set.pointers.resize(1u);
+            set.weights.resize(1u, 1.0f);
+            auto& slot = set.storage[0];
+            slot.resize(set.slot_bytes);
+            const size_t w1_bytes = static_cast<size_t>(kInter) * (kLatent / 2u);
+            const size_t w1_scale_bytes = static_cast<size_t>(kInter) * (kLatent / 32u);
+            const size_t w2_bytes = static_cast<size_t>(kLatent) * (kInter / 2u);
+            // W1: first (kGroups - zero_groups) groups all-positive, rest all-negative.
+            for (uint32_t row = 0; row < kInter; ++row) {
+                const bool positive = (row / 32u) < (kGroups - zero_groups);
+                const uint8_t nib = positive ? 1u : 9u;  // +0.5 or -0.5
+                uint8_t* row_ptr = slot.data() + static_cast<size_t>(row) * (kLatent / 2u);
+                std::memset(row_ptr, pack_nibbles(nib, nib), kLatent / 2u);
+            }
+            std::memset(slot.data() + w1_bytes, 127u, w1_scale_bytes);
+            // W2: random nibbles, scale 127.
+            std::mt19937 rng(1234u + sparse_pct);
+            std::uniform_int_distribution<uint32_t> nibble(0u, 15u);
+            uint8_t* w2_ptr = slot.data() + w1_bytes + w1_scale_bytes;
+            for (size_t i = 0; i < w2_bytes; ++i) {
+                w2_ptr[i] = pack_nibbles(static_cast<uint8_t>(nibble(rng)),
+                                          static_cast<uint8_t>(nibble(rng)));
+            }
+            std::memset(w2_ptr + w2_bytes, 127u,
+                        static_cast<size_t>(kLatent) * (kInter / 32u));
+            set.pointers[0] = slot.data();
+
+            // Positive inputs so negative W1 rows clamp to zero.
+            std::vector<float> inputs(kLatent, 0.5f);
+            std::vector<float> output(kLatent, 0.0f);
+
+            CpuMxfp4Pool pool(isa);
+            pool.init(1u, isa);
+            // Warmup.
+            pool.compute_experts(set.pointers.data(), set.slot_bytes, set.weights.data(), 1u,
+                                 inputs.data(), output.data(), 1u, kLatent, kInter);
+            constexpr int kIters = 20;
+            const auto start = std::chrono::steady_clock::now();
+            for (int it = 0; it < kIters; ++it) {
+                pool.compute_experts(set.pointers.data(), set.slot_bytes, set.weights.data(), 1u,
+                                     inputs.data(), output.data(), 1u, kLatent, kInter);
+            }
+            const double elapsed_us =
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start)
+                    .count() / kIters;
+            if (sparse_pct == 0u) baseline_us = elapsed_us;
+            const double rel = baseline_us > 0.0 ? elapsed_us / baseline_us : 1.0;
+            std::cout << "  " << sparse_pct << "%       " << cpu_mxfp4_isa_name(isa);
+            if (std::string(cpu_mxfp4_isa_name(isa)).size() < 10) std::cout << " ";
+            std::cout << "   " << elapsed_us << " us   (" << rel << "x)\n";
+        }
+    }
+}
+
 }  // namespace
 
 void test_mistral5_cpu_mxfp4() {
@@ -351,6 +430,7 @@ void test_mistral5_cpu_mxfp4() {
     run_case(1536u, 7168u, 10u, 1u);
     run_case(64u, 128u, 10u, 4u);
     test_batch_bf16_and_pool();
+    test_sparse_w2_benchmark();
     std::cout << "[PASS] All CPU MXFP4 tests passed\n";
 }
 

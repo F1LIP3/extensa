@@ -12,8 +12,27 @@
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define EXTENSA_CPU_MXFP4_X86 1
+#define EXTENSA_CPU_MXFP4_GNU 1
+#elif defined(_M_X64) && defined(_MSC_VER)
+#include <immintrin.h>
+#include <intrin.h>
+#define EXTENSA_CPU_MXFP4_X86 1
+#define EXTENSA_CPU_MXFP4_MSVC 1
 #else
 #define EXTENSA_CPU_MXFP4_X86 0
+#endif
+
+// GCC/Clang use per-function target attributes so portable builds without
+// -mavx512f still compile; MSVC lacks target attributes, so SIMD functions are
+// compiled with the default arch and gated behind __cpuidex runtime dispatch.
+#if defined(EXTENSA_CPU_MXFP4_GNU)
+#define EXTENSA_TARGET_AVX2 __attribute__((target("avx2,fma")))
+#define EXTENSA_TARGET_AVX_VNNI __attribute__((target("avx2,fma,avxvnni")))
+#define EXTENSA_TARGET_AVX512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni")))
+#else
+#define EXTENSA_TARGET_AVX2
+#define EXTENSA_TARGET_AVX_VNNI
+#define EXTENSA_TARGET_AVX512
 #endif
 
 namespace extensa::ops {
@@ -60,7 +79,7 @@ int32_t dot_q8_scalar(const uint8_t* packed_weight, const int8_t* activation) {
 }
 
 #if EXTENSA_CPU_MXFP4_X86
-__attribute__((target("avx2,fma")))
+EXTENSA_TARGET_AVX2
 int32_t dot_q8_avx2(const uint8_t* packed_weight, const int8_t* activation) {
     alignas(16) static constexpr int8_t lut_values[16]{
         12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
@@ -92,7 +111,7 @@ int32_t dot_q8_avx2(const uint8_t* packed_weight, const int8_t* activation) {
 #endif
 
 #if EXTENSA_CPU_MXFP4_X86
-__attribute__((target("avx2,fma,avxvnni")))
+EXTENSA_TARGET_AVX_VNNI
 int32_t dot_q8_avx_vnni(const uint8_t* packed_weight, const int8_t* activation) {
     alignas(16) static constexpr int8_t lut_values[16]{
         12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
@@ -117,25 +136,32 @@ int32_t dot_q8_avx_vnni(const uint8_t* packed_weight, const int8_t* activation) 
     return dot;
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni")))
+// AVX-512 VNNI kernel processing 32 elements (16 bytes packed weight).
+// Uses 512-bit dpbusd with the upper half zero-padded; decode uses 128-bit
+// shuffles since only 16 packed bytes are loaded. The 512-bit dpbusd and
+// reduce-add are genuine AVX-512 instructions, gated behind the target
+// attribute so portable builds still compile on AVX2-only machines.
+EXTENSA_TARGET_AVX512
 int32_t dot_q8_avx512_vnni(const uint8_t* packed_weight, const int8_t* activation) {
+    alignas(16) static constexpr int8_t lut_values[16]{
+        12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
+    };
     alignas(64) uint8_t weight_q[64]{};
     alignas(64) int8_t activation_padded[64]{};
-    for (uint32_t i = 0; i < 32u; ++i) {
-        const uint8_t byte = packed_weight[i >> 1];
-        const uint8_t nibble = (i & 1u) == 0u ? (byte & 0x0Fu) : (byte >> 4);
-        weight_q[i] = static_cast<uint8_t>(static_cast<int32_t>(kE2m1Doubled[nibble]) +
-                                           kVnniWeightOffset);
-        activation_padded[i] = activation[i];
-    }
+    const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(lut_values));
+    const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed_weight));
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m128i lo = _mm_and_si128(packed, mask);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask);
+    const __m128i decoded_lo = _mm_shuffle_epi8(lut, lo);
+    const __m128i decoded_hi = _mm_shuffle_epi8(lut, hi);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(weight_q), _mm_unpacklo_epi8(decoded_lo, decoded_hi));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(weight_q + 16), _mm_unpackhi_epi8(decoded_lo, decoded_hi));
+    std::memcpy(activation_padded, activation, 32u);
     const __m512i w = _mm512_load_si512(reinterpret_cast<const void*>(weight_q));
     const __m512i x = _mm512_load_si512(reinterpret_cast<const void*>(activation_padded));
     const __m512i sums = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, x);
-    alignas(64) int32_t lanes[16];
-    _mm512_store_si512(reinterpret_cast<void*>(lanes), sums);
-    int32_t dot = 0;
-    for (int32_t lane : lanes) dot += lane;
-    return dot;
+    return _mm512_reduce_add_epi32(sums);
 }
 #endif
 
@@ -230,6 +256,15 @@ void compute_one_expert(CpuMxfp4Isa isa,
         return;
     }
 
+    // Precompute per-group input activation sums once; they depend only on xq,
+    // not on the w1 row, so computing them inside the row loop is wasteful.
+    std::vector<int32_t> x_group_sum(x_groups, 0);
+    for (uint32_t group = 0; group < x_groups; ++group) {
+        const int8_t* xg = xq + static_cast<size_t>(group) * 32u;
+        int32_t sum_x = 0;
+        for (uint32_t i = 0; i < 32u; ++i) sum_x += xg[i];
+        x_group_sum[group] = sum_x;
+    }
     for (uint32_t base = 0, hidden_group = 0; base < inter_dim; base += 32u, ++hidden_group) {
         for (uint32_t tile_row = 0; tile_row < 32u; ++tile_row) {
             const uint32_t row = base + tile_row;
@@ -239,9 +274,7 @@ void compute_one_expert(CpuMxfp4Isa isa,
             for (uint32_t group = 0; group < x_groups; ++group) {
                 const int32_t dot = dot_q8(isa, row_weight + static_cast<size_t>(group) * 16u,
                                            xq + static_cast<size_t>(group) * 32u);
-                int32_t sum_x = 0;
-                for (uint32_t i = 0; i < 32u; ++i) sum_x += xq[group * 32u + i];
-                const int32_t corrected = dot - kVnniWeightOffset * sum_x;
+                const int32_t corrected = dot - kVnniWeightOffset * x_group_sum[group];
                 const float scale = cpu_mxfp4_ue8m0_to_f32(row_scale[group]);
                 sum += (static_cast<float>(corrected) * (0.5f * scale)) * xscale[group];
             }
@@ -262,19 +295,35 @@ void compute_one_expert(CpuMxfp4Isa isa,
             }
         }
     }
+    // Precompute per-group sparsity mask and activation sums once per expert,
+    // instead of re-scanning all 32 lanes for every output row in w2.
+    // A group is skippable when its quantized activations are all zero or its
+    // scale is zero (max |hidden_f32| == 0 after Clamped ReLU^2) -- bit-exact
+    // because the dot contribution is exactly 0.0f in both cases.
+    std::vector<uint64_t> group_nonzero_bits((h_groups + 63u) / 64u, 0u);
+    std::vector<int32_t> group_sum(h_groups, 0);
+    for (uint32_t group = 0; group < h_groups; ++group) {
+        const int8_t* hq = hidden_q8 + static_cast<size_t>(group) * 32u;
+        int32_t sum_h = 0;
+        bool nonzero = false;
+        for (uint32_t i = 0; i < 32u; ++i) {
+            sum_h += hq[i];
+            nonzero |= (hq[i] != 0);
+        }
+        group_sum[group] = sum_h;
+        if (nonzero && hidden_scale[group] != 0.0f) {
+            group_nonzero_bits[group >> 6] |= (1ull << (group & 63u));
+        }
+    }
     for (uint32_t row = 0; row < latent_dim; ++row) {
         float sum = 0.0f;
         const uint8_t* row_weight = w2 + static_cast<size_t>(row) * (inter_dim / 2u);
         const uint8_t* row_scale = w2_scale + static_cast<size_t>(row) * h_groups;
         for (uint32_t group = 0; group < h_groups; ++group) {
-            bool nonzero = false;
+            if ((group_nonzero_bits[group >> 6] & (1ull << (group & 63u))) == 0u) continue;
             const int8_t* hq = hidden_q8 + static_cast<size_t>(group) * 32u;
-            for (uint32_t i = 0; i < 32u; ++i) nonzero |= (hq[i] != 0);
-            if (!nonzero || hidden_scale[group] == 0.0f) continue;
             const int32_t dot = dot_q8(isa, row_weight + static_cast<size_t>(group) * 16u, hq);
-            int32_t sum_h = 0;
-            for (uint32_t i = 0; i < 32u; ++i) sum_h += hq[i];
-            const int32_t corrected = dot - kVnniWeightOffset * sum_h;
+            const int32_t corrected = dot - kVnniWeightOffset * group_sum[group];
             const float scale = cpu_mxfp4_ue8m0_to_f32(row_scale[group]);
             sum += (static_cast<float>(corrected) * (0.5f * scale)) * hidden_scale[group];
         }
@@ -297,7 +346,7 @@ const char* cpu_mxfp4_isa_name(CpuMxfp4Isa isa) {
 
 bool cpu_mxfp4_isa_supported(CpuMxfp4Isa isa) {
     if (isa == CpuMxfp4Isa::Scalar || isa == CpuMxfp4Isa::Auto) return true;
-#if EXTENSA_CPU_MXFP4_X86
+#if EXTENSA_CPU_MXFP4_X86 && defined(EXTENSA_CPU_MXFP4_GNU)
     __builtin_cpu_init();
     switch (isa) {
         case CpuMxfp4Isa::Avx2Fma:
@@ -308,6 +357,44 @@ bool cpu_mxfp4_isa_supported(CpuMxfp4Isa isa) {
         case CpuMxfp4Isa::Avx512Vnni:
             return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
                    __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vnni");
+        default: return false;
+    }
+#elif EXTENSA_CPU_MXFP4_X86 && defined(EXTENSA_CPU_MXFP4_MSVC)
+    int cpu_info[4]{};
+    __cpuidex(cpu_info, 0, 0);
+    const int max_leaf = cpu_info[0];
+    if (max_leaf < 1) return false;
+    __cpuidex(cpu_info, 1, 0);
+    const uint32_t ecx1 = static_cast<uint32_t>(cpu_info[2]);
+    const bool has_osxsave = (ecx1 & (1u << 27)) != 0u;
+    const bool has_avx = (ecx1 & (1u << 28)) != 0u;
+    if (!has_osxsave || !has_avx) return false;
+    const uint64_t xcr0 = _xgetbv(0);
+    const bool os_avx = (xcr0 & 0x6u) == 0x6u;
+    const bool os_avx512 = (xcr0 & 0xE6u) == 0xE6u;
+    if (!os_avx) return false;
+    __cpuidex(cpu_info, 7, 0);
+    const uint32_t ebx7 = static_cast<uint32_t>(cpu_info[1]);
+    const uint32_t ecx7 = static_cast<uint32_t>(cpu_info[2]);
+    const bool has_avx2 = (ebx7 & (1u << 5)) != 0u;
+    const bool has_fma = (ecx1 & (1u << 12)) != 0u;
+    const bool has_avx512f = (ebx7 & (1u << 16)) != 0u;
+    const bool has_avx512bw = (ebx7 & (1u << 30)) != 0u;
+    const bool has_avx512vl = (ebx7 & (1u << 31)) != 0u;
+    const bool has_avx512vnni = (ecx7 & (1u << 11)) != 0u;
+    // AVX-VNNI (AVX-VNNI, not AVX512-VNNI) is CPUID leaf 7 subleaf 1 EAX bit 4.
+    bool has_avx_vnni = false;
+    if (max_leaf >= 7) {
+        __cpuidex(cpu_info, 7, 1);
+        has_avx_vnni = (static_cast<uint32_t>(cpu_info[0]) & (1u << 4)) != 0u;
+    }
+    switch (isa) {
+        case CpuMxfp4Isa::Avx2Fma:
+            return has_avx2 && has_fma;
+        case CpuMxfp4Isa::AvxVnni:
+            return has_avx2 && has_fma && has_avx_vnni;
+        case CpuMxfp4Isa::Avx512Vnni:
+            return os_avx512 && has_avx512f && has_avx512bw && has_avx512vl && has_avx512vnni;
         default: return false;
     }
 #else
