@@ -100,16 +100,27 @@ private:
     std::vector<MtpKvRow> kv_rows_;
 };
 
-// Drafts by copying what followed the latest earlier occurrence of the current suffix. Costs no GPU time.
-class SuffixDrafter {
+// Pluggable interface for zero-GPU-cost token lookup drafters (suffix, cycle, numeric-step, table-column).
+// Supports verify windows up to B <= 32 (up to 31 drafted tokens + 1 anchor).
+class LookupDrafter {
 public:
-    static constexpr uint32_t kGram = 4;
-    void clear();
+    virtual ~LookupDrafter() = default;
+    virtual void clear() = 0;
     // Fill out with the likely continuation of history + anchor and return its length, 0 without a good match.
     // History may only grow between calls, or be cleared together with this object.
-    uint32_t draft(std::span<const int32_t> history, int32_t anchor, std::span<int32_t> out);
+    virtual uint32_t draft(std::span<const int32_t> history, int32_t anchor, std::span<int32_t> out) = 0;
+    // Feedback after verification of `drafted` proposed tokens with `accepted` accepted drafts.
+    virtual void report(uint32_t drafted, uint32_t accepted) = 0;
+};
+
+// Drafts by copying what followed the latest earlier occurrence of the current suffix. Costs no GPU time.
+class SuffixDrafter : public LookupDrafter {
+public:
+    static constexpr uint32_t kGram = 4;
+    void clear() override;
+    uint32_t draft(std::span<const int32_t> history, int32_t anchor, std::span<int32_t> out) override;
     // Demand longer matches after rejections and shorter ones after full acceptance.
-    void report(uint32_t drafted, uint32_t accepted);
+    void report(uint32_t drafted, uint32_t accepted) override;
 
 private:
     std::unordered_map<uint64_t, uint32_t> next_;  // last kGram tokens -> index of the token after them

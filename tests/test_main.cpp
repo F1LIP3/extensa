@@ -1461,7 +1461,7 @@ static void test_cli_flag_parsing(const char* argv0) {
     };
     const auto model = fs::temp_directory_path() / ("extensa-arch-" + std::to_string(extensa::compat::current_pid()));
     EXTENSA_ASSERT(fs::create_directory(model));
-    const std::string inspect = "inspect '" + model.string() + "' --kv-mode fp8";
+    const std::string inspect = "inspect \"" + model.string() + "\" --kv-mode fp8";
     std::ofstream(model / "params.json") << R"({"hybrid_layer_pattern":"M*E","gdp":{}})";
     expect(inspect, 1, "Mistral 5", "invalid --kv-mode");
     for (const char* type : {"nemochonk", "mistral5"}) {

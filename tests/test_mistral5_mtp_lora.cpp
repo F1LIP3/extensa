@@ -203,7 +203,9 @@ void test_mtp_math_and_cache() {
     CHECK(adaptive.set_max_depth(1, err));
     CHECK(adaptive.accepted_confident_drafts(confidence) == 1);
     CHECK(!adaptive.set_min_draft_prob(1.1f, err));
-    CHECK(m5::Mistral5MtpDrafter::default_depth_for_vram(8ull << 30) == 2);
+    CHECK(m5::Mistral5MtpDrafter::default_depth_for_vram(8ull << 30) == 0);
+    CHECK(m5::Mistral5MtpDrafter::default_depth_for_vram(12ull << 30) == 0);
+    CHECK(m5::Mistral5MtpDrafter::default_depth_for_vram(16ull << 30) == 2);
     CHECK(m5::Mistral5MtpDrafter::default_depth_for_vram(32ull << 30) == 3);
 
     CHECK(m5::MtpSpecCostModel::cold_expert_union(2) == 560);
