@@ -5,6 +5,7 @@
 #include <functional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace extensa::models::mistral5 {
@@ -97,6 +98,23 @@ private:
     uint32_t max_depth_{2};
     float min_draft_prob_{0.0f};
     std::vector<MtpKvRow> kv_rows_;
+};
+
+// Drafts by copying what followed the latest earlier occurrence of the current suffix. Costs no GPU time.
+class SuffixDrafter {
+public:
+    static constexpr uint32_t kGram = 4;
+    void clear();
+    // Fill out with the likely continuation of history + anchor and return its length, 0 without a good match.
+    // History may only grow between calls, or be cleared together with this object.
+    uint32_t draft(std::span<const int32_t> history, int32_t anchor, std::span<int32_t> out);
+    // Demand longer matches after rejections and shorter ones after full acceptance.
+    void report(uint32_t drafted, uint32_t accepted);
+
+private:
+    std::unordered_map<uint64_t, uint32_t> next_;  // last kGram tokens -> index of the token after them
+    size_t indexed_{0};
+    uint32_t min_match_{kGram};
 };
 
 struct MtpSpecCost {

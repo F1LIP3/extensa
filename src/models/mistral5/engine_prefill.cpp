@@ -362,7 +362,7 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
             if (!bulk_block(j, n, err))
                 return false;
         }
-        for (uint32_t t = 0; has_drafter() && t < n; t += kBulkRows) {
+        for (uint32_t t = 0; mtp_active() && t < n; t += kBulkRows) {
             const auto part = tokens.subspan(t, std::min(kBulkRows, n - t));
             if (!kernels::wide_res_read_rmsnorm(h_ + 3 * d * t, readout_, final_norm_, nullptr, trunk_, d, part.size(),
                                                 cfg_.norm_eps, stream_, err) ||

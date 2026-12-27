@@ -215,6 +215,31 @@ void test_mtp_math_and_cache() {
     CHECK(m5::MtpSpecCostModel::recommend_depth(3, accepted_tokens, cost) == 0);
 }
 
+void test_suffix_drafter() {
+    m5::SuffixDrafter drafter;
+    std::vector<int32_t> out(5);
+    std::vector<int32_t> history{1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3};
+    CHECK(drafter.draft(history, 9, out) == 0);
+    CHECK(drafter.draft(history, 4, out) == 5);
+    CHECK((out == std::vector<int32_t>{5, 6, 7, 8, 9}));
+    CHECK(drafter.draft(history, 4, std::span(out).first(2)) == 2);
+    CHECK(drafter.draft(history, 4, {}) == 0);
+    // A rejected draft asks for a longer match, full acceptance forgives it.
+    drafter.report(5, 0);
+    CHECK(drafter.draft(history, 4, out) == 0);
+    drafter.report(5, 5);
+    CHECK(drafter.draft(history, 4, out) == 5);
+    // The latest occurrence wins, and a draft never runs past the anchor.
+    history.insert(history.end(), {4, 7, 1, 2, 3});
+    CHECK(drafter.draft(history, 4, out) == 5);
+    CHECK((out == std::vector<int32_t>{7, 1, 2, 3, 4}));
+    drafter.clear();
+    history = {1, 2};
+    CHECK(drafter.draft(history, 3, out) == 0);
+    history = {5, 5, 5, 5, 5};
+    CHECK(drafter.draft(history, 5, out) == 1 && out[0] == 5);
+}
+
 void test_lora_mapping_merge_and_scales() {
     TempDir dir;
     const std::string config =
@@ -306,6 +331,7 @@ void test_lora_mapping_merge_and_scales() {
 
 int run_tests() {
     test_mtp_math_and_cache();
+    test_suffix_drafter();
     test_lora_mapping_merge_and_scales();
     if (g_failures == 0) {
         std::printf("Mistral 5 MTP/LoRA tests passed\n");

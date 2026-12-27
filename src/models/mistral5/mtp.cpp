@@ -252,6 +252,48 @@ bool Mistral5MtpDrafter::single_step_reference(const MtpReferenceInput& in,
     return true;
 }
 
+namespace {
+uint64_t gram_key(const int32_t* last) {
+    uint64_t h = 0;
+    for (uint32_t j = 0; j < SuffixDrafter::kGram; ++j) h = (h ^ uint32_t(last[-int(j)])) * 0x9e3779b97f4a7c15ull;
+    return h ^ (h >> 32);
+}
+}  // namespace
+
+void SuffixDrafter::clear() {
+    next_.clear();
+    indexed_ = 0;
+    min_match_ = kGram;
+}
+
+uint32_t SuffixDrafter::draft(std::span<const int32_t> history, int32_t anchor, std::span<int32_t> out) {
+    const size_t n = history.size();
+    // Index every gram that already has a successor, which may be the anchor.
+    for (indexed_ = std::max<size_t>(indexed_, kGram - 1); indexed_ < n; ++indexed_)
+        next_[gram_key(&history[indexed_])] = uint32_t(indexed_ + 1);
+    if (n + 1 < kGram || out.empty()) return 0;
+    auto at = [&](size_t j) { return j < n ? history[j] : anchor; };
+    int32_t tail[kGram];
+    for (uint32_t j = 0; j < kGram; ++j) tail[j] = at(n + 1 - kGram + j);
+    const auto it = next_.find(gram_key(tail + kGram - 1));
+    if (it == next_.end()) return 0;
+    const size_t next = it->second;
+    // The key is a hash, so count the real match.
+    uint32_t match = 0;
+    while (match < 32 && match < next && at(next - 1 - match) == at(n - match)) ++match;
+    if (match < min_match_) return 0;
+    const size_t count = std::min<size_t>(out.size(), n + 1 - next);
+    for (size_t j = 0; j < count; ++j) out[j] = at(next + j);
+    return uint32_t(count);
+}
+
+void SuffixDrafter::report(uint32_t drafted, uint32_t accepted) {
+    if (accepted == drafted)
+        min_match_ = kGram;
+    else if (2 * accepted < drafted)
+        min_match_ = std::min(2 * min_match_, 16u);
+}
+
 uint64_t MtpSpecCostModel::cold_expert_union(uint32_t depth,
                                              uint32_t experts,
                                              uint32_t top_k,

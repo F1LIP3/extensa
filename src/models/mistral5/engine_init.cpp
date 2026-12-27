@@ -81,7 +81,7 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     reserve(ab_, b * 4 * g_.h_v);
     scratch(wy_, gdp_wy_prefill_scratch_bytes(b, g_));
     if (plan_.mtp_enabled) {
-        uint64_t window = drafter_.max_depth() + 1;
+        uint64_t window = window_rows();
         reserve(concat_, 2 * dim);
         reserve(residual_, dim);
         reserve(draft_hidden_, dim);
@@ -103,9 +103,9 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     if (!bulk_n_ && max_ctx() >= kTiledSelectMinSeq)
         scratch(select_, dsa_select_tiled_workspace_bytes(max_ctx()));
     reserve(selected_, b * (plan_.mtp_enabled ? std::max(d.topk, cfg_.mtp.topk) : d.topk));
-    scratch(split_, dsa_decode_splitk_workspace_bytes(plan_.mtp_enabled ? drafter_.max_depth() + 1 : 1, d.n_heads,
+    scratch(split_, dsa_decode_splitk_workspace_bytes(window_rows(), d.n_heads,
                                                       kDsaSplits));
-    reserve(device_logits_, uint64_t(cfg_.vocab_size) * (plan_.mtp_enabled ? drafter_.max_depth() + 1 : 1));
+    reserve(device_logits_, uint64_t(cfg_.vocab_size) * window_rows());
     reserve(router_, b * e);
     reserve(routes_, pairs);
     reserve(route_w_, pairs);
@@ -113,7 +113,7 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     reserve(gpu_, all * l);
     reserve(cpu_out_, l);
     reserve(normalized_, b * l);
-    reserve(slot_table_, e);
+    reserve(slot_table_, std::max(e, uint64_t(m.top_k) * window_rows()));
     keep(dev_slots_, cfg_.total_routed_slots(true));
     const uint64_t entries = bulk_n_ ? e + pairs / kBulkPiece : e;
     reserve(unique_, entries);
@@ -131,7 +131,10 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     reserve(ws_w_, ws_elements_);
     reserve(ws_x_, b * std::max({dim, i, l, uint64_t(cfg_.hidden_dim), uint64_t(qdim), uint64_t(g_.z_dim())}));
     if (plan_.dense_mode == DenseQuantMode::HybridQ6MxFp8 && dim % 1024 == 0)
-        scratch(screen_, gpu::gemv_q6_lmhead_screen_scratch_bytes(cfg_.vocab_size, dim, 1));
+        scratch(screen_, gpu::gemv_q6_lmhead_screen_scratch_bytes(
+                             cfg_.vocab_size, dim, window_rows()));
+    if (plan_.mtp_enabled && plan_.dense_mode == DenseQuantMode::HybridQ6MxFp8 && dim % 1024 == 0)
+        scratch(draft_topk_, gpu::gemv_q6_lmhead_topk_scratch_bytes(dim, 1, kDraftTopK));
     if (bulk_n_)
         for (auto& rows : gdp_rows_) {
             const bool first = &rows == gdp_rows_;
@@ -237,7 +240,7 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         auto& p = plan_;
         if (opts.expert_store.mode == ExpertStoreMode::Mmap)
             p.host_tier = HostExpertTier::ThreeTierMmapNvme;
-        chunk_ = std::min({std::max(opts.chunk_tokens, o.enable_mtp ? depth + 1 : 1u), max_ctx(), 256u});
+        chunk_ = std::min({std::max(opts.chunk_tokens, window_rows()), max_ctx(), 256u});
         // Budget the exact BF16 router even in all-MXFP8 mode, and the FP32
         // versions of small weights consumed by the recurrent and residual kernels.
         p.dense_vram_bytes = p.mtp_dense_vram_bytes = 0;
@@ -300,7 +303,7 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     misses_.resize(m.top_k);
     missing_.resize(ids_.size());
     miss_weights_.resize(m.top_k);
-    cold_.resize(m.top_k);
+    cold_.resize(size_t(m.top_k) * window_rows());
     requests_.resize(m.top_k);
     return load_weights(ar, refs, adapter, err) && adapter.verify_all_applied(err) && cuda_sync(err) &&
            init_store(ar, dir, opts, err) && reset(err);
@@ -752,7 +755,9 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
     if (!host_.is_pinned() && !std::getenv("EXTENSA_CPU_OFF_ON_FAST_LINK"))
         dma_ = false;
     const uint32_t k = cfg_.moe.top_k, active = active_expert_slots();
-    lru_ = dma_ && host_.is_pinned() && !io_base_ && active >= 2 * k && active < s.num_slots;
+    // One layer of a verify window can use this many experts, and none of them may be evicted meanwhile.
+    const uint32_t route = k * window_rows();
+    lru_ = dma_ && host_.is_pinned() && !io_base_ && active >= 2 * route && active < s.num_slots;
     if (lru_) {
         spare_vram_.resize(k);
         for (uint32_t j = 0; j < k; ++j)
@@ -786,7 +791,7 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
             bulk_max_ = tokens;
         }
     }
-    gpu_route_ = lru_ || active == s.num_slots;
+    gpu_route_ = (lru_ || active == s.num_slots) && route < ops::kRouteMailboxWords;
     if (gpu_route_) {
         const uint64_t bytes = 4ull * ops::kRouteMailboxWords * (layers + 1);
         void *host = nullptr, *mapped = nullptr;
@@ -824,6 +829,7 @@ bool Mistral5Engine::reset(std::string& err) {
         !cuda_stream_sync(evict_stream_, err))
         return false;
     history_.clear();
+    suffix_.clear();
     logits_valid_ = false;
     for (auto& b : blocks_)
         if (b.state && (!cuda_memset_zero_async(b.state, g_.state_floats() * 4, stream_, err) ||

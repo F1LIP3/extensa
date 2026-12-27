@@ -23,7 +23,7 @@ struct EngineOptions {
     float lora_scale = 1;
     bool lora_partial = false;
     std::optional<uint32_t> draft_k; // absent: auto, 0: disabled
-    float min_draft_prob = 0.05f;
+    float min_draft_prob = 0.75f; // an extra verify row costs about half a decode step
     uint64_t headroom_bytes = 256ull << 20;
     // Resident experts in LRU order: read at init, written on destruction. Empty disables either side.
     std::string warm_profile_in, warm_profile_out;
@@ -38,7 +38,8 @@ class Mistral5Engine {
     uint32_t max_ctx() const { return plan_.ctx_tokens; }
     int32_t current_pos() const { return static_cast<int32_t>(history_.size()); }
     uint32_t active_expert_slots() const { return plan_.expert_cache_slots; }
-    bool has_drafter() const { return plan_.mtp_enabled && !gated_; }
+    // Suffix drafts stay available when the cost gate has switched the MTP layer off.
+    bool has_drafter() const { return plan_.mtp_enabled; }
     uint64_t graph_replays() const { return graph_replays_; }
     const server::ServeEngineStats& stats() const { return stats_; }
     RadixCacheStats radix_cache_stats() const { return {}; }
@@ -87,9 +88,17 @@ class Mistral5Engine {
     bool mix_gdp(const Block&, uint32_t, std::string&);
     bool mix_dsa(const Block&, uint32_t, uint32_t, std::string&, bool keys_only = false);
     bool mtp_step(int32_t, uint32_t, const float*, MtpStepMode, std::string&);
-    bool catchup(std::span<const int32_t>, std::string&);
+    bool catchup(std::span<const int32_t>, std::string&, bool drafted = false);
+    bool greedy(const float*, uint32_t, std::string&);
+    bool mtp_active() const { return plan_.mtp_enabled && !gated_; }
+    // Rows of the largest verify window. One route mailbox must hold every row's experts.
+    uint32_t window_rows() const {
+        return plan_.mtp_enabled ? std::max(drafter_.max_depth() + 1, std::min(kMaxWindow, 63u / cfg_.moe.top_k)) : 1;
+    }
+    bool can_screen(const SamplingParams&) const;
+    bool draft_token(int32_t&, float&, std::string&);
     bool verify(std::span<const int32_t>, const SamplingParams&, const std::vector<int32_t>&, std::vector<int32_t>&,
-                std::string&);
+                std::string&, bool drafted = false);
     bool sample_row(const SamplingParams&, std::span<const int32_t>, uint64_t, int32_t&, std::string&,
                     const server::JsonGrammarRunner* = nullptr, server::ToolChoiceRunner* = nullptr);
     bool shared_ffn(const Block&, uint32_t, std::string&);
@@ -97,7 +106,7 @@ class Mistral5Engine {
     bool run_block(size_t, uint32_t, std::string&);
     bool run_graph(size_t, size_t, std::string&);
     bool decode_experts(uint32_t, std::string&);
-    bool queue_experts(const Block&, const float*, uint32_t, std::string&);
+    bool queue_experts(const Block&, const float*, uint32_t, uint32_t, std::string&);
     bool serve_routes(size_t, bool, std::string&);
     void abort_routes();
     bool upload_slots(std::string&);
@@ -160,7 +169,10 @@ class Mistral5Engine {
     bool gpu_route_{}, slots_dirty_{true}, capturing_{};
     const uint8_t** dev_slots_{};
     uint32_t *mail_{}, *mail_dev_{};       // block 0 = abort and timeout flags, block 1 + layer = mailbox
-    std::vector<uint32_t> routes_queued_;  // MoE layers in launch order
+    struct Route {
+        uint32_t layer, rows;
+    };
+    std::vector<Route> routes_queued_;     // MoE layers in launch order
     size_t routes_served_{};
     // CUDA graphs of consecutive GDP blocks, indexed by first block. DSA kernels take the position by value.
     bool graph_{};
@@ -205,7 +217,9 @@ class Mistral5Engine {
     Matrix head_, mtp_linear_;
     Block mtp_;
     Mistral5MtpDrafter drafter_;
-    void* residual_blas_{};
+    static constexpr uint32_t kDraftTopK = 16, kMaxWindow = 6, kGateRounds = 16;
+    SuffixDrafter suffix_;
+    void *residual_blas_{}, *draft_topk_{};
     bool verifying_{}, gated_{}, automatic_{}, expand_up_{};
     uint32_t verify_layer_{}, timed_rounds_{};
     MtpSpecCost cost_;
