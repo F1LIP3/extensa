@@ -181,6 +181,9 @@ class Mistral5Engine {
     extensa::ops::BlasContext blas_;
     void *stream_{}, *moe_aux_stream_{}, *copy_stream_{}, *evict_stream_{}, *ready_{}, *done_{}, *copied_{}, *evicted_{};
     bool serial_{}, dma_{}, cpu_pending_{}, logits_valid_{};
+    // Opt-in hybrid cold-miss execution (EXTENSA_M5_DMA_CPU_MISS): DMA mode keeps its pinned host
+    // store and VRAM expert cache, but cold misses are computed on the CPU pool next to GPU hits.
+    bool dma_cpu_miss_{};
     float min_p_{};
     uint32_t chunk_{};
     std::vector<Block> blocks_;

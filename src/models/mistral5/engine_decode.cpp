@@ -293,6 +293,47 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
     const uint32_t k = m.top_k;
     const auto space =
         m.router_bias_space == RouterBiasSpace::Score ? ops::RouterBiasSpace::Score : ops::RouterBiasSpace::Logit;
+    // Hybrid cold-miss mode (EXTENSA_M5_DMA_CPU_MISS): cold experts are computed on the CPU pool
+    // next to GPU-resident hits, so GPU-resolved routing - which stalls the GPU on PCIe weight
+    // DMA - is retired. From the next route() call on, single tokens take the host-routed path
+    // (and verify windows go row by row) exactly like plain hybrid mode, while the pinned host
+    // store and the VRAM expert cache keep serving hits. This call mirrors route()'s host branch.
+    // Never fires mid-verify-window: windows route all rows at once (n > 1), and flipping
+    // gpu_route_ between blocks would mismatch the route_x_/shortcut_rows_ prep buffers.
+    if (dma_cpu_miss_ && n == 1 && !verifying_ && cpu_.num_threads()) {
+        if (capturing_) {
+            // Host routing synchronizes the stream, which capture forbids; run_graph() disables
+            // graphs and re-runs the blocks eagerly, where route() takes the host branch.
+            gpu_route_ = false;
+            graph_ = verify_graph_ = false;
+            err = "hybrid CPU cold-miss decode cannot run inside CUDA graph capture";
+            return false;
+        }
+        // Drain routes queued under GPU-resolved routing before retiring it (normally empty).
+        if (!serve_routes(0, true, err))
+            return false;
+        gpu_route_ = false;
+        graph_ = verify_graph_ = false;
+        if (!ops::router_gemv_topk_m5(b.gate, b.bias, x, router_, routes_, route_w_, n, m.num_experts, k, cfg_.dim,
+                                      space, m.routed_scale, stream_, err) ||
+            !linear(b.down, x, latent_, n, err) ||
+            !cuda_copy_d2h_async(ids_.data(), routes_, 4 * n * k, stream_, err) ||
+            !cuda_copy_d2h_async(weights_.data(), route_w_, 4 * k, stream_, err) ||
+            !cuda_stream_sync(stream_, err))
+            return false;
+        const auto base = cfg_.expert_slot_id(layer, 0);
+        for (uint32_t j = 0; j < n * k; j++) {
+            if (uint32_t(ids_[j]) >= m.num_experts) {
+                err = "invalid router index";
+                return false;
+            }
+            if (slots_[base + ids_[j]])
+                ++stats_.expert_cache_hits;
+            else
+                ++stats_.expert_cache_misses;
+        }
+        return decode_experts(base, err);
+    }
     auto s = moe_aux_stream_;
     // A captured layer is queued by run_graph() each time it is launched.
     if (!capturing_) {
@@ -455,9 +496,22 @@ bool Mistral5Engine::decode_experts(uint32_t base, std::string& err) {
     if (hits && !launch(hits, weights_.data(), true))
         return false;
     if (miss) {
-        if (!stage_slots(miss, dma_ ? copy_stream_ : nullptr, err))
+        // Hybrid cold-miss mode computes misses on the CPU pool even in DMA mode; only the
+        // small input/output vectors cross PCIe, never the multi-MB expert weights.
+        const bool cpu_miss = !dma_ || dma_cpu_miss_;
+        if (cpu_miss && dma_ && lru_ && !cuda_stream_sync(evict_stream_, err))
+            // LRU admissions write evicted experts back into host slots on the evict stream;
+            // let those land before the pool reads cold slots directly.
             return false;
-        if (dma_) {
+        if (cpu_miss && dma_ &&
+            !cuda_copy_d2h_async(host_x_.data(), latent_, 4 * layout_.latent_dim, stream_, err))
+            // route() fetches the latent input only in plain hybrid mode; DMA mode fetches it here.
+            return false;
+        if (!stage_slots(miss, cpu_miss ? nullptr : copy_stream_, err))
+            return false;
+        if (cpu_miss && dma_ && !cuda_stream_sync(stream_, err))
+            return false;
+        if (!cpu_miss) {
             for (uint32_t j = 0; j < miss; j++)
                 table_[j] = stage_ + j * layout_.slot_bytes;
             if (!cuda_event_record(ready_, copy_stream_, err) || !cuda_stream_wait_event(s, ready_, err) ||
