@@ -1,4 +1,5 @@
 #include "extensa/models/mistral5/engine.hpp"
+#include "extensa/models/mistral5/lookup_drafter.hpp"
 #include "extensa/models/mistral5/ops_moe_m5.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/server/json_grammar.hpp"
@@ -1027,6 +1028,10 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
             if (!verify(std::span(window).first(copied + 1), p, recent, out, err))
                 return false;
             lookup_drafter_->report(copied, out.size() - 1);
+            // A draft that itself contained the stop token can verify past it (the model keeps
+            // sampling after EOS). End the emission AT the first stop token so no caller ever
+            // emits a token past EOS.
+            truncate_emission_at_stop(out, kTekkenStopTokenId);
             return true;
         }
     }
@@ -1061,6 +1066,8 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
             return false;
     } else if (!verify(std::span(window).first(n + 1), p, recent, out, err, true))
         return false;
+    // Multi-token verify rounds stop cleanly AT the first stop token (see the lookup path).
+    truncate_emission_at_stop(out, kTekkenStopTokenId);
     if (automatic_ && timed_rounds_ < kGateRounds) {
         if (!cuda_stream_sync(stream_, err))
             return false;
