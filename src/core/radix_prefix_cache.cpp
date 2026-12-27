@@ -2557,6 +2557,16 @@ ExternalPrefetchResult stream_external_pages_serial(const std::string& pdir,
     return res;
 }
 
+enum class PrefetchSlotState : uint8_t { Free = 0, Loading = 1, Ready = 2 };
+
+struct PrefetchSlot {
+    std::vector<uint8_t> buf;
+    uint32_t page_idx{UINT32_MAX};
+    PrefetchSlotState state{PrefetchSlotState::Free};
+    KvpgReadStatus status{KvpgReadStatus::Ok};
+    std::string why;
+};
+
 // Parallel read-ahead with an ordered ring of reusable page buffers (bounded RAM: slots * page_bytes).
 // Worker threads overlap disk open/read/hash-verify latency across pages; the consumer is called strictly
 // in page order 0..N-1 on the caller thread (CUDA stream ownership and pointer tables stay single-threaded).
@@ -2583,15 +2593,7 @@ ExternalPrefetchResult stream_external_pages_prefetch(const std::string& pdir,
     }
     const uint32_t ring_n = std::min<uint32_t>(total, std::max<uint32_t>(workers * 2u, 4u));
 
-    enum class SlotState : uint8_t { Free = 0, Loading = 1, Ready = 2 };
-    struct Slot {
-        std::vector<uint8_t> buf;
-        uint32_t page_idx{UINT32_MAX};
-        SlotState state{SlotState::Free};
-        KvpgReadStatus status{KvpgReadStatus::Ok};
-        std::string why;
-    };
-    std::vector<Slot> slots;
+    std::vector<PrefetchSlot> slots;
     try {
         slots.resize(ring_n);
         for (auto& s : slots) s.buf.resize(static_cast<size_t>(page_bytes));
@@ -2613,12 +2615,12 @@ ExternalPrefetchResult stream_external_pages_prefetch(const std::string& pdir,
             {
                 std::unique_lock<std::mutex> lk(mu);
                 cv_free.wait(lk, [&]() {
-                    return stop || next_issue >= total || slots[next_issue % ring_n].state == SlotState::Free;
+                    return stop || next_issue >= total || slots[next_issue % ring_n].state == PrefetchSlotState::Free;
                 });
                 if (stop || next_issue >= total) return;
                 p = next_issue++;
                 si = p % ring_n;
-                slots[si].state = SlotState::Loading;
+                slots[si].state = PrefetchSlotState::Loading;
                 slots[si].page_idx = p;
                 slots[si].status = KvpgReadStatus::Ok;
                 slots[si].why.clear();
@@ -2639,7 +2641,7 @@ ExternalPrefetchResult stream_external_pages_prefetch(const std::string& pdir,
                 std::lock_guard<std::mutex> lk(mu);
                 slots[si].status = st;
                 slots[si].why = std::move(why);
-                slots[si].state = SlotState::Ready;
+                slots[si].state = PrefetchSlotState::Ready;
             }
             cv_ready.notify_all();
         }
@@ -2675,11 +2677,11 @@ ExternalPrefetchResult stream_external_pages_prefetch(const std::string& pdir,
     } join_guard{threads, mu, cv_free, stop};
 
     for (uint32_t p = 0u; p < total; ++p) {
-        Slot* s = &slots[p % ring_n];
+        PrefetchSlot* s = &slots[p % ring_n];
         {
             std::unique_lock<std::mutex> lk(mu);
-            cv_ready.wait(lk, [&]() { return (s->state == SlotState::Ready && s->page_idx == p) || stop; });
-            if (stop || s->state != SlotState::Ready || s->page_idx != p) {
+            cv_ready.wait(lk, [&]() { return (s->state == PrefetchSlotState::Ready && s->page_idx == p) || stop; });
+            if (stop || s->state != PrefetchSlotState::Ready || s->page_idx != p) {
                 stop = true;
                 lk.unlock();
                 cv_free.notify_all();
@@ -2694,7 +2696,7 @@ ExternalPrefetchResult stream_external_pages_prefetch(const std::string& pdir,
                 res.status = s->status;
                 res.failed_page = p;
                 res.why = std::move(s->why);
-                s->state = SlotState::Free;
+                s->state = PrefetchSlotState::Free;
                 s->page_idx = UINT32_MAX;
                 stop = true;
                 lk.unlock();
@@ -2706,7 +2708,7 @@ ExternalPrefetchResult stream_external_pages_prefetch(const std::string& pdir,
         const bool c_ok = !consumer_fn || consumer_fn(p, s->buf.data(), page_bytes, err);
         {
             std::lock_guard<std::mutex> lk(mu);
-            s->state = SlotState::Free;
+            s->state = PrefetchSlotState::Free;
             s->page_idx = UINT32_MAX;
             if (!c_ok) stop = true;
         }
