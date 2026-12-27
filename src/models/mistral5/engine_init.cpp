@@ -2,7 +2,12 @@
 #include "extensa/models/mistral5/ops_moe_m5.hpp"
 #include "extensa/ops/gemv.hpp"
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <bit>
 #include <cublas_v2.h>
 
@@ -11,6 +16,7 @@ namespace gpu = extensa::ops;
 using namespace kernels;
 
 Mistral5Engine::~Mistral5Engine() {
+    save_warm_profile();
     if (cpu_pending_)
         cpu_.wait();
     cpu_.shutdown();
@@ -508,6 +514,62 @@ static bool store_spec(const SafeTensorsArchive& ar, const Mistral5Config& c, bo
     return true;
 }
 
+// Warm profile file: magic, expert count, then expert IDs from least to most recently used.
+constexpr uint32_t kWarmProfileMagic = 0x574c354d;  // "M5LW"
+
+std::vector<uint32_t> Mistral5Engine::initial_hot_set(uint32_t num_slots, uint32_t layers,
+                                                      const std::string& profile) const {
+    const uint32_t active = active_expert_slots();
+    std::vector<uint32_t> warm, hot;
+    std::vector<uint8_t> seen(num_slots);
+    if (std::ifstream f(profile, std::ios::binary); !profile.empty() && f) {
+        std::array<uint32_t, 2> head{};
+        f.read(reinterpret_cast<char*>(head.data()), sizeof(head));
+        if (f && head[0] == kWarmProfileMagic && head[1] <= cfg_.total_routed_slots(true)) {
+            warm.resize(head[1]);
+            f.read(reinterpret_cast<char*>(warm.data()), std::streamsize(warm.size() * sizeof(uint32_t)));
+        }
+        if (!f)
+            warm.clear();
+    }
+    // Keep the most recent valid IDs. A damaged profile can only cost speed.
+    for (size_t j = warm.size(); j-- && hot.size() < active;)
+        if (warm[j] < num_slots && !seen[warm[j]]) {
+            seen[warm[j]] = 1;
+            hot.push_back(warm[j]);
+        }
+    // Fill the rest evenly across MoE layers, as the least recent entries.
+    for (uint32_t n = 0; hot.size() < active; ++n)
+        if (auto id = cfg_.expert_slot_id(n % layers, n / layers); !seen[id])
+            hot.push_back(id);
+    std::reverse(hot.begin(), hot.end());
+    return hot;
+}
+
+void Mistral5Engine::save_warm_profile() const {
+    if (!lru_ || warm_profile_out_.empty())
+        return;
+    const uint32_t end = lru_next_.size() - 1;
+    std::vector<uint32_t> data{kWarmProfileMagic, 0};
+    for (uint32_t id = lru_next_[end]; id != end; id = lru_next_[id])
+        data.push_back(id);
+    data[1] = data.size() - 2;
+    // Rename a complete file into place so that concurrent runs never read a partial profile.
+    namespace fs = std::filesystem;
+    const auto tmp =
+        warm_profile_out_ + ".tmp." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    std::ofstream f(tmp, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size() * sizeof(uint32_t)));
+    f.close();
+    std::error_code ec;
+    if (f)
+        fs::rename(tmp, warm_profile_out_, ec);
+    if (!f || ec) {
+        fs::remove(tmp, ec);
+        std::fprintf(stderr, "[m5] could not save warm expert profile: %s\n", warm_profile_out_.c_str());
+    }
+}
+
 bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string& dir, const EngineOptions& opts,
                                 std::string& err) {
     auto layers = cfg_.num_moe_layers + unsigned(plan_.mtp_enabled);
@@ -561,9 +623,8 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
     if (active_expert_slots() && !cache_.init(plan_.expert_cache_vram_bytes, err))
         return false;
     slots_.resize(s.num_slots);
-    // Distribute the initial hot set evenly across MoE layers.
-    for (uint32_t n = 0; n < active_expert_slots(); n++) {
-        auto id = cfg_.expert_slot_id(n % layers, n / layers);
+    const auto hot = initial_hot_set(s.num_slots, layers, opts.warm_profile_in);
+    for (auto id : hot) {
         auto dst = static_cast<uint8_t*>(cache_.alloc(layout_.slot_bytes, 1));
         if (!io_base_ && !host_.copy_h2d(dst, id * s.slot_bytes, layout_.slot_bytes, err))
             return false;
@@ -573,12 +634,12 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         // Read in file order. Reuse the aligned decode staging area only after
         // the synchronous VRAM copies for the previous batch have completed.
         std::vector<uint32_t> ids(requests_.size());
-        auto load = [&](bool hot) {
+        auto load = [&](bool resident) {
             uint32_t count = 0, index = 0;
             for (uint32_t id = 0; id < s.num_slots; ++id) {
-                if (bool(slots_[id]) == hot) {
-                    auto dst = hot ? io_base_ + count * s.slot_bytes : host_.host_base() + index * s.slot_bytes;
-                    if (!hot)
+                if (bool(slots_[id]) == resident) {
+                    auto dst = resident ? io_base_ + count * s.slot_bytes : host_.host_base() + index * s.slot_bytes;
+                    if (!resident)
                         cold_index_[id] = index++;
                     ids[count] = id;
                     requests_[count++] = {0, kExpertStoreHeaderBytes + id * s.slot_bytes, uint32_t(s.slot_bytes), dst};
@@ -587,7 +648,7 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
                     continue;
                 if (!io_.read_batch(requests_.data(), count, err))
                     return false;
-                if (hot)
+                if (resident)
                     for (uint32_t j = 0; j < count; ++j)
                         if (!cuda_copy_h2d(const_cast<uint8_t*>(slots_[ids[j]]), requests_[j].dst, layout_.slot_bytes, err))
                             return false;
@@ -639,12 +700,11 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         const uint32_t end = s.num_slots;
         lru_next_.assign(end + 1, end);
         lru_prev_.assign(end + 1, end);
-        for (uint32_t id = 0; id < end; ++id)
-            if (slots_[id]) {
-                lru_next_[id] = id;
-                lru_prev_[id] = id;
-                lru_touch(id);
-            }
+        for (auto id : hot) {
+            lru_next_[id] = lru_prev_[id] = id;
+            lru_touch(id);
+        }
+        warm_profile_out_ = opts.warm_profile_out;
     }
     if (!dma_ && active_expert_slots() < s.num_slots) {
         cpu_.init(std::min(8u, std::max(1u, std::thread::hardware_concurrency())));

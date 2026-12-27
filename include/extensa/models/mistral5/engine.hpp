@@ -25,6 +25,8 @@ struct EngineOptions {
     std::optional<uint32_t> draft_k; // absent: auto, 0: disabled
     float min_draft_prob = 0.05f;
     uint64_t headroom_bytes = 256ull << 20;
+    // Resident experts in LRU order: read at init, written on destruction. Empty disables either side.
+    std::string warm_profile_in, warm_profile_out;
 };
 
 class Mistral5Engine {
@@ -94,6 +96,8 @@ class Mistral5Engine {
     bool decode_experts(uint32_t, std::string&);
     bool grouped_experts(uint32_t, uint32_t, std::string&);
     bool stage_slots(uint32_t, void*, std::string&);
+    std::vector<uint32_t> initial_hot_set(uint32_t num_slots, uint32_t layers, const std::string& profile) const;
+    void save_warm_profile() const;
     void lru_touch(uint32_t);
     void plan_swap(uint32_t);
     bool run_swaps(uint32_t, uint32_t, void*, std::string&);
@@ -131,6 +135,7 @@ class Mistral5Engine {
         uint8_t* writeback{};       // spare host slot receiving the victim
     };
     bool lru_{};
+    std::string warm_profile_out_;
     uint32_t spare_cursor_{};
     std::vector<uint8_t*> spare_vram_;
     std::vector<uint32_t> spare_host_, lru_next_, lru_prev_;

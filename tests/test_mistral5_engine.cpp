@@ -413,7 +413,28 @@ void test_mistral5_engine() {
         std::printf("M5 LRU slots=%u vs serial and fully resident max_abs=%.9g\n", slots, diff);
         EXTENSA_ASSERT(diff < 1e-5f);
     }
+    // A saved profile restores the resident set; a damaged one is ignored. Neither changes logits.
     opt.cache_slots = 8;
+    auto cold = exercise(dir, opt, false);
+    auto profile = dir / "warm.bin";
+    opt.warm_profile_in = opt.warm_profile_out = profile.string();
+    EXTENSA_ASSERT(exercise(dir, opt, false) == cold && fs::file_size(profile) == 4 * (2 + 8));
+    auto saved = [&] {
+        std::vector<uint32_t> v(10);
+        std::ifstream(profile, std::ios::binary).read(reinterpret_cast<char*>(v.data()), 40);
+        return v;
+    };
+    auto ids = saved();
+    {
+        Mistral5Engine restored;
+        std::string err;
+        EXTENSA_ASSERT_MSG(restored.init(dir.string(), opt, err), err.c_str());
+    }
+    EXTENSA_ASSERT(saved() == ids && exercise(dir, opt, false) == cold);
+    std::ofstream(profile, std::ios::binary) << "damaged";
+    EXTENSA_ASSERT(exercise(dir, opt, false) == cold);
+    opt.warm_profile_in.clear();
+    opt.warm_profile_out.clear();
     opt.bf16_kv = true;
     opt.chunk_tokens = 5;
     opt.dense_mode = DenseQuantMode::CheckpointNative;

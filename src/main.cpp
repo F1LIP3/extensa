@@ -13,8 +13,8 @@
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
-#ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "core/cache_paths.hpp"
+#ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "extensa/models/qwen4_moe/config.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/engine.hpp"
@@ -2136,6 +2136,11 @@ int main(int argc, char** argv) {
         else if (!dense_mode.empty() && dense_mode != "auto") {
             std::fprintf(stderr, "invalid Mistral 5 dense mode (expected auto, native, mxfp8 or hybrid)\n");
             return 2;
+        }
+        if (cmd == "generate" || cmd == "serve") {
+            using extensa::WarmAccess;
+            opt.warm_profile_in = extensa::warm_cache_path(model_dir, expert_profile, WarmAccess::Read, {}, lora_dir);
+            opt.warm_profile_out = extensa::warm_cache_path(model_dir, expert_profile, WarmAccess::Write, {}, lora_dir);
         }
         std::string err;
         int rc;
