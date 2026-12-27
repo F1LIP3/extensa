@@ -65,6 +65,16 @@ bool gemv_q6_batch(const Q6Matrix& w,
                    std::string& err,
                    const uint16_t* x_f16_dev = nullptr);
 
+// Bit-exact FP32 batched Q6_32 GEMV for verify windows (batch >= 1; B=1 routes untouched to gemv_q6):
+// Reads Q6 weights once per <=8-row tile (and L2-interleaved single launch for B=9..32+),
+// preserving bit-identical FP32 dot4 parenthesization and warp reduction to gemv_q6_warp_kernel.
+bool gemv_q6_batch_exact(const Q6Matrix& w,
+                         const float* x_dev,
+                         float* y_dev,
+                         uint32_t batch,
+                         void* stream,
+                         std::string& err);
+
 // Fused multi-projection GDN input decode GEMV (1 launch instead of 3 -> -60 launches/round!):
 //   y_qkv = w_qkv @ x,  y_z = w_z @ x,  y_a = w_in_a_bf16 @ x,  y_b = w_in_b_bf16 @ x
 // Optional pre-converted FP16 `x_f16_dev` skips FP32->FP16 conversion in all Q6 CTAs.
@@ -192,7 +202,11 @@ void pdl_early_trigger_set_override(int mode);
 bool lmhead_topk_pipe_enabled();
 void lmhead_topk_pipe_set_override(int mode);
 
-// Scratch bytes required for bit-exact screened Q6_32 lm_head argmax (chunked at min(max_batch, 8)).
+// Bit-plane p0-screened lm_head top-K (default ON; EXTENSA_LMHEAD_SCREEN_TOPK=0 falls back to unscreened top-K).
+bool lmhead_screen_topk_enabled();
+void lmhead_screen_topk_set_override(int mode);
+
+// Scratch bytes required for bit-exact screened Q6_32 lm_head argmax/top-K (chunked at min(max_batch, 8)).
 uint64_t gemv_q6_lmhead_screen_scratch_bytes(uint32_t rows,
                                              uint32_t cols,
                                              uint32_t max_batch,
@@ -210,6 +224,24 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
                                           void* stream,
                                           std::string& err,
                                           uint32_t* out_survivors_dev = nullptr);
+
+// Bit-exact p0-screened Q6_32 lm_head top-K (any batch >= 1, chunked in <=8 slices, 1 <= top_k <= 64):
+// Pass 1 reads ONLY Plane 0 (hi4 + gs = 68% of bytes, skipping 100% of Plane 1) to compute provable
+// intervals [c - m, c + m] and top-K centre seeds; Stage 2 evaluates exact scores of those K seeds to
+// establish a provable lower bound on the K-th exact logit; Pass 2 rescores ONLY surviving rows
+// (ub >= thr) using exact 4-warp Split-K FP16 TC dot products.
+// `scratch_dev` needs >= gemv_q6_lmhead_screen_scratch_bytes(w.rows, w.cols, min(batch, 8u), top_k).
+// Produces 100% bit-exact top-K IDs & logits vs unscreened gemv_q6_lmhead_topk_batch!
+bool gemv_q6_lmhead_screened_topk_batch(const Q6Matrix& w,
+                                        const float* x_dev,
+                                        uint32_t batch,
+                                        uint32_t top_k,
+                                        void* scratch_dev,
+                                        int32_t* out_ids_dev,
+                                        float* out_vals_dev,
+                                        void* stream,
+                                        std::string& err,
+                                        uint32_t* out_survivors_dev = nullptr);
 
 // Fused 4-way Split-K Q6_32 down + 2-tile 64-block FP8 up Hyper-Connection Read (batch <= 8):
 //   1. hc_down_splitk_q6_tc_kernel: 4-way Split-K Q6_32 down[256, 8192] + fused block_inject (64+4=68 blocks, 2.6 waves on 26 SMs!).
@@ -323,6 +355,17 @@ bool gemv_bf16_batch(const uint16_t* w_bf16_dev,
                      uint32_t cols,
                      void* stream,
                      std::string& err);
+
+// Bit-exact FP32 batched BF16 GEMV (batch >= 1; B=1 routes untouched to gemv_bf16):
+// Matches gemv_bf16's exact reduction stride/order (e.g. Mistral 5 GDP decay_beta [96, 3072] & small projections).
+bool gemv_bf16_batch_exact(const uint16_t* w_bf16_dev,
+                           const float* x_dev,
+                           float* y_dev,
+                           uint32_t batch,
+                           uint32_t rows,
+                           uint32_t cols,
+                           void* stream,
+                           std::string& err);
 
 // Non-atomic paired BF16 GEMV for dual small-row matrices (e.g. gdn_in_a + gdn_in_b [32, 2048] -> 64 CTAs):
 //   y_a[b, rows] = w_a[rows, cols] @ x[b, cols]
