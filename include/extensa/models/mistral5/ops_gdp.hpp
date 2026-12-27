@@ -188,16 +188,27 @@ bool gdp_mamba2_gated_rmsnorm_bf16(const float* o_in_dev,
                                    void* stream,
                                    std::string& err);
 
+// Returns true when the sm_80+ FP16 Tensor Core chunkwise WY prefill v2 path is active
+// (default on for sm_80+; disabled by EXTENSA_M5_GDP_SCAN_V2=0 or on <sm_80 devices).
+bool gdp_wy_prefill_v2_enabled();
+
 // Scratch size in bytes for 2-pass chunkwise block-WY prefill over 3*T sub-steps.
 // Chunk size = 16 real tokens = 48 sub-steps. Sequences longer than max_chunks_per_stripe * 16
 // are automatically striped in gdp_wy_prefill() with bounded scratch footprint.
+// Automatically sizes for v2 compact FP16 records (6,784 B/chunk) when gdp_wy_prefill_v2_enabled(),
+// or legacy FP32 records (12,928 B/chunk) otherwise.
 uint64_t gdp_wy_prefill_scratch_bytes(uint32_t batch_tokens,
                                       const GdpParams& params,
                                       uint32_t max_chunks_per_stripe = 64u);
 
+// Explicit v2 scratch size (6,784 B per (head, chunk) record, 256B-aligned).
+uint64_t gdp_wy_prefill_scratch_bytes_v2(uint32_t batch_tokens,
+                                         const GdpParams& params,
+                                         uint32_t max_chunks_per_stripe = 64u);
+
 // Pass 1 of 2-pass chunkwise block-WY prefill (embarrassingly parallel across chunks and heads).
-// Computes per-chunk FP32 L2 norms, FP32 gates/prefix-sums, strictly lower-triangular A,
-// 6-step parallel block-doubling M = (I + A)^-1, and causal query-key matrix P.
+// Dispatches to gdp_wy_prefill_prep_v2 (FP16-TC K@K^T + Q@K^T, pure FP32 3-block 16x16 Schur
+// inversion, pow2-scaled FP16 M/P) when gdp_wy_prefill_v2_enabled(), else legacy FP32 SIMT prep.
 // Expects post-conv-SiLU qkv_conv_dev [batch_tokens, qkv_stride].
 bool gdp_wy_prefill_prep(const float* qkv_conv_dev,
                          const float* a_in_dev,
@@ -213,7 +224,25 @@ bool gdp_wy_prefill_prep(const float* qkv_conv_dev,
                          void* stream,
                          std::string& err);
 
-// Pass 2 of 2-pass chunkwise block-WY prefill (2 CTAs per head, 32 value rows per CTA).
+// Explicit v2 Pass 1 launcher (requires sm_80+ device and scratch sized by gdp_wy_prefill_scratch_bytes_v2).
+bool gdp_wy_prefill_prep_v2(const float* qkv_conv_dev,
+                            const float* a_in_dev,
+                            const float* b_in_dev,
+                            const float* A_log_dev,
+                            const float* dt_bias_dev,
+                            void* scratch_dev,
+                            const GdpParams& params,
+                            uint32_t batch_tokens,
+                            uint32_t qkv_stride,
+                            uint32_t a_row_stride,
+                            uint32_t b_row_stride,
+                            void* stream,
+                            std::string& err);
+
+// Pass 2 of 2-pass chunkwise block-WY prefill.
+// Dispatches to gdp_wy_prefill_scan_v2 (Grid(4, h_v) = 96 CTAs on Nano, DV=16, 4 warps, ~23.6 KiB SMEM,
+// FP16-TC m16n8k16 with register-resident FP32 state S[4][4]) when gdp_wy_prefill_v2_enabled(),
+// else legacy 2-CTA-per-head FP32 SIMT scan.
 // Scans chunk records sequentially per head, reading state once and writing state once,
 // emitting raw recurrence outputs raw_out_dev [batch_tokens, raw_out_stride] (if non-null).
 bool gdp_wy_prefill_scan(float* state_dev,
@@ -227,6 +256,19 @@ bool gdp_wy_prefill_scan(float* state_dev,
                          bool write_state,
                          void* stream,
                          std::string& err);
+
+// Explicit v2 Pass 2 launcher (requires sm_80+ device and scratch populated by gdp_wy_prefill_prep_v2).
+bool gdp_wy_prefill_scan_v2(float* state_dev,
+                            const float* qkv_conv_dev,
+                            const void* scratch_dev,
+                            float* raw_out_dev,
+                            const GdpParams& params,
+                            uint32_t batch_tokens,
+                            uint32_t qkv_stride,
+                            uint32_t raw_out_stride,
+                            bool write_state,
+                            void* stream,
+                            std::string& err);
 
 // Full 2-pass chunkwise block-WY prefill (post-conv qkv_conv_dev -> state + output).
 // Automatically stripes when batch_tokens > max_chunks_per_stripe * 16.
