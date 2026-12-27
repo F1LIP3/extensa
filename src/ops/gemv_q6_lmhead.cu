@@ -3746,7 +3746,7 @@ bool lmhead_screen_topk_enabled() {
     if (ov >= 0) return ov != 0;
     static const bool env_on = [] {
         const char* env_v = std::getenv("EXTENSA_LMHEAD_SCREEN_TOPK");
-        return !(env_v && env_v[0] != '\0' && std::atoi(env_v) == 0);
+        return env_v && env_v[0] != '\0' && std::atoi(env_v) != 0;
     }();
     return env_on;
 }
