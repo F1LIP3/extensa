@@ -1684,6 +1684,7 @@ void test_mistral5_cpu_mxfp4();
 void test_mistral5_gdp_kernels();
 void test_mistral5_dsa_res_kernels();
 void test_mistral5_mxfp4_moe_kernels();
+void test_mistral5_engine();
 #endif
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -1711,6 +1712,7 @@ void test_mistral5_mxfp4_moe_kernels();
     test_mistral5_gdp_kernels();
     test_mistral5_dsa_res_kernels();
     test_mistral5_mxfp4_moe_kernels();
+    test_mistral5_engine();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_idle_think_compact_gpu();

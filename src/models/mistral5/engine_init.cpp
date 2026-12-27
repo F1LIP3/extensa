@@ -1,0 +1,412 @@
+#include "extensa/models/mistral5/engine.hpp"
+#include "extensa/models/mistral5/ops_moe_m5.hpp"
+#include "extensa/ops/gemv.hpp"
+#include <algorithm>
+#include <cstdlib>
+
+namespace extensa::models::mistral5 {
+namespace gpu = extensa::ops;
+using namespace kernels;
+
+Mistral5Engine::~Mistral5Engine() {
+    if (cpu_pending_)
+        cpu_.wait();
+    cpu_.shutdown();
+    std::string ignored;
+    for (auto s : {stream_, moe_aux_stream_, copy_stream_})
+        if (s)
+            cuda_stream_sync(s, ignored);
+    if (head_.q6.blocks)
+        gpu::q6_unregister_bitplane(head_.q6.blocks);
+    blas_.release();
+    for (auto e : {ready_, done_})
+        if (e)
+            cuda_event_destroy(e);
+    for (auto s : {stream_, moe_aux_stream_, copy_stream_})
+        if (s)
+            cuda_stream_destroy(s);
+}
+
+// Run once to size, then again with the allocated base. Auxiliary MoE work has
+// independent storage so it can outlive the main stream's mixer scratch.
+uint64_t Mistral5Engine::workspace(uint8_t* base) {
+    uint64_t bytes = 0;
+    auto reserve = [&]<class T>(T*& p, uint64_t n) {
+        p = base ? reinterpret_cast<T*>(base + bytes) : nullptr;
+        bytes += (sizeof(T) * n + 255) & ~255ull;
+    };
+    auto scratch = [&](void*& p, uint64_t n) {
+        uint8_t* ptr;
+        reserve(ptr, n);
+        p = ptr;
+    };
+    auto& d = cfg_.dsa;
+    auto& m = cfg_.moe;
+    uint64_t b = chunk_, dim = cfg_.dim, e = m.num_experts, l = m.expert_latent_dim, i = m.expert_hidden_dim;
+    uint32_t pairs = chunk_ * m.top_k;
+    uint32_t qdim = d.n_heads * d.head_dim;
+    reserve(h_, 3 * b * dim);
+    reserve(emb_, b * dim);
+    reserve(x_, b * dim);
+    reserve(delta_, b * dim);
+    reserve(hidden_, b * std::max<uint64_t>(i, cfg_.hidden_dim));
+    reserve(q_, b * std::max(qdim, g_.qkv_channels() + g_.z_dim()));
+    reserve(k_, b * 256);
+    reserve(v_, b * 256);
+    reserve(out_, b * std::max(qdim, g_.z_dim()));
+    reserve(conv_, b * g_.qkv_channels());
+    reserve(ab_, b * 4 * g_.h_v);
+    scratch(wy_, gdp_wy_prefill_scratch_bytes(chunk_, g_));
+    reserve(iq_, b * d.indexer_heads * 128);
+    reserve(ik_, b * 128);
+    reserve(norm_, b * dim);
+    reserve(raw_, b * d.indexer_heads);
+    reserve(scaled_, b * d.indexer_heads);
+    reserve(fp8_, b * d.indexer_heads * 128);
+    reserve(scores_, b * max_ctx());
+    reserve(selected_, b * d.topk);
+    reserve(device_logits_, cfg_.vocab_size);
+    reserve(router_, b * e);
+    reserve(routes_, pairs);
+    reserve(route_w_, pairs);
+    reserve(latent_, b * l);
+    reserve(gpu_, b * l);
+    reserve(cpu_out_, l);
+    reserve(normalized_, b * l);
+    reserve(slot_table_, e);
+    reserve(unique_, e);
+    reserve(off_, e);
+    reserve(count_, e);
+    reserve(pair_tok_, pairs);
+    reserve(num_unique_, 1);
+    reserve(pair_w_, pairs);
+    scratch(routing_, ops::routing_plan_scratch_bytes(pairs, e));
+    scratch(experts_,
+            std::max(gpu::mxfp4_decode_scratch_bytes(m.top_k, l, i), gpu::mxfp4_grouped_scratch_bytes(b, pairs, l, i)));
+    reserve(stage_, m.top_k * plan_.expert_slot_bytes);
+    ws_elements_ = std::max({dim * (g_.qkv_channels() + g_.z_dim()), dim * cfg_.hidden_dim, dim * i, dim * l,
+                             dim * qdim, dim * d.indexer_heads * 128, dim * 4096});
+    reserve(ws_w_, ws_elements_);
+    reserve(ws_x_, b * std::max({dim, i, l, uint64_t(cfg_.hidden_dim), uint64_t(qdim), uint64_t(g_.z_dim())}));
+    if (plan_.dense_mode == DenseQuantMode::HybridQ6MxFp8 && dim % 1024 == 0)
+        scratch(screen_, gpu::gemv_q6_lmhead_screen_scratch_bytes(cfg_.vocab_size, dim, 1));
+    return bytes;
+}
+
+bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std::string& err) {
+    SafeTensorsArchive ar;
+    WeightMap refs;
+    if (stream_) {
+        err = "engine is already initialized";
+        return false;
+    }
+    if (!load_config(dir, cfg_, err) || !ar.open(dir, err))
+        return false;
+    auto inventory = validate_checkpoint_tensors(ar, cfg_);
+    if (!inventory.ok()) {
+        err = inventory.problems.empty() ? "invalid checkpoint" : inventory.problems.front();
+        return false;
+    }
+    if (!build_weight_map(ar, cfg_, refs, err))
+        return false;
+    auto& c = cfg_;
+    auto& m = c.moe;
+    auto& g = c.gdp;
+    if (g.qk_head_dim != 128 || g.v_head_dim != 64 || g.num_householder != 3 || g.conv_kernel != 4 ||
+        c.dsa.n_kv_heads != 1 || c.dsa.head_dim != 256 || c.dsa.indexer_dim != 128 ||
+        c.wide_residual.num_residuals != 3 || c.wide_residual.residual_in_fp32 || m.top_k > gpu::kCpuMxfp4MaxExperts ||
+        m.num_experts > 4096 || !opts.ctx_tokens || !opts.chunk_tokens || c.dim % 32 || c.hidden_dim % 32 ||
+        std::find(c.dsa.sharing.begin(), c.dsa.sharing.end(), DsaSharing::Shared) != c.dsa.sharing.end()) {
+        err = "unsupported Mistral 5 dimensions, shared indexer or residual format";
+        return false;
+    }
+    g_.h_qk = g.n_qk_heads;
+    g_.h_v = g.n_v_heads;
+    g_.norm_eps = c.norm_eps;
+    g_.has_decay_lower_bound = g.decay_lower_bound.has_value();
+    g_.decay_lower_bound = g.decay_lower_bound.value_or(-20);
+    layout_ = gpu::MxFp4ExpertLayout::packed(m.expert_latent_dim, m.expert_hidden_dim);
+    auto enabled = [](const char* v) { return v && std::atoi(v) != 0; };
+    serial_ = enabled(std::getenv("EXTENSA_M5_SERIAL_MOE"));
+    dma_ = enabled(std::getenv("EXTENSA_CPU_OFF_ON_FAST_LINK"));
+    min_p_ = opts.min_p;
+    if (opts.bf16_kv)
+        c.dsa.fp8_kv_cache = false;
+    DeviceInfo dev;
+    if (!query_device_info(0, dev, err) || !cuda_stream_create(stream_, err) ||
+        !cuda_stream_create(moe_aux_stream_, err) || !cuda_stream_create(copy_stream_, err) ||
+        !cuda_event_create_disable_timing(ready_, err) || !cuda_event_create_disable_timing(done_, err) ||
+        !blas_.init(stream_, err) || !query_vram_usage(dev.vram_free_bytes, dev.vram_total_bytes, err))
+        return false;
+    MemoryPlanOptions o;
+    o.ctx_tokens = opts.ctx_tokens;
+    o.dense_mode = opts.dense_mode;
+    o.gdp_state_fp16 = false;
+    o.host_ram_bytes = query_host_mem_available();
+    o.vram_headroom_bytes = opts.headroom_bytes;
+    plan_ = compute_memory_plan(c, dev, o);
+    auto& p = plan_;
+    if (opts.expert_store.mode == ExpertStoreMode::Mmap)
+        p.host_tier = HostExpertTier::ThreeTierMmapNvme;
+    chunk_ = std::min({opts.chunk_tokens, max_ctx(), 256u});
+    // Budget the exact BF16 router even in all-MXFP8 mode, and the FP32
+    // versions of small weights consumed by the recurrent and residual kernels.
+    p.dense_vram_bytes = 0;
+    for (auto& t : dense_tensor_specs(c)) {
+        if (t.mtp || t.role == DenseRole::HostEmbedding)
+            continue;
+        auto fmt = t.role == DenseRole::RouterGate  ? DenseFormat::Bf16
+                   : t.role == DenseRole::ExactBf16 ? DenseFormat::F32
+                                                    : select_dense_format(p.dense_mode, t.role, t.cols, t.has_qscale);
+        p.dense_vram_bytes += (dense_format_bytes(fmt, t.rows, t.cols) + 255) & ~255ull;
+    }
+    p.workspace_vram_bytes = workspace(nullptr) + 2 * p.kv_pages * sizeof(uint8_t*) + 4096 + 512ull * c.num_blocks();
+    if (p.fixed_vram_bytes() > dev.vram_free_bytes) {
+        err = "insufficient VRAM for dense weights, context and workspace";
+        return false;
+    }
+    p.expert_cache_slots = std::min<uint64_t>(
+        {opts.cache_slots, p.total_expert_slots, (dev.vram_free_bytes - p.fixed_vram_bytes()) / p.expert_slot_bytes});
+    p.expert_cache_vram_bytes = p.expert_cache_slots * p.expert_slot_bytes;
+    p.fits = true; // Top-k cold staging is already included in workspace.
+    if (!arena_.init(p.fixed_vram_bytes() - p.headroom_vram_bytes, err))
+        return false;
+    auto ws = workspace(nullptr);
+    workspace(static_cast<uint8_t*>(arena_.alloc(ws)));
+    history_.reserve(max_ctx());
+    input_.resize(chunk_ * c.dim);
+    order_.resize(c.vocab_size);
+    logits_.resize(c.vocab_size);
+    ids_.resize(chunk_ * m.top_k);
+    weights_.resize(m.top_k);
+    host_x_.resize(m.expert_latent_dim);
+    partial_.resize(host_x_.size());
+    table_.resize(m.num_experts);
+    misses_.resize(m.top_k);
+    miss_weights_.resize(m.top_k);
+    cold_.resize(m.top_k);
+    requests_.resize(m.top_k);
+    return load_weights(ar, refs, err) && cuda_sync(err) && init_store(ar, dir, opts, err) && reset(err);
+}
+
+bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap& r, std::string& err) {
+    auto upload = [&]<class T>(const std::vector<T>& src, T*& dst) {
+        dst = static_cast<T*>(arena_.alloc(src.size() * sizeof(T)));
+        return cuda_copy_h2d(dst, src.data(), src.size() * sizeof(T), err);
+    };
+    auto exact = [&](const TensorInfo* t, uint16_t*& p) {
+        std::vector<uint16_t> v;
+        return load_bf16_tensor(ar, *t, v, err) && upload(v, p);
+    };
+    auto floats = [&](const TensorInfo* t, float*& p) {
+        std::vector<float> v;
+        return load_f32_tensor(ar, *t, v, err) && upload(v, p);
+    };
+    auto expand = [&](const std::vector<uint16_t>& src, float*& p) {
+        std::vector<float> v(src.size());
+        bf16_to_f32(src, v);
+        return upload(v, p);
+    };
+    auto pack = [&](const HostDenseMatrix& src, Matrix& w) {
+        auto rows = w.rows = src.rows, cols = w.cols = src.cols;
+        if (src.format == DenseFormat::Bf16)
+            return upload(src.bf16, w.bf);
+        auto data = static_cast<uint8_t*>(arena_.alloc(dense_format_bytes(src.format, rows, cols)));
+        if (src.format == DenseFormat::MxFp8) {
+            w.mx = {data, data + uint64_t(rows) * cols, rows, cols};
+            if (!src.needs_gpu_quant)
+                return cuda_copy_h2d(data, src.e4m3.data(), src.e4m3.size(), err) &&
+                       cuda_copy_h2d(w.mx.scales, src.ue8m0.data(), src.ue8m0.size(), err);
+        } else
+            w.q6 = {data, reinterpret_cast<float*>(data + uint64_t(rows) * (cols / 1024) * 800), rows, cols};
+        // Tile the vocabulary matrix to avoid a second full BF16 head in VRAM.
+        for (uint64_t row = 0; row < rows;) {
+            uint32_t n = std::min<uint64_t>(rows - row, ws_elements_ / cols);
+            if (!n || !cuda_copy_h2d(ws_w_, src.bf16.data() + row * cols, 2ull * n * cols, err))
+                return false;
+            if (w.mx.data) {
+                if (!gpu::quantize_bf16_to_mxfp8_block32(ws_w_, data + row * cols, w.mx.scales + row * cols / 32, n,
+                                                         cols, err))
+                    return false;
+            } else if (!gpu::quantize_bf16_to_q6_32(ws_w_, data + row * w.q6.row_bytes(), w.q6.row_scales + row, n,
+                                                    cols, err))
+                return false;
+            row += n;
+        }
+        return true;
+    };
+    auto matrix = [&](const DenseRef& src, Matrix& w) {
+        HostDenseMatrix h;
+        return load_dense_matrix(ar, src, DenseRole::Projection, plan_.dense_mode, DynamicQuantSite::Gpu, h, err) &&
+               pack(h, w);
+    };
+    auto connection = [&](const ConnectionRefs& src, const TensorInfo* norm, Connection& dst) {
+        return floats(src.read_logit, dst.read) && floats(src.write_logit, dst.write) &&
+               floats(src.retention_logit, dst.retention) && floats(norm, dst.norm);
+    };
+    if (!load_bf16_tensor(ar, *r.tok_embeddings, embedding_, err) || !matrix(r.lm_head, head_) ||
+        !floats(r.readout_logit, readout_) || !floats(r.final_norm, final_norm_))
+        return false;
+    if (head_.q6.blocks && gpu::screened_lmhead_enabled() && !gpu::q6_repack_bitplane_inplace(head_.q6, stream_, err))
+        return false;
+    auto pages = [&](uint64_t stride, uint8_t**& dst) {
+        std::vector<uint8_t*> ptrs(plan_.kv_pages);
+        for (auto& p : ptrs)
+            p = static_cast<uint8_t*>(arena_.alloc(stride * cfg_.num_dsa_layers));
+        return upload(ptrs, dst);
+    };
+    uint8_t **kv = nullptr, **idx = nullptr;
+    auto ks =
+        kKvPageTokens * (cfg_.dsa.fp8_kv_cache ? cfg_.dsa_fp8_kv_bytes_per_tok() : cfg_.dsa_bf16_kv_bytes_per_tok());
+    auto is = kKvPageTokens * cfg_.dsa_idx_k_bytes_per_tok();
+    if (cfg_.num_dsa_layers && (!pages(ks, kv) || !pages(is, idx)))
+        return false;
+    blocks_.resize(cfg_.num_blocks());
+    for (uint32_t j = 0; j < blocks_.size(); j++) {
+        auto& b = blocks_[j];
+        auto& ref = r.blocks[j];
+        auto& desc = cfg_.blocks[j];
+        if (!connection(ref.mixer_connection, ref.mixer_norm, b.mix))
+            return false;
+        if (desc.mixer == SublayerKind::Gdp) {
+            GdpHostWeights h;
+            if (!load_gdp_host(ar, cfg_, ref.gdp, plan_.dense_mode, DynamicQuantSite::Gpu, h, err) ||
+                !pack(h.wqkv_gate, b.qkv_gate) || !pack(h.wo, b.wo) || !upload(h.w_decay_beta, b.decay_beta.bf) ||
+                !expand(h.conv1d, b.conv) || !expand(h.o_norm, b.onorm) || !upload(h.a_log, b.alog) ||
+                !upload(h.dt_bias, b.dt))
+                return false;
+            b.decay_beta.rows = h.layout.decay_beta_rows;
+            b.decay_beta.cols = cfg_.dim;
+            b.state = static_cast<float*>(arena_.alloc(4 * g_.state_floats()));
+            b.ring = static_cast<float*>(arena_.alloc(4 * g_.conv_state_floats()));
+        } else {
+            auto& d = ref.dsa;
+            b.kv = {nullptr,
+                    kv,
+                    ks,
+                    desc.dsa_index,
+                    10,
+                    kKvPageTokens - 1,
+                    cfg_.dsa.fp8_kv_cache ? DsaKvFormat::Fp8_528 : DsaKvFormat::Bf16_1024};
+            b.index = {nullptr, idx, is, desc.dsa_index, 10, kKvPageTokens - 1};
+            if (!matrix(d.wq, b.wq) || !matrix(d.wk, b.wk) || !matrix(d.wv, b.wv) || !matrix(d.wo, b.wo) ||
+                !matrix(d.idx_wq_b, b.iq) || !matrix(d.idx_wk, b.ik) || !exact(d.idx_weights_proj, b.idx_weights) ||
+                !floats(d.idx_q_norm_weight, b.qgamma) || !floats(d.idx_q_norm_bias, b.qbias) ||
+                !floats(d.idx_k_norm_weight, b.kgamma) || !floats(d.idx_k_norm_bias, b.kbias))
+                return false;
+        }
+        if (desc.ffn == FfnKind::None)
+            continue;
+        if (!connection(ref.ffn_connection, ref.ffn_norm, b.ffn))
+            return false;
+        if (desc.ffn == FfnKind::Dense) {
+            if (!matrix(ref.dense_w1, b.w1) || !matrix(ref.dense_w2, b.w2))
+                return false;
+        } else {
+            auto& m = ref.moe;
+            if (!matrix(m.shared_w1, b.w1) || !matrix(m.shared_w2, b.w2) || !matrix(m.down_proj, b.down) ||
+                !matrix(m.up_proj, b.up) || !exact(m.gate.weight, b.gate) ||
+                !exact(m.routed_expert_norm, b.latent_norm) || !floats(m.router_biases, b.bias) ||
+                !floats(m.shortcut_read_logit, b.shortcut) || !floats(m.shortcut_pre_norm, b.pre_norm))
+                return false;
+        }
+    }
+    return true;
+}
+
+// Small models can have sub-page payloads. Keep the kernel offsets intact
+// and pad only the file stride so every direct read still covers whole pages.
+static bool store_spec(const SafeTensorsArchive& ar, const Mistral5Config& c, ExpertStoreSpec& s, std::string& err) {
+    auto l = c.expert_slot_layout();
+    if (l.slot_bytes % 4096 == 0)
+        return build_expert_store_spec(ar, c, false, s, err);
+    s.slot_bytes = (l.slot_bytes + 4095) & ~4095ull;
+    s.num_slots = c.main_routed_slots();
+    s.layout_version = 0x4d350002;
+    for (auto& sh : ar.shards())
+        s.shard_paths.push_back(sh.path);
+    for (auto& b : c.blocks)
+        if (b.ffn == FfnKind::Moe) {
+            for (uint32_t e = 0; e < c.moe.num_experts; e++) {
+                auto base = "layers." + std::to_string(b.ffn_checkpoint_index) + ".experts." + std::to_string(e);
+                auto dst = c.expert_slot_id(b.moe_index, e) * s.slot_bytes;
+                for (auto suffix : {".w1.weight", ".w1.weight_scale", ".w2.weight", ".w2.weight_scale"}) {
+                    auto t = ar.find(base + suffix);
+                    if (!t || t->nbytes > UINT32_MAX) {
+                        err = "invalid expert tensor " + base + suffix;
+                        return false;
+                    }
+                    s.ops.push_back({t->shard_index, uint32_t(t->nbytes), t->file_offset, dst});
+                    dst += t->nbytes;
+                }
+            }
+        }
+    return true;
+}
+
+bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string& dir, const EngineOptions& opts,
+                                std::string& err) {
+    if (!cfg_.num_moe_layers)
+        return true;
+    ExpertStoreSpec s;
+    if (!store_spec(ar, cfg_, s, err))
+        return false;
+    plan_.host_experts_bytes = s.payload_bytes();
+    if (plan_.host_tier == HostExpertTier::ThreeTierMmapNvme) {
+        uint64_t fp;
+        if (!expert_store_fingerprint(s, fp, err))
+            return false;
+        auto path = opts.expert_store.path.empty() ? expert_store_default_path(dir, fp) : opts.expert_store.path;
+        std::string why;
+        if (!expert_store_is_valid(path, s, fp, why) && !expert_store_build(path, s, fp, 4, err))
+            return false;
+        if (!host_.init_file_backed(path, kExpertStoreHeaderBytes, s.payload_bytes(), MapAdvice::Random, err) ||
+            !io_.init({path}, 32, true, err) || !io_buffer_.init(cfg_.moe.top_k * s.slot_bytes + 4096, false, err))
+            return false;
+        io_base_ =
+            reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(io_buffer_.host_base()) + 4095) & ~uintptr_t(4095));
+    } else if (!host_.init(s.payload_bytes(), false, err) ||
+               !pack_expert_slots(ar, s, host_.host_base(), s.payload_bytes(), 4, err))
+        return false;
+    if (active_expert_slots() && !cache_.init(plan_.expert_cache_vram_bytes, err))
+        return false;
+    slots_.resize(s.num_slots);
+    // Distribute the initial hot set evenly across MoE layers.
+    for (uint32_t n = 0; n < active_expert_slots(); n++) {
+        auto id = cfg_.expert_slot_id(n % cfg_.num_moe_layers, n / cfg_.num_moe_layers);
+        auto dst = static_cast<uint8_t*>(cache_.alloc(layout_.slot_bytes, 1));
+        if (!host_.copy_h2d(dst, id * s.slot_bytes, layout_.slot_bytes, err))
+            return false;
+        slots_[id] = dst;
+        if (io_base_)
+            host_.advise_dontneed(id * s.slot_bytes, s.slot_bytes);
+    }
+    if (!dma_ && active_expert_slots() < s.num_slots) {
+        cpu_.init(std::min(8u, std::max(1u, std::thread::hardware_concurrency())));
+        // Reserve the pool's per-job storage at the maximum decode shape before generation.
+        std::fill(misses_.begin(), misses_.end(), host_.host_base());
+        cpu_.compute_experts(misses_.data(), layout_.slot_bytes, miss_weights_.data(), cfg_.moe.top_k, host_x_.data(),
+                             partial_.data(), 1, layout_.latent_dim, layout_.expert_hidden_dim,
+                             cfg_.squared_relu_tanh_clamp_scale);
+        if (io_base_ && slots_[0])
+            host_.advise_dontneed(0, s.slot_bytes);
+    }
+    return true;
+}
+
+bool Mistral5Engine::reset(std::string& err) {
+    if (cpu_pending_) {
+        cpu_.wait();
+        cpu_pending_ = false;
+    }
+    if (!cuda_stream_sync(copy_stream_, err) || !cuda_stream_sync(moe_aux_stream_, err))
+        return false;
+    history_.clear();
+    logits_valid_ = false;
+    for (auto& b : blocks_)
+        if (b.state && (!cuda_memset_zero_async(b.state, g_.state_floats() * 4, stream_, err) ||
+                        !cuda_memset_zero_async(b.ring, g_.conv_state_floats() * 4, stream_, err)))
+            return false;
+    return true;
+}
+} // namespace extensa::models::mistral5
