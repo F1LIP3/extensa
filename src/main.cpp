@@ -22,6 +22,10 @@
 #include "extensa/models/qwen4_moe/weights.hpp"
 #endif
 
+#ifdef EXTENSA_MODEL_MISTRAL5
+#include "extensa/models/mistral5/engine.hpp"
+#endif
+
 #include <cuda_runtime_api.h>
 #include <algorithm>
 #include <atomic>
@@ -169,26 +173,27 @@ void print_usage() {
     std::printf(
         "Extensa v%s — 8 GB+ Consumer GPU Inference Engine [models=%s]\n"
         "Usage:\n"
-        "  extensa inspect     <model_dir> [--ctx N] [--kv-mode auto|int8|int4|fp8]\n"
+        "  extensa inspect     <model_dir> [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16]\n"
         "  extensa tokenize    <model_dir> --prompt TEXT [--prompt-file PATH] [--effort LEVEL]\n"
-        "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4|fp8] [--buffered-ple|--direct-ple]\n"
+        "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16] [--buffered-ple|--direct-ple]\n"
         "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--image PATH]...\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]] [--max-tokens N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N] [--effort LEVEL]\n"
-        "                      [--ctx N] [--kv-mode auto|int8|int4|fp8] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple|--direct-ple] [--raw] [--profile]\n"
+        "                      [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple|--direct-ple] [--raw] [--profile]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N] [--json-object | --json-schema PATH]\n"
         "                      [--expert-profile PATH] [--deterministic-promotions]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
-        "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4|fp8] [--ple-cache-mb N] [--rows-from R] [--prefill-stride N]\n"
+        "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16] [--ple-cache-mb N] [--rows-from R] [--prefill-stride N]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
         "                      [--lazy-start] [--sse-keepalive-ms N]\n"
-        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4|fp8] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
+        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "  extensa doctor      Print system diagnostics for bug reports\n"
         "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME] [--api-key KEY] [--ctx N] [--config-path PATH])\n"
         "  extensa --help | --version\n"
         "\n"
+        "  Mistral 5 supports --dense-mode native|mxfp8|hybrid, --kv-mode fp8|bf16 and --min-p F.\n"
         "  qwen4_moe defaults: --kv-mode auto picks int4 on <= 10 GiB GPUs at --ctx >= 32768 (else int8); serve enables a\n"
         "  2,048 MiB lazy NVMe prefix cache when >= 16 GiB disk is free (--prefix-cache-disk-mib 0 disables); pass --expert-store mmap on 16 GB Linux hosts.\n"
         "  --effort LEVEL: off|none|disabled, minimal, low, medium, high, xhigh|max, or a number in [0, 1]; qwen4_moe folds\n"
@@ -280,7 +285,7 @@ bool cli_flag_takes_value(std::string_view a) {
         "--dflash", "--spec-window", "--expert-profile", "--effort", "--max-tokens", "--temp", "--top-p", "--top-k",
         "--rep-penalty", "--seed", "--host", "--port", "--model-name", "--api-key-file", "--cors-origin",
         "--idle-sleep", "--sse-keepalive-ms", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
-        "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from", "--prefill-stride",
+        "--min-p", "--dense-mode", "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from", "--prefill-stride",
     };
     for (const auto f : kValueFlags) {
         if (a == f) return true;
@@ -310,7 +315,6 @@ bool parse_f32_cli(std::string_view s, float& out) {
     return true;
 }
 
-#ifdef EXTENSA_MODEL_QWEN4_MOE
 bool load_api_key_file(const std::string& path, std::vector<std::string>& out_keys, std::string& err) {
     out_keys.clear();
 #ifndef _WIN32
@@ -349,6 +353,7 @@ bool load_api_key_file(const std::string& path, std::vector<std::string>& out_ke
     return true;
 }
 
+#ifdef EXTENSA_MODEL_QWEN4_MOE
 bool fast_load_env_enabled() {
     if (const char* env = std::getenv("EXTENSA_FAST_LOAD")) {
         return std::atoi(env) != 0;
@@ -419,8 +424,8 @@ int cmd_tokenize(const std::string& model_dir, const std::string& prompt, const 
     opts.reasoning_effort = effort;
     const auto ids = tok.encode_chat(msgs, opts);
 
-    std::printf("Loaded %u tokens (qwen4) in %.1f ms. Encoded %zu tokens:\n",
-                tok.vocab_size(),
+    std::printf("Loaded %u tokens (%s) in %.1f ms. Encoded %zu tokens:\n",
+                tok.vocab_size(), tok.kind() == extensa::tokenizer::TokenizerKind::MistralTekken ? "tekken" : "qwen4",
                 load_ms, ids.size());
     for (int32_t id : ids) {
         const std::string piece = tok.decode_token(id);
@@ -1477,6 +1482,152 @@ int cmd_serve_qwen4(const std::string& model_dir,
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
+#ifdef EXTENSA_MODEL_MISTRAL5
+namespace m5 = extensa::models::mistral5;
+
+int inspect_mistral5(const std::string& dir, const m5::EngineOptions& opt, std::string& err) {
+    m5::Mistral5Config cfg;
+    extensa::SafeTensorsArchive ar;
+    if (!m5::load_config(dir, cfg, err) || !ar.open(dir, err)) return 1;
+    auto inv = m5::validate_checkpoint_tensors(ar, cfg);
+    std::printf("Mistral 5, %u blocks, %u GDP, %u DSA, %u dense, %u MoE, %u vocab\n",
+                cfg.num_blocks(), cfg.num_gdp_layers, cfg.num_dsa_layers, cfg.num_dense_ffn_layers,
+                cfg.num_moe_layers, cfg.vocab_size);
+    std::printf("Tensors total=%llu mapped=%llu vision=%llu unmapped=%llu missing=%llu\n",
+                (unsigned long long)inv.total, (unsigned long long)inv.mapped_text(), (unsigned long long)inv.vision,
+                (unsigned long long)inv.unmapped, (unsigned long long)inv.missing);
+    for (const auto& problem : inv.problems) std::fprintf(stderr, "%s\n", problem.c_str());
+    if (!inv.ok()) { err = "checkpoint validation failed"; return 1; }
+    if (opt.bf16_kv) cfg.dsa.fp8_kv_cache = false;
+    for (bool small : {true, false}) {
+        extensa::DeviceInfo dev;
+        dev.name = small ? "Yoga RTX 5060" : "Electra RTX 5090";
+        dev.vram_total_bytes = (small ? 8ull : 32ull) << 30;
+        m5::MemoryPlanOptions po;
+        po.ctx_tokens = opt.ctx_tokens;
+        po.dense_mode = opt.dense_mode;
+        po.gdp_state_fp16 = false;
+        po.host_ram_bytes = (small ? 30ull : 64ull) << 30;
+        po.vram_headroom_bytes = opt.headroom_bytes;
+        m5::print_memory_plan(m5::compute_memory_plan(cfg, dev, po), dev);
+    }
+    return 0;
+}
+
+int serve_mistral5(const std::string& dir, const m5::EngineOptions& opt, extensa::server::ServerConfig& sc,
+                   bool lazy, std::string& err) {
+    using namespace extensa;
+    tokenizer::TiktokenTokenizer tok;
+    if (!tok.load(dir, err)) return 1;
+    std::unique_ptr<m5::Mistral5Engine> engine;
+    server::ServeEngine facade;
+    server::ServerHooks hooks;
+    hooks.ensure_awake = [&](std::string& error) -> server::ServeEngine* {
+        if (!engine) {
+            auto next = std::make_unique<m5::Mistral5Engine>();
+            if (!next->init(dir, opt, error)) return nullptr;
+            if (next->config().vocab_size != tok.vocab_size()) {
+                error = "tokenizer vocabulary mismatch";
+                return nullptr;
+            }
+            engine = std::move(next);
+            facade = server::bind_serve_engine(engine.get());
+        }
+        return &facade;
+    };
+    hooks.is_awake = [&]() { return engine != nullptr; };
+    hooks.peek_engine = [&]() { return engine ? &facade : nullptr; };
+    hooks.sleep_now = [&]() {
+        facade = {};
+        engine.reset();
+        return cuda_device_reset();
+    };
+    if (!lazy && !hooks.ensure_awake(err)) return 1;
+    return server::run_openai_server(hooks, tok, sc, err);
+}
+
+int run_mistral5(const std::string& cmd, const std::string& dir, const m5::EngineOptions& opt,
+                 const std::string& prompt, std::vector<int32_t> ids, bool raw, const std::string& effort,
+                 const std::string& path, uint64_t from, uint32_t stride, uint32_t limit,
+                 const extensa::SamplingParams& sampling, std::string& err) {
+    using namespace extensa;
+    if (cmd == "inspect") return inspect_mistral5(dir, opt, err);
+    tokenizer::TiktokenTokenizer tok;
+    bool dump = cmd == "dump-logits";
+    bool need_tok = cmd == "generate" || (dump && ids.empty());
+    if (need_tok && !tok.load(dir, err)) return 1;
+    if (cmd != "load-test" && ids.empty()) {
+        tokenizer::ChatOptions chat;
+        chat.reasoning_effort = effort;
+        if (raw || dump) ids = tok.encode(prompt, false);
+        else {
+            std::vector<tokenizer::ChatMessage> messages = {{"user", prompt, ""}};
+            ids = tok.encode_chat(messages, chat);
+        }
+    }
+    if (cmd != "load-test" && ids.empty()) {
+        err = "empty prompt";
+        return 2;
+    }
+    if (dump && (path.empty() || from >= ids.size() || stride > ids.size() - from)) {
+        err = "dump-logits requires --out and at least one output row";
+        return 2;
+    }
+    m5::Mistral5Engine engine;
+    if (!engine.init(dir, opt, err)) return 1;
+    if (need_tok && tok.vocab_size() != engine.config().vocab_size) { err = "tokenizer vocabulary mismatch"; return 1; }
+    if (cmd == "load-test") {
+        DeviceInfo dev;
+        if (!query_device_info(0, dev, err)) return 1;
+        m5::print_memory_plan(engine.plan(), dev);
+        std::printf("MXFP4 slot bytes=%llu\n", (unsigned long long)engine.plan().expert_slot_bytes);
+        return 0;
+    }
+    if (ids.size() > engine.max_ctx()) { err = "prompt exceeds context"; return 2; }
+    if (dump) {
+        std::ofstream out(path, std::ios::binary);
+        if (!out) { err = "cannot open logit output"; return 1; }
+        std::vector<float> row;
+        size_t steps = stride ? (ids.size() - from) / stride : ids.size();
+        for (size_t j = 0; j < steps; ++j) {
+            if (stride) {
+                if (!engine.prefill(std::span(ids).first(from + (j + 1) * stride), err)) return 1;
+            } else {
+                if (!engine.forward_token(ids[j], j >= from, err)) return 1;
+                if (j < from) continue;
+            }
+            if (!engine.copy_logits_to_host(row, err)) return 1;
+            out.write(reinterpret_cast<const char*>(row.data()), row.size() * sizeof(float));
+        }
+        if (!out.flush()) { err = "logit write failed"; return 1; }
+        return 0;
+    }
+    using Clock = std::chrono::steady_clock;
+    auto start = Clock::now();
+    if (!engine.prefill(ids, err)) return 1;
+    auto ready = Clock::now();
+    std::vector<int32_t> generated;
+    limit = std::min<uint32_t>(limit, engine.max_ctx() - ids.size() + 1);
+    generated.reserve(limit);
+    int32_t token = -1;
+    for (uint32_t j = 0; j < limit; ++j) {
+        if (j == 0) {
+            if (!engine.sample_next(sampling, generated, token, err)) return 1;
+        } else if (!engine.forward_token_and_sample(generated.back(), sampling, generated, token, err)) return 1;
+        if (token == tok.eos_token_id() || token == tok.eot_token_id()) break;
+        generated.push_back(token);
+        auto piece = tok.decode_token(token);
+        std::fwrite(piece.data(), 1, piece.size(), stdout);
+        std::fflush(stdout);
+    }
+    double pp = std::chrono::duration<double>(ready - start).count();
+    double tg = std::chrono::duration<double>(Clock::now() - ready).count();
+    std::fprintf(stderr, "\nPP %.2f tok/s (%zu), TG %.2f tok/s (%zu)\n",
+                 ids.size() / pp, ids.size(), generated.size() / tg, generated.size());
+    return 0;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1551,7 +1702,9 @@ int main(int argc, char** argv) {
     bool ple_mode_explicit = false;  // --buffered-ple / --direct-ple override the high-RAM auto policy
     bool q4_kv = false;
     bool kv_mode_explicit = false;
-    bool fp8_kv = false;
+    bool fp8_kv = false, bf16_kv = false;
+    float min_p = 0;
+    std::string dense_mode;
     bool raw_prompt = false;
     bool profile = false;
     bool json_object_mode = false;
@@ -1724,10 +1877,18 @@ int main(int argc, char** argv) {
             prefix_cache_dir = argv[++i];
         } else if (a == "--prefix-cache-disk-mib" && i + 1 < argc) {
             prefix_cache_disk_mib = argv[++i];
+        } else if (a == "--dense-mode" && i + 1 < argc) {
+            dense_mode = argv[++i];
+        } else if (a == "--min-p" && i + 1 < argc) {
+            if (!parse_f32_cli(argv[++i], min_p) || min_p < 0 || min_p > 1) {
+                std::fprintf(stderr, "invalid --min-p (expected 0..1)\n");
+                return 2;
+            }
         } else if (a == "--kv-mode" && i + 1 < argc) {
             const std::string mode = argv[++i];
             fp8_kv = mode == "fp8";
-            if (mode == "int8" || fp8_kv) {
+            bf16_kv = mode == "bf16";
+            if (mode == "int8" || fp8_kv || bf16_kv) {
                 q4_kv = false;
                 kv_mode_explicit = true;
             } else if (mode == "int4") {
@@ -1737,7 +1898,7 @@ int main(int argc, char** argv) {
                 q4_kv = false;
                 kv_mode_explicit = false;
             } else {
-                std::fprintf(stderr, "invalid --kv-mode '%s' (expected 'auto', 'int8', 'int4', or 'fp8')\n", mode.c_str());
+                std::fprintf(stderr, "invalid --kv-mode '%s' (expected 'auto', 'int8', 'int4', 'fp8', or 'bf16')\n", mode.c_str());
                 return 2;
             }
         } else if (a == "--buffered-ple") {
@@ -1904,7 +2065,57 @@ int main(int argc, char** argv) {
 
     if (arch == ModelArch::Mistral5) {
 #ifdef EXTENSA_MODEL_MISTRAL5
-        std::fprintf(stderr, "error: Mistral 5 engine not yet wired in this Wave 0 stub\n");
+        if ((kv_mode_explicit && !fp8_kv && !bf16_kv) || !lora_dir.empty() || !dflash_dir.empty() ||
+            !image_paths.empty() || json_object_mode || !json_schema_file.empty()) {
+            std::fprintf(stderr, "unsupported Mistral 5 option (text only, fp8 or bf16 KV)\n");
+            return 2;
+        }
+        if ((cmd == "generate" || cmd == "dump-logits") && prompt.empty() && pretokenized_ids.empty()) {
+            std::fprintf(stderr, "Mistral 5 requires a prompt or prompt IDs\n");
+            return 2;
+        }
+        m5::EngineOptions opt;
+        opt.ctx_tokens = ctx_tokens;
+        opt.expert_store = expert_store;
+        opt.bf16_kv = bf16_kv;
+        opt.min_p = min_p;
+        if (vram_headroom_mib > (UINT64_MAX >> 21)) return 2;
+        opt.headroom_bytes = vram_headroom_mib << 20;
+        if (dense_mode.empty()) {
+            if (auto v = std::getenv("EXTENSA_M5_DENSE_MODE")) dense_mode = v;
+        }
+        if (dense_mode == "native") opt.dense_mode = m5::DenseQuantMode::CheckpointNative;
+        else if (dense_mode == "mxfp8") opt.dense_mode = m5::DenseQuantMode::AllMxFp8;
+        else if (dense_mode == "hybrid") opt.dense_mode = m5::DenseQuantMode::HybridQ6MxFp8;
+        else if (!dense_mode.empty() && dense_mode != "auto") {
+            std::fprintf(stderr, "invalid Mistral 5 dense mode (expected auto, native, mxfp8 or hybrid)\n");
+            return 2;
+        }
+        std::string err;
+        int rc;
+        if (cmd == "serve") {
+            extensa::server::ServerConfig sc;
+            sc.host = host;
+            sc.port = port;
+            sc.model_id = model_name.empty() ? "mistral5" : model_name;
+            sc.max_ctx = ctx_tokens;
+            sc.default_effort = effort;
+            sc.default_temperature = temp_set ? temperature : 0.7f;
+            sc.default_top_p = top_p;
+            sc.default_top_k = top_k;
+            sc.idle_sleep_sec = idle_sleep_sec;
+            sc.sse_keepalive_ms = sse_keepalive_ms;
+            sc.cors_origin = cors_origin;
+            if (!api_key_file.empty() && !load_api_key_file(api_key_file, sc.api_keys, err)) rc = 1;
+            else rc = serve_mistral5(model_dir, opt, sc, lazy_start, err);
+            for (auto& key : sc.api_keys) extensa::server::secure_wipe_string(key);
+        } else {
+            rc = run_mistral5(cmd, model_dir, opt, prompt, std::move(pretokenized_ids), raw_prompt, effort,
+                              out_path, rows_from, prefill_stride, max_tokens,
+                              {temperature, top_p, top_k, rep_penalty, seed}, err);
+        }
+        if (rc) std::fprintf(stderr, "Mistral 5 error: %s\n", err.c_str());
+        return rc;
 #else
         std::fprintf(stderr, "error: Mistral 5 (mistral5) was not compiled into this binary\n");
 #endif
@@ -1912,6 +2123,10 @@ int main(int argc, char** argv) {
     }
 
     if (arch == ModelArch::Qwen4Moe) {
+        if (bf16_kv || min_p != 0 || !dense_mode.empty()) {
+            std::fprintf(stderr, "Mistral 5 option not supported by qwen4_moe\n");
+            return 2;
+        }
         if (fp8_kv) {
             std::fprintf(stderr, "error: --kv-mode fp8 is not supported by qwen4_moe\n");
             return 2;

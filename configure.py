@@ -66,6 +66,7 @@ TEST_CXX_BY_MODEL = {
         "tests/test_mistral5_gdp.cpp",
         "tests/test_mistral5_dsa_res.cpp",
         "tests/test_mistral5_mxfp4_moe.cpp",
+        "tests/test_mistral5_engine.cpp",
     ],
     "qwen4_moe": [
         "tests/test_qwen4_kernels_phase.cpp",
@@ -90,6 +91,9 @@ MODEL_SOURCES = {
             "src/ops/cpu_mxfp4.cpp",
             "src/models/mistral5/config.cpp",
             "src/models/mistral5/weights.cpp",
+            "src/models/mistral5/engine_init.cpp",
+            "src/models/mistral5/engine_decode.cpp",
+            "src/models/mistral5/engine_prefill.cpp",
         ],
         "cu": [
             "src/ops/gemv_moe_mxfp4.cu",

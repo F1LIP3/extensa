@@ -1,0 +1,123 @@
+#pragma once
+#include "extensa/core/io_uring_store.hpp"
+#include "extensa/models/mistral5/weights.hpp"
+#include "extensa/models/mistral5/ops_gdp.hpp"
+#include "extensa/models/mistral5/ops_dsa.hpp"
+#include "extensa/ops/cpu_mxfp4.hpp"
+#include "extensa/ops/gemm.hpp"
+#include "extensa/ops/gemv_moe_mxfp4.hpp"
+#include "extensa/server/engine_iface.hpp"
+
+namespace extensa::models::mistral5 {
+struct EngineOptions {
+    uint32_t ctx_tokens = 16384;
+    uint32_t cache_slots = UINT32_MAX;
+    uint32_t chunk_tokens = 64;
+    std::optional<DenseQuantMode> dense_mode;
+    ExpertStoreOptions expert_store;
+    bool bf16_kv = false;
+    float min_p = 0;
+    uint64_t headroom_bytes = 256ull << 20;
+};
+
+class Mistral5Engine {
+public:
+    ~Mistral5Engine();
+    bool init(const std::string&, const EngineOptions&, std::string&);
+    const Mistral5MemoryPlan& plan() const { return plan_; }
+    const Mistral5Config& config() const { return cfg_; }
+    uint32_t max_ctx() const { return plan_.ctx_tokens; }
+    int32_t current_pos() const { return static_cast<int32_t>(history_.size()); }
+    uint32_t active_expert_slots() const { return plan_.expert_cache_slots; }
+    bool has_drafter() const { return false; }
+    const server::ServeEngineStats& stats() const { return stats_; }
+    RadixCacheStats radix_cache_stats() const { return {}; }
+    uint32_t kv_page_tokens() const { return kKvPageTokens; }
+    uint32_t kv_vram_cap_pages() const { return plan_.kv_pages; }
+    bool reset(std::string&);
+    bool reset_state(std::string& err) { return reset(err); }
+    bool prefill(std::span<const int32_t>, std::string&);
+    bool prefill_cached(const std::vector<int32_t>&, uint32_t&, std::string&, uint32_t = 0,
+                        const std::vector<uint32_t>& = {}, CancelCheck = {}, bool* = nullptr);
+    bool forward_token(int32_t, bool, std::string&);
+    bool copy_logits_to_host(std::vector<float>&, std::string&);
+    bool sample_next(const SamplingParams&, const std::vector<int32_t>&, int32_t&, std::string&,
+                     const server::JsonGrammarRunner* = nullptr, server::ToolChoiceRunner* = nullptr);
+    bool forward_token_and_sample(int32_t, const SamplingParams&, const std::vector<int32_t>&, int32_t&, std::string&,
+                                  const server::JsonGrammarRunner* = nullptr, server::ToolChoiceRunner* = nullptr);
+    bool speculative_step(int32_t, uint32_t, const SamplingParams&, const std::vector<int32_t>&, std::vector<int32_t>&,
+                          std::string& err, server::JsonGrammarRunner*, server::ToolChoiceRunner*) {
+        err = "Mistral 5 drafter unavailable";
+        return false;
+    }
+
+private:
+    struct Matrix {
+        uint32_t rows{}, cols{};
+        uint16_t* bf{};
+        extensa::ops::MxFp8Matrix mx{};
+        extensa::ops::Q6Matrix q6{};
+    };
+    struct Connection {
+        float *read{}, *write{}, *retention{}, *norm{};
+    };
+    struct Block {
+        Connection mix, ffn;
+        Matrix qkv_gate, decay_beta, wo, wq, wk, wv, iq, ik, w1, w2, down, up;
+        float *conv{}, *onorm{}, *alog{}, *dt{}, *state{}, *ring{};
+        float *qgamma{}, *qbias{}, *kgamma{}, *kbias{};
+        uint16_t *idx_weights{}, *gate{}, *latent_norm{};
+        float *bias{}, *shortcut{}, *pre_norm{};
+        kernels::DsaKvView kv;
+        kernels::DsaIdxKvView index;
+    };
+    bool load_weights(const SafeTensorsArchive&, const WeightMap&, std::string&);
+    bool init_store(const SafeTensorsArchive&, const std::string&, const EngineOptions&, std::string&);
+    uint64_t workspace(uint8_t*);
+    bool linear(const Matrix&, const float*, float*, uint32_t, std::string&);
+    bool run(std::span<const int32_t>, bool, std::string&);
+    bool mix_gdp(const Block&, uint32_t, std::string&);
+    bool mix_dsa(const Block&, uint32_t, std::string&);
+    bool route(const Block&, uint32_t, uint32_t, std::string&);
+    bool decode_experts(uint32_t, std::string&);
+    bool grouped_experts(uint32_t, uint32_t, std::string&);
+    bool stage_slots(uint32_t, void*, std::string&);
+    bool finish_moe(const Block&, uint32_t, std::string&);
+
+    Mistral5Config cfg_;
+    Mistral5MemoryPlan plan_;
+    server::ServeEngineStats stats_;
+    kernels::GdpParams g_;
+    extensa::ops::MxFp4ExpertLayout layout_;
+    VramArena arena_, cache_;
+    PinnedArena host_, io_buffer_;
+    IoUringStore io_;
+    extensa::ops::CpuMxfp4Pool cpu_;
+    extensa::ops::BlasContext blas_;
+    void *stream_{}, *moe_aux_stream_{}, *copy_stream_{}, *ready_{}, *done_{};
+    bool serial_{}, dma_{}, cpu_pending_{}, logits_valid_{};
+    float min_p_{};
+    uint32_t chunk_{};
+    std::vector<Block> blocks_;
+    std::vector<uint16_t> embedding_, input_;
+    std::vector<int32_t> history_, order_, ids_;
+    std::vector<float> logits_, weights_, host_x_, partial_, miss_weights_;
+    std::vector<const uint8_t*> slots_, table_, misses_;
+    std::vector<uint32_t> cold_;
+    std::vector<IoReadReq> requests_;
+    uint8_t *io_base_{}, *stage_{};
+    Matrix head_;
+    float *readout_{}, *final_norm_{};
+    uint16_t *h_{}, *emb_{}, *ws_w_{}, *ws_x_{};
+    uint64_t ws_elements_{};
+    float *x_{}, *delta_{}, *hidden_{}, *q_{}, *k_{}, *v_{}, *out_{}, *conv_{}, *ab_{};
+    float *iq_{}, *ik_{}, *norm_{}, *raw_{}, *scaled_{}, *scores_{}, *device_logits_{};
+    uint8_t* fp8_{};
+    int32_t *selected_{}, *routes_{};
+    float *router_{}, *route_w_{}, *latent_{}, *gpu_{}, *cpu_out_{}, *normalized_{};
+    const uint8_t **slot_table_{}, **unique_{};
+    uint32_t *off_{}, *count_{}, *pair_tok_{}, *num_unique_{};
+    float* pair_w_{};
+    void *wy_{}, *routing_{}, *experts_{}, *screen_{};
+};
+} // namespace extensa::models::mistral5
