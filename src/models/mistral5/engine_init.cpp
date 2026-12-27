@@ -512,15 +512,27 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
     const bool prefer_mmap_store =
         plan_.host_tier == HostExpertTier::ThreeTierMmapNvme ||
         (s.payload_bytes() >= (4ull << 30) && query_host_mem_available() < s.payload_bytes() + (16ull << 30));
+    std::string path;
     if (prefer_mmap_store) {
         plan_.host_tier = HostExpertTier::ThreeTierMmapNvme;
         uint64_t fp;
         if (!expert_store_fingerprint(s, fp, err))
             return false;
-        auto path = opts.expert_store.path.empty() ? expert_store_default_path(dir, fp) : opts.expert_store.path;
+        path = opts.expert_store.path.empty() ? expert_store_default_path(dir, fp) : opts.expert_store.path;
         std::string why;
-        if (!expert_store_is_valid(path, s, fp, why) && !expert_store_build(path, s, fp, 4, err))
-            return false;
+        if (!expert_store_is_valid(path, s, fp, why)) {
+            // MTP experts are appended after the trunk. Validate the entire
+            // existing store before using its prefix for --no-mtp.
+            ExpertStoreSpec full;
+            uint64_t full_fp;
+            std::string ignored;
+            const bool prefix = !plan_.mtp_enabled && cfg_.mtp.n_layers == 1 &&
+                                store_spec(ar, cfg_, true, full, ignored) &&
+                                expert_store_fingerprint(full, full_fp, ignored) &&
+                                expert_store_is_valid(path, full, full_fp, why);
+            if (!prefix && !expert_store_build(path, s, fp, 4, err))
+                return false;
+        }
         if (!host_.init_file_backed(path, kExpertStoreHeaderBytes, s.payload_bytes(), MapAdvice::Random, err) ||
             !io_.init({path}, 32, true, err) || !io_buffer_.init(cfg_.moe.top_k * s.slot_bytes + 4096, false, err))
             return false;
@@ -536,11 +548,60 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
     for (uint32_t n = 0; n < active_expert_slots(); n++) {
         auto id = cfg_.expert_slot_id(n % layers, n / layers);
         auto dst = static_cast<uint8_t*>(cache_.alloc(layout_.slot_bytes, 1));
-        if (!host_.copy_h2d(dst, id * s.slot_bytes, layout_.slot_bytes, err))
+        if (!io_base_ && !host_.copy_h2d(dst, id * s.slot_bytes, layout_.slot_bytes, err))
             return false;
         slots_[id] = dst;
-        if (io_base_)
-            host_.advise_dontneed(id * s.slot_bytes, s.slot_bytes);
+    }
+    if (io_base_) {
+        // Read in file order. Reuse the aligned decode staging area only after
+        // the synchronous VRAM copies for the previous batch have completed.
+        std::vector<uint32_t> ids(requests_.size());
+        auto load = [&](bool hot) {
+            uint32_t count = 0, index = 0;
+            for (uint32_t id = 0; id < s.num_slots; ++id) {
+                if (bool(slots_[id]) == hot) {
+                    auto dst = hot ? io_base_ + count * s.slot_bytes : host_.host_base() + index * s.slot_bytes;
+                    if (!hot)
+                        cold_index_[id] = index++;
+                    ids[count] = id;
+                    requests_[count++] = {0, kExpertStoreHeaderBytes + id * s.slot_bytes, uint32_t(s.slot_bytes), dst};
+                }
+                if (!count || (count < requests_.size() && id + 1 < s.num_slots))
+                    continue;
+                if (!io_.read_batch(requests_.data(), count, err))
+                    return false;
+                if (hot)
+                    for (uint32_t j = 0; j < count; ++j)
+                        if (!cuda_copy_h2d(const_cast<uint8_t*>(slots_[ids[j]]), requests_[j].dst, layout_.slot_bytes, err))
+                            return false;
+                count = 0;
+            }
+            return true;
+        };
+        if (!load(true))
+            return false;
+        // Respect explicit mmap and keep the disk fallback on small hosts.
+        const auto bytes = (s.num_slots - active_expert_slots()) * s.slot_bytes;
+        if (opts.expert_store.mode == ExpertStoreMode::Ram && bytes && active_expert_slots() &&
+            query_host_mem_available() >= bytes + (16ull << 30)) {
+            host_.release();
+            if (!host_.init(bytes, false, err))
+                return false;
+            if (host_.is_pinned() && !(reinterpret_cast<uintptr_t>(host_.host_base()) & 4095)) {
+                cold_index_.resize(s.num_slots);
+                if (!load(false))
+                    return false;
+                io_.close();
+                io_buffer_.release();
+                io_base_ = nullptr;
+                plan_.host_experts_bytes = bytes;
+                plan_.host_tier = HostExpertTier::TwoTierRamPinned;
+            } else {
+                host_.release();
+                if (!host_.init_file_backed(path, kExpertStoreHeaderBytes, s.payload_bytes(), MapAdvice::Random, err))
+                    return false;
+            }
+        }
     }
     if (!dma_ && active_expert_slots() < s.num_slots) {
         cpu_.init(std::min(8u, std::max(1u, std::thread::hardware_concurrency())));

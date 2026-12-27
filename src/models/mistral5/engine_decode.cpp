@@ -124,10 +124,10 @@ bool Mistral5Engine::route(const Block& b, uint32_t layer, uint32_t n, std::stri
 
 // A null destination stream means the CPU consumes the cold slots directly.
 bool Mistral5Engine::stage_slots(uint32_t count, void* stream, std::string& err) {
-    uint64_t stride = plan_.host_experts_bytes / plan_.total_expert_slots;
+    const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
     uint32_t reads = 0;
     for (uint32_t j = 0; j < count; j++) {
-        uint64_t offset = cold_[j] * stride;
+        uint64_t offset = (cold_index_.empty() ? cold_[j] : cold_index_[cold_[j]]) * stride;
         misses_[j] = host_.host_base() + offset;
         if (!io_base_)
             continue;
@@ -151,7 +151,7 @@ bool Mistral5Engine::stage_slots(uint32_t count, void* stream, std::string& err)
             if (io_base_) {
                 if (!cuda_copy_h2d_async(dst, misses_[j], layout_.slot_bytes, stream, err))
                     return false;
-            } else if (!host_.copy_h2d_async(dst, cold_[j] * stride, layout_.slot_bytes, stream, err))
+            } else if (!host_.copy_h2d_async(dst, misses_[j] - host_.host_base(), layout_.slot_bytes, stream, err))
                 return false;
         }
     return true;

@@ -115,7 +115,7 @@ class Mistral5Engine {
     std::vector<int32_t> history_, order_, ids_;
     std::vector<float> logits_, weights_, host_x_, partial_, miss_weights_;
     std::vector<const uint8_t*> slots_, table_, misses_;
-    std::vector<uint32_t> cold_;
+    std::vector<uint32_t> cold_, cold_index_;
     std::vector<IoReadReq> requests_;
     uint8_t *io_base_{}, *stage_{};
     Matrix head_, mtp_linear_;

@@ -1551,7 +1551,7 @@ int serve_mistral5(const std::string& dir, const m5::EngineOptions& opt, extensa
 int run_mistral5(const std::string& cmd, const std::string& dir, const m5::EngineOptions& opt,
                  const std::string& prompt, std::vector<int32_t> ids, bool raw, const std::string& effort,
                  const std::string& path, uint64_t from, uint32_t stride, uint32_t limit,
-                 const extensa::SamplingParams& sampling, std::string& err) {
+                 const extensa::SamplingParams& sampling, bool profile, std::string& err) {
     using namespace extensa;
     if (cmd == "inspect") return inspect_mistral5(dir, opt, err);
     tokenizer::TiktokenTokenizer tok;
@@ -1576,7 +1576,13 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
         return 2;
     }
     m5::Mistral5Engine engine;
+    auto init_start = std::chrono::steady_clock::now();
     if (!engine.init(dir, opt, err)) return 1;
+    if (profile)
+        std::fprintf(stderr, "[m5] init=%.3fs hot=%u/%llu mtp=%d pinned_tier=%d\n",
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - init_start).count(),
+                     engine.active_expert_slots(), (unsigned long long)engine.plan().total_expert_slots,
+                     int(engine.has_drafter()), int(engine.plan().host_tier == m5::HostExpertTier::TwoTierRamPinned));
     if (need_tok && tok.vocab_size() != engine.config().vocab_size) { err = "tokenizer vocabulary mismatch"; return 1; }
     if (cmd == "load-test") {
         DeviceInfo dev;
@@ -1635,6 +1641,11 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
             std::fwrite(piece.data(), 1, piece.size(), stdout);
         }
         std::fflush(stdout);
+    }
+    if (profile) {
+        const auto& stats = engine.stats();
+        std::fprintf(stderr, "\n[m5] decode hits=%llu misses=%llu\n",
+                     (unsigned long long)stats.decode_expert_hits, (unsigned long long)stats.decode_expert_misses);
     }
     double pp = std::chrono::duration<double>(ready - start).count();
     double tg = std::chrono::duration<double>(Clock::now() - ready).count();
@@ -2146,7 +2157,7 @@ int main(int argc, char** argv) {
         } else {
             rc = run_mistral5(cmd, model_dir, opt, prompt, std::move(pretokenized_ids), raw_prompt, effort,
                               out_path, rows_from, prefill_stride, max_tokens,
-                              {temperature, top_p, top_k, rep_penalty, seed}, err);
+                              {temperature, top_p, top_k, rep_penalty, seed}, profile, err);
         }
         if (rc) std::fprintf(stderr, "Mistral 5 error: %s\n", err.c_str());
         return rc;
