@@ -4,6 +4,10 @@
 #include <cstdint>
 #include <string>
 
+namespace extensa::ops {
+class BlasContext;
+}
+
 namespace extensa::models::mistral5::ops {
 
 // Mistral 5 MoE router bias space (Nano uses Score, Flash uses Logit).
@@ -41,7 +45,13 @@ bool clamped_relu2_bf16(const uint16_t* in_dev,
 //    w_e = routed_scale * s_e / (sum_{j in I} s_j + 1e-20f)  (ALWAYS unbiased s!)
 // =============================================================================
 
+// Threshold above which the cuBLAS BF16->FP32 router helper uses Tensor-Core cublasGemmEx
+// instead of the exact FP32 SIMT GEMV (keeps decode / small-verify routing bit-exact).
+inline constexpr uint32_t kRouterCublasMinBatch = 16u;
+
 // Compute FP32 router logits z[batch, num_experts] = W_gate_bf16[num_experts, dim] @ x[batch, dim].
+// When blas != nullptr && x_bf16_scratch_dev != nullptr && batch >= kRouterCublasMinBatch,
+// dispatches to BlasContext::gemm_bf16_batch (cublasGemmEx BF16->FP32 Tensor Cores).
 bool router_gate_gemv_bf16_f32(const uint16_t* w_gate_bf16_dev,
                                const float* x_f32_dev,
                                float* logits_f32_dev,
@@ -49,7 +59,32 @@ bool router_gate_gemv_bf16_f32(const uint16_t* w_gate_bf16_dev,
                                uint32_t num_experts,
                                uint32_t dim,
                                void* stream,
+                               std::string& err,
+                               extensa::ops::BlasContext* blas = nullptr,
+                               uint16_t* x_bf16_scratch_dev = nullptr);
+
+// L3 prefill cuBLAS router GEMM helper (BF16->FP32 cublasGemmEx for batch >= 16, exact SIMT for batch < 16).
+bool router_gate_gemm_bf16_f32(extensa::ops::BlasContext& blas,
+                               const uint16_t* w_gate_bf16_dev,
+                               const float* x_f32_dev,
+                               uint16_t* x_bf16_scratch_dev,
+                               float* logits_f32_dev,
+                               uint32_t batch,
+                               uint32_t num_experts,
+                               uint32_t dim,
+                               void* stream,
                                std::string& err);
+
+// L3 prefill cuBLAS router GEMM helper when activations are already converted to BF16.
+bool router_gate_gemm_bf16_raw_f32(extensa::ops::BlasContext& blas,
+                                   const uint16_t* w_gate_bf16_dev,
+                                   const uint16_t* x_bf16_dev,
+                                   float* logits_f32_dev,
+                                   uint32_t batch,
+                                   uint32_t num_experts,
+                                   uint32_t dim,
+                                   void* stream,
+                                   std::string& err);
 
 // Select deterministic top-K expert IDs and unbiased renormalized weights from FP32 router logits.
 // bias_f32_dev may be nullptr (treated as 0).
@@ -80,9 +115,29 @@ bool router_gemv_topk_m5(const uint16_t* w_gate_bf16_dev,
                          RouterBiasSpace bias_space,
                          float routed_scale,
                          void* stream,
+                         std::string& err,
+                         extensa::ops::BlasContext* blas = nullptr,
+                         uint16_t* x_bf16_scratch_dev = nullptr);
+
+// L3 prefill cuBLAS router GEMM + deterministic top-k sigmoid/bias epilogue.
+bool router_gemm_topk_m5(extensa::ops::BlasContext& blas,
+                         const uint16_t* w_gate_bf16_dev,
+                         const float* bias_f32_dev,
+                         const float* x_f32_dev,
+                         uint16_t* x_bf16_scratch_dev,
+                         float* logits_f32_dev,
+                         int32_t* topk_ids_dev,
+                         float* topk_weights_dev,
+                         uint32_t batch,
+                         uint32_t num_experts,
+                         uint32_t top_k,
+                         uint32_t dim,
+                         RouterBiasSpace bias_space,
+                         float routed_scale,
+                         void* stream,
                          std::string& err);
 
-// Resolve one token's routed experts to VRAM slots without a host round trip.
+// Resolve routed experts to VRAM slots without a host round trip.
 // expert_slots_dev is this layer's row of the residency table (null = not resident). The kernel posts the
 // IDs to the host-mapped mailbox (word 0 = ready, words 1.. = IDs), then waits until every ID is resident.
 // The host answers a miss by copying the expert and then its table entry, in that order, on one stream.
@@ -90,7 +145,10 @@ bool router_gemv_topk_m5(const uint16_t* w_gate_bf16_dev,
 // control_mapped[1]. In both cases unresolved entries point at fallback_slot_dev and the output is garbage.
 // While this kernel may wait, the host must not make CUDA calls that need an idle device: lazy kernel
 // loading, graph instantiation, allocation.
-inline constexpr uint32_t kRouteMailboxWords = 64;
+// Bumped from 64 -> 512 (power-of-2 >= 32*10 + 1 = 321) so B<=32, top_k=10 lookup windows fit cleanly!
+inline constexpr uint32_t kRouteMailboxWords = 512;
+inline constexpr uint32_t kMaxSmallGroupPairs = 511;
+
 bool moe_resolve_slots_m5(const int32_t* topk_ids_dev,
                           const uint8_t* const* expert_slots_dev,
                           const uint8_t** slot_table_dev,
@@ -101,6 +159,34 @@ bool moe_resolve_slots_m5(const int32_t* topk_ids_dev,
                           uint32_t top_k,
                           void* stream,
                           std::string& err);
+
+// Fused single-launch GPU slot resolve + SMEM small-B unique-expert route grouping (0 extra kernel launches!).
+// Publishes all batch * top_k IDs to mailbox_mapped immediately, performs deterministic SMEM hash/dedup
+// in parallel with any host DMA, waits on unique experts' VRAM residency, and writes grouped metadata:
+//   - out_unique_slots_dev[U], out_unique_off_dev[U], out_unique_cnt_dev[U], *out_num_unique_dev = U
+//   - out_pair_tok_dev[total_pairs], out_pair_w_dev[total_pairs] (optional), out_pair_pos_dev[total_pairs]
+//     where out_pair_pos_dev[tok * top_k + k] = grouped pair index p (for zero-atomic router-order reduce!)
+//   - out_slot_table_dev[total_pairs] (optional legacy resolved slot per original pair)
+// Supports 1 <= batch * top_k <= kMaxSmallGroupPairs (covers B <= 32, top_k = 10 -> 320 pairs).
+bool moe_resolve_and_group_slots_m5(const int32_t* topk_ids_dev,
+                                    const float* topk_weights_dev,
+                                    const uint8_t* const* expert_slots_dev,
+                                    uint32_t* mailbox_mapped,
+                                    uint32_t* control_mapped,
+                                    const uint8_t* fallback_slot_dev,
+                                    uint32_t batch,
+                                    uint32_t top_k,
+                                    uint32_t num_experts,
+                                    const uint8_t** out_unique_slots_dev,
+                                    uint32_t* out_unique_off_dev,
+                                    uint32_t* out_unique_cnt_dev,
+                                    uint32_t* out_pair_tok_dev,
+                                    float* out_pair_w_dev,
+                                    uint32_t* out_pair_pos_dev,
+                                    uint32_t* out_num_unique_dev,
+                                    void* stream,
+                                    std::string& err,
+                                    const uint8_t** out_slot_table_dev = nullptr);
 
 // =============================================================================
 // 3. General-E (E=512+) GPU Grouped Routing Plan Builder
@@ -125,7 +211,8 @@ bool moe_build_routing_plan_m5(const int32_t* topk_ids_dev,
                                float* out_pair_w_dev,
                                uint32_t* out_num_unique_dev,
                                void* stream,
-                               std::string& err);
+                               std::string& err,
+                               uint32_t* out_pair_pos_dev = nullptr);
 
 // =============================================================================
 // 4. Latent-Shortcut Epilogue (CRITICAL verified order!):
