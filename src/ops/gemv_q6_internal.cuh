@@ -67,6 +67,14 @@ bool try_launch_bp_batch8(const Q6Matrix& w,
                           std::string& err,
                           bool& launched);
 
+bool try_launch_bp_batch_exact(const Q6Matrix& w,
+                               const float* x_dev,
+                               float* y_dev,
+                               uint32_t batch,
+                               cudaStream_t cs,
+                               std::string& err,
+                               bool& launched);
+
 bool try_launch_bp_gather(const Q6Matrix& w,
                           const int32_t* row_ids_dev,
                           const uint32_t* n_rows_dev,
