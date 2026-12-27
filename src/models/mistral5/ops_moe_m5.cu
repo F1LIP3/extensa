@@ -3,6 +3,7 @@
 // (GPU + optional CPU latent sum -> post-expert RMSNorm(latent_dim) -> up_proj + shared_experts).
 
 #include "extensa/models/mistral5/ops_moe_m5.hpp"
+#include "extensa/ops/gemm.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -292,33 +293,190 @@ router_topk_m5_kernel(const float* __restrict__ logits_f32,
     }
 }
 
-// One thread. Volatile accesses bypass L1, so table entries written by the copy engine become visible.
-__global__ void __launch_bounds__(1)
-resolve_slots_m5_kernel(const int32_t* topk_ids,
+// Fused GPU slot resolve + optional SMEM small-B unique-expert route grouping (0 extra launches!).
+// Volatile accesses on expert_slots/mailbox/control bypass L1 so updates written by the copy engine
+// become visible immediately.
+// When GroupRoutes=false (legacy moe_resolve_slots_m5), launches with 1 thread and resolves slot_table[0..total_pairs).
+// When GroupRoutes=true (moe_resolve_and_group_slots_m5), launches with 128 threads:
+//   1. Publishes all total_pairs IDs to host-mapped mailbox in parallel so host DMA starts immediately.
+//   2. Builds exact deterministic unique-expert grouping in SMEM (direct map for E<=1024, open-address hash
+//      table otherwise) and writes pair_tok, pair_w, and pair_pos (for zero-atomic router-order reduce).
+//   3. Waits in parallel across unique experts for VRAM residency and outputs unique_slots/off/cnt/num_unique.
+template <bool GroupRoutes>
+__global__ void __launch_bounds__(GroupRoutes ? 128 : 1)
+resolve_slots_m5_kernel(const int32_t* __restrict__ topk_ids,
+                        const float* __restrict__ topk_weights,
                         const uint8_t* const volatile* expert_slots,
-                        const uint8_t** slot_table,
+                        const uint8_t** __restrict__ slot_table,
                         volatile uint32_t* mailbox,
                         volatile uint32_t* control,
                         const uint8_t* fallback,
+                        uint32_t batch,
+                        uint32_t top_k,
                         uint32_t num_experts,
-                        uint32_t top_k) {
-    for (uint32_t j = 0u; j < top_k; ++j) mailbox[1u + j] = static_cast<uint32_t>(topk_ids[j]);
-    __threadfence_system();
-    mailbox[0] = 1u;
+                        const uint8_t** __restrict__ out_unique_slots,
+                        uint32_t* __restrict__ out_unique_off,
+                        uint32_t* __restrict__ out_unique_cnt,
+                        uint32_t* __restrict__ out_pair_tok,
+                        float* __restrict__ out_pair_w,
+                        uint32_t* __restrict__ out_pair_pos,
+                        uint32_t* __restrict__ out_num_unique) {
     constexpr long long kMaxWaitCycles = 1ll << 33;  // about 3 s
-    const long long start = clock64();
-    for (uint32_t j = 0u; j < top_k; ++j) {
+    if constexpr (!GroupRoutes) {
+        const uint32_t total_pairs = top_k;  // legacy caller passes total_pairs in top_k
+        for (uint32_t j = 0u; j < total_pairs; ++j) mailbox[1u + j] = static_cast<uint32_t>(topk_ids[j]);
+        __threadfence_system();
+        mailbox[0] = 1u;
+        const long long start = clock64();
+        for (uint32_t j = 0u; j < total_pairs; ++j) {
+            const uint32_t id = static_cast<uint32_t>(topk_ids[j]);
+            const uint8_t* slot = nullptr;
+            if (id < num_experts) {
+                while ((slot = expert_slots[id]) == nullptr && control[0] == 0u && control[1] == 0u) {
+                    if (clock64() - start > kMaxWaitCycles) {
+                        control[1] = 1u;
+                        break;
+                    }
+                }
+            }
+            slot_table[j] = slot ? slot : fallback;
+        }
+        return;
+    }
+
+    constexpr uint32_t kMaxPairs = 512u;
+    constexpr uint32_t kHashSize = 1024u;
+    constexpr uint32_t kHashMask = kHashSize - 1u;
+    constexpr uint32_t kEmptyKey = 0xFFFFFFFFu;
+
+    __shared__ uint32_t s_ids[kMaxPairs];
+    __shared__ uint32_t s_unique_id[kMaxPairs];
+    __shared__ const uint8_t* s_unique_slot[kMaxPairs];
+    __shared__ uint32_t s_unique_cnt[kMaxPairs];
+    __shared__ uint32_t s_unique_off[kMaxPairs];
+    __shared__ uint32_t s_pair_u[kMaxPairs];
+    __shared__ uint32_t s_pair_rank[kMaxPairs];
+    __shared__ uint32_t s_ht_key[kHashSize];
+    __shared__ uint32_t s_ht_u[kHashSize];
+    __shared__ uint32_t s_num_unique;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t total_pairs = batch * top_k;
+
+    // 1. Publish routed expert IDs to host-mapped mailbox immediately so host DMA overlaps SMEM dedup.
+    for (uint32_t j = tid; j < total_pairs; j += 128u) {
         const uint32_t id = static_cast<uint32_t>(topk_ids[j]);
+        s_ids[j] = id;
+        mailbox[1u + j] = id;
+    }
+    for (uint32_t h = tid; h < kHashSize; h += 128u) {
+        s_ht_key[h] = kEmptyKey;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        __threadfence_system();
+        mailbox[0] = 1u;
+    }
+
+    // 2. Deterministic SMEM hash/dedup in first-seen router order (0 collisions for E<=1024).
+    if (tid == 0u) {
+        uint32_t u_cnt = 0u;
+        const bool direct_map = (num_experts <= kHashSize);
+        for (uint32_t j = 0u; j < total_pairs; ++j) {
+            const uint32_t id = s_ids[j];
+            uint32_t u = u_cnt;
+            if (id < num_experts) {
+                if (direct_map) {
+                    if (s_ht_key[id] == kEmptyKey) {
+                        s_ht_key[id] = id;
+                        s_ht_u[id] = u_cnt;
+                        s_unique_id[u_cnt] = id;
+                        s_unique_cnt[u_cnt] = 1u;
+                        s_pair_u[j] = u_cnt;
+                        s_pair_rank[j] = 0u;
+                        ++u_cnt;
+                    } else {
+                        u = s_ht_u[id];
+                        s_pair_u[j] = u;
+                        s_pair_rank[j] = s_unique_cnt[u]++;
+                    }
+                } else {
+                    uint32_t h = (id * 2654435761u) & kHashMask;
+                    for (uint32_t probe = 0u; probe < kHashSize; ++probe) {
+                        const uint32_t cur = s_ht_key[h];
+                        if (cur == kEmptyKey) {
+                            s_ht_key[h] = id;
+                            s_ht_u[h] = u_cnt;
+                            s_unique_id[u_cnt] = id;
+                            s_unique_cnt[u_cnt] = 1u;
+                            s_pair_u[j] = u_cnt;
+                            s_pair_rank[j] = 0u;
+                            ++u_cnt;
+                            break;
+                        }
+                        if (cur == id) {
+                            u = s_ht_u[h];
+                            s_pair_u[j] = u;
+                            s_pair_rank[j] = s_unique_cnt[u]++;
+                            break;
+                        }
+                        h = (h + 1u) & kHashMask;
+                    }
+                }
+            } else {
+                // Out-of-range expert ID gets its own entry resolved to fallback.
+                s_unique_id[u_cnt] = id;
+                s_unique_cnt[u_cnt] = 1u;
+                s_pair_u[j] = u_cnt;
+                s_pair_rank[j] = 0u;
+                ++u_cnt;
+            }
+        }
+        uint32_t running_off = 0u;
+        for (uint32_t u = 0u; u < u_cnt; ++u) {
+            s_unique_off[u] = running_off;
+            running_off += s_unique_cnt[u];
+        }
+        s_num_unique = u_cnt;
+        *out_num_unique = u_cnt;
+    }
+    __syncthreads();
+
+    const uint32_t num_unique = s_num_unique;
+
+    // 3. Scatter grouped pair metadata in parallel (overlapped with host cold-miss handling).
+    for (uint32_t j = tid; j < total_pairs; j += 128u) {
+        const uint32_t u = s_pair_u[j];
+        const uint32_t dst = s_unique_off[u] + s_pair_rank[j];
+        out_pair_tok[dst] = j / top_k;
+        if (out_pair_w && topk_weights) out_pair_w[dst] = topk_weights[j];
+        if (out_pair_pos) out_pair_pos[j] = dst;
+    }
+
+    // 4. Wait in parallel across unique experts for VRAM residency (copy engine updates dev_slots_).
+    const long long start = clock64();
+    for (uint32_t u = tid; u < num_unique; u += 128u) {
+        const uint32_t id = s_unique_id[u];
         const uint8_t* slot = nullptr;
         if (id < num_experts) {
-            while ((slot = expert_slots[id]) == nullptr && control[0] == 0u) {
+            while ((slot = expert_slots[id]) == nullptr && control[0] == 0u && control[1] == 0u) {
                 if (clock64() - start > kMaxWaitCycles) {
                     control[1] = 1u;
                     break;
                 }
             }
         }
-        slot_table[j] = slot ? slot : fallback;
+        const uint8_t* resolved = slot ? slot : fallback;
+        s_unique_slot[u] = resolved;
+        out_unique_slots[u] = resolved;
+        out_unique_off[u] = s_unique_off[u];
+        out_unique_cnt[u] = s_unique_cnt[u];
+    }
+    if (slot_table) {
+        __syncthreads();
+        for (uint32_t j = tid; j < total_pairs; j += 128u) {
+            slot_table[j] = s_unique_slot[s_pair_u[j]];
+        }
     }
 }
 
@@ -376,13 +534,15 @@ route_scatter_pairs_kernel(const int32_t* __restrict__ topk_ids,
                            uint32_t num_experts,
                            uint32_t* __restrict__ expert_write_off,
                            uint32_t* __restrict__ out_pair_tok,
-                           float* __restrict__ out_pair_w) {
+                           float* __restrict__ out_pair_w,
+                           uint32_t* __restrict__ out_pair_pos) {
     for (uint32_t p = blockIdx.x * 256u + threadIdx.x; p < total_pairs; p += gridDim.x * 256u) {
         const int32_t e = topk_ids[p];
         if (e >= 0 && static_cast<uint32_t>(e) < num_experts) {
             const uint32_t dst = atomicAdd(expert_write_off + static_cast<uint32_t>(e), 1u);
             out_pair_tok[dst] = p / top_k;
             out_pair_w[dst] = topk_weights[p];
+            if (out_pair_pos) out_pair_pos[p] = dst;
         }
     }
 }
@@ -529,17 +689,66 @@ bool router_gate_gemv_bf16_f32(const uint16_t* w_gate_bf16_dev,
                                uint32_t num_experts,
                                uint32_t dim,
                                void* stream,
-                               std::string& err) {
+                               std::string& err,
+                               extensa::ops::BlasContext* blas,
+                               uint16_t* x_bf16_scratch_dev) {
     if (batch == 0u || num_experts == 0u) return true;
     if (dim == 0u) {
         err = "router_gate_gemv_bf16_f32 requires dim > 0";
         return false;
+    }
+    if (blas != nullptr && x_bf16_scratch_dev != nullptr && batch >= kRouterCublasMinBatch) {
+        return blas->gemm_bf16_batch(
+            w_gate_bf16_dev, x_f32_dev, logits_f32_dev, batch, num_experts, dim, x_bf16_scratch_dev, stream, err);
     }
     const dim3 grid((num_experts + 7u) >> 3, (batch + 7u) >> 3);
     const dim3 block(32u, 8u);
     linear_bf16_f32_batch_kernel<false><<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
         w_gate_bf16_dev, x_f32_dev, nullptr, logits_f32_dev, batch, num_experts, dim);
     return check_cuda("router_gate_gemv_bf16_f32", err);
+}
+
+bool router_gate_gemm_bf16_f32(extensa::ops::BlasContext& blas,
+                               const uint16_t* w_gate_bf16_dev,
+                               const float* x_f32_dev,
+                               uint16_t* x_bf16_scratch_dev,
+                               float* logits_f32_dev,
+                               uint32_t batch,
+                               uint32_t num_experts,
+                               uint32_t dim,
+                               void* stream,
+                               std::string& err) {
+    if (batch == 0u || num_experts == 0u) return true;
+    if (dim == 0u) {
+        err = "router_gate_gemm_bf16_f32 requires dim > 0";
+        return false;
+    }
+    if (batch >= kRouterCublasMinBatch) {
+        if (!x_bf16_scratch_dev) {
+            err = "router_gate_gemm_bf16_f32 requires non-null x_bf16_scratch_dev for batch >= 16";
+            return false;
+        }
+        return blas.gemm_bf16_batch(
+            w_gate_bf16_dev, x_f32_dev, logits_f32_dev, batch, num_experts, dim, x_bf16_scratch_dev, stream, err);
+    }
+    return router_gate_gemv_bf16_f32(w_gate_bf16_dev, x_f32_dev, logits_f32_dev, batch, num_experts, dim, stream, err);
+}
+
+bool router_gate_gemm_bf16_raw_f32(extensa::ops::BlasContext& blas,
+                                   const uint16_t* w_gate_bf16_dev,
+                                   const uint16_t* x_bf16_dev,
+                                   float* logits_f32_dev,
+                                   uint32_t batch,
+                                   uint32_t num_experts,
+                                   uint32_t dim,
+                                   void* stream,
+                                   std::string& err) {
+    if (batch == 0u || num_experts == 0u) return true;
+    if (dim == 0u) {
+        err = "router_gate_gemm_bf16_raw_f32 requires dim > 0";
+        return false;
+    }
+    return blas.gemm_bf16_raw(w_gate_bf16_dev, x_bf16_dev, logits_f32_dev, batch, num_experts, dim, stream, err);
 }
 
 bool router_topk_m5(const float* logits_f32_dev,
@@ -589,9 +798,35 @@ bool router_gemv_topk_m5(const uint16_t* w_gate_bf16_dev,
                          RouterBiasSpace bias_space,
                          float routed_scale,
                          void* stream,
-                         std::string& err) {
+                         std::string& err,
+                         extensa::ops::BlasContext* blas,
+                         uint16_t* x_bf16_scratch_dev) {
     if (!router_gate_gemv_bf16_f32(w_gate_bf16_dev, x_f32_dev, logits_f32_dev,
-                                   batch, num_experts, dim, stream, err)) {
+                                   batch, num_experts, dim, stream, err, blas, x_bf16_scratch_dev)) {
+        return false;
+    }
+    return router_topk_m5(logits_f32_dev, bias_f32_dev, topk_ids_dev, topk_weights_dev,
+                          batch, num_experts, top_k, bias_space, routed_scale, stream, err);
+}
+
+bool router_gemm_topk_m5(extensa::ops::BlasContext& blas,
+                         const uint16_t* w_gate_bf16_dev,
+                         const float* bias_f32_dev,
+                         const float* x_f32_dev,
+                         uint16_t* x_bf16_scratch_dev,
+                         float* logits_f32_dev,
+                         int32_t* topk_ids_dev,
+                         float* topk_weights_dev,
+                         uint32_t batch,
+                         uint32_t num_experts,
+                         uint32_t top_k,
+                         uint32_t dim,
+                         RouterBiasSpace bias_space,
+                         float routed_scale,
+                         void* stream,
+                         std::string& err) {
+    if (!router_gate_gemm_bf16_f32(blas, w_gate_bf16_dev, x_f32_dev, x_bf16_scratch_dev,
+                                   logits_f32_dev, batch, num_experts, dim, stream, err)) {
         return false;
     }
     return router_topk_m5(logits_f32_dev, bias_f32_dev, topk_ids_dev, topk_weights_dev,
@@ -612,10 +847,41 @@ bool moe_resolve_slots_m5(const int32_t* topk_ids_dev,
         err = "moe_resolve_slots_m5 requires 1 <= top_k < mailbox words";
         return false;
     }
-    resolve_slots_m5_kernel<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(
-        topk_ids_dev, expert_slots_dev, slot_table_dev, mailbox_mapped, control_mapped, fallback_slot_dev,
-        num_experts, top_k);
+    resolve_slots_m5_kernel<false><<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(
+        topk_ids_dev, nullptr, expert_slots_dev, slot_table_dev, mailbox_mapped, control_mapped, fallback_slot_dev,
+        1u, top_k, num_experts, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     return check_cuda("moe_resolve_slots_m5", err);
+}
+
+bool moe_resolve_and_group_slots_m5(const int32_t* topk_ids_dev,
+                                    const float* topk_weights_dev,
+                                    const uint8_t* const* expert_slots_dev,
+                                    uint32_t* mailbox_mapped,
+                                    uint32_t* control_mapped,
+                                    const uint8_t* fallback_slot_dev,
+                                    uint32_t batch,
+                                    uint32_t top_k,
+                                    uint32_t num_experts,
+                                    const uint8_t** out_unique_slots_dev,
+                                    uint32_t* out_unique_off_dev,
+                                    uint32_t* out_unique_cnt_dev,
+                                    uint32_t* out_pair_tok_dev,
+                                    float* out_pair_w_dev,
+                                    uint32_t* out_pair_pos_dev,
+                                    uint32_t* out_num_unique_dev,
+                                    void* stream,
+                                    std::string& err,
+                                    const uint8_t** out_slot_table_dev) {
+    const uint64_t total_pairs = static_cast<uint64_t>(batch) * top_k;
+    if (batch == 0u || top_k == 0u || total_pairs > kMaxSmallGroupPairs || total_pairs >= kRouteMailboxWords) {
+        err = "moe_resolve_and_group_slots_m5 requires 1 <= batch * top_k <= min(kMaxSmallGroupPairs, kRouteMailboxWords - 1)";
+        return false;
+    }
+    resolve_slots_m5_kernel<true><<<1, 128u, 0, static_cast<cudaStream_t>(stream)>>>(
+        topk_ids_dev, topk_weights_dev, expert_slots_dev, out_slot_table_dev, mailbox_mapped, control_mapped,
+        fallback_slot_dev, batch, top_k, num_experts, out_unique_slots_dev, out_unique_off_dev, out_unique_cnt_dev,
+        out_pair_tok_dev, out_pair_w_dev, out_pair_pos_dev, out_num_unique_dev);
+    return check_cuda("moe_resolve_and_group_slots_m5", err);
 }
 
 uint64_t routing_plan_scratch_bytes(uint32_t /*total_pairs*/, uint32_t num_experts) {
@@ -636,7 +902,8 @@ bool moe_build_routing_plan_m5(const int32_t* topk_ids_dev,
                                float* out_pair_w_dev,
                                uint32_t* out_num_unique_dev,
                                void* stream,
-                               std::string& err) {
+                               std::string& err,
+                               uint32_t* out_pair_pos_dev) {
     if (batch == 0u || top_k == 0u || num_experts == 0u) {
         if (out_num_unique_dev) {
             const cudaError_t e = cudaMemsetAsync(out_num_unique_dev, 0, sizeof(uint32_t), static_cast<cudaStream_t>(stream));
@@ -672,7 +939,7 @@ bool moe_build_routing_plan_m5(const int32_t* topk_ids_dev,
 
     route_scatter_pairs_kernel<<<pair_blocks, 256u, 0, cs>>>(
         topk_ids_dev, topk_weights_dev, total_pairs, top_k, num_experts,
-        expert_write_off, out_pair_tok_dev, out_pair_w_dev);
+        expert_write_off, out_pair_tok_dev, out_pair_w_dev, out_pair_pos_dev);
     return check_cuda("route_scatter_pairs_kernel", err);
 }
 

@@ -148,6 +148,7 @@ and stream8 on 8 GB `sm_120`. These changes are independent of F1–F6 and
 | Key | Default | Effect | Source |
 |---|---|---|---|
 | `EXTENSA_M5_BULK_PREFILL` | on | Layer-major Mistral 5 prefill for prompts over 128 tokens (up to 16K tokens per pass, workspace borrowed from the VRAM expert cache). `0` keeps the 64-token chunk path. Needs DMA expert offload with pinned RAM. | `src/models/mistral5/engine_init.cpp` |
+| `EXTENSA_M5_DECODE_MOE_MODE` | `f16tc` on `sm_80`+, `simt_v2` below `sm_80` | Decode/verify MXFP4 routed expert kernel mode: `f16tc` (unified FP16-TC W4A16 `m16n8k16` + exact FP32 UE8M0 + fused `inter_f16` + zero-atomic router-order reduce), `simt_v2` (pure FP32 SIMT W4A16 fallback with hoisted unpack, tiled SMEM, and zero-atomic reduce), or `legacy` (original `PortableW4A16` per-row path). | `src/ops/gemv_moe_mxfp4_decode_tc.cu` |
 | `EXTENSA_M5_DENSE_MODE` | `hybrid` | Override Mistral 5 dense weight quantization mode (`native`, `mxfp8`, `hybrid`). | `src/main.cpp` |
 | `EXTENSA_M5_SERIAL_MOE` | off | Disable `shortcut_moe_pos1` cross-stream / CPU overlap and execute routed MXFP4 experts serially after the sequence mixer (for parity testing and A/B debugging). | `src/models/mistral5/engine_init.cpp` |
 | `EXTENSA_CPU_OFF_ON_FAST_LINK` | auto | Mistral 5 uses GPU DMA for pinned experts on SM 12.x PCIe 5 x16 or faster, and keeps the most recently used experts in VRAM (LRU). Set 0 to force CPU decode misses or 1 to force DMA. | `src/models/mistral5/engine_init.cpp` |
