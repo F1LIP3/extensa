@@ -234,6 +234,42 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err) {
     return cuda_event_record(done_, s, err);
 }
 
+// One GDP layer over n rows. Same kernels and same results as mix_gdp() on consecutive rows.
+bool Mistral5Engine::bulk_gdp(const Block& b, uint32_t n, std::string& err) {
+    using namespace kernels;
+    const uint64_t d = cfg_.dim;
+    const uint32_t stride = b.qkv_gate.rows, ab = b.decay_beta.rows, channels = g_.qkv_channels(), z = g_.z_dim();
+    auto s = stream_;
+    auto prepare = [&](uint32_t t, uint32_t count, uint32_t set) {
+        auto& r = gdp_rows_[set];
+        return wide_res_read_rmsnorm(h_ + 3 * d * t, b.mix.read, b.mix.norm, nullptr, x_, d, count, cfg_.norm_eps, s,
+                                     err) &&
+               linear(b.qkv_gate, x_, r.qkv, count, err) && linear(b.decay_beta, x_, ab_, count, err) &&
+               gdp_conv_silu_prefill(b.ring, r.qkv, b.conv, r.conv, g_, count, stride, channels, true, s, err) &&
+               gdp_wy_prefill_prep(r.conv, ab_, ab_ + g_.h_v, b.alog, b.dt, r.wy, g_, count, channels, ab, ab, s,
+                                   err) &&
+               cuda_event_record(scan_ready_[set], s, err) &&
+               cuda_stream_wait_event(scan_stream_, scan_ready_[set], err) &&
+               gdp_wy_prefill_scan(b.state, r.conv, r.wy, r.out, g_, count, channels, z, true, scan_stream_, err) &&
+               cuda_event_record(scan_done_[set], scan_stream_, err);
+    };
+    auto finish = [&](uint32_t t, uint32_t count, uint32_t set) {
+        auto& r = gdp_rows_[set];
+        return cuda_stream_wait_event(s, scan_done_[set], err) &&
+               gdp_mamba2_gated_rmsnorm(r.out, r.qkv + channels, b.onorm, r.out, g_, count, z, stride, z, s, err) &&
+               linear(b.wo, r.out, delta_, count, err) &&
+               wide_res_write(h_ + 3 * d * t, delta_, nullptr, false, b.mix.write, b.mix.retention, d, count,
+                              cfg_.wide_residual.retention_max_forget, s, err);
+    };
+    for (uint32_t t = 0; t < n; t += kBulkRows) {
+        const uint32_t set = (t / kBulkRows) & 1;
+        if (!prepare(t, std::min(kBulkRows, n - t), set) || (t && !finish(t - kBulkRows, kBulkRows, set ^ 1)))
+            return false;
+    }
+    const uint32_t last = (n - 1) / kBulkRows * kBulkRows;
+    return finish(last, n - last, (last / kBulkRows) & 1);
+}
+
 bool Mistral5Engine::bulk_block(size_t j, uint32_t n, std::string& err) {
     const auto& b = blocks_[j];
     const auto& desc = cfg_.blocks[j];
@@ -268,9 +304,8 @@ bool Mistral5Engine::bulk_block(size_t j, uint32_t n, std::string& err) {
             !bulk_experts(cfg_.expert_slot_id(desc.moe_index, 0), n, err))
             return false;
     }
-    if (!rows([&](uint32_t t, uint32_t count, uint16_t* h) {
-            return read(b.mix, h, count) &&
-                   (b.state ? mix_gdp(b, count, err) : mix_dsa(b, count, current_pos() + t, err)) &&
+    if (b.state ? !bulk_gdp(b, n, err) : !rows([&](uint32_t t, uint32_t count, uint16_t* h) {
+            return read(b.mix, h, count) && mix_dsa(b, count, current_pos() + t, err) &&
                    write(b.mix, h, delta_, count);
         }))
         return false;
@@ -341,7 +376,7 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
     bool ok = pass();
     // Nothing may still touch the borrowed slots when their experts return.
     std::string restore_err;
-    for (auto s : {copy_stream_, moe_aux_stream_, stream_})
+    for (auto s : {copy_stream_, moe_aux_stream_, scan_stream_, stream_})
         if (!cuda_stream_sync(s, restore_err) && ok) {
             err = restore_err;
             ok = false;

@@ -117,6 +117,7 @@ class Mistral5Engine {
     bool reclaim_slots(std::string&);
     bool run_bulk(std::span<const int32_t>, std::string&, CancelCheck, bool*);
     bool bulk_block(size_t, uint32_t, std::string&);
+    bool bulk_gdp(const Block&, uint32_t, std::string&);
     bool bulk_experts(uint32_t, uint32_t, std::string&);
 
     Mistral5Config cfg_;
@@ -180,6 +181,13 @@ class Mistral5Engine {
     uint8_t* bulk_stage_{};
     kernels::DsaBf16KvRow* kv_ws_{};  // BF16 copy of one layer's KV for tensor-core attention, bulk passes only
     void *bulk_ready_[2]{}, *bulk_done_[2]{};
+    // The GDP scan is sequential and leaves most of the GPU idle, so it gets its own stream. The main stream prepares
+    // the next rows meanwhile, which needs a second set of scan inputs.
+    void *scan_stream_{}, *scan_ready_[2]{}, *scan_done_[2]{};
+    struct GdpRows {
+        float *qkv{}, *conv{}, *out{};
+        void* wy{};
+    } gdp_rows_[2];
     PinnedArena bulk_host_;
     std::vector<uint32_t> lent_, lent_host_;  // expert per borrowed slot, expert whose copy each host slot holds
     uint8_t* lent_base_{};

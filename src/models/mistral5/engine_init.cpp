@@ -22,7 +22,7 @@ Mistral5Engine::~Mistral5Engine() {
         cpu_.wait();
     cpu_.shutdown();
     std::string ignored;
-    for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_})
+    for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_, scan_stream_})
         if (s)
             cuda_stream_sync(s, ignored);
     for (auto g : graphs_)
@@ -33,10 +33,11 @@ Mistral5Engine::~Mistral5Engine() {
     if (residual_blas_)
         cublasDestroy(static_cast<cublasHandle_t>(residual_blas_));
     blas_.release();
-    for (auto e : {ready_, done_, copied_, evicted_, bulk_ready_[0], bulk_ready_[1], bulk_done_[0], bulk_done_[1]})
+    for (auto e : {ready_, done_, copied_, evicted_, bulk_ready_[0], bulk_ready_[1], bulk_done_[0], bulk_done_[1],
+                   scan_ready_[0], scan_ready_[1], scan_done_[0], scan_done_[1]})
         if (e)
             cuda_event_destroy(e);
-    for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_})
+    for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_, scan_stream_})
         if (s)
             cuda_stream_destroy(s);
 }
@@ -131,6 +132,19 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     reserve(ws_x_, b * std::max({dim, i, l, uint64_t(cfg_.hidden_dim), uint64_t(qdim), uint64_t(g_.z_dim())}));
     if (plan_.dense_mode == DenseQuantMode::HybridQ6MxFp8 && dim % 1024 == 0)
         scratch(screen_, gpu::gemv_q6_lmhead_screen_scratch_bytes(cfg_.vocab_size, dim, 1));
+    if (bulk_n_)
+        for (auto& rows : gdp_rows_) {
+            const bool first = &rows == gdp_rows_;
+            // The first set is the regular scratch, which has the same sizes.
+            if (first) {
+                rows = {q_, conv_, out_, nullptr};
+            } else {
+                reserve(rows.qkv, b * (g_.qkv_channels() + g_.z_dim()));
+                reserve(rows.conv, b * g_.qkv_channels());
+                reserve(rows.out, b * g_.z_dim());
+            }
+            scratch(rows.wy, gdp_wy_prefill_scratch_bytes(b, g_, kBulkRows));
+        }
     if (bulk_n_ && cfg_.dsa.fp8_kv_cache)
         reserve(kv_ws_, max_ctx());
     if (bulk_n_)
@@ -763,7 +777,10 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
             const uint64_t entries = cfg_.moe.num_experts + pairs / kBulkPiece;
             if (!bulk_host_.init(16ull * pairs + 16ull * entries, false, err))
                 return false;
-            for (auto e : {&bulk_ready_[0], &bulk_ready_[1], &bulk_done_[0], &bulk_done_[1]})
+            if (!cuda_stream_create(scan_stream_, err, -1))
+                return false;
+            for (auto e : {&bulk_ready_[0], &bulk_ready_[1], &bulk_done_[0], &bulk_done_[1], &scan_ready_[0],
+                           &scan_ready_[1], &scan_done_[0], &scan_done_[1]})
                 if (!cuda_event_create_disable_timing(*e, err))
                     return false;
             bulk_max_ = tokens;
