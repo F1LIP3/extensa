@@ -134,7 +134,7 @@ bool mtp_concat_norm_cpu(std::span<const float> embed,
 uint32_t Mistral5MtpDrafter::default_depth_for_vram(uint64_t vram_bytes) {
     constexpr uint64_t kTwelveGiB = 12ull << 30;
     constexpr uint64_t kTwentyFourGiB = 24ull << 30;
-    if (vram_bytes <= kTwelveGiB) return 2u;
+    if (vram_bytes <= kTwelveGiB) return 0u;
     return vram_bytes >= kTwentyFourGiB ? 3u : 2u;
 }
 
@@ -292,6 +292,8 @@ void SuffixDrafter::report(uint32_t drafted, uint32_t accepted) {
         min_match_ = kGram;
     else if (2 * accepted < drafted)
         min_match_ = std::min(2 * min_match_, 16u);
+    else if (min_match_ > kGram)
+        min_match_ = std::max(kGram, min_match_ - 2u);
 }
 
 uint64_t MtpSpecCostModel::cold_expert_union(uint32_t depth,

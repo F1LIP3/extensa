@@ -4,13 +4,14 @@
 #include "extensa/core/win_compat.hpp"
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <bit>
-#include <cublas_v2.h>
 
 namespace extensa::models::mistral5 {
 namespace gpu = extensa::ops;
@@ -25,16 +26,15 @@ Mistral5Engine::~Mistral5Engine() {
     for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_, scan_stream_})
         if (s)
             cuda_stream_sync(s, ignored);
-    for (auto g : graphs_)
-        cuda_graph_exec_destroy(g);
+    for (auto& gv : graphs_)
+        for (auto g : gv)
+            cuda_graph_exec_destroy(g);
     cuda_free_pinned_small(mail_);
     if (head_.q6.blocks)
         gpu::q6_unregister_bitplane(head_.q6.blocks);
-    if (residual_blas_)
-        cublasDestroy(static_cast<cublasHandle_t>(residual_blas_));
     blas_.release();
     for (auto e : {ready_, done_, copied_, evicted_, bulk_ready_[0], bulk_ready_[1], bulk_done_[0], bulk_done_[1],
-                   scan_ready_[0], scan_ready_[1], scan_done_[0], scan_done_[1]})
+                   down_done_, scan_ready_[0], scan_ready_[1], scan_done_[0], scan_done_[1]})
         if (e)
             cuda_event_destroy(e);
     for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_, scan_stream_})
@@ -72,21 +72,29 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     reserve(x_, b * dim);
     reserve(route_x_, b * dim);
     reserve(delta_, b * dim);
-    reserve(hidden_, b * std::max<uint64_t>(i, cfg_.hidden_dim));
+    reserve(hidden_, b * std::max<uint64_t>({i, cfg_.hidden_dim, 2 * dim}));
     reserve(q_, b * std::max(qdim, g_.qkv_channels() + g_.z_dim()));
     reserve(k_, b * 256);
     reserve(v_, b * 256);
     reserve(out_, b * std::max(qdim, g_.z_dim()));
     reserve(conv_, b * g_.qkv_channels());
     reserve(ab_, b * 4 * g_.h_v);
-    scratch(wy_, gdp_wy_prefill_scratch_bytes(b, g_));
+    if (!bulk_n_)
+        scratch(wy_, gdp_wy_prefill_scratch_bytes(b, g_));
+    else
+        wy_ = nullptr;
     if (plan_.mtp_enabled) {
-        uint64_t window = window_rows();
         reserve(concat_, 2 * dim);
         reserve(residual_, dim);
         reserve(draft_hidden_, dim);
         keep(last_hidden_, dim);
+        keep(mtp_zero_f32_, 1);
         reserve(trunk_, b * dim);
+    }
+    if (verify_enabled() && !bulk_n_) {
+        uint64_t window = window_rows();
+        if (!plan_.mtp_enabled)
+            reserve(trunk_, b * dim);
         reserve(shortcut_rows_, window * dim);
         reserve(shared_rows_, window * dim);
         reserve(verify_qkv_, window * cfg_.num_gdp_layers * (g_.qkv_channels() + g_.z_dim()));
@@ -99,13 +107,14 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     reserve(raw_, b * heads);
     reserve(scaled_, b * heads);
     reserve(fp8_, b * heads * 128);
-    reserve(scores_, std::min<uint64_t>(b, kScoreRows) * max_ctx());
+    reserve(scores_, std::min<uint64_t>(b, score_rows()) * max_ctx());
     if (!bulk_n_ && max_ctx() >= kTiledSelectMinSeq)
         scratch(select_, dsa_select_tiled_workspace_bytes(max_ctx()));
     reserve(selected_, b * (plan_.mtp_enabled ? std::max(d.topk, cfg_.mtp.topk) : d.topk));
-    scratch(split_, dsa_decode_splitk_workspace_bytes(window_rows(), d.n_heads,
-                                                      kDsaSplits));
-    reserve(device_logits_, uint64_t(cfg_.vocab_size) * window_rows());
+    if (!bulk_n_) {
+        scratch(split_, dsa_decode_splitk_workspace_bytes(window_rows(), d.n_heads, kDsaSplits));
+        reserve(device_logits_, uint64_t(cfg_.vocab_size) * window_rows());
+    }
     reserve(router_, b * e);
     reserve(routes_, pairs);
     reserve(route_w_, pairs);
@@ -122,19 +131,30 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     reserve(pair_tok_, pairs);
     reserve(num_unique_, 1);
     reserve(pair_w_, pairs);
-    scratch(routing_, ops::routing_plan_scratch_bytes(pairs, e));
+    if (!bulk_n_)
+        scratch(routing_, ops::routing_plan_scratch_bytes(pairs, e));
+    else
+        routing_ = nullptr;
     scratch(experts_,
             std::max(gpu::mxfp4_decode_scratch_bytes(m.top_k, l, i), gpu::mxfp4_grouped_scratch_bytes(all, bulk_n_ ? std::min(pairs, kBulkPairs) : pairs, l, i)));
     keep(stage_, m.top_k * plan_.expert_slot_bytes);
     ws_elements_ = std::max({dim * (g_.qkv_channels() + g_.z_dim()), dim * cfg_.hidden_dim, dim * i, dim * l,
                              dim * qdim, dim * d.indexer_heads * 128, dim * 4096});
+    if (bulk_n_ && prefill_fp8_dense_ != PrefillFp8DenseMode::All)
+        ws_elements_ = std::max(ws_elements_, dim * (g_.qkv_channels() + 2 * g_.z_dim()));
     reserve(ws_w_, ws_elements_);
-    reserve(ws_x_, b * std::max({dim, i, l, uint64_t(cfg_.hidden_dim), uint64_t(qdim), uint64_t(g_.z_dim())}));
-    if (plan_.dense_mode == DenseQuantMode::HybridQ6MxFp8 && dim % 1024 == 0)
+    ws_x_elements_ = b * std::max({dim, i, l, uint64_t(cfg_.hidden_dim), uint64_t(qdim), uint64_t(g_.z_dim())});
+    reserve(ws_x_, ws_x_elements_);
+    reserve(ws_x_sc_, b);
+    if (!bulk_n_ && plan_.dense_mode == DenseQuantMode::HybridQ6MxFp8 && dim % 1024 == 0)
         scratch(screen_, gpu::gemv_q6_lmhead_screen_scratch_bytes(
                              cfg_.vocab_size, dim, window_rows()));
-    if (plan_.mtp_enabled && plan_.dense_mode == DenseQuantMode::HybridQ6MxFp8 && dim % 1024 == 0)
+    if (!bulk_n_ && plan_.mtp_enabled && plan_.dense_mode == DenseQuantMode::HybridQ6MxFp8 && dim % 1024 == 0)
         scratch(draft_topk_, gpu::gemv_q6_lmhead_topk_scratch_bytes(dim, 1, kDraftTopK));
+    if (bulk_n_)
+        scratch(blas_ws_, kBulkBlasWsBytes);
+    else
+        blas_ws_ = nullptr;
     if (bulk_n_)
         for (auto& rows : gdp_rows_) {
             const bool first = &rows == gdp_rows_;
@@ -213,6 +233,19 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         dma_ = true;
     // Trade a little expert cache for not expanding every up projection on every token.
     expand_up_ = dev.vram_total_bytes >= (23ull << 30);
+    const bool fp8_ok = blas_.fp8_tc_supported() && gpu::prefill_fp8_tc_enabled();
+    if (const char* fp8_env = std::getenv("EXTENSA_M5_PREFILL_FP8_DENSE"); fp8_env && *fp8_env) {
+        std::string v(fp8_env);
+        std::transform(v.begin(), v.end(), v.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
+        if (v == "0" || v == "off" || v == "false")
+            prefill_fp8_dense_ = PrefillFp8DenseMode::Off;
+        else if (v == "qat_only" || v == "qat")
+            prefill_fp8_dense_ = blas_.fp8_tc_supported() ? PrefillFp8DenseMode::QatOnly : PrefillFp8DenseMode::Off;
+        else
+            prefill_fp8_dense_ = blas_.fp8_tc_supported() ? PrefillFp8DenseMode::All : PrefillFp8DenseMode::Off;
+    } else {
+        prefill_fp8_dense_ = fp8_ok ? PrefillFp8DenseMode::All : PrefillFp8DenseMode::Off;
+    }
     MemoryPlanOptions o;
     o.ctx_tokens = opts.ctx_tokens;
     o.dense_mode = opts.dense_mode;
@@ -232,10 +265,21 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         }
         depth = 0;
     }
-    if (depth && (!drafter_.set_max_depth(depth, err) || !drafter_.set_min_draft_prob(opts.min_draft_prob, err)))
+    float min_prob = opts.min_draft_prob;
+    if (const char* prob_env = std::getenv("EXTENSA_M5_MIN_DRAFT_PROB"); prob_env && *prob_env) {
+        char* end = nullptr;
+        const float parsed = std::strtof(prob_env, &end);
+        if (end != prob_env && *end == '\0' && std::isfinite(parsed) && parsed >= 0.0f && parsed <= 1.0f)
+            min_prob = parsed;
+    }
+    if (depth && (!drafter_.set_max_depth(depth, err) || !drafter_.set_min_draft_prob(min_prob, err)))
         return false;
+    const char* suffix_env = std::getenv("EXTENSA_M5_SUFFIX_DRAFT");
+    const bool explicit_no_mtp = opts.draft_k.has_value() && *opts.draft_k == 0u;
+    bool suffix_wanted = (suffix_env && *suffix_env) ? (std::atoi(suffix_env) != 0) : !explicit_no_mtp;
     o.enable_mtp = depth > 0;
     for (;;) {
+        suffix_enabled_ = (suffix_env && *suffix_env) ? suffix_wanted : (o.enable_mtp || suffix_wanted);
         plan_ = compute_memory_plan(c, dev, o);
         auto& p = plan_;
         if (opts.expert_store.mode == ExpertStoreMode::Mmap)
@@ -263,25 +307,20 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
             workspace(nullptr) + 2 * p.kv_pages * sizeof(uint8_t*) + 4096 + 512ull * c.num_blocks();
         if (p.fixed_vram_bytes() <= dev.vram_free_bytes)
             break;
-        if (!automatic_ || !o.enable_mtp) {
-            err = "insufficient VRAM for dense weights, context and workspace";
-            return false;
+        if (automatic_ && o.enable_mtp) {
+            o.enable_mtp = false;
+            continue;
         }
-        o.enable_mtp = false;
+        if (!(suffix_env && *suffix_env) && suffix_wanted) {
+            suffix_wanted = false;
+            continue;
+        }
+        err = "insufficient VRAM for dense weights, context and workspace";
+        return false;
     }
     auto& p = plan_;
-    if (p.mtp_enabled) {
-        cublasHandle_t handle{};
-        if (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS ||
-            cublasSetStream(handle, static_cast<cudaStream_t>(stream_)) != CUBLAS_STATUS_SUCCESS) {
-            if (handle)
-                cublasDestroy(handle);
-            err = "failed to initialize MTP residual stream";
-            return false;
-        }
-        residual_blas_ = handle;
+    if (verify_enabled())
         recent_.reserve(max_ctx() + 4);
-    }
     p.expert_cache_slots = std::min<uint64_t>(
         {opts.cache_slots, p.total_expert_slots, (dev.vram_free_bytes - p.fixed_vram_bytes()) / p.expert_slot_bytes});
     p.expert_cache_vram_bytes = p.expert_cache_slots * p.expert_slot_bytes;
@@ -291,6 +330,8 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     auto ws = workspace(nullptr);
     ws_base_ = static_cast<uint8_t*>(arena_.alloc(ws));
     workspace(ws_base_);
+    if (mtp_zero_f32_ && !cuda_memset_zero(mtp_zero_f32_, sizeof(float), err))
+        return false;
     history_.reserve(max_ctx());
     input_.resize(chunk_ * c.dim);
     order_.resize(c.vocab_size);
@@ -459,6 +500,14 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
             return false;
     }
     blocks_.resize(cfg_.num_blocks());
+    if (cfg_.num_gdp_layers) {
+        gdp_state_stride_ = ((4ull * g_.state_floats() + 255ull) & ~255ull) / 4ull;
+        gdp_ring_stride_ = ((4ull * g_.conv_state_floats() + 255ull) & ~255ull) / 4ull;
+        gdp_states_base_ = static_cast<float*>(arena_.alloc(cfg_.num_gdp_layers * gdp_state_stride_ * 4ull));
+        gdp_rings_base_ = static_cast<float*>(arena_.alloc(cfg_.num_gdp_layers * gdp_ring_stride_ * 4ull));
+    }
+    std::vector<const float*> gdp_conv_ptrs(cfg_.num_gdp_layers), gdp_alog_ptrs(cfg_.num_gdp_layers),
+        gdp_dt_ptrs(cfg_.num_gdp_layers);
     for (uint32_t j = 0; j < blocks_.size(); j++) {
         auto& b = blocks_[j];
         auto& ref = r.blocks[j];
@@ -506,8 +555,11 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
                 return false;
             b.decay_beta.rows = h.layout.decay_beta_rows;
             b.decay_beta.cols = cfg_.dim;
-            b.state = static_cast<float*>(arena_.alloc(4 * g_.state_floats()));
-            b.ring = static_cast<float*>(arena_.alloc(4 * g_.conv_state_floats()));
+            b.state = gdp_states_base_ + desc.gdp_index * gdp_state_stride_;
+            b.ring = gdp_rings_base_ + desc.gdp_index * gdp_ring_stride_;
+            gdp_conv_ptrs[desc.gdp_index] = b.conv;
+            gdp_alog_ptrs[desc.gdp_index] = b.alog;
+            gdp_dt_ptrs[desc.gdp_index] = b.dt;
         } else {
             auto& d = ref.dsa;
             b.kv = {nullptr,
@@ -535,6 +587,10 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
                 return false;
         }
     }
+    if (cfg_.num_gdp_layers &&
+        (!upload(gdp_conv_ptrs, gdp_conv_ptrs_) || !upload(gdp_alog_ptrs, gdp_alog_ptrs_) ||
+         !upload(gdp_dt_ptrs, gdp_dt_ptrs_)))
+        return false;
     return true;
 }
 
@@ -677,8 +733,8 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
     uint64_t vram_free = 0, vram_total = 0;
     if (!query_vram_usage(vram_free, vram_total, err))
         return false;
-    // CUDA graphs and cuBLAS allocate during the first tokens. MTP adds a second cuBLAS handle.
-    const uint64_t runtime = vram_total < (23ull << 30) ? 0 : (plan_.mtp_enabled ? 192ull : 64ull) << 20;
+    // CUDA graphs and cuBLAS allocate during the first tokens.
+    const uint64_t runtime = vram_total < (23ull << 30) ? 0 : (64ull << 20);
     const uint64_t usable = vram_free - std::min(vram_free, opts.headroom_bytes + runtime);
     if (plan_.expert_cache_vram_bytes > usable) {
         plan_.expert_cache_slots = usable / plan_.expert_slot_bytes;
@@ -784,8 +840,8 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
             const uint64_t entries = cfg_.moe.num_experts + pairs / kBulkPiece;
             if (!bulk_host_.init(16ull * pairs + 16ull * entries, false, err))
                 return false;
-            for (auto e : {&bulk_ready_[0], &bulk_ready_[1], &bulk_done_[0], &bulk_done_[1], &scan_ready_[0],
-                           &scan_ready_[1], &scan_done_[0], &scan_done_[1]})
+            for (auto e : {&bulk_ready_[0], &bulk_ready_[1], &bulk_done_[0], &bulk_done_[1], &down_done_,
+                           &scan_ready_[0], &scan_ready_[1], &scan_done_[0], &scan_done_[1]})
                 if (!cuda_event_create_disable_timing(*e, err))
                     return false;
             bulk_max_ = tokens;
@@ -805,7 +861,9 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         const char* env = std::getenv("EXTENSA_DECODE_GRAPH");
         const bool wanted = env && *env ? std::atoi(env) != 0 : vram_total >= (23ull << 30);
         graph_ = wanted && vram_total > (12ull << 30) && !serial_;
-        graphs_.resize(blocks_.size());
+        verify_graph_ = graph_;
+        for (auto& gv : graphs_)
+            gv.resize(blocks_.size());
     }
     if (!dma_ && active_expert_slots() < s.num_slots) {
         cpu_.init(std::min(8u, std::max(1u, std::thread::hardware_concurrency())));
@@ -829,12 +887,13 @@ bool Mistral5Engine::reset(std::string& err) {
         !cuda_stream_sync(evict_stream_, err))
         return false;
     history_.clear();
-    suffix_.clear();
+    if (lookup_drafter_)
+        lookup_drafter_->clear();
     logits_valid_ = false;
-    for (auto& b : blocks_)
-        if (b.state && (!cuda_memset_zero_async(b.state, g_.state_floats() * 4, stream_, err) ||
-                        !cuda_memset_zero_async(b.ring, g_.conv_state_floats() * 4, stream_, err)))
-            return false;
+    if (cfg_.num_gdp_layers &&
+        (!cuda_memset_zero_async(gdp_states_base_, cfg_.num_gdp_layers * gdp_state_stride_ * 4ull, stream_, err) ||
+         !cuda_memset_zero_async(gdp_rings_base_, cfg_.num_gdp_layers * gdp_ring_stride_ * 4ull, stream_, err)))
+        return false;
     return true;
 }
 } // namespace extensa::models::mistral5

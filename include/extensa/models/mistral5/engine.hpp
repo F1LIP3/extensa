@@ -1,10 +1,13 @@
 #pragma once
+#include <array>
+#include <memory>
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/models/mistral5/weights.hpp"
 #include "extensa/models/mistral5/mtp.hpp"
 #include "extensa/models/mistral5/lora.hpp"
 #include "extensa/models/mistral5/ops_gdp.hpp"
 #include "extensa/models/mistral5/ops_dsa.hpp"
+#include "extensa/models/mistral5/ops_moe_m5.hpp"
 #include "extensa/ops/cpu_mxfp4.hpp"
 #include "extensa/ops/gemm.hpp"
 #include "extensa/ops/gemv_moe_mxfp4.hpp"
@@ -23,7 +26,7 @@ struct EngineOptions {
     float lora_scale = 1;
     bool lora_partial = false;
     std::optional<uint32_t> draft_k; // absent: auto, 0: disabled
-    float min_draft_prob = 0.75f; // an extra verify row costs about half a decode step
+    float min_draft_prob = 0.45f; // tuned for batched verify; overridable via EXTENSA_M5_MIN_DRAFT_PROB
     uint64_t headroom_bytes = 256ull << 20;
     // Resident experts in LRU order: read at init, written on destruction. Empty disables either side.
     std::string warm_profile_in, warm_profile_out;
@@ -38,8 +41,16 @@ class Mistral5Engine {
     uint32_t max_ctx() const { return plan_.ctx_tokens; }
     int32_t current_pos() const { return static_cast<int32_t>(history_.size()); }
     uint32_t active_expert_slots() const { return plan_.expert_cache_slots; }
-    // Suffix drafts stay available when the cost gate has switched the MTP layer off.
-    bool has_drafter() const { return plan_.mtp_enabled; }
+    // Suffix/lookup drafts stay available when MTP is disabled or gated off.
+    bool has_drafter() const { return plan_.mtp_enabled || suffix_enabled_; }
+    void set_lookup_drafter(LookupDrafter* drafter) {
+        owned_lookup_.reset();
+        lookup_drafter_ = drafter ? drafter : &suffix_;
+    }
+    void set_lookup_drafter(std::unique_ptr<LookupDrafter> drafter) {
+        owned_lookup_ = std::move(drafter);
+        lookup_drafter_ = owned_lookup_ ? owned_lookup_.get() : &suffix_;
+    }
     uint64_t graph_replays() const { return graph_replays_; }
     const server::ServeEngineStats& stats() const { return stats_; }
     RadixCacheStats radix_cache_stats() const { return {}; }
@@ -88,13 +99,22 @@ class Mistral5Engine {
     bool mix_gdp(const Block&, uint32_t, std::string&);
     bool mix_dsa(const Block&, uint32_t, uint32_t, std::string&, bool keys_only = false);
     bool mtp_step(int32_t, uint32_t, const float*, MtpStepMode, std::string&);
-    bool catchup(std::span<const int32_t>, std::string&, bool drafted = false);
+    bool catchup(std::span<const int32_t>, std::string&, bool drafted = false, bool exact = false);
     bool greedy(const float*, uint32_t, std::string&);
     bool mtp_active() const { return plan_.mtp_enabled && !gated_; }
+    bool verify_enabled() const { return plan_.mtp_enabled || suffix_enabled_; }
     // Rows of the largest verify window. One route mailbox must hold every row's experts.
     uint32_t window_rows() const {
-        return plan_.mtp_enabled ? std::max(drafter_.max_depth() + 1, std::min(kMaxWindow, 63u / cfg_.moe.top_k)) : 1;
+        if (!verify_enabled())
+            return 1;
+        const uint32_t max_mail_rows =
+            cfg_.moe.top_k ? std::max(1u, (extensa::models::mistral5::ops::kRouteMailboxWords - 1u) / cfg_.moe.top_k)
+                           : 1u;
+        const uint32_t mtp_rows = plan_.mtp_enabled ? drafter_.max_depth() + 1u : 1u;
+        const uint32_t lookup_rows = suffix_enabled_ ? std::min(kMaxWindow, max_mail_rows) : 1u;
+        return std::max(mtp_rows, lookup_rows);
     }
+    uint32_t score_rows() const { return max_ctx() > 32768u ? 64u : kScoreRows; }
     bool can_screen(const SamplingParams&) const;
     bool draft_token(int32_t&, float&, std::string&);
     bool verify(std::span<const int32_t>, const SamplingParams&, const std::vector<int32_t>&, std::vector<int32_t>&,
@@ -104,7 +124,7 @@ class Mistral5Engine {
     bool shared_ffn(const Block&, uint32_t, std::string&);
     bool route(const Block&, const float*, uint32_t, uint32_t, std::string&);
     bool run_block(size_t, uint32_t, std::string&);
-    bool run_graph(size_t, size_t, std::string&);
+    bool run_graph(size_t, size_t, uint32_t, std::string&);
     bool decode_experts(uint32_t, std::string&);
     bool queue_experts(const Block&, const float*, uint32_t, uint32_t, std::string&);
     bool serve_routes(size_t, bool, std::string&);
@@ -125,9 +145,28 @@ class Mistral5Engine {
     bool lend_slots(uint32_t, std::string&);
     bool reclaim_slots(std::string&);
     bool run_bulk(std::span<const int32_t>, std::string&, CancelCheck, bool*);
+    struct PreparedMatrix {
+        uint32_t rows{}, cols{};
+        bool fp8{};
+        const uint16_t* bf{};
+        const uint8_t* fp8_w{};
+        const float* fp8_w_scales{};
+        float fp8_alpha{1.0f};
+        const Matrix* fallback{};
+    };
+    enum class PrefillFp8DenseMode : uint8_t { Off = 0, All = 1, QatOnly = 2 };
+    bool allow_bulk_fp8(bool is_qat) const {
+        return prefill_fp8_dense_ == PrefillFp8DenseMode::All ||
+               (prefill_fp8_dense_ == PrefillFp8DenseMode::QatOnly && is_qat);
+    }
+    bool prepare_bulk_matrix(const Matrix&, bool is_qat, uint64_t& cur, uint64_t cap, PreparedMatrix&, std::string&);
+    bool run_prepared(const PreparedMatrix&, const float*, float*, uint32_t, std::string&,
+                      const uint8_t* x_fp8 = nullptr, const float* x_sc = nullptr,
+                      const uint16_t* x_bf16 = nullptr);
     bool bulk_block(size_t, uint32_t, std::string&);
     bool bulk_gdp(const Block&, uint32_t, std::string&);
-    bool bulk_experts(uint32_t, uint32_t, std::string&);
+    bool bulk_dsa(const Block&, uint32_t, std::string&);
+    bool bulk_experts(uint32_t, uint32_t, std::string&, bool routes_copied = false);
 
     Mistral5Config cfg_;
     Mistral5MemoryPlan plan_;
@@ -174,25 +213,29 @@ class Mistral5Engine {
     };
     std::vector<Route> routes_queued_;     // MoE layers in launch order
     size_t routes_served_{};
-    // CUDA graphs of consecutive GDP blocks, indexed by first block. DSA kernels take the position by value.
-    bool graph_{};
+    // CUDA graphs of consecutive GDP blocks, indexed by batch size (1 = decode, 2..6 = verify) and first block.
+    static constexpr uint32_t kVerifyGraphMaxBatch = 6;
+    bool graph_{}, verify_graph_{};
     uint64_t graph_replays_{};
-    std::vector<void*> graphs_;
+    std::array<std::vector<void*>, kVerifyGraphMaxBatch + 1> graphs_{};
     // Bulk prefill runs up to kBulkTokens through one layer at a time, so each cold expert crosses PCIe once per
     // pass. Its workspace is borrowed from a contiguous run of expert cache slots and returned afterwards.
     // Dense layers and mixers still work on kBulkRows at a time.
     static constexpr uint32_t kBulkTokens = 16384, kBulkRows = 2048, kBulkMinTokens = 128;
     static constexpr uint32_t kBulkPairs = 16384;  // pairs per expert launch, at least kBulkTokens
-    static constexpr uint32_t kBulkStage = 48;     // cold experts per staging buffer, two buffers
+    static constexpr uint32_t kBulkStage = 32;     // cold experts per staging buffer, two buffers
     static constexpr uint32_t kBulkPiece = 32;     // tokens per launched expert entry, keeps popular experts parallel
     static constexpr uint32_t kScoreRows = 256;    // rows of indexer scores held at once
+    static constexpr uint64_t kBulkBlasWsBytes = 16ull << 20;
     extensa::ops::MxFp4Path bulk_path_{extensa::ops::MxFp4Path::Auto};
+    PrefillFp8DenseMode prefill_fp8_dense_{PrefillFp8DenseMode::Off};
     uint8_t* ws_base_{};
     uint32_t spare_host_base_{};
     uint32_t bulk_n_{}, bulk_max_{}, bulk_wave_{};
     uint8_t* bulk_stage_{};
+    void* blas_ws_{};
     kernels::DsaBf16KvRow* kv_ws_{};  // BF16 copy of one layer's KV for tensor-core attention, bulk passes only
-    void *bulk_ready_[2]{}, *bulk_done_[2]{};
+    void *bulk_ready_[2]{}, *bulk_done_[2]{}, *down_done_{};
     // The GDP scan is sequential and leaves most of the GPU idle, so it gets its own stream. The main stream prepares
     // the next rows meanwhile, which needs a second set of scan inputs.
     void *scan_stream_{}, *scan_ready_[2]{}, *scan_done_[2]{};
@@ -217,19 +260,26 @@ class Mistral5Engine {
     Matrix head_, mtp_linear_;
     Block mtp_;
     Mistral5MtpDrafter drafter_;
-    static constexpr uint32_t kDraftTopK = 16, kMaxWindow = 6, kGateRounds = 16;
+    static constexpr uint32_t kDraftTopK = 16, kMaxWindow = 32, kGateRounds = 16;
     SuffixDrafter suffix_;
-    void *residual_blas_{}, *draft_topk_{};
-    bool verifying_{}, gated_{}, automatic_{}, expand_up_{};
+    std::unique_ptr<LookupDrafter> owned_lookup_;
+    LookupDrafter* lookup_drafter_{&suffix_};
+    void* draft_topk_{};
+    bool verifying_{}, gated_{}, automatic_{}, expand_up_{}, suffix_enabled_{};
     uint32_t verify_layer_{}, timed_rounds_{};
     MtpSpecCost cost_;
     double emitted_{};
     std::vector<int32_t> recent_;
+    float *gdp_states_base_{}, *gdp_rings_base_{};
+    uint64_t gdp_state_stride_{}, gdp_ring_stride_{};
+    const float **gdp_conv_ptrs_{}, **gdp_alog_ptrs_{}, **gdp_dt_ptrs_{};
+    float *mtp_zero_f32_{};
     float *norm_e_{}, *norm_h_{}, *mtp_norm_{}, *concat_{}, *residual_{}, *draft_hidden_{};
     float *last_hidden_{}, *trunk_{}, *verify_qkv_{}, *verify_ab_{}, *shortcut_rows_{}, *shared_rows_{};
     float *readout_{}, *final_norm_{};
     uint16_t *h_{}, *emb_{}, *ws_w_{}, *ws_x_{};
-    uint64_t ws_elements_{};
+    uint64_t ws_elements_{}, ws_x_elements_{};
+    float* ws_x_sc_{};
     float *x_{}, *route_x_{}, *delta_{}, *hidden_{}, *q_{}, *k_{}, *v_{}, *out_{}, *conv_{}, *ab_{};
     float *iq_{}, *ik_{}, *norm_{}, *raw_{}, *scaled_{}, *scores_{}, *device_logits_{};
     uint8_t* fp8_{};
