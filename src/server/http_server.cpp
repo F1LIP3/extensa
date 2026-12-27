@@ -984,7 +984,7 @@ struct GenerationParams {
     std::vector<std::string> stop_sequences;
     std::unique_ptr<JsonGrammarRunner> grammar_runner;
     std::unique_ptr<ToolChoiceRunner> tool_choice_runner;  // Qwen4 XML only
-    // Tekken only. ServeEngine cannot take this constraint, so run_generation applies it.
+    // Tekken only. Applied by MistralForcedDecoder.
     std::unique_ptr<MistralToolChoicePrefix> mistral_tool_prefix;
     std::vector<std::string> mistral_tool_names;  // names mistral_tool_prefix accepts
     bool stop_after_first_tool{false};            // Tekken only: parallel calls are disabled
@@ -1030,8 +1030,9 @@ bool apply_tool_choice(const tokenizer::TiktokenTokenizer& tok, ToolChoiceSpec s
 }
 
 // Decodes the tokens MistralToolChoicePrefix constrains, one per call. Tokens with a single legal value are
-// emitted without computing logits. The rest are sampled by the engine; ServeEngine exposes no logits, so an
-// illegal sample is replaced by the only sensible control token or, inside a name, sampled again.
+// emitted without computing logits. The rest are sampled under the constraint when the engine supports it
+// (ServeEngine::sample_allowed_fn). Otherwise an illegal sample is replaced by the only sensible control token
+// or, inside a name, sampled again. Reasoning is always sampled freely: only ending it early needs a fix-up.
 class MistralForcedDecoder {
 public:
     MistralForcedDecoder(ServeEngine& engine, const tokenizer::TiktokenTokenizer& tok, const GenerationParams& params)
@@ -1050,13 +1051,23 @@ public:
         }
 
         const Phase phase = prefix.state().phase;
+        const bool masked = phase != Phase::Thinking && engine_.sample_allowed_fn != nullptr;
         if (phase == Phase::Thinking && engine_.decode_step_fn != nullptr) {
             if (!engine_.decode_step_fn(engine_.ctx, prev, params_.sampling, generated, out, err, nullptr, nullptr)) {
                 return false;
             }
         } else {
             if (prev >= 0 && !engine_.forward_token(prev, /*compute_logits=*/true, err)) return false;
-            if (!engine_.sample_next(params_.sampling, generated, out, err)) return false;
+            if (masked) {
+                const TokenAllowFn allow{[](const void* p, int32_t id) {
+                                             const auto& c = *static_cast<const MistralToolChoicePrefix*>(p);
+                                             return c.is_token_allowed(c.state(), id);
+                                         },
+                                         &prefix};
+                if (!engine_.sample_allowed_fn(engine_.ctx, params_.sampling, generated, allow, out, err)) return false;
+            } else if (!engine_.sample_next(params_.sampling, generated, out, err)) {
+                return false;
+            }
         }
         if (prefix.is_token_allowed(prefix.state(), out)) return true;
         if (phase == Phase::Thinking) {
@@ -1072,7 +1083,7 @@ public:
         retry.temperature = std::max(1.0f, retry.temperature);
         retry.top_p = 1.0f;
         retry.top_k = 0;
-        for (uint32_t i = 0; i < kNameRetries; ++i) {
+        for (uint32_t i = 0; !masked && i < kNameRetries; ++i) {
             retry.seed += 0x9E3779B97F4A7C15ull;
             if (!engine_.sample_next(retry, generated, out, err)) return false;
             if (prefix.is_token_allowed(prefix.state(), out)) return true;

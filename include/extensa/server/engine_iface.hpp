@@ -4,9 +4,13 @@
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/core/sampling.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <optional>
+#include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace extensa::server {
@@ -48,6 +52,54 @@ enum class CompactPrefixStatus : uint8_t {
     Preempted,      // Preempted by incoming request / stop signal
     Error,          // Engine / CUDA error
 };
+
+// Token filter for one sampling step: a function pointer plus context, like CancelCheck. Empty allows everything.
+struct TokenAllowFn {
+    bool (*fn)(const void*, int32_t){nullptr};
+    const void* ctx{nullptr};
+    bool operator()(int32_t id) const { return fn == nullptr || fn(ctx, id); }
+};
+
+// Samples from the allowed tokens only: repetition penalty, temperature, top-k and top-p all see the masked
+// distribution. Returns -1 when no allowed token has a finite logit. Meant for the few constrained steps of a
+// reply, where the allowed set is small.
+inline int32_t sample_allowed_logits(const std::vector<float>& logits,
+                                     const SamplingParams& params,
+                                     const std::vector<int32_t>& recent_tokens,
+                                     TokenAllowFn allow) {
+    std::vector<std::pair<float, int32_t>> cand;
+    for (size_t i = 0; i < logits.size(); ++i) {
+        const auto id = static_cast<int32_t>(i);
+        if (std::isfinite(logits[i]) && allow(id)) cand.emplace_back(logits[i], id);
+    }
+    if (cand.empty()) return -1;
+    if (params.repetition_penalty > 0.0f && params.repetition_penalty != 1.0f) {
+        for (auto& [v, id] : cand) {
+            // Once per occurrence, as the engines' own samplers do.
+            const auto n = std::count(recent_tokens.begin(), recent_tokens.end(), id);
+            const float factor = std::pow(params.repetition_penalty, static_cast<float>(n));
+            v = v < 0.0f ? v * factor : v / factor;
+        }
+    }
+    std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    if (params.temperature <= 0.0f) return cand.front().second;
+
+    if (params.top_k > 0) cand.resize(std::min(cand.size(), static_cast<size_t>(params.top_k)));
+    const double peak = cand.front().first;
+    double total = 0.0;
+    std::vector<double> mass;  // cumulative
+    mass.reserve(cand.size());
+    for (const auto& c : cand) mass.push_back(total += std::exp((c.first - peak) / params.temperature));
+    size_t keep = 0;
+    while (keep + 1 < cand.size() && mass[keep] < params.top_p * total) ++keep;
+    std::mt19937_64 rng(params.seed + recent_tokens.size());
+    const double draw = std::generate_canonical<double, 53>(rng) * mass[keep];
+    size_t pick = 0;
+    while (pick < keep && mass[pick] <= draw) ++pick;
+    return cand[pick].second;
+}
 
 // Lightweight request-boundary engine facade (plain function pointers, zero virtual tables,
 // zero dispatch inside any model's forward/layer/token kernels).
@@ -97,6 +149,15 @@ struct ServeEngine {
                            std::string&,
                            const JsonGrammarRunner*,
                            ToolChoiceRunner*){nullptr};
+    // Optional: samples the current logits (after a prefill or forward_token(.., true)) under a token constraint.
+    // Sets out to -1 when no token is allowed; returns false only on an engine error. When null, callers must
+    // redraw through sample_next().
+    bool (*sample_allowed_fn)(void*,
+                              const SamplingParams&,
+                              const std::vector<int32_t>&,
+                              TokenAllowFn,
+                              int32_t&,
+                              std::string&){nullptr};
     bool (*speculative_step_fn)(void*,
                                 int32_t,
                                 uint32_t,
@@ -276,6 +337,21 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
                            ToolChoiceRunner* tc) {
         return static_cast<EngineT*>(p)->sample_next(sp, recent, out_tok, err, gram, tc);
     };
+    if constexpr (requires(EngineT& e, std::vector<float>& row, std::string& err) {
+        e.copy_logits_to_host(row, err);
+    }) {
+        se.sample_allowed_fn = [](void* p,
+                                  const SamplingParams& sp,
+                                  const std::vector<int32_t>& recent,
+                                  TokenAllowFn allow,
+                                  int32_t& out_tok,
+                                  std::string& err) {
+            std::vector<float> logits;
+            if (!static_cast<EngineT*>(p)->copy_logits_to_host(logits, err)) return false;
+            out_tok = sample_allowed_logits(logits, sp, recent, allow);
+            return true;
+        };
+    }
     se.speculative_step_fn = [](void* p,
                                 int32_t anchor,
                                 uint32_t max_new,

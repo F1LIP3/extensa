@@ -589,6 +589,80 @@ void test_tool_choice_runner() {
 }
 
 
+void test_token_constraint_hook() {
+    using namespace extensa::server;
+    const std::vector<float> logits = {9.0f, 1.0f, 3.0f, std::numeric_limits<float>::quiet_NaN(), 3.0f, 2.0f};
+    const auto even = +[](const void* first, int32_t id) { return id >= *static_cast<const int32_t*>(first) && id % 2 == 0; };
+    const auto odd = +[](const void*, int32_t id) { return id % 2 == 1; };
+    const auto nothing = +[](const void*, int32_t) { return false; };
+    const int32_t two = 2;
+    const TokenAllowFn from_two{even, &two};
+    extensa::SamplingParams greedy;
+    EXTENSA_ASSERT(sample_allowed_logits(logits, greedy, {}, {}) == 0);
+    EXTENSA_ASSERT(sample_allowed_logits(logits, greedy, {}, from_two) == 2);  // ties go to the lowest ID
+    EXTENSA_ASSERT(sample_allowed_logits(logits, greedy, {}, {odd, nullptr}) == 5);  // NaN is never a candidate
+    EXTENSA_ASSERT(sample_allowed_logits(logits, greedy, {}, {nothing, nullptr}) == -1);
+    EXTENSA_ASSERT(sample_allowed_logits({}, greedy, {}, {}) == -1);
+    greedy.repetition_penalty = 2.0f;
+    EXTENSA_ASSERT(sample_allowed_logits(logits, greedy, {2}, from_two) == 4);
+
+    extensa::SamplingParams sp;
+    sp.temperature = 1.0f;
+    sp.top_p = 1.0f;
+    sp.top_k = 0;
+    int counts[6]{};
+    for (sp.seed = 0; sp.seed < 2000; ++sp.seed) ++counts[sample_allowed_logits(logits, sp, {}, {odd, nullptr})];
+    // softmax(1, 2) = (0.27, 0.73)
+    EXTENSA_ASSERT(counts[1] + counts[5] == 2000 && counts[1] > 440 && counts[1] < 640);
+    sp.top_k = 1;
+    for (sp.seed = 0; sp.seed < 50; ++sp.seed) EXTENSA_ASSERT(sample_allowed_logits(logits, sp, {}, {odd, nullptr}) == 5);
+    sp.top_k = 0;
+    sp.top_p = 0.5f;
+    for (sp.seed = 0; sp.seed < 50; ++sp.seed) EXTENSA_ASSERT(sample_allowed_logits(logits, sp, {}, {odd, nullptr}) == 5);
+
+    // The binder offers the hook only for engines that expose their logits.
+    struct NoLogits {
+        struct Stats {
+            uint64_t tokens_processed{}, expert_cache_hits{}, expert_cache_misses{}, decode_expert_hits{},
+                decode_expert_misses{}, spec_rounds{}, spec_drafted{}, spec_accepted{}, spec_branch_b_wins{},
+                grammar_forced_tokens{};
+        } st;
+        uint32_t max_ctx() const { return 16; }
+        int32_t current_pos() const { return 0; }
+        uint32_t active_expert_slots() const { return 0; }
+        bool has_drafter() const { return false; }
+        bool reset(std::string&) { return true; }
+        const Stats& stats() const { return st; }
+        extensa::RadixCacheStats radix_cache_stats() const { return {}; }
+        bool prefill_cached(const std::vector<int32_t>&, uint32_t&, std::string&, uint32_t, const std::vector<uint32_t>&,
+                            extensa::CancelCheck, bool*) { return true; }
+        bool forward_token(int32_t, bool, std::string&) { return true; }
+        bool sample_next(const extensa::SamplingParams&, const std::vector<int32_t>&, int32_t&, std::string&,
+                         const JsonGrammarRunner*, ToolChoiceRunner*) { return true; }
+        bool speculative_step(int32_t, uint32_t, const extensa::SamplingParams&, const std::vector<int32_t>&,
+                              std::vector<int32_t>&, std::string&, JsonGrammarRunner*, ToolChoiceRunner*) { return true; }
+    };
+    struct WithLogits : NoLogits {
+        std::vector<float> row;
+        bool copy_logits_to_host(std::vector<float>& out, std::string& err) {
+            out = row;
+            if (row.empty()) err = "no logits";
+            return !row.empty();
+        }
+    };
+    NoLogits plain;
+    EXTENSA_ASSERT(bind_serve_engine(&plain).sample_allowed_fn == nullptr);
+    WithLogits full;
+    const ServeEngine se = bind_serve_engine(&full);
+    EXTENSA_ASSERT(se.sample_allowed_fn != nullptr);
+    int32_t out = 7;
+    std::string err;
+    EXTENSA_ASSERT(!se.sample_allowed_fn(se.ctx, {}, {}, from_two, out, err) && err == "no logits");
+    full.row = logits;
+    EXTENSA_ASSERT(se.sample_allowed_fn(se.ctx, {}, {}, from_two, out, err) && out == 2);
+    std::printf("[PASS] token_constraint_hook (masked sampling, optional engine binding)\n");
+}
+
 // Mistral 5 (Tekken v15) over the real HTTP server, with a scripted engine and a synthetic byte-level vocabulary.
 namespace {
 
@@ -655,6 +729,8 @@ struct ScriptedEngine {
     uint32_t sys_hint{0};
     std::vector<std::pair<int32_t, bool>> forwarded;  // token, compute_logits
     std::vector<bool> grammar_active;                 // per sample
+    std::vector<std::vector<int32_t>> rankings;       // per masked sample: token IDs, most likely first
+    size_t masked_samples{0};
     ServeEngineStats stats{};
 };
 
@@ -1034,6 +1110,39 @@ void test_mistral_http_server() {
                "|call:get_time|args:{\"b\":1,\"a\":2}|tool_use");
     MISTRAL_EQ(render(anthropic(hi + "," + a_two + R"(,"tool_choice":{"type":"any"})", ids_of({kCalls, "get", kArgs, "{}"}))),
                "|call:get|args:{}|tool_use");
+
+    // With the constraint hook each constrained token takes one draw from the allowed set and is never redrawn.
+    const int32_t t_get = tok.encode("get").at(0), t_time = tok.encode("_t").at(0), t_x = tok.encode("x").at(0);
+    eng.sample_allowed_fn = [](void* p, const extensa::SamplingParams&, const std::vector<int32_t>&, TokenAllowFn allow,
+                               int32_t& out, std::string&) -> bool {
+        auto* s = static_cast<ScriptedEngine*>(p);
+        out = -1;
+        if (s->masked_samples >= s->rankings.size()) return true;
+        for (const int32_t id : s->rankings[s->masked_samples++]) {
+            if (allow(id)) {
+                out = id;
+                break;
+            }
+        }
+        return true;
+    };
+    const auto masked = [&](const std::string& fields, std::vector<std::vector<int32_t>> rankings,
+                            const std::vector<int32_t>& script) {
+        st = ScriptedEngine{};
+        st.rankings = std::move(rankings);
+        st.script = script;
+        return render(roundtrip(port, "/v1/chat/completions", "{" + hi + "," + fields + "}"));
+    };
+    MISTRAL_EQ(masked(required, {{t_x, kEos, kCalls, kThink}, {t_x, kArgs, t_get}, {kEos, t_time, kArgs}}, ids_of({"{}"})),
+               "|call:get_time|args:{}|tool_calls");
+    EXTENSA_ASSERT(st.masked_samples == 3 && st.samples == 3);  // "{", "}" and </s> are the only free draws
+    MISTRAL_EQ(masked(required, {{kCalls}, {t_get}, {t_x, kArgs, t_time}}, ids_of({"{}"})), "|call:get|args:{}|tool_calls");
+    // Reasoning is sampled freely and the constraint resumes after [/THINK].
+    MISTRAL_EQ(masked(named, {{t_x, kThink, kCalls}}, ids_of({"p", kThinkEnd, "{}"})), "|think:p|call:get|args:{}|tool_calls");
+    // No allowed token has a usable logit: still a legal call, without redraws.
+    MISTRAL_EQ(masked(required, {}, ids_of({"{}"})), "|call:get|args:{}|tool_calls");
+    EXTENSA_ASSERT(st.samples == 3);
+    eng.sample_allowed_fn = nullptr;
 
     // --- response_format: the grammar waits for [/THINK], or starts at once when the model does not reason ---
     const std::string json_mode = hi + R"(,"response_format":{"type":"json_object"})";
@@ -1523,6 +1632,7 @@ void test_http_transport_helpers() {
     }
 
     std::printf("[PASS] http_transport_helpers (chunked, auth Bearer+x-api-key, 100-continue, 413, disconnect, stop_filter)\n");
+    test_token_constraint_hook();
     test_mistral_http_server();
 }
 
