@@ -162,6 +162,8 @@ class Mistral5Engine {
     std::vector<uint8_t*> spare_vram_;
     std::vector<uint32_t> spare_host_, victims_, lru_next_, lru_prev_;
     std::vector<Swap> swaps_;
+    // Decode attention is split along the KV rows once there are enough of them to share out.
+    static constexpr uint32_t kDsaSplits = 16, kDsaSplitMinPos = 256;
     uint8_t *io_base_{}, *stage_{};
     Matrix head_, mtp_linear_;
     Block mtp_;
@@ -185,6 +187,6 @@ class Mistral5Engine {
     const uint8_t **slot_table_{}, **unique_{};
     uint32_t *off_{}, *count_{}, *pair_tok_{}, *num_unique_{};
     float* pair_w_{};
-    void *wy_{}, *routing_{}, *experts_{}, *screen_{};
+    void *wy_{}, *routing_{}, *experts_{}, *screen_{}, *split_{};
 };
 } // namespace extensa::models::mistral5

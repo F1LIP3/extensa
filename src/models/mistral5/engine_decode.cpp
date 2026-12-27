@@ -107,8 +107,10 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
         selection = selected_;
     }
     if (n == 1 || verifying_) {
+        // Verify windows use the same split as single tokens, so both reduce in the same order.
+        const uint32_t splits = pos >= kDsaSplitMinPos ? kDsaSplits : 1;
         if (!dsa_mqa_decode(q_, false, b.kv, selection, out_, false, pos, n, d.n_heads, topk, kDsaDefaultSoftmaxScale,
-                            nullptr, 1, s, err))
+                            split_, splits, s, err))
             return false;
     } else if (!dsa_mqa_prefill(q_, false, b.kv, selection, out_, false, pos, n, d.n_heads, topk,
                                 kDsaDefaultSoftmaxScale, nullptr, s, err))

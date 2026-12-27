@@ -93,6 +93,8 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     reserve(fp8_, b * heads * 128);
     reserve(scores_, b * max_ctx());
     reserve(selected_, b * (plan_.mtp_enabled ? std::max(d.topk, cfg_.mtp.topk) : d.topk));
+    scratch(split_, dsa_decode_splitk_workspace_bytes(plan_.mtp_enabled ? drafter_.max_depth() + 1 : 1, d.n_heads,
+                                                      kDsaSplits));
     reserve(device_logits_, uint64_t(cfg_.vocab_size) * (plan_.mtp_enabled ? drafter_.max_depth() + 1 : 1));
     reserve(router_, b * e);
     reserve(routes_, pairs);
