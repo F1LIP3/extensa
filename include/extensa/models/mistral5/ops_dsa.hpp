@@ -10,10 +10,18 @@ namespace extensa::models::mistral5::kernels {
 inline constexpr uint32_t kDsaHeadDim = 256u;
 inline constexpr uint32_t kDsaIdxHeadDim = 128u;
 inline constexpr uint32_t kDsaDefaultTopK = 2048u;
+inline constexpr uint32_t kDsaScoreRowsDefault = 256u;
+inline constexpr uint32_t kDsaScoreRowsLongCtx = 64u;
+inline constexpr uint64_t kDsaScoreRowsLongCtxThreshold = 32768ull;
 inline constexpr float kDsaIdxNormEps = 1e-6f;
 inline constexpr float kDsaIdxAmaxFloor = 1e-10f;
 inline constexpr float kDsaKvAmaxFloor = 0.0f;
 inline constexpr float kDsaDefaultSoftmaxScale = 0.0625f;  // 1 / sqrt(256)
+
+// Recommended indexer score batch rows to keep scores_ L2-resident (<= 32 MiB at 128K).
+inline constexpr uint32_t dsa_recommended_score_rows(uint64_t max_ctx) {
+    return (max_ctx > kDsaScoreRowsLongCtxThreshold) ? kDsaScoreRowsLongCtx : kDsaScoreRowsDefault;
+}
 
 // Exact 132-byte Indexer K row: [K_e4m3(128) | f32_pow2_scale].
 struct alignas(4) DsaIdxKRow {
@@ -155,6 +163,7 @@ bool dsa_indexer_topk_select(const float* scores_f32_dev,
                              std::string& err);
 
 // Same selection for one row of seq_len scores, spread over many CTAs. Worth it for long contexts.
+// Uses 2-launch bit-exact GVR Top-K when EXTENSA_M5_DSA_TC_PREFILL is enabled (default=1 on sm_120a).
 uint64_t dsa_select_tiled_workspace_bytes(uint64_t max_seq);
 bool dsa_indexer_topk_select_tiled(const float* scores_f32_dev,
                                    int32_t* out_indices_dev,
@@ -163,6 +172,28 @@ bool dsa_indexer_topk_select_tiled(const float* scores_f32_dev,
                                    void* ws_dev,
                                    void* stream,
                                    std::string& err);
+
+// Explicit 2-launch bit-exact GVR Top-K workspace size for up to `max_rows` concurrent rows.
+uint64_t dsa_gvr_workspace_bytes(uint32_t max_rows);
+
+// Optional init-time pre-allocator for the 64-row per-device GVR scratch buffer (~1.0 MiB).
+// Call ONCE during engine init (before any concurrent routing/MoE kernels run) if callers rely on
+// dsa_indexer_topk_select / dsa_indexer_topk_gvr with ws_dev == nullptr. Hot paths NEVER call cudaMalloc.
+bool dsa_gvr_init_scratch(std::string& err);
+
+// Explicit 2-launch bit-exact GVR Top-K causal selector + logical-position ascending sort.
+// Pass a pre-allocated ws_dev (>= dsa_gvr_workspace_bytes(min(batch, 64))) from the engine workspace
+// arena, or pass nullptr after calling dsa_gvr_init_scratch() at init. If ws_dev == nullptr and no
+// init-time scratch was pre-allocated, cleanly falls back to single-CTA radix with zero cudaMalloc.
+bool dsa_indexer_topk_gvr(const float* scores_f32_dev,
+                          uint64_t scores_stride,
+                          int32_t* out_indices_dev,
+                          uint64_t base_pos,
+                          uint32_t batch,
+                          uint32_t topk,
+                          void* ws_dev,
+                          void* stream,
+                          std::string& err);
 
 // Append main DSA K, V [batch, 256] (BF16 or FP32) at positions [base_pos .. base_pos + batch - 1]
 // into either 528 B/tok fp8_ds_mla (amax_floor = 0.0) or 1024 B/tok BF16 KV cache.
@@ -182,6 +213,14 @@ bool dsa_kv_dequant_fp8_to_bf16(DsaKvView fp8_kv,
                                 uint64_t num_rows,
                                 void* stream,
                                 std::string& err);
+
+// Incremental dequantize of [start_row .. start_row + num_rows - 1] rows of 528 B FP8 KV into bf16_ws_dev.
+bool dsa_kv_dequant_fp8_to_bf16_range(DsaKvView fp8_kv,
+                                      DsaBf16KvRow* bf16_ws_dev,
+                                      uint64_t start_row,
+                                      uint64_t num_rows,
+                                      void* stream,
+                                      std::string& err);
 
 // Required split-K workspace bytes for dsa_mqa_decode with given (batch, h_q, num_splits).
 inline constexpr uint64_t dsa_decode_splitk_workspace_bytes(uint32_t batch,
@@ -249,9 +288,24 @@ bool dsa_mqa_prefill_bf16(const void* q_dev,
                           void* stream,
                           std::string& err);
 
-// Unified prefill dispatcher: uses BF16 gather crossover (dequant FP8 -> bf16_ws_dev once, then BF16 TC)
-// when kv.format == Fp8_528 && bf16_ws_dev != nullptr && (uint64_t)batch * 256 > (base_pos + batch),
-// otherwise runs direct-FP8 sparse gather (or native BF16 TC if kv.format == Bf16_1024).
+// Sparse/Dense MQA Prefill — Direct FP8-KV Tensor-Core path (sm_80+: reads 528 B/tok FP8 KV directly
+// via cp.async.cg + lossless FP8->FP16 unpack + ldmatrix.trans FP16-TC MMA, avoiding BF16 workspace spill).
+bool dsa_mqa_prefill_fp8_tc(const void* q_dev,
+                            bool q_is_bf16,
+                            DsaKvView fp8_kv,
+                            const int32_t* selected_indices_dev,
+                            void* out_dev,
+                            bool out_is_bf16,
+                            uint64_t base_pos,
+                            uint32_t batch,
+                            uint32_t h_q,
+                            uint32_t topk,
+                            float softmax_scale,
+                            void* stream,
+                            std::string& err);
+
+// Unified prefill dispatcher: uses direct FP8-KV Tensor-Core path when EXTENSA_M5_DSA_TC_PREFILL is enabled
+// (default=1 on sm_120a), else falls back to BF16 gather crossover or direct-FP8 sparse gather.
 bool dsa_mqa_prefill(const void* q_dev,
                      bool q_is_bf16,
                      DsaKvView kv,
