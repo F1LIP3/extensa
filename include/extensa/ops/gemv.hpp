@@ -122,6 +122,32 @@ bool gemv_q6_splitk4_batch(const Q6Matrix& w,
                            void* stream,
                            std::string& err);
 
+// Track E5.2 (large Blackwell B=2..8): fuses per-head GDN RMSNorm * sigmoid(z) directly into the
+// 512-CTA SplitK=4 Q6_32 gdn_out GEMV, eliminating 30 gdn_out_norm_gate_f16 launches + 3.9 MB DRAM.
+bool gemv_q6_splitk4_gdn_norm_gate_batch(const Q6Matrix& w,
+                                         const float* attn_dev,
+                                         const float* z_dev,
+                                         const float* gamma_dev,
+                                         float* partial_out_dev,
+                                         uint32_t batch,
+                                         float eps,
+                                         void* stream,
+                                         std::string& err);
+
+// Track E5 (EXTENSA_BW120_E5_T8): zero-KLD sm_120a T=8 non-MoE verify upgrades.
+// Default ON on large Blackwell (>= 128 SMs, non-sm_61), strictly OFF on 8 GB RTX 5060 / sm_86 / sm_89.
+// Scoped to a single engine call. Hybrid engines may share the same CUDA device.
+class E5VerifyScope {
+    bool previous_;
+public:
+    explicit E5VerifyScope(bool all_vram_verify, int test_override = -1);
+    ~E5VerifyScope();
+    E5VerifyScope(const E5VerifyScope&) = delete;
+    E5VerifyScope& operator=(const E5VerifyScope&) = delete;
+};
+bool bw120_e5_t8_dispatch_active(bool large_blackwell, int cc, bool all_vram_verify, int env_val, int override_val);
+bool bw120_e5_t8_enabled();
+
 // Zero-loop 16-rows/CTA fused Q6_32 lm_head + exact argmax (1 <= batch <= 8, 16x less DRAM traffic than FP32 logits!).
 // `scratch_dev` needs >= ceil(rows / 16) * batch * 8 bytes (~970 KB for 248K vocab, batch=8).
 bool gemv_q6_lmhead_argmax_batch(const Q6Matrix& w,
@@ -147,6 +173,7 @@ constexpr uint64_t lmhead_topk_scratch_bytes_for_tier(bool large_blackwell,
            sizeof(uint64_t) * lmhead_topk_ctas_for_tier(large_blackwell, batch, top_k) * batch * top_k;
 }
 uint64_t gemv_q6_lmhead_topk_scratch_bytes(uint32_t cols, uint32_t batch, uint32_t top_k);
+uint64_t gemv_q6_lmhead_screened_topk_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t batch, uint32_t top_k);
 bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
                                const float* x_dev,
                                uint32_t batch,
@@ -155,7 +182,9 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
                                int32_t* out_ids_dev,
                                float* out_vals_dev,
                                void* stream,
-                               std::string& err);
+                               std::string& err,
+                               void* screen_scratch_dev = nullptr,
+                               uint64_t screen_scratch_bytes = 0ull);
 
 // Zero-extra-VRAM split-plane Q6_32 bit-plane layout for Phase 9A bit-exact screened lm_head:
 // Repacks Q6Matrix.blocks IN-PLACE from Q6Block1024Pod (800 B/blk) into two contiguous planes (same 800 B/blk!):
