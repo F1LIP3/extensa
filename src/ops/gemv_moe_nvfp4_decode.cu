@@ -1471,8 +1471,10 @@ nvfp4_grouped_down_stream8_bw_kernel(const uint8_t* const* __restrict__ unique_s
         stream8_load_x_frag<PdlV2>(f, x_g, c);
     };
 
-    // Preload settled router/plan metadata + first DownPar=4 experts W2 weights BEFORE pdl_wait().
-    // Safe whenever max_unique > 0 because gate_up_bw waited on router/plan before triggering us.
+    // Preload settled router/plan metadata + meta scalars BEFORE pdl_wait() via GPU-scope settled loads
+    // (ld.relaxed.gpu.global), safe even if a hybrid 5090 caller promoted/rewrote expert slots before gate_up_bw.
+    // First-group W2 .nc loads are deferred until after pdl_wait() in this unfused kernel so hybrid slot rewrites
+    // can never observe stale SM L1 lines (the strictly all_vram fused kernel keeps pre-wait W2 prefetch).
     const bool can_preload = (max_unique > 0u);
     uint32_t U = 0u;
     Stream8Frag nxt;
@@ -1486,13 +1488,10 @@ nvfp4_grouped_down_stream8_bw_kernel(const uint8_t* const* __restrict__ unique_s
             s_off[tid] = stream8_ld_settled_u32(unique_off + tid);
             s_cnt[tid] = stream8_ld_settled_u32(unique_cnt + tid);
             const auto* meta = reinterpret_cast<const ExpertMetaSc6Pod*>(sl + meta_off);
-            s_sc2[tid] = meta->down_weight_scale2;
-            if constexpr (Sc6) s_dbase[tid] = static_cast<uint8_t>((meta->sc6_bases >> 16) & 0xFFu);
+            s_sc2[tid] = stream8_ld_settled_f32(&meta->down_weight_scale2);
+            if constexpr (Sc6) s_dbase[tid] = static_cast<uint8_t>((stream8_ld_settled_u32(&meta->sc6_bases) >> 16) & 0xFFu);
         }
         __syncthreads();
-        if (p < U) {
-            load_dn_w(p, nxt, nxt_cnt, nxt_off, nxt_dbase);
-        }
         const uint32_t u_t = tid >> 3;
         const uint32_t ci_t = tid & 7u;
         if (u_t < U && ci_t < s_cnt[u_t]) {
@@ -1509,6 +1508,7 @@ nvfp4_grouped_down_stream8_bw_kernel(const uint8_t* const* __restrict__ unique_s
     }
 
     if (p < U) {
+        load_dn_w(p, nxt, nxt_cnt, nxt_off, nxt_dbase);
         load_dn_x(nxt, nxt_cnt, nxt_off);
     }
     __syncthreads();
@@ -1691,8 +1691,8 @@ nvfp4_grouped_down_stream8_fused_bw_kernel(const uint8_t* const* __restrict__ un
             s_off[tid] = stream8_ld_settled_u32(unique_off + tid);
             s_cnt[tid] = stream8_ld_settled_u32(unique_cnt + tid);
             const auto* meta = reinterpret_cast<const ExpertMetaSc6Pod*>(sl + meta_off);
-            s_sc2[tid] = meta->down_weight_scale2;
-            if constexpr (Sc6) s_dbase[tid] = static_cast<uint8_t>((meta->sc6_bases >> 16) & 0xFFu);
+            s_sc2[tid] = stream8_ld_settled_f32(&meta->down_weight_scale2);
+            if constexpr (Sc6) s_dbase[tid] = static_cast<uint8_t>((stream8_ld_settled_u32(&meta->sc6_bases) >> 16) & 0xFFu);
         } else if (tid >= 96u && tid < 96u + batch * kHc) {
             const uint32_t sc_idx = tid - 96u;
             const float raw_inj = stream8_ld_settled_f32(inject + sc_idx);
@@ -3920,11 +3920,9 @@ int moe_l2_hints_env_raw() {
 }
 
 bool moe_t8_pipe_l2_hints_enabled() {
-    if (!l2::compiled_support()) return false;
-    const int ov = g_moe_l2_hints_override.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    const int env_raw = moe_l2_hints_env_raw();
-    return (env_raw >= 0) ? (env_raw != 0) : true;
+    return moe_t8_pipe_l2_hints_active(l2::compiled_support(),
+                                       moe_l2_hints_env_raw(),
+                                       g_moe_l2_hints_override.load(std::memory_order_relaxed));
 }
 }  // namespace
 
@@ -3938,13 +3936,11 @@ int get_moe_t8_pipe_override() {
 
 bool moe_t8_pipe_enabled() {
     const int ov = g_moe_t8_pipe_override.load(std::memory_order_relaxed);
-    if (ov >= 0) return !detail::sm61_device() && (ov != 0);
-    if (detail::sm61_device() || !large_blackwell_decode()) return false;
     static const int env_val = [] {
         const char* env = std::getenv("EXTENSA_MOE_T8_PIPE");
         return (env && env[0] != '\0') ? std::atoi(env) : -1;
     }();
-    return env_val != 0;
+    return moe_t8_pipe_dispatch_active(large_blackwell_decode(), detail::sm61_device(), env_val, ov);
 }
 
 bool moe_l2_hints_enabled() {
