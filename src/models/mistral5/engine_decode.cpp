@@ -100,7 +100,7 @@ bool Mistral5Engine::mix_gdp(const Block& b, uint32_t n, std::string& err) {
     gpu::Q8_1Vec xq{};
     const gpu::Q8_1Vec* xq_ptr = nullptr;
     if (!bulk_n_ && x_q8_buf_ && gpu::q6_dp4a_enabled() && (n == 1u || (verifying_ && n <= 8u))) {
-        xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, cfg_.dim, true);
+        xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, cfg_.dim, false);
         xq_ptr = &xq;
     }
     if (!linear(b.qkv_gate, x_, qkv, n, err, nullptr, xq_ptr) || !linear(b.decay_beta, x_, decay, n, err))
@@ -127,7 +127,7 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
     gpu::Q8_1Vec xq{};
     const gpu::Q8_1Vec* xq_ptr = nullptr;
     if (&b != &mtp_ && !bulk_n_ && x_q8_buf_ && gpu::q6_dp4a_enabled() && (n == 1u || (verifying_ && n <= 8u))) {
-        xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, cfg_.dim, true);
+        xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, cfg_.dim, false);
         xq_ptr = &xq;
     }
     if (!linear(b.wk, x_, k_, n, err, nullptr, xq_ptr) || !linear(b.wv, x_, v_, n, err, nullptr, xq_ptr) ||
@@ -172,11 +172,18 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
         selection = selected_;
     }
     if (n == 1 || verifying_) {
-        // Verify windows use the same split as single tokens, so both reduce in the same order.
-        const uint32_t splits = pos >= kDsaSplitMinPos ? kDsaSplits : 1;
-        if (!dsa_mqa_decode(q_, false, b.kv, selection, out_, false, pos, n, d.n_heads, topk, kDsaDefaultSoftmaxScale,
-                            split_, splits, s, err))
+        // A window crossing the split threshold needs both single-token reduction orders.
+        const uint32_t prefix = pos < kDsaSplitMinPos ? std::min(n, kDsaSplitMinPos - pos) : 0u;
+        if (prefix && !dsa_mqa_decode(q_, false, b.kv, selection, out_, false, pos, prefix, d.n_heads, topk,
+                                      kDsaDefaultSoftmaxScale, split_, 1, s, err))
             return false;
+        if (prefix < n) {
+            const size_t offset = size_t(prefix) * d.n_heads * kDsaHeadDim;
+            const auto* indices = selection ? selection + size_t(prefix) * topk : nullptr;
+            if (!dsa_mqa_decode(q_ + offset, false, b.kv, indices, out_ + offset, false, pos + prefix, n - prefix,
+                                d.n_heads, topk, kDsaDefaultSoftmaxScale, split_, kDsaSplits, s, err))
+                return false;
+        }
     } else if (!dsa_mqa_prefill(q_, false, b.kv, selection, out_, false, pos, n, d.n_heads, topk,
                                 kDsaDefaultSoftmaxScale, bulk_n_ ? kv_ws_ : nullptr, s, err))
         return false;
@@ -186,12 +193,16 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
 bool Mistral5Engine::route(const Block& b, const float* x, uint32_t layer, uint32_t n, std::string& err) {
     if (gpu_route_ && (n == 1 || verifying_))
         return queue_experts(b, x, layer, n, err);
+    // Row-wise host verification copies only FP32 shortcut rows. MTP uses its own RMSNorm.
+    gpu::Q8_1Vec rq{};
+    if (n == 1 && !verifying_ && &b != &mtp_ && x == route_x_ && route_x_q8_buf_ && gpu::q6_dp4a_enabled())
+        rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, 1, cfg_.dim, false);
     auto& m = cfg_.moe;
     auto space =
         m.router_bias_space == RouterBiasSpace::Score ? ops::RouterBiasSpace::Score : ops::RouterBiasSpace::Logit;
     if (!ops::router_gemv_topk_m5(b.gate, b.bias, x, router_, routes_, route_w_, n, m.num_experts, m.top_k, cfg_.dim,
                                   space, m.routed_scale, stream_, err) ||
-        !linear(b.down, x, latent_, n, err) ||
+        !linear(b.down, x, latent_, n, err, stream_, &rq) ||
         !cuda_copy_d2h_async(ids_.data(), routes_, 4 * n * m.top_k, stream_, err))
         return false;
     if (n == 1 &&
@@ -334,7 +345,7 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
     // next to GPU-resident hits, so GPU-resolved routing - which stalls the GPU on PCIe weight
     // DMA - is retired. From the next route() call on, single tokens take the host-routed path
     // (and verify windows go row by row) exactly like plain hybrid mode, while the pinned host
-    // store and the VRAM expert cache keep serving hits. This call mirrors route()'s host branch.
+    // store and the VRAM expert cache keep serving hits. Re-enter route() with GPU routing disabled.
     // Never fires mid-verify-window: windows route all rows at once (n > 1), and flipping
     // gpu_route_ between blocks would mismatch the route_x_/shortcut_rows_ prep buffers.
     if (dma_cpu_miss_ && n == 1 && !verifying_ && cpu_.num_threads()) {
@@ -351,25 +362,7 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
             return false;
         gpu_route_ = false;
         graph_ = verify_graph_ = false;
-        if (!ops::router_gemv_topk_m5(b.gate, b.bias, x, router_, routes_, route_w_, n, m.num_experts, k, cfg_.dim,
-                                      space, m.routed_scale, stream_, err) ||
-            !linear(b.down, x, latent_, n, err) ||
-            !cuda_copy_d2h_async(ids_.data(), routes_, 4 * n * k, stream_, err) ||
-            !cuda_copy_d2h_async(weights_.data(), route_w_, 4 * k, stream_, err) ||
-            !cuda_stream_sync(stream_, err))
-            return false;
-        const auto base = cfg_.expert_slot_id(layer, 0);
-        for (uint32_t j = 0; j < n * k; j++) {
-            if (uint32_t(ids_[j]) >= m.num_experts) {
-                err = "invalid router index";
-                return false;
-            }
-            if (slots_[base + ids_[j]])
-                ++stats_.expert_cache_hits;
-            else
-                ++stats_.expert_cache_misses;
-        }
-        return decode_experts(base, err);
+        return route(b, x, layer, n, err);
     }
     auto s = moe_aux_stream_;
     const bool resident_layer = layer < fully_resident_.size() && fully_resident_[layer] != 0u;
@@ -393,7 +386,7 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
     const gpu::Q8_1Vec* rq_ptr = nullptr;
     if (&b != &mtp_ && x == route_x_ && !bulk_n_ && route_x_q8_buf_ && gpu::q6_dp4a_enabled() &&
         (n == 1u || (verifying_ && n <= 8u)) && !(verifying_ && !gpu_route_)) {
-        rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, n, cfg_.dim, true);
+        rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, n, cfg_.dim, false);
         rq_ptr = &rq;
     }
     if (!cuda_event_record(ready_, stream_, err) || !cuda_stream_wait_event(s, ready_, err) ||
@@ -642,10 +635,9 @@ bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
             p.eps1 = cfg_.norm_eps;
             p.out1_f32 = x_;
             if (emit_q8) {
-                auto xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, d, true);
+                auto xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, d, false);
                 p.out1_q8 = xq.q;
                 p.out1_q8_sc = xq.sc;
-                p.out1_q8_sum = xq.sum;
             }
             if (next_moe) {
                 p.read2_logits = nb.shortcut;
@@ -653,10 +645,9 @@ bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
                 p.eps2 = cfg_.norm_eps;
                 p.out2_f32 = by_row ? shortcut_rows_ : route_x_;
                 if (emit_q8 && !by_row) {
-                    auto rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, n, d, true);
+                    auto rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, n, d, false);
                     p.out2_q8 = rq.q;
                     p.out2_q8_sc = rq.sc;
-                    p.out2_q8_sum = rq.sum;
                 }
             }
             p.dim = d;
@@ -687,10 +678,9 @@ bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
         p.eps1 = cfg_.norm_eps;
         p.out1_f32 = x_;
         if (emit_q8) {
-            auto xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, d, true);
+            auto xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, d, false);
             p.out1_q8 = xq.q;
             p.out1_q8_sc = xq.sc;
-            p.out1_q8_sum = xq.sum;
         }
         p.dim = d;
         p.batch = n;
@@ -815,10 +805,9 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
         p.eps1 = cfg_.norm_eps;
         p.out1_f32 = x_;
         if (emit_q8) {
-            auto xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, d, true);
+            auto xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, d, false);
             p.out1_q8 = xq.q;
             p.out1_q8_sc = xq.sc;
-            p.out1_q8_sum = xq.sum;
         }
         if (moe0) {
             p.read2_logits = b0.shortcut;
@@ -826,10 +815,9 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
             p.eps2 = cfg_.norm_eps;
             p.out2_f32 = by_row ? shortcut_rows_ : route_x_;
             if (emit_q8 && !by_row) {
-                auto rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, n, d, true);
+                auto rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, n, d, false);
                 p.out2_q8 = rq.q;
                 p.out2_q8_sc = rq.sc;
-                p.out2_q8_sum = rq.sum;
             }
         }
         p.dim = d;
@@ -851,17 +839,26 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
         if (!serve_routes(0, false, err))
             return false;
     }
+    // Catchup can overwrite scratch before the head runs. Only fuse a direct readout.
+    gpu::Q8_1Vec head_q8{};
+    const uint32_t head_rows = verifying_ ? n : 1u;
+    if (logits && (verifying_ || !mtp_active()) && head_rows <= 8 && x_q8_buf_ && head_.q6.blocks &&
+        gpu::q6_dp4a_enabled() && !gpu::q6_is_bitplane(head_.q6))
+        head_q8 = gpu::q8_1_vec_from_buf(x_q8_buf_, head_rows, d, false);
+    auto readout = [&](const uint16_t* h, float* dst, uint32_t rows) {
+        return wide_res_read_rmsnorm(h, readout_, final_norm_, nullptr, dst, d, rows, cfg_.norm_eps, stream_, err,
+                                     kDefaultWideResStreams, {}, head_q8.q, head_q8.sc);
+    };
     if (verifying_ || mtp_active()) {
-        if (!wide_res_read_rmsnorm(h_, readout_, final_norm_, nullptr, trunk_, d, n, cfg_.norm_eps, stream_, err))
+        if (!readout(h_, trunk_, n))
             return false;
         if (verifying_)
             return guard.finish(serve_routes(0, true, err) &&
-                                (!logits || linear(head_, trunk_, device_logits_, n, err)));
+                                (!logits || linear(head_, trunk_, device_logits_, n, err, stream_, &head_q8)));
         if (!catchup(tokens, err) || (logits && !linear(head_, last_hidden_, device_logits_, 1, err)))
             return false;
-    } else if (logits && (!wide_res_read_rmsnorm(h_ + 3ull * (n - 1) * d, readout_, final_norm_, nullptr, x_, d, 1,
-                                                 cfg_.norm_eps, stream_, err) ||
-                          !linear(head_, x_, device_logits_, 1, err)))
+    } else if (logits && (!readout(h_ + 3ull * (n - 1) * d, x_, 1) ||
+                          !linear(head_, x_, device_logits_, 1, err, stream_, &head_q8)))
         return false;
     if (!guard.finish(serve_routes(0, true, err)))
         return false;
@@ -1010,7 +1007,7 @@ bool Mistral5Engine::shared_ffn(const Block& b, uint32_t n, std::string& err) {
     gpu::Q8_1Vec xq{};
     const gpu::Q8_1Vec* xq_ptr = nullptr;
     if (&b != &mtp_ && !bulk_n_ && x_q8_buf_ && gpu::q6_dp4a_enabled() && (n == 1u || (verifying_ && n <= 8u))) {
-        xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, cfg_.dim, true);
+        xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, cfg_.dim, false);
         xq_ptr = &xq;
     }
     return linear(b.w1, x_, hidden_, n, err, nullptr, xq_ptr) &&

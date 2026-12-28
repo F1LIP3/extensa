@@ -37,12 +37,12 @@ uint64_t q2_lmhead_arena_bytes(uint32_t rows, uint32_t cols) {
            align256(uint64_t(rows) * (cols >> 5)) + align256(uint64_t(rows) * sizeof(float));
 }
 
-bool hybrid_keep_bf16_enabled(DenseQuantMode mode, uint64_t vram_total_bytes) {
+bool hybrid_keep_bf16_enabled(DenseQuantMode mode) {
     if (mode != DenseQuantMode::HybridQ6MxFp8)
         return false;
     if (const char* env = std::getenv("EXTENSA_M5_HYBRID_KEEP_BF16"); env && *env)
         return std::atoi(env) != 0;
-    return vram_total_bytes > kSmallVramBytes;
+    return false;
 }
 
 }  // namespace
@@ -203,7 +203,7 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     }
     if (!bulk_n_ && dim % 32 == 0) {
         const uint32_t q8_b = std::min<uint32_t>(window_rows(), 8u);
-        const uint64_t q8_bytes = gpu::q8_1_vec_total_bytes(q8_b, dim, true);
+        const uint64_t q8_bytes = gpu::q8_1_vec_total_bytes(q8_b, dim, false);
         scratch(x_q8_buf_, q8_bytes);
         scratch(route_x_q8_buf_, q8_bytes);
     } else {
@@ -345,7 +345,7 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         chunk_ = std::min({std::max(opts.chunk_tokens, window_rows()), max_ctx(), 256u});
         // Budget the exact BF16 router even in all-MXFP8 mode, and the FP32
         // versions of small weights consumed by the recurrent and residual kernels.
-        const bool keep_bf16 = hybrid_keep_bf16_enabled(p.dense_mode, dev.vram_total_bytes);
+        const bool keep_bf16 = hybrid_keep_bf16_enabled(p.dense_mode);
         p.dense_vram_bytes = p.mtp_dense_vram_bytes = 0;
         for (auto& t : dense_tensor_specs(c)) {
             if ((t.mtp && !p.mtp_enabled) || t.role == DenseRole::HostEmbedding)
@@ -563,10 +563,7 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
         }
         return true;
     };
-    uint64_t vram_free = 0, vram_total = 0;
-    if (!query_vram_usage(vram_free, vram_total, err))
-        return false;
-    const bool keep_bf16 = hybrid_keep_bf16_enabled(plan_.dense_mode, vram_total);
+    const bool keep_bf16 = hybrid_keep_bf16_enabled(plan_.dense_mode);
     auto matrix = [&](const DenseRef& src, Matrix& w) {
         const DenseQuantMode eff_mode = (keep_bf16 && is_hybrid_keep_native_tensor(src.weight->name))
                                             ? DenseQuantMode::CheckpointNative
