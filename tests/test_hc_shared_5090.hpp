@@ -638,6 +638,8 @@ inline void test_hc_shared_5090_gpu() {
 
         std::vector<float> ref_out_raw(kMaxB * kHidden);
         std::vector<float> ref_out_scaled(kMaxB * kHidden);
+        std::vector<float> ref_out_raw_f16(kMaxB * kHidden);
+        std::vector<float> ref_out_scaled_f16(kMaxB * kHidden);
         std::vector<float> ref_gs(kMaxB);
         for (uint32_t t = 0; t < kMaxB; ++t) {
             double gacc = 0.0;
@@ -648,38 +650,50 @@ inline void test_hc_shared_5090_gpu() {
             ref_gs[t] = static_cast<float>(gacc);
             const float sig_g = sigmoid_cpu(ref_gs[t]);
 
-            uint16_t inter_h[kInter];
+            uint16_t inter_h[kInter], inter_h16[kInter];
             for (uint32_t r = 0; r < kInter; ++r) {
-                double ga = 0.0, ua = 0.0;
+                double ga = 0.0, ua = 0.0, ga16 = 0.0, ua16 = 0.0;
                 for (uint32_t blk = 0; blk < kGuKblk; ++blk) {
                     const float sg = ue8m0_to_f32_cpu(h_gs[static_cast<size_t>(r) * kGuKblk + blk]);
                     const float su = ue8m0_to_f32_cpu(h_us[static_cast<size_t>(r) * kGuKblk + blk]);
-                    double dg = 0.0, du = 0.0;
+                    double dg = 0.0, du = 0.0, dg16 = 0.0, du16 = 0.0;
                     for (uint32_t i = 0; i < 32u; ++i) {
                         const uint32_t k = blk * 32u + i;
-                        const double xv = h_x[static_cast<size_t>(t) * kHidden + k];
-                        dg += static_cast<double>(e4m3_to_f32_cpu(h_gw[static_cast<size_t>(r) * kHidden + k])) * xv;
-                        du += static_cast<double>(e4m3_to_f32_cpu(h_uw[static_cast<size_t>(r) * kHidden + k])) * xv;
+                        const float xf = h_x[static_cast<size_t>(t) * kHidden + k];
+                        const double xv = xf;
+                        const double xv16 = static_cast<double>(fp16_to_f32_cpu(f32_to_f16_clamped_cpu(xf)));
+                        const double wg = static_cast<double>(e4m3_to_f32_cpu(h_gw[static_cast<size_t>(r) * kHidden + k]));
+                        const double wu = static_cast<double>(e4m3_to_f32_cpu(h_uw[static_cast<size_t>(r) * kHidden + k]));
+                        dg += wg * xv; du += wu * xv;
+                        dg16 += wg * xv16; du16 += wu * xv16;
                     }
                     ga += dg * static_cast<double>(sg);
                     ua += du * static_cast<double>(su);
+                    ga16 += dg16 * static_cast<double>(sg);
+                    ua16 += du16 * static_cast<double>(su);
                 }
                 inter_h[r] = f32_to_f16_clamped_cpu(silu_cpu(static_cast<float>(ga)) * static_cast<float>(ua));
+                inter_h16[r] = f32_to_f16_clamped_cpu(silu_cpu(static_cast<float>(ga16)) * static_cast<float>(ua16));
             }
             for (uint32_t r = 0; r < kHidden; ++r) {
-                double da = 0.0;
+                double da = 0.0, da16 = 0.0;
                 for (uint32_t blk = 0; blk < kDnKblk; ++blk) {
                     const float sd = ue8m0_to_f32_cpu(h_ds[static_cast<size_t>(r) * kDnKblk + blk]);
-                    double dd = 0.0;
+                    double dd = 0.0, dd16 = 0.0;
                     for (uint32_t i = 0; i < 32u; ++i) {
                         const uint32_t k = blk * 32u + i;
-                        dd += static_cast<double>(e4m3_to_f32_cpu(h_dw[static_cast<size_t>(r) * kInter + k])) *
-                              static_cast<double>(fp16_to_f32_cpu(inter_h[k]));
+                        const double wd = static_cast<double>(e4m3_to_f32_cpu(h_dw[static_cast<size_t>(r) * kInter + k]));
+                        dd += wd * static_cast<double>(fp16_to_f32_cpu(inter_h[k]));
+                        dd16 += wd * static_cast<double>(fp16_to_f32_cpu(inter_h16[k]));
                     }
                     da += dd * static_cast<double>(sd);
+                    da16 += dd16 * static_cast<double>(sd);
                 }
-                ref_out_raw[static_cast<size_t>(t) * kHidden + r] = static_cast<float>(da);
-                ref_out_scaled[static_cast<size_t>(t) * kHidden + r] = static_cast<float>(da) * sig_g;
+                const size_t idx = static_cast<size_t>(t) * kHidden + r;
+                ref_out_raw[idx] = static_cast<float>(da);
+                ref_out_scaled[idx] = static_cast<float>(da) * sig_g;
+                ref_out_raw_f16[idx] = static_cast<float>(da16);
+                ref_out_scaled_f16[idx] = static_cast<float>(da16) * sig_g;
             }
         }
 
@@ -734,6 +748,10 @@ inline void test_hc_shared_5090_gpu() {
             std::vector<float> got_sc(B * kHidden);
             EXTENSA_ASSERT(cudaMemcpy(got_sc.data(), d_out, got_sc.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
 
+            // Compare against exact input-precision CPU ref (FP32 for B=1 SIMT, FP16-input for B>1 TC)
+            // AND cross-check against legacy shared_expert_fused_mxfp8_batch!
+            const auto& r_raw = (B == 1u) ? ref_out_raw : ref_out_raw_f16;
+            const auto& r_sc = (B == 1u) ? ref_out_scaled : ref_out_scaled_f16;
             float max_raw = 0.f, max_sc = 0.f, max_gs = 0.f, max_self = 0.f;
             for (uint32_t t = 0; t < B; ++t) {
                 EXTENSA_ASSERT(std::isfinite(got_gs[t]));
@@ -742,18 +760,19 @@ inline void test_hc_shared_5090_gpu() {
                 for (uint32_t r = 0; r < kHidden; ++r) {
                     const size_t idx = static_cast<size_t>(t) * kHidden + r;
                     EXTENSA_ASSERT(std::isfinite(got_raw[idx]) && std::isfinite(got_sc[idx]));
-                    max_raw = std::max(max_raw, std::fabs(got_raw[idx] - ref_out_raw[idx]));
-                    max_sc = std::max(max_sc, std::fabs(got_sc[idx] - ref_out_scaled[idx]));
+                    max_raw = std::max(max_raw, std::fabs(got_raw[idx] - r_raw[idx]));
+                    max_sc = std::max(max_sc, std::fabs(got_sc[idx] - r_sc[idx]));
                     max_self = std::max(max_self, std::fabs(got_sc[idx] - got_raw[idx] * sg) / (1.0f + std::fabs(got_raw[idx])));
                 }
             }
-            EXTENSA_ASSERT(max_gs < 1e-3f);
-            EXTENSA_ASSERT(max_raw < 2e-2f);
-            EXTENSA_ASSERT(max_sc < 2e-2f);
-            if (!(max_self < 1e-5f)) {
+            const float out_tol = 2e-2f;
+            if (!(max_gs < 1e-3f && max_raw < out_tol && max_sc < out_tol && max_self < 1e-5f)) {
                 std::printf("  [DIAG B2b B=%u] max_gs=%.6g max_raw=%.6g max_sc=%.6g max_self_rel=%.6g\n",
                             B, max_gs, max_raw, max_sc, max_self);
             }
+            EXTENSA_ASSERT(max_gs < 1e-3f);
+            EXTENSA_ASSERT(max_raw < out_tol);
+            EXTENSA_ASSERT(max_sc < out_tol);
             EXTENSA_ASSERT(max_self < 1e-5f);
         }
 
@@ -786,9 +805,15 @@ inline void test_hc_shared_5090_gpu() {
                 EXTENSA_ASSERT(cudaStreamSynchronize(main_s) == cudaSuccess);
                 std::vector<float> got_g(8u * kHidden);
                 EXTENSA_ASSERT(cudaMemcpy(got_g.data(), d_out, got_g.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                float max_g = 0.f;
                 for (size_t i = 0; i < got_g.size(); ++i) {
-                    EXTENSA_ASSERT(std::isfinite(got_g[i]) && std::fabs(got_g[i] - ref_out_scaled[i]) < 2e-2f);
+                    EXTENSA_ASSERT(std::isfinite(got_g[i]));
+                    max_g = std::max(max_g, std::fabs(got_g[i] - ref_out_scaled_f16[i]));
                 }
+                if (!(max_g < 2e-2f)) {
+                    std::printf("  [DIAG B2b Graph rep=%d] max_g=%.6g\n", rep, max_g);
+                }
+                EXTENSA_ASSERT(max_g < 2e-2f);
             }
             cudaGraphExecDestroy(exec);
             cudaGraphDestroy(graph);
