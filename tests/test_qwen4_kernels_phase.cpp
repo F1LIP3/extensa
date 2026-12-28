@@ -11,6 +11,7 @@
 #include "test_w5_tail_ple.hpp"
 #include "test_fused_moe_epilogue.hpp"
 #include "test_moe_t8_5090.hpp"
+#include "test_e4_kernels_5090.hpp"
 #include "test_w100_wave2b_b1.hpp"
 #define EXTENSA_WAVE2A_GPU_TEST
 #include "test_w100_wave2a_b8_verify.hpp"
@@ -51,6 +52,10 @@ void test_fused_moe_epilogue_gpu_parity() {
 
 void test_moe_t8_5090_gpu_parity() {
     extensa::tests::run_moe_t8_5090_gpu_parity_tests();
+}
+
+void test_e4_kernels_5090_gpu_parity() {
+    extensa::tests::run_e4_kernels_5090_gpu_parity_tests();
 }
 
 void test_w100_wave2b_b1_gpu_parity() {
