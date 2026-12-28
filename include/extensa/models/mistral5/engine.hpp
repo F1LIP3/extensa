@@ -31,7 +31,7 @@ struct EngineOptions {
     float lora_scale = 1;
     bool lora_partial = false;
     std::optional<uint32_t> draft_k; // absent: auto, 0: disabled
-    float min_draft_prob = 0.45f; // tuned for batched verify; overridable via EXTENSA_M5_MIN_DRAFT_PROB
+    float min_draft_prob = 0.52f; // tuned for batched verify; overridable via EXTENSA_M5_MIN_DRAFT_PROB
     uint64_t headroom_bytes = 256ull << 20;
     // Resident experts in LRU order: read at init, written on destruction. Empty disables either side.
     std::string warm_profile_in, warm_profile_out;
@@ -273,13 +273,14 @@ class Mistral5Engine {
     Matrix head_, mtp_linear_;
     Block mtp_;
     Mistral5MtpDrafter drafter_;
+    MtpAdaptiveDepth adaptive_;
     static constexpr uint32_t kDraftTopK = 16, kMaxWindow = 32, kGateRounds = 16;
     static constexpr uint32_t kQ2LmheadMaxBatch = 8, kQ2LmheadMaxCand = 512;
     SuffixDrafter suffix_;
     std::unique_ptr<TokenLookupDrafter> owned_lookup_;
     TokenLookupDrafter* lookup_drafter_{&suffix_};
     void* draft_topk_{};
-    bool verifying_{}, gated_{}, automatic_{}, expand_up_{}, suffix_enabled_{};
+    bool verifying_{}, gated_{}, automatic_{}, expand_up_{}, suffix_enabled_{}, mtp_anchor_cached_{};
     uint32_t verify_layer_{}, timed_rounds_{}, draft_vocab_rows_{};
     MtpSpecCost cost_;
     double emitted_{};

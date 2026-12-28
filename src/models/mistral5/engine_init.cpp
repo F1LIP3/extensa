@@ -332,6 +332,16 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     }
     if (depth && (!drafter_.set_max_depth(depth, err) || !drafter_.set_min_draft_prob(min_prob, err)))
         return false;
+    if (depth) {
+        adaptive_.set_max_depth(depth);
+        adaptive_.set_min_draft_prob(min_prob);
+        if (min_prob <= 0.0f) {
+            adaptive_.set_chain_probs(0.0f, 0.0f, 0.0f);
+        } else {
+            adaptive_.set_chain_probs(std::max(min_prob, 0.92f), std::max(min_prob, 0.90f),
+                                      std::max(min_prob, 0.55f));
+        }
+    }
     const char* suffix_env = std::getenv("EXTENSA_M5_SUFFIX_DRAFT");
     const bool explicit_no_mtp = opts.draft_k.has_value() && *opts.draft_k == 0u;
     bool suffix_wanted = (suffix_env && *suffix_env) ? (std::atoi(suffix_env) != 0) : !explicit_no_mtp;
@@ -1111,6 +1121,12 @@ bool Mistral5Engine::reset(std::string& err) {
     history_.clear();
     if (lookup_drafter_)
         lookup_drafter_->clear();
+    adaptive_.reset();
+    gated_ = false;
+    timed_rounds_ = 0;
+    emitted_ = 0.0;
+    cost_ = {};
+    mtp_anchor_cached_ = false;
     logits_valid_ = false;
     if (cfg_.num_gdp_layers &&
         (!cuda_memset_zero_async(gdp_states_base_, cfg_.num_gdp_layers * gdp_state_stride_ * 4ull, stream_, err) ||

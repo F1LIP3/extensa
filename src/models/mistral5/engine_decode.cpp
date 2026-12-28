@@ -1057,7 +1057,8 @@ bool Mistral5Engine::greedy(const float* x, uint32_t n, std::string& err) {
 // Row i pairs trunk hidden i with token i+1. Both caches use absolute positions:
 // rejected suffixes are unreachable and overwritten before the next causal read.
 bool Mistral5Engine::catchup(std::span<const int32_t> tokens, std::string& err, bool drafted, bool exact) {
-    const size_t start = history_.empty() || drafted ? 1 : 0;
+    const size_t start = history_.empty() || drafted || mtp_anchor_cached_ ? 1 : 0;
+    mtp_anchor_cached_ = false;
     const size_t total = tokens.size() > start ? tokens.size() - start : 0;
     const uint32_t d = cfg_.dim;
     if (total == 1) {
@@ -1230,8 +1231,7 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
     const uint32_t room = std::min(remaining, max_ctx() - uint32_t(history_.size())) - 1;
-    const bool calibrate = plan_.mtp_enabled && automatic_ && timed_rounds_ == kGateRounds && !cost_.target_token_ms;
-    const bool draft = has_drafter() && room && !history_.empty() && !grammar && !tc && !calibrate;
+    const bool draft = has_drafter() && room && !history_.empty() && !grammar && !tc;
     std::array<int32_t, kMaxWindow> window{anchor};
     if (draft && suffix_enabled_ && gpu_route_ && lookup_drafter_) {
         const auto slots = std::span(window).subspan(1, std::min(room, window_rows() - 1));
@@ -1242,19 +1242,16 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
             return true;
         }
     }
-    if (!draft || !mtp_active()) {
+    if (!draft || !mtp_active() || (automatic_ && adaptive_.consume_cooldown_step())) {
         int32_t next;
         if (!forward_token_and_sample(anchor, p, recent, next, err, grammar, tc))
             return false;
         out.push_back(next);
-        if (calibrate) {
-            cost_.target_token_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-            gated_ = MtpSpecCostModel::expected_speedup(drafter_.max_depth(), emitted_ / timed_rounds_, cost_) < 1;
-        }
         return true;
     }
     const uint32_t k = std::min(room, drafter_.max_depth());
     uint32_t n = 0;
+    float cum_prob = 1.0f;
     while (n < k) {
         if (!mtp_step(window[n], history_.size() - 1 + n, n ? draft_hidden_ : last_hidden_, MtpStepMode::FullDraft,
                       err))
@@ -1262,24 +1259,35 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
         float prob = 0;
         if (!draft_token(window[n + 1], prob, err))
             return false;
-        if (!drafter_.should_continue(prob))
-            break;
-        ++n;
+        cum_prob *= prob;
+        if (automatic_) {
+            if (!adaptive_.should_keep_draft(n, prob, cum_prob))
+                break;
+            ++n;
+            if (n < k && !adaptive_.should_chain_next(n, cum_prob))
+                break;
+        } else {
+            if (!drafter_.should_continue(prob))
+                break;
+            ++n;
+        }
     }
     if (!n) {
-        // Nothing worth verifying. The plain step updates the recurrent state directly.
+        // Nothing worth verifying. mtp_step(FullDraft) already wrote the MTP KV/indexer row
+        // for anchor at history_.size() - 1, so skip the duplicate KeysOnly step in catchup().
         out.resize(1);
+        mtp_anchor_cached_ = true;
+        RouteGuard clear_cached{[this] { mtp_anchor_cached_ = false; }};
         if (!forward_token_and_sample(anchor, p, recent, out[0], err))
             return false;
-    } else if (!verify(std::span(window).first(n + 1), p, recent, out, err, true))
-        return false;
-    if (automatic_ && timed_rounds_ < kGateRounds) {
-        if (!cuda_stream_sync(stream_, err))
+        clear_cached.armed = false;
+    } else {
+        if (!verify(std::span(window).first(n + 1), p, recent, out, err, true))
             return false;
-        // End-to-end timing includes actual depth, cold misses and replay.
-        double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-        cost_.verify_ms += (elapsed - cost_.verify_ms) / ++timed_rounds_;
-        emitted_ += out.size();
+        if (automatic_) {
+            const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            adaptive_.report_round(n, static_cast<uint32_t>(out.size() - 1), elapsed);
+        }
     }
     return true;
 }
