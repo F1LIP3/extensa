@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <type_traits>
 
 namespace extensa::ops {
@@ -677,6 +678,426 @@ gemv_q6_warp_batch_dp4a_tiled_kernel(const uint8_t* __restrict__ blocks,
                 const float sum = warp_sum(acc[b]);
                 if (lane == 0u) y[static_cast<size_t>(b0 + static_cast<uint32_t>(b)) * rows + row] = sum * rsc;
             }
+        }
+    }
+    ::extensa::pdl_trigger();
+}
+
+// =============================================================================
+// Pre-Quantized Q8_1 Vectorized Quantizer + Zero-SMEM-Quant __dp4a Q6 GEMV
+// =============================================================================
+// Quantizes FP32 x [batch, cols] ONCE into linear Q8_1:
+//   q[b * cols + i]       in [-127, 127]
+//   sc[b * (cols/32) + g] = amax / 127.0f (0 if amax <= 1e-30f)
+//   sum[b * (cols/32) + g] (optional) = exact 32 * sum_{i=0..31} q[i]
+// 8 threads x float4 = 32 elements = 1 exact Q8_1 group (0 SMEM, 0 __syncthreads(), PDL).
+template <bool HasSum>
+__global__ void __launch_bounds__(256)
+quantize_f32_to_q8_1_vec4_kernel(const float* __restrict__ x,
+                                 int8_t* __restrict__ out_q8,
+                                 float* __restrict__ out_sc,
+                                 int32_t* __restrict__ out_sum,
+                                 uint32_t cols) {
+    const uint64_t b = blockIdx.y;
+    const uint32_t d4 = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+    const bool active = (d4 < cols);
+
+    ::extensa::pdl_wait();
+    const float* x_coh = pdl_coherent(x);
+
+    const uint64_t row_base = b * static_cast<uint64_t>(cols);
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (active) {
+        v = ld_coherent_f4(x_coh + row_base + d4);
+    }
+
+    float amax = active ? fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))) : 0.0f;
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1, 8));
+
+    const bool nz = (amax > 1e-30f);
+    const float inv = nz ? (127.0f / amax) : 0.0f;
+    const float xsc = nz ? (amax * (1.0f / 127.0f)) : 0.0f;
+
+    const int q0 = active ? max(-127, min(127, __float2int_rn(v.x * inv))) : 0;
+    const int q1 = active ? max(-127, min(127, __float2int_rn(v.y * inv))) : 0;
+    const int q2 = active ? max(-127, min(127, __float2int_rn(v.z * inv))) : 0;
+    const int q3 = active ? max(-127, min(127, __float2int_rn(v.w * inv))) : 0;
+
+    if (active) {
+        const uint32_t pk = static_cast<uint32_t>(static_cast<uint8_t>(q0)) |
+                            (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8) |
+                            (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
+                            (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
+        *reinterpret_cast<uint32_t*>(out_q8 + row_base + d4) = pk;
+    }
+
+    int s32 = 0;
+    if constexpr (HasSum) {
+        s32 = (q0 + q1) + (q2 + q3);
+        s32 += __shfl_xor_sync(0xffffffffu, s32, 4, 8);
+        s32 += __shfl_xor_sync(0xffffffffu, s32, 2, 8);
+        s32 += __shfl_xor_sync(0xffffffffu, s32, 1, 8);
+    }
+
+    if ((d4 & 31u) == 0u && active) {
+        const uint64_t g_off = b * static_cast<uint64_t>(cols >> 5) + (d4 >> 5);
+        out_sc[g_off] = xsc;
+        if constexpr (HasSum) {
+            out_sum[g_off] = s32 << 5;
+        }
+    }
+    ::extensa::pdl_trigger();
+}
+
+// Scalar alignment fallback for quantize_f32_to_q8_1 (1 warp = 32 elements = 1 Q8_1 group).
+template <bool HasSum>
+__global__ void __launch_bounds__(256)
+quantize_f32_to_q8_1_scalar_kernel(const float* __restrict__ x,
+                                   int8_t* __restrict__ out_q8,
+                                   float* __restrict__ out_sc,
+                                   int32_t* __restrict__ out_sum,
+                                   uint32_t cols) {
+    const uint64_t b = blockIdx.y;
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool active = (d < cols);
+
+    ::extensa::pdl_wait();
+    const float* x_coh = pdl_coherent(x);
+
+    const uint64_t row_base = b * static_cast<uint64_t>(cols);
+    const float v = active ? ld_coherent_f32(x_coh + row_base + d) : 0.0f;
+    const float amax = warp_reduce_max_abs_f32(v);
+    const bool nz = (amax > 1e-30f);
+    const float inv = nz ? (127.0f / amax) : 0.0f;
+    const float xsc = nz ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const int q = active ? max(-127, min(127, __float2int_rn(v * inv))) : 0;
+
+    if (active) {
+        out_q8[row_base + d] = static_cast<int8_t>(q);
+    }
+    int s32 = q;
+    if constexpr (HasSum) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            s32 += __shfl_xor_sync(0xffffffffu, s32, off, 32);
+        }
+    }
+    if ((d & 31u) == 0u && active) {
+        const uint64_t g_off = b * static_cast<uint64_t>(cols >> 5) + (d >> 5);
+        out_sc[g_off] = xsc;
+        if constexpr (HasSum) {
+            out_sum[g_off] = s32 << 5;
+        }
+    }
+    ::extensa::pdl_trigger();
+}
+
+// Zero-SMEM-quant pre-quantized Q8_1 __dp4a Q6Block1024 GEMV for B = 1:
+// 0 bytes SMEM, 0 __syncthreads(), PDL-v2 blk=0 weight preload, register-pipelined weights,
+// coalesced LDG.E.128 (uint4) L2 loads for x_q8, 8x __dp4a per 32-element group.
+template <bool HasSum>
+__global__ void __launch_bounds__(128, 8)
+gemv_q6_dp4a_prequant_b1_kernel(const uint8_t* __restrict__ blocks,
+                                const float* __restrict__ r_scales,
+                                const int8_t* __restrict__ x_q8,
+                                const float* __restrict__ x_sc,
+                                const int32_t* __restrict__ x_sum,
+                                float* __restrict__ y,
+                                uint32_t rows,
+                                uint32_t cols) {
+    const uint32_t row = blockIdx.x * 4u + threadIdx.y;
+    if (row >= rows) return;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t nblk = cols >> 10;
+    const auto* row_blks = reinterpret_cast<const Q6Block1024Pod*>(
+        blocks + static_cast<size_t>(row) * nblk * 800ull);
+
+    const uint32_t p = lane >> 2;  // 0..7
+    const uint32_t c = lane & 3u;  // 0..3
+    const bool even_lane = ((lane & 1u) == 0u);
+
+    // Preload blk=0 constant weights before pdl_wait() to hide cold GDDR7 latency.
+    uint2 cur_hi = row_blks[0].hi_pair[lane];
+    uint32_t cur_gs = reinterpret_cast<const uint32_t*>(row_blks[0].gs)[p];
+    uint2 cur_lo0 = row_blks[0].lo[p * 8u + c];
+    uint2 cur_lo1 = row_blks[0].lo[p * 8u + 4u + c];
+
+    ::extensa::pdl_wait();
+    const uint4* x16_coh = reinterpret_cast<const uint4*>(pdl_coherent(x_q8));
+    const float* xsc_coh = pdl_coherent(x_sc);
+    const int32_t* xsum_coh = HasSum ? pdl_coherent(x_sum) : nullptr;
+
+    float acc = 0.0f;
+    for (uint32_t blk = 0u; blk < nblk; ++blk) {
+        uint2 nxt_hi = cur_hi;
+        uint32_t nxt_gs = cur_gs;
+        uint2 nxt_lo0 = cur_lo0;
+        uint2 nxt_lo1 = cur_lo1;
+        if (blk + 1u < nblk) {
+            const Q6Block1024Pod* bp_nxt = row_blks + blk + 1u;
+            nxt_hi = bp_nxt->hi_pair[lane];
+            nxt_gs = reinterpret_cast<const uint32_t*>(bp_nxt->gs)[p];
+            nxt_lo0 = bp_nxt->lo[p * 8u + c];
+            nxt_lo1 = bp_nxt->lo[p * 8u + 4u + c];
+        }
+
+        const uint32_t x16_0 = blk * 64u + p * 8u + c;
+        const uint32_t g0 = blk * 32u + p * 4u + (c >> 1);
+
+        // Even K=64 sub-tile (lo0, hi.x, gs0)
+        {
+            const uint4 xv = ld_coherent_u4(x16_coh + x16_0);
+            const float gs0 = even_lane ? ue4m3_to_f32(static_cast<uint8_t>((cur_gs >> ((c >> 1) * 8u)) & 0xFFu)) : 0.0f;
+            const float xsc0 = even_lane ? ld_coherent_f32(xsc_coh + g0) : 0.0f;
+            const int32_t xsum0 = (HasSum && even_lane) ? ld_coherent_i32(xsum_coh + g0) : 0;
+            int w02x, w13x, w02y, w13y;
+            q6_internal::q6_unpack_u6x16_to_dp4a(cur_lo0, cur_hi.x, w02x, w13x, w02y, w13y);
+            acc = q6_internal::q6_dp4a_prequant_chunk16_accum<HasSum>(
+                w02x, w13x, w02y, w13y, xv, gs0, xsc0, xsum0, lane, acc);
+        }
+
+        // Odd K=64 sub-tile (lo1, hi.y, gs1)
+        {
+            const uint4 xv = ld_coherent_u4(x16_coh + x16_0 + 4u);
+            const float gs1 = even_lane ? ue4m3_to_f32(static_cast<uint8_t>((cur_gs >> ((2u + (c >> 1)) * 8u)) & 0xFFu)) : 0.0f;
+            const float xsc1 = even_lane ? ld_coherent_f32(xsc_coh + g0 + 2u) : 0.0f;
+            const int32_t xsum1 = (HasSum && even_lane) ? ld_coherent_i32(xsum_coh + g0 + 2u) : 0;
+            int w02x, w13x, w02y, w13y;
+            q6_internal::q6_unpack_u6x16_to_dp4a(cur_lo1, cur_hi.y, w02x, w13x, w02y, w13y);
+            acc = q6_internal::q6_dp4a_prequant_chunk16_accum<HasSum>(
+                w02x, w13x, w02y, w13y, xv, gs1, xsc1, xsum1, lane, acc);
+        }
+
+        cur_hi = nxt_hi;
+        cur_gs = nxt_gs;
+        cur_lo0 = nxt_lo0;
+        cur_lo1 = nxt_lo1;
+    }
+
+    acc += __shfl_xor_sync(0xffffffffu, acc, 16);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 8);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    if (lane == 0u) y[row] = acc * r_scales[row];
+    ::extensa::pdl_trigger();
+}
+
+// Zero-SMEM-quant pre-quantized Q8_1 __dp4a Q6Block1024 GEMV for B = 2..8:
+// Reads & unpacks Q6 weights ONCE across all B tokens; streams Q8_1 directly from L2
+// (0 SMEM, 0 __syncthreads(), bit-exact parity with B = 1).
+template <int B, bool HasSum>
+__global__ void __launch_bounds__(128, (B <= 3 ? 8 : (B <= 6 ? 6 : (B == 7 ? 5 : 4))))
+gemv_q6_dp4a_prequant_batch_kernel(const uint8_t* __restrict__ blocks,
+                                   const float* __restrict__ r_scales,
+                                   const int8_t* __restrict__ x_q8,
+                                   const float* __restrict__ x_sc,
+                                   const int32_t* __restrict__ x_sum,
+                                   float* __restrict__ y,
+                                   uint32_t rows,
+                                   uint32_t cols) {
+    constexpr bool kPipe = (B <= 3);
+    const uint32_t row = blockIdx.x * 4u + threadIdx.y;
+    if (row >= rows) return;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t nblk = cols >> 10;
+    const uint32_t x16_stride = cols >> 4;
+    const uint32_t g_stride = cols >> 5;
+    const auto* row_blks = reinterpret_cast<const Q6Block1024Pod*>(
+        blocks + static_cast<size_t>(row) * nblk * 800ull);
+
+    const uint32_t p = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const bool even_lane = ((lane & 1u) == 0u);
+
+    uint2 cur_hi = make_uint2(0u, 0u);
+    uint32_t cur_gs = 0u;
+    uint2 cur_lo0 = make_uint2(0u, 0u);
+    uint2 cur_lo1 = make_uint2(0u, 0u);
+    if constexpr (kPipe) {
+        cur_hi = row_blks[0].hi_pair[lane];
+        cur_gs = reinterpret_cast<const uint32_t*>(row_blks[0].gs)[p];
+        cur_lo0 = row_blks[0].lo[p * 8u + c];
+        cur_lo1 = row_blks[0].lo[p * 8u + 4u + c];
+    }
+
+    ::extensa::pdl_wait();
+    const uint4* x16_coh = reinterpret_cast<const uint4*>(pdl_coherent(x_q8));
+    const float* xsc_coh = pdl_coherent(x_sc);
+    const int32_t* xsum_coh = HasSum ? pdl_coherent(x_sum) : nullptr;
+
+    float acc[B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) acc[b] = 0.0f;
+
+    for (uint32_t blk = 0u; blk < nblk; ++blk) {
+        const Q6Block1024Pod* bp = row_blks + blk;
+        uint2 hi_use;
+        uint32_t gs_use;
+        uint2 nxt_hi = cur_hi, nxt_lo0 = cur_lo0, nxt_lo1 = cur_lo1;
+        uint32_t nxt_gs = cur_gs;
+        if constexpr (kPipe) {
+            hi_use = cur_hi;
+            gs_use = cur_gs;
+            if (blk + 1u < nblk) {
+                const Q6Block1024Pod* bp_nxt = row_blks + blk + 1u;
+                nxt_hi = bp_nxt->hi_pair[lane];
+                nxt_gs = reinterpret_cast<const uint32_t*>(bp_nxt->gs)[p];
+                nxt_lo0 = bp_nxt->lo[p * 8u + c];
+                nxt_lo1 = bp_nxt->lo[p * 8u + 4u + c];
+            }
+        } else {
+            hi_use = bp->hi_pair[lane];
+            gs_use = reinterpret_cast<const uint32_t*>(bp->gs)[p];
+        }
+
+        const uint32_t x16_0 = blk * 64u + p * 8u + c;
+        const uint32_t g0 = blk * 32u + p * 4u + (c >> 1);
+
+        // Even K=64 sub-tile (lo0, hi.x, gs0)
+        {
+            const uint2 lo0_use = kPipe ? cur_lo0 : bp->lo[p * 8u + c];
+            const float gs0 = even_lane ? ue4m3_to_f32(static_cast<uint8_t>((gs_use >> ((c >> 1) * 8u)) & 0xFFu)) : 0.0f;
+            int w02x, w13x, w02y, w13y;
+            q6_internal::q6_unpack_u6x16_to_dp4a(lo0_use, hi_use.x, w02x, w13x, w02y, w13y);
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                const uint32_t ub = static_cast<uint32_t>(b);
+                const uint4 xv = ld_coherent_u4(x16_coh + ub * x16_stride + x16_0);
+                const float xsc = even_lane ? ld_coherent_f32(xsc_coh + ub * g_stride + g0) : 0.0f;
+                const int32_t xsum = (HasSum && even_lane) ? ld_coherent_i32(xsum_coh + ub * g_stride + g0) : 0;
+                acc[b] = q6_internal::q6_dp4a_prequant_chunk16_accum<HasSum>(
+                    w02x, w13x, w02y, w13y, xv, gs0, xsc, xsum, lane, acc[b]);
+            }
+        }
+
+        // Odd K=64 sub-tile (lo1, hi.y, gs1)
+        {
+            const uint2 lo1_use = kPipe ? cur_lo1 : bp->lo[p * 8u + 4u + c];
+            const float gs1 = even_lane ? ue4m3_to_f32(static_cast<uint8_t>((gs_use >> ((2u + (c >> 1)) * 8u)) & 0xFFu)) : 0.0f;
+            int w02x, w13x, w02y, w13y;
+            q6_internal::q6_unpack_u6x16_to_dp4a(lo1_use, hi_use.y, w02x, w13x, w02y, w13y);
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                const uint32_t ub = static_cast<uint32_t>(b);
+                const uint4 xv = ld_coherent_u4(x16_coh + ub * x16_stride + x16_0 + 4u);
+                const float xsc = even_lane ? ld_coherent_f32(xsc_coh + ub * g_stride + g0 + 2u) : 0.0f;
+                const int32_t xsum = (HasSum && even_lane) ? ld_coherent_i32(xsum_coh + ub * g_stride + g0 + 2u) : 0;
+                acc[b] = q6_internal::q6_dp4a_prequant_chunk16_accum<HasSum>(
+                    w02x, w13x, w02y, w13y, xv, gs1, xsc, xsum, lane, acc[b]);
+            }
+        }
+
+        if constexpr (kPipe) {
+            cur_hi = nxt_hi;
+            cur_gs = nxt_gs;
+            cur_lo0 = nxt_lo0;
+            cur_lo1 = nxt_lo1;
+        }
+    }
+
+    const float rsc = (lane == 0u) ? r_scales[row] : 0.0f;
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        float sum = acc[b];
+        sum += __shfl_xor_sync(0xffffffffu, sum, 16);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 8);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+        if (lane == 0u) y[static_cast<size_t>(b) * rows + row] = sum * rsc;
+    }
+    ::extensa::pdl_trigger();
+}
+
+// L2-interleaved 8-token tiled pre-quantized Q8_1 __dp4a Q6 GEMV for B >= 9 (bit-exact with B = 1..8).
+template <bool HasSum>
+__global__ void __launch_bounds__(128)
+gemv_q6_dp4a_prequant_tiled_kernel(const uint8_t* __restrict__ blocks,
+                                   const float* __restrict__ r_scales,
+                                   const int8_t* __restrict__ x_q8,
+                                   const float* __restrict__ x_sc,
+                                   const int32_t* __restrict__ x_sum,
+                                   float* __restrict__ y,
+                                   uint32_t batch,
+                                   uint32_t rows,
+                                   uint32_t cols,
+                                   uint32_t n_tiles) {
+    const uint32_t tile = blockIdx.x % n_tiles;
+    const uint32_t row_blk = blockIdx.x / n_tiles;
+    const uint32_t row = row_blk * 4u + threadIdx.y;
+    if (row >= rows) return;
+
+    const uint32_t b0 = tile * 8u;
+    const uint32_t b_cnt = min(8u, batch - b0);
+    const uint32_t lane = threadIdx.x;
+    const uint32_t nblk = cols >> 10;
+    const uint32_t x16_stride = cols >> 4;
+    const uint32_t g_stride = cols >> 5;
+    const auto* row_blks = reinterpret_cast<const Q6Block1024Pod*>(
+        blocks + static_cast<size_t>(row) * nblk * 800ull);
+
+    const uint32_t p = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const bool even_lane = ((lane & 1u) == 0u);
+
+    ::extensa::pdl_wait();
+    const uint4* x16_coh = reinterpret_cast<const uint4*>(pdl_coherent(x_q8)) + static_cast<size_t>(b0) * x16_stride;
+    const float* xsc_coh = pdl_coherent(x_sc) + static_cast<size_t>(b0) * g_stride;
+    const int32_t* xsum_coh = HasSum ? (pdl_coherent(x_sum) + static_cast<size_t>(b0) * g_stride) : nullptr;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t blk = 0u; blk < nblk; ++blk) {
+        const Q6Block1024Pod* bp = row_blks + blk;
+        const uint2 hi_use = bp->hi_pair[lane];
+        const uint32_t gs_use = reinterpret_cast<const uint32_t*>(bp->gs)[p];
+
+        const uint32_t x16_0 = blk * 64u + p * 8u + c;
+        const uint32_t g0 = blk * 32u + p * 4u + (c >> 1);
+
+        {
+            const uint2 lo0_use = bp->lo[p * 8u + c];
+            const float gs0 = even_lane ? ue4m3_to_f32(static_cast<uint8_t>((gs_use >> ((c >> 1) * 8u)) & 0xFFu)) : 0.0f;
+            int w02x, w13x, w02y, w13y;
+            q6_internal::q6_unpack_u6x16_to_dp4a(lo0_use, hi_use.x, w02x, w13x, w02y, w13y);
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const uint32_t be = (static_cast<uint32_t>(b) < b_cnt) ? static_cast<uint32_t>(b) : 0u;
+                const uint4 xv = ld_coherent_u4(x16_coh + be * x16_stride + x16_0);
+                const float xsc = even_lane ? ld_coherent_f32(xsc_coh + be * g_stride + g0) : 0.0f;
+                const int32_t xsum = (HasSum && even_lane) ? ld_coherent_i32(xsum_coh + be * g_stride + g0) : 0;
+                acc[b] = q6_internal::q6_dp4a_prequant_chunk16_accum<HasSum>(
+                    w02x, w13x, w02y, w13y, xv, gs0, xsc, xsum, lane, acc[b]);
+            }
+        }
+
+        {
+            const uint2 lo1_use = bp->lo[p * 8u + 4u + c];
+            const float gs1 = even_lane ? ue4m3_to_f32(static_cast<uint8_t>((gs_use >> ((2u + (c >> 1)) * 8u)) & 0xFFu)) : 0.0f;
+            int w02x, w13x, w02y, w13y;
+            q6_internal::q6_unpack_u6x16_to_dp4a(lo1_use, hi_use.y, w02x, w13x, w02y, w13y);
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const uint32_t be = (static_cast<uint32_t>(b) < b_cnt) ? static_cast<uint32_t>(b) : 0u;
+                const uint4 xv = ld_coherent_u4(x16_coh + be * x16_stride + x16_0 + 4u);
+                const float xsc = even_lane ? ld_coherent_f32(xsc_coh + be * g_stride + g0 + 2u) : 0.0f;
+                const int32_t xsum = (HasSum && even_lane) ? ld_coherent_i32(xsum_coh + be * g_stride + g0 + 2u) : 0;
+                acc[b] = q6_internal::q6_dp4a_prequant_chunk16_accum<HasSum>(
+                    w02x, w13x, w02y, w13y, xv, gs1, xsc, xsum, lane, acc[b]);
+            }
+        }
+    }
+
+    const float rsc = (lane == 0u) ? r_scales[row] : 0.0f;
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        if (static_cast<uint32_t>(b) < b_cnt) {
+            float sum = acc[b];
+            sum += __shfl_xor_sync(0xffffffffu, sum, 16);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 8);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+            if (lane == 0u) y[static_cast<size_t>(b0 + static_cast<uint32_t>(b)) * rows + row] = sum * rsc;
         }
     }
     ::extensa::pdl_trigger();
@@ -2711,6 +3132,71 @@ inline uint32_t q6_dp4a_tile_blks(uint32_t nblk, uint32_t batch) {
     return (max_blks >= 4u) ? 4u : max_blks;
 }
 
+// Per-(device, stream) reusable device scratch for gemv_q6 / gemv_q6_batch_exact when EXTENSA_Q6_DP4A=1.
+// Separate slots per cudaStream_t prevent cross-stream data races (e.g., main stream_ vs moe_aux_stream_),
+// and cudaStreamIsCapturing() prevents illegal cudaMalloc inside CUDA graph capture.
+struct Q6Dp4aStreamScratch {
+    int device = -1;
+    cudaStream_t stream = nullptr;
+    uint8_t* ptr = nullptr;
+    size_t cap = 0;
+};
+
+constexpr size_t kMaxQ6Dp4aScratchSlots = 16u;
+constexpr size_t kMinQ6Dp4aScratchBytes = 262144ull;  // 256 KiB: covers B=32, cols=6144 without reallocation
+std::mutex g_q6_dp4a_scratch_mu;
+Q6Dp4aStreamScratch g_q6_dp4a_scratch[kMaxQ6Dp4aScratchSlots]{};
+size_t g_q6_dp4a_scratch_count = 0;
+
+uint8_t* acquire_q6_dp4a_scratch(cudaStream_t cs, size_t needed, std::string* out_err = nullptr) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
+    std::lock_guard<std::mutex> lk(g_q6_dp4a_scratch_mu);
+
+    Q6Dp4aStreamScratch* slot = nullptr;
+    for (size_t i = 0; i < g_q6_dp4a_scratch_count; ++i) {
+        if (g_q6_dp4a_scratch[i].device == dev && g_q6_dp4a_scratch[i].stream == cs) {
+            slot = &g_q6_dp4a_scratch[i];
+            break;
+        }
+    }
+    if (slot != nullptr && slot->ptr != nullptr && slot->cap >= needed) {
+        return slot->ptr;
+    }
+
+    // Never allocate inside CUDA stream capture; callers fall back to 0-scratch inline kernel.
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cs, &cap_status) != cudaSuccess || cap_status != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+
+    if (slot == nullptr) {
+        if (g_q6_dp4a_scratch_count >= kMaxQ6Dp4aScratchSlots) return nullptr;
+        slot = &g_q6_dp4a_scratch[g_q6_dp4a_scratch_count++];
+        slot->device = dev;
+        slot->stream = cs;
+        slot->ptr = nullptr;
+        slot->cap = 0;
+    }
+
+    const size_t alloc_bytes = std::max(needed, kMinQ6Dp4aScratchBytes);
+    uint8_t* new_ptr = nullptr;
+    const cudaError_t me = cudaMalloc(&new_ptr, alloc_bytes);
+    if (me != cudaSuccess) {
+        if (out_err != nullptr) {
+            *out_err = std::string("q6_dp4a scratch cudaMalloc: ") + cudaGetErrorString(me);
+        }
+        return nullptr;
+    }
+    if (slot->ptr != nullptr) {
+        (void) cudaStreamSynchronize(cs);
+        (void) cudaFree(slot->ptr);
+    }
+    slot->ptr = new_ptr;
+    slot->cap = alloc_bytes;
+    return slot->ptr;
+}
+
 // Device attributes are immutable. Publish only the derived hint, shared by
 // model loading and decode threads. No property queries during graph capture.
 std::atomic<uint64_t> g_large_blackwell_devices{0};
@@ -2755,6 +3241,12 @@ bool gemv_q6(const Q6Matrix& w, const float* x_dev, float* y_dev, void* stream, 
     const dim3 grid((w.rows + 3u) / 4u);
     if (!q6_internal::try_launch_bp_warp(w, x_dev, y_dev, grid, block, cs)) {
         if (q6_dp4a_enabled()) {
+            const size_t scratch_bytes = static_cast<size_t>(q8_1_vec_total_bytes(1u, w.cols, /*with_sum=*/true));
+            if (uint8_t* sbuf = acquire_q6_dp4a_scratch(cs, scratch_bytes)) {
+                const Q8_1Vec qv = q8_1_vec_from_buf(sbuf, 1u, w.cols, /*with_sum=*/true);
+                if (!quantize_f32_to_q8_1(x_dev, qv, 1u, w.cols, stream, err)) return false;
+                return gemv_q6_dp4a_prequant(w, qv, y_dev, 1u, stream, err);
+            }
             const uint32_t nblk = w.cols >> 10;
             const uint32_t tile_blks = q6_dp4a_tile_blks(nblk, 1u);
             const size_t smem_bytes = static_cast<size_t>(tile_blks) * sizeof(q6_internal::Q6XBlkQ8Smem);
@@ -2968,6 +3460,12 @@ bool gemv_q6_batch_exact(const Q6Matrix& w,
     const dim3 block(32u, 4u);
     const uint32_t row_blks = (w.rows + 3u) / 4u;
     if (q6_dp4a_enabled()) {
+        const size_t scratch_bytes = static_cast<size_t>(q8_1_vec_total_bytes(batch, w.cols, /*with_sum=*/true));
+        if (uint8_t* sbuf = acquire_q6_dp4a_scratch(cs, scratch_bytes)) {
+            const Q8_1Vec qv = q8_1_vec_from_buf(sbuf, batch, w.cols, /*with_sum=*/true);
+            if (!quantize_f32_to_q8_1(x_dev, qv, batch, w.cols, stream, err)) return false;
+            return gemv_q6_dp4a_prequant(w, qv, y_dev, batch, stream, err);
+        }
         const bool use_pdl = pdl_v2_enabled() && large_blackwell_decode();
         const uint32_t nblk = w.cols >> 10;
         auto launch_b = [&]<int B>() -> bool {
@@ -3319,6 +3817,198 @@ void q6_dp4a_set_override(int mode) {
 
 int q6_dp4a_get_override() {
     return g_q6_dp4a_override.load(std::memory_order_relaxed);
+}
+
+bool ensure_q6_dp4a_scratch(void* stream, uint32_t max_batch, uint32_t max_cols, std::string& err) {
+    if (max_batch == 0u || max_cols == 0u) return true;
+    if ((max_cols & 31u) != 0u) {
+        err = "ensure_q6_dp4a_scratch requires max_cols % 32 == 0";
+        return false;
+    }
+    const size_t needed = static_cast<size_t>(q8_1_vec_total_bytes(max_batch, max_cols, /*with_sum=*/true));
+    if (acquire_q6_dp4a_scratch(static_cast<cudaStream_t>(stream), needed, &err) == nullptr) {
+        if (err.empty()) {
+            err = "ensure_q6_dp4a_scratch: unavailable (stream capturing or slot limit reached)";
+        }
+        return false;
+    }
+    return true;
+}
+
+void reset_q6_dp4a_scratch_state(bool free_device_mem) {
+    std::lock_guard<std::mutex> lk(g_q6_dp4a_scratch_mu);
+    if (free_device_mem) {
+        int cur_dev = -1;
+        const bool has_cur = (cudaGetDevice(&cur_dev) == cudaSuccess);
+        for (size_t i = 0; i < g_q6_dp4a_scratch_count; ++i) {
+            if (g_q6_dp4a_scratch[i].ptr != nullptr) {
+                if (!has_cur || g_q6_dp4a_scratch[i].device == cur_dev) {
+                    (void) cudaFree(g_q6_dp4a_scratch[i].ptr);
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < g_q6_dp4a_scratch_count; ++i) {
+        g_q6_dp4a_scratch[i] = Q6Dp4aStreamScratch{};
+    }
+    g_q6_dp4a_scratch_count = 0;
+}
+
+bool quantize_f32_to_q8_1(const float* x_dev,
+                          int8_t* out_q8_dev,
+                          float* out_sc_dev,
+                          uint32_t batch,
+                          uint32_t cols,
+                          void* stream,
+                          std::string& err,
+                          int32_t* out_sum_dev) {
+    if (batch == 0u || cols == 0u) return true;
+    if (x_dev == nullptr || out_q8_dev == nullptr || out_sc_dev == nullptr) {
+        err = "quantize_f32_to_q8_1: null pointer";
+        return false;
+    }
+    if ((cols & 31u) != 0u) {
+        err = "quantize_f32_to_q8_1 requires cols % 32 == 0";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const bool has_sum = (out_sum_dev != nullptr);
+    const bool vec4_ok = ((reinterpret_cast<uintptr_t>(x_dev) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(out_q8_dev) & 3u) == 0u);
+    if (vec4_ok) {
+        const uint32_t work4 = cols >> 2;
+        const uint32_t block = (work4 < 256u) ? ((work4 + 31u) & ~31u) : 256u;
+        const dim3 grid((work4 + block - 1u) / block, batch);
+        if (has_sum) {
+            return ::extensa::pdl_launch("quantize_f32_to_q8_1_vec4", err,
+                                         quantize_f32_to_q8_1_vec4_kernel<true>,
+                                         grid, dim3(block), 0, cs,
+                                         x_dev, out_q8_dev, out_sc_dev, out_sum_dev, cols);
+        }
+        return ::extensa::pdl_launch("quantize_f32_to_q8_1_vec4", err,
+                                     quantize_f32_to_q8_1_vec4_kernel<false>,
+                                     grid, dim3(block), 0, cs,
+                                     x_dev, out_q8_dev, out_sc_dev, out_sum_dev, cols);
+    }
+    const dim3 grid((cols + 255u) / 256u, batch);
+    if (has_sum) {
+        return ::extensa::pdl_launch("quantize_f32_to_q8_1_scalar", err,
+                                     quantize_f32_to_q8_1_scalar_kernel<true>,
+                                     grid, dim3(256u), 0, cs,
+                                     x_dev, out_q8_dev, out_sc_dev, out_sum_dev, cols);
+    }
+    return ::extensa::pdl_launch("quantize_f32_to_q8_1_scalar", err,
+                                 quantize_f32_to_q8_1_scalar_kernel<false>,
+                                 grid, dim3(256u), 0, cs,
+                                 x_dev, out_q8_dev, out_sc_dev, out_sum_dev, cols);
+}
+
+bool gemv_q6_dp4a_prequant(const Q6Matrix& w,
+                           const int8_t* x_q8_dev,
+                           const float* x_sc_dev,
+                           float* y_dev,
+                           uint32_t batch,
+                           void* stream,
+                           std::string& err,
+                           const int32_t* x_sum_dev) {
+    if (batch == 0u || w.rows == 0u || w.cols == 0u) return true;
+    if (w.bf16_ref != nullptr || w.is_nvfp4() || q6_is_bitplane(w) ||
+        w.blocks == nullptr || w.row_scales == nullptr) {
+        err = "gemv_q6_dp4a_prequant requires packed Q6Block1024 weights (not BF16/NVFP4/bitplane)";
+        return false;
+    }
+    if ((w.cols & 1023u) != 0u) {
+        err = "gemv_q6_dp4a_prequant requires cols % 1024 == 0";
+        return false;
+    }
+    if (x_q8_dev == nullptr || x_sc_dev == nullptr || y_dev == nullptr) {
+        err = "gemv_q6_dp4a_prequant: null pointer";
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(x_q8_dev) & 15u) != 0u) {
+        err = "gemv_q6_dp4a_prequant requires 16-byte aligned x_q8_dev";
+        return false;
+    }
+    if (((reinterpret_cast<uintptr_t>(x_sc_dev) & 3u) != 0u) ||
+        (x_sum_dev != nullptr && (reinterpret_cast<uintptr_t>(x_sum_dev) & 3u) != 0u)) {
+        err = "gemv_q6_dp4a_prequant requires 4-byte aligned x_sc_dev/x_sum_dev";
+        return false;
+    }
+
+    auto cs = static_cast<cudaStream_t>(stream);
+    const dim3 block(32u, 4u);
+    const uint32_t row_blks = (w.rows + 3u) / 4u;
+    const bool use_pdl = pdl_v2_enabled() && large_blackwell_decode();
+
+    auto dispatch = [&]<bool HasSum>() -> bool {
+        if (batch == 1u) {
+            if (use_pdl) {
+                return ::extensa::pdl_launch("gemv_q6_dp4a_prequant_b1", err,
+                                             gemv_q6_dp4a_prequant_b1_kernel<HasSum>,
+                                             dim3(row_blks), block, 0, cs,
+                                             w.blocks, w.row_scales, x_q8_dev, x_sc_dev, x_sum_dev,
+                                             y_dev, w.rows, w.cols);
+            }
+            gemv_q6_dp4a_prequant_b1_kernel<HasSum><<<dim3(row_blks), block, 0, cs>>>(
+                w.blocks, w.row_scales, x_q8_dev, x_sc_dev, x_sum_dev, y_dev, w.rows, w.cols);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                err = std::string("gemv_q6_dp4a_prequant_b1 launch: ") + cudaGetErrorString(e);
+                return false;
+            }
+            return true;
+        }
+        auto launch_b = [&]<int B>() -> bool {
+            if (use_pdl) {
+                return ::extensa::pdl_launch("gemv_q6_dp4a_prequant_batch", err,
+                                             gemv_q6_dp4a_prequant_batch_kernel<B, HasSum>,
+                                             dim3(row_blks), block, 0, cs,
+                                             w.blocks, w.row_scales, x_q8_dev, x_sc_dev, x_sum_dev,
+                                             y_dev, w.rows, w.cols);
+            }
+            gemv_q6_dp4a_prequant_batch_kernel<B, HasSum><<<dim3(row_blks), block, 0, cs>>>(
+                w.blocks, w.row_scales, x_q8_dev, x_sc_dev, x_sum_dev, y_dev, w.rows, w.cols);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                err = std::string("gemv_q6_dp4a_prequant_batch launch: ") + cudaGetErrorString(e);
+                return false;
+            }
+            return true;
+        };
+        switch (batch) {
+            case 2u: return launch_b.template operator()<2>();
+            case 3u: return launch_b.template operator()<3>();
+            case 4u: return launch_b.template operator()<4>();
+            case 5u: return launch_b.template operator()<5>();
+            case 6u: return launch_b.template operator()<6>();
+            case 7u: return launch_b.template operator()<7>();
+            case 8u: return launch_b.template operator()<8>();
+            default: {
+                const uint32_t n_tiles = (batch + 7u) >> 3;
+                if (use_pdl) {
+                    return ::extensa::pdl_launch("gemv_q6_dp4a_prequant_tiled", err,
+                                                 gemv_q6_dp4a_prequant_tiled_kernel<HasSum>,
+                                                 dim3(row_blks * n_tiles), block, 0, cs,
+                                                 w.blocks, w.row_scales, x_q8_dev, x_sc_dev, x_sum_dev,
+                                                 y_dev, batch, w.rows, w.cols, n_tiles);
+                }
+                gemv_q6_dp4a_prequant_tiled_kernel<HasSum><<<dim3(row_blks * n_tiles), block, 0, cs>>>(
+                    w.blocks, w.row_scales, x_q8_dev, x_sc_dev, x_sum_dev,
+                    y_dev, batch, w.rows, w.cols, n_tiles);
+                const cudaError_t e = cudaGetLastError();
+                if (e != cudaSuccess) {
+                    err = std::string("gemv_q6_dp4a_prequant_tiled launch: ") + cudaGetErrorString(e);
+                    return false;
+                }
+                return true;
+            }
+        }
+    };
+
+    if (x_sum_dev != nullptr) {
+        return dispatch.template operator()<true>();
+    }
+    return dispatch.template operator()<false>();
 }
 
 

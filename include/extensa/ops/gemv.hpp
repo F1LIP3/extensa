@@ -77,11 +77,98 @@ bool gemv_q6_batch_exact(const Q6Matrix& w,
                          std::string& err);
 
 // Opt-in q8_1 INT8-activation __dp4a Q6_32 dense GEMV (EXTENSA_Q6_DP4A=0|1, default 0):
-// Quantizes FP32 activations on the fly in SMEM (per-32 symmetric INT8 + FP32 scale) and
-// runs 4x __dp4a per 16 Q6 weights in gemv_q6 (B=1) and gemv_q6_batch_exact (B=2..32+).
+// Uses per-32 symmetric INT8 + FP32 scale activations with 4x __dp4a per 16 Q6 weights
+// in gemv_q6 (B=1) and gemv_q6_batch_exact (B=2..32+).
 bool q6_dp4a_enabled();
 void q6_dp4a_set_override(int mode);
 int q6_dp4a_get_override();
+
+// Shared pre-quantized per-32 symmetric INT8 activation view (Q8_1):
+//   q[b * cols + i]        : signed int8 in [-127, 127], linear order (16-byte aligned)
+//   sc[b * (cols/32) + g]  : FP32 scale = amax(x[b, g*32..g*32+31]) / 127.0f
+//   sum[b * (cols/32) + g] : optional int32 exact (32 * sum_{i=0..31} q[i]) for zero-overhead
+//                            Q6 (u6 - 32) bias folding in gemv_q6_dp4a_prequant.
+// For dim=3072, B=1: 3072 B (q) + 384 B (sc) [+ 384 B (sum)] = 3,456 B [3,840 B] (100% L2-resident).
+struct Q8_1Vec {
+    int8_t* q = nullptr;
+    float* sc = nullptr;
+    int32_t* sum = nullptr;
+};
+
+inline constexpr uint64_t q8_1_vec_q_bytes(uint32_t batch, uint32_t cols) {
+    return (static_cast<uint64_t>(batch) * cols + 255ull) & ~255ull;
+}
+
+inline constexpr uint64_t q8_1_vec_sc_bytes(uint32_t batch, uint32_t cols) {
+    return (static_cast<uint64_t>(batch) * (cols >> 5) * sizeof(float) + 255ull) & ~255ull;
+}
+
+inline constexpr uint64_t q8_1_vec_total_bytes(uint32_t batch, uint32_t cols, bool with_sum = true) {
+    return q8_1_vec_q_bytes(batch, cols) + (with_sum ? 2ull : 1ull) * q8_1_vec_sc_bytes(batch, cols);
+}
+
+// Slice a single 256-byte-aligned device buffer (sized >= q8_1_vec_total_bytes) into a Q8_1Vec view.
+inline Q8_1Vec q8_1_vec_from_buf(void* buf, uint32_t batch, uint32_t cols, bool with_sum = true) {
+    auto* base = static_cast<uint8_t*>(buf);
+    const uint64_t qb = q8_1_vec_q_bytes(batch, cols);
+    const uint64_t sb = q8_1_vec_sc_bytes(batch, cols);
+    Q8_1Vec v{};
+    v.q = reinterpret_cast<int8_t*>(base);
+    v.sc = reinterpret_cast<float*>(base + qb);
+    v.sum = with_sum ? reinterpret_cast<int32_t*>(base + qb + sb) : nullptr;
+    return v;
+}
+
+// Vectorized per-32 symmetric FP32 -> Q8_1 activation quantizer (float4, 8 threads/group,
+// 0 SMEM, PDL-launched). Requires cols % 32 == 0.
+// Optional out_sum_dev stores exact (32 * sum_{i=0..31} q[i]) per 32-element group.
+bool quantize_f32_to_q8_1(const float* x_dev,
+                          int8_t* out_q8_dev,
+                          float* out_sc_dev,
+                          uint32_t batch,
+                          uint32_t cols,
+                          void* stream,
+                          std::string& err,
+                          int32_t* out_sum_dev = nullptr);
+
+inline bool quantize_f32_to_q8_1(const float* x_dev,
+                                 const Q8_1Vec& out,
+                                 uint32_t batch,
+                                 uint32_t cols,
+                                 void* stream,
+                                 std::string& err) {
+    return quantize_f32_to_q8_1(x_dev, out.q, out.sc, batch, cols, stream, err, out.sum);
+}
+
+// Zero-SMEM-quant pre-quantized Q8_1 __dp4a Q6_32 GEMV for B=1, B=2..8, and B>=9:
+// Reads Q6 weights once across up to 8 batch tokens, streams linear Q8_1 directly from L2
+// (0 SMEM, 0 __syncthreads(), PDL-v2 blk=0 weight preload), and folds exact (u6 - 32) bias
+// (zero extra sum ops when x_sum_dev is provided; bit-identical inline __dp4a fallback if null).
+// Requires packed Q6Block1024 weights (cols % 1024 == 0) and 16-byte aligned x_q8_dev.
+bool gemv_q6_dp4a_prequant(const Q6Matrix& w,
+                           const int8_t* x_q8_dev,
+                           const float* x_sc_dev,
+                           float* y_dev,
+                           uint32_t batch,
+                           void* stream,
+                           std::string& err,
+                           const int32_t* x_sum_dev = nullptr);
+
+inline bool gemv_q6_dp4a_prequant(const Q6Matrix& w,
+                                  const Q8_1Vec& x,
+                                  float* y_dev,
+                                  uint32_t batch,
+                                  void* stream,
+                                  std::string& err) {
+    return gemv_q6_dp4a_prequant(w, x.q, x.sc, y_dev, batch, stream, err, x.sum);
+}
+
+// Optional pre-allocation and teardown hooks for the per-stream reusable Q8_1 scratch used
+// by gemv_q6 / gemv_q6_batch_exact when EXTENSA_Q6_DP4A=1 (call ensure_q6_dp4a_scratch outside
+// CUDA stream capture so captured graphs use the zero-SMEM prequant path; reset with
+// free_device_mem=false after cudaDeviceReset).
+bool ensure_q6_dp4a_scratch(void* stream, uint32_t max_batch, uint32_t max_cols, std::string& err);
+void reset_q6_dp4a_scratch_state(bool free_device_mem = false);
 
 // Fused multi-projection GDN input decode GEMV (1 launch instead of 3 -> -60 launches/round!):
 //   y_qkv = w_qkv @ x,  y_z = w_z @ x,  y_a = w_in_a_bf16 @ x,  y_b = w_in_b_bf16 @ x

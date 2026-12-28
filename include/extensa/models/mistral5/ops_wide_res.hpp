@@ -52,7 +52,10 @@ bool wide_res_read_rmsnorm(const uint16_t* H_bf16_dev,
                            void* stream,
                            std::string& err,
                            uint32_t num_streams = kDefaultWideResStreams,
-                           WideResFp8QuantOut fp8_out = {});
+                           WideResFp8QuantOut fp8_out = {},
+                           int8_t* out_q8_dev = nullptr,
+                           float* out_q8_sc_dev = nullptr,
+                           int32_t* out_q8_sum_dev = nullptr);
 
 // Overload accepting BF16 RMSNorm weight gamma [dim].
 bool wide_res_read_rmsnorm_bf16_gamma(const uint16_t* H_bf16_dev,
@@ -66,7 +69,10 @@ bool wide_res_read_rmsnorm_bf16_gamma(const uint16_t* H_bf16_dev,
                                       void* stream,
                                       std::string& err,
                                       uint32_t num_streams = kDefaultWideResStreams,
-                                      WideResFp8QuantOut fp8_out = {});
+                                      WideResFp8QuantOut fp8_out = {},
+                                      int8_t* out_q8_dev = nullptr,
+                                      float* out_q8_sc_dev = nullptr,
+                                      int32_t* out_q8_sum_dev = nullptr);
 
 // Wide-residual Write in strict FP32 before rounding once to BF16:
 //   rho_s = 1.0f - max_forget * sigmoid(-retention_logits[s])
@@ -114,6 +120,9 @@ struct WideWriteDualReadParams {
     uint16_t* out1_bf16 = nullptr;               // optional [batch, dim] BF16
     float* out1_f32 = nullptr;                   // optional [batch, dim] FP32
     WideResFp8QuantOut out1_fp8 = {};            // optional per-32 MXFP8 quant
+    int8_t* out1_q8 = nullptr;                   // optional [batch, dim] per-32 symmetric INT8 (Q8_1)
+    float* out1_q8_sc = nullptr;                 // optional [batch, dim/32] FP32 Q8_1 scale (required if out1_q8 != nullptr)
+    int32_t* out1_q8_sum = nullptr;              // optional [batch, dim/32] exact 32*sum(q) for zero-overhead Q6 bias fold
 
     // Read 2 (optional: shortcut_moe_reader + shortcut_moe_pre_norm; skipped if read2_logits == nullptr):
     const float* read2_logits = nullptr;         // [num_streams] FP32
@@ -122,6 +131,9 @@ struct WideWriteDualReadParams {
     uint16_t* out2_bf16 = nullptr;               // optional [batch, dim] BF16
     float* out2_f32 = nullptr;                   // optional [batch, dim] FP32
     WideResFp8QuantOut out2_fp8 = {};            // optional per-32 MXFP8 quant
+    int8_t* out2_q8 = nullptr;                   // optional [batch, dim] per-32 symmetric INT8 (Q8_1)
+    float* out2_q8_sc = nullptr;                 // optional [batch, dim/32] FP32 Q8_1 scale (required if out2_q8 != nullptr)
+    int32_t* out2_q8_sum = nullptr;              // optional [batch, dim/32] exact 32*sum(q) for zero-overhead Q6 bias fold
 
     bool gamma_is_bf16 = false;
     uint32_t dim = 3072u;

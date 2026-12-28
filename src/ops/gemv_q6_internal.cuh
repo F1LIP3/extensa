@@ -147,6 +147,55 @@ __device__ __forceinline__ float q6_dp4a_chunk16_accum(int w02x,
     return fmaf(static_cast<float>(idot), gs * __uint_as_float(xmeta.y), acc);
 }
 
+// Accumulate one 16-weight half-chunk directly from pre-quantized linear Q8_1 (uint4 = 16
+// contiguous signed int8 bytes) in L2, pairing adjacent even/odd lanes into a 32-element group:
+//   - 4x __byte_perm (PRMT) permutes linear [e0..e15] into Q6Block1024Pod dp4a order
+//   - 4x __dp4a computes unsigned u6 * int8 dot product (8x __dp4a per 32-element group)
+//   - 1x __shfl_xor_sync(..., 1) combines the two 16-element halves in exact int32
+//   - Subtracts exact 32 * sum_{0..31} q[i] (precomputed when HasSum, or inline __dp4a fallback)
+//   - Only even lanes perform I2F + FMUL + FFMA (half the FP32 ops & half the scale loads; odd lanes keep acc=0)
+template <bool HasSum>
+__device__ __forceinline__ float q6_dp4a_prequant_chunk16_accum(int w02x,
+                                                                int w13x,
+                                                                int w02y,
+                                                                int w13y,
+                                                                uint4 x_lin,
+                                                                float gs_even,
+                                                                float x_sc_even,
+                                                                int32_t x_sum32_even,
+                                                                uint32_t lane,
+                                                                float acc) {
+    const int x02x = static_cast<int>(__byte_perm(x_lin.x, x_lin.y, 0x5140u));
+    const int x13x = static_cast<int>(__byte_perm(x_lin.x, x_lin.y, 0x7362u));
+    const int x02y = static_cast<int>(__byte_perm(x_lin.z, x_lin.w, 0x5140u));
+    const int x13y = static_cast<int>(__byte_perm(x_lin.z, x_lin.w, 0x7362u));
+
+    int32_t d = __dp4a(w02x, x02x, 0);
+    d = __dp4a(w13x, x13x, d);
+    d = __dp4a(w02y, x02y, d);
+    d = __dp4a(w13y, x13y, d);
+
+    const int32_t d32 = d + __shfl_xor_sync(0xffffffffu, d, 1);
+
+    int32_t bias32;
+    if constexpr (HasSum) {
+        bias32 = x_sum32_even;
+    } else {
+        int32_t s16 = __dp4a(0x01010101, static_cast<int>(x_lin.x), 0);
+        s16 = __dp4a(0x01010101, static_cast<int>(x_lin.y), s16);
+        s16 = __dp4a(0x01010101, static_cast<int>(x_lin.z), s16);
+        s16 = __dp4a(0x01010101, static_cast<int>(x_lin.w), s16);
+        const int32_t s32 = s16 + __shfl_xor_sync(0xffffffffu, s16, 1);
+        bias32 = s32 << 5;
+    }
+
+    if ((lane & 1u) == 0u) {
+        const int32_t idot = d32 - bias32;
+        acc = fmaf(static_cast<float>(idot), gs_even * x_sc_even, acc);
+    }
+    return acc;
+}
+
 bool try_launch_bp_warp(const Q6Matrix& w,
                         const float* x_dev,
                         float* y_dev,
