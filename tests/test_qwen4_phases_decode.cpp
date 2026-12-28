@@ -11,6 +11,11 @@
 #include "extensa/ops/detail/fp16_scalar.hpp"
 #include "test_w2_sc6.hpp"
 #include <limits>
+
+namespace extensa::ops {
+int bw120_hc_shared_get_override();
+void bw120_hc_shared_set_override(int mode);
+}
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -122,6 +127,12 @@ static void test_large_blackwell_hc_router() {
     EXTENSA_ASSERT_MSG(cuda_stream_create(stream, err), err.c_str());
     auto* dn16 = static_cast<uint16_t*>(arena.alloc(B * D * sizeof(uint16_t), 256));
     std::vector<uint16_t> norm16(B * D);
+    // Legacy test asserts exact SplitK=8 FP16 partial scratch layout; force BW120 DSM cluster off and restore.
+    struct ScopedBw120Off {
+        int prev;
+        ScopedBw120Off() : prev(ops::bw120_hc_shared_get_override()) { ops::bw120_hc_shared_set_override(0); }
+        ~ScopedBw120Off() { ops::bw120_hc_shared_set_override(prev); }
+    } bw120_off_guard;
     for (uint32_t batch : {1u, 2u, 3u, 4u, 5u, 7u, 8u}) {
         std::vector<float> first, observed(batch * (H + L + 2 * D));
         std::vector<uint16_t> partial(8 * batch * L);
