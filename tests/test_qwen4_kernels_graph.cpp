@@ -1617,17 +1617,30 @@ void test_wide_verify_v16_indexer_replay() {
 
     constexpr uint32_t kBatch = DecodeGraphManager::kWideVerifyBatch;  // 16
     constexpr int32_t kBudget = static_cast<int32_t>(S::kIdxBudget);   // 2048
-    constexpr uint32_t kTotalBlocks = 1024u;                           // 4096 tokens
+    constexpr uint32_t kNumPages = 4u;                                 // 4 * 1024 = 4096 tokens (1024 blocks)
+    constexpr uint32_t kTotalTokens = kNumPages * kernels::QsaKvView::kPageTokens;
+    constexpr uint32_t kFillChunk = 256u;
     constexpr uint32_t kScoresStride = 1024u;
     constexpr uint32_t kIdxDim = S::kIdxHeadDim;                       // 128
     constexpr uint32_t kIdxHeads = S::kIdxQHeads;                      // 4
     constexpr uint32_t kIdxProj = S::kIdxProjOut;                      // 640
     const size_t par_scratch_bytes = kernels::qsa_radix_par_scratch_bytes(8u);
 
+    // Production Qwen4 always runs with paged FP8 pooled-k (kv.idx_fp8 = true), which is the
+    // exact code path in qsa_indexer_select_window that consumes dynamic base_pos_dev / second_base_pos.
+    kernels::QsaKvView kv{};
+    kv.layer_idx = 0u;
+    kv.q4_kv = false;
+    kv.idx_fp8 = true;
+    const uint64_t page_bytes = kv.layer_stride();
+
     const size_t arena_bytes =
+        align_up(static_cast<size_t>(kNumPages) * page_bytes, 256) +
+        align_up(static_cast<size_t>(kNumPages) * sizeof(uint8_t*), 256) +
         align_up(static_cast<size_t>(kBatch) * kIdxProj * sizeof(float), 256) +
-        align_up(static_cast<size_t>(kIdxDim) * sizeof(float), 256) +
-        align_up(static_cast<size_t>(kTotalBlocks) * kIdxDim * sizeof(float), 256) +
+        align_up(static_cast<size_t>(kFillChunk) * kIdxProj * sizeof(float), 256) +
+        2ull * align_up(static_cast<size_t>(kIdxDim) * sizeof(float), 256) +
+        align_up(4ull * kIdxDim * sizeof(float), 256) +
         align_up(8ull * kScoresStride * sizeof(float), 256) +
         2ull * align_up(static_cast<size_t>(kBatch) * static_cast<uint32_t>(kBudget) * sizeof(int32_t), 256) +
         align_up(par_scratch_bytes, 256) +
@@ -1635,32 +1648,53 @@ void test_wide_verify_v16_indexer_replay() {
     VramArena arena;
     EXTENSA_ASSERT_MSG(arena.init(arena_bytes, err), err.c_str());
 
+    auto* d_kv_pages = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(kNumPages) * page_bytes, 256));
+    auto* d_kv_ptrs = static_cast<uint8_t**>(arena.alloc(static_cast<size_t>(kNumPages) * sizeof(uint8_t*), 256));
     auto* d_idx_q = static_cast<float*>(arena.alloc(static_cast<size_t>(kBatch) * kIdxProj * sizeof(float), 256));
+    auto* d_fill_qk = static_cast<float*>(arena.alloc(static_cast<size_t>(kFillChunk) * kIdxProj * sizeof(float), 256));
     auto* d_idx_q_ln = static_cast<float*>(arena.alloc(static_cast<size_t>(kIdxDim) * sizeof(float), 256));
-    auto* d_pooled = static_cast<float*>(arena.alloc(static_cast<size_t>(kTotalBlocks) * kIdxDim * sizeof(float), 256));
+    auto* d_idx_k_ln = static_cast<float*>(arena.alloc(static_cast<size_t>(kIdxDim) * sizeof(float), 256));
+    auto* d_idx_tail = static_cast<float*>(arena.alloc(4ull * kIdxDim * sizeof(float), 256));
     auto* d_scores = static_cast<float*>(arena.alloc(8ull * kScoresStride * sizeof(float), 256));
     auto* d_cells_graph = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(kBatch) * static_cast<uint32_t>(kBudget) * sizeof(int32_t), 256));
     auto* d_cells_eager = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(kBatch) * static_cast<uint32_t>(kBudget) * sizeof(int32_t), 256));
     void* d_par_scratch = arena.alloc(par_scratch_bytes, 256);
 
-    // Deterministic non-zero inputs: give late blocks (> 512) varied high-magnitude keys so advancing base_pos
+    EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_kv_pages, static_cast<size_t>(kNumPages) * page_bytes, stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_idx_tail, 4ull * kIdxDim * sizeof(float), stream, err), err.c_str());
+    uint8_t* h_kv_ptrs[kNumPages];
+    for (uint32_t p = 0u; p < kNumPages; ++p) h_kv_ptrs[p] = d_kv_pages + static_cast<size_t>(p) * page_bytes;
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_kv_ptrs, h_kv_ptrs, sizeof(h_kv_ptrs), stream, err), err.c_str());
+    kv.pages = d_kv_ptrs;
+
+    // Deterministic non-zero inputs: populate 4096 tokens of paged FP8 pooled-k via the real
+    // qsa_indexer_append_k_window kernel, boosting late blocks (>= 520) so advancing base_pos
     // genuinely changes the top-512 selected blocks and tail cells in rows 8..15.
     std::mt19937 rng(0x50901616u);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
     std::vector<float> h_idx_q(static_cast<size_t>(kBatch) * kIdxProj);
-    std::vector<float> h_idx_q_ln(kIdxDim, 1.0f);
-    std::vector<float> h_pooled(static_cast<size_t>(kTotalBlocks) * kIdxDim);
+    std::vector<float> h_idx_ln(kIdxDim, 1.0f);
+    std::vector<float> h_fill_qk(static_cast<size_t>(kFillChunk) * kIdxProj);
     for (float& v : h_idx_q) v = dist(rng);
-    for (uint32_t b = 0; b < kTotalBlocks; ++b) {
-        const float boost = (b >= 520u && (b % 5u == 0u)) ? 2.5f : 1.0f;
-        for (uint32_t d = 0; d < kIdxDim; ++d) {
-            h_pooled[static_cast<size_t>(b) * kIdxDim + d] = dist(rng) * boost;
-        }
-    }
     EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_idx_q, h_idx_q.data(), h_idx_q.size() * sizeof(float), stream, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_idx_q_ln, h_idx_q_ln.data(), h_idx_q_ln.size() * sizeof(float), stream, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_pooled, h_pooled.data(), h_pooled.size() * sizeof(float), stream, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_idx_q_ln, h_idx_ln.data(), h_idx_ln.size() * sizeof(float), stream, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_idx_k_ln, h_idx_ln.data(), h_idx_ln.size() * sizeof(float), stream, err), err.c_str());
+    for (uint32_t tok = 0u; tok < kTotalTokens; tok += kFillChunk) {
+        for (uint32_t i = 0u; i < kFillChunk; ++i) {
+            const uint32_t blk = (tok + i) >> 2;
+            const float boost = (blk >= 520u && (blk % 5u == 0u)) ? 2.5f : 1.0f;
+            float* row = h_fill_qk.data() + static_cast<size_t>(i) * kIdxProj;
+            for (uint32_t d = 0u; d < kIdxProj; ++d) {
+                row[d] = dist(rng) * boost;
+            }
+        }
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_fill_qk, h_fill_qk.data(), h_fill_qk.size() * sizeof(float), stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::qsa_indexer_append_k_window(
+            d_fill_qk, kIdxProj, kIdxHeads * kIdxDim, d_idx_k_ln, d_idx_tail, nullptr,
+            static_cast<int32_t>(tok), kFillChunk, kIdxDim, S::kQsaRopeDim, 1e-6f, 1e7,
+            nullptr, 0u, 0u, stream, err, kv), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+    }
 
     DecodeGraphManager graphs;
     EXTENSA_ASSERT_MSG(graphs.init(err), err.c_str());
@@ -1686,12 +1720,12 @@ void test_wide_verify_v16_indexer_replay() {
         for (uint32_t off = 0u; off < kBatch; off += 8u) {
             const int32_t* bp = (off == 0u) ? &dp->base_pos : &dp->second_base_pos;
             if (!kernels::qsa_indexer_select_window(
-                    d_idx_q + static_cast<size_t>(off) * kIdxProj, kIdxProj, d_idx_q_ln, d_pooled,
+                    d_idx_q + static_cast<size_t>(off) * kIdxProj, kIdxProj, d_idx_q_ln, nullptr,
                     d_scores, kScoresStride,
                     d_cells_graph + static_cast<size_t>(off) * static_cast<uint32_t>(kBudget),
-                    /*base_pos=*/2100 + static_cast<int32_t>(off), 8u, kBudget,
+                    /*base_pos=*/2101 + static_cast<int32_t>(off), 8u, kBudget,
                     kIdxHeads, kIdxDim, S::kQsaRopeDim, 1e-6f, 1e7, stream, rerr,
-                    kernels::QsaKvView{}, 0u, 0, nullptr, false, false, d_par_scratch,
+                    kv, 0u, 0, nullptr, false, false, d_par_scratch,
                     TreeSpecDesc{}, bp, &dp->rope_delta)) {
                 return false;
             }
@@ -1702,9 +1736,11 @@ void test_wide_verify_v16_indexer_replay() {
 
     std::vector<int32_t> h_graph(static_cast<size_t>(kBatch) * static_cast<uint32_t>(kBudget), -1);
     std::vector<int32_t> h_eager(static_cast<size_t>(kBatch) * static_cast<uint32_t>(kBudget), -2);
+    std::vector<int32_t> h_step0;
 
-    // Capture at base_pos=2100, then replay TWICE at advancing positions (2700, 3500) without recapturing.
-    const int32_t test_positions[3] = {2100, 2700, 3500};
+    // Capture at base_pos=2101, then replay TWICE at advancing positions (2702, 3503) without recapturing.
+    // Non-multiple-of-4 positions exercise tail lengths 1, 2, 3 on row 15 and cross page boundaries.
+    const int32_t test_positions[3] = {2101, 2702, 3503};
     for (int step = 0; step < 3; ++step) {
         const int32_t pos = test_positions[step];
         DecodeGraphParams params{};
@@ -1720,12 +1756,12 @@ void test_wide_verify_v16_indexer_replay() {
         // Eager reference split-by-8 at exact (pos, pos + 8)
         for (uint32_t off = 0u; off < kBatch; off += 8u) {
             EXTENSA_ASSERT_MSG(kernels::qsa_indexer_select_window(
-                d_idx_q + static_cast<size_t>(off) * kIdxProj, kIdxProj, d_idx_q_ln, d_pooled,
+                d_idx_q + static_cast<size_t>(off) * kIdxProj, kIdxProj, d_idx_q_ln, nullptr,
                 d_scores, kScoresStride,
                 d_cells_eager + static_cast<size_t>(off) * static_cast<uint32_t>(kBudget),
                 pos + static_cast<int32_t>(off), 8u, kBudget,
                 kIdxHeads, kIdxDim, S::kQsaRopeDim, 1e-6f, 1e7, stream, err,
-                kernels::QsaKvView{}, 0u, 0, nullptr, false, false, d_par_scratch,
+                kv, 0u, 0, nullptr, false, false, d_par_scratch,
                 TreeSpecDesc{}, nullptr, nullptr), err.c_str());
         }
         EXTENSA_ASSERT_MSG(cuda_copy_d2h_async(h_graph.data(), d_cells_graph, h_graph.size() * sizeof(int32_t), stream, err), err.c_str());
@@ -1745,10 +1781,16 @@ void test_wide_verify_v16_indexer_replay() {
                     EXTENSA_ASSERT(h_graph[base + c] == h_eager[base + c]);
                 }
             }
-            // Confirm dynamic advancement: last valid cell of row 15 must track pos + 15 (not baked 2115!).
-            if (row == kBatch - 1u && tail_cells > 0) {
+            // Confirm dynamic advancement: last valid cell of row 15 must track pos + 15 (not baked 2116!).
+            if (row == kBatch - 1u) {
+                EXTENSA_ASSERT(tail_cells > 0);
                 EXTENSA_ASSERT(h_graph[base + n_cells - 1] == pos + static_cast<int32_t>(row));
             }
+        }
+        if (step == 0) {
+            h_step0 = h_graph;
+        } else if (step == 2) {
+            EXTENSA_ASSERT(h_graph != h_step0);
         }
     }
 
@@ -1756,7 +1798,7 @@ void test_wide_verify_v16_indexer_replay() {
     EXTENSA_ASSERT(graphs.cached_bucket_count() == 0u && graphs.is_initialized());
     graphs.release();
     cuda_stream_destroy(stream);
-    std::printf("[PASS] test_wide_verify_v16_indexer_replay (V=16 sparse capture + 2x replay @ pos=2100/2700/3500: 100%% bit-exact)\n");
+    std::printf("[PASS] test_wide_verify_v16_indexer_replay (V=16 FP8-KV sparse capture + 2x replay @ pos=2101/2702/3503: 100%% bit-exact)\n");
 }
 
 static void test_wide_verify_bucket(void* stream) {
