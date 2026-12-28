@@ -128,15 +128,20 @@ inline uint32_t compute_nvme_stage_target_slots(
 
     uint32_t allowed = std::max<uint32_t>(current_slots, mandatory);
     if (proactive_want > allowed && layer_stride > 0u) {
+        const uint64_t chunk_total_slots =
+            static_cast<uint64_t>(num_qsa_layers - 1u) + static_cast<uint64_t>(chunk_slots);
         const uint64_t chunk_bytes =
-            static_cast<uint64_t>((num_qsa_layers - 1u) + chunk_slots) * layer_stride;
+            (chunk_total_slots > UINT64_MAX / layer_stride)
+                ? UINT64_MAX
+                : (chunk_total_slots * layer_stride);
         constexpr uint64_t kRamBufferBytes = 512ull << 20;
         const uint64_t safe_floor =
             (min_free_ram_bytes > UINT64_MAX - kRamBufferBytes)
                 ? UINT64_MAX
                 : (min_free_ram_bytes + kRamBufferBytes);
         if (mem_avail_bytes == 0u) {
-            const uint32_t conservative = std::min<uint32_t>(proactive_want, chunk_slots * 2u);
+            const uint32_t conservative = static_cast<uint32_t>(
+                std::min<uint64_t>(proactive_want, static_cast<uint64_t>(chunk_slots) * 2ull));
             allowed = std::max<uint32_t>(allowed, conservative);
         } else if (mem_avail_bytes > safe_floor && chunk_bytes > 0u) {
             const uint64_t surplus = mem_avail_bytes - safe_floor;
@@ -301,6 +306,7 @@ public:
         if (force) close();
         ring_failed_ = force;
     }
+    void set_timeout_ms_for_test(uint32_t ms) { timeout_ms_ = ms; }
     bool ring_active() const { return ring_ != nullptr; }
     bool ring_failed() const { return ring_failed_; }
     uint64_t uring_batches() const { return uring_batches_; }
@@ -316,6 +322,7 @@ private:
 
     ::io_uring* ring_{nullptr};
     bool ring_failed_{false};
+    uint32_t timeout_ms_{30000u};
     uint64_t uring_batches_{0};
     uint64_t pread_fallbacks_{0};
 };

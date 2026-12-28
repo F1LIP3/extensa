@@ -153,6 +153,14 @@ inline void test_nvme_stage_pool_sizing_and_multilayer_cpu() {
     // 7. Mandatory single-layer correctness floor (n_needed = 400 > 320, even under tight RAM): must return 448.
     EXTENSA_ASSERT(compute_nvme_stage_target_slots(400u, 500u, 64u, kQ4Stride, 2662ull * kMiB) == 448u);
 
+    // 7b. Overflow & zero-division hardening (huge chunk_slots / zero args / huge layer_stride).
+    EXTENSA_ASSERT(compute_nvme_stage_target_slots(0u, 100u, 64u, kQ4Stride, 16ull * kGiB) == 64u);
+    EXTENSA_ASSERT(compute_nvme_stage_target_slots(10u, 100u, 64u, kQ4Stride, 16ull * kGiB, 0u, 64u) == 64u);
+    EXTENSA_ASSERT(compute_nvme_stage_target_slots(10u, 100u, 64u, kQ4Stride, 16ull * kGiB, 10u, 0u) == 64u);
+    EXTENSA_ASSERT(compute_nvme_stage_target_slots(10u, 100u, 64u, UINT64_MAX / 2ull, 16ull * kGiB) == 64u);
+    EXTENSA_ASSERT(compute_nvme_stage_target_slots(1u, 100u, 0u, kQ4Stride, 0ull, 10u, 0x90000000u, 0xA0000000u) ==
+                   0x90000000u);
+
     // 8. End-to-end 10-layer LRU staging simulation proving cross-layer thrashing is eliminated.
     auto run_multilayer_sim = [](uint32_t pool_slots, uint32_t n_needed_per_layer,
                                  uint32_t& out_tok0_misses, uint32_t& out_tok1_misses,
@@ -431,6 +439,64 @@ inline void test_nvme_spill_linux_iouring_and_fallback_cpu() {
                 EXTENSA_ASSERT(got[j] == expected_byte(s, j));
             }
         }
+    }
+
+    // 5. Regression: mixed hard error + stalled SQE in one io_uring batch MUST fail immediately,
+    // cancel remaining in-flight SQEs cleanly, and NEVER fall into timed_out fallback and return true.
+    {
+        int pfd[2]{-1, -1};
+        if (::pipe(pfd) == 0) {
+            NvmeLinuxBatchReader pipe_reader;
+            pipe_reader.set_timeout_ms_for_test(500u);
+            uint8_t b0[64]{};
+            uint8_t b1[64]{};
+            // Non-zero offset (4096) on a pipe returns immediate -ESPIPE (hard_err);
+            // offset -1 blocks on empty pipe until cancelled by ring teardown.
+            const NvmeReadSlice mixed[2] = {
+                NvmeReadSlice{4096ull, b0, sizeof(b0)},
+                NvmeReadSlice{static_cast<uint64_t>(-1), b1, sizeof(b1)},
+            };
+            err.clear();
+            const bool ok = pipe_reader.read_batch(pfd[0], mixed, 2u, /*evict_page_cache=*/false, err);
+            EXTENSA_ASSERT(!ok);
+            EXTENSA_ASSERT(!err.empty());
+            // When io_uring ran (not pre-failed in sandbox), ring must be torn down to cancel the stalled SQE.
+            EXTENSA_ASSERT(!pipe_reader.ring_active());
+            ::close(pfd[0]);
+            ::close(pfd[1]);
+        }
+    }
+
+    // 5b. Regression: pure stalled io_uring batch hits -ETIME timeout, tears down ring, and falls back to pread.
+    {
+        int pfd[2]{-1, -1};
+        if (::pipe(pfd) == 0) {
+            NvmeLinuxBatchReader stall_reader;
+            stall_reader.set_timeout_ms_for_test(40u);
+            uint8_t b0[64]{};
+            uint8_t b1[64]{};
+            const NvmeReadSlice stalled[2] = {
+                NvmeReadSlice{static_cast<uint64_t>(-1), b0, sizeof(b0)},
+                NvmeReadSlice{static_cast<uint64_t>(-1), b1, sizeof(b1)},
+            };
+            err.clear();
+            const bool ok = stall_reader.read_batch(pfd[0], stalled, 2u, /*evict_page_cache=*/false, err);
+            EXTENSA_ASSERT(!ok);
+            EXTENSA_ASSERT(!err.empty());
+            EXTENSA_ASSERT(!stall_reader.ring_active() && stall_reader.ring_failed());
+            EXTENSA_ASSERT(stall_reader.pread_fallbacks() >= 1u);
+            ::close(pfd[0]);
+            ::close(pfd[1]);
+        }
+    }
+
+    // 6. Regression: off_t overflow guard rejects out-of-range offset cleanly without negative off_t UB.
+    {
+        uint8_t b[16]{};
+        err.clear();
+        const bool ok = reader.read_single_pread(fd, UINT64_MAX - 8ull, b, sizeof(b),
+                                                 /*evict_page_cache=*/true, err);
+        EXTENSA_ASSERT(!ok && !err.empty());
     }
 
     reader.close();

@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <thread>
 #ifndef _WIN32
@@ -33,6 +34,7 @@
 #endif
 #include <sys/stat.h>
 #include <unistd.h>
+static_assert(sizeof(off_t) >= 8, "64-bit off_t is required for >2 GiB NVMe spill files");
 #endif
 
 namespace extensa::models::qwen4_moe {
@@ -438,8 +440,8 @@ void Qwen4Engine::release() {
     }
     kv_pages_.clear();
     trim_host_kv_pool(0u);
-    release_nvme_stage_chunks();
     close_nvme_spill_file();
+    release_nvme_stage_chunks();
     nvme_page_layer_to_slot_.clear();
     h_nvme_cells_buf_.clear();
     h_nvme_spill_bounce_.clear();
@@ -1569,6 +1571,7 @@ bool NvmeLinuxBatchReader::ensure_ring() {
             rc = io_uring_queue_init_params(kNvmeSpillUringQd, ring, &params);
         }
         if (rc < 0) {
+            *ring = ::io_uring{};
             rc = io_uring_queue_init(kNvmeSpillUringQd, ring, 0);
         }
     }
@@ -1591,6 +1594,11 @@ bool NvmeLinuxBatchReader::read_single_pread(int fd, uint64_t offset, void* dst,
         err = "NVMe KV spill file not open";
         return false;
     }
+    const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    if (offset > max_off || nbytes > max_off - offset) {
+        err = "NVMe KV spill pread range overflows off_t";
+        return false;
+    }
     auto* p = static_cast<uint8_t*>(dst);
     uint64_t done = 0u;
     while (done < nbytes) {
@@ -1608,7 +1616,7 @@ bool NvmeLinuxBatchReader::read_single_pread(int fd, uint64_t offset, void* dst,
     }
     if (evict_page_cache) {
         const NvmeAlignedRange r = nvme_align_covering_range(offset, nbytes);
-        if (!r.empty()) {
+        if (!r.empty() && r.offset <= max_off && r.length <= max_off - r.offset) {
             (void) ::posix_fadvise(fd, static_cast<off_t>(r.offset), static_cast<off_t>(r.length),
                                    POSIX_FADV_DONTNEED);
         }
@@ -1634,7 +1642,7 @@ bool NvmeLinuxBatchReader::read_batch(int fd, const NvmeReadSlice* slices, uint3
         return true;
     }
 
-    constexpr uint32_t kBatchTimeoutMs = 30000u;
+    const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
     for (uint32_t base = 0u; base < count; base += kNvmeSpillUringQd) {
         const uint32_t cnt = std::min<uint32_t>(kNvmeSpillUringQd, count - base);
         if (cnt == 1u || ring_ == nullptr) {
@@ -1705,11 +1713,19 @@ bool NvmeLinuxBatchReader::read_batch(int fd, const NvmeReadSlice* slices, uint3
         bool timed_out = false;
         bool hard_err = false;
         std::string batch_err;
-        while (reaped < submitted) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
+        while (reaped < submitted && !hard_err) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                timed_out = true;
+                break;
+            }
+            const auto rem_ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
             io_uring_cqe* cqe_ptr = nullptr;
             __kernel_timespec ts{};
-            ts.tv_sec = static_cast<long long>(kBatchTimeoutMs / 1000u);
-            ts.tv_nsec = static_cast<long long>((kBatchTimeoutMs % 1000u) * 1000000ull);
+            ts.tv_sec = static_cast<long long>(rem_ns / 1000000000ll);
+            ts.tv_nsec = static_cast<long long>(rem_ns % 1000000000ll);
             const int wrc = io_uring_wait_cqe_timeout(ring_, &cqe_ptr, &ts);
             if (wrc == -EINTR) continue;
             if (wrc == -ETIME) {
@@ -1731,6 +1747,10 @@ bool NvmeLinuxBatchReader::read_batch(int fd, const NvmeReadSlice* slices, uint3
                 const uint64_t idx = io_uring_cqe_get_data64(cqe);
                 const int32_t res = cqe->res;
                 ++drained;
+#ifdef LIBURING_UDATA_TIMEOUT
+                // Pre-5.11 kernels without IORING_FEAT_EXT_ARG emit internal timeout CQEs.
+                if (idx == LIBURING_UDATA_TIMEOUT) continue;
+#endif
                 ++reaped;
                 if (idx >= cnt) {
                     hard_err = true;
@@ -1764,6 +1784,18 @@ bool NvmeLinuxBatchReader::read_batch(int fd, const NvmeReadSlice* slices, uint3
             }
         }
 
+        // Check hard_err BEFORE timed_out so a failed slice is never silently masked as success
+        // by a subsequent timeout fallback on another slice.
+        if (hard_err) {
+            if (reaped < submitted || timed_out) {
+                // Cancel any remaining in-flight SQEs before returning so buffers are never written after return.
+                close();
+                ring_failed_ = true;
+            }
+            err = batch_err.empty() ? "NVMe KV spill io_uring read failed" : batch_err;
+            return false;
+        }
+
         if (timed_out) {
             close();
             ring_failed_ = true;
@@ -1780,7 +1812,7 @@ bool NvmeLinuxBatchReader::read_batch(int fd, const NvmeReadSlice* slices, uint3
                 }
                 if (evict_page_cache) {
                     const NvmeAlignedRange r = nvme_align_covering_range(s.file_off, s.nbytes);
-                    if (!r.empty()) {
+                    if (!r.empty() && r.offset <= max_off && r.length <= max_off - r.offset) {
                         (void) ::posix_fadvise(fd, static_cast<off_t>(r.offset),
                                                static_cast<off_t>(r.length), POSIX_FADV_DONTNEED);
                     }
@@ -1793,16 +1825,6 @@ bool NvmeLinuxBatchReader::read_batch(int fd, const NvmeReadSlice* slices, uint3
                 }
             }
             return true;
-        }
-
-        if (hard_err) {
-            if (reaped < submitted) {
-                // Cancel any remaining in-flight SQEs before returning so buffers are never written after return.
-                close();
-                ring_failed_ = true;
-            }
-            err = batch_err.empty() ? "NVMe KV spill io_uring read failed" : batch_err;
-            return false;
         }
 
         for (uint32_t i = 0u; i < cnt; ++i) {
@@ -1820,7 +1842,7 @@ bool NvmeLinuxBatchReader::read_batch(int fd, const NvmeReadSlice* slices, uint3
             for (uint32_t i = 0u; i < cnt; ++i) {
                 const auto& s = slices[base + i];
                 const NvmeAlignedRange r = nvme_align_covering_range(s.file_off, s.nbytes);
-                if (!r.empty()) {
+                if (!r.empty() && r.offset <= max_off && r.length <= max_off - r.offset) {
                     (void) ::posix_fadvise(fd, static_cast<off_t>(r.offset),
                                            static_cast<off_t>(r.length), POSIX_FADV_DONTNEED);
                 }
@@ -1858,10 +1880,13 @@ bool Qwen4Engine::write_nvme_spill_bytes(uint64_t offset, const void* src, uint6
         ::ResetEvent(ev);
         DWORD written = 0;
         const BOOL started = ::WriteFile(h, p + done, chunk, &written, &ov);
-        if (!started && ::GetLastError() != ERROR_IO_PENDING) {
-            err = "NVMe KV spill WriteFile failed: " + compat::win32_error_string(::GetLastError());
-            ok = false;
-            break;
+        if (!started) {
+            const DWORD gle = ::GetLastError();
+            if (gle != ERROR_IO_PENDING) {
+                err = "NVMe KV spill WriteFile failed: " + compat::win32_error_string(gle);
+                ok = false;
+                break;
+            }
         }
         DWORD transferred = 0;
         if (!::GetOverlappedResult(h, &ov, &transferred, TRUE)) {
@@ -1883,6 +1908,11 @@ bool Qwen4Engine::write_nvme_spill_bytes(uint64_t offset, const void* src, uint6
         err = "NVMe KV spill file not open";
         return false;
     }
+    const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    if (offset > max_off || nbytes > max_off - offset) {
+        err = "NVMe KV spill pwrite range overflows off_t";
+        return false;
+    }
     while (done < nbytes) {
         const ssize_t w = ::pwrite(nvme_spill_fd_, p + done, nbytes - done, static_cast<off_t>(offset + done));
         if (w < 0 && errno == EINTR) continue;
@@ -1898,7 +1928,11 @@ bool Qwen4Engine::write_nvme_spill_bytes(uint64_t offset, const void* src, uint6
     (void) ::sync_file_range(nvme_spill_fd_, static_cast<off_t>(offset), static_cast<off_t>(nbytes),
                              SYNC_FILE_RANGE_WRITE);
     const NvmeWriteEvictAction evict_act = nvme_write_evict_.on_write(offset, nbytes);
-    if (!evict_act.wait_range.empty()) {
+    if (!evict_act.wait_range.empty() &&
+        evict_act.wait_range.offset <= max_off &&
+        evict_act.wait_range.length <= max_off - evict_act.wait_range.offset &&
+        evict_act.evict_range.offset <= max_off &&
+        evict_act.evict_range.length <= max_off - evict_act.evict_range.offset) {
         (void) ::sync_file_range(nvme_spill_fd_,
                                  static_cast<off_t>(evict_act.wait_range.offset),
                                  static_cast<off_t>(evict_act.wait_range.length),
@@ -1939,10 +1973,13 @@ bool Qwen4Engine::read_nvme_spill_bytes(uint64_t offset, void* dst, uint64_t nby
         ::ResetEvent(ev);
         DWORD rd = 0;
         const BOOL started = ::ReadFile(h, p + done, chunk, &rd, &ov);
-        if (!started && ::GetLastError() != ERROR_IO_PENDING) {
-            err = "NVMe KV spill ReadFile failed: " + compat::win32_error_string(::GetLastError());
-            ok = false;
-            break;
+        if (!started) {
+            const DWORD gle = ::GetLastError();
+            if (gle != ERROR_IO_PENDING) {
+                err = "NVMe KV spill ReadFile failed: " + compat::win32_error_string(gle);
+                ok = false;
+                break;
+            }
         }
         DWORD transferred = 0;
         if (!::GetOverlappedResult(h, &ov, &transferred, TRUE)) {
@@ -2144,6 +2181,11 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
         // Phase B: read all missed layer slices directly into pinned-mapped staging buffers.
 #if defined(_WIN32)
         HANDLE hfile = static_cast<HANDLE>(nvme_spill_handle_);
+        if (hfile == nullptr) {
+            nvme_stage_phase_b_rollback(pending, n_read_miss, nvme_stage_slots_);
+            err = "NVMe KV spill file not open";
+            return false;
+        }
         constexpr uint32_t kBatch = 32u;
         const uint32_t ev_need = std::min<uint32_t>(kBatch, n_read_miss);
         HANDLE evs[kBatch]{};
@@ -2175,10 +2217,13 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
                 DWORD rd_now = 0;
                 const BOOL started = ::ReadFile(hfile, pending[base + i].dst_ptr,
                                                 static_cast<DWORD>(layer_stride), &rd_now, &ovs[i]);
-                if (!started && ::GetLastError() != ERROR_IO_PENDING) {
-                    all_ok = false;
-                    batch_err = "NVMe KV spill batch ReadFile failed: " + compat::win32_error_string(::GetLastError());
-                    break;
+                if (!started) {
+                    const DWORD gle = ::GetLastError();
+                    if (gle != ERROR_IO_PENDING) {
+                        all_ok = false;
+                        batch_err = "NVMe KV spill batch ReadFile failed: " + compat::win32_error_string(gle);
+                        break;
+                    }
                 }
                 ++started_cnt;
             }
