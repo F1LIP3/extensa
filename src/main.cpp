@@ -1039,6 +1039,28 @@ int cmd_generate_qwen4(const std::string& model_dir,
         std::fprintf(stderr, ")");
     }
     std::fprintf(stderr, "\n");
+    static const bool spec_round_timing_on = [] {
+        const char* e = std::getenv("EXTENSA_SPEC_ROUND_TIMING");
+        return (e != nullptr && e[0] != '\0' && std::atoi(e) != 0);
+    }();
+    if (spec_round_timing_on && ds.spec_rounds > 0) {
+        const double nr = static_cast<double>(ds.spec_rounds);
+        const double avg_v = static_cast<double>(ds.spec_v_sum) / nr;
+        const double avg_al = 1.0 + static_cast<double>(ds.spec_accepted) / nr;
+        const double draft_ms = ds.prof_dflash_draft_ms / nr;
+        const double verify_ms = ds.wall_target_fwd_ms / nr;
+        const double accept_ms = ds.wall_accept_ms / nr;
+        const double roll_ms = ds.prof_dflash_rollback_ms / nr;
+        const double commit_ms = ds.prof_dflash_commit_ms / nr;
+        const double total_ms = (dec_sec * 1000.0) / nr;
+        const double host_gap_ms = std::max(0.0, total_ms - draft_ms - verify_ms - accept_ms - roll_ms - commit_ms);
+        std::fprintf(stderr,
+                     "[spec-timing] rounds=%llu sam=%llu avg_V=%.2f avg_AL=%.2f | "
+                     "total=%.3f ms/r (draft=%.3f verify=%.3f accept=%.3f rollback=%.3f commit=%.3f host_gap=%.3f)\n",
+                     static_cast<unsigned long long>(ds.spec_rounds),
+                     static_cast<unsigned long long>(ds.spec_sam_rounds), avg_v, avg_al, total_ms,
+                     draft_ms, verify_ms, accept_ms, roll_ms, commit_ms, host_gap_ms);
+    }
     if (profile && ds.spec_rounds > 0) {
         const double nr = static_cast<double>(ds.spec_rounds);
         const double dec_hit_pct = 100.0 * ds.decode_expert_hits /

@@ -293,6 +293,7 @@ bool cuda_memset_zero(void* dst_dev, uint64_t bytes, std::string& err);
 bool cuda_memset_zero_async(void* dst_dev, uint64_t bytes, void* stream, std::string& err);
 bool cuda_sync(std::string& err);
 bool cuda_stream_create(void*& out_stream, std::string& err);
+bool cuda_stream_create_low_priority(void*& out_stream, std::string& err);
 void cuda_stream_destroy(void* stream);
 bool cuda_stream_sync(void* stream, std::string& err);
 // Consume allocation OOM so optional staging buffers cannot poison the next launch.

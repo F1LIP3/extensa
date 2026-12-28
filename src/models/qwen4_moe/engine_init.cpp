@@ -828,6 +828,15 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
                                 (ops::fused_moe_epilogue_enabled() || ops::b1_fusions_enabled()) && !blas_.is_sm61();
     // The expert cache is sized after the runtime arena. Budget from the same
     // estimate as the flat path, then require actual capacity before allocating.
+    // E1c: keep deferred GDN/PLE/QSA commit off critical-path SMs during next-round DFlash2 draft
+    // strictly on large Blackwell all_vram hosts (100% untouched on 8 GB / hybrid / <128 SM).
+    if (will_all_vram && ops::large_blackwell_decode()) {
+        if (commit_stream_) {
+            cuda_stream_destroy(commit_stream_);
+            commit_stream_ = nullptr;
+        }
+        if (!cuda_stream_create_low_priority(commit_stream_, err)) return false;
+    }
     const bool budget_w5c = unified_spec_graph_enabled() && drafter_ && will_all_vram &&
                             gdn_state_fp16_ && !w_->sc6_outlier_count && ops::large_blackwell_decode();
     const uint64_t w5_scratch_bytes =

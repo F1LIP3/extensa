@@ -34,6 +34,13 @@ struct ServeEngineStats {
     uint64_t spec_accepted{0};
     uint64_t spec_branch_b_wins{0};
     uint64_t grammar_forced_tokens{0};
+    uint64_t spec_sam_rounds{0};
+    uint64_t spec_v_sum{0};
+    double prof_dflash_draft_ms{0.0};
+    double wall_target_fwd_ms{0.0};
+    double wall_accept_ms{0.0};
+    double prof_dflash_rollback_ms{0.0};
+    double prof_dflash_commit_ms{0.0};
     uint32_t kv_spill_pages{0};
     int32_t live_lcp{-1}, radix_lcp{-1};
     RadixCacheStats radix{};
@@ -234,6 +241,13 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
         out.spec_accepted = s.spec_accepted;
         out.spec_branch_b_wins = s.spec_branch_b_wins;
         out.grammar_forced_tokens = s.grammar_forced_tokens;
+        out.spec_sam_rounds = s.spec_sam_rounds;
+        out.spec_v_sum = s.spec_v_sum;
+        out.prof_dflash_draft_ms = s.prof_dflash_draft_ms;
+        out.wall_target_fwd_ms = s.wall_target_fwd_ms;
+        out.wall_accept_ms = s.wall_accept_ms;
+        out.prof_dflash_rollback_ms = s.prof_dflash_rollback_ms;
+        out.prof_dflash_commit_ms = s.prof_dflash_commit_ms;
         out.radix = e->radix_cache_stats();
         if constexpr (requires { e->kv_spill_pages(); }) out.kv_spill_pages = e->kv_spill_pages();
         if constexpr (requires { e->kv_vram_cap_pages(); }) out.kv_vram_cap_pages = e->kv_vram_cap_pages();

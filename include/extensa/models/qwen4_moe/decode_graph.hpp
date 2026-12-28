@@ -19,12 +19,12 @@ constexpr uint32_t gpu_prefill_min_batch(bool resident_scratch, bool large_black
 
 // Wide V=16 greedy verify CUDA Graph policy (EXTENSA_WIDE_VERIFY_GRAPH):
 //   0 = legacy eager V=10..16 (and strictly 0 on 8 GB / RTX 5060 / hybrid hosts)
-//   1 = default on large Blackwell all_vram: capture/replay linear greedy V=16 graph + snap V in 9..15 -> 8
-//   2 = cap greedy SAM/Shadow-SAM/Suffix-cache verify width at 8 (direct A/B vs V=16 graph)
+//   1 = capture/replay linear greedy V=16 graph + snap V in 9..15 -> 8
+//   2 = default on large Blackwell all_vram: cap greedy SAM/Shadow-SAM/Suffix-cache verify width at 8
 constexpr int wide_verify_graph_mode_active(bool large_blackwell, bool all_vram, int env_val, int override_val) {
     if (!large_blackwell || !all_vram) return 0;
-    const int raw = (override_val >= 0) ? override_val : ((env_val >= 0) ? env_val : 1);
-    return (raw == 0 || raw == 1 || raw == 2) ? raw : 1;
+    const int raw = (override_val >= 0) ? override_val : ((env_val >= 0) ? env_val : 2);
+    return (raw == 0 || raw == 1 || raw == 2) ? raw : 2;
 }
 int wide_verify_graph_mode(bool all_vram);
 void wide_verify_graph_set_override(int mode);

@@ -623,9 +623,14 @@ void run_generation(socket_t fd,
     generated.reserve(max_tokens);
     res.stop_reason = StopReasonKind::MaxTokens;
 
+    static const bool spec_round_timing_on = [] {
+        const char* e = std::getenv("EXTENSA_SPEC_ROUND_TIMING");
+        return (e != nullptr && e[0] != '\0' && std::atoi(e) != 0);
+    }();
     const auto t_dec0 = std::chrono::steady_clock::now();
-    const uint64_t spec_rounds_before = engine.stats().spec_rounds;
-    const uint64_t spec_acc_before = engine.stats().spec_accepted;
+    const ServeEngineStats stats_before = engine.stats();
+    const uint64_t spec_rounds_before = stats_before.spec_rounds;
+    const uint64_t spec_acc_before = stats_before.spec_accepted;
 
     auto dispatch_tool_events = [&]() -> bool {
         for (const auto& ev : tool_events) {
@@ -870,8 +875,28 @@ void run_generation(socket_t fd,
 
     res.completion_tokens = static_cast<uint32_t>(generated.size());
     res.decode_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
-    res.spec_rounds = engine.stats().spec_rounds - spec_rounds_before;
-    res.spec_accepted = engine.stats().spec_accepted - spec_acc_before;
+    const ServeEngineStats stats_after = engine.stats();
+    res.spec_rounds = stats_after.spec_rounds - spec_rounds_before;
+    res.spec_accepted = stats_after.spec_accepted - spec_acc_before;
+    if (spec_round_timing_on && res.spec_rounds > 0u) {
+        const double nr = static_cast<double>(res.spec_rounds);
+        const uint64_t sam_r = stats_after.spec_sam_rounds - stats_before.spec_sam_rounds;
+        const double avg_v = static_cast<double>(stats_after.spec_v_sum - stats_before.spec_v_sum) / nr;
+        const double avg_al = 1.0 + static_cast<double>(res.spec_accepted) / nr;
+        const double draft_ms = (stats_after.prof_dflash_draft_ms - stats_before.prof_dflash_draft_ms) / nr;
+        const double verify_ms = (stats_after.wall_target_fwd_ms - stats_before.wall_target_fwd_ms) / nr;
+        const double accept_ms = (stats_after.wall_accept_ms - stats_before.wall_accept_ms) / nr;
+        const double roll_ms = (stats_after.prof_dflash_rollback_ms - stats_before.prof_dflash_rollback_ms) / nr;
+        const double commit_ms = (stats_after.prof_dflash_commit_ms - stats_before.prof_dflash_commit_ms) / nr;
+        const double total_ms = (res.decode_sec * 1000.0) / nr;
+        const double host_gap_ms = std::max(0.0, total_ms - draft_ms - verify_ms - accept_ms - roll_ms - commit_ms);
+        std::fprintf(stderr,
+                     "[spec-timing] req=%s rounds=%llu sam=%llu avg_V=%.2f avg_AL=%.2f | "
+                     "total=%.3f ms/r (draft=%.3f verify=%.3f accept=%.3f rollback=%.3f commit=%.3f host_gap=%.3f)\n",
+                     params.req_id.c_str(), static_cast<unsigned long long>(res.spec_rounds),
+                     static_cast<unsigned long long>(sam_r), avg_v, avg_al, total_ms,
+                     draft_ms, verify_ms, accept_ms, roll_ms, commit_ms, host_gap_ms);
+    }
 
     // Prepare idle <think>-strip prefix compaction candidate when Qwen4 generated a non-empty
     // <think>...</think> block followed by visible output (and client history doesn't preserve thinking).

@@ -96,6 +96,8 @@ struct EngineStats {
     // Unprofiled host wall timers (always populated via std::chrono, zero extra CUDA syncs)
     double wall_target_fwd_ms{0.0};
     double wall_accept_ms{0.0};
+    uint64_t spec_sam_rounds{0};
+    uint64_t spec_v_sum{0};
     // Per-layer GPU/CPU join timeline & CPU sub-stage profile (zero overhead when profile_ == false)
     std::array<LayerJoinStats, Qwen4A3BShape::kNumLayers> layer_join{};
     ops::CpuStageProfile cpu_prof{};

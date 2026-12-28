@@ -208,14 +208,15 @@ static void test_resident_prefill_and_verify_cpu() {
     auto narrow = wide;
     narrow.batch = 8;
     EXTENSA_ASSERT(!(wide == narrow));
-    // EXTENSA_WIDE_VERIFY_GRAPH mode gating: strictly 0 on 8 GB / RTX 5060 / hybrid; default 1 on large Blackwell all_vram.
+    // EXTENSA_WIDE_VERIFY_GRAPH mode gating: strictly 0 on 8 GB / RTX 5060 / hybrid; default 2 on large Blackwell all_vram.
     EXTENSA_ASSERT(wide_verify_graph_mode_active(false, false, -1, -1) == 0);
-    EXTENSA_ASSERT(wide_verify_graph_mode_active(false, true, 1, -1) == 0);
-    EXTENSA_ASSERT(wide_verify_graph_mode_active(true, false, 1, -1) == 0);
-    EXTENSA_ASSERT(wide_verify_graph_mode_active(true, true, -1, -1) == 1);
+    EXTENSA_ASSERT(wide_verify_graph_mode_active(false, true, 2, -1) == 0);
+    EXTENSA_ASSERT(wide_verify_graph_mode_active(true, false, 2, -1) == 0);
+    EXTENSA_ASSERT(wide_verify_graph_mode_active(true, true, -1, -1) == 2);
     EXTENSA_ASSERT(wide_verify_graph_mode_active(true, true, 0, -1) == 0);
+    EXTENSA_ASSERT(wide_verify_graph_mode_active(true, true, 1, -1) == 1);
     EXTENSA_ASSERT(wide_verify_graph_mode_active(true, true, 2, -1) == 2);
-    EXTENSA_ASSERT(wide_verify_graph_mode_active(true, true, 99, -1) == 1);
+    EXTENSA_ASSERT(wide_verify_graph_mode_active(true, true, 99, -1) == 2);
     EXTENSA_ASSERT(wide_verify_graph_mode_active(true, true, 1, 0) == 0);
     EXTENSA_ASSERT(wide_verify_graph_mode_active(true, true, 0, 2) == 2);
     std::printf("[PASS] resident_prefill_and_verify_cpu\n");

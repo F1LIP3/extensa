@@ -1265,6 +1265,22 @@ bool cuda_stream_create(void*& out_stream, std::string& err) {
     return true;
 }
 
+bool cuda_stream_create_low_priority(void*& out_stream, std::string& err) {
+    int least_prio = 0;
+    int greatest_prio = 0;
+    if (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) != cudaSuccess || least_prio == greatest_prio) {
+        return cuda_stream_create(out_stream, err);
+    }
+    cudaStream_t s = nullptr;
+    const cudaError_t st = cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, least_prio);
+    if (st != cudaSuccess) {
+        (void) cudaGetLastError();
+        return cuda_stream_create(out_stream, err);
+    }
+    out_stream = static_cast<void*>(s);
+    return true;
+}
+
 void cuda_stream_destroy(void* stream) {
     if (stream != nullptr) {
         cudaStreamDestroy(static_cast<cudaStream_t>(stream));

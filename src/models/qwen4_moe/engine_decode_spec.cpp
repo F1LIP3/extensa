@@ -1922,6 +1922,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     }
 
     ++stats_.spec_rounds;
+    if (ngram_hit) ++stats_.spec_sam_rounds;
+    stats_.spec_v_sum += V;
     stats_.spec_drafted += n_draft_verify;
     stats_.spec_accepted += (accepted - 1u);
     return true;
