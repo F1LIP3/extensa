@@ -65,9 +65,6 @@ bool has_large_prefill_l2() {
 
 namespace {
 
-// Smallest batch worth a GPU mega-batch pass (matches gpu_prefill_min in engine_prefill_cache.cpp).
-constexpr uint32_t kGpuPrefillMinBatch = 96u;
-
 // INT8-KV prefill attention: dedicated 2Q/CTA tensor-core kernel on sm_80+ (16+ token windows), otherwise the
 // generic decode split-KV path (sm_61/sm_75, INT4 KV, tiny tails).
 bool qsa_prefill_attn_i8_window(const float* q_dev, const int8_t* k_cache_i8_dev, const uint16_t* k_scales_f16_dev,
@@ -668,6 +665,11 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     const uint32_t drafter_win = drafter_ ? drafter_->config().sliding_window : 0u;
     const bool host_released = (w_->pinned_experts.host_base() == nullptr);
 
+    const bool resident_text = host_released && active_expert_slots_ > S::kTotalExperts &&
+                               free_slot_cursor_ >= S::kTotalExperts && w_->sc6_outlier_count == 0u &&
+                               !dump_sink && !vision_embs_bf16 && !d_mrope_pos3d_all;
+    const uint32_t min_batch = gpu_prefill_min_batch(resident_text, resident_text && ops::large_blackwell_decode());
+
     auto plan_for = [&](uint32_t slots, bool hybrid) -> PrefillMegaBatchPlan {
         return compute_prefill_megabatch_plan(batch, prefill_plan_slots(slots, host_released),
                                               static_cast<uint32_t>(pos_), w_->config.indexer_budget, drafter_win, NT,
@@ -681,7 +683,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     // Borrowable scratch only fits a smaller mega-batch: split into GPU sub-batches instead of dropping to 16-token
     // chunks (each sub-call allocates only its own KV pages and re-plans; strictly smaller batches terminate).
     auto run_split = [&](uint32_t sub_batch) -> bool {
-        EXTENSA_ASSERT(sub_batch >= kGpuPrefillMinBatch && sub_batch < batch);
+        EXTENSA_ASSERT(sub_batch >= min_batch && sub_batch < batch);
         uint32_t off = 0u;
         while (off < batch) {
             const uint32_t c = std::min<uint32_t>(sub_batch, batch - off);
@@ -706,7 +708,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     {
         const uint32_t est_slots = estimate_active_slots_after_kv(static_cast<uint32_t>(pos_) + batch);
         const PrefillMegaBatchPlan pre = plan_for(est_slots, hybrid_candidate);
-        if (!plan_fits(pre, est_slots) && pre.mega_batch >= kGpuPrefillMinBatch && pre.mega_batch < batch) {
+        if (!plan_fits(pre, est_slots) && pre.mega_batch >= min_batch && pre.mega_batch < batch) {
             return run_split(pre.mega_batch);
         }
     }
@@ -774,7 +776,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     const PrefillMegaBatchPlan plan = plan_for(n_slots, hybrid_cpu_enabled);
 
     if (!plan_fits(plan, n_slots)) {
-        if (plan.mega_batch >= kGpuPrefillMinBatch && plan.mega_batch < batch) return run_split(plan.mega_batch);
+        if (plan.mega_batch >= min_batch && plan.mega_batch < batch) return run_split(plan.mega_batch);
         // Fallback to standard chunked prefill if VRAM expert pool is tiny (flush deferred tail first).
         warn_chunked_prefill_fallback_once(n_slots, batch);
         if (!flush_deferred_borrowed_slots(err)) return false;
@@ -868,6 +870,12 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     const uint64_t meta_pw_off = L.meta_pw_off;
     const uint64_t meta_total_bytes = L.meta_total_bytes;
 
+    // >4K deferred-restore low-water mark: a previous chunk may have left tail slots overwritten
+    // with scratch while slot_to_expert_ still maps them. Clamp residency to the low-water line
+    // until the final restore refills the whole range; place this chunk's scratch at its own borrow tail.
+    const uint32_t active_slots = std::min(n_slots - n_borrow, deferred_active_slots_);
+    const uint32_t eff_borrow = n_slots - active_slots;
+
     // Dynamically size pinned host scratch for double-buffered embed/PLE + up to 16K router & MoE metadata!
     uint64_t hp_off = 0u;
     auto hp_bump = [&](uint64_t bytes) -> uint64_t {
@@ -880,9 +888,20 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     const uint64_t hp_emb1 = hp_bump(static_cast<uint64_t>(T) * S::kHiddenSize * sizeof(uint16_t));
     const uint64_t hp_ple0 = hp_bump(static_cast<uint64_t>(T) * S::kPleEmbedDim);
     const uint64_t hp_ple1 = hp_bump(static_cast<uint64_t>(T) * S::kPleEmbedDim);
-    const uint64_t hp_ids = hp_bump(static_cast<uint64_t>(total_pairs_cap) * sizeof(int32_t));
-    const uint64_t hp_w = hp_bump(static_cast<uint64_t>(total_pairs_cap) * sizeof(float));
-    const uint64_t hp_meta = hp_bump(meta_total_bytes);
+    // Capacity alone isn't residency: tail borrowing and partial warm profiles
+    // can leave holes. Only a complete map makes stage 0 idle for the whole pass.
+    constexpr size_t hit_bytes = S::kTotalExperts * sizeof(float);
+    const bool resident_map = active_slots >= S::kTotalExperts && !has_sc6_outliers &&
+        d_expert_to_slot_ && hp_emb1 - hp_emb0 >= hit_bytes &&
+        std::all_of(expert_to_slot_.begin(), expert_to_slot_.end(), [active_slots](int32_t s) {
+            return s >= 0 && static_cast<uint32_t>(s) < active_slots;
+        });
+    // Fully resident layers build all routing metadata on device. Keep pinned
+    // staging independent of prompt length once the dense tile is full.
+    const bool device_routing = host_released && resident_map && !hybrid_cpu_enabled;
+    const uint64_t hp_ids = device_routing ? 0u : hp_bump(static_cast<uint64_t>(total_pairs_cap) * sizeof(int32_t));
+    const uint64_t hp_w = device_routing ? 0u : hp_bump(static_cast<uint64_t>(total_pairs_cap) * sizeof(float));
+    const uint64_t hp_meta = device_routing ? 0u : hp_bump(meta_total_bytes);
     const uint64_t hp_need = (hp_off + 4095ull) & ~4095ull;
     if (!h_mega_pinned_ || h_mega_pinned_bytes_ < hp_need) {
         release_mega_host();
@@ -903,20 +922,15 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     auto* hp = static_cast<uint8_t*>(h_mega_pinned_);
     uint16_t* h_emb_bufs[2] = {reinterpret_cast<uint16_t*>(hp + hp_emb0), reinterpret_cast<uint16_t*>(hp + hp_emb1)};
     uint8_t* h_ple_bufs[2] = {hp + hp_ple0, hp + hp_ple1};
-    auto* h_ids = reinterpret_cast<int32_t*>(hp + hp_ids);
-    auto* h_w = reinterpret_cast<float*>(hp + hp_w);
-    auto* h_meta = hp + hp_meta;
-    auto* h_all_slots = reinterpret_cast<const uint8_t**>(h_meta + meta_slots_off);
-    auto* h_all_uoff = reinterpret_cast<uint32_t*>(h_meta + meta_uoff_off);
-    auto* h_all_ucnt = reinterpret_cast<uint32_t*>(h_meta + meta_ucnt_off);
-    auto* h_all_ptok = reinterpret_cast<uint32_t*>(h_meta + meta_ptok_off);
-    auto* h_all_pw = reinterpret_cast<float*>(h_meta + meta_pw_off);
+    auto* h_ids = device_routing ? nullptr : reinterpret_cast<int32_t*>(hp + hp_ids);
+    auto* h_w = device_routing ? nullptr : reinterpret_cast<float*>(hp + hp_w);
+    auto* h_meta = device_routing ? nullptr : hp + hp_meta;
+    auto* h_all_slots = device_routing ? nullptr : reinterpret_cast<const uint8_t**>(h_meta + meta_slots_off);
+    auto* h_all_uoff = device_routing ? nullptr : reinterpret_cast<uint32_t*>(h_meta + meta_uoff_off);
+    auto* h_all_ucnt = device_routing ? nullptr : reinterpret_cast<uint32_t*>(h_meta + meta_ucnt_off);
+    auto* h_all_ptok = device_routing ? nullptr : reinterpret_cast<uint32_t*>(h_meta + meta_ptok_off);
+    auto* h_all_pw = device_routing ? nullptr : reinterpret_cast<float*>(h_meta + meta_pw_off);
 
-    // >4K deferred-restore low-water mark: a previous chunk may have left tail slots overwritten
-    // with scratch while slot_to_expert_ still maps them. Clamp residency to the low-water line
-    // until the final restore refills the whole range; place this chunk's scratch at its own borrow tail.
-    const uint32_t active_slots = std::min(n_slots - n_borrow, deferred_active_slots_);
-    const uint32_t eff_borrow = n_slots - active_slots;
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
     uint8_t* borrow_base = cache_base + static_cast<uint64_t>(n_slots - n_borrow) * el.slot_bytes;
@@ -982,14 +996,6 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     // Stage 4 C2: Track per-expert prompt hits separately so long prefills never poison expert_lrfu_ scale,
     // and seed the n_borrow restored tail slots with the hottest prompt experts at 0 ms extra TTFT!
     std::vector<float> prompt_hits(S::kTotalExperts, 0.0f);
-    // Capacity alone isn't residency: tail borrowing and partial warm profiles
-    // can leave holes. Only a complete map makes stage 0 idle for the whole pass.
-    constexpr size_t hit_bytes = S::kTotalExperts * sizeof(float);
-    const bool resident_map = active_slots >= S::kTotalExperts && !has_sc6_outliers &&
-        d_expert_to_slot_ && hp_emb1 - hp_emb0 >= hit_bytes &&
-        std::all_of(expert_to_slot_.begin(), expert_to_slot_.end(), [active_slots](int32_t s) {
-            return s >= 0 && static_cast<uint32_t>(s) < active_slots;
-        });
     auto* d_route_hits = reinterpret_cast<float*>(d_stage[0]);
     auto* h_route_hits = reinterpret_cast<float*>(hp + hp_emb0);
     std::array<bool, S::kNumLayers> gpu_routed{};
@@ -1104,6 +1110,15 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
             lrfu_inv_decay_ = 1.0;
             rounds_since_prefill_ = 0;
             decode_miss_ema_ = 0.25f;
+        }
+
+        // Only empty scratch slots were borrowed. Preserve the published map
+        // and skip the refill scan, allocation and second copy-stream fence.
+        if (device_routing) {
+            heap_rebuild();  // LRFU scores changed above.
+            seed_promo_backlog(prompt_hits);
+            deferred_active_slots_ = 0xFFFFFFFFu;
+            return true;
         }
 
         // Collect all non-resident candidates sorted descending by blended prompt+warm score.
@@ -1727,6 +1742,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     };
 
     auto build_layer_prefetch_plan = [&](uint32_t layer_idx, LayerPrefetchPlan& out) {
+        if (device_routing) return;  // Both plans remain zero-initialized.
         out.layer_pinned = w_->pinned_experts.is_range_fully_pinned(
             static_cast<uint64_t>(layer_idx) * S::kNumExperts * el.slot_bytes,
             static_cast<uint64_t>(S::kNumExperts) * el.slot_bytes);

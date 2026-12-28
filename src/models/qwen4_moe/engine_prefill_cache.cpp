@@ -89,12 +89,13 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         drafter_->add_supplement_tokens(token_ids, count);
     }
 
-    // Layerwise PCIe streaming GPU prefill for prompts >= 96 tokens (1,000-2,500+ tok/s vs ~220 tok/s!)
-    constexpr uint32_t gpu_prefill_min = 96u;
     const bool all_vram_prefill_ok =
         (w_->pinned_experts.host_base() == nullptr &&
          active_expert_slots_ > Qwen4A3BShape::kTotalExperts &&
          free_slot_cursor_ >= Qwen4A3BShape::kTotalExperts);
+    const bool resident_text = all_vram_prefill_ok && w_->sc6_outlier_count == 0u;
+    const uint32_t gpu_prefill_min =
+        gpu_prefill_min_batch(resident_text, resident_text && ops::large_blackwell_decode());
     if (count >= gpu_prefill_min && (w_->pinned_experts.host_base() != nullptr || all_vram_prefill_ok) && active_expert_slots_ >= 320u) {
         // Phase 13B: Allocate KV pages per chunk inside forward_prefill_gpu() / forward_chunk() rather than
         // upfront for all `count` tokens so 512K-1M prefills never trigger NVMe spill on empty future pages!

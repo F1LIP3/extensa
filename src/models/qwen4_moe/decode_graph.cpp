@@ -1,11 +1,14 @@
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 
 #include "extensa/core/assert.hpp"
+#include "extensa/models/qwen4_moe/spec_tree.hpp"
+#include "extensa/ops/gemv.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace extensa::models::qwen4_moe {
 
@@ -137,6 +140,17 @@ bool DecodeGraphManager::recover_capture(GraphBucket* bucket, void* stream, std:
     return true;
 }
 
+void DecodeGraphManager::invalidate_wide_verify() {
+    for (auto it = buckets_.begin(); it != buckets_.end();) {
+        if (it->key.all_vram && it->key.batch == kWideVerifyBatch) {
+            destroy_bucket(*it);
+            it = buckets_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void DecodeGraphManager::invalidate_graphs() {
     for (auto& b : buckets_) {
         destroy_bucket(b);
@@ -175,15 +189,17 @@ bool DecodeGraphManager::update_round_params(const DecodeGraphParams& params, vo
     // Fence: the previous async H2D that read this pinned slot must have completed before it is overwritten.
     if (param_event_recorded_[slot] && !cuda_event_sync(param_events_[slot], err)) return false;
     h_params_[slot] = params;
+    if (params.n_tok == kWideVerifyBatch) {
+        EXTENSA_ASSERT(params.base_pos >= 0 && params.base_pos <= INT32_MAX - 8);
+        h_params_[slot].second_base_pos = params.base_pos + 8;
+    }
     if (!cuda_copy_h2d_async(d_params_, &h_params_[slot], sizeof(DecodeGraphParams), stream, err)) return false;
     if (!cuda_event_record(param_events_[slot], stream, err)) return false;
     param_event_recorded_[slot] = true;
     return true;
 }
 
-DecodeGraphManager::GraphBucket* DecodeGraphManager::find_or_create_bucket(const DecodeGraphKey& key,
-                                                                           void* stream,
-                                                                           std::string& err) {
+DecodeGraphManager::GraphBucket* DecodeGraphManager::find_bucket(const DecodeGraphKey& key) {
     ++lru_tick_;
     for (auto& b : buckets_) {
         if (b.key == key) {
@@ -191,6 +207,12 @@ DecodeGraphManager::GraphBucket* DecodeGraphManager::find_or_create_bucket(const
             return &b;
         }
     }
+    return nullptr;
+}
+
+DecodeGraphManager::GraphBucket* DecodeGraphManager::create_bucket(const DecodeGraphKey& key,
+                                                                   void* stream,
+                                                                   std::string& err) {
     // Hybrid per-layer and all_vram buckets are separate LRU classes so neither can evict the other.
     const size_t class_cap = key.all_vram ? kMaxCachedAllVramBuckets : kMaxCachedBuckets;
     const size_t class_count = static_cast<size_t>(
@@ -374,7 +396,8 @@ bool DecodeGraphManager::run_or_capture_layer_pre_moe(const DecodeGraphKey& key,
     }
 
     if (eager_only(key)) return enqueue_layer(cbs, is_sparse_now, err);
-    GraphBucket* bucket = find_or_create_bucket(key, stream, err);
+    GraphBucket* bucket = find_bucket(key);
+    if (!bucket) bucket = create_bucket(key, stream, err);
     if (bucket == nullptr) return false;
     LayerSlot& slot = bucket->layers[layer_idx];
 
@@ -450,7 +473,31 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
         return ok;
     };
     if (eager_only(key)) return enqueue_segment();
-    GraphBucket* bucket = find_or_create_bucket(key, stream, err);
+    // Dense and sparse graphs share a bucket but capture independently.
+    const bool use_cond = false;
+    auto select_exec = [&](AllVramSegment& seg) -> void*& {
+        return (!use_cond && is_sparse_now) ? seg.sparse_exec : seg.unified_exec;
+    };
+    GraphBucket* bucket = find_bucket(key);
+    if (key.batch > 8u) {
+        // Check before allocating an LRU slot. Never pad a shorter verify
+        // window or let an ineligible round evict a warm narrow graph.
+        TreeSpecDesc tree{};
+        static_assert(sizeof(tree) == sizeof(key.tree_bytes));
+        std::memcpy(&tree, key.tree_bytes.data(), sizeof(tree));
+        const bool linear_greedy = key.verify_mode && key.verify_lmhead_mode == 1u &&
+                                   key.branch_split == 0u && !tree.has_branch();
+        if (key.batch != kWideVerifyBatch || !key.all_vram || !key.full_step_prologue ||
+            !key.single_segment || !linear_greedy || !ops::large_blackwell_decode()) return enqueue_segment();
+        if (!bucket || !select_exec(bucket->all_vram[segment])) {
+            uint64_t free_bytes = 0, total_bytes = 0;
+            std::string query_err;
+            if (!query_vram_usage(free_bytes, total_bytes, query_err) ||
+                !wide_verify_eligible(key.batch, key.all_vram, linear_greedy, key.single_segment, free_bytes))
+                return enqueue_segment();
+        }
+    }
+    if (!bucket) bucket = create_bucket(key, stream, err);
     if (bucket == nullptr) return false;
     AllVramSegment& seg = bucket->all_vram[segment];
     if (seg.unified_exec != nullptr || seg.sparse_exec != nullptr) {
@@ -463,8 +510,7 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
     // already hold separate dense/sparse exec slots; flat single-capture graphs
     // avoid 10x nested CUDA conditional child-graph dispatch overhead (~1 ms/round
     // measured on RTX 5090 Blackwell).
-    const bool use_cond = false;
-    void*& target_exec = (!use_cond && is_sparse_now) ? seg.sparse_exec : seg.unified_exec;
+    void*& target_exec = select_exec(seg);
 
     auto capture = [&]() -> bool {
         if (use_cond) {
