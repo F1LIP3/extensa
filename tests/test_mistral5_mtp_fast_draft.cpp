@@ -49,16 +49,16 @@ void test_tekken_coverage() {
   CHECK(kTekkenVocabSize == 262144);
   CHECK(kTekkenVocabSize - kTekkenFirstMergeId == 260888);
 
-  // Default 32768 prefix: all specials + all bytes + top 31512 merges (12.08% of merges, 1/8 vocab).
+  // Default 65536 prefix: all specials + all bytes + top 64280 merges (24.64% of merges, 1/4 vocab).
   const MtpDraftVocabCoverage cov = MtpDraftVocabPolicy::coverage(kDraftVocabDefault);
-  CHECK(cov.rows == 32768);
+  CHECK(cov.rows == 65536);
   CHECK(cov.special_covered == 1000);
   CHECK(cov.bytes_covered == 256);
-  CHECK(cov.merges_covered == 32768 - 1256);
+  CHECK(cov.merges_covered == 65536 - 1256);
   CHECK(cov.merges_total == 260888);
   CHECK(cov.all_specials && cov.all_bytes);
-  CHECK(near(cov.vocab_fraction, 0.125));
-  CHECK(near(cov.merge_fraction, 31512.0 / 260888.0, 1e-12));
+  CHECK(near(cov.vocab_fraction, 0.25));
+  CHECK(near(cov.merge_fraction, 64280.0 / 260888.0, 1e-12));
 
   // Minimum valid prefix 2048: still covers every special and byte token + 792 top merges.
   const MtpDraftVocabCoverage min_cov = MtpDraftVocabPolicy::coverage(2048);
@@ -96,17 +96,18 @@ void test_row_policy() {
   CHECK(MtpDraftVocabPolicy::min_rows() == 2048);
 
   // Default and overrides (pure logic hook, no env).
-  CHECK(MtpDraftVocabPolicy::draft_vocab_rows_for(kTekkenVocabSize, -1) == 32768);
-  CHECK(MtpDraftVocabPolicy::draft_vocab_rows_for(kTekkenVocabSize, 0) == 32768);
-  CHECK(MtpDraftVocabPolicy::draft_vocab_rows_for(kTekkenVocabSize, 65536) == 65536);
+  CHECK(MtpDraftVocabPolicy::draft_vocab_rows_for(kTekkenVocabSize, -1) == 65536);
+  CHECK(MtpDraftVocabPolicy::draft_vocab_rows_for(kTekkenVocabSize, 0) == 65536);
+  CHECK(MtpDraftVocabPolicy::draft_vocab_rows_for(kTekkenVocabSize, 32768) == 32768);
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows_for(kTekkenVocabSize, 50000) == 50176);  // aligned up
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows_for(kTekkenVocabSize, 1000) == 2048);    // clamped up
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows_for(kTekkenVocabSize, 262144) == 262144);  // full head
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows_for(kTekkenVocabSize, 999999) == 262144);
-  CHECK(MtpDraftVocabPolicy::draft_vocab_rows_for(0, 32768) == 0);
+  CHECK(MtpDraftVocabPolicy::draft_vocab_rows_for(0, 65536) == 0);
 
   // Validation.
   std::string err;
+  CHECK(MtpDraftVocabPolicy::validate(65536, kTekkenVocabSize, err));
   CHECK(MtpDraftVocabPolicy::validate(32768, kTekkenVocabSize, err));
   CHECK(MtpDraftVocabPolicy::validate(2048, kTekkenVocabSize, err));
   CHECK(!MtpDraftVocabPolicy::validate(0, kTekkenVocabSize, err));
@@ -116,23 +117,23 @@ void test_row_policy() {
 
   // Environment override EXTENSA_M5_DRAFT_VOCAB.
   unsetenv("EXTENSA_M5_DRAFT_VOCAB");
-  CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 32768);
-  setenv("EXTENSA_M5_DRAFT_VOCAB", "65536", 1);
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 65536);
+  setenv("EXTENSA_M5_DRAFT_VOCAB", "32768", 1);
+  CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 32768);
   setenv("EXTENSA_M5_DRAFT_VOCAB", "1000", 1);
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 2048);  // clamped to min
   setenv("EXTENSA_M5_DRAFT_VOCAB", "999999", 1);
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 262144);  // full head
   setenv("EXTENSA_M5_DRAFT_VOCAB", "abc", 1);
-  CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 32768);  // invalid -> default
+  CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 65536);  // invalid -> default
   setenv("EXTENSA_M5_DRAFT_VOCAB", "12x", 1);
-  CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 32768);  // trailing junk -> default
+  CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 65536);  // trailing junk -> default
   setenv("EXTENSA_M5_DRAFT_VOCAB", "0", 1);
-  CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 32768);  // non-positive -> default
+  CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 65536);  // non-positive -> default
   setenv("EXTENSA_M5_DRAFT_VOCAB", "-5", 1);
-  CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 32768);
+  CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 65536);
   unsetenv("EXTENSA_M5_DRAFT_VOCAB");
-  CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 32768);
+  CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 65536);
 }
 
 // ------------------------------------------------------------- zero-copy view ----
@@ -364,6 +365,49 @@ void test_projected_toks_per_sec() {
   CHECK(3 * (0.40 - 0.40 / 8.0) > 1.0);
 }
 
+void test_asymmetric_chain_and_cooldown() {
+  std::printf("asymmetric chain gating & reversible cooldown\n");
+  MtpAdaptiveDepth ctl(0.2f);
+  ctl.set_max_depth(3);
+  ctl.set_min_draft_prob(0.52f);
+  ctl.set_chain_probs(0.92f, 0.90f, 0.55f);
+
+  // Depth 0: uncertain token aborts, medium keeps K=1 without chaining, ultra-high keeps AND chains.
+  CHECK(!ctl.should_keep_draft(0, 0.40f, 0.40f));
+  CHECK(ctl.should_keep_draft(0, 0.65f, 0.65f));
+  CHECK(!ctl.should_chain_next(1, 0.65f));
+  CHECK(!ctl.should_chain_next(1, 0.85f));
+  CHECK(ctl.should_chain_next(1, 0.94f));
+  // Depth 1 -> 2 requires high cumulative prob.
+  CHECK(ctl.should_keep_draft(1, 0.70f, 0.94f * 0.70f));
+  CHECK(!ctl.should_chain_next(2, 0.94f * 0.70f));
+  CHECK(ctl.should_chain_next(2, 0.96f * 0.95f));
+
+  // If K=2 rounds run slower in tok/ms than K=1 rounds over >= 4 rounds, chaining to depth 1
+  // throttles off except on periodic ultra-confident re-probes.
+  for (int i = 0; i < 6; ++i) {
+    ctl.report_round(1, 1, 4.9);  // 2.0 / 4.9 = 0.408 tok/ms
+    ctl.report_round(2, 1, 6.2);  // 2.0 / 6.2 = 0.323 tok/ms (< K1)
+  }
+  CHECK(!ctl.should_chain_next(1, 0.94f));  // throttled
+
+  // Reversible plain-decode cooldown: collapsing depth-0 acceptance (< 15% over 16+ rounds)
+  // triggers a 32-token cooldown, then recovers automatically (never permanently killed).
+  MtpAdaptiveDepth floor(0.2f);
+  floor.set_max_depth(3);
+  for (int i = 0; i < 16; ++i) floor.report_round(1, 0, 5.0);
+  CHECK(floor.in_cooldown());
+  int paused = 0;
+  while (floor.consume_cooldown_step()) ++paused;
+  CHECK(paused == 32);
+  CHECK(!floor.in_cooldown());
+
+  // Reset clears cooldown and all round EMAs.
+  floor.report_round(1, 0, 5.0);
+  floor.reset();
+  CHECK(!floor.in_cooldown() && floor.acceptance_samples(0) == 0);
+}
+
 int run_mtp_fast_draft_tests() {
   test_tekken_coverage();
   test_row_policy();
@@ -371,6 +415,7 @@ int run_mtp_fast_draft_tests() {
   test_early_stop();
   test_optimal_depth();
   test_projected_toks_per_sec();
+  test_asymmetric_chain_and_cooldown();
 
   if (g_failures == 0) {
     std::printf("Mistral 5 MTP fast-draft tests passed\n");

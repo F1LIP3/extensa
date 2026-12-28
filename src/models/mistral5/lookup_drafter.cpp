@@ -302,6 +302,16 @@ void LookupDrafter::record_outcome(int proposed, int accepted, uint8_t strategy)
     // crossing a pattern boundary). Don't throttle the budget or reset the ok streak;
     // the pattern clearly still holds. Just cool the evidence thresholds slightly.
     fail_streak_ = 0;
+  } else if (ratio < 0.35f) {
+    // Severe mismatch (>65% of the verify window wasted): step the budget down after
+    // two consecutive poor rounds so we do not stay pinned at B=32 on a broken pattern.
+    ok_streak_ = 0;
+    min_match_ = std::min(min_match_ + 2, 16);
+    table_period_ = 0;
+    if (++fail_streak_ >= 2 && level_ > 0) {
+      --level_;
+      fail_streak_ = 0;
+    }
   } else {
     ok_streak_ = 0;
     fail_streak_ = 0;

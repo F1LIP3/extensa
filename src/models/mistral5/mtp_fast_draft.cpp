@@ -98,6 +98,13 @@ void MtpAdaptiveDepth::reset() {
         p_accept_[d] = 0.0f;
         p_samples_[d] = 0;
     }
+    for (uint32_t d = 0; d <= kMaxDepth; ++d) {
+        round_ms_ema_[d] = 0.0;
+        emitted_ema_[d] = 0.0;
+        round_samples_[d] = 0;
+    }
+    total_rounds_ = 0;
+    cooldown_remaining_ = 0;
     cost_ = CostModel{};
     draft_samples_ = verify_samples_ = target_samples_ = 0;
 }
@@ -139,6 +146,36 @@ void MtpAdaptiveDepth::report_verify(uint32_t drafted, uint32_t accepted, double
     }
 }
 
+void MtpAdaptiveDepth::report_round(uint32_t drafted, uint32_t accepted, double round_ms) {
+    if (drafted == 0 || drafted > kMaxDepth) return;
+    accepted = std::min(accepted, drafted);
+    ++total_rounds_;
+    for (uint32_t d = 0; d < drafted; ++d) {
+        const float sample = accepted > d ? 1.0f : 0.0f;
+        p_accept_[d] = p_samples_[d] ? ema_update(p_accept_[d], sample, ema_alpha_) : sample;
+        ++p_samples_[d];
+    }
+    if (std::isfinite(round_ms) && round_ms > 0.0) {
+        const double emitted = 1.0 + static_cast<double>(accepted);
+        round_ms_ema_[drafted] = round_samples_[drafted]
+                                     ? ema_update(round_ms_ema_[drafted], round_ms, ema_alpha_)
+                                     : round_ms;
+        emitted_ema_[drafted] = round_samples_[drafted]
+                                    ? ema_update(emitted_ema_[drafted], emitted, ema_alpha_)
+                                    : emitted;
+        ++round_samples_[drafted];
+    }
+    // Reversible plain-decode floor: only pause MTP if depth-0 acceptance stays below 15% over
+    // at least 16 verified rounds, and only for a 32-token cooldown before re-probing.
+    constexpr uint32_t kMinFloorSamples = 16;
+    constexpr float kCollapseAccept = 0.15f;
+    constexpr uint32_t kCooldownTokens = 32;
+    if (p_samples_[0] >= kMinFloorSamples && p_accept_[0] < kCollapseAccept) {
+        cooldown_remaining_ = kCooldownTokens;
+        p_samples_[0] = 0;  // re-evaluate fresh after cooldown
+    }
+}
+
 void MtpAdaptiveDepth::report_target_step(double target_ms) {
     if (std::isfinite(target_ms) && target_ms > 0.0) {
         cost_.target_token_ms = target_samples_
@@ -146,6 +183,45 @@ void MtpAdaptiveDepth::report_target_step(double target_ms) {
                                     : target_ms;
         ++target_samples_;
     }
+}
+
+bool MtpAdaptiveDepth::consume_cooldown_step() {
+    if (cooldown_remaining_ == 0) return false;
+    --cooldown_remaining_;
+    return true;
+}
+
+bool MtpAdaptiveDepth::should_keep_draft(uint32_t depth, float top1_prob, float cum_prob) const {
+    if (depth >= max_depth_ || depth >= kMaxDepth) return false;
+    if (!std::isfinite(top1_prob) || !std::isfinite(cum_prob)) return false;
+    if (depth == 0) return top1_prob >= min_prob_;
+    return top1_prob >= min_keep_deep_ && cum_prob >= min_prob_;
+}
+
+bool MtpAdaptiveDepth::should_chain_next(uint32_t next_depth, float cum_prob) const {
+    if (next_depth == 0 || next_depth >= max_depth_ || next_depth >= kMaxDepth) return false;
+    if (!std::isfinite(cum_prob) || cum_prob < chain_prob(next_depth)) return false;
+    // Once we have enough rounds at both `next_depth` and `next_depth + 1`, verify that chaining
+    // actually beats staying at `next_depth` in measured tok/ms (with a periodic re-probe on
+    // ultra-confident tokens so phase shifts from prose -> code/JSON recover immediately).
+    constexpr uint32_t kMinChainSamples = 4;
+    const uint32_t prev_k = next_depth;
+    const uint32_t next_k = next_depth + 1;
+    if (round_samples_[prev_k] >= kMinChainSamples && round_samples_[next_k] >= kMinChainSamples &&
+        round_ms_ema_[prev_k] > 0.0 && round_ms_ema_[next_k] > 0.0) {
+        const double tps_prev = emitted_ema_[prev_k] / round_ms_ema_[prev_k];
+        const double tps_next = emitted_ema_[next_k] / round_ms_ema_[next_k];
+        if (tps_next < tps_prev) {
+            const bool reprobe = (total_rounds_ % 32u == 0u) && cum_prob >= 0.96f;
+            if (!reprobe) return false;
+        }
+    }
+    // Also guard against collapsing deeper-step acceptance even before full timing stabilization.
+    if (p_samples_[next_depth] >= kMinChainSamples && p_accept_[next_depth] < 0.35f) {
+        const bool reprobe = (total_rounds_ % 32u == 0u) && cum_prob >= 0.96f;
+        if (!reprobe) return false;
+    }
+    return true;
 }
 
 bool MtpAdaptiveDepth::should_continue_drafting(uint32_t depth, float top1_prob, float margin) const {

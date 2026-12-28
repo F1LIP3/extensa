@@ -614,6 +614,11 @@ void test_budget_controller() {
   CHECK(d.budget() == 16);
   CHECK(d.strategy_ema(strat) < ema_hot);
 
+  // Severe partial mismatches (< 35% accepted) also step the budget down after two rounds.
+  d.record_outcome(16, 2, strat);
+  d.record_outcome(16, 2, strat);
+  CHECK(d.budget() == 4);
+
   // Clamping and no-op guards.
   d.record_outcome(0, 0, strat);            // ignored
   d.record_outcome(4, 99, strat);           // accepted clamped to proposed

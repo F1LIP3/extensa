@@ -48,7 +48,7 @@ constexpr uint32_t kTekkenByteTokens = 256;                      // single-byte 
 constexpr uint32_t kTekkenFirstMergeId = kTekkenNumSpecial + kTekkenByteTokens;  // 1256
 constexpr uint32_t kTekkenVocabSize = 262144;                    // Mistral 5 total vocab rows
 constexpr uint32_t kDraftVocabAlignment = 1024;                  // row alignment (16 rows/CTA kernels)
-constexpr uint32_t kDraftVocabDefault = 32768;                   // EXTENSA_M5_DRAFT_VOCAB default (1/8 vocab)
+constexpr uint32_t kDraftVocabDefault = 65536;                   // EXTENSA_M5_DRAFT_VOCAB default (1/4 vocab)
 
 // Coverage of the contiguous draft prefix [0, rows) over the Tekken ID space.
 struct MtpDraftVocabCoverage {
@@ -134,6 +134,17 @@ public:
     float min_draft_prob() const { return min_prob_; }
     void set_min_margin(float m) { min_margin_ = m; }
     float min_margin() const { return min_margin_; }
+    // Cumulative top-k probability thresholds required BEFORE paying for a 2nd/3rd draft step
+    // (asymmetric from min_draft_prob: keeping an already-computed draft only pays marginal verify
+    // cost, whereas chaining pays an extra mtp_step + draft_token + verify row).
+    void set_chain_probs(float chain_prob_1, float chain_prob_2, float min_keep_deep = 0.55f) {
+        chain_prob_1_ = chain_prob_1;
+        chain_prob_2_ = chain_prob_2;
+        min_keep_deep_ = min_keep_deep;
+    }
+    float chain_prob(uint32_t next_depth) const {
+        return next_depth <= 1 ? chain_prob_1_ : chain_prob_2_;
+    }
     void set_cost_model(const CostModel& cost) { cost_ = cost; }
     const CostModel& cost_model() const { return cost_; }
     // Prior acceptance probability for depths with no samples yet (warm start).
@@ -150,7 +161,27 @@ public:
     // p_accept[d] EMAs (a draft at depth d counts as accepted iff accepted > d), the verify EMAs
     // and the target-token EMA when plain decode times are reported via report_target_step.
     void report_verify(uint32_t drafted, uint32_t accepted, double verify_ms, uint32_t window_tokens);
+    // Feed one finished end-to-end speculative round (draft + verify + commit wall time in ms)
+    // when `drafted` tokens in [1..kMaxDepth] were verified and `accepted <= drafted` matched.
+    // Updates per-depth acceptance EMAs, observed tok/ms per depth, and the reversible cooldown
+    // floor (temporarily pausing MTP for 32 tokens only when depth-0 acceptance collapses below
+    // 15% over >= 16 rounds, never permanently disabling speculation on a cold start).
+    void report_round(uint32_t drafted, uint32_t accepted, double round_ms);
     void report_target_step(double target_ms);
+
+    // Returns true when MTP is temporarily paused in plain-decode cooldown (consumes 1 step).
+    bool consume_cooldown_step();
+    bool in_cooldown() const { return cooldown_remaining_ > 0; }
+
+    // Decision 1 (after computing draft at `depth`): keep the already-computed token in the verify
+    // window? `cum_prob` is the product of top-k probabilities for steps 0..depth.
+    bool should_keep_draft(uint32_t depth, float top1_prob, float cum_prob) const;
+
+    // Decision 2 (before paying for another mtp_step at `next_depth >= 1`): should we chain to
+    // `next_depth` given the cumulative probability `cum_prob` of depths 0..next_depth-1?
+    // Applies cumulative confidence gating plus an online measured-throughput guard (with
+    // periodic re-probing on ultra-confident tokens so the controller adapts across phase shifts).
+    bool should_chain_next(uint32_t next_depth, float cum_prob) const;
 
     // Per-step early stop inside a draft round. Returns false when:
     //   1. depth >= current max_depth (round is long enough), or
@@ -182,9 +213,17 @@ private:
     uint32_t max_depth_{2};
     float min_prob_{0.25f};
     float min_margin_{0.75f};
+    float chain_prob_1_{0.92f};
+    float chain_prob_2_{0.90f};
+    float min_keep_deep_{0.55f};
     float prior_accept_{0.5f};
     float p_accept_[kMaxDepth]{0.0f, 0.0f, 0.0f, 0.0f};
     uint32_t p_samples_[kMaxDepth]{0, 0, 0, 0};
+    double round_ms_ema_[kMaxDepth + 1]{};
+    double emitted_ema_[kMaxDepth + 1]{};
+    uint32_t round_samples_[kMaxDepth + 1]{};
+    uint32_t total_rounds_{0};
+    uint32_t cooldown_remaining_{0};
     CostModel cost_;
     uint32_t draft_samples_{0};
     uint32_t verify_samples_{0};
