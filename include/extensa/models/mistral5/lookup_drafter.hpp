@@ -22,8 +22,17 @@ enum class LookupStrategy : uint8_t {
   kNone = 0,
   kSuffix = 1,  // exact multi-length suffix match (n = 16..3, longest first), chained
   kCycle = 2,   // periodic cycle, period 2..128 with >= 2 consecutive repetitions
-  kTable = 3,   // delimited-row column template + numeric/alpha step (needs vocab codec)
+  kTable = 3,   // delimited-row column template + numeric/alpha step, periodic row stride
+                // P in {1,2,3,4,5,6,8} with multi-row chained lookahead (needs vocab codec)
 };
+
+// Row strides probed by the table strategy, smallest first. For each P the drafter compares
+// row r against rows r-P and r-2P: all non-numeric fields must match exactly and every numeric
+// column must step by a constant delta = val(r-P) - val(r-2P). P=1 catches adjacent-row
+// arithmetic tables; P=4 catches JSON arrays whose categorical columns cycle with period 4.
+constexpr int kTablePeriods[] = {1, 2, 3, 4, 5, 6, 8};
+constexpr int kTableNumPeriods = 7;
+constexpr int kTableMaxPeriod = 8;
 
 // Greedy pattern / suffix / cycle / numeric-step lookup drafter (Basalt v0.11.0 style, B <= 32).
 // Proposes up to kMaxDraft tokens on CPU in microseconds whenever the recent context repeats or
@@ -71,14 +80,16 @@ public:
   // per-strategy hit-rate EMAs and the per-strategy evidence thresholds.
   void record_outcome(int proposed, int accepted, uint8_t strategy);
 
-  // Current adaptive draft budget (4 / 8 / 16 / 31) and per-strategy EMA hit rate, for tuning
+  // Current adaptive draft budget (4 / 16 / 31) and per-strategy EMA hit rate, for tuning
   // and tests.
   int budget() const { return kBudget[level_]; }
   float strategy_ema(uint8_t strategy) const;
   size_t context_size() const { return count_; }
 
 private:
-  static constexpr int kBudget[4] = {4, 8, 16, 31};
+  // Fast ramp: 4 -> 16 -> 31 on consecutive full accepts (skips the old 8-token step so
+  // structured streams reach the full B=32 verify window after 4 accepts instead of 6).
+  static constexpr int kBudget[4] = {4, 16, 31, 31};
   static constexpr uint64_t kHashBase = 0x9E3779B97F4A7C15ull;
   static constexpr uint32_t kInvalidPos = 0xFFFFFFFFu;
 
@@ -117,6 +128,7 @@ private:
   int min_match_{4};           // suffix: minimum verified match length (3..16)
   int cycle_min_evidence_{6};  // cycle: minimum repeated tokens (reps * period)
   int table_min_items_{3};     // table: minimum consecutive template items (2..6)
+  mutable int table_period_{0};  // table: last successful row stride (0 = unknown, speeds re-draft)
 
   // Pre-allocated scratch so draft() stays const and allocation-free.
   mutable int32_t scratch_a_[kMaxDraft];
