@@ -5,6 +5,7 @@
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/lora.hpp"
 #include "extensa/ops/cpu_nvfp4.hpp"
+#include "expert_loader.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1083,6 +1084,12 @@ struct RawAlignedBuf {
     }
 };
 
+struct BufferedRange {
+    uint32_t shard;
+    uint64_t offset;
+    uint64_t bytes;
+};
+
 // High-throughput multi-threaded O_DIRECT shard reader (with automatic buffered pread / mmap fallback).
 // Saturates PCIe Gen4 NVMe (~5.3 GB/s) with 0 OS page-cache bloat and handles arbitrary unaligned tensor offsets.
 bool read_spans_parallel(SafeTensorsArchive& ar,
@@ -1091,7 +1098,8 @@ bool read_spans_parallel(SafeTensorsArchive& ar,
                          std::vector<CopySpan>& spans,
                          uint32_t num_threads,
                          std::string& err,
-                         bool keep_cache = false) {
+                         bool keep_cache = false,
+                         std::vector<BufferedRange>* buffered = nullptr) {
     if (spans.empty()) return true;
     std::sort(spans.begin(), spans.end(), [](const CopySpan& a, const CopySpan& b) {
         return a.file_off < b.file_off;
@@ -1099,6 +1107,8 @@ bool read_spans_parallel(SafeTensorsArchive& ar,
 
 #ifdef _WIN32
     (void) allow_direct;
+    (void) keep_cache;
+    (void) buffered;
     if (!ar.map_shard(shard_index, err, /*willneed=*/true)) return false;
     const uint8_t* const sbase = ar.shards()[shard_index].mapped;
     constexpr size_t kChunkOps = 64;
@@ -1258,9 +1268,10 @@ bool read_spans_parallel(SafeTensorsArchive& ar,
     }
 
     if (fd_direct >= 0) ::close(fd_direct);
-    if (!keep_cache && !using_direct && fd_buf >= 0) {
+    if ((!keep_cache || buffered) && !using_direct && fd_buf >= 0) {
         for (const auto& [ss, se] : segs) {
-            ar.evict_range_dontneed(shard_index, ss, se - ss);
+            if (buffered) buffered->push_back({shard_index, ss, se - ss});
+            if (!keep_cache) ar.evict_range_dontneed(shard_index, ss, se - ss);
         }
     }
     if (failed.load(std::memory_order_acquire)) {
@@ -1435,15 +1446,17 @@ double elapsed(Clock::time_point start) {
 
 // Keep the stream alive until every submitted transfer has drained, including on read/record errors.
 struct Upload {
+    const Transfers& io;
+    explicit Upload(const Transfers& transfers) : io(transfers) {}
     struct Buffer {
         void* data{};
         void* start{};
         void* end{};
         bool busy{};
-        bool wait(double& seconds, std::string& err) {
+        bool wait(const Transfers& io, double& seconds, std::string& err) {
             if (!busy) return true;
-            if (!cuda_event_sync(end, err)) return false;
-            seconds += cuda_event_elapsed_ms(start, end) * 0.001;
+            if (!io.event_sync(end, err)) return false;
+            seconds += io.elapsed_ms(start, end) * 0.001;
             busy = false;
             return true;
         }
@@ -1452,13 +1465,13 @@ struct Upload {
     ~Upload() {
         if (stream) {
             std::string ignored;
-            (void) cuda_stream_sync(stream, ignored);
-            cuda_stream_destroy(stream);
+            (void) io.stream_sync(stream, ignored);
+            io.stream_destroy(stream);
         }
         for (auto& b : buffers) {
-            if (b.start) cuda_event_destroy(b.start);
-            if (b.end) cuda_event_destroy(b.end);
-            if (b.data) cuda_free_pinned_small(b.data);
+            if (b.start) io.event_destroy(b.start);
+            if (b.end) io.event_destroy(b.end);
+            if (b.data) io.free(b.data);
         }
     }
 };
@@ -1524,51 +1537,66 @@ struct Readers {
     }
 };
 
-bool stream_experts(const SafeTensorsArchive& ar, uint8_t* device, std::string& err) {
-    const auto start = Clock::now();
-    std::vector<ExpertStoreCopyOp> ops;
-    if (!collect_expert_copy_ops(ar, ops, err)) return false;
-    constexpr unsigned per_layer = S::kNumExperts * 12;
-    EXTENSA_ASSERT(ops.size() == S::kNumLayers * per_layer);
+constexpr Transfers cuda_transfers{
+    cuda_stream_create, cuda_stream_sync, cuda_stream_destroy, cuda_alloc_pinned_small, cuda_free_pinned_small,
+    cuda_event_create, cuda_event_record, cuda_event_sync, cuda_event_elapsed_ms, cuda_event_destroy, cuda_copy_h2d_async};
+}  // namespace
+
+bool stream_experts(const std::vector<ShardMapping>& shards, std::vector<ExpertStoreCopyOp>& ops,
+                    unsigned experts_per_layer, uint8_t* device, const Transfers& io, std::string& err,
+                    Clock::time_point start) {
+    EXTENSA_ASSERT(experts_per_layer && experts_per_layer <= S::kNumExperts);
+    const uint64_t layer_bytes = uint64_t(experts_per_layer) * S::kExpertSlotBytes;
+    const unsigned per_layer = experts_per_layer * 12;
+    EXTENSA_ASSERT(!ops.empty() && ops.size() % per_layer == 0);
     // The collector emits gid order. Sort only within each layer for sequential cold reads.
     for (size_t i = 0; i < ops.size(); i += per_layer) {
+        // read_expert_range checks full Qwen4 layers. Enforce the tighter bound for smaller batches.
+        if (layer_bytes < kLayerBytes) {
+            for (size_t j = i; j < i + per_layer; ++j) {
+                const uint64_t dst = ops[j].dst_off - (i / per_layer) * layer_bytes;
+                if (dst >= layer_bytes || ops[j].nbytes > layer_bytes - dst) {
+                    err = "expert range outside staging buffer";
+                    return false;
+                }
+            }
+        }
         std::sort(ops.begin() + i, ops.begin() + i + per_layer, [](const auto& a, const auto& b) {
             return a.shard == b.shard ? a.src_off < b.src_off : a.shard < b.shard;
         });
     }
     double pack = elapsed(start), read = 0, h2d = 0;
-    Upload upload;
-    if (!cuda_stream_create(upload.stream, err)) return false;
+    Upload upload(io);
+    if (!io.stream_create(upload.stream, err)) return false;
     const auto pin_start = Clock::now();
     for (auto& b : upload.buffers) {
-        if (!cuda_alloc_pinned_small(b.data, kLayerBytes, err) ||
-            !cuda_event_create(b.start, err) || !cuda_event_create(b.end, err)) return false;
+        if (!io.alloc(b.data, layer_bytes, err, nullptr) ||
+            !io.event_create(b.start, err) || !io.event_create(b.end, err)) return false;
     }
     const double pin = elapsed(pin_start);
-    Readers pool(ar.shards());
+    Readers pool(shards);
     if (!pool.start(err)) return false;
-    for (unsigned l = 0; l < S::kNumLayers; ++l) {
+    for (unsigned l = 0; l < ops.size() / per_layer; ++l) {
         auto& b = upload.buffers[l % 2];
-        if (!b.wait(h2d, err)) return false;
+        if (!b.wait(io, h2d, err)) return false;
         auto* data = static_cast<uint8_t*>(b.data);
-        const uint64_t offset = l * kLayerBytes;
+        const uint64_t offset = l * layer_bytes;
         const auto t = Clock::now();
         if (!pool.read(ops.data() + l * per_layer, per_layer, offset, data, err)) return false;
         read += elapsed(t);
         const auto pad = Clock::now();
-        for (unsigned e = 0; e < S::kNumExperts; ++e) clear_expert_padding(data + uint64_t(e) * S::kExpertSlotBytes);
+        for (unsigned e = 0; e < experts_per_layer; ++e) clear_expert_padding(data + uint64_t(e) * S::kExpertSlotBytes);
         pack += elapsed(pad);
-        if (!cuda_event_record(b.start, upload.stream, err) ||
-            !cuda_copy_h2d_async(device + offset, data, kLayerBytes, upload.stream, err) ||
-            !cuda_event_record(b.end, upload.stream, err)) return false;
+        if (!io.event_record(b.start, upload.stream, err) ||
+            !io.copy(device + offset, data, layer_bytes, upload.stream, err) ||
+            !io.event_record(b.end, upload.stream, err)) return false;
         b.busy = true;
     }
-    for (auto& b : upload.buffers) if (!b.wait(h2d, err)) return false;
+    for (auto& b : upload.buffers) if (!b.wait(io, h2d, err)) return false;
     std::fprintf(stderr, "[extensa] experts ready: direct=%.3fs read=%.3fs pack=%.3fs H2D=%.3fs pin=%.3fs (overlapped)\n",
                  elapsed(start), read, pack, h2d, pin);
     return true;
 }
-}  // namespace
 }  // namespace loader
 #endif
 
@@ -1580,11 +1608,19 @@ static uint32_t capped_slots(uint32_t slots) {
     return slots;
 }
 
+static bool can_defer_experts(bool file_store, bool sc6, uint32_t slots, uint32_t slots_per_page) {
+    // A forced zero KV cap prevents host release even if there are enough physical slots.
+    const char* kv_cap = std::getenv("EXTENSA_VRAM_KV_PAGES");
+    return (!kv_cap || std::atoi(kv_cap) != 0) &&
+           direct_expert_load_allowed(file_store, sc6, capped_slots(slots), slots_per_page);
+}
+
 struct Qwen4Weights::PreloadState {
     std::string model_dir;
     bool direct_io_ple{true};
     bool valid{false};
     bool embed_loaded{false};
+    std::vector<BufferedRange> buffered;
     bool thp_reserved{false};
     bool sc6{false};
     HostMemInfo pre_host_mem{};
@@ -1594,6 +1630,12 @@ struct Qwen4Weights::PreloadState {
     Sc6PackAccum sc6_accum;
     std::vector<uint8_t> expert_shard_done;
     double preload_sec{0.0};
+
+    void evict_buffered_ranges() const {
+        for (const auto& range : buffered) {
+            ar.evict_range_dontneed(range.shard, range.offset, range.bytes);
+        }
+    }
 };
 
 Qwen4Weights::Qwen4Weights() = default;
@@ -1657,12 +1699,11 @@ bool Qwen4Weights::preload_host(const std::string& model_dir,
 
     double ops_ms = 0.0;
     double thp_ms = 0.0;
-    // Once device discovery is done the caller can select the actual layout. Avoid speculatively
-    // building SC6 descriptors and reserving a full arena just to discard them on all-VRAM devices.
-    bool preload_experts = !file_store && host_ram_ok;
-#ifndef _WIN32
-    if (stop_early && stop_early->load(std::memory_order_acquire)) preload_experts = false;
-#endif
+    // Device discovery and KV selection are still pending. Auto SC6 can resolve to U8, so
+    // speculate only when even the smallest KV page cannot qualify for direct loading.
+    const bool may_stream = can_defer_experts(file_store, sc6_scales_env_override() == 1, UINT32_MAX, 4u);
+    const bool preload_experts = !file_store && host_ram_ok && !may_stream &&
+                                 !(stop_early && stop_early->load(std::memory_order_acquire));
     if (preload_experts) {
         const auto t_ops0 = Clock::now();
         if (use_sc6) {
@@ -1696,8 +1737,7 @@ bool Qwen4Weights::preload_host(const std::string& model_dir,
     double pre_exp_ms = 0.0;
     uint32_t pre_shards = 0;
 
-    // While the GPU is still waking from PCIe D3cold, stream embed_tokens and expert-only byte ranges
-    // into host RAM via multi-threaded O_DIRECT pread (0 OS page cache, ~5.3 GB/s).
+    // Keep buffered pages until load() resolves the actual device layout.
     if (!should_stop() && host_ram_ok) {
         const auto t_emb0 = Clock::now();
         const TensorInfo* emb = ps->ar.find("model.language_model.embed_tokens.weight");
@@ -1705,7 +1745,8 @@ bool Qwen4Weights::preload_host(const std::string& model_dir,
             host_embed_tokens.resize(static_cast<size_t>(S::kVocabSize) * S::kHiddenSize);
             std::vector<CopySpan> emb_spans = {
                 CopySpan{emb->file_offset, reinterpret_cast<uint8_t*>(host_embed_tokens.data()), emb->nbytes}};
-            if (!read_spans_parallel(ps->ar, emb->shard_index, direct_io_ple, emb_spans, num_threads, err)) {
+            if (!read_spans_parallel(ps->ar, emb->shard_index, direct_io_ple, emb_spans, num_threads, err,
+                                     /*keep_cache=*/true, &ps->buffered)) {
                 return false;
             }
             ps->embed_loaded = true;
@@ -1745,7 +1786,8 @@ bool Qwen4Weights::preload_host(const std::string& model_dir,
                     return a.file_off < b.file_off;
                 });
             }
-            if (!read_spans_parallel(ps->ar, su, direct_io_ple, exp_spans, num_threads, err)) return false;
+            if (!read_spans_parallel(ps->ar, su, direct_io_ple, exp_spans, num_threads, err,
+                                     /*keep_cache=*/true, &ps->buffered)) return false;
             if (use_sc6 && !sops.empty()) {
                 pack_sc6_scale_ops_parallel(sops, raw_scales.data(), &raw_offs, exp_base, ps->sc6_accum, num_threads);
             }
@@ -1831,22 +1873,20 @@ bool Qwen4Weights::load(const std::string& model_dir,
         pinned_experts.release();
         resumed_host = false;
     }
-    // A forced zero KV cap prevents host release even if there are enough physical slots.
-    const char* kv_cap = std::getenv("EXTENSA_VRAM_KV_PAGES");
-    const bool defer_reads = use_fast_load && !resumed_host && (!kv_cap || std::atoi(kv_cap) != 0) &&
-        direct_expert_load_allowed(expert_store.mode == ExpertStoreMode::Mmap, use_sc6,
-                                   capped_slots(plan.expert_cache_slots), q4_kv ? 4u : 7u);
+    const bool defer_reads = use_fast_load && !resumed_host &&
+        can_defer_experts(expert_store.mode == ExpertStoreMode::Mmap, use_sc6,
+                          plan.expert_cache_slots, q4_kv ? 4u : 7u);
     expert_layout = use_sc6 ? ExpertSlotLayout::packed_sc6() : ExpertSlotLayout::legacy_u8();
     if (!resumed_host) {
         expert_cpu_only.clear();
         sc6_outlier_scales_.clear();
         sc6_outlier_count = 0u;
     }
-    if (pre && pre->thp_reserved && (defer_reads || pre->sc6 != use_sc6)) {
+    if (pre && !defer_reads) pre->evict_buffered_ranges();
+    if (defer_reads || (pre && pre->thp_reserved && pre->sc6 != use_sc6)) {
         // Device discovery supersedes speculative host work done while the GPU was waking.
         pinned_experts.release();
-        pre->thp_reserved = false;
-        pre->expert_shard_done.assign(pre->ar.shards().size(), 0u);
+        if (pre) pre->thp_reserved = false;
     }
     const DenseNvfp4Policy nvfp4 = plan.nvfp4_policy;
     nvfp4_policy = nvfp4;
@@ -2698,28 +2738,40 @@ bool Qwen4Weights::finish_expert_load(uint32_t slots_per_page, std::string& err)
     if (!pending_) return true;
     auto source = std::move(pending_);
     const auto start = std::chrono::steady_clock::now();
+    using S = Qwen4A3BShape;
+    const bool direct = direct_expert_load_allowed(expert_store.mode == ExpertStoreMode::Mmap,
+                                                   expert_layout.sc6, expert_cache_slots, slots_per_page);
+    auto stream = [&]() -> bool {
 #ifndef _WIN32
-    if (direct_expert_load_allowed(expert_store.mode == ExpertStoreMode::Mmap, expert_layout.sc6,
-                                   expert_cache_slots, slots_per_page)) {
-        EXTENSA_ASSERT(expert_cache_vram.base() && !pinned_experts.host_base());
-        if (!loader::stream_experts(source->ar, expert_cache_vram.base(), err)) {
-            expert_cache_vram.release();
-            expert_cache_slots = 0;
-            return false;
-        }
+        EXTENSA_ASSERT(expert_cache_vram.base());
+        std::vector<ExpertStoreCopyOp> ops;
+        if (!collect_expert_copy_ops(source->ar, ops, err)) return false;
+        EXTENSA_ASSERT(ops.size() == S::kTotalExperts * 12);
+        if (!loader::stream_experts(source->ar.shards(), ops, S::kNumExperts, expert_cache_vram.base(),
+                                    loader::cuda_transfers, err, start)) return false;
         experts_in_vram = true;
-    } else
+        return true;
+#else
+        return false;
 #endif
-    {
+    };
+    auto pack = [&]() -> uint8_t* {
         // Live headroom or allocation retries reduced the cache. No direct writes have occurred.
         const auto mem = query_host_mem_info();
-        const uint64_t need = uint64_t(Qwen4A3BShape::kTotalExperts) * expert_layout.slot_bytes +
+        const uint64_t need = uint64_t(S::kTotalExperts) * expert_layout.slot_bytes +
                               host_embed_tokens.size() * sizeof(uint16_t) + (1ull << 30);
         if (mem.total_bytes && mem.total_bytes + mem.swap_free_bytes < need) {
             err = "expert cache fell short of all-VRAM and host memory cannot fit the fallback arena";
-            return false;
+            return nullptr;
         }
-        if (!pack_experts_in_ram(source->ar, 0, err)) return false;
+        source->evict_buffered_ranges();
+        if (!pack_experts_in_ram(source->ar, 0, err)) return nullptr;
+        return pinned_experts.host_base();
+    };
+    if (!loader::finish_deferred(direct, S::kTotalExperts, stream, pack)) {
+        expert_cache_vram.release();
+        expert_cache_slots = 0;
+        return false;
     }
     experts_load_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return true;

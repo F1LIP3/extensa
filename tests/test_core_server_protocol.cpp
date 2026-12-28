@@ -1,6 +1,7 @@
 #include "test_common.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "test_w2_sc6.hpp"
+#include "test_expert_loader.hpp"
 #endif
 #include "../src/core/cache_paths.hpp"
 #include "../src/ops/cpu_nvfp4_internal.hpp"
@@ -1948,6 +1949,7 @@ static void test_direct_expert_loader() {
 #endif
     }
 #ifndef _WIN32
+    expert_loader_test::run();
     // A nonzero layer offset exercises 64-bit gid addressing. The host buffer holds just its first slot.
     constexpr uint64_t base = (S::kNumLayers - 1) * loader::kLayerBytes;
     static_assert(base + loader::kLayerBytes == uint64_t(S::kTotalExperts) * S::kExpertSlotBytes);
