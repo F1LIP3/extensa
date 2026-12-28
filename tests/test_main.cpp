@@ -174,6 +174,41 @@ static void test_doctor_vram_floor_cpu() {
 }
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+static void test_resident_prefill_and_verify_cpu() {
+    using namespace extensa::models::qwen4_moe;
+    using S = Qwen4A3BShape;
+    using Manager = DecodeGraphManager;
+    EXTENSA_ASSERT(gpu_prefill_min_batch(false, false) == 96u);
+    EXTENSA_ASSERT(gpu_prefill_min_batch(false, true) == 96u);
+    EXTENSA_ASSERT(gpu_prefill_min_batch(true, false) == 96u);
+    EXTENSA_ASSERT(gpu_prefill_min_batch(true, true) == 16u);
+    for (const uint32_t n : {15u, 16u, 76u, 80u, 95u, 96u, 105u}) {
+        for (const bool deterministic : {false, true}) {
+            const auto plan = compute_prefill_megabatch_plan(
+                n, prefill_plan_slots(S::kTotalExperts + 1024u, true), 2040u, S::kIdxBudget,
+                512u, 5u, false, PrefillMegaBatchPlan::kHardMaxBatch, false, S::kExpertSlotBytes,
+                true, deterministic);
+            EXTENSA_ASSERT(plan.mega_batch == n && plan.n_borrow_slots <= 1024u);
+            EXTENSA_ASSERT((plan.mega_batch >= gpu_prefill_min_batch(true, true)) == (n >= 16u));
+        }
+    }
+    constexpr uint64_t floor = 2ull << 30;
+    for (uint32_t v = 0; v <= 17; ++v) {
+        EXTENSA_ASSERT(Manager::wide_verify_eligible(v, true, true, true, floor) == (v == 16u));
+    }
+    EXTENSA_ASSERT(!Manager::wide_verify_eligible(16, false, true, true, floor));
+    EXTENSA_ASSERT(!Manager::wide_verify_eligible(16, true, false, true, floor));
+    EXTENSA_ASSERT(!Manager::wide_verify_eligible(16, true, true, false, floor));
+    EXTENSA_ASSERT(!Manager::wide_verify_eligible(16, true, true, true, floor - 1));
+    DecodeGraphKey wide{};
+    wide.batch = 16;
+    wide.all_vram = true;
+    auto narrow = wide;
+    narrow.batch = 8;
+    EXTENSA_ASSERT(!(wide == narrow));
+    std::printf("[PASS] resident_prefill_and_verify_cpu\n");
+}
+
 static void test_qwen4_config_indexer_budget_and_graph_key_cpu() {
     using namespace extensa::models::qwen4_moe;
     using S = Qwen4A3BShape;
@@ -1817,6 +1852,7 @@ int main(int argc, char** argv) {
         run_if("top3_json_schema_grammar", [] { test_top3_json_schema_grammar(); });
         run_if("tool_choice_runner", [] { test_tool_choice_runner(); });
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+        run_if("resident_prefill_and_verify_cpu", test_resident_prefill_and_verify_cpu);
         run_if("test_w5c_unified_spec_cpu", extensa::tests::test_w5c_unified_spec_cpu);
         run_if("test_fused_moe_epilogue_cpu", extensa::tests::test_fused_moe_epilogue_cpu);
         run_if("test_w100_wave2b_b1_cpu", extensa::tests::test_w100_wave2b_b1_cpu);
@@ -1885,6 +1921,7 @@ int main(int argc, char** argv) {
     test_p1_iouring_timeout_and_pread_fallback();
     test_b0_a2_pcie_link_calibration();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+    test_resident_prefill_and_verify_cpu();
     test_qwen4_config_indexer_budget_and_graph_key_cpu();
     test_lora_partial_cpu();
     test_decode_abort_and_restore();

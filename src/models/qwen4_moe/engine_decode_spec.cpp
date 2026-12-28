@@ -15,6 +15,8 @@
 #include "extensa/server/tool_choice.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
+#include <cuda_runtime_api.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -808,7 +810,12 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     bool w5c_stopped_on_eos = false;
     bool w5c_unified = false;
     if (unified_spec_graph_enabled() && w5c_unified_ready_ && drafter_ != nullptr &&
-        !constrained_active && large_all_vram_spec && gdn_state_fp16_ && !use_greedy_relaxed) {
+        !constrained_active && large_all_vram_spec && gdn_state_fp16_ && !use_greedy_relaxed &&
+        V <= kMaxLogitsRows && !profile_ && !has_multimodal_history_ && !has_nvme_spilled_kv() &&
+        w_->ple.is_ram_resident() && decode_graphs_.is_initialized() &&
+        decode_graphs_.enabled(true) && decode_graphs_.full_enabled(true) &&
+        d_idx_scores_ == d_idx_scores_static_ && !device_expert_map_dirty_ &&
+        static_cast<uint64_t>(base_pos) + V <= kStaticIdxScoresMaxCtx) {
         UnifiedSpecGraphInputs w5c_in{};
         // forward_chunk may have borrowed expert slots for a new KV page.
         w5c_in.all_vram_large_blackwell = large_all_vram_spec && active_expert_slots_ >= S::kTotalExperts &&
@@ -826,7 +833,17 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         w5c_in.greedy_reanchor_conflict = (params.temperature <= 0.0f && w5c_reanchor_);
         w5c_in.eff_k = eff_k_cfg;
         w5c_in.V = V;
-        w5c_unified = unified_spec_graph_eligible(w5c_in);
+        if (unified_spec_graph_eligible(w5c_in)) {
+            // The tail owns its capture and its result rendezvous. Never end
+            // another caller's capture during failure recovery.
+            cudaStreamCaptureStatus status{};
+            const auto rc = cudaStreamIsCapturing(static_cast<cudaStream_t>(stream_), &status);
+            if (rc != cudaSuccess || status != cudaStreamCaptureStatusNone) {
+                err = rc != cudaSuccess ? cudaGetErrorString(rc) : "spec tail requires an uncaptured stream";
+                return false;
+            }
+            w5c_unified = true;
+        }
     }
 
     if (grammar_active) {

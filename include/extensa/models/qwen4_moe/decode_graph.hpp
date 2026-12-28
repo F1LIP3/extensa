@@ -11,6 +11,12 @@
 
 namespace extensa::models::qwen4_moe {
 
+// Short text prefill needs spare slots above the complete resident map.
+// Keep the streaming/hybrid and diagnostic paths at the original crossover.
+constexpr uint32_t gpu_prefill_min_batch(bool resident_scratch, bool large_blackwell) {
+    return resident_scratch && large_blackwell ? 16u : 96u;
+}
+
 // Runtime toggle for D3 per-layer pre-MoE CUDA Graphs + all_vram 40L decode/verify graphs.
 // Precedence: decode_graph_set_override (>= 0) > EXTENSA_DECODE_GRAPH=0/1 >
 //             full_cuda_graph_set_override/EXTENSA_FULL_CUDA_GRAPH=1 > default.
@@ -39,7 +45,8 @@ struct alignas(64) DecodeGraphParams {
     int32_t seq_len{0};          // Dynamic kv_len / seq_len = base_pos + n_tok
     uint32_t step_seq{0};        // Monotonic step counter
     uint32_t flags{0};           // Reserved per-step flags
-    uint32_t pad[8]{};           // Pad to 64 B (<= 256 B)
+    int32_t second_base_pos{0};  // Second eight-row sparse indexer launch for linear V=16
+    uint32_t pad[7]{};           // Pad to 64 B (<= 256 B)
 };
 static_assert(sizeof(DecodeGraphParams) == 64);
 
@@ -159,6 +166,12 @@ struct LayerPreMoeCallbacks {
 class DecodeGraphManager {
 public:
     static constexpr uint32_t kNumLayers = Qwen4A3BShape::kNumLayers;
+    static constexpr uint32_t kWideVerifyBatch = 16u;
+    static constexpr bool wide_verify_eligible(uint32_t batch, bool large_all_vram,
+                                               bool linear_greedy, bool ram_ple, uint64_t free_bytes) {
+        return batch == kWideVerifyBatch && large_all_vram && linear_greedy && ram_ple &&
+               free_bytes >= (2ull << 30);
+    }
     // Hybrid per-layer buckets: covers Causal Verify Trimming widths V=1..8 (+ dense/sparse variants)
     // without LRU thrashing (~8 MiB max driver metadata).
     static constexpr size_t kMaxCachedBuckets = 16u;
@@ -182,6 +195,8 @@ public:
     void release();
     // Destroy all cached cudaGraphExec_t handles while keeping DecodeGraphParams allocated.
     void invalidate_graphs();
+    // Call after the reset stream fence. Preserve the narrow and hybrid caches.
+    void invalidate_wide_verify();
 
     bool enabled(bool all_vram) const;
     bool full_enabled(bool all_vram) const;

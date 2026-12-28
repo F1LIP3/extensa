@@ -1590,6 +1590,66 @@ void test_v08_b3_b7_vram_cache_parity() {
     }
 }
 
+// Exercise the real dense/sparse exec lifecycle without loading weights.
+static void test_wide_verify_bucket(void* stream) {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    ops::cache_decode_grid_hint();
+    if (!ops::large_blackwell_decode()) return;
+    std::string err;
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(4096, err), err.c_str());
+    auto* out = static_cast<int32_t*>(arena.alloc(sizeof(int32_t), 256));
+    DecodeGraphManager graphs;
+    EXTENSA_ASSERT_MSG(graphs.init(err), err.c_str());
+    uint64_t free_bytes = 0, total_bytes = 0;
+    EXTENSA_ASSERT_MSG(query_vram_usage(free_bytes, total_bytes, err), err.c_str());
+    if (free_bytes < (2ull << 30) + (64ull << 20)) return;  // leave capture headroom
+
+    DecodeGraphKey key{};
+    key.batch = 16;
+    key.stream_ptr = stream;
+    key.all_vram = key.single_segment = key.full_step_prologue = true;
+    key.verify_lmhead_mode = 1;
+    key.verify_out_ptr = out;
+    DecodeGraphManager::AllVramLayerCallbacks cb{};
+    cb.record_prologue = [](std::string&) { return true; };
+    cb.record_pre_qsa = cb.record_post_qsa = [](uint32_t, std::string&) { return true; };
+    cb.is_qsa_layer = [](uint32_t l) { return l == 0; };
+    cb.record_qsa_body = [&](uint32_t, bool sparse, std::string& e) {
+        const auto* params = graphs.device_params();
+        return cuda_copy_d2d_async(out, sparse ? &params->second_base_pos : &params->base_pos,
+                                   sizeof(int32_t), stream, e);
+    };
+    cb.record_tail = [](std::string&) { return true; };
+    auto run = [&](int32_t pos) {
+        DecodeGraphParams params{};
+        params.base_pos = pos;
+        params.n_tok = key.batch;
+        const bool sparse = pos + 16 > 2048;
+        EXTENSA_ASSERT_MSG(graphs.update_round_params(params, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(graphs.run_or_capture_all_vram_verify(key, sparse, cb, stream, err), err.c_str());
+        int32_t result = -1;
+        EXTENSA_ASSERT(cuda_copy_d2h_async(&result, out, sizeof(result), stream, err));
+        EXTENSA_ASSERT(cuda_stream_sync(stream, err));
+        EXTENSA_ASSERT(result == pos + (sparse ? 8 : 0));
+    };
+    for (int32_t pos : {64, 2032, 2033, 4096, 128}) run(pos);
+    EXTENSA_ASSERT(graphs.cached_bucket_count() == 1 && graphs.total_captures() == 2);
+    key.batch = 8;
+    run(512);
+    graphs.invalidate_wide_verify();
+    EXTENSA_ASSERT(graphs.cached_bucket_count() == 1 && graphs.is_initialized());
+    run(768);
+    EXTENSA_ASSERT(graphs.total_captures() == 3);
+    key.batch = 16;
+    run(512);
+    EXTENSA_ASSERT(graphs.total_captures() == 4);
+    graphs.release();
+    EXTENSA_ASSERT(graphs.cached_bucket_count() == 0 && !graphs.is_initialized());
+    std::printf("[PASS] wide_verify_bucket\n");
+}
+
 // Use a single cheap device operation per key. A resident key must replay
 // without a new capture even when the other class has churned past capacity.
 static void test_graph_lru_classes(void* stream) {
@@ -2421,6 +2481,7 @@ void test_blackwell_graph_d3_d5_parity() {
         graphs.release();
 
         test_graph_lru_classes(stream);
+        test_wide_verify_bucket(stream);
         cuda_event_destroy(ev_router);
         cuda_free_pinned_small(h_pinned_d2h);
         std::printf("[PASS] d3_decode_graph_parity (cond_if=%d, dense->sparse + hits>0/0 + all_vram + idle-sleep rebuild: 0.00e+00 bit-exact)\n",
