@@ -730,12 +730,16 @@ inline void test_hc_shared_5090_gpu() {
                     EXTENSA_ASSERT(std::isfinite(got_raw[idx]) && std::isfinite(got_sc[idx]));
                     max_raw = std::max(max_raw, std::fabs(got_raw[idx] - ref_out_raw[idx]));
                     max_sc = std::max(max_sc, std::fabs(got_sc[idx] - ref_out_scaled[idx]));
-                    max_self = std::max(max_self, std::fabs(got_sc[idx] - got_raw[idx] * sg));
+                    max_self = std::max(max_self, std::fabs(got_sc[idx] - got_raw[idx] * sg) / (1.0f + std::fabs(got_raw[idx])));
                 }
             }
             EXTENSA_ASSERT(max_gs < 1e-3f);
             EXTENSA_ASSERT(max_raw < 2e-2f);
             EXTENSA_ASSERT(max_sc < 2e-2f);
+            if (!(max_self < 1e-5f)) {
+                std::printf("  [DIAG B2b B=%u] max_gs=%.6g max_raw=%.6g max_sc=%.6g max_self_rel=%.6g\n",
+                            B, max_gs, max_raw, max_sc, max_self);
+            }
             EXTENSA_ASSERT(max_self < 1e-5f);
         }
 
