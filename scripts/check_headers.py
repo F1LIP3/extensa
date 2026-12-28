@@ -39,6 +39,9 @@ WARN_FLAGS = (
 # Optional-backend headers are checked with their feature defines enabled as well.
 EXTRA_DEFINES_BY_REL = {
     "extensa/models/qwen4_moe/vision_npu.hpp": ("ENABLE_EXPERIMENTAL_NPU_VISION=1",),
+    "extensa/models/qwen4_moe/vk_engine.hpp": ("ENABLE_EXPERIMENTAL_VK_IGPU=1", "EXTENSA_NO_CUDA=1"),
+    "extensa/models/qwen4_moe/vk_layers.hpp": ("ENABLE_EXPERIMENTAL_VK_IGPU=1", "EXTENSA_NO_CUDA=1"),
+    "extensa/models/qwen4_moe/vk_model.hpp": ("ENABLE_EXPERIMENTAL_VK_IGPU=1", "EXTENSA_NO_CUDA=1"),
     "extensa/ops/vk_igpu_nvfp4.hpp": ("ENABLE_EXPERIMENTAL_VK_IGPU=1",),
 }
 
