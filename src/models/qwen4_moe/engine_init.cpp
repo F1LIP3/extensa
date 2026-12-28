@@ -901,7 +901,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     }
 
     // 2. Stage 4 R1: Allocate Unified VRAM Expert Cache AFTER runtime_vram_ and blas_ are allocated!
-    if (w_->expert_cache_vram.base() == nullptr && w_->pinned_experts.host_base() != nullptr) {
+    if (w_->expert_cache_vram.base() == nullptr && (w_->pinned_experts.host_base() != nullptr || w_->experts_pending())) {
         uint64_t hm_mib = vram_headroom_mib;
         if (const char* env_hm = std::getenv("EXTENSA_VRAM_HEADROOM_MIB")) {
             const int v = std::atoi(env_hm);
@@ -1394,7 +1394,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     // Upper bound per round: kMaxDecodePciePerLayer in-place promotions per layer, so push_back never reallocates.
     in_place_round_promos_.reserve(static_cast<size_t>(kMaxDecodePciePerLayer) * Qwen4A3BShape::kNumLayers);
 
-    if (w_->expert_cache_slots >= S::kTotalExperts && w_->pinned_experts.host_base() != nullptr) {
+    if (w_->expert_cache_slots >= S::kTotalExperts && w_->pinned_experts.host_base() != nullptr && !w_->experts_in_vram) {
         const uint64_t total_exp_bytes = static_cast<uint64_t>(S::kTotalExperts) * slot_bytes;
         const bool was_file_backed = w_->pinned_experts.is_file_backed();
         if (was_file_backed) {
@@ -1415,6 +1415,9 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         } else if (!w_->pinned_experts.copy_h2d(w_->expert_cache_vram.base(), 0ull, total_exp_bytes, err)) {
             return false;
         }
+    }
+    // Both upload paths use the same identity map and reserve the same KV/prefill surplus.
+    if (w_->expert_cache_slots >= S::kTotalExperts && (w_->experts_in_vram || w_->pinned_experts.host_base())) {
         for (uint32_t gid = 0; gid < S::kTotalExperts; ++gid) {
             if (w_->is_expert_cpu_only(gid)) {
                 // Rare SC6 outlier expert (span > 63): keep CPU-only with full 8-bit side table (0.0000 KLD).
@@ -1446,7 +1449,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             const uint32_t kv_surplus_pages = (surplus_slots - reserve) / slots_pp;
             EXTENSA_ASSERT(kv_surplus_pages >= kMinAllVramKvPages);
             vram_kv_page_cap_ = std::min<uint32_t>(vram_kv_page_cap_, kv_surplus_pages);
-            if (kv_surplus_pages >= kMinAllVramKvPages && vram_kv_page_cap_ >= kMinAllVramKvPages) {
+            if (!w_->experts_in_vram && kv_surplus_pages >= kMinAllVramKvPages && vram_kv_page_cap_ >= kMinAllVramKvPages) {
                 w_->pinned_experts.release();
             }
         }

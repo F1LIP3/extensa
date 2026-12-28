@@ -29,6 +29,24 @@ struct alignas(256) ExpertMeta {
 };
 static_assert(sizeof(ExpertMeta) == Qwen4A3BShape::kScalesMetaBytes);
 
+// The estimate only selects candidates. Recheck after allocation (including slot caps and retries).
+inline constexpr bool direct_expert_load_allowed(bool file_backed, bool sc6, uint32_t slots, uint32_t slots_per_page) {
+#ifdef _WIN32
+    return false;
+#else
+    return !file_backed && !sc6 && slots >= all_vram_host_release_min_slots(slots_per_page);
+#endif
+}
+
+#ifndef _WIN32
+namespace loader {
+inline constexpr uint64_t kLayerBytes = uint64_t(Qwen4A3BShape::kNumExperts) * Qwen4A3BShape::kExpertSlotBytes;
+bool read_expert_range(const ShardMapping& shard, const ExpertStoreCopyOp& op, uint64_t layer_offset,
+                       uint8_t* layer, std::string& err);
+void clear_expert_padding(uint8_t* slot);
+}  // namespace loader
+#endif
+
 struct PleShardLoc {
     uint32_t io_file_index{0};
     uint64_t file_offset{0};
@@ -258,6 +276,8 @@ struct Qwen4Weights : Qwen4HostWeights {
     DenseNvfp4Policy nvfp4_policy{};
     double dense_load_sec{0.0};
     double experts_load_sec{0.0};
+    bool experts_in_vram{false};
+    bool experts_pending() const { return pending_ != nullptr; }
 
     bool is_expert_cpu_only(uint32_t gid) const {
         return gid < expert_cpu_only.size() && expert_cpu_only[gid] != 0u;
@@ -314,6 +334,8 @@ struct Qwen4Weights : Qwen4HostWeights {
 private:
     struct PreloadState;
     std::unique_ptr<PreloadState> preload_;
+    std::unique_ptr<PreloadState> pending_;  // Keeps shard descriptors alive through deferred cache allocation.
+    bool finish_expert_load(uint32_t slots_per_page, std::string& err);
 };
 
 // Expert store spec for this model: slot geometry plus the 12 source ranges of each of the 10,240 experts

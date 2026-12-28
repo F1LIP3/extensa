@@ -1932,6 +1932,55 @@ static void test_host_released_prefill_plan() {
     std::printf("[PASS] host_released_prefill_plan (1024 scratch slots)\n");
 }
 
+static void test_direct_expert_loader() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using S = Qwen4A3BShape;
+    for (const uint32_t page : {4u, 7u}) {
+        const auto min_slots = all_vram_host_release_min_slots(page);
+        EXTENSA_ASSERT(!direct_expert_load_allowed(false, false, min_slots - 1, page));
+        EXTENSA_ASSERT(!direct_expert_load_allowed(true, false, min_slots, page));
+        EXTENSA_ASSERT(!direct_expert_load_allowed(false, true, min_slots, page));
+#ifdef _WIN32
+        EXTENSA_ASSERT(!direct_expert_load_allowed(false, false, min_slots, page));
+#else
+        EXTENSA_ASSERT(direct_expert_load_allowed(false, false, min_slots, page));
+#endif
+    }
+#ifndef _WIN32
+    // A nonzero layer offset exercises 64-bit gid addressing. The host buffer holds just its first slot.
+    constexpr uint64_t base = (S::kNumLayers - 1) * loader::kLayerBytes;
+    static_assert(base + loader::kLayerBytes == uint64_t(S::kTotalExperts) * S::kExpertSlotBytes);
+    std::vector<uint8_t> slot(S::kExpertSlotBytes, 0xab);
+    const float metadata[] = {1, 2, 3, 4, 5, 6};
+    static_assert(sizeof(metadata) == offsetof(ExpertMeta, pad));
+    FILE* file = std::tmpfile();
+    EXTENSA_ASSERT(file);
+    EXTENSA_ASSERT(std::fwrite(metadata, 1, sizeof(metadata), file) == sizeof(metadata));
+    EXTENSA_ASSERT(std::fflush(file) == 0);
+    ShardMapping shard;
+    shard.fd = fileno(file);
+    shard.file_size = sizeof(metadata);
+    std::string err;
+    for (uint32_t i = 0; i < 6; ++i) {
+        const ExpertStoreCopyOp op{0, 4, i * 4u, base + S::kMetaOff + i * 4u};
+        EXTENSA_ASSERT(loader::read_expert_range(shard, op, base, slot.data(), err));
+    }
+    loader::clear_expert_padding(slot.data());
+    EXTENSA_ASSERT(slot[S::kMetaOff - 1] == 0xab);
+    EXTENSA_ASSERT(std::memcmp(slot.data() + S::kMetaOff, metadata, sizeof(metadata)) == 0);
+    for (size_t i = S::kMetaOff + sizeof(metadata); i < slot.size(); ++i) EXTENSA_ASSERT(slot[i] == 0);
+    EXTENSA_ASSERT(!loader::read_expert_range(shard, {0, 4, 0, base - 1}, base, slot.data(), err));
+    EXTENSA_ASSERT(!loader::read_expert_range(shard, {0, 4, 0, base + loader::kLayerBytes - 1}, base, slot.data(), err));
+    EXTENSA_ASSERT(!loader::read_expert_range(shard, {0, 4, 22, base}, base, slot.data(), err));
+    shard.file_size += 4;  // Truncation after header validation must fail on a short read.
+    EXTENSA_ASSERT(!loader::read_expert_range(shard, {0, 4, 22, base}, base, slot.data(), err));
+    EXTENSA_ASSERT(err.find("unexpected EOF") != std::string::npos);
+    std::fclose(file);
+#endif
+    std::printf("[PASS] direct_expert_loader\n");
+}
+
 // High-RAM policy gate: laptops (16-32 GiB), pressured 64 GiB hosts and file-backed experts never map or warm PLE.
 static void test_ple_ram_policy_and_graph_key() {
     using namespace extensa::models::qwen4_moe;
@@ -2176,6 +2225,7 @@ void test_p1_ple_cache_layout() {
         test_ple_cache_layout_cases,
         extensa::test_w2_sc6::test_release_memory_plans,
         test_host_released_prefill_plan,
+        test_direct_expert_loader,
         test_ple_ram_policy_and_graph_key,
         test_ple_ram_resident_store,
     };
