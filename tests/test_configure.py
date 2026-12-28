@@ -24,3 +24,20 @@ class ArchitectureTest(unittest.TestCase):
             configure.main()
         detect.assert_not_called()
         self.assertEqual(generate.call_args.args[0].cuda_arch, "89")
+
+    @patch("configure.detect_pcre2_windows", return_value=("C:\\pcre2", "pcre2-8.lib", False, False))
+    @patch("configure.git_revision", return_value="testrev")
+    def test_windows_stack_reserve(self, _rev, _pcre2):
+        args = type("Args", (), {
+            "pcre2_dir": "C:\\pcre2",
+            "pcre2_static": False,
+            "static": False,
+            "cuda_path": "C:\\CUDA\\v12.8",
+            "cuda_arch": "89",
+            "debug": False,
+            "out": "build.ninja",
+        })()
+        lines, _ = configure.generate_windows_ninja(args, ["qwen4_moe"], [], [], [])
+        ldflags = [line for line in lines if line.startswith("ldflags = ")]
+        self.assertEqual(len(ldflags), 1)
+        self.assertIn("/STACK:8388608", ldflags[0])
