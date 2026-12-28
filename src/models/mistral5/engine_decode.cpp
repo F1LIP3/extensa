@@ -34,14 +34,15 @@ template <class F> RouteGuard(F) -> RouteGuard<F>;
 } // namespace
 
 bool Mistral5Engine::linear(const Matrix& w, const float* x, float* y, uint32_t n, std::string& err,
-                            void* stream) {
+                            void* stream, const gpu::Q8_1Vec* x_q8) {
     auto s = stream ? stream : stream_;
     if (n == 1) {
-        // Wave 3 hook (`fused-q8-dp4a`): single-row decode path (B == 1).
         if (w.bf)
             return gpu::gemv_bf16(w.bf, x, y, w.rows, w.cols, s, err);
         if (w.mx.data)
             return gpu::gemv_mxfp8(w.mx, x, y, s, err);
+        if (x_q8 && x_q8->q && w.q6.blocks && !gpu::q6_is_bitplane(w.q6) && gpu::q6_dp4a_enabled())
+            return gpu::gemv_q6_dp4a_prequant(w.q6, *x_q8, y, 1u, s, err);
         return gpu::gemv_q6(w.q6, x, y, s, err);
     }
     // A verify window must use the same FP32 activations and reductions as decode.
@@ -50,17 +51,20 @@ bool Mistral5Engine::linear(const Matrix& w, const float* x, float* y, uint32_t 
             // Small verify window (B in [2..8]): exact decode-parity batch kernels.
             if (w.bf)
                 return gpu::gemv_bf16_batch_exact(w.bf, x, y, n, w.rows, w.cols, s, err);
-            if (w.q6.blocks)
+            if (w.q6.blocks) {
+                if (x_q8 && x_q8->q && !gpu::q6_is_bitplane(w.q6) && gpu::q6_dp4a_enabled())
+                    return gpu::gemv_q6_dp4a_prequant(w.q6, *x_q8, y, n, s, err);
                 return gpu::gemv_q6_batch_exact(w.q6, x, y, n, s, err);
+            }
             // This batch kernel runs the single-row arithmetic for each row. Small wide matrices use another one.
             if (w.mx.data && !(w.rows <= 512 && w.cols >= 2048))
                 return gpu::gemv_mxfp8_batch(w.mx, x, y, n, s, err);
         } else if (n <= kMaxWindow) {
-            // Wave 3 hook (`b32-fast-verify`): wide lookup/suffix verify window (B in [9..32]).
+            // Wave 3 (`b32-fast-verify`): single-pass B=9..32 Tensor-Core verify GEMM (4x less DRAM at B=32).
             if (w.bf)
-                return gpu::gemv_bf16_batch_exact(w.bf, x, y, n, w.rows, w.cols, s, err);
+                return gpu::gemv_bf16_verify_tc_b32(w.bf, x, y, n, w.rows, w.cols, s, err);
             if (w.q6.blocks)
-                return gpu::gemv_q6_batch_exact(w.q6, x, y, n, s, err);
+                return gpu::gemv_q6_verify_tc_b32(w.q6, x, y, n, s, err);
             if (w.mx.data && !(w.rows <= 512 && w.cols >= 2048))
                 return gpu::gemv_mxfp8_batch(w.mx, x, y, n, s, err);
         } else {
@@ -93,7 +97,13 @@ bool Mistral5Engine::mix_gdp(const Block& b, uint32_t n, std::string& err) {
         decay = verify_ab_ + row * ab;
     }
     auto beta = decay + g_.h_v, z = qkv + g_.qkv_channels();
-    if (!linear(b.qkv_gate, x_, qkv, n, err) || !linear(b.decay_beta, x_, decay, n, err))
+    gpu::Q8_1Vec xq{};
+    const gpu::Q8_1Vec* xq_ptr = nullptr;
+    if (!bulk_n_ && x_q8_buf_ && gpu::q6_dp4a_enabled() && (n == 1u || (verifying_ && n <= 8u))) {
+        xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, cfg_.dim, true);
+        xq_ptr = &xq;
+    }
+    if (!linear(b.qkv_gate, x_, qkv, n, err, nullptr, xq_ptr) || !linear(b.decay_beta, x_, decay, n, err))
         return false;
     if (n == 1 || verifying_) {
         if (!gdp_decode_fused(b.state, b.ring, b.conv, qkv, decay, beta, b.alog, b.dt, z, b.onorm, out_, g_, n, stride, ab,
@@ -114,13 +124,19 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
     auto topk = &b == &mtp_ ? cfg_.mtp.topk : cfg_.dsa.topk;
     auto heads = &b == &mtp_ ? cfg_.mtp.indexer_heads : cfg_.dsa.indexer_heads;
     auto s = stream_;
-    if (!linear(b.wk, x_, k_, n, err) || !linear(b.wv, x_, v_, n, err) ||
-        !dsa_kv_append(k_, v_, false, b.kv, pos, n, s, err) || !linear(b.ik, x_, ik_, n, err) ||
+    gpu::Q8_1Vec xq{};
+    const gpu::Q8_1Vec* xq_ptr = nullptr;
+    if (&b != &mtp_ && !bulk_n_ && x_q8_buf_ && gpu::q6_dp4a_enabled() && (n == 1u || (verifying_ && n <= 8u))) {
+        xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, cfg_.dim, true);
+        xq_ptr = &xq;
+    }
+    if (!linear(b.wk, x_, k_, n, err, nullptr, xq_ptr) || !linear(b.wv, x_, v_, n, err, nullptr, xq_ptr) ||
+        !dsa_kv_append(k_, v_, false, b.kv, pos, n, s, err) || !linear(b.ik, x_, ik_, n, err, nullptr, xq_ptr) ||
         !dsa_indexer_append_k(ik_, false, b.kgamma, b.kbias, b.index, pos, n, d.indexer_eps, s, err))
         return false;
     if (keys_only)
         return true;
-    if (!linear(b.wq, x_, q_, n, err))
+    if (!linear(b.wq, x_, q_, n, err, nullptr, xq_ptr))
         return false;
     const int32_t* selection = nullptr;
     if (pos + n > topk) {
@@ -373,10 +389,17 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
         if (!upload_slots(err))
             return false;
     }
+    gpu::Q8_1Vec rq{};
+    const gpu::Q8_1Vec* rq_ptr = nullptr;
+    if (&b != &mtp_ && x == route_x_ && !bulk_n_ && route_x_q8_buf_ && gpu::q6_dp4a_enabled() &&
+        (n == 1u || (verifying_ && n <= 8u)) && !(verifying_ && !gpu_route_)) {
+        rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, n, cfg_.dim, true);
+        rq_ptr = &rq;
+    }
     if (!cuda_event_record(ready_, stream_, err) || !cuda_stream_wait_event(s, ready_, err) ||
         !ops::router_gemv_topk_m5(b.gate, b.bias, x, router_, routes_, route_w_, n, m.num_experts, k, cfg_.dim, space,
                                   m.routed_scale, s, err) ||
-        !linear(b.down, x, latent_, n, err, s))
+        !linear(b.down, x, latent_, n, err, s, rq_ptr))
         return false;
     uint32_t* mailbox_ptr = resident_layer ? dev_dummy_mail_ : (mail_dev_ + ops::kRouteMailboxWords * (1 + layer));
     uint32_t* control_ptr = resident_layer ? dev_dummy_ctrl_ : mail_dev_;
@@ -601,6 +624,8 @@ bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
     bool moe = desc.ffn == FfnKind::Moe;
     // Without GPU routing, a window's rows take turns through the single-token expert path.
     const bool by_row = verifying_ && !gpu_route_;
+    const bool emit_q8 = !bulk_n_ && x_q8_buf_ && route_x_q8_buf_ && gpu::q6_dp4a_enabled() &&
+                         (n == 1u || (verifying_ && n <= 8u));
     auto write_and_prep_next = [&](const Connection& w_conn, const float* w_delta) {
         if (j + 1 < blocks_.size()) {
             const auto& nb = blocks_[j + 1];
@@ -616,11 +641,23 @@ bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
             p.gamma1 = nb.mix.norm;
             p.eps1 = cfg_.norm_eps;
             p.out1_f32 = x_;
+            if (emit_q8) {
+                auto xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, d, true);
+                p.out1_q8 = xq.q;
+                p.out1_q8_sc = xq.sc;
+                p.out1_q8_sum = xq.sum;
+            }
             if (next_moe) {
                 p.read2_logits = nb.shortcut;
                 p.gamma2 = nb.pre_norm;
                 p.eps2 = cfg_.norm_eps;
                 p.out2_f32 = by_row ? shortcut_rows_ : route_x_;
+                if (emit_q8 && !by_row) {
+                    auto rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, n, d, true);
+                    p.out2_q8 = rq.q;
+                    p.out2_q8_sc = rq.sc;
+                    p.out2_q8_sum = rq.sum;
+                }
             }
             p.dim = d;
             p.batch = n;
@@ -649,6 +686,12 @@ bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
         p.gamma1 = b.ffn.norm;
         p.eps1 = cfg_.norm_eps;
         p.out1_f32 = x_;
+        if (emit_q8) {
+            auto xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, d, true);
+            p.out1_q8 = xq.q;
+            p.out1_q8_sc = xq.sc;
+            p.out1_q8_sum = xq.sum;
+        }
         p.dim = d;
         p.batch = n;
         if (!wide_write_dual_read_rmsnorm(p, stream_, err))
@@ -763,17 +806,31 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
         const auto& b0 = blocks_[0];
         const bool moe0 = cfg_.blocks[0].ffn == FfnKind::Moe;
         const bool by_row = verifying_ && !gpu_route_;
+        const bool emit_q8 = !bulk_n_ && x_q8_buf_ && route_x_q8_buf_ && gpu::q6_dp4a_enabled() &&
+                             (n == 1u || (verifying_ && n <= 8u));
         WideWriteDualReadParams p{};
         p.H_bf16 = h_;
         p.read1_logits = b0.mix.read;
         p.gamma1 = b0.mix.norm;
         p.eps1 = cfg_.norm_eps;
         p.out1_f32 = x_;
+        if (emit_q8) {
+            auto xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, d, true);
+            p.out1_q8 = xq.q;
+            p.out1_q8_sc = xq.sc;
+            p.out1_q8_sum = xq.sum;
+        }
         if (moe0) {
             p.read2_logits = b0.shortcut;
             p.gamma2 = b0.pre_norm;
             p.eps2 = cfg_.norm_eps;
             p.out2_f32 = by_row ? shortcut_rows_ : route_x_;
+            if (emit_q8 && !by_row) {
+                auto rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, n, d, true);
+                p.out2_q8 = rq.q;
+                p.out2_q8_sc = rq.sc;
+                p.out2_q8_sum = rq.sum;
+            }
         }
         p.dim = d;
         p.batch = n;
@@ -950,7 +1007,13 @@ bool Mistral5Engine::sample_row(const SamplingParams& p, std::span<const int32_t
     return true;
 }
 bool Mistral5Engine::shared_ffn(const Block& b, uint32_t n, std::string& err) {
-    return linear(b.w1, x_, hidden_, n, err) &&
+    gpu::Q8_1Vec xq{};
+    const gpu::Q8_1Vec* xq_ptr = nullptr;
+    if (&b != &mtp_ && !bulk_n_ && x_q8_buf_ && gpu::q6_dp4a_enabled() && (n == 1u || (verifying_ && n <= 8u))) {
+        xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, cfg_.dim, true);
+        xq_ptr = &xq;
+    }
+    return linear(b.w1, x_, hidden_, n, err, nullptr, xq_ptr) &&
            ops::clamped_relu2_f32(hidden_, hidden_, size_t(n) * b.w1.rows, cfg_.squared_relu_tanh_clamp_scale, stream_,
                                   err) &&
            linear(b.w2, hidden_, delta_, n, err);
@@ -1124,17 +1187,19 @@ bool Mistral5Engine::draft_token(int32_t& token, float& prob, std::string& err) 
         for (float v : top)
             mass += std::exp(double(v) - top[0]);
     } else if (screen_ && head_.q6.blocks) {
+        const auto draft_head = MtpDraftVocabPolicy::prefix_view(head_.q6, draft_vocab_rows_);
         std::array<float, kDraftTopK> top;
-        if (!gpu::gemv_q6_lmhead_screened_topk_batch(head_.q6, draft_hidden_, 1, kDraftTopK, screen_, routes_, route_w_,
-                                                     stream_, err) ||
+        if (!gpu::gemv_q6_lmhead_screened_topk_batch(draft_head, draft_hidden_, 1, kDraftTopK, screen_, routes_,
+                                                     route_w_, stream_, err) ||
             !cuda_copy_d2h_async(&token, routes_, 4, stream_, err) ||
             !cuda_copy_d2h_async(top.data(), route_w_, sizeof(top), stream_, err) || !finish_sync(err))
             return false;
         for (float v : top)
             mass += std::exp(double(v) - top[0]);
     } else if (draft_topk_) {
+        const auto draft_head = MtpDraftVocabPolicy::prefix_view(head_.q6, draft_vocab_rows_);
         std::array<float, kDraftTopK> top;
-        if (!gpu::gemv_q6_lmhead_topk_batch(head_.q6, draft_hidden_, 1, kDraftTopK, draft_topk_, routes_, route_w_,
+        if (!gpu::gemv_q6_lmhead_topk_batch(draft_head, draft_hidden_, 1, kDraftTopK, draft_topk_, routes_, route_w_,
                                             stream_, err) ||
             !cuda_copy_d2h_async(&token, routes_, 4, stream_, err) ||
             !cuda_copy_d2h_async(top.data(), route_w_, sizeof(top), stream_, err) || !finish_sync(err))

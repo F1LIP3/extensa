@@ -4,14 +4,17 @@
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/models/mistral5/weights.hpp"
 #include "extensa/models/mistral5/mtp.hpp"
+#include "extensa/models/mistral5/mtp_fast_draft.hpp"
 #include "extensa/models/mistral5/lora.hpp"
 #include "extensa/models/mistral5/ops_gdp.hpp"
 #include "extensa/models/mistral5/ops_dsa.hpp"
 #include "extensa/models/mistral5/ops_moe_m5.hpp"
 #include "extensa/ops/cpu_mxfp4.hpp"
 #include "extensa/ops/gemm.hpp"
+#include "extensa/ops/gemv.hpp"
 #include "extensa/ops/gemv_moe_mxfp4.hpp"
 #include "extensa/ops/gemv_moe_mxfp4_decode_tc.hpp"
+#include "extensa/ops/gemv_q6_batch32.hpp"
 #include "extensa/ops/gemv_q2_lmhead.hpp"
 #include "extensa/server/engine_iface.hpp"
 
@@ -97,7 +100,8 @@ class Mistral5Engine {
     bool load_weights(const SafeTensorsArchive&, const WeightMap&, Mistral5LoraAdapter&, std::string&);
     bool init_store(const SafeTensorsArchive&, const std::string&, const EngineOptions&, std::string&);
     uint64_t workspace(uint8_t*);
-    bool linear(const Matrix&, const float*, float*, uint32_t, std::string&, void* stream = nullptr);
+    bool linear(const Matrix&, const float*, float*, uint32_t, std::string&, void* stream = nullptr,
+                const extensa::ops::Q8_1Vec* x_q8 = nullptr);
     bool run(std::span<const int32_t>, bool, std::string&);
     bool mix_gdp(const Block&, uint32_t, std::string&);
     bool mix_dsa(const Block&, uint32_t, uint32_t, std::string&, bool keys_only = false);
@@ -276,7 +280,7 @@ class Mistral5Engine {
     TokenLookupDrafter* lookup_drafter_{&suffix_};
     void* draft_topk_{};
     bool verifying_{}, gated_{}, automatic_{}, expand_up_{}, suffix_enabled_{};
-    uint32_t verify_layer_{}, timed_rounds_{};
+    uint32_t verify_layer_{}, timed_rounds_{}, draft_vocab_rows_{};
     MtpSpecCost cost_;
     double emitted_{};
     std::vector<int32_t> recent_;
@@ -298,6 +302,6 @@ class Mistral5Engine {
     const uint8_t **slot_table_{}, **unique_{};
     uint32_t *off_{}, *count_{}, *pair_tok_{}, *pair_pos_{}, *num_unique_{};
     float* pair_w_{};
-    void *wy_{}, *routing_{}, *experts_{}, *screen_{}, *split_{}, *q2_ws_{};
+    void *wy_{}, *routing_{}, *experts_{}, *screen_{}, *split_{}, *q2_ws_{}, *x_q8_buf_{}, *route_x_q8_buf_{};
 };
 } // namespace extensa::models::mistral5

@@ -201,6 +201,14 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
         const uint32_t q2_max_cand = std::min<uint32_t>(kQ2LmheadMaxCand, cfg_.vocab_size);
         scratch(q2_ws_, gpu::q2_lmhead_pipeline_scratch_bytes(dim, cfg_.vocab_size, q2_batch, q2_max_cand));
     }
+    if (!bulk_n_ && dim % 32 == 0) {
+        const uint32_t q8_b = std::min<uint32_t>(window_rows(), 8u);
+        const uint64_t q8_bytes = gpu::q8_1_vec_total_bytes(q8_b, dim, true);
+        scratch(x_q8_buf_, q8_bytes);
+        scratch(route_x_q8_buf_, q8_bytes);
+    } else {
+        x_q8_buf_ = route_x_q8_buf_ = nullptr;
+    }
     if (bulk_n_)
         scratch(blas_ws_, kBulkBlasWsBytes);
     else
@@ -374,6 +382,8 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         return false;
     }
     auto& p = plan_;
+    draft_vocab_rows_ =
+        (c.vocab_size >= 65536u) ? MtpDraftVocabPolicy::draft_vocab_rows(c.vocab_size) : c.vocab_size;
     if (verify_enabled())
         recent_.reserve(max_ctx() + 4);
     if (suffix_enabled_ && lookup_drafter_ == &suffix_) {
@@ -409,6 +419,14 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     miss_weights_.resize(m.top_k);
     cold_.resize(size_t(m.top_k) * window_rows());
     requests_.resize(m.top_k);
+    if (gpu::q6_dp4a_enabled()) {
+        const uint32_t q8_b = std::min<uint32_t>(window_rows(), 8u);
+        const uint32_t max_q6_cols = std::max(
+            {c.dim, c.hidden_dim, m.expert_hidden_dim, c.dsa.n_heads * c.dsa.head_dim, g_.z_dim(), 2u * c.dim});
+        if (!gpu::ensure_q6_dp4a_scratch(stream_, q8_b, max_q6_cols, err) ||
+            !gpu::ensure_q6_dp4a_scratch(moe_aux_stream_, q8_b, c.dim, err))
+            return false;
+    }
     return load_weights(ar, refs, adapter, err) && adapter.verify_all_applied(err) && cuda_sync(err) &&
            kernels::dsa_gvr_init_scratch(err) && init_store(ar, dir, opts, err) && reset(err);
 }
