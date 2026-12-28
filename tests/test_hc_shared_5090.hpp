@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -219,7 +220,19 @@ inline void test_hc_shared_5090_gpu() {
     //              (including large-magnitude |q| > 100 outlier stability & graph capture)
     // -------------------------------------------------------------------------
     if (ops::bw120_hc_cluster4_ready()) {
-        std::vector<Q6Block1024Cpu> h_down_blks(kHcLo * kNblk);
+        // Exact byte layout of GPU Q6Block1024Pod (src/ops/gemv_common.cuh: lo @ 0, hi_pair @ 512, gs @ 768).
+        // (Note: Q6Block1024Cpu in test_w100_t1d_hc_shared.hpp is CPU-only with reversed field order!)
+        struct Q6Block1024GpuPod {
+            uint32_t lo[128];
+            uint32_t hi_pair[64];
+            uint8_t gs[32];
+        };
+        static_assert(sizeof(Q6Block1024GpuPod) == 800u);
+        static_assert(offsetof(Q6Block1024GpuPod, lo) == 0u);
+        static_assert(offsetof(Q6Block1024GpuPod, hi_pair) == 512u);
+        static_assert(offsetof(Q6Block1024GpuPod, gs) == 768u);
+
+        std::vector<Q6Block1024GpuPod> h_down_blks(kHcLo * kNblk);
         std::vector<float> h_down_w_ref(kHcLo * kStreamDim);
         std::vector<float> h_down_sc(kHcLo);
         for (uint32_t r = 0; r < kHcLo; ++r) {
@@ -237,7 +250,12 @@ inline void test_hc_shared_5090_gpu() {
                             static_cast<float>(q) * gsf * h_down_sc[r];
                     }
                 }
-                pack_q6_block_cpu(qv, gs, h_down_blks[r * kNblk + b]);
+                Q6Block1024Cpu cpu_blk{};
+                pack_q6_block_cpu(qv, gs, cpu_blk);
+                auto& dst_blk = h_down_blks[r * kNblk + b];
+                std::memcpy(dst_blk.lo, cpu_blk.lo, sizeof(dst_blk.lo));
+                std::memcpy(dst_blk.hi_pair, cpu_blk.hi_pair, sizeof(dst_blk.hi_pair));
+                std::memcpy(dst_blk.gs, cpu_blk.gs, sizeof(dst_blk.gs));
             }
         }
 
@@ -272,7 +290,7 @@ inline void test_hc_shared_5090_gpu() {
         uint16_t* d_mixed_f16 = nullptr;
         float* d_inj_out = nullptr;
 
-        EXTENSA_ASSERT(cudaMalloc(&d_down_blks, h_down_blks.size() * sizeof(Q6Block1024Cpu)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_down_blks, h_down_blks.size() * sizeof(Q6Block1024GpuPod)) == cudaSuccess);
         EXTENSA_ASSERT(cudaMalloc(&d_down_sc, h_down_sc.size() * sizeof(float)) == cudaSuccess);
         EXTENSA_ASSERT(cudaMalloc(&d_up_data, h_up_data.size()) == cudaSuccess);
         EXTENSA_ASSERT(cudaMalloc(&d_up_sc, h_up_sc.size() * sizeof(float)) == cudaSuccess);
@@ -285,7 +303,7 @@ inline void test_hc_shared_5090_gpu() {
         EXTENSA_ASSERT(cudaMalloc(&d_mixed_f16, kMaxB * kHidden * sizeof(uint16_t)) == cudaSuccess);
         EXTENSA_ASSERT(cudaMalloc(&d_inj_out, kMaxB * kHc * sizeof(float)) == cudaSuccess);
 
-        EXTENSA_ASSERT(cudaMemcpy(d_down_blks, h_down_blks.data(), h_down_blks.size() * sizeof(Q6Block1024Cpu), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_down_blks, h_down_blks.data(), h_down_blks.size() * sizeof(Q6Block1024GpuPod), cudaMemcpyHostToDevice) == cudaSuccess);
         EXTENSA_ASSERT(cudaMemcpy(d_down_sc, h_down_sc.data(), h_down_sc.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
         EXTENSA_ASSERT(cudaMemcpy(d_up_data, h_up_data.data(), h_up_data.size(), cudaMemcpyHostToDevice) == cudaSuccess);
         EXTENSA_ASSERT(cudaMemcpy(d_up_sc, h_up_sc.data(), h_up_sc.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
