@@ -40,6 +40,7 @@
 namespace extensa::ops {
 bool bw120_hc_shared_enabled();
 bool bw120_hc_cluster4_ready();
+bool bw120_hc_cluster_ready(uint32_t batch);
 bool hc_norm_read_bw120_q6_fp8_batch(const Q6Matrix& down,
                                      const Fp8Matrix& up,
                                      const float* R_dev,
@@ -71,7 +72,9 @@ bool shared_expert_fused_mxfp8_bw120_batch(const MxFp8Matrix& gate_w,
                                            uint32_t batch,
                                            bool apply_shared_scale,
                                            void* stream,
-                                           std::string& err);
+                                           std::string& err,
+                                           uint16_t* x_f16_dev = nullptr,
+                                           bool x_f16_ready = false);
 }  // namespace extensa::ops
 
 namespace extensa::models::qwen4_moe {
@@ -1108,7 +1111,7 @@ bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t
     using S = Qwen4A3BShape;
     const float eps = w_->config.rms_norm_eps;
     const bool do_inject = has_inject && !inject_ready;
-    if (!xn_ready && batch <= 8u && ops::bw120_hc_cluster4_ready() && bw120_hc_packed_ok(hc) && !blas_.is_sm61()) {
+    if (!xn_ready && batch <= 8u && ops::bw120_hc_cluster_ready(batch) && bw120_hc_packed_ok(hc) && !blas_.is_sm61()) {
         return ops::hc_norm_read_bw120_q6_fp8_batch(
             hc.down, hc.up, d_b_R_, hc.hc_norm, eps, d_b_xn_, d_b_hc_gate_, d_b_mixed_, batch, stream_, err,
             do_inject ? hc.block_inject : nullptr, do_inject ? d_b_hc_inject_ : nullptr, mixed_f16_out);
@@ -1252,22 +1255,24 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 }
             }
         }
-        const bool use_bw120_sh = ops::bw120_hc_shared_enabled() && !blas_.is_sm61() && bw120_shared_mxfp8_ok(lw);
+        const bool use_bw120_sh = ops::bw120_hc_cluster4_ready() && !blas_.is_sm61() && bw120_shared_mxfp8_ok(lw);
         for (uint32_t off = 0u; off < batch; off += (use_bw120_sh ? 8u : 16u)) {
             const uint32_t b = std::min<uint32_t>(use_bw120_sh ? 8u : 16u, batch - off);
             if (use_bw120_sh) {
+                const bool x16_ready = mlp_x_f16_ready && !blas_.is_sm61();
                 if (!ops::shared_expert_fused_mxfp8_bw120_batch(
                         lw.shared_gate, lw.shared_up, lw.shared_down, lw.shared_expert_gate,
                         d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
                         reinterpret_cast<uint16_t*>(d_b_tmp512_),
                         d_b_tmp2048_ + static_cast<size_t>(off) * S::kHiddenSize,
-                        d_b_small_b_ + off, b, /*apply_shared_scale=*/false, stream_, err)) {
+                        d_b_small_b_ + off, b, /*apply_shared_scale=*/false, stream_, err,
+                        d_x_bf16_scratch_ + static_cast<size_t>(off) * S::kHiddenSize, x16_ready)) {
                     return false;
                 }
-                if (!mlp_x_f16_ready) {
+                if (b == 1u && !x16_ready) {
                     if (!ops::convert_f32_to_f16(d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
                                                  d_x_bf16_scratch_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                                 b * S::kHiddenSize, stream_, err)) {
+                                                 S::kHiddenSize, stream_, err)) {
                         return false;
                     }
                 }
@@ -2973,11 +2978,12 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (!cuda_event_record(ev_moe_fork_, stream_, rerr)) return false;
             if (!cuda_stream_wait_event(moe_aux_stream_, ev_moe_fork_, rerr)) return false;
             aux_join->forked = true;
-            if (ops::bw120_hc_shared_enabled() && !use_sm61_q8_g && batch <= 8u && bw120_shared_mxfp8_ok(lw)) {
+            if (ops::bw120_hc_cluster4_ready() && !use_sm61_q8_g && batch <= 8u && bw120_shared_mxfp8_ok(lw)) {
                 if (!ops::shared_expert_fused_mxfp8_bw120_batch(
                         lw.shared_gate, lw.shared_up, lw.shared_down, lw.shared_expert_gate,
                         d_b_mixed_, reinterpret_cast<uint16_t*>(d_b_tmp512_),
-                        d_b_tmp2048_, d_b_small_b_, batch, /*apply_shared_scale=*/false, moe_aux_stream_, rerr)) {
+                        d_b_tmp2048_, d_b_small_b_, batch, /*apply_shared_scale=*/false, moe_aux_stream_, rerr,
+                        d_x_bf16_scratch_, /*x_f16_ready=*/true)) {
                     return false;
                 }
             } else if (!ops::shared_expert_fused_mxfp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
@@ -3072,15 +3078,17 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (!cuda_event_record_external(ev_router_, stream_, rerr)) return false;
         }
         if (fork_shared) return true;  // shared expert already queued on moe_aux_stream_ (joined by the caller)
-        if (all_vram_g && ops::bw120_hc_shared_enabled() && !use_sm61_q8_g && batch <= 8u && bw120_shared_mxfp8_ok(lw)) {
+        if (all_vram_g && ops::bw120_hc_cluster4_ready() && !use_sm61_q8_g && batch <= 8u && bw120_shared_mxfp8_ok(lw)) {
+            const bool x16_ready = (mlp_mixed_f16 != nullptr);
             if (!ops::shared_expert_fused_mxfp8_bw120_batch(
                     lw.shared_gate, lw.shared_up, lw.shared_down, lw.shared_expert_gate,
                     d_b_mixed_, reinterpret_cast<uint16_t*>(d_b_tmp512_),
-                    d_b_tmp2048_, d_b_small_b_, batch, /*apply_shared_scale=*/false, stream_, rerr)) {
+                    d_b_tmp2048_, d_b_small_b_, batch, /*apply_shared_scale=*/false, stream_, rerr,
+                    d_x_bf16_scratch_, x16_ready)) {
                 return false;
             }
-            if (mlp_mixed_f16 == nullptr) {
-                return ops::convert_f32_to_f16(d_b_mixed_, d_x_bf16_scratch_, batch * S::kHiddenSize, stream_, rerr);
+            if (batch == 1u && !x16_ready) {
+                return ops::convert_f32_to_f16(d_b_mixed_, d_x_bf16_scratch_, S::kHiddenSize, stream_, rerr);
             }
             return true;
         }

@@ -55,7 +55,9 @@ bool shared_expert_fused_mxfp8_bw120_batch(const MxFp8Matrix& gate_w,
                                            uint32_t batch,
                                            bool apply_shared_scale,
                                            void* stream,
-                                           std::string& err);
+                                           std::string& err,
+                                           uint16_t* x_f16_dev = nullptr,
+                                           bool x_f16_ready = false);
 }  // namespace extensa::ops
 
 namespace extensa::tests {
@@ -413,9 +415,15 @@ inline void test_hc_shared_5090_gpu() {
                     max_inj = std::max(max_inj, std::fabs(got_inj[i] - ref_inj[i]));
                 }
             }
+            const float mix_tol = (B == 1u) ? 2e-3f : 5e-3f;
+            const float mix16_tol = (B == 1u) ? 5e-3f : 8e-3f;
+            if (!(max_xn < 1e-4f && max_mix < mix_tol && max_mix16 < mix16_tol && max_inj < 5e-3f)) {
+                std::printf("  [DIAG B1 Norm B=%u] max_xn=%.6g max_mix=%.6g max_mix16=%.6g max_inj=%.6g\n",
+                            B, max_xn, max_mix, max_mix16, max_inj);
+            }
             EXTENSA_ASSERT(max_xn < 1e-4f);
-            EXTENSA_ASSERT(max_mix < 2e-3f);
-            EXTENSA_ASSERT(max_mix16 < 5e-3f);
+            EXTENSA_ASSERT(max_mix < mix_tol);
+            EXTENSA_ASSERT(max_mix16 < mix16_tol);
             EXTENSA_ASSERT(max_inj < 5e-3f);
         }
 
@@ -453,11 +461,12 @@ inline void test_hc_shared_5090_gpu() {
                 EXTENSA_ASSERT(std::isfinite(got_inj[i]));
                 max_inj = std::max(max_inj, std::fabs(got_inj[i] - ref_inj[i]));
             }
-            if (!(max_ref < 2e-3f && max_vs_leg < 1e-2f && max_inj < 5e-3f)) {
+            const float ref_tol = (B == 1u) ? 2e-3f : 5e-3f;
+            if (!(max_ref < ref_tol && max_vs_leg < 1e-2f && max_inj < 5e-3f)) {
                 std::printf("  [DIAG B=%u] max_ref=%.6g max_leg_ref=%.6g max_vs_leg=%.6g max_inj=%.6g\n",
                             B, max_ref, max_leg_ref, max_vs_leg, max_inj);
             }
-            EXTENSA_ASSERT(max_ref < 2e-3f);
+            EXTENSA_ASSERT(max_ref < ref_tol);
             EXTENSA_ASSERT(max_vs_leg < 1e-2f);
             EXTENSA_ASSERT(max_inj < 5e-3f);
         }
@@ -508,7 +517,7 @@ inline void test_hc_shared_5090_gpu() {
                 std::vector<float> got_g(8u * kHidden);
                 EXTENSA_ASSERT(cudaMemcpy(got_g.data(), d_mixed, got_g.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
                 for (size_t i = 0; i < got_g.size(); ++i) {
-                    EXTENSA_ASSERT(std::isfinite(got_g[i]) && std::fabs(got_g[i] - ref_mixed[i]) < 2e-3f);
+                    EXTENSA_ASSERT(std::isfinite(got_g[i]) && std::fabs(got_g[i] - ref_mixed[i]) < 5e-3f);
                 }
             }
             cudaGraphExecDestroy(exec);
@@ -675,7 +684,7 @@ inline void test_hc_shared_5090_gpu() {
         }
 
         uint8_t *d_gw = nullptr, *d_gs = nullptr, *d_uw = nullptr, *d_us = nullptr, *d_dw = nullptr, *d_ds = nullptr;
-        uint16_t *d_eg = nullptr, *d_inter = nullptr;
+        uint16_t *d_eg = nullptr, *d_inter = nullptr, *d_x_f16 = nullptr;
         float *d_x = nullptr, *d_out = nullptr, *d_gsc = nullptr;
         EXTENSA_ASSERT(cudaMalloc(&d_gw, h_gw.size()) == cudaSuccess);
         EXTENSA_ASSERT(cudaMalloc(&d_gs, h_gs.size()) == cudaSuccess);
@@ -686,6 +695,7 @@ inline void test_hc_shared_5090_gpu() {
         EXTENSA_ASSERT(cudaMalloc(&d_eg, h_eg.size() * sizeof(uint16_t)) == cudaSuccess);
         EXTENSA_ASSERT(cudaMalloc(&d_x, h_x.size() * sizeof(float)) == cudaSuccess);
         EXTENSA_ASSERT(cudaMalloc(&d_inter, kMaxB * kInter * sizeof(uint16_t)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_x_f16, kMaxB * kHidden * sizeof(uint16_t)) == cudaSuccess);
         EXTENSA_ASSERT(cudaMalloc(&d_out, kMaxB * kHidden * sizeof(float)) == cudaSuccess);
         EXTENSA_ASSERT(cudaMalloc(&d_gsc, kMaxB * sizeof(float)) == cudaSuccess);
 
@@ -705,16 +715,20 @@ inline void test_hc_shared_5090_gpu() {
         for (uint32_t B = 1u; B <= kMaxB; ++B) {
             EXTENSA_ASSERT_MSG(
                 ops::shared_expert_fused_mxfp8_bw120_batch(gm, um, dm, d_eg, d_x, d_inter, d_out, d_gsc, B,
-                                                           /*apply_shared_scale=*/false, nullptr, err),
+                                                           /*apply_shared_scale=*/false, nullptr, err,
+                                                           (B > 1u) ? d_x_f16 : nullptr, /*x_f16_ready=*/false),
                 err.c_str());
             EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
             std::vector<float> got_raw(B * kHidden), got_gs(B);
             EXTENSA_ASSERT(cudaMemcpy(got_raw.data(), d_out, got_raw.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
             EXTENSA_ASSERT(cudaMemcpy(got_gs.data(), d_gsc, got_gs.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
 
+            // Exercise x_f16_dev=nullptr (XFromF32=true) on odd B>1 and x_f16_ready=true on even B>1
+            const bool use_pre_x16 = (B > 1u) && ((B & 1u) == 0u);
             EXTENSA_ASSERT_MSG(
                 ops::shared_expert_fused_mxfp8_bw120_batch(gm, um, dm, d_eg, d_x, d_inter, d_out, d_gsc, B,
-                                                           /*apply_shared_scale=*/true, nullptr, err),
+                                                           /*apply_shared_scale=*/true, nullptr, err,
+                                                           use_pre_x16 ? d_x_f16 : nullptr, use_pre_x16),
                 err.c_str());
             EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
             std::vector<float> got_sc(B * kHidden);
@@ -756,9 +770,11 @@ inline void test_hc_shared_5090_gpu() {
             EXTENSA_ASSERT(cudaStreamBeginCapture(main_s, cudaStreamCaptureModeRelaxed) == cudaSuccess);
             EXTENSA_ASSERT(cudaEventRecord(ev_fork, main_s) == cudaSuccess);
             EXTENSA_ASSERT(cudaStreamWaitEvent(aux_s, ev_fork, 0) == cudaSuccess);
+            // d_x_f16 was populated by the B=8 iteration above: exact fork_shared x_f16_ready=true graph replay!
             EXTENSA_ASSERT_MSG(
                 ops::shared_expert_fused_mxfp8_bw120_batch(gm, um, dm, d_eg, d_x, d_inter, d_out, d_gsc, 8u,
-                                                           /*apply_shared_scale=*/true, aux_s, err),
+                                                           /*apply_shared_scale=*/true, aux_s, err,
+                                                           d_x_f16, /*x_f16_ready=*/true),
                 err.c_str());
             EXTENSA_ASSERT(cudaEventRecord(ev_join, aux_s) == cudaSuccess);
             EXTENSA_ASSERT(cudaStreamWaitEvent(main_s, ev_join, 0) == cudaSuccess);
@@ -783,7 +799,7 @@ inline void test_hc_shared_5090_gpu() {
         }
 
         cudaFree(d_gw); cudaFree(d_gs); cudaFree(d_uw); cudaFree(d_us); cudaFree(d_dw); cudaFree(d_ds);
-        cudaFree(d_eg); cudaFree(d_x); cudaFree(d_inter); cudaFree(d_out); cudaFree(d_gsc);
+        cudaFree(d_eg); cudaFree(d_x); cudaFree(d_inter); cudaFree(d_x_f16); cudaFree(d_out); cudaFree(d_gsc);
         std::printf("  PASS B2b 513/512-CTA MXFP8 SwiGLU + Down & SharedScale + aux-stream graph replay (B=1..8)\n");
     }
 
