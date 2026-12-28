@@ -168,6 +168,7 @@ inline bool gemv_q6_dp4a_prequant(const Q6Matrix& w,
 // CUDA stream capture so captured graphs use the zero-SMEM prequant path; reset with
 // free_device_mem=false after cudaDeviceReset).
 bool ensure_q6_dp4a_scratch(void* stream, uint32_t max_batch, uint32_t max_cols, std::string& err);
+void release_q6_dp4a_scratch(void* stream);
 void reset_q6_dp4a_scratch_state(bool free_device_mem = false);
 
 // Fused multi-projection GDN input decode GEMV (1 launch instead of 3 -> -60 launches/round!):

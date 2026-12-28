@@ -3815,6 +3815,24 @@ bool ensure_q6_dp4a_scratch(void* stream, uint32_t max_batch, uint32_t max_cols,
     return true;
 }
 
+void release_q6_dp4a_scratch(void* stream) {
+    if (stream == nullptr) return;
+    int dev = -1;
+    const bool has_cur = (cudaGetDevice(&dev) == cudaSuccess);
+    auto cs = static_cast<cudaStream_t>(stream);
+    std::lock_guard<std::mutex> lk(g_q6_dp4a_scratch_mu);
+    for (size_t i = 0; i < g_q6_dp4a_scratch_count; ++i) {
+        if (g_q6_dp4a_scratch[i].stream == cs && (!has_cur || g_q6_dp4a_scratch[i].device == dev)) {
+            if (g_q6_dp4a_scratch[i].ptr != nullptr) {
+                (void) cudaFree(g_q6_dp4a_scratch[i].ptr);
+            }
+            g_q6_dp4a_scratch[i] = g_q6_dp4a_scratch[--g_q6_dp4a_scratch_count];
+            g_q6_dp4a_scratch[g_q6_dp4a_scratch_count] = Q6Dp4aStreamScratch{};
+            break;
+        }
+    }
+}
+
 void reset_q6_dp4a_scratch_state(bool free_device_mem) {
     std::lock_guard<std::mutex> lk(g_q6_dp4a_scratch_mu);
     if (free_device_mem) {

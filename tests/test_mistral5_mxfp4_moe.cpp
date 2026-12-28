@@ -4,6 +4,7 @@
 
 #include "extensa/models/mistral5/ops_moe_m5.hpp"
 #include "extensa/ops/gemv_moe_mxfp4.hpp"
+#include "extensa/ops/gemv_moe_mxfp4_decode_tc.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -924,6 +925,175 @@ void test_batched_grouped_prefill() {
     std::printf("  PASS\n");
 }
 
+// =============================================================================
+// Test 6: Decode-TC 2xFP16 (F16Tc) & SimtV2 precision + B=1 vs grouped parity
+// =============================================================================
+void test_decode_tc_precision_and_parity() {
+    std::printf("\n[Test 6] Decode-TC 2xFP16 (F16Tc) & SimtV2 precision + B=1/4/8 parity...\n");
+    constexpr uint32_t L = 768u;
+    constexpr uint32_t I = 4096u;
+    constexpr uint32_t E = 64u;
+    constexpr uint32_t K = 10u;
+    constexpr uint32_t kPool = 16u;
+    const MxFp4ExpertLayout layout = MxFp4ExpertLayout::packed(L, I);
+
+    std::mt19937 rng(606);
+    std::normal_distribution<float> x_dist(0.0f, 0.5f);
+    std::uniform_real_distribution<float> w_dist(0.1f, 0.8f);
+
+    std::vector<uint8_t> h_pool(kPool * layout.slot_bytes);
+    for (uint32_t e = 0; e < kPool; ++e) {
+        fill_random_mxfp4_slot(h_pool, e * layout.slot_bytes, layout, rng);
+    }
+    uint8_t* d_pool = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_pool, h_pool.size()));
+    CUDA_CHECK(cudaMemcpy(d_pool, h_pool.data(), h_pool.size(), cudaMemcpyHostToDevice));
+
+    std::vector<const uint8_t*> h_slot_table(E);
+    for (uint32_t e = 0; e < E; ++e) {
+        h_slot_table[e] = d_pool + (e % kPool) * layout.slot_bytes;
+    }
+    const uint8_t** d_slot_table = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_slot_table, E * sizeof(uint8_t*)));
+    CUDA_CHECK(cudaMemcpy(d_slot_table, h_slot_table.data(), E * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+
+    std::string err;
+    for (uint32_t B : {1u, 4u, 8u}) {
+        const uint32_t pairs = B * K;
+        std::vector<float> h_x(B * L);
+        for (auto& v : h_x) v = x_dist(rng);
+
+        std::vector<int32_t> h_ids(pairs);
+        std::vector<float> h_w(pairs);
+        std::uniform_int_distribution<int> hot(0, 7);
+        std::uniform_int_distribution<int> cold(0, E - 1);
+        for (uint32_t b = 0; b < B; ++b) {
+            std::vector<int32_t> picked;
+            while (picked.size() < K) {
+                int32_t cand = (picked.size() < 6u) ? hot(rng) : cold(rng);
+                if (std::find(picked.begin(), picked.end(), cand) == picked.end()) picked.push_back(cand);
+            }
+            float wsum = 0.0f;
+            for (uint32_t k = 0; k < K; ++k) {
+                h_ids[b * K + k] = picked[k];
+                h_w[b * K + k] = w_dist(rng);
+                wsum += h_w[b * K + k];
+            }
+            for (uint32_t k = 0; k < K; ++k) h_w[b * K + k] = 3.16f * h_w[b * K + k] / wsum;
+        }
+
+        // Exact FP64 gold
+        std::vector<double> gold(B * L, 0.0);
+        std::vector<double> x64(L), inter64(I), out_k(L);
+        for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t i = 0; i < L; ++i) x64[i] = static_cast<double>(h_x[b * L + i]);
+            for (uint32_t k = 0; k < K; ++k) {
+                const uint32_t e = static_cast<uint32_t>(h_ids[b * K + k]);
+                const uint8_t* sl = h_pool.data() + (e % kPool) * layout.slot_bytes;
+                mxfp4_matvec_f64(sl + layout.w1_data_off, sl + layout.w1_scale_off, x64.data(), inter64.data(), I, L);
+                for (uint32_t r = 0; r < I; ++r) inter64[r] = clamped_relu2_f64(inter64[r], 16.0);
+                mxfp4_matvec_f64(sl + layout.w2_data_off, sl + layout.w2_scale_off, inter64.data(), out_k.data(), L, I);
+                for (uint32_t r = 0; r < L; ++r) gold[b * L + r] += static_cast<double>(h_w[b * K + k]) * out_k[r];
+            }
+        }
+
+        // Build grouped plan + pair_pos inverse map on host (matching moe_resolve_and_group_slots_m5)
+        std::vector<std::vector<uint32_t>> by_e(E);
+        for (uint32_t p = 0; p < pairs; ++p) by_e[static_cast<uint32_t>(h_ids[p])].push_back(p);
+        std::vector<const uint8_t*> h_u_slots;
+        std::vector<uint32_t> h_u_off, h_u_cnt, h_pair_tok(pairs), h_pair_pos(pairs);
+        uint32_t cur = 0u;
+        for (uint32_t e = 0; e < E; ++e) {
+            if (by_e[e].empty()) continue;
+            h_u_slots.push_back(h_slot_table[e]);
+            h_u_off.push_back(cur);
+            h_u_cnt.push_back(static_cast<uint32_t>(by_e[e].size()));
+            for (uint32_t orig : by_e[e]) {
+                h_pair_tok[cur] = orig / K;
+                h_pair_pos[orig] = cur;
+                ++cur;
+            }
+        }
+        const uint32_t U = static_cast<uint32_t>(h_u_slots.size());
+
+        float *d_x = nullptr, *d_w = nullptr, *d_out = nullptr, *d_b1_out = nullptr;
+        const uint8_t **d_u_slots = nullptr, **d_row_slots = nullptr;
+        uint32_t *d_u_off = nullptr, *d_u_cnt = nullptr, *d_pair_tok = nullptr, *d_pair_pos = nullptr;
+        void* d_scratch = nullptr;
+        const uint64_t scratch_b = mxfp4_decode_tc_scratch_bytes(B, pairs, L, I);
+
+        CUDA_CHECK(cudaMalloc(&d_x, B * L * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_w, pairs * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_out, B * L * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_b1_out, B * L * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_u_slots, U * sizeof(uint8_t*)));
+        CUDA_CHECK(cudaMalloc(&d_row_slots, K * sizeof(uint8_t*)));
+        CUDA_CHECK(cudaMalloc(&d_u_off, U * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_u_cnt, U * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_pair_tok, pairs * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_pair_pos, pairs * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_scratch, scratch_b));
+
+        CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), B * L * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), pairs * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_u_slots, h_u_slots.data(), U * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_u_off, h_u_off.data(), U * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_u_cnt, h_u_cnt.data(), U * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pair_tok, h_pair_tok.data(), pairs * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pair_pos, h_pair_pos.data(), pairs * sizeof(uint32_t), cudaMemcpyHostToDevice));
+
+        for (int mode : {static_cast<int>(MxFp4DecodeMoeMode::F16Tc),
+                         static_cast<int>(MxFp4DecodeMoeMode::SimtV2)}) {
+            REQUIRE(mxfp4_experts_grouped_decode_tc(d_u_slots, d_u_off, d_u_cnt, U,
+                                                    d_pair_tok, d_pair_pos, d_w, d_x, d_scratch, d_out,
+                                                    B, K, layout, 16.0f, nullptr, err, true, nullptr, mode),
+                    err.c_str());
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> got(B * L);
+            CUDA_CHECK(cudaMemcpy(got.data(), d_out, B * L * sizeof(float), cudaMemcpyDeviceToHost));
+            const ErrorStats st = compare_f32_vs_f64(got.data(), gold.data(), B * L);
+
+            // Also verify bit-exact B=1 decode_tc vs grouped_decode_tc for every row in the batch.
+            std::vector<float> got_b1(B * L);
+            for (uint32_t b = 0; b < B; ++b) {
+                std::vector<const uint8_t*> rslots(K);
+                for (uint32_t k = 0; k < K; ++k) rslots[k] = h_slot_table[static_cast<uint32_t>(h_ids[b * K + k])];
+                CUDA_CHECK(cudaMemcpy(d_row_slots, rslots.data(), K * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                REQUIRE(mxfp4_experts_decode_tc(d_row_slots, d_w + b * K, d_x + b * L, d_scratch, d_b1_out + b * L,
+                                                K, layout, 16.0f, nullptr, err, true, mode),
+                        err.c_str());
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaMemcpy(got_b1.data(), d_b1_out, B * L * sizeof(float), cudaMemcpyDeviceToHost));
+            float max_b1_diff = 0.0f;
+            for (size_t i = 0; i < got.size(); ++i) {
+                max_b1_diff = std::max(max_b1_diff, std::fabs(got[i] - got_b1[i]));
+            }
+            std::printf("  B=%u %-7s vs FP64: max_abs=%.3e rel_l2=%.3e | vs B=1 max_diff=%.3e\n",
+                        B, mxfp4_decode_moe_mode_name(static_cast<MxFp4DecodeMoeMode>(mode)),
+                        st.max_abs, st.rel_l2, max_b1_diff);
+            REQUIRE(st.rel_l2 < 1e-5, "decode_tc rel_l2 vs FP64 gold exceeds 1e-5!");
+            REQUIRE(max_b1_diff == 0.0f, "grouped_decode_tc must be bit-identical to B=1 decode_tc!");
+        }
+
+        CUDA_CHECK(cudaFree(d_x));
+        CUDA_CHECK(cudaFree(d_w));
+        CUDA_CHECK(cudaFree(d_out));
+        CUDA_CHECK(cudaFree(d_b1_out));
+        CUDA_CHECK(cudaFree(d_u_slots));
+        CUDA_CHECK(cudaFree(d_row_slots));
+        CUDA_CHECK(cudaFree(d_u_off));
+        CUDA_CHECK(cudaFree(d_u_cnt));
+        CUDA_CHECK(cudaFree(d_pair_tok));
+        CUDA_CHECK(cudaFree(d_pair_pos));
+        CUDA_CHECK(cudaFree(d_scratch));
+    }
+
+    CUDA_CHECK(cudaFree(d_slot_table));
+    CUDA_CHECK(cudaFree(d_pool));
+    std::printf("  PASS\n");
+}
+
 }  // namespace
 
 void test_mistral5_mxfp4_moe_kernels() {
@@ -938,6 +1108,7 @@ void test_mistral5_mxfp4_moe_kernels() {
     run_single_token_decode_test("Nano", 768u, 4096u, 3072u, 10u);
     run_single_token_decode_test("Flash", 1536u, 7168u, 5632u, 10u);
     test_batched_grouped_prefill();
+    test_decode_tc_precision_and_parity();
 
     std::printf("[PASS] ALL MISTRAL 5 MXFP4 MOE GPU TESTS PASSED!\n");
 }

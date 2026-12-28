@@ -88,10 +88,13 @@ __device__ __forceinline__ float clamped_relu2_f32(float x, float clamp_scale, f
     return y * y;
 }
 
-__device__ __forceinline__ uint16_t f32_to_f16_clamped_u16(float v) {
+__device__ __forceinline__ void f32_to_f16_pair_u16(float v, uint16_t& hi_out, uint16_t& lo_out) {
     const float vc = fminf(fmaxf(v, -65504.0f), 65504.0f);
-    const __half h = __float2half_rn(vc);
-    return *reinterpret_cast<const uint16_t*>(&h);
+    const __half hh = __float2half_rn(vc);
+    const float rem = (vc - __half2float(hh)) * 1024.0f;
+    const __half hl = __float2half_rn(fminf(fmaxf(rem, -65504.0f), 65504.0f));
+    hi_out = *reinterpret_cast<const uint16_t*>(&hh);
+    lo_out = *reinterpret_cast<const uint16_t*>(&hl);
 }
 
 __device__ __forceinline__ uint32_t e2m1x2_to_f16x2_u32(uint8_t byte) {
@@ -264,21 +267,41 @@ __device__ __forceinline__ float warp32_sum(float v) {
 // Shared Conversion & Zero-Atomic Deterministic Router-Order Reduce Kernels
 // =============================================================================
 
+// Split FP32 x [batch, dim] into 2xFP16 (hi, lo * 1024) stored as [batch * 2, dim]:
+//   row 2*b + 0: hi = f16(x)
+//   row 2*b + 1: lo = f16((x - f32(hi)) * 1024)
+// Preserves ~21-bit IEEE precision (4096x better than plain FP16, zero subnormal loss for |x| >= 2^-14)
+// while fitting hi & lo into adjacent columns (2*c, 2*c+1) of the SAME mma.m16n8k16 instruction!
 __global__ void __launch_bounds__(256)
-f32_to_f16_clamped_vec4_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, uint32_t n) {
+f32_to_f16_pair_vec4_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, uint32_t dim) {
+    const uint32_t b = blockIdx.y;
     const uint32_t idx = (blockIdx.x * 256u + threadIdx.x) * 4u;
-    if (idx + 3u < n) {
-        const float4 v = *reinterpret_cast<const float4*>(src + idx);
+    const float* srow = src + static_cast<size_t>(b) * dim;
+    uint16_t* dhi = dst + static_cast<size_t>(b * 2u) * dim;
+    uint16_t* dlo = dst + static_cast<size_t>(b * 2u + 1u) * dim;
+    if (idx + 3u < dim) {
+        const float4 v = *reinterpret_cast<const float4*>(srow + idx);
         auto cl = [](float f) -> float { return fminf(fmaxf(f, -65504.0f), 65504.0f); };
-        const __half2 h0 = __floats2half2_rn(cl(v.x), cl(v.y));
-        const __half2 h1 = __floats2half2_rn(cl(v.z), cl(v.w));
-        *reinterpret_cast<uint2*>(dst + idx) = make_uint2(
+        const float x0 = cl(v.x), x1 = cl(v.y), x2 = cl(v.z), x3 = cl(v.w);
+        const __half2 h0 = __floats2half2_rn(x0, x1);
+        const __half2 h1 = __floats2half2_rn(x2, x3);
+        const float2 hf0 = __half22float2(h0);
+        const float2 hf1 = __half22float2(h1);
+        const __half2 l0 = __floats2half2_rn(cl((x0 - hf0.x) * 1024.0f), cl((x1 - hf0.y) * 1024.0f));
+        const __half2 l1 = __floats2half2_rn(cl((x2 - hf1.x) * 1024.0f), cl((x3 - hf1.y) * 1024.0f));
+        *reinterpret_cast<uint2*>(dhi + idx) = make_uint2(
             *reinterpret_cast<const uint32_t*>(&h0),
             *reinterpret_cast<const uint32_t*>(&h1));
+        *reinterpret_cast<uint2*>(dlo + idx) = make_uint2(
+            *reinterpret_cast<const uint32_t*>(&l0),
+            *reinterpret_cast<const uint32_t*>(&l1));
         return;
     }
-    for (uint32_t i = idx; i < n; ++i) {
-        dst[i] = f32_to_f16_clamped_u16(src[i]);
+    for (uint32_t i = idx; i < dim; ++i) {
+        uint16_t hi = 0u, lo = 0u;
+        f32_to_f16_pair_u16(srow[i], hi, lo);
+        dhi[i] = hi;
+        dlo[i] = lo;
     }
 }
 
@@ -390,22 +413,25 @@ mxfp4_w1_act_f16tc_kernel(const uint8_t* const* __restrict__ slots,
     const uint32_t r0_s_base = static_cast<uint32_t>(w1_scale_off) + r0_s * num_groups;
     const uint32_t r1_s_base = static_cast<uint32_t>(w1_scale_off) + r1_s * num_groups;
 
-    constexpr uint32_t kTileN = TwoN ? 16u : 8u;
-    __shared__ uint32_t s_tok[kTileN];
+    constexpr uint32_t kTileTok = TwoN ? 8u : 4u;
+    __shared__ uint32_t s_tok[kTileTok];
     __shared__ float s_red[TwoN ? 2u : 1u][4][4][32];  // 2 KiB (TwoN=0) or 4 KiB (TwoN=1), 0 bank conflicts!
 
-    for (uint32_t t0 = 0u; t0 < cnt; t0 += kTileN) {
-        const uint32_t tc = (cnt - t0 < kTileN) ? (cnt - t0) : kTileN;
+    const uint32_t tok_slot0 = g >> 1;
+    const uint32_t is_lo0 = g & 1u;
+
+    for (uint32_t t0 = 0u; t0 < cnt; t0 += kTileTok) {
+        const uint32_t tc = (cnt - t0 < kTileTok) ? (cnt - t0) : kTileTok;
         if constexpr (IsGrouped) {
             if (tid < tc) s_tok[tid] = pair_tok[off + t0 + tid];
             __syncthreads();
         }
-        const bool run_n1 = TwoN && (tc > 8u);
+        const bool run_n1 = TwoN && (tc > 4u);
         const uint16_t* x_g0 = IsGrouped
-                                   ? ((g < tc) ? (x_f16 + static_cast<size_t>(s_tok[g]) * latent_dim) : nullptr)
-                                   : ((g == 0u) ? x_f16 : nullptr);
-        const uint16_t* x_g1 = (TwoN && IsGrouped && (g + 8u < tc))
-                                   ? (x_f16 + static_cast<size_t>(s_tok[g + 8u]) * latent_dim)
+                                   ? ((tok_slot0 < tc) ? (x_f16 + static_cast<size_t>(s_tok[tok_slot0] * 2u + is_lo0) * latent_dim) : nullptr)
+                                   : ((g < 2u) ? (x_f16 + static_cast<size_t>(g) * latent_dim) : nullptr);
+        const uint16_t* x_g1 = (TwoN && IsGrouped && (tok_slot0 + 4u < tc))
+                                   ? (x_f16 + static_cast<size_t>(s_tok[tok_slot0 + 4u] * 2u + is_lo0) * latent_dim)
                                    : nullptr;
 
         float d0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -449,11 +475,10 @@ mxfp4_w1_act_f16tc_kernel(const uint8_t* const* __restrict__ slots,
 
         if (warp == 0u || (TwoN && run_n1 && warp == 1u)) {
             const uint32_t s_idx = (TwoN && warp == 1u) ? 1u : 0u;
-            const uint32_t col_base = s_idx * 8u;
-            const uint32_t col0 = col_base + 2u * c;
-            const uint32_t col1 = col0 + 1u;
+            const uint32_t tok_idx = s_idx * 4u + c;
 
             // Fixed binary tree reduction order matching B=1 and B=2..32 bit-identically.
+            // (v0, v1) = (hi, lo*1024) for r0; (v2, v3) = (hi, lo*1024) for r1.
             const float v0 = (s_red[s_idx][0][0][lane] + s_red[s_idx][1][0][lane]) +
                              (s_red[s_idx][2][0][lane] + s_red[s_idx][3][0][lane]);
             const float v1 = (s_red[s_idx][0][1][lane] + s_red[s_idx][1][1][lane]) +
@@ -463,29 +488,26 @@ mxfp4_w1_act_f16tc_kernel(const uint8_t* const* __restrict__ slots,
             const float v3 = (s_red[s_idx][0][3][lane] + s_red[s_idx][1][3][lane]) +
                              (s_red[s_idx][2][3][lane] + s_red[s_idx][3][3][lane]);
 
-            if (r0_ok) {
-                if (col0 < tc) {
-                    inter_f16[static_cast<size_t>(off + t0 + col0) * expert_hidden_dim + r0] =
-                        f32_to_f16_clamped_u16(clamped_relu2_f32(v0, clamp_scale, inv_clamp_scale));
+            if (tok_idx < tc) {
+                const size_t p_idx = static_cast<size_t>(off + t0 + tok_idx);
+                if (r0_ok) {
+                    const float act0 = clamped_relu2_f32(fmaf(v1, 1.0f / 1024.0f, v0), clamp_scale, inv_clamp_scale);
+                    uint16_t h0 = 0u, l0 = 0u;
+                    f32_to_f16_pair_u16(act0, h0, l0);
+                    inter_f16[(p_idx * 2u + 0u) * expert_hidden_dim + r0] = h0;
+                    inter_f16[(p_idx * 2u + 1u) * expert_hidden_dim + r0] = l0;
                 }
-                if (col1 < tc) {
-                    inter_f16[static_cast<size_t>(off + t0 + col1) * expert_hidden_dim + r0] =
-                        f32_to_f16_clamped_u16(clamped_relu2_f32(v1, clamp_scale, inv_clamp_scale));
-                }
-            }
-            if (r1_ok) {
-                if (col0 < tc) {
-                    inter_f16[static_cast<size_t>(off + t0 + col0) * expert_hidden_dim + r1] =
-                        f32_to_f16_clamped_u16(clamped_relu2_f32(v2, clamp_scale, inv_clamp_scale));
-                }
-                if (col1 < tc) {
-                    inter_f16[static_cast<size_t>(off + t0 + col1) * expert_hidden_dim + r1] =
-                        f32_to_f16_clamped_u16(clamped_relu2_f32(v3, clamp_scale, inv_clamp_scale));
+                if (r1_ok) {
+                    const float act1 = clamped_relu2_f32(fmaf(v3, 1.0f / 1024.0f, v2), clamp_scale, inv_clamp_scale);
+                    uint16_t h1 = 0u, l1 = 0u;
+                    f32_to_f16_pair_u16(act1, h1, l1);
+                    inter_f16[(p_idx * 2u + 0u) * expert_hidden_dim + r1] = h1;
+                    inter_f16[(p_idx * 2u + 1u) * expert_hidden_dim + r1] = l1;
                 }
             }
         }
         if constexpr (IsGrouped) {
-            if (t0 + kTileN < cnt) __syncthreads();
+            if (t0 + kTileTok < cnt) __syncthreads();
         }
     }
 }
@@ -534,18 +556,21 @@ mxfp4_w2_partial_f16tc_kernel(const uint8_t* const* __restrict__ slots,
     const uint32_t r0_s_base = static_cast<uint32_t>(w2_scale_off) + r0_s * num_groups;
     const uint32_t r1_s_base = HalfTile ? 0u : (static_cast<uint32_t>(w2_scale_off) + r1_s * num_groups);
 
-    constexpr uint32_t kTileN = TwoN ? 16u : 8u;
+    constexpr uint32_t kTileTok = TwoN ? 8u : 4u;
     constexpr uint32_t kV = HalfTile ? 2u : 4u;
     __shared__ float s_red[TwoN ? 2u : 1u][4][kV][32];
 
-    for (uint32_t t0 = 0u; t0 < cnt; t0 += kTileN) {
-        const uint32_t tc = (cnt - t0 < kTileN) ? (cnt - t0) : kTileN;
-        const bool run_n1 = TwoN && (tc > 8u);
-        const uint16_t* h_g0 = (g < tc)
-                                   ? (inter_f16 + static_cast<size_t>(off + t0 + g) * expert_hidden_dim)
+    const uint32_t tok_slot0 = g >> 1;
+    const uint32_t is_lo0 = g & 1u;
+
+    for (uint32_t t0 = 0u; t0 < cnt; t0 += kTileTok) {
+        const uint32_t tc = (cnt - t0 < kTileTok) ? (cnt - t0) : kTileTok;
+        const bool run_n1 = TwoN && (tc > 4u);
+        const uint16_t* h_g0 = (tok_slot0 < tc)
+                                   ? (inter_f16 + static_cast<size_t>((off + t0 + tok_slot0) * 2u + is_lo0) * expert_hidden_dim)
                                    : nullptr;
-        const uint16_t* h_g1 = (TwoN && (g + 8u < tc))
-                                   ? (inter_f16 + static_cast<size_t>(off + t0 + g + 8u) * expert_hidden_dim)
+        const uint16_t* h_g1 = (TwoN && (tok_slot0 + 4u < tc))
+                                   ? (inter_f16 + static_cast<size_t>((off + t0 + tok_slot0 + 4u) * 2u + is_lo0) * expert_hidden_dim)
                                    : nullptr;
 
         float d0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -592,31 +617,29 @@ mxfp4_w2_partial_f16tc_kernel(const uint8_t* const* __restrict__ slots,
 
         if (warp == 0u || (TwoN && run_n1 && warp == 1u)) {
             const uint32_t s_idx = (TwoN && warp == 1u) ? 1u : 0u;
-            const uint32_t col_base = s_idx * 8u;
-            const uint32_t col0 = col_base + 2u * c;
-            const uint32_t col1 = col0 + 1u;
+            const uint32_t tok_idx = s_idx * 4u + c;
 
             const float v0 = (s_red[s_idx][0][0][lane] + s_red[s_idx][1][0][lane]) +
                              (s_red[s_idx][2][0][lane] + s_red[s_idx][3][0][lane]);
             const float v1 = (s_red[s_idx][0][1][lane] + s_red[s_idx][1][1][lane]) +
                              (s_red[s_idx][2][1][lane] + s_red[s_idx][3][1][lane]);
-            if (r0_ok) {
-                if (col0 < tc) partial_f32[static_cast<size_t>(off + t0 + col0) * latent_dim + r0] = v0;
-                if (col1 < tc) partial_f32[static_cast<size_t>(off + t0 + col1) * latent_dim + r0] = v1;
+            if (r0_ok && tok_idx < tc) {
+                partial_f32[static_cast<size_t>(off + t0 + tok_idx) * latent_dim + r0] =
+                    fmaf(v1, 1.0f / 1024.0f, v0);
             }
             if constexpr (!HalfTile) {
                 const float v2 = (s_red[s_idx][0][2][lane] + s_red[s_idx][1][2][lane]) +
                                  (s_red[s_idx][2][2][lane] + s_red[s_idx][3][2][lane]);
                 const float v3 = (s_red[s_idx][0][3][lane] + s_red[s_idx][1][3][lane]) +
                                  (s_red[s_idx][2][3][lane] + s_red[s_idx][3][3][lane]);
-                if (r1_ok) {
-                    if (col0 < tc) partial_f32[static_cast<size_t>(off + t0 + col0) * latent_dim + r1] = v2;
-                    if (col1 < tc) partial_f32[static_cast<size_t>(off + t0 + col1) * latent_dim + r1] = v3;
+                if (r1_ok && tok_idx < tc) {
+                    partial_f32[static_cast<size_t>(off + t0 + tok_idx) * latent_dim + r1] =
+                        fmaf(v3, 1.0f / 1024.0f, v2);
                 }
             }
         }
         if constexpr (IsGrouped) {
-            if (t0 + kTileN < cnt) __syncthreads();
+            if (t0 + kTileTok < cnt) __syncthreads();
         }
     }
 }
@@ -902,8 +925,8 @@ uint64_t mxfp4_decode_tc_scratch_bytes(uint32_t batch,
                                        uint32_t total_pairs,
                                        uint32_t latent_dim,
                                        uint32_t expert_hidden_dim) {
-    const uint64_t x_f16_b = align256(static_cast<uint64_t>(batch) * latent_dim * sizeof(uint16_t));
-    const uint64_t inter_f16_b = align256(static_cast<uint64_t>(total_pairs) * expert_hidden_dim * sizeof(uint16_t));
+    const uint64_t x_f16_b = align256(static_cast<uint64_t>(batch) * 2ull * latent_dim * sizeof(uint16_t));
+    const uint64_t inter_f16_b = align256(static_cast<uint64_t>(total_pairs) * 2ull * expert_hidden_dim * sizeof(uint16_t));
     const uint64_t inter_f32_b = align256(static_cast<uint64_t>(total_pairs) * expert_hidden_dim * sizeof(float));
     const uint64_t partial_f32_b = align256(static_cast<uint64_t>(total_pairs) * latent_dim * sizeof(float));
     const uint64_t slot_tmp_b = align256(static_cast<uint64_t>(total_pairs) * sizeof(const uint8_t*)) * 2ull;
@@ -966,15 +989,15 @@ bool mxfp4_experts_decode_tc(const uint8_t* const* slot_ptrs_dev,
     float* partial_f32 = nullptr;
 
     if (mode == MxFp4DecodeMoeMode::F16Tc) {
-        const uint64_t x_f16_b = align256(static_cast<uint64_t>(layout.latent_dim) * sizeof(uint16_t));
-        const uint64_t inter_f16_b = align256(static_cast<uint64_t>(topk) * layout.expert_hidden_dim * sizeof(uint16_t));
+        const uint64_t x_f16_b = align256(2ull * static_cast<uint64_t>(layout.latent_dim) * sizeof(uint16_t));
+        const uint64_t inter_f16_b = align256(static_cast<uint64_t>(topk) * 2ull * layout.expert_hidden_dim * sizeof(uint16_t));
         auto* x_f16 = reinterpret_cast<uint16_t*>(base);
         auto* inter_f16 = reinterpret_cast<uint16_t*>(base + x_f16_b);
         partial_f32 = reinterpret_cast<float*>(base + x_f16_b + inter_f16_b);
 
-        const uint32_t cvt_blocks = (layout.latent_dim + 1023u) >> 10;
-        f32_to_f16_clamped_vec4_kernel<<<cvt_blocks, 256u, 0, cs>>>(x_dev, x_f16, layout.latent_dim);
-        if (!check_cuda("f32_to_f16_clamped_vec4_kernel(b1)", err)) return false;
+        const dim3 cvt_grid((layout.latent_dim + 1023u) >> 10, 1u);
+        f32_to_f16_pair_vec4_kernel<<<cvt_grid, 256u, 0, cs>>>(x_dev, x_f16, layout.latent_dim);
+        if (!check_cuda("f32_to_f16_pair_vec4_kernel(b1)", err)) return false;
 
         const dim3 grid_w1((layout.expert_hidden_dim + 15u) >> 4, topk);
         mxfp4_w1_act_f16tc_kernel<false, false><<<grid_w1, 128u, 0, cs>>>(
@@ -1106,18 +1129,17 @@ bool mxfp4_experts_grouped_decode_tc(const uint8_t* const* unique_slots_dev,
     float* partial_f32 = nullptr;
 
     if (mode == MxFp4DecodeMoeMode::F16Tc) {
-        const uint64_t x_f16_b = align256(static_cast<uint64_t>(batch) * layout.latent_dim * sizeof(uint16_t));
-        const uint64_t inter_f16_b = align256(static_cast<uint64_t>(total_pairs) * layout.expert_hidden_dim * sizeof(uint16_t));
+        const uint64_t x_f16_b = align256(static_cast<uint64_t>(batch) * 2ull * layout.latent_dim * sizeof(uint16_t));
+        const uint64_t inter_f16_b = align256(static_cast<uint64_t>(total_pairs) * 2ull * layout.expert_hidden_dim * sizeof(uint16_t));
         auto* x_f16 = reinterpret_cast<uint16_t*>(base);
         auto* inter_f16 = reinterpret_cast<uint16_t*>(base + x_f16_b);
         partial_f32 = reinterpret_cast<float*>(base + x_f16_b + inter_f16_b);
 
-        const uint32_t x_numel = batch * layout.latent_dim;
-        const uint32_t cvt_blocks = (x_numel + 1023u) >> 10;
-        f32_to_f16_clamped_vec4_kernel<<<cvt_blocks, 256u, 0, cs>>>(x_dev, x_f16, x_numel);
-        if (!check_cuda("f32_to_f16_clamped_vec4_kernel", err)) return false;
+        const dim3 cvt_grid((layout.latent_dim + 1023u) >> 10, batch);
+        f32_to_f16_pair_vec4_kernel<<<cvt_grid, 256u, 0, cs>>>(x_dev, x_f16, layout.latent_dim);
+        if (!check_cuda("f32_to_f16_pair_vec4_kernel", err)) return false;
 
-        const bool use_two_n = (batch > 8u);
+        const bool use_two_n = (batch > 4u);
         const dim3 grid_w1((layout.expert_hidden_dim + 15u) >> 4, max_unique);
         if (use_two_n) {
             mxfp4_w1_act_f16tc_kernel<true, true><<<grid_w1, 128u, 0, cs>>>(
