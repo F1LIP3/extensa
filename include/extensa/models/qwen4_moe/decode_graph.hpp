@@ -288,7 +288,8 @@ private:
     static void destroy_bucket(GraphBucket& b);
     bool eager_only(const DecodeGraphKey& key) const;
     bool recover_capture(GraphBucket* bucket, void* stream, std::string& err);
-    GraphBucket* find_or_create_bucket(const DecodeGraphKey& key, void* stream, std::string& err);
+    GraphBucket* find_bucket(const DecodeGraphKey& key);
+    GraphBucket* create_bucket(const DecodeGraphKey& key, void* stream, std::string& err);
 
     bool capture_layer_conditional(const LayerPreMoeCallbacks& cbs,
                                    void* stream,
