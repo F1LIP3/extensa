@@ -1195,13 +1195,35 @@ void test_p1_cpu_topology_physical_cores() {
         EXTENSA_ASSERT(select_hybrid_probe_winner(nullptr, 0u) == 0u);
     }
 
-    // 7. Non-SMT non-hybrid 8C/8T leaves 1 core OS/CUDA headroom
+    // 7. Non-SMT non-hybrid >=4-core hosts leave 1 core OS/CUDA headroom (8C/8T -> 7, 4C/4T -> 3);
+    //    smaller non-SMT hosts (2C/2T) keep all cores, and 4C/8T SMT keeps 1 worker per physical core.
     {
         std::vector<std::vector<uint32_t>> sibs(8);
         for (uint32_t c = 0; c < 8; ++c) sibs[c] = {c};
         const auto plan = build_cpu_topology_plan(8, {}, {}, sibs);
         EXTENSA_ASSERT(plan.physical_cpus.size() == 8u);
         EXTENSA_ASSERT(plan.default_threads == 7u);
+
+        std::vector<std::vector<uint32_t>> sibs4(4);
+        for (uint32_t c = 0; c < 4; ++c) sibs4[c] = {c};
+        const auto plan4 = build_cpu_topology_plan(4, {}, {}, sibs4);
+        EXTENSA_ASSERT(plan4.physical_cpus.size() == 4u);
+        EXTENSA_ASSERT(plan4.default_threads == 3u);
+
+        std::vector<std::vector<uint32_t>> sibs2(2);
+        for (uint32_t c = 0; c < 2; ++c) sibs2[c] = {c};
+        const auto plan2 = build_cpu_topology_plan(2, {}, {}, sibs2);
+        EXTENSA_ASSERT(plan2.physical_cpus.size() == 2u);
+        EXTENSA_ASSERT(plan2.default_threads == 2u);
+
+        std::vector<std::vector<uint32_t>> sibs4_smt(8);
+        for (uint32_t c = 0; c < 4; ++c) {
+            sibs4_smt[c] = {c, c + 4};
+            sibs4_smt[c + 4] = {c, c + 4};
+        }
+        const auto plan4_smt = build_cpu_topology_plan(8, {}, {}, sibs4_smt);
+        EXTENSA_ASSERT(plan4_smt.physical_cpus.size() == 4u);
+        EXTENSA_ASSERT(plan4_smt.default_threads == 4u);
     }
 
     // 8. Live host discovery & CpuNvfp4Pool default vs explicit override + Phase 12B spin modes
