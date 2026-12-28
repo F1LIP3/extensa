@@ -251,7 +251,9 @@ constexpr bool q6_b1_vec_dispatch_active(bool large_blackwell, bool sm61, int en
     if (override_val >= 0) return override_val != 0;
     return env_val != 0;
 }
-// moe_l2_hints: default OFF on all GPUs; opt-in via EXTENSA_MOE_L2_HINTS=1 on large Blackwell with CUDA >= 13.4.
+// moe_l2_hints (legacy stream8): default OFF when unset, opt-in via EXTENSA_MOE_L2_HINTS=1 on large Blackwell
+// with CUDA >= 13.4. Inside moe_t8_pipe (see moe_t8_pipe_l2_hints_active below), unset defaults ON on CUDA >= 13.4
+// and EXTENSA_MOE_L2_HINTS=0 forces OFF in both paths.
 constexpr bool moe_l2_hints_dispatch_active(bool large_blackwell,
                                             bool compiled_support,
                                             int env_val,
@@ -259,6 +261,22 @@ constexpr bool moe_l2_hints_dispatch_active(bool large_blackwell,
     if (!large_blackwell || !compiled_support) return false;
     if (override_val >= 0) return override_val != 0;
     return env_val > 0;
+}
+// moe_t8_pipe: large-Blackwell (>= 128 SMs, non-sm_61) software-pipelined T=1..8 NVFP4 MoE decode/verify kernels.
+// Default ON on large Blackwell when unset (env_val < 0 or != 0), strictly OFF on small/8 GB GPUs (unless test
+// override_val >= 0) and always OFF on sm_61.
+constexpr bool moe_t8_pipe_dispatch_active(bool large_blackwell, bool sm61, int env_val, int override_val) {
+    if (sm61) return false;
+    if (override_val >= 0) return override_val != 0;
+    if (!large_blackwell) return false;
+    return env_val != 0;
+}
+// moe_t8_pipe_l2_hints: L2::evict_first policy inside moe_t8_pipe (caller already gated on moe_t8_pipe_enabled()).
+// Default ON when compiled_support (CUDA >= 13.4) and env_raw < 0 (unset); =0 forces OFF.
+constexpr bool moe_t8_pipe_l2_hints_active(bool compiled_support, int env_raw, int override_val) {
+    if (!compiled_support) return false;
+    if (override_val >= 0) return override_val != 0;
+    return (env_raw >= 0) ? (env_raw != 0) : true;
 }
 // b1_moe_vec: dedicated B=1 warp-vector NVFP4 gate_up (1024 CTAs, 0 SMEM) + 512-CTA down/fused-epilogue.
 // Opt-in (EXTENSA_B1_MOE_VEC=1) on large Blackwell (>= 128 SMs, non-sm_61), strictly OFF on small/8 GB GPUs.
@@ -298,6 +316,10 @@ bool moe_l2_hints_compiled_support();
 bool moe_l2_hints_enabled();
 void set_moe_l2_hints_override(int mode);
 int moe_l2_hints_get_override();
+
+bool moe_t8_pipe_enabled();
+void set_moe_t8_pipe_override(int mode);
+int get_moe_t8_pipe_override();
 
 inline uint32_t lmhead_screen_ctas() {
     return large_blackwell_decode() ? 340u : 104u;
