@@ -19,6 +19,7 @@
 #include "test_w100_wave2d_small_bw.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "extensa/models/qwen4_moe/config.hpp"
+#include "test_e5_t8_5090.hpp"
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/lora.hpp"
 #include "test_w1_cpu.hpp"
@@ -1857,6 +1858,10 @@ int main(int argc, char** argv) {
             }
         };
         run_if("agent_setup", [] { test_agent_setup(); });
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        run_if("e5_t8_5090_cpu", extensa::tests::test_e5_t8_5090_cpu);
+        if (!cpu_only) run_if("e5_t8_5090_gpu", extensa::tests::test_e5_t8_5090_gpu);
+#endif
         run_if("hc_shared_5090_cpu", [] { extensa::tests::test_hc_shared_5090_cpu(); });
         run_if("hc_shared_5090_gpu", [] { extensa::tests::test_hc_shared_5090_gpu(); });
         run_if("anthropic_protocol", [] { test_anthropic_protocol(); });
@@ -1966,6 +1971,7 @@ int main(int argc, char** argv) {
     extensa::tests::test_pillar1_l2_and_bitmask_cpu();
     extensa::tests::test_w100_wave2d_small_bw_cpu();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+    extensa::tests::test_e5_t8_5090_cpu();
     test_dflash2_bounds_cpu();
     extensa::tests::test_w5a_adaptive_v();
     extensa::tests::test_w5c_unified_spec_cpu();
@@ -2004,6 +2010,7 @@ int main(int argc, char** argv) {
     extensa::tests::test_w100_wave2d_hc_opt_gpu();
     extensa::tests::test_w100_wave2d_shared_mxfp8_gpu();
     extensa::tests::test_hc_shared_5090_gpu();
+    extensa::tests::test_e5_t8_5090_gpu();
     test_w5_q6_fusion_parity();
     test_w5_gdn_qsa_parity();
     test_w5_spec_fold_parity();

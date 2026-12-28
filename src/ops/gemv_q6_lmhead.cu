@@ -507,6 +507,7 @@ gemv_q6_lmhead_topk_persistent_kernel(const uint8_t* __restrict__ blocks,
     if constexpr (PdlV2) ::extensa::pdl_trigger();
 }
 
+template <bool ThresholdOnly = false>
 __global__ void __launch_bounds__(256)
 gemv_q6_lmhead_topk_finalize_kernel(const uint64_t* __restrict__ cta_topk,
                                     uint32_t num_ctas,
@@ -526,9 +527,6 @@ gemv_q6_lmhead_topk_finalize_kernel(const uint64_t* __restrict__ cta_topk,
 
     s_buf[tid] = (tid < total) ? ld_coherent_u64(&in[tid]) : 0ull;
     __syncthreads();
-    if (tid < 128u) {
-        // Inline 256-elem bitonic sort (all 256 threads must participate in __syncthreads!)
-    }
     for (uint32_t k_len = 2u; k_len <= 256u; k_len <<= 1) {
         for (uint32_t j_step = k_len >> 1; j_step > 0u; j_step >>= 1) {
             if (tid < 128u) {
@@ -562,6 +560,8 @@ gemv_q6_lmhead_topk_finalize_kernel(const uint64_t* __restrict__ cta_topk,
         }
         __syncthreads();
         const uint32_t cnt = s_cnt;
+        // A fast warp may start appending the next chunk when no sort is needed.
+        __syncthreads();
         if (cnt > top_k) {
             if (tid >= cnt) s_buf[tid] = 0ull;
             __syncthreads();
@@ -589,7 +589,12 @@ gemv_q6_lmhead_topk_finalize_kernel(const uint64_t* __restrict__ cta_topk,
         }
     }
 
-    if (tid < top_k) {
+    if constexpr (ThresholdOnly) {
+        if (tid == 0u) {
+            const float tv = q6_lmhead_key_to_f32(s_buf[top_k - 1u]);
+            out_vals[b] = (isfinite(tv) && tv > -65504.0f) ? nextafterf(tv, -FLT_MAX) : -INFINITY;
+        }
+    } else if (tid < top_k) {
         const uint64_t k = s_buf[tid];
         out_ids[static_cast<size_t>(b) * top_k + tid] = q6_lmhead_key_to_id(k);
         out_vals[static_cast<size_t>(b) * top_k + tid] = q6_lmhead_key_to_f32(k);
@@ -1564,7 +1569,7 @@ __global__ void q6_screen_prep_x_kernel(const float* __restrict__ x,
 
     for (uint32_t gr = warp; gr < ngrp; gr += 4u) {
         const uint32_t k = gr * 32u + lane;
-        const float val = x[static_cast<size_t>(b) * cols + k];
+        const float val = ld_coherent_f32(x + static_cast<size_t>(b) * cols + k);
         const float vc = fminf(fmaxf(val, -65504.0f), 65504.0f);
         const __half h = __float2half_rn(vc);
         x_f16[static_cast<size_t>(b) * cols + k] = *reinterpret_cast<const uint16_t*>(&h);
@@ -2338,16 +2343,16 @@ q6_screen_compact_survivors_kernel(const uint16_t* __restrict__ ub_f16,
     float thr[8];
 #pragma unroll
     for (uint32_t b = 0u; b < 8u; ++b) {
-        thr[b] = (b < batch) ? thr_f32[b] : INFINITY;
+        thr[b] = (b < batch) ? ld_coherent_f32(thr_f32 + b) : INFINITY;
     }
     const uint32_t tid = blockIdx.x * 256u + threadIdx.x;
     const uint32_t stride = gridDim.x * 256u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t lower_mask = (1u << lane) - 1u;
 
-    for (uint32_t r = tid; r < rows; r += stride) {
+    for (uint32_t r = tid; r - lane < rows; r += stride) {
         bool surv = false;
-        for (uint32_t b = 0u; b < batch; ++b) {
+        for (uint32_t b = 0u; r < rows && b < batch; ++b) {
             const uint16_t bits = ub_f16[static_cast<size_t>(b) * rows + r];
             const float uv = __half2float(__ushort_as_half(bits));
             if (uv >= thr[b] || isnan(uv)) {
@@ -2949,6 +2954,491 @@ bool screened_lmhead_enabled() {
 
 namespace {
 std::atomic<int> g_lmhead_topk_pipe_override{-1};
+
+// =============================================================================
+// Track E5.4: Exact P0 4-bit Screened Top-K (B=1..8, top_k<=64, 0-ULP Bit-Exact!)
+// =============================================================================
+// Pass 1 reads plane 0 and records outward-rounded upper bounds and per-CTA
+// top-K lower bounds. Only rows strictly below the global Kth lower bound
+// can be dropped. Rescore the union across tokens with both planes.
+__global__ void __launch_bounds__(128, 4)
+q6_screen_pass1_topk_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_base,
+                            const float* __restrict__ r_scales,
+                            const uint16_t* __restrict__ x_f16,
+                            const float* __restrict__ x_gsum,
+                            const float* __restrict__ x_gabs,
+                            uint16_t* __restrict__ ub_f16,
+                            uint64_t* __restrict__ cta_topk,
+                            uint32_t batch,
+                            uint32_t top_k,
+                            uint32_t rows,
+                            uint32_t cols) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint32_t col0 = 2u * c;
+    const uint32_t col1 = 2u * c + 1u;
+    const uint32_t nblk = cols >> 10;
+    const uint32_t ngrp = cols >> 5;
+    const uint32_t row_stride = gridDim.x * 16u;
+
+    __shared__ float s_xgsum[8][64];
+    __shared__ float s_xgabs[8][64];
+    __shared__ float s_red_c[4][16][8];
+    __shared__ float s_red_m[4][16][8];
+    __shared__ uint64_t s_cand[8][128];
+    __shared__ uint32_t s_cnt[8];
+    __shared__ uint64_t s_thresh[8];
+    __shared__ uint32_t s_need_compact;
+
+    if (tid < 8u) {
+        s_cnt[tid] = 0u;
+        s_thresh[tid] = 0ull;
+    }
+    if (tid == 0u) s_need_compact = 0u;
+
+    const bool use_smem_g = (ngrp <= 64u);
+    ::extensa::pdl_wait();
+    if (use_smem_g) {
+        const uint32_t tot = batch * ngrp;
+        for (uint32_t idx = tid; idx < tot; idx += 128u) {
+            const uint32_t b = idx / ngrp;
+            const uint32_t gr = idx - b * ngrp;
+            s_xgsum[b][gr] = ld_coherent_f32(x_gsum + idx);
+            s_xgabs[b][gr] = ld_coherent_f32(x_gabs + idx);
+        }
+    }
+    __syncthreads();
+
+    const uint32_t c_lane_mask = 0x11111111u << c;
+    const uint32_t lower_lane_mask = (1u << lane) - 1u;
+    const uint32_t start_row = blockIdx.x * 16u;
+    const uint32_t my_steps = (start_row < rows) ? ((rows - start_row + row_stride - 1u) / row_stride) : 0u;
+
+    for (uint32_t step = 0u; step < my_steps; ++step) {
+        const uint32_t row0 = start_row + step * row_stride;
+        const uint32_t r0 = row0 + g;
+        const uint32_t r1 = row0 + g + 8u;
+        const bool r0_ok = (r0 < rows);
+        const bool r1_ok = (r1 < rows);
+        const uint32_t r0_s = r0_ok ? r0 : (rows - 1u);
+        const uint32_t r1_s = r1_ok ? r1 : (rows - 1u);
+
+        const Q6ScreenBlock1024Pod* p0_r0 = p0_base + static_cast<size_t>(r0_s) * nblk;
+        const Q6ScreenBlock1024Pod* p0_r1 = p0_base + static_cast<size_t>(r1_s) * nblk;
+
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (uint32_t blk = 0; blk < nblk; ++blk) {
+            const Q6ScreenBlock1024Pod* bp0 = p0_r0 + blk;
+            const Q6ScreenBlock1024Pod* bp1 = p0_r1 + blk;
+            const uint2 gs0_lane = reinterpret_cast<const uint2*>(bp0->gs)[c];
+            const uint2 gs1_lane = reinterpret_cast<const uint2*>(bp1->gs)[c];
+
+            for (uint32_t p = warp; p < 8u; p += 4u) {
+                const uint32_t src_lane = (g << 2) | (p >> 1);
+                const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
+                const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
+                const uint2 hi0_a = bp0->hi4[p * 8u + c];
+                const uint2 hi1_a = bp1->hi4[p * 8u + c];
+                const uint2 hi0_b = bp0->hi4[p * 8u + 4u + c];
+                const uint2 hi1_b = bp1->hi4[p * 8u + 4u + c];
+
+                {
+                    uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                    if (g < batch) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(
+                            x_f16 + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + c * 16u);
+                        xv0 = ld_coherent_u4(xp);
+                        xv1 = ld_coherent_u4(xp + 1);
+                    }
+                    const uint32_t sh = (c >> 1) * 8u;
+                    const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                    const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+                    mma_q6_hi4_chunk16(d, hi0_a, sc0, hi1_a, sc1, xv0, xv1);
+                }
+                {
+                    uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                    if (g < batch) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(
+                            x_f16 + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + 64u + c * 16u);
+                        xv0 = ld_coherent_u4(xp);
+                        xv1 = ld_coherent_u4(xp + 1);
+                    }
+                    const uint32_t sh = (2u + (c >> 1)) * 8u;
+                    const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                    const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+                    mma_q6_hi4_chunk16(d, hi0_b, sc0, hi1_b, sc1, xv0, xv1);
+                }
+
+                const uint32_t gbase = blk * 32u + p * 4u;
+                if (col0 < batch) {
+                    const float g0_0 = fp8_e4m3_to_f32(static_cast<uint8_t>(gs0_p & 0xFFu));
+                    const float g0_1 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs0_p >> 8) & 0xFFu));
+                    const float g0_2 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs0_p >> 16) & 0xFFu));
+                    const float g0_3 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs0_p >> 24) & 0xFFu));
+                    const float g1_0 = fp8_e4m3_to_f32(static_cast<uint8_t>(gs1_p & 0xFFu));
+                    const float g1_1 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs1_p >> 8) & 0xFFu));
+                    const float g1_2 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs1_p >> 16) & 0xFFu));
+                    const float g1_3 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs1_p >> 24) & 0xFFu));
+                    const float* gs_p = use_smem_g ? (s_xgsum[col0] + gbase) : (x_gsum + static_cast<size_t>(col0) * ngrp + gbase);
+                    const float* ga_p = use_smem_g ? (s_xgabs[col0] + gbase) : (x_gabs + static_cast<size_t>(col0) * ngrp + gbase);
+                    const float s0 = gs_p[0], s1 = gs_p[1], s2 = gs_p[2], s3 = gs_p[3];
+                    const float a0 = ga_p[0], a1 = ga_p[1], a2 = ga_p[2], a3 = ga_p[3];
+                    d[0] = fmaf(g0_0, s0, fmaf(g0_1, s1, fmaf(g0_2, s2, fmaf(g0_3, s3, d[0]))));
+                    d[2] = fmaf(g1_0, s0, fmaf(g1_1, s1, fmaf(g1_2, s2, fmaf(g1_3, s3, d[2]))));
+                    m[0] = fmaf(fabsf(g0_0), a0, fmaf(fabsf(g0_1), a1, fmaf(fabsf(g0_2), a2, fmaf(fabsf(g0_3), a3, m[0]))));
+                    m[2] = fmaf(fabsf(g1_0), a0, fmaf(fabsf(g1_1), a1, fmaf(fabsf(g1_2), a2, fmaf(fabsf(g1_3), a3, m[2]))));
+                }
+                if (col1 < batch) {
+                    const float g0_0 = fp8_e4m3_to_f32(static_cast<uint8_t>(gs0_p & 0xFFu));
+                    const float g0_1 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs0_p >> 8) & 0xFFu));
+                    const float g0_2 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs0_p >> 16) & 0xFFu));
+                    const float g0_3 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs0_p >> 24) & 0xFFu));
+                    const float g1_0 = fp8_e4m3_to_f32(static_cast<uint8_t>(gs1_p & 0xFFu));
+                    const float g1_1 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs1_p >> 8) & 0xFFu));
+                    const float g1_2 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs1_p >> 16) & 0xFFu));
+                    const float g1_3 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs1_p >> 24) & 0xFFu));
+                    const float* gs_p = use_smem_g ? (s_xgsum[col1] + gbase) : (x_gsum + static_cast<size_t>(col1) * ngrp + gbase);
+                    const float* ga_p = use_smem_g ? (s_xgabs[col1] + gbase) : (x_gabs + static_cast<size_t>(col1) * ngrp + gbase);
+                    const float s0 = gs_p[0], s1 = gs_p[1], s2 = gs_p[2], s3 = gs_p[3];
+                    const float a0 = ga_p[0], a1 = ga_p[1], a2 = ga_p[2], a3 = ga_p[3];
+                    d[1] = fmaf(g0_0, s0, fmaf(g0_1, s1, fmaf(g0_2, s2, fmaf(g0_3, s3, d[1]))));
+                    d[3] = fmaf(g1_0, s0, fmaf(g1_1, s1, fmaf(g1_2, s2, fmaf(g1_3, s3, d[3]))));
+                    m[1] = fmaf(fabsf(g0_0), a0, fmaf(fabsf(g0_1), a1, fmaf(fabsf(g0_2), a2, fmaf(fabsf(g0_3), a3, m[1]))));
+                    m[3] = fmaf(fabsf(g1_0), a0, fmaf(fabsf(g1_1), a1, fmaf(fabsf(g1_2), a2, fmaf(fabsf(g1_3), a3, m[3]))));
+                }
+            }
+        }
+
+        s_red_c[warp][g][col0] = d[0];
+        s_red_c[warp][g][col1] = d[1];
+        s_red_c[warp][g + 8u][col0] = d[2];
+        s_red_c[warp][g + 8u][col1] = d[3];
+        s_red_m[warp][g][col0] = m[0];
+        s_red_m[warp][g][col1] = m[1];
+        s_red_m[warp][g + 8u][col0] = m[2];
+        s_red_m[warp][g + 8u][col1] = m[3];
+        __syncthreads();
+
+        if (warp == 0u) {
+            const float sc0 = r0_ok ? r_scales[r0] : 0.0f;
+            const float asc0 = fabsf(sc0);
+            const float sc1 = r1_ok ? r_scales[r1] : 0.0f;
+            const float asc1 = fabsf(sc1);
+            const uint64_t th0 = (col0 < batch) ? s_thresh[col0] : ~0ull;
+            const uint64_t th1 = (col1 < batch) ? s_thresh[col1] : ~0ull;
+
+            uint64_t k00 = 0ull, k01 = 0ull, k10 = 0ull, k11 = 0ull;
+            bool p00 = false, p01 = false, p10 = false, p11 = false;
+            if (r0_ok) {
+                if (col0 < batch) {
+                    const float cv = (s_red_c[0][g][col0] + s_red_c[1][g][col0] + s_red_c[2][g][col0] + s_red_c[3][g][col0]) * sc0;
+                    const float mv = (s_red_m[0][g][col0] + s_red_m[1][g][col0] + s_red_m[2][g][col0] + s_red_m[3][g][col0]) * asc0 + 1e-4f + 1e-5f * fabsf(cv);
+                    ub_f16[static_cast<size_t>(col0) * rows + r0] = f32_to_f16_round_up_safe(cv + mv);
+                    k00 = q6_lmhead_order_key(cv - mv, r0);
+                    p00 = (k00 > th0);
+                }
+                if (col1 < batch) {
+                    const float cv = (s_red_c[0][g][col1] + s_red_c[1][g][col1] + s_red_c[2][g][col1] + s_red_c[3][g][col1]) * sc0;
+                    const float mv = (s_red_m[0][g][col1] + s_red_m[1][g][col1] + s_red_m[2][g][col1] + s_red_m[3][g][col1]) * asc0 + 1e-4f + 1e-5f * fabsf(cv);
+                    ub_f16[static_cast<size_t>(col1) * rows + r0] = f32_to_f16_round_up_safe(cv + mv);
+                    k01 = q6_lmhead_order_key(cv - mv, r0);
+                    p01 = (k01 > th1);
+                }
+            }
+            if (r1_ok) {
+                if (col0 < batch) {
+                    const float cv = (s_red_c[0][g + 8u][col0] + s_red_c[1][g + 8u][col0] + s_red_c[2][g + 8u][col0] + s_red_c[3][g + 8u][col0]) * sc1;
+                    const float mv = (s_red_m[0][g + 8u][col0] + s_red_m[1][g + 8u][col0] + s_red_m[2][g + 8u][col0] + s_red_m[3][g + 8u][col0]) * asc1 + 1e-4f + 1e-5f * fabsf(cv);
+                    ub_f16[static_cast<size_t>(col0) * rows + r1] = f32_to_f16_round_up_safe(cv + mv);
+                    k10 = q6_lmhead_order_key(cv - mv, r1);
+                    p10 = (k10 > th0);
+                }
+                if (col1 < batch) {
+                    const float cv = (s_red_c[0][g + 8u][col1] + s_red_c[1][g + 8u][col1] + s_red_c[2][g + 8u][col1] + s_red_c[3][g + 8u][col1]) * sc1;
+                    const float mv = (s_red_m[0][g + 8u][col1] + s_red_m[1][g + 8u][col1] + s_red_m[2][g + 8u][col1] + s_red_m[3][g + 8u][col1]) * asc1 + 1e-4f + 1e-5f * fabsf(cv);
+                    ub_f16[static_cast<size_t>(col1) * rows + r1] = f32_to_f16_round_up_safe(cv + mv);
+                    k11 = q6_lmhead_order_key(cv - mv, r1);
+                    p11 = (k11 > th1);
+                }
+            }
+
+            const uint32_t m00 = __ballot_sync(0xffffffffu, p00) & c_lane_mask;
+            const uint32_t m10 = __ballot_sync(0xffffffffu, p10) & c_lane_mask;
+            const uint32_t m01 = __ballot_sync(0xffffffffu, p01) & c_lane_mask;
+            const uint32_t m11 = __ballot_sync(0xffffffffu, p11) & c_lane_mask;
+            if ((m00 | m10) && col0 < batch) {
+                const uint32_t base = s_cnt[col0];
+                const uint32_t n00 = __popc(m00);
+                const uint32_t n10 = __popc(m10);
+                if (p00) s_cand[col0][base + __popc(m00 & lower_lane_mask)] = k00;
+                if (p10) s_cand[col0][base + n00 + __popc(m10 & lower_lane_mask)] = k10;
+                if (g == 0u) {
+                    const uint32_t nc = base + n00 + n10;
+                    s_cnt[col0] = nc;
+                    if (nc >= 112u) atomicExch(&s_need_compact, 1u);
+                }
+            }
+            if ((m01 | m11) && col1 < batch) {
+                const uint32_t base = s_cnt[col1];
+                const uint32_t n01 = __popc(m01);
+                const uint32_t n11 = __popc(m11);
+                if (p01) s_cand[col1][base + __popc(m01 & lower_lane_mask)] = k01;
+                if (p11) s_cand[col1][base + n01 + __popc(m11 & lower_lane_mask)] = k11;
+                if (g == 0u) {
+                    const uint32_t nc = base + n01 + n11;
+                    s_cnt[col1] = nc;
+                    if (nc >= 112u) atomicExch(&s_need_compact, 1u);
+                }
+            }
+        }
+        __syncthreads();
+
+        if (s_need_compact) {
+            for (uint32_t b = 0u; b < batch; ++b) {
+                const uint32_t cnt = s_cnt[b];
+                if (cnt > top_k) {
+                    if (tid >= cnt) s_cand[b][tid] = 0ull;
+                    __syncthreads();
+                    bitonic_sort_128_desc_128t(s_cand[b], tid);
+                    if (tid == 0u) {
+                        s_cnt[b] = top_k;
+                        s_thresh[b] = s_cand[b][top_k - 1u];
+                    }
+                    __syncthreads();
+                }
+            }
+            if (tid == 0u) s_need_compact = 0u;
+            __syncthreads();
+        }
+    }
+
+    for (uint32_t b = 0u; b < batch; ++b) {
+        const uint32_t cnt = s_cnt[b];
+        if (tid >= cnt) s_cand[b][tid] = 0ull;
+        __syncthreads();
+        bitonic_sort_128_desc_128t(s_cand[b], tid);
+        if (tid < top_k) {
+            cta_topk[(static_cast<size_t>(b) * gridDim.x + blockIdx.x) * top_k + tid] = s_cand[b][tid];
+        }
+        __syncthreads();
+    }
+    ::extensa::pdl_trigger();
+}
+
+__global__ void __launch_bounds__(128, 4)
+q6_screen_rescore_topk_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_base,
+                              const Q6Lo2Block1024Pod* __restrict__ p1_base,
+                              const float* __restrict__ r_scales,
+                              const uint16_t* __restrict__ x_f16,
+                              const int32_t* __restrict__ surv_ids,
+                              const uint32_t* __restrict__ n_surv_dev,
+                              uint64_t* __restrict__ cta_topk,
+                              uint32_t batch,
+                              uint32_t top_k,
+                              uint32_t rows,
+                              uint32_t cols) {
+    ::extensa::pdl_wait();
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint32_t col0 = 2u * c;
+    const uint32_t col1 = 2u * c + 1u;
+    const uint32_t nblk = cols >> 10;
+    const uint32_t n_surv = ld_coherent_u32(n_surv_dev);
+    const uint32_t row_stride = gridDim.x * 16u;
+
+    __shared__ float s_red[4][16][8];
+    __shared__ uint64_t s_cand[8][128];
+    __shared__ uint32_t s_cnt[8];
+    __shared__ uint64_t s_thresh[8];
+    __shared__ uint32_t s_need_compact;
+
+    if (tid < 8u) {
+        s_cnt[tid] = 0u;
+        s_thresh[tid] = 0ull;
+    }
+    if (tid == 0u) s_need_compact = 0u;
+    __syncthreads();
+
+    const uint32_t c_lane_mask = 0x11111111u << c;
+    const uint32_t lower_lane_mask = (1u << lane) - 1u;
+    const uint32_t start = blockIdx.x * 16u;
+    const uint32_t my_steps = (start < n_surv) ? ((n_surv - start + row_stride - 1u) / row_stride) : 0u;
+
+    for (uint32_t step = 0u; step < my_steps; ++step) {
+        const uint32_t idx0 = start + step * row_stride;
+        const uint32_t i0 = idx0 + g;
+        const uint32_t i1 = idx0 + g + 8u;
+        const bool ok0 = (i0 < n_surv);
+        const bool ok1 = (i1 < n_surv);
+        const uint32_t r0 = ok0 ? static_cast<uint32_t>(ld_coherent_i32(surv_ids + i0)) : 0u;
+        const uint32_t r1 = ok1 ? static_cast<uint32_t>(ld_coherent_i32(surv_ids + i1)) : 0u;
+        const uint32_t r0_s = (r0 < rows) ? r0 : 0u;
+        const uint32_t r1_s = (r1 < rows) ? r1 : 0u;
+
+        const Q6ScreenBlock1024Pod* p0_r0 = p0_base + static_cast<size_t>(r0_s) * nblk;
+        const Q6ScreenBlock1024Pod* p0_r1 = p0_base + static_cast<size_t>(r1_s) * nblk;
+        const Q6Lo2Block1024Pod* p1_r0 = p1_base + static_cast<size_t>(r0_s) * nblk;
+        const Q6Lo2Block1024Pod* p1_r1 = p1_base + static_cast<size_t>(r1_s) * nblk;
+
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t blk = 0; blk < nblk; ++blk) {
+            const Q6ScreenBlock1024Pod* bp0 = p0_r0 + blk;
+            const Q6ScreenBlock1024Pod* bp1 = p0_r1 + blk;
+            const Q6Lo2Block1024Pod* lp0 = p1_r0 + blk;
+            const Q6Lo2Block1024Pod* lp1 = p1_r1 + blk;
+            const uint2 gs0_lane = reinterpret_cast<const uint2*>(bp0->gs)[c];
+            const uint2 gs1_lane = reinterpret_cast<const uint2*>(bp1->gs)[c];
+
+            for (uint32_t p = warp; p < 8u; p += 4u) {
+                const uint32_t src_lane = (g << 2) | (p >> 1);
+                const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
+                const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
+                const uint2 lo0_ab = lp0->lo2_pair[p * 4u + c];
+                const uint2 lo1_ab = lp1->lo2_pair[p * 4u + c];
+                const uint2 hi0_a = bp0->hi4[p * 8u + c];
+                const uint2 hi1_a = bp1->hi4[p * 8u + c];
+                const uint2 hi0_b = bp0->hi4[p * 8u + 4u + c];
+                const uint2 hi1_b = bp1->hi4[p * 8u + 4u + c];
+
+                {
+                    uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                    if (g < batch) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(
+                            x_f16 + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + c * 16u);
+                        xv0 = ld_coherent_u4(xp);
+                        xv1 = ld_coherent_u4(xp + 1);
+                    }
+                    const uint32_t sh = (c >> 1) * 8u;
+                    const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                    const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+                    mma_q6_bp_chunk16(d, hi0_a, lo0_ab.x, sc0, hi1_a, lo1_ab.x, sc1, xv0, xv1);
+                }
+                {
+                    uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                    if (g < batch) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(
+                            x_f16 + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + 64u + c * 16u);
+                        xv0 = ld_coherent_u4(xp);
+                        xv1 = ld_coherent_u4(xp + 1);
+                    }
+                    const uint32_t sh = (2u + (c >> 1)) * 8u;
+                    const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                    const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+                    mma_q6_bp_chunk16(d, hi0_b, lo0_ab.y, sc0, hi1_b, lo1_ab.y, sc1, xv0, xv1);
+                }
+            }
+        }
+
+        s_red[warp][g][col0] = d[0];
+        s_red[warp][g][col1] = d[1];
+        s_red[warp][g + 8u][col0] = d[2];
+        s_red[warp][g + 8u][col1] = d[3];
+        __syncthreads();
+
+        if (warp == 0u) {
+            const float sc0 = (ok0 && r0 < rows) ? r_scales[r0] : 0.0f;
+            const float sc1 = (ok1 && r1 < rows) ? r_scales[r1] : 0.0f;
+            const uint64_t th0 = (col0 < batch) ? s_thresh[col0] : ~0ull;
+            const uint64_t th1 = (col1 < batch) ? s_thresh[col1] : ~0ull;
+
+            uint64_t k00 = 0ull, k01 = 0ull, k10 = 0ull, k11 = 0ull;
+            bool p00 = false, p01 = false, p10 = false, p11 = false;
+            if (ok0 && r0 < rows) {
+                if (col0 < batch) {
+                    const float v = (s_red[0][g][col0] + s_red[1][g][col0] + s_red[2][g][col0] + s_red[3][g][col0]) * sc0;
+                    k00 = q6_lmhead_order_key(v, r0);
+                    p00 = (k00 > th0);
+                }
+                if (col1 < batch) {
+                    const float v = (s_red[0][g][col1] + s_red[1][g][col1] + s_red[2][g][col1] + s_red[3][g][col1]) * sc0;
+                    k01 = q6_lmhead_order_key(v, r0);
+                    p01 = (k01 > th1);
+                }
+            }
+            if (ok1 && r1 < rows) {
+                if (col0 < batch) {
+                    const float v = (s_red[0][g + 8u][col0] + s_red[1][g + 8u][col0] + s_red[2][g + 8u][col0] + s_red[3][g + 8u][col0]) * sc1;
+                    k10 = q6_lmhead_order_key(v, r1);
+                    p10 = (k10 > th0);
+                }
+                if (col1 < batch) {
+                    const float v = (s_red[0][g + 8u][col1] + s_red[1][g + 8u][col1] + s_red[2][g + 8u][col1] + s_red[3][g + 8u][col1]) * sc1;
+                    k11 = q6_lmhead_order_key(v, r1);
+                    p11 = (k11 > th1);
+                }
+            }
+
+            const uint32_t m00 = __ballot_sync(0xffffffffu, p00) & c_lane_mask;
+            const uint32_t m10 = __ballot_sync(0xffffffffu, p10) & c_lane_mask;
+            const uint32_t m01 = __ballot_sync(0xffffffffu, p01) & c_lane_mask;
+            const uint32_t m11 = __ballot_sync(0xffffffffu, p11) & c_lane_mask;
+            if ((m00 | m10) && col0 < batch) {
+                const uint32_t base = s_cnt[col0];
+                const uint32_t n00 = __popc(m00);
+                const uint32_t n10 = __popc(m10);
+                if (p00) s_cand[col0][base + __popc(m00 & lower_lane_mask)] = k00;
+                if (p10) s_cand[col0][base + n00 + __popc(m10 & lower_lane_mask)] = k10;
+                if (g == 0u) {
+                    const uint32_t nc = base + n00 + n10;
+                    s_cnt[col0] = nc;
+                    if (nc >= 112u) atomicExch(&s_need_compact, 1u);
+                }
+            }
+            if ((m01 | m11) && col1 < batch) {
+                const uint32_t base = s_cnt[col1];
+                const uint32_t n01 = __popc(m01);
+                const uint32_t n11 = __popc(m11);
+                if (p01) s_cand[col1][base + __popc(m01 & lower_lane_mask)] = k01;
+                if (p11) s_cand[col1][base + n01 + __popc(m11 & lower_lane_mask)] = k11;
+                if (g == 0u) {
+                    const uint32_t nc = base + n01 + n11;
+                    s_cnt[col1] = nc;
+                    if (nc >= 112u) atomicExch(&s_need_compact, 1u);
+                }
+            }
+        }
+        __syncthreads();
+
+        if (s_need_compact) {
+            for (uint32_t b = 0u; b < batch; ++b) {
+                const uint32_t cnt = s_cnt[b];
+                if (cnt > top_k) {
+                    if (tid >= cnt) s_cand[b][tid] = 0ull;
+                    __syncthreads();
+                    bitonic_sort_128_desc_128t(s_cand[b], tid);
+                    if (tid == 0u) {
+                        s_cnt[b] = top_k;
+                        s_thresh[b] = s_cand[b][top_k - 1u];
+                    }
+                    __syncthreads();
+                }
+            }
+            if (tid == 0u) s_need_compact = 0u;
+            __syncthreads();
+        }
+    }
+
+    for (uint32_t b = 0u; b < batch; ++b) {
+        const uint32_t cnt = s_cnt[b];
+        if (tid >= cnt) s_cand[b][tid] = 0ull;
+        __syncthreads();
+        bitonic_sort_128_desc_128t(s_cand[b], tid);
+        if (tid < top_k) {
+            cta_topk[(static_cast<size_t>(b) * gridDim.x + blockIdx.x) * top_k + tid] = s_cand[b][tid];
+        }
+        __syncthreads();
+    }
+    ::extensa::pdl_trigger();
+}
+
 }  // namespace
 
 bool lmhead_topk_pipe_enabled() {
@@ -3392,6 +3882,24 @@ uint64_t gemv_q6_lmhead_topk_scratch_bytes(uint32_t cols, uint32_t batch, uint32
     return topk_bytes(large_blackwell_decode(), cols, batch, top_k);
 }
 
+uint64_t gemv_q6_lmhead_screened_topk_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t batch, uint32_t top_k) {
+    auto a256 = [](uint64_t n) { return (n + 255ull) & ~255ull; };
+    const uint32_t b = std::min<uint32_t>(std::max<uint32_t>(batch, 1u), 8u);
+    const uint32_t k = std::min<uint32_t>(std::max<uint32_t>(top_k, 1u), 64u);
+    const uint32_t ngrp = cols >> 5;
+    const uint32_t max_tiles = (rows + 15u) / 16u;
+    const uint32_t num_ctas = std::min(max_tiles, topk_ctas(large_blackwell_decode(), b, k));
+    return a256(static_cast<uint64_t>(b) * cols * sizeof(uint16_t)) +
+           a256(static_cast<uint64_t>(b) * ngrp * sizeof(float)) +
+           a256(static_cast<uint64_t>(b) * ngrp * sizeof(float)) +
+           a256(8ull * sizeof(float)) +
+           a256(sizeof(uint32_t)) +
+           a256(sizeof(uint32_t)) +
+           a256(static_cast<uint64_t>(num_ctas) * b * k * sizeof(uint64_t)) +
+           a256(static_cast<uint64_t>(b) * rows * sizeof(uint16_t)) +
+           a256(static_cast<uint64_t>(rows) * sizeof(int32_t));
+}
+
 bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
                                const float* x_dev,
                                uint32_t batch,
@@ -3400,7 +3908,9 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
                                int32_t* out_ids_dev,
                                float* out_vals_dev,
                                void* stream,
-                               std::string& err) {
+                               std::string& err,
+                               void* screen_scratch_dev,
+                               uint64_t screen_scratch_bytes) {
     if (batch == 0) return true;
     if (w.bf16_ref != nullptr || w.blocks == nullptr || w.row_scales == nullptr) {
         err = "gemv_q6_lmhead_topk_batch requires packed Q6_32 weights (not BF16 reference)";
@@ -3411,13 +3921,78 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
-    auto* x_f16 = static_cast<uint16_t*>(scratch_dev);
-    const size_t x_f16_bytes = topk_x_bytes(w.cols, batch);
-    auto* cta_topk = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(scratch_dev) + x_f16_bytes);
-
     const uint32_t max_tiles = (w.rows + 15u) / 16u;
     const uint32_t num_ctas = std::min(max_tiles, topk_ctas(large_blackwell_decode(), batch, top_k));
     uint32_t total_rows = 0u;
+
+    // Track E5.4: Exact P0 4-bit screened top-K on large Blackwell when bitplane weights & screen scratch are ready.
+    if (bw120_e5_t8_enabled() && screen_scratch_dev != nullptr && w.rows >= 4096u && w.cols == 2048u &&
+        (reinterpret_cast<uintptr_t>(screen_scratch_dev) & 15u) == 0u &&
+        screen_scratch_bytes >= gemv_q6_lmhead_screened_topk_scratch_bytes(w.rows, w.cols, batch, top_k) &&
+        lookup_q6_bitplane(w, total_rows)) {
+        auto a256 = [](uint64_t n) { return (n + 255ull) & ~255ull; };
+        const uint32_t nblk = w.cols >> 10;
+        const uint32_t ngrp = w.cols >> 5;
+        const auto* p0_base = reinterpret_cast<const Q6ScreenBlock1024Pod*>(w.blocks);
+        const auto* p1_base = reinterpret_cast<const Q6Lo2Block1024Pod*>(
+            w.blocks + static_cast<size_t>(total_rows) * nblk * sizeof(Q6ScreenBlock1024Pod));
+        const uint32_t compact_ctas = std::min((w.rows + 255u) / 256u, large_blackwell_decode() ? 680u : 520u);
+
+        auto* base = static_cast<uint8_t*>(screen_scratch_dev);
+        uint64_t pos = 0ull;
+        auto* sx_f16 = reinterpret_cast<uint16_t*>(base + pos);
+        pos += a256(static_cast<uint64_t>(batch) * w.cols * sizeof(uint16_t));
+        auto* sx_gsum = reinterpret_cast<float*>(base + pos);
+        pos += a256(static_cast<uint64_t>(batch) * ngrp * sizeof(float));
+        auto* sx_gabs = reinterpret_cast<float*>(base + pos);
+        pos += a256(static_cast<uint64_t>(batch) * ngrp * sizeof(float));
+        auto* thr_f32 = reinterpret_cast<float*>(base + pos);
+        pos += a256(8ull * sizeof(float));
+        auto* n_union = reinterpret_cast<uint32_t*>(base + pos);
+        pos += a256(sizeof(uint32_t));
+        auto* done_ctr = reinterpret_cast<uint32_t*>(base + pos);
+        pos += a256(sizeof(uint32_t));
+        auto* s_cta_topk = reinterpret_cast<uint64_t*>(base + pos);
+        pos += a256(static_cast<uint64_t>(num_ctas) * batch * top_k * sizeof(uint64_t));
+        auto* ub_f16 = reinterpret_cast<uint16_t*>(base + pos);
+        pos += a256(static_cast<uint64_t>(batch) * w.rows * sizeof(uint16_t));
+        auto* union_surv_ids = reinterpret_cast<int32_t*>(base + pos);
+
+        if (!::extensa::pdl_launch("q6_screen_prep_x_topk", err, q6_screen_prep_x_kernel,
+                                   dim3(batch), dim3(128u), 0, cs,
+                                   x_dev, sx_f16, sx_gsum, sx_gabs, n_union, done_ctr, w.cols)) {
+            return false;
+        }
+        if (!::extensa::pdl_launch("q6_screen_pass1_topk", err, q6_screen_pass1_topk_kernel,
+                                   dim3(num_ctas), dim3(128u), 0, cs,
+                                   p0_base, w.row_scales, sx_f16, sx_gsum, sx_gabs, ub_f16,
+                                   s_cta_topk, batch, top_k, w.rows, w.cols)) {
+            return false;
+        }
+        if (!::extensa::pdl_launch("q6_screen_topk_thr", err, gemv_q6_lmhead_topk_finalize_kernel<true>,
+                                   dim3(batch), dim3(256u), 0, cs,
+                                   s_cta_topk, num_ctas, top_k, static_cast<int32_t*>(nullptr), thr_f32)) {
+            return false;
+        }
+        if (!::extensa::pdl_launch("q6_screen_compact_topk", err, q6_screen_compact_survivors_kernel,
+                                   dim3(compact_ctas), dim3(256u), 0, cs,
+                                   ub_f16, thr_f32, union_surv_ids, n_union, batch, w.rows)) {
+            return false;
+        }
+        if (!::extensa::pdl_launch("q6_screen_rescore_topk", err, q6_screen_rescore_topk_kernel,
+                                   dim3(num_ctas), dim3(128u), 0, cs,
+                                   p0_base, p1_base, w.row_scales, sx_f16, union_surv_ids, n_union,
+                                   s_cta_topk, batch, top_k, w.rows, w.cols)) {
+            return false;
+        }
+        return ::extensa::pdl_launch("q6_screen_finalize_topk", err, gemv_q6_lmhead_topk_finalize_kernel<false>,
+                                     dim3(batch), dim3(256u), 0, cs,
+                                     s_cta_topk, num_ctas, top_k, out_ids_dev, out_vals_dev);
+    }
+
+    auto* x_f16 = static_cast<uint16_t*>(scratch_dev);
+    const size_t x_f16_bytes = topk_x_bytes(w.cols, batch);
+    auto* cta_topk = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(scratch_dev) + x_f16_bytes);
     if (detail::sm61_device()) {
         if (!detail::gemv_q6_lmhead_topk_persistent_sm61(w, x_dev, cta_topk, batch, top_k, num_ctas, cs, err)) {
             return false;
@@ -3454,7 +4029,7 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
         }
     }
     if (pdl_v2_enabled() && !detail::sm61_device()) {
-        return ::extensa::pdl_launch("gemv_q6_lmhead_topk_finalize", err, gemv_q6_lmhead_topk_finalize_kernel,
+        return ::extensa::pdl_launch("gemv_q6_lmhead_topk_finalize", err, gemv_q6_lmhead_topk_finalize_kernel<false>,
                                      dim3(batch), dim3(256u), 0, cs, cta_topk, num_ctas, top_k, out_ids_dev, out_vals_dev);
     }
     gemv_q6_lmhead_topk_finalize_kernel<<<batch, 256u, 0, cs>>>(cta_topk, num_ctas, top_k, out_ids_dev, out_vals_dev);

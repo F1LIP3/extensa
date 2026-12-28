@@ -772,7 +772,7 @@ __global__ __launch_bounds__(RowsPerCta * 4, HasBranch ? 4 : 5) void gdn_recurre
 ) {
     constexpr uint32_t S = 128u;
     constexpr float kQScale = 0.08838834764831844f;
-    static_assert(RowsPerCta == 16u || RowsPerCta == 32u);
+    static_assert(RowsPerCta == 8u || RowsPerCta == 16u || RowsPerCta == 32u);
     constexpr uint32_t tiles = S / RowsPerCta;
     const uint32_t head = blockIdx.x / tiles;
     const uint32_t vtile = blockIdx.x % tiles;
@@ -810,7 +810,8 @@ __global__ __launch_bounds__(RowsPerCta * 4, HasBranch ? 4 : 5) void gdn_recurre
         s_g[tid] = expf(::extensa::ops::detail::ld_coherent_f32(gate_coh + static_cast<size_t>(tid) * h_v + head));
         s_b[tid] = ::extensa::ops::detail::ld_coherent_f32(beta_coh + static_cast<size_t>(tid) * h_v + head);
     }
-    __syncthreads();  // Single hoist barrier; ZERO barriers inside the token loop!
+    if constexpr (RowsPerCta == 8u) __syncwarp();
+    else __syncthreads();  // Single hoist barrier; ZERO barriers inside the token loop!
 
     for (uint32_t t = 0u; t < batch; ++t) {
         if constexpr (HasBranch) {
@@ -3122,7 +3123,11 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
                           batch, qkv_stride, key_dim, h_v, h_v / h_k, branch_split,
                           tree.save_slot0_mask, tree.save_slot1_mask, tree.load_slot0_mask, tree.load_slot1_mask);
     };
-    if (!(ops::large_blackwell_decode() ? launch.operator()<16u>() : launch.operator()<32u>())) return false;
+    const bool use_e5_rows8 = ops::bw120_e5_t8_enabled();
+    if (!(use_e5_rows8 ? launch.operator()<8u>()
+                       : (ops::large_blackwell_decode() ? launch.operator()<16u>() : launch.operator()<32u>()))) {
+        return false;
+    }
     if (apply_norm_gate) {
         return launch_gdn_out_norm_gate("gdn_out_norm_gate_f16", raw_dst, z_dev, gamma_dev, out_dev,
                                         h_v, 128u, eps, batch, cs, err, /*preload_z=*/(raw_dst != z_dev));
