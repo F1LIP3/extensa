@@ -197,8 +197,13 @@ struct Fixture {
                 EXTENSA_ASSERT(cudaMemset(screen, 0, bytes) == cudaSuccess);
                 EXTENSA_ASSERT_MSG(ops::gemv_q6_lmhead_topk_batch(
                     w, x, b, 64, ws, ids, vals, nullptr, err, screen, bytes), err.c_str());
-                // First FP16 activation distinguishes screening from a silent full-head fallback.
-                EXTENSA_ASSERT(read(reinterpret_cast<uint16_t*>(screen), 1)[0] == (enabled ? 0x3c00u : 0u));
+                // First FP16 activation distinguishes opt-in screening from the default full-head path.
+                const bool screen_opt_in = []() {
+                    const char* e = std::getenv("EXTENSA_BW120_E5_LMHEAD_SCREEN");
+                    return e != nullptr && (e[0] == '1' || e[0] == 't' || e[0] == 'T' || e[0] == 'y' || e[0] == 'Y');
+                }();
+                EXTENSA_ASSERT(read(reinterpret_cast<uint16_t*>(screen), 1)[0] ==
+                               ((enabled && screen_opt_in) ? 0x3c00u : 0u));
                 auto got = read(ids, b * 64);
                 if (b == 8) {
                     for (int i = 0; i < 64; ++i) EXTENSA_ASSERT(got[7 * 64 + i] == i);
