@@ -29,6 +29,7 @@
 #include "test_w5c_unified_spec.hpp"
 #include "test_fused_moe_epilogue.hpp"
 #include "test_moe_t8_5090.hpp"
+#include "test_e4_kernels_5090.hpp"
 #include "test_w100_wave2b_b1.hpp"
 #include "test_dump_hidden.hpp"
 #include "test_kv_prefetch_3l.hpp"
@@ -1870,6 +1871,7 @@ int main(int argc, char** argv) {
         run_if("test_w5c_unified_spec_cpu", extensa::tests::test_w5c_unified_spec_cpu);
         run_if("test_fused_moe_epilogue_cpu", extensa::tests::test_fused_moe_epilogue_cpu);
         run_if("test_moe_t8_5090_cpu", extensa::tests::test_moe_t8_5090_cpu);
+        run_if("test_e4_kernels_5090_cpu", extensa::tests::test_e4_kernels_5090_cpu);
         run_if("test_w100_wave2b_b1_cpu", extensa::tests::test_w100_wave2b_b1_cpu);
         run_if("kv_prefetch_3l_cpu", []() { extensa::tests::test_kv_prefetch_3l_cpu(); });
 #endif
@@ -1877,6 +1879,7 @@ int main(int argc, char** argv) {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
             run_if("test_full_cuda_graph_b1_b8_parity", test_full_cuda_graph_b1_b8_parity);
             run_if("test_moe_t8_5090_gpu_parity", test_moe_t8_5090_gpu_parity);
+            run_if("test_e4_kernels_5090_gpu_parity", test_e4_kernels_5090_gpu_parity);
             run_if("kv_prefetch_3l_gpu_parity", []() { extensa::tests::test_kv_prefetch_3l_gpu_parity(); });
             run_if("pillar1_l2_persist_gpu", [] { extensa::tests::test_pillar1_l2_persist_gpu(); });
             run_if("pillar1_packed_bitmask_gpu", [] { extensa::tests::test_pillar1_packed_bitmask_gpu(); });
@@ -1966,6 +1969,7 @@ int main(int argc, char** argv) {
     extensa::tests::test_w5c_unified_spec_cpu();
     extensa::tests::test_fused_moe_epilogue_cpu();
     extensa::tests::test_moe_t8_5090_cpu();
+    extensa::tests::test_e4_kernels_5090_cpu();
     extensa::tests::test_w100_wave2b_b1_cpu();
     extensa::tests::test_dump_hidden_cpu();
     extensa::tests::test_kv_prefetch_3l_cpu();
@@ -2004,6 +2008,7 @@ int main(int argc, char** argv) {
     test_w5_tail_ple_parity();
     test_fused_moe_epilogue_gpu_parity();
     test_moe_t8_5090_gpu_parity();
+    test_e4_kernels_5090_gpu_parity();
     test_w100_wave2b_b1_gpu_parity();
     test_w100_wave2a_b8_verify_gpu_parity();
     extensa::tests::test_pillar1_l2_persist_gpu();

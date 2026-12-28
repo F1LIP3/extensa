@@ -3868,6 +3868,7 @@ std::atomic<int> g_moe_l2_hints_override{-1};
 std::atomic<int> g_fused_moe_epilogue_override{-1};
 std::atomic<int> g_b1_moe_vec_override{-1};
 std::atomic<int> g_moe_t8_pipe_override{-1};
+std::atomic<int> g_bw120_e4_kernels_override{-1};
 
 // Wave 5A P6: EXTENSA_PDL_EARLY_TRIGGER (default 1) moves nvfp4_grouped_gate_up_stream8's
 // pdl_trigger() from after the SwiGLU global stores to immediately before the SwiGLU store
@@ -3941,6 +3942,23 @@ bool moe_t8_pipe_enabled() {
         return (env && env[0] != '\0') ? std::atoi(env) : -1;
     }();
     return moe_t8_pipe_dispatch_active(large_blackwell_decode(), detail::sm61_device(), env_val, ov);
+}
+
+void bw120_e4_kernels_set_override(int mode) {
+    g_bw120_e4_kernels_override.store(mode, std::memory_order_relaxed);
+}
+
+int bw120_e4_kernels_get_override() {
+    return g_bw120_e4_kernels_override.load(std::memory_order_relaxed);
+}
+
+bool bw120_e4_kernels_enabled() {
+    const int ov = g_bw120_e4_kernels_override.load(std::memory_order_relaxed);
+    static const int env_val = [] {
+        const char* env = std::getenv("EXTENSA_BW120_E4_KERNELS");
+        return (env && env[0] != '\0') ? std::atoi(env) : -1;
+    }();
+    return bw120_e4_kernels_active(large_blackwell_decode(), detail::sm61_device(), env_val, ov);
 }
 
 bool moe_l2_hints_enabled() {
@@ -4605,6 +4623,24 @@ bool nvfp4_experts_batch_grouped_fused_epilogue(const uint8_t* const* unique_slo
                                   hidden_size == 2048u && inter_size == 512u &&
                                   num_unique <= 64u && moe_t8_pipe_enabled());
 
+        // E4.2: On large Blackwell pipelined MoE (use_bw_pipe), join forked shared_expert (ev_moe_join_)
+        // BEFORE gate_up_bw rather than between gate_up_bw and down_bw. shared_expert (~7.5 us) already
+        // finished during router + route_plan (~9-10 us), gate_up_bw has zero pre-pdl_wait work, and
+        // removing the mid-pair cudaStreamWaitEvent restores all 40 direct gate_up_bw -> down_bw hardware
+        // PDL transitions (overlapping down_bw s_ybuf zero + metadata cache + 4-expert W2 preload!).
+        bool waited_pre_down = false;
+        if (!use_b1_vec && use_bw_pipe && bw120_e4_kernels_enabled() && epi.pre_down_wait_event != nullptr) {
+            const cudaError_t we = cudaStreamWaitEvent(cs, static_cast<cudaEvent_t>(epi.pre_down_wait_event), 0);
+            if (we != cudaSuccess) {
+                err = std::string("nvfp4_grouped_gate_up_stream8_bw pre-wait event: ") + cudaGetErrorString(we);
+                return false;
+            }
+            if (epi.pre_down_event_waited != nullptr) {
+                *epi.pre_down_event_waited = true;
+            }
+            waited_pre_down = true;
+        }
+
         // 1. Grouped gate_up (overlaps forked shared_expert on moe_aux_stream_).
         if (num_unique > 0u) {
             if (use_b1_vec) {
@@ -4711,7 +4747,7 @@ bool nvfp4_experts_batch_grouped_fused_epilogue(const uint8_t* const* unique_slo
         }
 
         // 2. Join forked shared_expert (ev_moe_join_) right before down_stream8_fused reads shared_out/shared_gate.
-        if (epi.pre_down_wait_event != nullptr) {
+        if (!waited_pre_down && epi.pre_down_wait_event != nullptr) {
             const cudaError_t we = cudaStreamWaitEvent(cs, static_cast<cudaEvent_t>(epi.pre_down_wait_event), 0);
             if (we != cudaSuccess) {
                 err = std::string("nvfp4_grouped_down_stream8_fused wait event: ") + cudaGetErrorString(we);

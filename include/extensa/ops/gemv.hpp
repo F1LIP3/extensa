@@ -278,6 +278,17 @@ constexpr bool moe_t8_pipe_l2_hints_active(bool compiled_support, int env_raw, i
     if (override_val >= 0) return override_val != 0;
     return (env_raw >= 0) ? (env_raw != 0) : true;
 }
+// bw120_e4_kernels: large-Blackwell (>= 128 SMs, non-sm_61) Track E4 kernel upgrades:
+//   - early pdl_trigger() on DFlash2 NVFP4 kernels + 256-CTA 8-row/CTA df2_nvfp4_gemv_f16in (L.o / L.down)
+//   - pre-gate_up ev_moe_join_ wait restoring all 40 direct gate_up_bw -> down_bw PDL edges
+//   - 256-CTA 1-row/CTA BF16 router GEMV (B=5..8) + bitmask-inverted B<=8 router top8+plan.
+// Default ON on large Blackwell when unset, strictly OFF on small/8 GB GPUs (unless override_val >= 0) and sm_61.
+constexpr bool bw120_e4_kernels_active(bool large_blackwell, bool sm61, int env_val, int override_val) {
+    if (sm61) return false;
+    if (override_val >= 0) return override_val != 0;
+    if (!large_blackwell) return false;
+    return env_val != 0;
+}
 // b1_moe_vec: dedicated B=1 warp-vector NVFP4 gate_up (1024 CTAs, 0 SMEM) + 512-CTA down/fused-epilogue.
 // Opt-in (EXTENSA_B1_MOE_VEC=1) on large Blackwell (>= 128 SMs, non-sm_61), strictly OFF on small/8 GB GPUs.
 // Default OFF: on the RTX 5090 it made plain B=1 decode ~13% slower than stream8 (paired runs, 2026-12-25).
@@ -320,6 +331,10 @@ int moe_l2_hints_get_override();
 bool moe_t8_pipe_enabled();
 void set_moe_t8_pipe_override(int mode);
 int get_moe_t8_pipe_override();
+
+bool bw120_e4_kernels_enabled();
+void bw120_e4_kernels_set_override(int mode);
+int bw120_e4_kernels_get_override();
 
 inline uint32_t lmhead_screen_ctas() {
     return large_blackwell_decode() ? 340u : 104u;

@@ -101,6 +101,7 @@ void test_w5_spec_fold_parity();
 void test_w5_tail_ple_parity();
 void test_fused_moe_epilogue_gpu_parity();
 void test_moe_t8_5090_gpu_parity();
+void test_e4_kernels_5090_gpu_parity();
 void test_w100_wave2b_b1_gpu_parity();
 void test_w100_wave2a_b8_verify_gpu_parity();
 #endif

@@ -4544,7 +4544,7 @@ __global__ void __launch_bounds__(128)
 router_gemv_bf16_bw120_kernel(const uint16_t* __restrict__ w_bf16,
                               const float* __restrict__ x,
                               float* __restrict__ logits) {
-    static_assert(B >= 1 && B <= 4, "router_gemv_bf16_bw120_kernel requires 1 <= B <= 4");
+    static_assert(B >= 1 && B <= 8, "router_gemv_bf16_bw120_kernel requires 1 <= B <= 8");
     constexpr uint32_t kRows = 256u;
     constexpr uint32_t kCols = 2048u;
 
@@ -5572,15 +5572,16 @@ bool router_gemv_bf16_bw120_batch(const uint16_t* router_gate_bf16_dev,
         }
         return true;
     };
+    const bool use_256_cta = bw120_e4_kernels_enabled();
     switch (batch) {
         case 1u: return run_1r(std::integral_constant<int, 1>{});
         case 2u: return run_1r(std::integral_constant<int, 2>{});
         case 3u: return run_1r(std::integral_constant<int, 3>{});
         case 4u: return run_1r(std::integral_constant<int, 4>{});
-        case 5u: return run_2r(std::integral_constant<int, 5>{});
-        case 6u: return run_2r(std::integral_constant<int, 6>{});
-        case 7u: return run_2r(std::integral_constant<int, 7>{});
-        default: return run_2r(std::integral_constant<int, 8>{});
+        case 5u: return use_256_cta ? run_1r(std::integral_constant<int, 5>{}) : run_2r(std::integral_constant<int, 5>{});
+        case 6u: return use_256_cta ? run_1r(std::integral_constant<int, 6>{}) : run_2r(std::integral_constant<int, 6>{});
+        case 7u: return use_256_cta ? run_1r(std::integral_constant<int, 7>{}) : run_2r(std::integral_constant<int, 7>{});
+        default: return use_256_cta ? run_1r(std::integral_constant<int, 8>{}) : run_2r(std::integral_constant<int, 8>{});
     }
 }
 
