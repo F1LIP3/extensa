@@ -3193,6 +3193,8 @@ int get_large_blackwell_override_for_test() {
     return g_large_blackwell_test_override.load(std::memory_order_relaxed);
 }
 
+namespace { bool bw120_cluster4_supported(); }
+
 void cache_decode_grid_hint() {
     int dev = 0, sm_count = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
@@ -3203,6 +3205,8 @@ void cache_decode_grid_hint() {
         int count = 0;
         const bool single = cudaGetDeviceCount(&count) == cudaSuccess && count == 1;
         g_large_blackwell_devices.fetch_or(single ? UINT64_MAX : (1ull << dev), std::memory_order_relaxed);
+        // Prime sm_90+ cluster launch capability outside CUDA Graph capture (avoid lazy probe inside capture).
+        (void) bw120_cluster4_supported();
     }
 }
 
@@ -3930,6 +3934,18 @@ __device__ __forceinline__ uint8_t ld_cg_u8(const uint8_t* p) {
 #endif
 }
 
+// Overflow-safe fast sigmoid & SiLU under --use_fast_math:
+// -fabsf(x) <= 0 guarantees __expf(-fabsf(x)) in [0, 1], so 1 + e is in [1, 2] and never overflows to +Inf/NaN.
+__device__ __forceinline__ float bw120_sigmoid_safe(float x) {
+    const float e = __expf(-fabsf(x));
+    const float r = __fdividef(1.0f, 1.0f + e);
+    return (x >= 0.0f) ? r : (e * r);
+}
+
+__device__ __forceinline__ float bw120_silu_safe(float x) {
+    return x * bw120_sigmoid_safe(x);
+}
+
 // 2-row warp butterfly reduction: lane 0 holds sum(v0), lane 16 holds sum(v1).
 __device__ __forceinline__ float warp_sum2_bw120(float v0, float v1, uint32_t lane) {
     const float cur  = (lane & 16u) ? v1 : v0;
@@ -4171,7 +4187,7 @@ hc_norm_down_cluster4_q6_kernel(const uint8_t* __restrict__ blocks,
         const uint32_t t = tid % static_cast<uint32_t>(B);
         const float v = ((s_cta[0][j][t] + s_cta[1][j][t]) + (s_cta[2][j][t] + s_cta[3][j][t])) * r_sc_ep;
         const float q = v * 0.25f;
-        lo_out[static_cast<size_t>(t) * kRows + row_base + j] = q / (1.0f + __expf(-q));
+        lo_out[static_cast<size_t>(t) * kRows + row_base + j] = bw120_silu_safe(q);
     }
     if (has_inject_cta && tid < static_cast<uint32_t>(B)) {
         const float v = (s_cta[0][4][tid] + s_cta[1][4][tid]) + (s_cta[2][4][tid] + s_cta[3][4][tid]);
@@ -4247,7 +4263,7 @@ hc_up_mix_fp8_bw120_kernel(const uint8_t* __restrict__ up_data,
             const uint32_t s = lane >> 3;
             const size_t x_idx = (static_cast<size_t>(t) * kHc + s) * kHidden + d;
             const float xv = PdlV2 ? ld_coherent_f32(xn_coh + x_idx) : xn_coh[x_idx];
-            prod = xv * (1.0f / (1.0f + __expf(-(sum4 * sc))));
+            prod = xv * bw120_sigmoid_safe(sum4 * sc);
         }
         const float p1 = __shfl_down_sync(0xffffffffu, prod, 8);
         const float p2 = __shfl_down_sync(0xffffffffu, prod, 16);
@@ -4262,10 +4278,11 @@ hc_up_mix_fp8_bw120_kernel(const uint8_t* __restrict__ up_data,
     if constexpr (PdlV2) ::extensa::pdl_trigger();
 }
 
-// B2a: 256-CTA, 2-warp (64t) PDL BF16 router GEMV [256, 2048] -> logits [B, 256] FP32.
-// 50% of BF16 weights preloaded before pdl_wait(); exact BF16 dot product preserving top-8 IDs.
+// B2a: 256-CTA, 4-warp (128t) PDL BF16 router GEMV [256, 2048] -> logits [B, 256] FP32.
+// 50% of BF16 weights (chunk v = tid) preloaded before pdl_wait(); EXACT forward FMA chain
+// and warp/block reduction tree matching legacy gemv_bf16_batch_block_kernel<B> bit-for-bit!
 template <int B, bool PdlV2>
-__global__ void __launch_bounds__(64)
+__global__ void __launch_bounds__(128)
 router_gemv_bf16_bw120_kernel(const uint16_t* __restrict__ w_bf16,
                               const float* __restrict__ x,
                               float* __restrict__ logits) {
@@ -4278,10 +4295,9 @@ router_gemv_bf16_bw120_kernel(const uint16_t* __restrict__ w_bf16,
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    const uint16_t* wr = w_bf16 + static_cast<size_t>(row) * kCols + warp * 1024u + lane * 8u;
-    // Preload 50% of weights (phases 0 and 1) BEFORE pdl_wait().
-    const uint4 w0 = ld_cg_u4(wr);
-    const uint4 w1 = ld_cg_u4(wr + 256u);
+    const uint4* w_vec = reinterpret_cast<const uint4*>(w_bf16 + static_cast<size_t>(row) * kCols);
+    // Preload 50% of weights (chunk v = tid) BEFORE pdl_wait().
+    const uint4 w0 = ld_cg_u4(w_vec + tid);
 
     if constexpr (PdlV2) ::extensa::pdl_wait();
     const float* const x_coh = PdlV2 ? pdl_coherent(x) : x;
@@ -4290,33 +4306,48 @@ router_gemv_bf16_bw120_kernel(const uint16_t* __restrict__ w_bf16,
 #pragma unroll
     for (int t = 0; t < B; ++t) acc[t] = 0.0f;
 
-#pragma unroll
-    for (uint32_t ph = 0u; ph < 4u; ++ph) {
-        const uint4 wb = (ph == 0u) ? w0 : (ph == 1u) ? w1 : ld_cg_u4(wr + ph * 256u);
+    auto accum_chunk = [&](const uint4& wb, uint32_t v) {
         const float2 a0 = bf16x2_to_f32x2(wb.x);
         const float2 a1 = bf16x2_to_f32x2(wb.y);
         const float2 a2 = bf16x2_to_f32x2(wb.z);
         const float2 a3 = bf16x2_to_f32x2(wb.w);
-        const uint32_t k_off = warp * 1024u + ph * 256u + lane * 8u;
+        const uint32_t k_off = v * 8u;
 #pragma unroll
         for (int t = 0; t < B; ++t) {
             const float* xp = x_coh + static_cast<size_t>(t) * kCols + k_off;
             const float4 x0 = PdlV2 ? ld_coherent_f4(xp) : *reinterpret_cast<const float4*>(xp);
             const float4 x1 = PdlV2 ? ld_coherent_f4(xp + 4u) : *reinterpret_cast<const float4*>(xp + 4u);
-            acc[t] = fmaf(a0.x, x0.x, fmaf(a0.y, x0.y, fmaf(a1.x, x0.z, fmaf(a1.y, x0.w, acc[t]))));
-            acc[t] = fmaf(a2.x, x1.x, fmaf(a2.y, x1.y, fmaf(a3.x, x1.z, fmaf(a3.y, x1.w, acc[t]))));
+            float sv = acc[t];
+            sv = fmaf(a0.x, x0.x, sv);
+            sv = fmaf(a0.y, x0.y, sv);
+            sv = fmaf(a1.x, x0.z, sv);
+            sv = fmaf(a1.y, x0.w, sv);
+            sv = fmaf(a2.x, x1.x, sv);
+            sv = fmaf(a2.y, x1.y, sv);
+            sv = fmaf(a3.x, x1.z, sv);
+            sv = fmaf(a3.y, x1.w, sv);
+            acc[t] = sv;
         }
-    }
+    };
 
-    __shared__ float s_part[2][B];
+    accum_chunk(w0, tid);
+    const uint4 w1 = ld_cg_u4(w_vec + tid + 128u);
+    accum_chunk(w1, tid + 128u);
+
+    __shared__ float smem[B][4];
 #pragma unroll
     for (int t = 0; t < B; ++t) {
         const float ws = warp_sum(acc[t]);
-        if (lane == 0u) s_part[warp][t] = ws;
+        if (lane == 0u) smem[t][warp] = ws;
     }
     __syncthreads();
-    if (tid < static_cast<uint32_t>(B)) {
-        logits[static_cast<size_t>(tid) * kRows + row] = s_part[0][tid] + s_part[1][tid];
+    if (tid < 32u) {
+#pragma unroll
+        for (int t = 0; t < B; ++t) {
+            float total = (tid < 4u) ? smem[t][tid] : 0.0f;
+            total = warp_sum(total);
+            if (tid == 0u) logits[static_cast<size_t>(t) * kRows + row] = total;
+        }
     }
     if constexpr (PdlV2) ::extensa::pdl_trigger();
 }
@@ -4464,7 +4495,7 @@ shared_gate_up_swiglu_bw120_kernel(const uint8_t* __restrict__ gate_w,
     if (tid < static_cast<uint32_t>(B)) {
         const float g = s_g[0][tid] + s_g[1][tid];
         const float u = s_u[0][tid] + s_u[1][tid];
-        const float act = (g / (1.0f + __expf(-g))) * u;
+        const float act = bw120_silu_safe(g) * u;
         inter_f16[static_cast<size_t>(tid) * kInter + row] = f32_to_f16_clamped(act);
     }
     if constexpr (PdlV2) ::extensa::pdl_trigger();
@@ -4547,7 +4578,7 @@ shared_down_scale_bw120_kernel(const uint8_t* __restrict__ down_w,
             float val = sum2;
             if constexpr (ApplyScale) {
                 const float gs = PdlV2 ? ld_coherent_f32(gs_coh + t) : gs_coh[t];
-                val *= (1.0f / (1.0f + __expf(-gs)));
+                val *= bw120_sigmoid_safe(gs);
             }
             const uint32_t dst_row = (lane == 0u) ? row0 : row1;
             out[static_cast<size_t>(t) * kRows + dst_row] = val;
@@ -4710,15 +4741,20 @@ bool dispatch_hc_cluster4_q6_up_bw120(const Q6Matrix& down,
 
 }  // namespace
 
+bool bw120_hc_shared_dispatch_active(bool large_blackwell, bool is_sm61, int env_val, int override_val) {
+    if (!large_blackwell || is_sm61) return false;
+    if (override_val >= 0) return override_val != 0;
+    return env_val != 0;
+}
+
 bool bw120_hc_shared_enabled() {
-    if (!large_blackwell_decode() || detail::sm61_device()) return false;
-    const int ov = g_bw120_hc_shared_override.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
+    static const int env_val = [] {
         const char* v = std::getenv("EXTENSA_BW120_HC_SHARED");
-        return !(v && v[0] != 0 && std::atoi(v) == 0);
+        return (v && v[0] != 0) ? std::atoi(v) : -1;
     }();
-    return env_on;
+    return bw120_hc_shared_dispatch_active(
+        large_blackwell_decode(), detail::sm61_device(), env_val,
+        g_bw120_hc_shared_override.load(std::memory_order_relaxed));
 }
 
 void bw120_hc_shared_set_override(int mode) {
@@ -4810,10 +4846,10 @@ bool router_gemv_bf16_bw120_batch(const uint16_t* router_gate_bf16_dev,
         if (use_pdl) {
             return ::extensa::pdl_launch("router_gemv_bf16_bw120", err,
                                          router_gemv_bf16_bw120_kernel<B, true>,
-                                         dim3(256u), dim3(64u), 0, cs,
+                                         dim3(256u), dim3(128u), 0, cs,
                                          router_gate_bf16_dev, x_dev, logits_out_dev);
         }
-        router_gemv_bf16_bw120_kernel<B, false><<<dim3(256u), dim3(64u), 0, cs>>>(
+        router_gemv_bf16_bw120_kernel<B, false><<<dim3(256u), dim3(128u), 0, cs>>>(
             router_gate_bf16_dev, x_dev, logits_out_dev);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {

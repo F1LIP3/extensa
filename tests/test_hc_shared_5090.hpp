@@ -18,6 +18,7 @@
 #include <vector>
 
 namespace extensa::ops {
+bool bw120_hc_shared_dispatch_active(bool large_blackwell, bool is_sm61, int env_val, int override_val);
 bool bw120_hc_shared_enabled();
 void bw120_hc_shared_set_override(int mode);
 int bw120_hc_shared_get_override();
@@ -73,7 +74,9 @@ struct ScopedBw120Overrides {
 };
 
 inline float sigmoid_cpu(float x) {
-    return 1.0f / (1.0f + std::exp(-x));
+    const float e = std::exp(-std::fabs(x));
+    const float r = 1.0f / (1.0f + e);
+    return (x >= 0.0f) ? r : (e * r);
 }
 
 inline float silu_cpu(float x) {
@@ -81,7 +84,6 @@ inline float silu_cpu(float x) {
 }
 
 inline uint8_t rand_e4m3_byte(uint32_t& rng) {
-    // Keep exponent in [3..10] so weights are well-conditioned and non-NaN.
     const uint32_t r = w100_t1d_detail::xorshift32(rng);
     const uint8_t sign = static_cast<uint8_t>((r & 1u) << 7);
     const uint8_t exp = static_cast<uint8_t>(3u + ((r >> 1) % 8u));
@@ -112,22 +114,18 @@ inline void test_hc_shared_5090_cpu() {
     using namespace hc_shared_5090_detail;
     std::printf("[TEST] test_hc_shared_5090_cpu...\n");
 
-    // 1. Gating invariants: never activates on small/hybrid GPUs (e.g. 8 GB RTX 5060),
-    //    and cleanly honors opt-out override on large Blackwell.
-    {
-        ScopedBw120Overrides guard;
-        ops::set_large_blackwell_override_for_test(0);
-        ops::bw120_hc_shared_set_override(-1);
-        EXTENSA_ASSERT(!ops::bw120_hc_shared_enabled());
-        ops::bw120_hc_shared_set_override(1);
-        EXTENSA_ASSERT(!ops::bw120_hc_shared_enabled());  // strict < 128 SM guard
-
-        ops::set_large_blackwell_override_for_test(1);
-        ops::bw120_hc_shared_set_override(0);
-        EXTENSA_ASSERT(!ops::bw120_hc_shared_enabled());
-        ops::bw120_hc_shared_set_override(1);
-        EXTENSA_ASSERT(ops::bw120_hc_shared_enabled());
-    }
+    // 1. Pure-predicate gating checks (zero CUDA calls; safe on sm_61 / CPU-only hosts):
+    //    strictly off on <128 SMs (RTX 5060) and Pascal sm_61 regardless of env or override.
+    EXTENSA_ASSERT(!ops::bw120_hc_shared_dispatch_active(/*large_bw=*/false, /*sm61=*/false, -1, -1));
+    EXTENSA_ASSERT(!ops::bw120_hc_shared_dispatch_active(/*large_bw=*/false, /*sm61=*/false, 1, 1));
+    EXTENSA_ASSERT(!ops::bw120_hc_shared_dispatch_active(/*large_bw=*/true,  /*sm61=*/true,  -1, -1));
+    EXTENSA_ASSERT(!ops::bw120_hc_shared_dispatch_active(/*large_bw=*/true,  /*sm61=*/true,  1, 1));
+    // Large Blackwell (>= 128 SMs, non-sm_61): default ON (env=-1), opt-out via env=0 or override=0.
+    EXTENSA_ASSERT( ops::bw120_hc_shared_dispatch_active(/*large_bw=*/true,  /*sm61=*/false, -1, -1));
+    EXTENSA_ASSERT(!ops::bw120_hc_shared_dispatch_active(/*large_bw=*/true,  /*sm61=*/false,  0, -1));
+    EXTENSA_ASSERT( ops::bw120_hc_shared_dispatch_active(/*large_bw=*/true,  /*sm61=*/false,  1, -1));
+    EXTENSA_ASSERT(!ops::bw120_hc_shared_dispatch_active(/*large_bw=*/true,  /*sm61=*/false,  1,  0));
+    EXTENSA_ASSERT( ops::bw120_hc_shared_dispatch_active(/*large_bw=*/true,  /*sm61=*/false,  0,  1));
 
     // 2. Verify warp_sum2 and warp_sum4 butterfly reductions algebraically across 32 lanes.
     {
@@ -140,7 +138,6 @@ inline void test_hc_shared_5090_cpu() {
                 ref[r] += v[r][l];
             }
         }
-        // Emulate warp_sum2_bw120
         float s2[32];
         for (int l = 0; l < 32; ++l) {
             const float cur = (l & 16) ? v[1][l] : v[0][l];
@@ -152,10 +149,9 @@ inline void test_hc_shared_5090_cpu() {
             for (int l = 0; l < 32; ++l) nxt[l] = s2[l] + s2[l ^ off];
             std::memcpy(s2, nxt, sizeof(s2));
         }
-        EXTENSA_ASSERT(std::fabs(s2[0] - ref[0]) < 1e-4f);
-        EXTENSA_ASSERT(std::fabs(s2[16] - ref[1]) < 1e-4f);
+        EXTENSA_ASSERT(std::isfinite(s2[0]) && std::fabs(s2[0] - ref[0]) < 1e-4f);
+        EXTENSA_ASSERT(std::isfinite(s2[16]) && std::fabs(s2[16] - ref[1]) < 1e-4f);
 
-        // Emulate warp_sum4_bw120
         float p0[32], p1[32], s4[32];
         for (int l = 0; l < 32; ++l) {
             const float a = (l & 16) ? v[2][l] : v[0][l];
@@ -175,10 +171,10 @@ inline void test_hc_shared_5090_cpu() {
             for (int l = 0; l < 32; ++l) nxt[l] = s4[l] + s4[l ^ off];
             std::memcpy(s4, nxt, sizeof(s4));
         }
-        EXTENSA_ASSERT(std::fabs(s4[0] - ref[0]) < 1e-4f);
-        EXTENSA_ASSERT(std::fabs(s4[8] - ref[1]) < 1e-4f);
-        EXTENSA_ASSERT(std::fabs(s4[16] - ref[2]) < 1e-4f);
-        EXTENSA_ASSERT(std::fabs(s4[24] - ref[3]) < 1e-4f);
+        EXTENSA_ASSERT(std::isfinite(s4[0])  && std::fabs(s4[0]  - ref[0]) < 1e-4f);
+        EXTENSA_ASSERT(std::isfinite(s4[8])  && std::fabs(s4[8]  - ref[1]) < 1e-4f);
+        EXTENSA_ASSERT(std::isfinite(s4[16]) && std::fabs(s4[16] - ref[2]) < 1e-4f);
+        EXTENSA_ASSERT(std::isfinite(s4[24]) && std::fabs(s4[24] - ref[3]) < 1e-4f);
     }
 
     std::printf("  PASS test_hc_shared_5090_cpu\n");
@@ -220,6 +216,7 @@ inline void test_hc_shared_5090_gpu() {
 
     // -------------------------------------------------------------------------
     // Part 1 (B1): 4-CTA DSM cluster RMSNorm+hc.down + 1024-CTA hc.up+mix
+    //              (including large-magnitude |q| > 100 outlier stability & graph capture)
     // -------------------------------------------------------------------------
     if (ops::bw120_hc_cluster4_ready()) {
         std::vector<Q6Block1024Cpu> h_down_blks(kHcLo * kNblk);
@@ -231,7 +228,7 @@ inline void test_hc_shared_5090_gpu() {
                 int8_t qv[1024];
                 uint8_t gs[32];
                 for (uint32_t g = 0; g < 32u; ++g) {
-                    gs[g] = static_cast<uint8_t>(0x38u + ((xorshift32(rng) & 7u)));  // UE4M3 around 1.0..2.0
+                    gs[g] = static_cast<uint8_t>(0x38u + ((xorshift32(rng) & 7u)));
                     const float gsf = e4m3_to_f32_cpu(gs[g]);
                     for (uint32_t i = 0; i < 32u; ++i) {
                         const int8_t q = static_cast<int8_t>(static_cast<int>(xorshift32(rng) % 63u) - 31);
@@ -262,7 +259,6 @@ inline void test_hc_shared_5090_gpu() {
         std::vector<float> h_R(kMaxB * kStreamDim);
         for (auto& v : h_R) v = rand_sym_f32(rng, 1.0f);
 
-        // Allocate device buffers
         uint8_t* d_down_blks = nullptr;
         float* d_down_sc = nullptr;
         uint8_t* d_up_data = nullptr;
@@ -309,7 +305,6 @@ inline void test_hc_shared_5090_gpu() {
         up_m.rows = kStreamDim;
         up_m.cols = kHcLo;
 
-        // Compute exact CPU FP32 reference for all B=8 tokens
         std::vector<float> ref_xn(kMaxB * kStreamDim);
         std::vector<float> ref_mixed(kMaxB * kHidden);
         std::vector<float> ref_inj(kMaxB * kHc);
@@ -359,13 +354,13 @@ inline void test_hc_shared_5090_gpu() {
             }
         }
 
-        // Verify NormMode=true across B = 1..8
+        // Verify NormMode=true across B = 1..8 with strict finite checks
         for (uint32_t B = 1u; B <= kMaxB; ++B) {
             EXTENSA_ASSERT(cudaMemset(d_xn, 0, B * kStreamDim * sizeof(float)) == cudaSuccess);
             EXTENSA_ASSERT(cudaMemset(d_mixed, 0, B * kHidden * sizeof(float)) == cudaSuccess);
             EXTENSA_ASSERT(cudaMemset(d_mixed_f16, 0, B * kHidden * sizeof(uint16_t)) == cudaSuccess);
             EXTENSA_ASSERT(cudaMemset(d_inj_out, 0, B * kHc * sizeof(float)) == cudaSuccess);
-            const bool has_inj = (B != 3u);  // cover both HasInject=true and HasInject=false
+            const bool has_inj = (B != 3u);
             EXTENSA_ASSERT_MSG(
                 ops::hc_norm_read_bw120_q6_fp8_batch(
                     down_m, up_m, d_R, d_hc_norm, kEps, d_xn, d_partial, d_mixed, B, nullptr, err,
@@ -383,13 +378,22 @@ inline void test_hc_shared_5090_gpu() {
             }
 
             float max_xn = 0.f, max_mix = 0.f, max_mix16 = 0.f, max_inj = 0.f;
-            for (size_t i = 0; i < got_xn.size(); ++i) max_xn = std::max(max_xn, std::fabs(got_xn[i] - ref_xn[i]));
+            for (size_t i = 0; i < got_xn.size(); ++i) {
+                EXTENSA_ASSERT(std::isfinite(got_xn[i]));
+                max_xn = std::max(max_xn, std::fabs(got_xn[i] - ref_xn[i]));
+            }
             for (size_t i = 0; i < got_mix.size(); ++i) {
+                EXTENSA_ASSERT(std::isfinite(got_mix[i]));
+                const float m16 = fp16_to_f32_cpu(got_mix16[i]);
+                EXTENSA_ASSERT(std::isfinite(m16));
                 max_mix = std::max(max_mix, std::fabs(got_mix[i] - ref_mixed[i]));
-                max_mix16 = std::max(max_mix16, std::fabs(fp16_to_f32_cpu(got_mix16[i]) - ref_mixed[i]));
+                max_mix16 = std::max(max_mix16, std::fabs(m16 - ref_mixed[i]));
             }
             if (has_inj) {
-                for (size_t i = 0; i < got_inj.size(); ++i) max_inj = std::max(max_inj, std::fabs(got_inj[i] - ref_inj[i]));
+                for (size_t i = 0; i < got_inj.size(); ++i) {
+                    EXTENSA_ASSERT(std::isfinite(got_inj[i]));
+                    max_inj = std::max(max_inj, std::fabs(got_inj[i] - ref_inj[i]));
+                }
             }
             EXTENSA_ASSERT(max_xn < 1e-4f);
             EXTENSA_ASSERT(max_mix < 2e-3f);
@@ -397,7 +401,7 @@ inline void test_hc_shared_5090_gpu() {
             EXTENSA_ASSERT(max_inj < 5e-3f);
         }
 
-        // Verify NormMode=false via hc_read_fused_q6_fp8_batch (B=1, 4, 8) and opt-out parity
+        // Verify NormMode=false via hc_read_fused_q6_fp8_batch (B=1, 4, 8) + opt-out parity + CUDA Graph capture/3x replay
         for (uint32_t B : {1u, 4u, 8u}) {
             EXTENSA_ASSERT(cudaMemcpy(d_xn, ref_xn.data(), B * kStreamDim * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
             ops::bw120_hc_shared_set_override(1);
@@ -422,25 +426,62 @@ inline void test_hc_shared_5090_gpu() {
 
             float max_ref = 0.f, max_vs_leg = 0.f, max_inj = 0.f;
             for (size_t i = 0; i < got_bw.size(); ++i) {
+                EXTENSA_ASSERT(std::isfinite(got_bw[i]) && std::isfinite(got_leg[i]));
                 max_ref = std::max(max_ref, std::fabs(got_bw[i] - ref_mixed[i]));
                 max_vs_leg = std::max(max_vs_leg, std::fabs(got_bw[i] - got_leg[i]));
             }
-            for (size_t i = 0; i < got_inj.size(); ++i) max_inj = std::max(max_inj, std::fabs(got_inj[i] - ref_inj[i]));
+            for (size_t i = 0; i < got_inj.size(); ++i) {
+                EXTENSA_ASSERT(std::isfinite(got_inj[i]));
+                max_inj = std::max(max_inj, std::fabs(got_inj[i] - ref_inj[i]));
+            }
             EXTENSA_ASSERT(max_ref < 2e-3f);
             EXTENSA_ASSERT(max_vs_leg < 5e-3f);
             EXTENSA_ASSERT(max_inj < 5e-3f);
         }
 
+        // CUDA Graph capture + 3x replay for NormMode=true & NormMode=false (B=8)
+        {
+            cudaStream_t cap_s = nullptr;
+            EXTENSA_ASSERT(cudaStreamCreateWithFlags(&cap_s, cudaStreamNonBlocking) == cudaSuccess);
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            EXTENSA_ASSERT(cudaStreamBeginCapture(cap_s, cudaStreamCaptureModeRelaxed) == cudaSuccess);
+            EXTENSA_ASSERT_MSG(
+                ops::hc_norm_read_bw120_q6_fp8_batch(down_m, up_m, d_R, d_hc_norm, kEps, d_xn, d_partial, d_mixed,
+                                                     8u, cap_s, err, d_inj_bf16, d_inj_out, d_mixed_f16),
+                err.c_str());
+            EXTENSA_ASSERT_MSG(
+                ops::hc_read_fused_q6_fp8_batch(down_m, up_m, d_xn, d_partial, d_mixed, 8u, cap_s, err,
+                                                d_inj_bf16, d_inj_out, d_mixed_f16),
+                err.c_str());
+            EXTENSA_ASSERT(cudaStreamEndCapture(cap_s, &graph) == cudaSuccess);
+            EXTENSA_ASSERT(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess);
+            for (int rep = 0; rep < 3; ++rep) {
+                EXTENSA_ASSERT(cudaMemsetAsync(d_mixed, 0, 8u * kHidden * sizeof(float), cap_s) == cudaSuccess);
+                EXTENSA_ASSERT(cudaGraphLaunch(exec, cap_s) == cudaSuccess);
+                EXTENSA_ASSERT(cudaStreamSynchronize(cap_s) == cudaSuccess);
+                std::vector<float> got_g(8u * kHidden);
+                EXTENSA_ASSERT(cudaMemcpy(got_g.data(), d_mixed, got_g.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                for (size_t i = 0; i < got_g.size(); ++i) {
+                    EXTENSA_ASSERT(std::isfinite(got_g[i]) && std::fabs(got_g[i] - ref_mixed[i]) < 2e-3f);
+                }
+            }
+            cudaGraphExecDestroy(exec);
+            cudaGraphDestroy(graph);
+            cudaStreamDestroy(cap_s);
+        }
+
         cudaFree(d_down_blks); cudaFree(d_down_sc); cudaFree(d_up_data); cudaFree(d_up_sc);
         cudaFree(d_hc_norm); cudaFree(d_inj_bf16); cudaFree(d_R); cudaFree(d_xn);
         cudaFree(d_partial); cudaFree(d_mixed); cudaFree(d_mixed_f16); cudaFree(d_inj_out);
-        std::printf("  PASS B1 4-CTA DSM cluster RMSNorm+hc.down & 1024-CTA hc.up+mix (B=1..8)\n");
+        std::printf("  PASS B1 4-CTA DSM cluster RMSNorm+hc.down & 1024-CTA hc.up+mix + graph replay (B=1..8)\n");
     } else {
         std::printf("  SKIP B1 DSM cluster subtest (device lacks sm_90+ cluster launch)\n");
     }
 
     // -------------------------------------------------------------------------
-    // Part 2 (B2a): 256-CTA PDL BF16 router GEMV + exact top-8 expert IDs
+    // Part 2 (B2a): 256-CTA PDL BF16 router GEMV — exact GPU match vs legacy gemv_bf16_batch
+    //               across ALL B=1..8 on both random AND Astra adversarial near-tie cases
     // -------------------------------------------------------------------------
     {
         std::vector<uint16_t> h_rw(kExperts * kHidden);
@@ -448,48 +489,81 @@ inline void test_hc_shared_5090_gpu() {
         std::vector<float> h_x(kMaxB * kHidden);
         for (auto& v : h_x) v = rand_sym_f32(rng, 1.0f);
 
-        std::vector<float> ref_logits(kMaxB * kExperts);
-        for (uint32_t t = 0; t < kMaxB; ++t) {
-            for (uint32_t e = 0; e < kExperts; ++e) {
-                double acc = 0.0;
-                for (uint32_t k = 0; k < kHidden; ++k) {
-                    acc += static_cast<double>(bf16_to_f32_cpu(h_rw[static_cast<size_t>(e) * kHidden + k])) *
-                           static_cast<double>(h_x[static_cast<size_t>(t) * kHidden + k]);
-                }
-                ref_logits[static_cast<size_t>(t) * kExperts + e] = static_cast<float>(acc);
-            }
-        }
-
         uint16_t* d_rw = nullptr;
         float* d_x = nullptr;
-        float* d_logits = nullptr;
+        float* d_logits_bw = nullptr;
+        float* d_logits_leg = nullptr;
         EXTENSA_ASSERT(cudaMalloc(&d_rw, h_rw.size() * sizeof(uint16_t)) == cudaSuccess);
         EXTENSA_ASSERT(cudaMalloc(&d_x, h_x.size() * sizeof(float)) == cudaSuccess);
-        EXTENSA_ASSERT(cudaMalloc(&d_logits, ref_logits.size() * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_logits_bw, kMaxB * kExperts * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_logits_leg, kMaxB * kExperts * sizeof(float)) == cudaSuccess);
         EXTENSA_ASSERT(cudaMemcpy(d_rw, h_rw.data(), h_rw.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
         EXTENSA_ASSERT(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
 
-        for (uint32_t B : {1u, 2u, 4u, 8u}) {
-            EXTENSA_ASSERT(cudaMemset(d_logits, 0, B * kExperts * sizeof(float)) == cudaSuccess);
-            EXTENSA_ASSERT_MSG(ops::router_gemv_bf16_bw120_batch(d_rw, d_x, d_logits, B, nullptr, err), err.c_str());
+        for (uint32_t B = 1u; B <= kMaxB; ++B) {
+            EXTENSA_ASSERT_MSG(ops::router_gemv_bf16_bw120_batch(d_rw, d_x, d_logits_bw, B, nullptr, err), err.c_str());
+            EXTENSA_ASSERT_MSG(ops::gemv_bf16_batch(d_rw, d_x, d_logits_leg, B, kExperts, kHidden, nullptr, err), err.c_str());
             EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
-            std::vector<float> got(B * kExperts);
-            EXTENSA_ASSERT(cudaMemcpy(got.data(), d_logits, got.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
-            float max_err = 0.f;
-            for (size_t i = 0; i < got.size(); ++i) max_err = std::max(max_err, std::fabs(got[i] - ref_logits[i]));
-            EXTENSA_ASSERT(max_err < 1e-3f);
+            std::vector<float> got_bw(B * kExperts), got_leg(B * kExperts);
+            EXTENSA_ASSERT(cudaMemcpy(got_bw.data(), d_logits_bw, got_bw.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(got_leg.data(), d_logits_leg, got_leg.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            for (size_t i = 0; i < got_bw.size(); ++i) {
+                EXTENSA_ASSERT(std::isfinite(got_bw[i]) && std::isfinite(got_leg[i]));
+                if (B >= 2u) {
+                    // Exact 0-ULP bit-for-bit match with gemv_bf16_batch_block_kernel!
+                    EXTENSA_ASSERT(std::memcmp(&got_bw[i], &got_leg[i], sizeof(float)) == 0);
+                } else {
+                    EXTENSA_ASSERT(std::fabs(got_bw[i] - got_leg[i]) < 1e-5f);
+                }
+            }
             for (uint32_t t = 0; t < B; ++t) {
-                auto ref_top8 = top8_indices_cpu(ref_logits.data() + t * kExperts, kExperts);
-                auto got_top8 = top8_indices_cpu(got.data() + t * kExperts, kExperts);
-                EXTENSA_ASSERT(ref_top8 == got_top8);
+                EXTENSA_ASSERT(top8_indices_cpu(got_bw.data() + t * kExperts, kExperts) ==
+                               top8_indices_cpu(got_leg.data() + t * kExperts, kExperts));
             }
         }
-        cudaFree(d_rw); cudaFree(d_x); cudaFree(d_logits);
-        std::printf("  PASS B2a 256-CTA PDL BF16 router GEMV + exact top-8 IDs (B=1..8)\n");
+
+        // Astra adversarial near-tie reproducer (w8_val = 0.5 and 1.0) across ALL B=1..8
+        for (float w8_val : {0.5f, 1.0f}) {
+            std::fill(h_rw.begin(), h_rw.end(), uint16_t(0));
+            std::fill(h_x.begin(), h_x.end(), 0.0f);
+            for (uint32_t t = 0; t < kMaxB; ++t) {
+                h_x[t * kHidden + 0] = 1.0f;
+                h_x[t * kHidden + 1] = 1.0f;
+                h_x[t * kHidden + 2] = std::ldexp(1.0f, -25);
+            }
+            for (uint32_t e = 0; e < 7u; ++e) h_rw[e * kHidden + 0] = f32_to_bf16_cpu(1.0f);
+            h_rw[7 * kHidden + 0] = f32_to_bf16_cpu(1.0f);
+            h_rw[7 * kHidden + 1] = f32_to_bf16_cpu(-1.0f);
+            h_rw[7 * kHidden + 2] = f32_to_bf16_cpu(1.0f);
+            h_rw[8 * kHidden + 2] = f32_to_bf16_cpu(w8_val);
+            EXTENSA_ASSERT(cudaMemcpy(d_rw, h_rw.data(), h_rw.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+
+            for (uint32_t B = 1u; B <= kMaxB; ++B) {
+                EXTENSA_ASSERT_MSG(ops::router_gemv_bf16_bw120_batch(d_rw, d_x, d_logits_bw, B, nullptr, err), err.c_str());
+                EXTENSA_ASSERT_MSG(ops::gemv_bf16_batch(d_rw, d_x, d_logits_leg, B, kExperts, kHidden, nullptr, err), err.c_str());
+                EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
+                std::vector<float> got_bw(B * kExperts), got_leg(B * kExperts);
+                EXTENSA_ASSERT(cudaMemcpy(got_bw.data(), d_logits_bw, got_bw.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                EXTENSA_ASSERT(cudaMemcpy(got_leg.data(), d_logits_leg, got_leg.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                for (size_t i = 0; i < got_bw.size(); ++i) {
+                    EXTENSA_ASSERT(std::memcmp(&got_bw[i], &got_leg[i], sizeof(float)) == 0);
+                }
+                for (uint32_t t = 0; t < B; ++t) {
+                    auto top_bw = top8_indices_cpu(got_bw.data() + t * kExperts, kExperts);
+                    auto top_leg = top8_indices_cpu(got_leg.data() + t * kExperts, kExperts);
+                    EXTENSA_ASSERT(top_bw == top_leg);
+                    EXTENSA_ASSERT(top_bw[7] == 7);
+                }
+            }
+        }
+        cudaFree(d_rw); cudaFree(d_x); cudaFree(d_logits_bw); cudaFree(d_logits_leg);
+        std::printf("  PASS B2a 256-CTA PDL BF16 router GEMV (0-ULP bit-exact + adversarial tie check, B=1..8)\n");
     }
 
     // -------------------------------------------------------------------------
     // Part 3 (B2b): 513/512-CTA MXFP8 [1024,2048] SwiGLU + [2048,512] SharedScale
+    //               + CUDA Graph capture/replay on main & aux streams
     // -------------------------------------------------------------------------
     {
         constexpr uint32_t kGuKblk = kHidden / 32u;  // 64
@@ -499,7 +573,7 @@ inline void test_hc_shared_5090_gpu() {
         for (auto& b : h_gw) b = rand_e4m3_byte(rng);
         for (auto& b : h_uw) b = rand_e4m3_byte(rng);
         for (auto& b : h_dw) b = rand_e4m3_byte(rng);
-        for (auto& s : h_gs) s = static_cast<uint8_t>(120u + (xorshift32(rng) % 5u));  // 2^-7..2^-3
+        for (auto& s : h_gs) s = static_cast<uint8_t>(120u + (xorshift32(rng) % 5u));
         for (auto& s : h_us) s = static_cast<uint8_t>(120u + (xorshift32(rng) % 5u));
         for (auto& s : h_ds) s = static_cast<uint8_t>(120u + (xorshift32(rng) % 5u));
 
@@ -508,7 +582,6 @@ inline void test_hc_shared_5090_gpu() {
         std::vector<float> h_x(kMaxB * kHidden);
         for (auto& v : h_x) v = rand_sym_f32(rng, 0.75f);
 
-        // Exact CPU MXFP8 reference
         std::vector<float> ref_out_raw(kMaxB * kHidden);
         std::vector<float> ref_out_scaled(kMaxB * kHidden);
         std::vector<float> ref_gs(kMaxB);
@@ -585,7 +658,6 @@ inline void test_hc_shared_5090_gpu() {
         ops::MxFp8Matrix dm{d_dw, d_ds, kHidden, kInter, nullptr};
 
         for (uint32_t B = 1u; B <= kMaxB; ++B) {
-            // Raw mode (used by fused_moe_epilogue)
             EXTENSA_ASSERT_MSG(
                 ops::shared_expert_fused_mxfp8_bw120_batch(gm, um, dm, d_eg, d_x, d_inter, d_out, d_gsc, B,
                                                            /*apply_shared_scale=*/false, nullptr, err),
@@ -595,7 +667,6 @@ inline void test_hc_shared_5090_gpu() {
             EXTENSA_ASSERT(cudaMemcpy(got_raw.data(), d_out, got_raw.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
             EXTENSA_ASSERT(cudaMemcpy(got_gs.data(), d_gsc, got_gs.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
 
-            // Fused SharedScale mode (y = sigmoid(gate_scalar) * down(swiglu(x)))
             EXTENSA_ASSERT_MSG(
                 ops::shared_expert_fused_mxfp8_bw120_batch(gm, um, dm, d_eg, d_x, d_inter, d_out, d_gsc, B,
                                                            /*apply_shared_scale=*/true, nullptr, err),
@@ -606,10 +677,12 @@ inline void test_hc_shared_5090_gpu() {
 
             float max_raw = 0.f, max_sc = 0.f, max_gs = 0.f, max_self = 0.f;
             for (uint32_t t = 0; t < B; ++t) {
+                EXTENSA_ASSERT(std::isfinite(got_gs[t]));
                 max_gs = std::max(max_gs, std::fabs(got_gs[t] - ref_gs[t]));
                 const float sg = sigmoid_cpu(got_gs[t]);
                 for (uint32_t r = 0; r < kHidden; ++r) {
                     const size_t idx = static_cast<size_t>(t) * kHidden + r;
+                    EXTENSA_ASSERT(std::isfinite(got_raw[idx]) && std::isfinite(got_sc[idx]));
                     max_raw = std::max(max_raw, std::fabs(got_raw[idx] - ref_out_raw[idx]));
                     max_sc = std::max(max_sc, std::fabs(got_sc[idx] - ref_out_scaled[idx]));
                     max_self = std::max(max_self, std::fabs(got_sc[idx] - got_raw[idx] * sg));
@@ -621,9 +694,48 @@ inline void test_hc_shared_5090_gpu() {
             EXTENSA_ASSERT(max_self < 1e-5f);
         }
 
+        // CUDA Graph capture + 3x replay for forked aux-stream shared expert (B=8)
+        {
+            cudaStream_t main_s = nullptr, aux_s = nullptr;
+            cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
+            EXTENSA_ASSERT(cudaStreamCreateWithFlags(&main_s, cudaStreamNonBlocking) == cudaSuccess);
+            EXTENSA_ASSERT(cudaStreamCreateWithFlags(&aux_s, cudaStreamNonBlocking) == cudaSuccess);
+            EXTENSA_ASSERT(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming) == cudaSuccess);
+            EXTENSA_ASSERT(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming) == cudaSuccess);
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            EXTENSA_ASSERT(cudaStreamBeginCapture(main_s, cudaStreamCaptureModeRelaxed) == cudaSuccess);
+            EXTENSA_ASSERT(cudaEventRecord(ev_fork, main_s) == cudaSuccess);
+            EXTENSA_ASSERT(cudaStreamWaitEvent(aux_s, ev_fork, 0) == cudaSuccess);
+            EXTENSA_ASSERT_MSG(
+                ops::shared_expert_fused_mxfp8_bw120_batch(gm, um, dm, d_eg, d_x, d_inter, d_out, d_gsc, 8u,
+                                                           /*apply_shared_scale=*/true, aux_s, err),
+                err.c_str());
+            EXTENSA_ASSERT(cudaEventRecord(ev_join, aux_s) == cudaSuccess);
+            EXTENSA_ASSERT(cudaStreamWaitEvent(main_s, ev_join, 0) == cudaSuccess);
+            EXTENSA_ASSERT(cudaStreamEndCapture(main_s, &graph) == cudaSuccess);
+            EXTENSA_ASSERT(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess);
+            for (int rep = 0; rep < 3; ++rep) {
+                EXTENSA_ASSERT(cudaMemsetAsync(d_out, 0, 8u * kHidden * sizeof(float), main_s) == cudaSuccess);
+                EXTENSA_ASSERT(cudaGraphLaunch(exec, main_s) == cudaSuccess);
+                EXTENSA_ASSERT(cudaStreamSynchronize(main_s) == cudaSuccess);
+                std::vector<float> got_g(8u * kHidden);
+                EXTENSA_ASSERT(cudaMemcpy(got_g.data(), d_out, got_g.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                for (size_t i = 0; i < got_g.size(); ++i) {
+                    EXTENSA_ASSERT(std::isfinite(got_g[i]) && std::fabs(got_g[i] - ref_out_scaled[i]) < 2e-2f);
+                }
+            }
+            cudaGraphExecDestroy(exec);
+            cudaGraphDestroy(graph);
+            cudaEventDestroy(ev_fork);
+            cudaEventDestroy(ev_join);
+            cudaStreamDestroy(aux_s);
+            cudaStreamDestroy(main_s);
+        }
+
         cudaFree(d_gw); cudaFree(d_gs); cudaFree(d_uw); cudaFree(d_us); cudaFree(d_dw); cudaFree(d_ds);
         cudaFree(d_eg); cudaFree(d_x); cudaFree(d_inter); cudaFree(d_out); cudaFree(d_gsc);
-        std::printf("  PASS B2b 513/512-CTA MXFP8 SwiGLU + Down & SharedScale (B=1..8)\n");
+        std::printf("  PASS B2b 513/512-CTA MXFP8 SwiGLU + Down & SharedScale + aux-stream graph replay (B=1..8)\n");
     }
 
     std::printf("  PASS test_hc_shared_5090_gpu\n");
