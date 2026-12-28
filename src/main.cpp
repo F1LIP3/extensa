@@ -995,6 +995,19 @@ int cmd_generate_qwen4(const std::string& model_dir,
                      ds.prof_moe_gpu_ms / nt, ds.prof_lm_head_ms / nt,
                      ds.prof_ple_gpu_ms / nt, ds.ple_io_ms / nt);
     }
+    if (profile && (eng.nvme_spilled_pages() > 0u || ds.nvme_kv_stage_calls > 0u || ds.nvme_kv_page_reads > 0u)) {
+        const uint64_t total_lookups = ds.nvme_kv_stage_hits + ds.nvme_kv_page_reads;
+        const double stage_hit_pct = 100.0 * static_cast<double>(ds.nvme_kv_stage_hits) /
+                                     static_cast<double>(std::max<uint64_t>(1u, total_lookups));
+        const double denom = static_cast<double>(std::max<size_t>(1u, generated.size()));
+        std::fprintf(stderr,
+                     "[nvme-kv] spilled=%u slots=%u stage_calls=%llu hits=%llu misses=%llu (hit=%.1f%%) stage_ms=%.2f (%.2f ms/tok)\n",
+                     eng.nvme_spilled_pages(), eng.nvme_stage_slot_count(),
+                     static_cast<unsigned long long>(ds.nvme_kv_stage_calls),
+                     static_cast<unsigned long long>(ds.nvme_kv_stage_hits),
+                     static_cast<unsigned long long>(ds.nvme_kv_page_reads),
+                     stage_hit_pct, ds.nvme_kv_stage_ms, ds.nvme_kv_stage_ms / denom);
+    }
     if (eng.disk_prefix_cache_enabled()) {
         std::string ferr;
         if (!eng.flush_disk_prefix_cache(ferr)) {

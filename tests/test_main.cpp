@@ -20,6 +20,7 @@
 #include "test_w2_lmhead.hpp"
 #include "test_w2_prefill.hpp"
 #include "test_w5c_unified_spec.hpp"
+#include "test_nvme_spill_cpu.hpp"
 #include "../src/models/qwen4_moe/vision_npu_probe.hpp"
 #endif
 
@@ -1712,6 +1713,7 @@ int main(int argc, char** argv) {
     test_dflash2_bounds_cpu();
     extensa::tests::test_w5a_adaptive_v();
     extensa::tests::test_w5c_unified_spec_cpu();
+    extensa::tests::test_nvme_spill_cpu();
 #endif
 
     if (cpu_only) {

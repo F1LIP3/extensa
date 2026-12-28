@@ -28,6 +28,9 @@
 #ifndef _WIN32
 #include <cerrno>
 #include <fcntl.h>
+#ifdef __linux__
+#include <liburing.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -1487,14 +1490,15 @@ bool Qwen4Engine::open_nvme_spill_file(std::string& err) {
 
 #ifdef _WIN32
     // True asynchronous handle (previous code passed OVERLAPPED on a synchronous handle, serializing I/O).
-    // Keep OS buffering + RANDOM_ACCESS (avoids sequential readahead bloating page cache) rather than
-    // NO_BUFFERING because layer_stride and stage slot addresses are not 4 KiB aligned.
+    // Omit FILE_ATTRIBUTE_TEMPORARY (which instructs Windows Cache Manager to keep data pinned in RAM);
+    // keep OS buffering + RANDOM_ACCESS rather than NO_BUFFERING because layer_stride and stage slot
+    // addresses are not 4 KiB aligned.
     HANDLE h = ::CreateFileA(path.c_str(),
                              GENERIC_READ | GENERIC_WRITE,
                              0,
                              nullptr,
                              CREATE_NEW,
-                             FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE |
+                             FILE_FLAG_DELETE_ON_CLOSE |
                                  FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
                              nullptr);
     if (h == INVALID_HANDLE_VALUE) {
@@ -1509,6 +1513,11 @@ bool Qwen4Engine::open_nvme_spill_file(std::string& err) {
         return false;
     }
     (void) ::unlink(path.c_str());  // Crash-safe: OS reclaims space automatically on close or process exit.
+#ifdef __linux__
+    (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+    nvme_linux_reader_.close();
+    nvme_write_evict_.reset();
+#endif
     nvme_spill_fd_ = fd;
 #endif
     nvme_spill_dir_ = dir;
@@ -1522,6 +1531,10 @@ void Qwen4Engine::close_nvme_spill_file() {
         nvme_spill_handle_ = nullptr;
     }
 #else
+#ifdef __linux__
+    nvme_linux_reader_.close();
+    nvme_write_evict_.reset();
+#endif
     if (nvme_spill_fd_ >= 0) {
         ::close(nvme_spill_fd_);
         nvme_spill_fd_ = -1;
@@ -1529,6 +1542,295 @@ void Qwen4Engine::close_nvme_spill_file() {
 #endif
     nvme_spill_dir_.clear();
 }
+
+#ifdef __linux__
+void NvmeLinuxBatchReader::close() {
+    if (ring_ != nullptr) {
+        io_uring_queue_exit(ring_);
+        delete ring_;
+        ring_ = nullptr;
+    }
+    ring_failed_ = false;
+}
+
+bool NvmeLinuxBatchReader::ensure_ring() {
+    if (ring_ != nullptr) return true;
+    if (ring_failed_) return false;
+    auto* ring = new ::io_uring{};
+    int rc = -1;
+    {
+        io_uring_params params{};
+#if defined(IORING_SETUP_COOP_TASKRUN) && defined(IORING_SETUP_TASKRUN_FLAG)
+        params.flags = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+#elif defined(IORING_SETUP_COOP_TASKRUN)
+        params.flags = IORING_SETUP_COOP_TASKRUN;
+#endif
+        if (params.flags != 0u) {
+            rc = io_uring_queue_init_params(kNvmeSpillUringQd, ring, &params);
+        }
+        if (rc < 0) {
+            rc = io_uring_queue_init(kNvmeSpillUringQd, ring, 0);
+        }
+    }
+    if (rc < 0) {
+        delete ring;
+        ring_failed_ = true;
+        return false;
+    }
+    const uint32_t nw = std::clamp<uint32_t>(std::max<uint32_t>(1u, std::thread::hardware_concurrency()), 8u, 24u);
+    unsigned iowq_vals[2] = {nw, 0u};
+    (void) io_uring_register_iowq_max_workers(ring, iowq_vals);
+    ring_ = ring;
+    return true;
+}
+
+bool NvmeLinuxBatchReader::read_single_pread(int fd, uint64_t offset, void* dst, uint64_t nbytes,
+                                             bool evict_page_cache, std::string& err) const {
+    if (nbytes == 0u) return true;
+    if (fd < 0) {
+        err = "NVMe KV spill file not open";
+        return false;
+    }
+    auto* p = static_cast<uint8_t*>(dst);
+    uint64_t done = 0u;
+    while (done < nbytes) {
+        const ssize_t r = ::pread(fd, p + done, nbytes - done, static_cast<off_t>(offset + done));
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) {
+            err = std::string("NVMe KV spill pread failed: ") + std::strerror(errno);
+            return false;
+        }
+        if (r == 0) {
+            err = "NVMe KV spill pread returned unexpected EOF (0 bytes)";
+            return false;
+        }
+        done += static_cast<uint64_t>(r);
+    }
+    if (evict_page_cache) {
+        const NvmeAlignedRange r = nvme_align_covering_range(offset, nbytes);
+        if (!r.empty()) {
+            (void) ::posix_fadvise(fd, static_cast<off_t>(r.offset), static_cast<off_t>(r.length),
+                                   POSIX_FADV_DONTNEED);
+        }
+    }
+    return true;
+}
+
+bool NvmeLinuxBatchReader::read_batch(int fd, const NvmeReadSlice* slices, uint32_t count,
+                                      bool evict_page_cache, std::string& err) {
+    if (count == 0u) return true;
+    if (fd < 0) {
+        err = "NVMe KV spill file not open";
+        return false;
+    }
+    if (count == 1u || !ensure_ring()) {
+        if (count > 1u) ++pread_fallbacks_;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (!read_single_pread(fd, slices[i].file_off, slices[i].dst_ptr, slices[i].nbytes,
+                                   evict_page_cache, err)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    constexpr uint32_t kBatchTimeoutMs = 30000u;
+    for (uint32_t base = 0u; base < count; base += kNvmeSpillUringQd) {
+        const uint32_t cnt = std::min<uint32_t>(kNvmeSpillUringQd, count - base);
+        if (cnt == 1u || ring_ == nullptr) {
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const auto& s = slices[base + i];
+                if (!read_single_pread(fd, s.file_off, s.dst_ptr, s.nbytes, evict_page_cache, err)) {
+                    return false;
+                }
+            }
+            continue;
+        }
+
+        uint8_t done[kNvmeSpillUringQd]{};
+        uint8_t need_pread[kNvmeSpillUringQd]{};
+        uint64_t short_done[kNvmeSpillUringQd]{};
+        uint32_t queued = 0u;
+
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            const auto& s = slices[base + i];
+            if (s.nbytes == 0u) {
+                done[i] = 1u;
+                continue;
+            }
+            if (s.nbytes > UINT32_MAX) {
+                done[i] = 1u;
+                need_pread[i] = 1u;
+                continue;
+            }
+            io_uring_sqe* sqe = io_uring_get_sqe(ring_);
+            if (sqe == nullptr) {
+                need_pread[i] = 1u;
+                done[i] = 1u;
+                continue;
+            }
+            io_uring_prep_read(sqe, fd, s.dst_ptr, static_cast<unsigned>(s.nbytes), s.file_off);
+            sqe->flags |= IOSQE_ASYNC;
+            io_uring_sqe_set_data64(sqe, static_cast<uint64_t>(i));
+            ++queued;
+        }
+
+        uint32_t submitted = 0u;
+        bool submit_failed = false;
+        while (submitted < queued) {
+            const int rc = io_uring_submit(ring_);
+            if (rc == -EINTR) continue;
+            if (rc <= 0) {
+                submit_failed = true;
+                break;
+            }
+            submitted += static_cast<uint32_t>(rc);
+        }
+        if (submit_failed) {
+            // Tear down the ring so any unsubmitted or in-flight SQEs are cancelled cleanly,
+            // then complete this batch and remaining slices via pread().
+            close();
+            ring_failed_ = true;
+            ++pread_fallbacks_;
+            for (uint32_t i = base; i < count; ++i) {
+                if (!read_single_pread(fd, slices[i].file_off, slices[i].dst_ptr, slices[i].nbytes,
+                                       evict_page_cache, err)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        uint32_t reaped = 0u;
+        bool timed_out = false;
+        bool hard_err = false;
+        std::string batch_err;
+        while (reaped < submitted) {
+            io_uring_cqe* cqe_ptr = nullptr;
+            __kernel_timespec ts{};
+            ts.tv_sec = static_cast<long long>(kBatchTimeoutMs / 1000u);
+            ts.tv_nsec = static_cast<long long>((kBatchTimeoutMs % 1000u) * 1000000ull);
+            const int wrc = io_uring_wait_cqe_timeout(ring_, &cqe_ptr, &ts);
+            if (wrc == -EINTR) continue;
+            if (wrc == -ETIME) {
+                timed_out = true;
+                break;
+            }
+            if (wrc < 0) {
+                hard_err = true;
+                if (batch_err.empty()) {
+                    batch_err = std::string("NVMe KV spill io_uring_wait_cqe_timeout failed: ") +
+                                std::strerror(-wrc);
+                }
+                break;
+            }
+            unsigned head = 0u;
+            unsigned drained = 0u;
+            io_uring_cqe* cqe = nullptr;
+            io_uring_for_each_cqe(ring_, head, cqe) {
+                const uint64_t idx = io_uring_cqe_get_data64(cqe);
+                const int32_t res = cqe->res;
+                ++drained;
+                ++reaped;
+                if (idx >= cnt) {
+                    hard_err = true;
+                    if (batch_err.empty()) {
+                        batch_err = "NVMe KV spill io_uring out-of-range CQE user_data";
+                    }
+                    continue;
+                }
+                done[idx] = 1u;
+                const uint64_t expected = slices[base + idx].nbytes;
+                if (res == -EINTR || res == -EAGAIN) {
+                    need_pread[idx] = 1u;
+                } else if (res < 0) {
+                    hard_err = true;
+                    if (batch_err.empty()) {
+                        batch_err = std::string("NVMe KV spill io_uring read failed: ") + std::strerror(-res);
+                    }
+                } else if (res == 0) {
+                    hard_err = true;
+                    if (batch_err.empty()) {
+                        batch_err = "NVMe KV spill io_uring read returned unexpected EOF (0 bytes)";
+                    }
+                } else if (static_cast<uint64_t>(res) < expected) {
+                    // Partial short read: complete remaining tail via pread after draining CQEs.
+                    short_done[idx] = static_cast<uint64_t>(res);
+                    need_pread[idx] = 1u;
+                }
+            }
+            if (drained > 0u) {
+                io_uring_cq_advance(ring_, drained);
+            }
+        }
+
+        if (timed_out) {
+            close();
+            ring_failed_ = true;
+            ++pread_fallbacks_;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const auto& s = slices[base + i];
+                if (!done[i] || need_pread[i]) {
+                    const uint64_t already = done[i] ? short_done[i] : 0u;
+                    if (!read_single_pread(fd, s.file_off + already,
+                                           static_cast<uint8_t*>(s.dst_ptr) + already,
+                                           s.nbytes - already, /*evict_page_cache=*/false, err)) {
+                        return false;
+                    }
+                }
+                if (evict_page_cache) {
+                    const NvmeAlignedRange r = nvme_align_covering_range(s.file_off, s.nbytes);
+                    if (!r.empty()) {
+                        (void) ::posix_fadvise(fd, static_cast<off_t>(r.offset),
+                                               static_cast<off_t>(r.length), POSIX_FADV_DONTNEED);
+                    }
+                }
+            }
+            for (uint32_t i = base + cnt; i < count; ++i) {
+                const auto& s = slices[i];
+                if (!read_single_pread(fd, s.file_off, s.dst_ptr, s.nbytes, evict_page_cache, err)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        if (hard_err) {
+            if (reaped < submitted) {
+                // Cancel any remaining in-flight SQEs before returning so buffers are never written after return.
+                close();
+                ring_failed_ = true;
+            }
+            err = batch_err.empty() ? "NVMe KV spill io_uring read failed" : batch_err;
+            return false;
+        }
+
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (need_pread[i]) {
+                const auto& s = slices[base + i];
+                const uint64_t already = short_done[i];
+                if (!read_single_pread(fd, s.file_off + already,
+                                       static_cast<uint8_t*>(s.dst_ptr) + already,
+                                       s.nbytes - already, /*evict_page_cache=*/false, err)) {
+                    return false;
+                }
+            }
+        }
+        if (evict_page_cache) {
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const auto& s = slices[base + i];
+                const NvmeAlignedRange r = nvme_align_covering_range(s.file_off, s.nbytes);
+                if (!r.empty()) {
+                    (void) ::posix_fadvise(fd, static_cast<off_t>(r.offset),
+                                           static_cast<off_t>(r.length), POSIX_FADV_DONTNEED);
+                }
+            }
+        }
+        if (queued > 0u) ++uring_batches_;
+    }
+    return true;
+}
+#endif
 
 bool Qwen4Engine::write_nvme_spill_bytes(uint64_t offset, const void* src, uint64_t nbytes, std::string& err) {
     if (nbytes == 0u) return true;
@@ -1590,15 +1892,32 @@ bool Qwen4Engine::write_nvme_spill_bytes(uint64_t offset, const void* src, uint6
         }
         done += static_cast<uint64_t>(w);
     }
+#ifdef __linux__
+    // Kick async NVMe writeback immediately and perform rolling lagged page-cache eviction so
+    // cold spilled pages never accumulate in Linux page cache when host MemAvailable is tight.
+    (void) ::sync_file_range(nvme_spill_fd_, static_cast<off_t>(offset), static_cast<off_t>(nbytes),
+                             SYNC_FILE_RANGE_WRITE);
+    const NvmeWriteEvictAction evict_act = nvme_write_evict_.on_write(offset, nbytes);
+    if (!evict_act.wait_range.empty()) {
+        (void) ::sync_file_range(nvme_spill_fd_,
+                                 static_cast<off_t>(evict_act.wait_range.offset),
+                                 static_cast<off_t>(evict_act.wait_range.length),
+                                 SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+        (void) ::posix_fadvise(nvme_spill_fd_,
+                               static_cast<off_t>(evict_act.evict_range.offset),
+                               static_cast<off_t>(evict_act.evict_range.length),
+                               POSIX_FADV_DONTNEED);
+    }
+#endif
 #endif
     return true;
 }
 
 bool Qwen4Engine::read_nvme_spill_bytes(uint64_t offset, void* dst, uint64_t nbytes, std::string& err) {
     if (nbytes == 0u) return true;
+#ifdef _WIN32
     auto* p = static_cast<uint8_t*>(dst);
     uint64_t done = 0u;
-#ifdef _WIN32
     if (nvme_spill_handle_ == nullptr) {
         err = "NVMe KV spill file not open";
         return false;
@@ -1640,7 +1959,12 @@ bool Qwen4Engine::read_nvme_spill_bytes(uint64_t offset, void* dst, uint64_t nby
     }
     ::CloseHandle(ev);
     if (!ok) return false;
+#elif defined(__linux__)
+    return nvme_linux_reader_.read_single_pread(nvme_spill_fd_, offset, dst, nbytes,
+                                                /*evict_page_cache=*/true, err);
 #else
+    auto* p = static_cast<uint8_t*>(dst);
+    uint64_t done = 0u;
     if (nvme_spill_fd_ < 0) {
         err = "NVMe KV spill file not open";
         return false;
@@ -1751,6 +2075,7 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
     }
     if (n_needed == 0u) return true;
 
+    const auto t_stage0 = std::chrono::steady_clock::now();
     const uint64_t page_bytes = kv_page_bytes();
     const uint64_t layer_stride = kv_layer_stride();
     constexpr uint32_t kPadLayers = S::kNumQsaLayers - 1u;
@@ -1776,65 +2101,48 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
             miss_pages[n_miss++] = pid;
         }
     }
+    ++stats_.nvme_kv_stage_calls;
+    stats_.nvme_kv_stage_hits += static_cast<uint64_t>(n_needed - n_miss);
 
+    // Mandatory correctness floor: a single layer must always fit all `n_needed` pages simultaneously.
     while (nvme_stage_slots_.size() < n_needed) {
         if (!alloc_nvme_stage_chunk(err)) return false;
     }
 
-#if defined(_WIN32)
-    // Phase A: reserve distinct victim stage slots and evict their OLD mappings only.
-    // Do NOT publish new page_id / reverse-map / h_kv_page_ptrs_ until Phase B reads are verified,
-    // so a failed or partial batch never turns uninitialized staging memory into a valid cache hit.
-    struct PendingStageRead {
-        int32_t victim_idx{-1};
-        uint32_t pid{0};
-        uint64_t file_off{0};
-        void* dst_ptr{nullptr};
-    };
-    PendingStageRead pending[kMaxKvPages];
-    uint32_t n_read_miss = 0u;
-    for (uint32_t m = 0u; m < n_miss; ++m) {
-        const uint32_t pid = miss_pages[m];
-        int32_t victim_idx = -1;
-        uint64_t best_tick = UINT64_MAX;
-        for (size_t s = 0u; s < nvme_stage_slots_.size(); ++s) {
-            const auto& sl = nvme_stage_slots_[s];
-            if (sl.pinned_gen == nvme_stage_gen_) continue;
-            if (sl.page_id < 0) {
-                victim_idx = static_cast<int32_t>(s);
-                break;
-            }
-            if (sl.last_used < best_tick) {
-                best_tick = sl.last_used;
-                victim_idx = static_cast<int32_t>(s);
-            }
+    // Proactive cross-layer pool growth (fixes the 64-slot cross-layer LRU thrash across 10 QSA layers).
+    // Only queries host MemAvailable when current pool is below the bounded cross-layer working set,
+    // so steady-state tokens pay zero /proc/meminfo overhead; extra growth is soft/best-effort.
+    const uint64_t desired_cross_layer =
+        static_cast<uint64_t>(std::min<uint32_t>(n_needed, nvme_spilled_pages_)) * S::kNumQsaLayers;
+    const uint32_t proactive_ceiling = static_cast<uint32_t>(
+        std::min<uint64_t>(desired_cross_layer, kMaxProactiveNvmeStageSlots));
+    if (nvme_stage_slots_.size() < proactive_ceiling) {
+        const uint64_t mem_avail = query_host_mem_available();
+        const uint32_t target_slots = compute_nvme_stage_target_slots(
+            n_needed, nvme_spilled_pages_, static_cast<uint32_t>(nvme_stage_slots_.size()),
+            layer_stride, mem_avail, S::kNumQsaLayers, kNvmeStageChunkSlots,
+            kMaxProactiveNvmeStageSlots, kNvmeKvSpillMinFreeRamBytes);
+        while (nvme_stage_slots_.size() < target_slots) {
+            std::string grow_err;
+            if (!alloc_nvme_stage_chunk(grow_err)) break;
         }
-        EXTENSA_ASSERT(victim_idx >= 0);
-        auto& sl = nvme_stage_slots_[static_cast<size_t>(victim_idx)];
-        if (sl.page_id >= 0) {
-            const size_t old_key =
-                static_cast<size_t>(sl.page_id) * S::kNumQsaLayers + static_cast<size_t>(sl.qsa_layer);
-            nvme_page_layer_to_slot_[old_key] = -1;
-            if (sl.qsa_layer == static_cast<int32_t>(qsa_layer) &&
-                static_cast<uint32_t>(sl.page_id) < allocated_kv_pages_ &&
-                kv_pages_[static_cast<size_t>(sl.page_id)].nvme_slot >= 0) {
-                h_kv_page_ptrs_[sl.page_id] = nullptr;
-            }
-            sl.page_id = -1;
-            sl.qsa_layer = -1;
-        }
-        // Mark reserved for this staging generation without publishing a valid page_id yet.
-        sl.pinned_gen = nvme_stage_gen_;
-        const int32_t nvme_slot = kv_pages_[pid].nvme_slot;
-        EXTENSA_ASSERT(nvme_slot >= 0);
-        pending[n_read_miss++] = PendingStageRead{
-            victim_idx,
-            pid,
-            static_cast<uint64_t>(nvme_slot) * page_bytes + static_cast<uint64_t>(qsa_layer) * layer_stride,
-            sl.host_ptr,
-        };
     }
-    if (n_read_miss > 0u) {
+
+    if (n_miss > 0u) {
+        // Phase A: reserve distinct victim stage slots and evict their OLD mappings only.
+        // Do NOT publish new page_id / reverse-map / h_kv_page_ptrs_ until Phase B reads are verified,
+        // so a failed or partial batch never turns uninitialized staging memory into a valid cache hit.
+        auto get_slot_fn = [](const void* ctx, uint32_t pid) -> int32_t {
+            return static_cast<const KvPageMeta*>(ctx)[pid].nvme_slot;
+        };
+        NvmePendingStageRead pending[kMaxKvPages];
+        const uint32_t n_read_miss = nvme_stage_phase_a_reserve(
+            miss_pages, n_miss, qsa_layer, S::kNumQsaLayers, page_bytes, layer_stride,
+            nvme_stage_gen_, allocated_kv_pages_, kv_pages_.data(), +get_slot_fn,
+            nvme_stage_slots_, nvme_page_layer_to_slot_, h_kv_page_ptrs_, pending);
+
+        // Phase B: read all missed layer slices directly into pinned-mapped staging buffers.
+#if defined(_WIN32)
         HANDLE hfile = static_cast<HANDLE>(nvme_spill_handle_);
         constexpr uint32_t kBatch = 32u;
         const uint32_t ev_need = std::min<uint32_t>(kBatch, n_read_miss);
@@ -1848,6 +2156,7 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
         if (ev_created != ev_need) {
             const DWORD ev_err = ::GetLastError();
             for (uint32_t i = 0u; i < ev_created; ++i) ::CloseHandle(evs[i]);
+            nvme_stage_phase_b_rollback(pending, n_read_miss, nvme_stage_slots_);
             err = "NVMe KV spill batch CreateEvent failed: " + compat::win32_error_string(ev_err);
             return false;
         }
@@ -1894,70 +2203,43 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
         }
         for (uint32_t i = 0u; i < ev_created; ++i) ::CloseHandle(evs[i]);
         if (!all_ok) {
-            // Every reserved slot still has page_id == -1 and no reverse-map entry; safe to fail cleanly.
+            nvme_stage_phase_b_rollback(pending, n_read_miss, nvme_stage_slots_);
             err = batch_err.empty() ? "NVMe KV spill batch ReadFile failed" : batch_err;
             return false;
         }
-        // Phase C: publish verified staging slots only after every read in the staging call succeeded.
-        for (uint32_t i = 0u; i < n_read_miss; ++i) {
-            const auto& pr = pending[i];
-            auto& sl = nvme_stage_slots_[static_cast<size_t>(pr.victim_idx)];
-            sl.page_id = static_cast<int32_t>(pr.pid);
-            sl.qsa_layer = static_cast<int32_t>(qsa_layer);
-            sl.pinned_gen = nvme_stage_gen_;
-            sl.last_used = ++nvme_lru_tick_;
-            nvme_page_layer_to_slot_[static_cast<size_t>(pr.pid) * S::kNumQsaLayers + qsa_layer] = pr.victim_idx;
-            h_kv_page_ptrs_[pr.pid] =
-                sl.chunk_dev_base + static_cast<size_t>(kPadLayers + sl.local_idx - qsa_layer) * layer_stride;
-            ++stats_.nvme_kv_page_reads;
+#elif defined(__linux__)
+        for (uint32_t base = 0u; base < n_read_miss; base += kNvmeSpillUringQd) {
+            const uint32_t cnt = std::min<uint32_t>(kNvmeSpillUringQd, n_read_miss - base);
+            NvmeReadSlice slices[kNvmeSpillUringQd];
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                slices[i] = NvmeReadSlice{pending[base + i].file_off, pending[base + i].dst_ptr, layer_stride};
+            }
+            if (!nvme_linux_reader_.read_batch(nvme_spill_fd_, slices, cnt,
+                                               /*evict_page_cache=*/true, err)) {
+                nvme_stage_phase_b_rollback(pending, n_read_miss, nvme_stage_slots_);
+                return false;
+            }
         }
-    }
 #else
-    for (uint32_t m = 0u; m < n_miss; ++m) {
-        const uint32_t pid = miss_pages[m];
-        int32_t victim_idx = -1;
-        uint64_t best_tick = UINT64_MAX;
-        for (size_t s = 0u; s < nvme_stage_slots_.size(); ++s) {
-            const auto& sl = nvme_stage_slots_[s];
-            if (sl.page_id < 0) {
-                victim_idx = static_cast<int32_t>(s);
-                break;
-            }
-            if (sl.pinned_gen != nvme_stage_gen_ && sl.last_used < best_tick) {
-                best_tick = sl.last_used;
-                victim_idx = static_cast<int32_t>(s);
+        for (uint32_t i = 0u; i < n_read_miss; ++i) {
+            if (!read_nvme_spill_bytes(pending[i].file_off, pending[i].dst_ptr, layer_stride, err)) {
+                nvme_stage_phase_b_rollback(pending, n_read_miss, nvme_stage_slots_);
+                return false;
             }
         }
-        EXTENSA_ASSERT(victim_idx >= 0);
-        auto& sl = nvme_stage_slots_[static_cast<size_t>(victim_idx)];
-        if (sl.page_id >= 0) {
-            const size_t old_key =
-                static_cast<size_t>(sl.page_id) * S::kNumQsaLayers + static_cast<size_t>(sl.qsa_layer);
-            nvme_page_layer_to_slot_[old_key] = -1;
-            if (sl.qsa_layer == static_cast<int32_t>(qsa_layer) &&
-                static_cast<uint32_t>(sl.page_id) < allocated_kv_pages_ &&
-                kv_pages_[static_cast<size_t>(sl.page_id)].nvme_slot >= 0) {
-                h_kv_page_ptrs_[sl.page_id] = nullptr;
-            }
-        }
-        const int32_t nvme_slot = kv_pages_[pid].nvme_slot;
-        EXTENSA_ASSERT(nvme_slot >= 0);
-        const uint64_t file_off =
-            static_cast<uint64_t>(nvme_slot) * page_bytes + static_cast<uint64_t>(qsa_layer) * layer_stride;
-        if (!read_nvme_spill_bytes(file_off, sl.host_ptr, layer_stride, err)) return false;
-        sl.page_id = static_cast<int32_t>(pid);
-        sl.qsa_layer = static_cast<int32_t>(qsa_layer);
-        sl.pinned_gen = nvme_stage_gen_;
-        sl.last_used = ++nvme_lru_tick_;
-        nvme_page_layer_to_slot_[static_cast<size_t>(pid) * S::kNumQsaLayers + qsa_layer] = victim_idx;
-        h_kv_page_ptrs_[pid] =
-            sl.chunk_dev_base + static_cast<size_t>(kPadLayers + sl.local_idx - qsa_layer) * layer_stride;
-        ++stats_.nvme_kv_page_reads;
-    }
 #endif
 
-    return cuda_copy_h2d_async(d_kv_page_ptrs_, h_kv_page_ptrs_,
-                               static_cast<uint64_t>(allocated_kv_pages_) * sizeof(uint8_t*), stream_, err);
+        // Phase C: publish verified staging slots only after every read in the staging call succeeded.
+        nvme_stage_phase_c_commit(pending, n_read_miss, qsa_layer, S::kNumQsaLayers, layer_stride,
+                                  nvme_stage_gen_, nvme_lru_tick_, stats_.nvme_kv_page_reads,
+                                  nvme_stage_slots_, nvme_page_layer_to_slot_, h_kv_page_ptrs_);
+    }
+
+    const bool ok = cuda_copy_h2d_async(d_kv_page_ptrs_, h_kv_page_ptrs_,
+                                        static_cast<uint64_t>(allocated_kv_pages_) * sizeof(uint8_t*), stream_, err);
+    stats_.nvme_kv_stage_ms +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_stage0).count();
+    return ok;
 }
 
 bool Qwen4Engine::read_live_kv_page(uint32_t page_idx, uint8_t* dst, std::string& err) {

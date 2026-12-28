@@ -5,6 +5,7 @@
 #include "extensa/core/sampling.hpp"
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
+#include "extensa/models/qwen4_moe/nvme_spill.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
 #include "extensa/models/qwen4_moe/suffix_cache.hpp"
@@ -67,6 +68,9 @@ struct EngineStats {
     uint64_t ple_ssd_reads{0};
     uint64_t nvme_kv_page_spills{0};
     uint64_t nvme_kv_page_reads{0};
+    uint64_t nvme_kv_stage_calls{0};
+    uint64_t nvme_kv_stage_hits{0};
+    double nvme_kv_stage_ms{0.0};
     double ple_io_ms{0.0};
     double miss_h2d_ms{0.0};
     // Optional fine-grained GPU profile breakdown (populated when set_profile(true))
@@ -515,7 +519,8 @@ public:
     static constexpr uint32_t kMaxKvPages = 1024u;
     static constexpr uint32_t kStaticIdxScoresMaxCtx = 131072u;
     static constexpr size_t kMaxGpuPenUnique = 65536u;
-    static constexpr uint32_t kNvmeStageChunkSlots = 64u;
+    static constexpr uint32_t kNvmeStageChunkSlots = qwen4_moe::kNvmeStageChunkSlots;
+    static constexpr uint32_t kMaxNvmeStageSlots = qwen4_moe::kMaxProactiveNvmeStageSlots;
     static constexpr uint64_t kNvmeKvSpillMinFreeRamBytes = 2560ull << 20;  // 2.5 GiB OS headroom (matches PinnedArena)
     static constexpr uint64_t kNvmeKvSpillMinFreeDiskBytes = 4ull << 30;
 
@@ -1009,15 +1014,7 @@ private:
         uint8_t* dev_ptr{nullptr};
         uint64_t layer_stride{0};
     };
-    struct NvmeStageSlot {
-        uint8_t* host_ptr{nullptr};      // chunk.host_ptr + (kNumQsaLayers - 1 + local_idx) * layer_stride
-        uint8_t* chunk_dev_base{nullptr};
-        uint32_t local_idx{0};
-        int32_t page_id{-1};
-        int32_t qsa_layer{-1};
-        uint64_t last_used{0};
-        uint64_t pinned_gen{0};
-    };
+    using NvmeStageSlot = qwen4_moe::NvmeStageSlot;
     uint32_t max_kv_pages_{0};
     uint32_t allocated_kv_pages_{0};
     uint32_t vram_kv_pages_{0};
@@ -1038,6 +1035,10 @@ private:
     void* nvme_spill_handle_{nullptr};
 #else
     int nvme_spill_fd_{-1};
+#ifdef __linux__
+    NvmeLinuxBatchReader nvme_linux_reader_;
+    NvmeWriteEvictTracker nvme_write_evict_;
+#endif
 #endif
     std::vector<NvmeStageChunk> nvme_stage_chunks_;
     std::vector<NvmeStageSlot> nvme_stage_slots_;
