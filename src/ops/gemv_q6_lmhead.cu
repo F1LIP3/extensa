@@ -3925,8 +3925,12 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
     const uint32_t num_ctas = std::min(max_tiles, topk_ctas(large_blackwell_decode(), batch, top_k));
     uint32_t total_rows = 0u;
 
-    // Track E5.4: Exact P0 4-bit screened top-K on large Blackwell when bitplane weights & screen scratch are ready.
-    if (bw120_e5_t8_enabled() && screen_scratch_dev != nullptr && w.rows >= 4096u && w.cols == 2048u &&
+    // Track E5.4: Exact P0 4-bit screened top-K on large Blackwell (opt-in; regressed stochastic T0.7/Chat in A/B).
+    static const bool e5_lmhead_screen_on = []() {
+        const char* e = std::getenv("EXTENSA_BW120_E5_LMHEAD_SCREEN");
+        return e != nullptr && (e[0] == '1' || e[0] == 't' || e[0] == 'T' || e[0] == 'y' || e[0] == 'Y');
+    }();
+    if (e5_lmhead_screen_on && bw120_e5_t8_enabled() && screen_scratch_dev != nullptr && w.rows >= 4096u && w.cols == 2048u &&
         (reinterpret_cast<uintptr_t>(screen_scratch_dev) & 15u) == 0u &&
         screen_scratch_bytes >= gemv_q6_lmhead_screened_topk_scratch_bytes(w.rows, w.cols, batch, top_k) &&
         lookup_q6_bitplane(w, total_rows)) {
