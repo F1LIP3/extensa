@@ -465,7 +465,7 @@ gr_pre_gated_mix_bf16_xn_gate_quant_kernel(const uint16_t* __restrict__ xn_bf16,
 // Fuses optional post-residual R update + per-stream RMSNorm + L2-compact xn_bf16 + token-wide FP8-E4M3 quant
 // + L2-resident block_inject[4, 8192] dot product in ONE single read of R (eliminates ~100 GB/8K prefill!).
 // kStreamR=true uses ld.global.cs / st.global.cs on R & block_out so 275 MiB R never evicts L2-resident xn/weights!
-template <bool kPostRes, bool kHasInject, bool kStreamR>
+template <bool kPostRes, bool kHasInject, bool kStreamR, bool kFuseShared = false>
 __global__ void __launch_bounds__(512, 2)
 gr_rmsnorm_fp8_inject_kernel(float* __restrict__ R,
                              const float* __restrict__ block_out,
@@ -476,7 +476,10 @@ gr_rmsnorm_fp8_inject_kernel(float* __restrict__ R,
                              float* __restrict__ x_scales_out,
                              const uint16_t* __restrict__ block_inject_bf16,
                              float* next_inject_out,
-                             float eps) {
+                             float eps,
+                             const float* __restrict__ shared_out = nullptr,
+                             const float* __restrict__ shared_gate = nullptr,
+                             bool has_routed = true) {
     const uint32_t b = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     const uint32_t c = tid >> 7;         // stream 0..3
@@ -493,16 +496,46 @@ gr_rmsnorm_fp8_inject_kernel(float* __restrict__ R,
     float4 y[4];
     float sum_sq = 0.0f;
 
+    // Stage block_out (and optional fused shared_out) ONCE in SMEM via stream 0 (8 KiB) so all 4 streams
+    // reuse it from SMEM instead of issuing 4x non-caching ld_cs_f4 DRAM reads per token!
+    struct PostResBvSmem {
+        float4 bv[kPostRes ? 512 : 1];
+    };
+    __shared__ PostResBvSmem sm_bv;
+
     if constexpr (kPostRes) {
+        if (c == 0u) {
+            const float sg = kFuseShared ? sigmoidf(shared_gate[b]) : 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float4 bv;
+                if constexpr (kFuseShared) {
+                    const float4 sv = kStreamR
+                        ? ld_cs_f4(reinterpret_cast<const float4*>(shared_out + bo_base + d_off[i]))
+                        : *reinterpret_cast<const float4*>(shared_out + bo_base + d_off[i]);
+                    const float4 ro = has_routed
+                        ? (kStreamR
+                               ? ld_cs_f4(reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]))
+                               : *reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]))
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    bv = make_float4(fmaf(sv.x, sg, ro.x), fmaf(sv.y, sg, ro.y),
+                                     fmaf(sv.z, sg, ro.z), fmaf(sv.w, sg, ro.w));
+                } else {
+                    bv = kStreamR
+                        ? ld_cs_f4(reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]))
+                        : *reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]);
+                }
+                sm_bv.bv[ltid + static_cast<uint32_t>(i) * 128u] = bv;
+            }
+        }
+        __syncthreads();
         const float w = 2.0f * sigmoidf(prev_inject[static_cast<size_t>(b) * 4u + c] * 0.25f);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float4 rv = kStreamR
                 ? ld_cs_f4(reinterpret_cast<const float4*>(R + io_base + d_off[i]))
                 : *reinterpret_cast<const float4*>(R + io_base + d_off[i]);
-            const float4 bv = kStreamR
-                ? ld_cs_f4(reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]))
-                : *reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]);
+            const float4 bv = sm_bv.bv[ltid + static_cast<uint32_t>(i) * 128u];
             const float4 nv = make_float4(fmaf(bv.x, w, rv.x), fmaf(bv.y, w, rv.y),
                                           fmaf(bv.z, w, rv.z), fmaf(bv.w, w, rv.w));
             if constexpr (kStreamR) {
@@ -4030,36 +4063,54 @@ bool gr_rmsnorm_fp8_inject(float* R_dev,
                            void* stream,
                            std::string& err,
                            uint32_t batch,
-                           bool streaming_r) {
+                           bool streaming_r,
+                           const float* shared_out_dev,
+                           const float* shared_gate_dev,
+                           bool has_routed) {
     if (batch == 0u) return true;
     if (hidden != 2048u || hc != 4u) {
         err = "gr_rmsnorm_fp8_inject requires hidden==2048 and hc==4";
         return false;
     }
-    const bool post_res = (block_out_dev != nullptr && prev_inject_dev != nullptr);
+    const bool post_res = (prev_inject_dev != nullptr &&
+                           (block_out_dev != nullptr || (shared_out_dev != nullptr && shared_gate_dev != nullptr)));
     const bool has_inj = (block_inject_bf16_dev != nullptr && next_inject_out_dev != nullptr);
+    const bool fuse_shared = post_res && (shared_out_dev != nullptr && shared_gate_dev != nullptr);
     auto cs = static_cast<cudaStream_t>(stream);
-    auto launch = [&](auto post_tag, auto inj_tag, auto stream_tag) {
+    auto launch = [&](auto post_tag, auto inj_tag, auto stream_tag, auto shared_tag) {
         gr_rmsnorm_fp8_inject_kernel<decltype(post_tag)::value, decltype(inj_tag)::value,
-                                     decltype(stream_tag)::value><<<batch, 512u, 0, cs>>>(
+                                     decltype(stream_tag)::value, decltype(shared_tag)::value><<<batch, 512u, 0, cs>>>(
             R_dev,
             decltype(post_tag)::value ? block_out_dev : nullptr,
             decltype(post_tag)::value ? prev_inject_dev : nullptr,
             gamma_dev, xn_bf16_out_dev, x_fp8_out_dev, x_scales_out_dev,
             decltype(inj_tag)::value ? block_inject_bf16_dev : nullptr,
             decltype(inj_tag)::value ? next_inject_out_dev : nullptr,
-            eps);
+            eps,
+            decltype(shared_tag)::value ? shared_out_dev : nullptr,
+            decltype(shared_tag)::value ? shared_gate_dev : nullptr,
+            decltype(shared_tag)::value ? (has_routed && block_out_dev != nullptr) : true);
     };
+    if (fuse_shared) {
+        const uint32_t skey = (has_inj ? 2u : 0u) | (streaming_r ? 1u : 0u);
+        switch (skey) {
+            case 0u: launch(std::true_type{}, std::false_type{}, std::false_type{}, std::true_type{}); break;
+            case 1u: launch(std::true_type{}, std::false_type{}, std::true_type{}, std::true_type{}); break;
+            case 2u: launch(std::true_type{}, std::true_type{}, std::false_type{}, std::true_type{}); break;
+            default: launch(std::true_type{}, std::true_type{}, std::true_type{}, std::true_type{}); break;
+        }
+        return check_launch("gr_rmsnorm_fp8_inject", err);
+    }
     const uint32_t key = (post_res ? 4u : 0u) | (has_inj ? 2u : 0u) | (streaming_r ? 1u : 0u);
     switch (key) {
-        case 0u: launch(std::false_type{}, std::false_type{}, std::false_type{}); break;
-        case 1u: launch(std::false_type{}, std::false_type{}, std::true_type{}); break;
-        case 2u: launch(std::false_type{}, std::true_type{}, std::false_type{}); break;
-        case 3u: launch(std::false_type{}, std::true_type{}, std::true_type{}); break;
-        case 4u: launch(std::true_type{}, std::false_type{}, std::false_type{}); break;
-        case 5u: launch(std::true_type{}, std::false_type{}, std::true_type{}); break;
-        case 6u: launch(std::true_type{}, std::true_type{}, std::false_type{}); break;
-        default: launch(std::true_type{}, std::true_type{}, std::true_type{}); break;
+        case 0u: launch(std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{}); break;
+        case 1u: launch(std::false_type{}, std::false_type{}, std::true_type{}, std::false_type{}); break;
+        case 2u: launch(std::false_type{}, std::true_type{}, std::false_type{}, std::false_type{}); break;
+        case 3u: launch(std::false_type{}, std::true_type{}, std::true_type{}, std::false_type{}); break;
+        case 4u: launch(std::true_type{}, std::false_type{}, std::false_type{}, std::false_type{}); break;
+        case 5u: launch(std::true_type{}, std::false_type{}, std::true_type{}, std::false_type{}); break;
+        case 6u: launch(std::true_type{}, std::true_type{}, std::false_type{}, std::false_type{}); break;
+        default: launch(std::true_type{}, std::true_type{}, std::true_type{}, std::false_type{}); break;
     }
     return check_launch("gr_rmsnorm_fp8_inject", err);
 }

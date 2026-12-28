@@ -194,6 +194,7 @@ void test_blackwell_graph_d3_d5_parity();
 void test_wide_verify_v16_indexer_replay();
 void test_full_cuda_graph_b1_b8_parity();
 void test_prefill_qsa_gdn_v4();
+void test_prefill_5090_parity();
 #endif
 
 namespace extensa::tests {

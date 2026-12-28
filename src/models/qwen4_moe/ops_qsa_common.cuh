@@ -459,6 +459,50 @@ inline int qsa_device_sm() {
     return state > 0 ? state - 1 : 0;
 }
 
+// Per-device cached L2 cache size (bytes) and SM count; multi-GPU safe.
+inline int qsa_device_prop_cached(int dev, bool query_sm_count) {
+    static std::vector<std::atomic<int>> cached_l2([]() -> size_t {
+        int count = 0;
+        return (cudaGetDeviceCount(&count) == cudaSuccess && count > 0) ? static_cast<size_t>(count) : 0u;
+    }());
+    static std::vector<std::atomic<int>> cached_sm([]() -> size_t {
+        int count = 0;
+        return (cudaGetDeviceCount(&count) == cudaSuccess && count > 0) ? static_cast<size_t>(count) : 0u;
+    }());
+    auto query = [dev, query_sm_count]() -> int {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return -1;
+        return query_sm_count ? (prop.multiProcessorCount + 1) : (prop.l2CacheSize + 1);
+    };
+    if (dev < 0) return -1;
+    auto& vec = query_sm_count ? cached_sm : cached_l2;
+    const size_t idx = static_cast<size_t>(dev);
+    if (idx >= vec.size()) return query();
+    auto& slot = vec[idx];
+    int state = slot.load(std::memory_order_acquire);
+    if (state == 0) {
+        state = query();
+        int expected = 0;
+        slot.compare_exchange_strong(expected, state, std::memory_order_release, std::memory_order_relaxed);
+        state = (expected == 0) ? state : expected;
+    }
+    return state;
+}
+
+inline bool qsa_device_has_large_l2() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    const int state = qsa_device_prop_cached(dev, /*query_sm_count=*/false);
+    return state > 0 && (state - 1) >= (64 << 20);
+}
+
+inline uint32_t qsa_device_sm_count() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0u;
+    const int state = qsa_device_prop_cached(dev, /*query_sm_count=*/true);
+    return (state > 1) ? static_cast<uint32_t>(state - 1) : 0u;
+}
+
 inline bool use_qsa_prefill_v2() {
     return qsa_device_sm() >= 89;
 }

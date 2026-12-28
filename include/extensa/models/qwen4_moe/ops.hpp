@@ -121,7 +121,10 @@ bool gr_rmsnorm_fp8_inject(float* R_dev,
                            void* stream,
                            std::string& err,
                            uint32_t batch,
-                           bool streaming_r = false);
+                           bool streaming_r = false,
+                           const float* shared_out_dev = nullptr,
+                           const float* shared_gate_dev = nullptr,
+                           bool has_routed = true);
 
 // Hyper-connection residual write (batched): R[b, c, d] += block_out[b, d] * (2 * sigmoid(inject[b, c] / hc)).
 bool gr_post_residual(float* R_dev,
@@ -1288,6 +1291,11 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev,
 // INT8 KV (query with qsa_prefill_i8_tc_window_supported first). selected_cells_batch uses the cells layout
 // ([batch][budget] absolute token positions, budget % 4 == 0); nullptr / seq_len <= budget runs dense causal.
 bool qsa_prefill_i8_tc_window_supported(uint32_t h_q, uint32_t h_kv, uint32_t head_dim, QsaKvView kv);
+// Blackwell large-L2 (>= 64 MiB) prefill acceleration toggles (default ON strictly on sm_120+ && L2 >= 64 MiB).
+bool qsa_prefill_wave_opt_enabled();
+uint32_t qsa_prefill_wave_opt_window(uint32_t max_window);
+bool prefill_aux_overlap_enabled();
+bool prefill_fuse_next_hc_enabled();
 
 bool qsa_prefill_i8_tc_window(const float* q_dev,
                               const int8_t* k_cache_i8_dev,
