@@ -1837,6 +1837,7 @@ int main(int argc, char** argv) {
             run_if("phase5_kernel_floor_and_pdl", [] { test_phase5_kernel_floor_and_pdl(); });
             run_if("blackwell_graph_d3_d5_parity", [] { test_blackwell_graph_d3_d5_parity(); });
             run_if("prefill_qsa_gdn_v4", [] { test_prefill_qsa_gdn_v4(); });
+            run_if("prefill_5090_parity", [] { test_prefill_5090_parity(); });
 #endif
         }
         if (matched == 0u) {
@@ -1980,6 +1981,7 @@ int main(int argc, char** argv) {
     test_blackwell_graph_d3_d5_parity();
     test_full_cuda_graph_b1_b8_parity();
     test_prefill_qsa_gdn_v4();
+    test_prefill_5090_parity();
     test_qwen4_vision_and_multimodal();
 #ifdef ENABLE_EXPERIMENTAL_NPU_VISION
     test_qwen4_npu_vision();

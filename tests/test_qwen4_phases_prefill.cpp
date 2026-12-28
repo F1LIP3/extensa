@@ -2735,4 +2735,7 @@ void test_qwen4_npu_vision() {
 }
 #endif  // ENABLE_EXPERIMENTAL_NPU_VISION
 
+
+#include "test_prefill_5090.hpp"
+
 #endif  // EXTENSA_MODEL_QWEN4_MOE
