@@ -268,6 +268,8 @@ void test_prefill_5090_parity() {
     //    sparse expanded, and sparse compact (odd batch, non-4-aligned tails, multi-refill s_sel).
     double qsa_max_opt_vs_base = 0.0;
     double qsa_max_opt_vs_f64 = 0.0;
+    double qsa_max_base_vs_f64 = 0.0;
+    double qsa_paged_opt_vs_base = 0.0;
     K::QsaKvView kv{};
     if (K::qsa_prefill_i8_tc_window_supported(16u, 2u, 256u, kv)) {
         constexpr uint32_t kHq = 16u;
@@ -289,7 +291,12 @@ void test_prefill_5090_parity() {
 
         std::vector<float> h_q(static_cast<size_t>(kMaxBatch) * kHq * kD);
         std::vector<float> h_qfull(static_cast<size_t>(kMaxBatch) * kHq * 2u * kD);
-        for (auto& x : h_q) x = pf5090_randf(rng, 0.9f);
+        for (auto& x : h_q) {
+            // Exact FP16-representable dyadic Q (matches test_qwen4_phases_vision_lora.cpp) so FP64 parity < 5e-5.
+            const uint32_t b = pf5090_lcg(rng);
+            const float mag = static_cast<float>(8u + (b & 7u)) * (1.0f / 16.0f);
+            x = (b & 0x80u) ? -mag : mag;
+        }
         for (auto& x : h_qfull) x = pf5090_randf(rng, 1.2f);
 
         int8_t *d_k = nullptr, *d_v = nullptr;
@@ -469,18 +476,94 @@ void test_prefill_5090_parity() {
                             }
                         }
                         const float* got = out_opt.data() + (static_cast<size_t>(st) * kHq + h) * kD;
+                        const float* got_b = out_base.data() + (static_cast<size_t>(st) * kHq + h) * kD;
                         for (uint32_t d = 0u; d < kD; ++d) {
                             const double gate = 1.0 / (1.0 + std::exp(-static_cast<double>(gp[d])));
                             const double expected = ref_o[d] * gate;
                             qsa_max_opt_vs_f64 = std::max(qsa_max_opt_vs_f64, std::fabs(expected - static_cast<double>(got[d])));
+                            qsa_max_base_vs_f64 = std::max(qsa_max_base_vs_f64, std::fabs(expected - static_cast<double>(got_b[d])));
                         }
                     }
                 }
             }
         }
 
+        if (qsa_max_opt_vs_base > 1e-6 || qsa_max_opt_vs_f64 >= 5e-5) {
+            std::fprintf(stderr,
+                         "[FAIL] prefill_5090_parity QSA flat: opt_vs_base=%.3e opt_vs_f64=%.3e base_vs_f64=%.3e\n",
+                         qsa_max_opt_vs_base, qsa_max_opt_vs_f64, qsa_max_base_vs_f64);
+        }
         EXTENSA_ASSERT(qsa_max_opt_vs_base <= 1e-6);
         EXTENSA_ASSERT(qsa_max_opt_vs_f64 < 5e-5);
+
+        // 4. Paged INT8 KV sparse compact parity across multiple KV pages (base_pos=4097, batch=131, budget=2048).
+        {
+            constexpr uint32_t kPageToks = (1u << K::QsaKvView::kPageShift);
+            const uint32_t n_pages = (kKvLen + kPageToks - 1u) / kPageToks;
+            K::QsaKvView pkv{};
+            pkv.q4_kv = false;
+            pkv.idx_fp8 = true;
+            pkv.layer_idx = 1u;
+            const size_t lstride = pkv.layer_stride();
+            const size_t pbytes = 2u * lstride;
+            std::vector<uint8_t*> d_page_ptrs(n_pages, nullptr);
+            std::vector<uint8_t> h_page(pbytes, 0u);
+            for (uint32_t p = 0u; p < n_pages; ++p) {
+                std::fill(h_page.begin(), h_page.end(), uint8_t{0});
+                uint8_t* lbase = h_page.data() + static_cast<size_t>(pkv.layer_idx) * lstride;
+                const uint32_t t0 = p * kPageToks;
+                const uint32_t t1 = std::min<uint32_t>(kKvLen, t0 + kPageToks);
+                for (uint32_t t = t0; t < t1; ++t) {
+                    const uint32_t loc = t - t0;
+                    for (uint32_t kh = 0u; kh < kHkv; ++kh) {
+                        const size_t src_row = static_cast<size_t>(t) * kHkv + kh;
+                        const size_t dst_row = static_cast<size_t>(loc) * kHkv + kh;
+                        std::memcpy(lbase + K::QsaKvView::kKDataOff + dst_row * kD, h_k.data() + src_row * kD, kD);
+                        std::memcpy(lbase + K::QsaKvView::kVDataOff + dst_row * kD, h_v.data() + src_row * kD, kD);
+                        std::memcpy(lbase + K::QsaKvView::kKScaleOff + dst_row * 4u * sizeof(uint16_t),
+                                    h_ks.data() + src_row * 4u, 4u * sizeof(uint16_t));
+                        std::memcpy(lbase + K::QsaKvView::kVScaleOff + dst_row * 4u * sizeof(uint16_t),
+                                    h_vs.data() + src_row * 4u, 4u * sizeof(uint16_t));
+                    }
+                }
+                EXTENSA_ASSERT(cudaMalloc(&d_page_ptrs[p], pbytes) == cudaSuccess);
+                EXTENSA_ASSERT(cudaMemcpy(d_page_ptrs[p], h_page.data(), pbytes, cudaMemcpyHostToDevice) == cudaSuccess);
+            }
+            uint8_t** d_ptable = nullptr;
+            EXTENSA_ASSERT(cudaMalloc(&d_ptable, n_pages * sizeof(uint8_t*)) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(d_ptable, d_page_ptrs.data(), n_pages * sizeof(uint8_t*), cudaMemcpyHostToDevice) == cudaSuccess);
+            pkv.pages = d_ptable;
+
+            const uint32_t pbatch = 131u;
+            const int32_t pbase = 4097;
+            const size_t pn_elems = static_cast<size_t>(pbatch) * kHq * kD;
+            {
+                ScopedPrefill5090Env env_off("EXTENSA_PREFILL_QSA_WAVE_OPT", "0");
+                EXTENSA_ASSERT_MSG(
+                    K::qsa_internal::qsa_prefill_i8_tc_compact_window(
+                        d_q, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_base,
+                        pbase, pbatch, kHq, kHkv, kD, stream, err, d_sel_cmp, kBudget, pkv),
+                    err.c_str());
+            }
+            {
+                ScopedPrefill5090Env env_on("EXTENSA_PREFILL_QSA_WAVE_OPT", "1");
+                EXTENSA_ASSERT_MSG(
+                    K::qsa_internal::qsa_prefill_i8_tc_compact_window(
+                        d_q, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_opt,
+                        pbase, pbatch, kHq, kHkv, kD, stream, err, d_sel_cmp, kBudget, pkv),
+                    err.c_str());
+            }
+            EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(out_base.data(), d_out_base, pn_elems * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(out_opt.data(), d_out_opt, pn_elems * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            for (size_t i = 0; i < pn_elems; ++i) {
+                qsa_paged_opt_vs_base = std::max(qsa_paged_opt_vs_base,
+                                                 std::fabs(static_cast<double>(out_base[i]) - static_cast<double>(out_opt[i])));
+            }
+            EXTENSA_ASSERT(qsa_paged_opt_vs_base <= 1e-6);
+            cudaFree(d_ptable);
+            for (auto* p : d_page_ptrs) cudaFree(p);
+        }
 
         cudaFree(d_k); cudaFree(d_v); cudaFree(d_ks); cudaFree(d_vs);
         cudaFree(d_q); cudaFree(d_qfull); cudaFree(d_out_base); cudaFree(d_out_opt);
@@ -489,6 +572,7 @@ void test_prefill_5090_parity() {
 
     cudaStreamDestroy(stream);
     std::printf("[PASS] prefill_5090_parity (hc_fused_shared: R=%.2e sc=%.2e inj=%.2e xn/fp8=exact; "
-                "qsa_2q_opt_4cta: vs_base=%.2e vs_f64=%.2e; env_toggles=ok)\n",
-                hc_max_r_diff, hc_max_sc_diff, hc_max_inj_diff, qsa_max_opt_vs_base, qsa_max_opt_vs_f64);
+                "qsa_2q_opt_4cta: flat_vs_base=%.2e paged_vs_base=%.2e opt_vs_f64=%.2e base_vs_f64=%.2e; env_toggles=ok)\n",
+                hc_max_r_diff, hc_max_sc_diff, hc_max_inj_diff,
+                qsa_max_opt_vs_base, qsa_paged_opt_vs_base, qsa_max_opt_vs_f64, qsa_max_base_vs_f64);
 }

@@ -2324,23 +2324,24 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                     if (!dense_fp8(w_qkv, lw.gdn_qkv.row_scales, cur_mx_fp8, cur_mx_sc, d_qkv_super_bf16,
                                    sc, S::kGdnQkvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
                         return fail();
-                    if (!dense_fp8(w_z, lw.gdn_z.row_scales, cur_mx_fp8, cur_mx_sc, d_z_super_bf16,
-                                   sc, S::kGdnValDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
+                    if (!blas_.gemm_bf16_raw(lw.gdn_in_a, cur_mx_bf16, d_in_a, sc, S::kGdnValHeads, S::kHiddenSize, stream_, err))
                         return fail();
-                    const bool gdn_ab_overlap = (aux_overlap && attn_fp8_prequant && sc >= 16u);
-                    if (gdn_ab_overlap) {
+                    if (!blas_.gemm_bf16_raw(lw.gdn_in_b, cur_mx_bf16, d_in_b, sc, S::kGdnValHeads, S::kHiddenSize, stream_, err))
+                        return fail();
+
+                    // Overlap stream-aware FP8 w_z GEMM on moe_aux_stream_ with gdn_conv_silu + gdn_wy_prefill_f16io
+                    // (128-CTA scan leaves 42+ SMs idle on 170-SM Blackwell; all buffers & ws_dev_ are 100% disjoint!).
+                    const bool gdn_z_overlap = (aux_overlap && wide_gdn && attn_fp8_prequant && sc >= 16u);
+                    if (gdn_z_overlap) {
                         if (!aux_fork()) return fail();
-                        if (!blas_.gemm_bf16_raw(lw.gdn_in_a, cur_mx_bf16, d_in_a, sc, S::kGdnValHeads, S::kHiddenSize,
-                                                 moe_aux_stream_, err))
-                            return fail();
-                        if (!blas_.gemm_bf16_raw(lw.gdn_in_b, cur_mx_bf16, d_in_b, sc, S::kGdnValHeads, S::kHiddenSize,
-                                                 moe_aux_stream_, err))
+                        if (!dense_fp8(w_z, lw.gdn_z.row_scales, cur_mx_fp8, cur_mx_sc, d_z_super_bf16,
+                                       sc, S::kGdnValDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha,
+                                       moe_aux_stream_, err))
                             return fail();
                         if (!aux_record_done()) return fail();
                     } else {
-                        if (!blas_.gemm_bf16_raw(lw.gdn_in_a, cur_mx_bf16, d_in_a, sc, S::kGdnValHeads, S::kHiddenSize, stream_, err))
-                            return fail();
-                        if (!blas_.gemm_bf16_raw(lw.gdn_in_b, cur_mx_bf16, d_in_b, sc, S::kGdnValHeads, S::kHiddenSize, stream_, err))
+                        if (!dense_fp8(w_z, lw.gdn_z.row_scales, cur_mx_fp8, cur_mx_sc, d_z_super_bf16,
+                                       sc, S::kGdnValDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
                             return fail();
                     }
 
@@ -2349,7 +2350,6 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                                                                               lw.gdn_conv1d, d_qkv_conv_f16, sc, S::kGdnQkvDim,
                                                                               stream_, err))
                             return fail();
-                        if (gdn_ab_overlap && !aux_join()) return fail();
                         if (!kernels::gdn_wy_prefill_f16io(d_gdn_state_[gdn_idx], gdn_state_fp16_,
                                                            d_qkv_conv_f16, d_in_a, d_in_b,
                                                            lw.gdn_dt_bias, lw.gdn_a_negexp,
@@ -2358,6 +2358,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                                                            S::kGdnKeyHeads, S::kGdnValHeads,
                                                            eps, stream_, err, /*write_state=*/true))
                             return fail();
+                        if (gdn_z_overlap && !aux_join()) return fail();
                         if (!kernels::gdn_out_norm_gate_f16in_bf16z_to_fp8(d_gdn_raw_f16, d_z_super_bf16, lw.gdn_norm,
                                                                            d_out_in_fp8, d_out_in_sc,
                                                                            S::kGdnValHeads, S::kGdnHeadDim, eps, stream_, err, sc))
@@ -3097,7 +3098,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
         const bool need_cpu_d2h = layer_hybrid_cpu || layer_has_cpu_only[l] != 0u;
         const bool aux_overlap_shared =
             aux_overlap && all_vram_gpu_route && use_fp4_opt && full_wave && !need_cpu_d2h &&
-            (L.off_w_primary > L.off_t_xn) && ((L.off_w_primary - L.off_t_xn) >= (18ull << 20));
+            (L.off_w_primary > L.off_t_xn) && ((L.off_w_primary - L.off_t_xn) >= (30ull << 20));
         const bool mlp_fp8_prequant = use_fp8_tc && !aux_overlap_shared;
         // Safe in-place alias: each MLP HC tile off reads d_m_block_out[off*2048..(off+tc)*2048) floats (8,192 B
         // per token) before writing d_m_mlp_fp8[off*2048..(off+tc)*2048) bytes, strictly behind future tile reads.
@@ -3177,10 +3178,12 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
         // 2. Shared Expert (Track D v3: on all-VRAM full-wave NVFP4 MoE, fork onto moe_aux_stream_ in private
         //    [d_t_xn..d_w_bf16_primary) scratch so the entire shared expert overlaps routed NVFP4 MoE on stream_!)
         if (aux_overlap_shared) {
-            if (!aux_fork()) return fail();
+            // Run BF16 shared_expert_gate on stream_ STRICTLY BEFORE aux_fork() because gemm_bf16_raw uses
+            // the stream_-bound cuBLAS handle + ws_dev_ (prevents concurrent ws_dev_ sharing with aux cublasLt).
             if (!blas_.gemm_bf16_raw(lw.shared_expert_gate, d_m_mixed_bf16, d_m_shared_gate, batch, 1u, S::kHiddenSize,
-                                     moe_aux_stream_, err))
+                                     stream_, err))
                 return fail();
+            if (!aux_fork()) return fail();
             auto* ab = reinterpret_cast<uint8_t*>(d_t_xn);
             uint8_t* w_sg = ab;                                                               //  1.00 MiB (512 x 2048)
             uint8_t* w_su = ab + (1ull << 20);                                                //  1.00 MiB (512 x 2048)
@@ -3188,16 +3191,16 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
             auto* w_sg_sc = reinterpret_cast<float*>(ab + (3ull << 20));                      //  2 KiB
             auto* w_su_sc = reinterpret_cast<float*>(ab + (3ull << 20) + 4096ull);            //  2 KiB
             auto* w_sd_sc = reinterpret_cast<float*>(ab + (3ull << 20) + 8192ull);            //  8 KiB
-            uint8_t* d_mx_fp8 = ab + (3328ull << 10);                                         //  4.00 MiB @ 3.25M (2048 x 2048)
-            auto* d_mx_sc = reinterpret_cast<float*>(ab + (7424ull << 10));                   //  8 KiB    @ 7.25M
-            auto* d_sg_out = reinterpret_cast<float*>(ab + (7680ull << 10));                  //  4.00 MiB @ 7.50M (2048 x 512)
-            auto* d_su_out = reinterpret_cast<float*>(ab + (11776ull << 10));                 //  4.00 MiB @ 11.50M (2048 x 512)
-            uint8_t* d_si_fp8 = ab + (15872ull << 10);                                        //  1.00 MiB @ 15.50M (2048 x 512)
-            auto* d_si_sc = reinterpret_cast<float*>(ab + (16896ull << 10));                  //  8 KiB    @ 16.50M (total 16.51 <= 18 MiB)
+            uint8_t* d_mx_fp8 = ab + (3328ull << 10);                                         //  8.00 MiB @ 3.25M (4096 x 2048)
+            auto* d_mx_sc = reinterpret_cast<float*>(ab + (11520ull << 10));                  // 16 KiB    @ 11.25M
+            auto* d_sg_out = reinterpret_cast<float*>(ab + (11776ull << 10));                 //  8.00 MiB @ 11.50M (4096 x 512)
+            auto* d_su_out = reinterpret_cast<float*>(ab + (19968ull << 10));                 //  8.00 MiB @ 19.50M (4096 x 512)
+            uint8_t* d_si_fp8 = ab + (28160ull << 10);                                        //  2.00 MiB @ 27.50M (4096 x 512)
+            auto* d_si_sc = reinterpret_cast<float*>(ab + (30208ull << 10));                  // 16 KiB    @ 29.50M (total 29.52 <= 30 MiB)
             if (!blas_.dequant_mxfp8_to_fp8(lw.shared_gate, w_sg, w_sg_sc, moe_aux_stream_, err)) return fail();
             if (!blas_.dequant_mxfp8_to_fp8(lw.shared_up, w_su, w_su_sc, moe_aux_stream_, err)) return fail();
             if (!blas_.dequant_mxfp8_to_fp8(lw.shared_down, w_sd, w_sd_sc, moe_aux_stream_, err)) return fail();
-            constexpr uint32_t kSharedAuxTile = 2048u;
+            constexpr uint32_t kSharedAuxTile = 4096u;
             for (uint32_t off = 0u; off < batch; off += kSharedAuxTile) {
                 const uint32_t tc = std::min<uint32_t>(kSharedAuxTile, batch - off);
                 if (!blas_.quantize_f32_to_fp8_rowwise(d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,

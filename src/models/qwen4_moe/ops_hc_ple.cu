@@ -496,31 +496,46 @@ gr_rmsnorm_fp8_inject_kernel(float* __restrict__ R,
     float4 y[4];
     float sum_sq = 0.0f;
 
+    // Stage block_out (and optional fused shared_out) ONCE in SMEM via stream 0 (8 KiB) so all 4 streams
+    // reuse it from SMEM instead of issuing 4x non-caching ld_cs_f4 DRAM reads per token!
+    struct PostResBvSmem {
+        float4 bv[kPostRes ? 512 : 1];
+    };
+    __shared__ PostResBvSmem sm_bv;
+
     if constexpr (kPostRes) {
+        if (c == 0u) {
+            const float sg = kFuseShared ? sigmoidf(shared_gate[b]) : 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float4 bv;
+                if constexpr (kFuseShared) {
+                    const float4 sv = kStreamR
+                        ? ld_cs_f4(reinterpret_cast<const float4*>(shared_out + bo_base + d_off[i]))
+                        : *reinterpret_cast<const float4*>(shared_out + bo_base + d_off[i]);
+                    const float4 ro = has_routed
+                        ? (kStreamR
+                               ? ld_cs_f4(reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]))
+                               : *reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]))
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    bv = make_float4(fmaf(sv.x, sg, ro.x), fmaf(sv.y, sg, ro.y),
+                                     fmaf(sv.z, sg, ro.z), fmaf(sv.w, sg, ro.w));
+                } else {
+                    bv = kStreamR
+                        ? ld_cs_f4(reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]))
+                        : *reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]);
+                }
+                sm_bv.bv[ltid + static_cast<uint32_t>(i) * 128u] = bv;
+            }
+        }
+        __syncthreads();
         const float w = 2.0f * sigmoidf(prev_inject[static_cast<size_t>(b) * 4u + c] * 0.25f);
-        const float sg = kFuseShared ? sigmoidf(shared_gate[b]) : 0.0f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float4 rv = kStreamR
                 ? ld_cs_f4(reinterpret_cast<const float4*>(R + io_base + d_off[i]))
                 : *reinterpret_cast<const float4*>(R + io_base + d_off[i]);
-            float4 bv;
-            if constexpr (kFuseShared) {
-                const float4 sv = kStreamR
-                    ? ld_cs_f4(reinterpret_cast<const float4*>(shared_out + bo_base + d_off[i]))
-                    : *reinterpret_cast<const float4*>(shared_out + bo_base + d_off[i]);
-                const float4 ro = has_routed
-                    ? (kStreamR
-                           ? ld_cs_f4(reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]))
-                           : *reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]))
-                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                bv = make_float4(fmaf(sv.x, sg, ro.x), fmaf(sv.y, sg, ro.y),
-                                 fmaf(sv.z, sg, ro.z), fmaf(sv.w, sg, ro.w));
-            } else {
-                bv = kStreamR
-                    ? ld_cs_f4(reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]))
-                    : *reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]);
-            }
+            const float4 bv = sm_bv.bv[ltid + static_cast<uint32_t>(i) * 128u];
             const float4 nv = make_float4(fmaf(bv.x, w, rv.x), fmaf(bv.y, w, rv.y),
                                           fmaf(bv.z, w, rv.z), fmaf(bv.w, w, rv.w));
             if constexpr (kStreamR) {
