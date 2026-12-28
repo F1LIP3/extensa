@@ -12,6 +12,7 @@
 #include "extensa/ops/gemm.hpp"
 #include "extensa/ops/gemv_moe_mxfp4.hpp"
 #include "extensa/ops/gemv_moe_mxfp4_decode_tc.hpp"
+#include "extensa/ops/gemv_q2_lmhead.hpp"
 #include "extensa/server/engine_iface.hpp"
 
 namespace extensa::models::mistral5 {
@@ -78,6 +79,7 @@ class Mistral5Engine {
         uint16_t* bf{};
         extensa::ops::MxFp8Matrix mx{};
         extensa::ops::Q6Matrix q6{};
+        extensa::ops::Q2LmheadMatrix q2{};
     };
     struct Connection {
         float *read{}, *write{}, *retention{}, *norm{};
@@ -116,6 +118,8 @@ class Mistral5Engine {
         return std::max(mtp_rows, lookup_rows);
     }
     uint32_t score_rows() const { return max_ctx() > 32768u ? 64u : kScoreRows; }
+    bool q2_lmhead_active() const { return head_.q2.codes != nullptr && q2_ws_ != nullptr; }
+    bool q2_lmhead_topk(const float*, uint32_t, uint32_t, int32_t*, float*, std::string&);
     bool can_screen(const SamplingParams&) const;
     bool draft_token(int32_t&, float&, std::string&);
     bool verify(std::span<const int32_t>, const SamplingParams&, const std::vector<int32_t>&, std::vector<int32_t>&,
@@ -212,6 +216,8 @@ class Mistral5Engine {
     bool gpu_route_{}, slots_dirty_{true}, capturing_{};
     const uint8_t** dev_slots_{};
     uint32_t *mail_{}, *mail_dev_{};       // block 0 = abort and timeout flags, block 1 + layer = mailbox
+    uint32_t *dev_dummy_mail_{}, *dev_dummy_ctrl_{}; // VRAM-only sink for fully-resident pinned layers
+    std::vector<uint8_t> fully_resident_, pinned_slot_; // per-layer and per-expert permanent VRAM pins
     struct Route {
         uint32_t layer, rows;
     };
@@ -264,6 +270,7 @@ class Mistral5Engine {
     Block mtp_;
     Mistral5MtpDrafter drafter_;
     static constexpr uint32_t kDraftTopK = 16, kMaxWindow = 32, kGateRounds = 16;
+    static constexpr uint32_t kQ2LmheadMaxBatch = 8, kQ2LmheadMaxCand = 512;
     SuffixDrafter suffix_;
     std::unique_ptr<TokenLookupDrafter> owned_lookup_;
     TokenLookupDrafter* lookup_drafter_{&suffix_};
@@ -291,6 +298,6 @@ class Mistral5Engine {
     const uint8_t **slot_table_{}, **unique_{};
     uint32_t *off_{}, *count_{}, *pair_tok_{}, *pair_pos_{}, *num_unique_{};
     float* pair_w_{};
-    void *wy_{}, *routing_{}, *experts_{}, *screen_{}, *split_{};
+    void *wy_{}, *routing_{}, *experts_{}, *screen_{}, *split_{}, *q2_ws_{};
 };
 } // namespace extensa::models::mistral5
