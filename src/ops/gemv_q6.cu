@@ -12,9 +12,14 @@
 #include "extensa/ops/gemm.hpp"
 #include "extensa/ops/l2.cuh"
 
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+#include <cooperative_groups.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <type_traits>
+#include <vector>
 
 namespace extensa::ops {
 using namespace detail;
@@ -3837,6 +3842,1090 @@ int small_bw_hc_opt_get_override() {
 }
 
 
+
+// =============================================================================
+// Track B1+B2: Blackwell sm_120a Large-GPU (>= 128 SMs) HC & Router+Shared Kernels
+//   - B1a: 4-CTA DSM cluster fused RMSNorm + Q6_32 hc.down + silu(v/4) + block_inject
+//          (64 clusters x 4 CTAs = 256 CTAs x 256t; 100% pre-wait immutable loads)
+//   - B1b: 1024-CTA, 2-warp (64t), 8-val/lane A16 FP8 hc.up + 4-row parallel mix
+//          (zero SMEM, zero __syncthreads(), 6.02 CTAs/SM on 170-SM RTX 5090)
+//   - B2a: 256-CTA, 2-warp (64t) PDL BF16 router GEMV (exact BF16 top-8 logits)
+//   - B2b: 513-CTA, 2-warp (64t), 16-val/lane uint4 MXFP8 [1024, 2048] SwiGLU + gate
+//          AND 512-CTA, 2-warp (64t), 2 rows/warp, 16-val/lane uint4 [2048, 512] Down
+//          (+ optional fused SharedScale sigmoid(gate_scalar[b]), zero SMEM/barriers)
+// Strictly gated to large Blackwell (>= 128 SMs) with opt-out EXTENSA_BW120_HC_SHARED=0.
+// Portable fallback for sm_61..sm_89 and Windows MSVC; zero 8 GB RTX 5060 impact.
+// =============================================================================
+namespace {
+
+__device__ __forceinline__ uint4 ld_cg_u4(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(CUDART_VERSION) && CUDART_VERSION >= 11400
+    uint4 v;
+    asm volatile("ld.global.cg.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+#else
+    return *reinterpret_cast<const uint4*>(p);
+#endif
+}
+
+__device__ __forceinline__ uint2 ld_cg_u2(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(CUDART_VERSION) && CUDART_VERSION >= 11400
+    uint2 v;
+    asm volatile("ld.global.cg.L2::256B.v2.u32 {%0,%1}, [%2];"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(p));
+    return v;
+#else
+    return *reinterpret_cast<const uint2*>(p);
+#endif
+}
+
+[[maybe_unused]] __device__ __forceinline__ uint32_t ld_cg_u32(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(CUDART_VERSION) && CUDART_VERSION >= 11400
+    uint32_t v;
+    asm volatile("ld.global.cg.L2::256B.u32 %0, [%1];"
+                 : "=r"(v)
+                 : "l"(p));
+    return v;
+#else
+    return *reinterpret_cast<const uint32_t*>(p);
+#endif
+}
+
+[[maybe_unused]] __device__ __forceinline__ float4 ld_cg_f4(const float* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(CUDART_VERSION) && CUDART_VERSION >= 11400
+    float4 v;
+    asm volatile("ld.global.cg.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p));
+    return v;
+#else
+    return *reinterpret_cast<const float4*>(p);
+#endif
+}
+
+__device__ __forceinline__ float ld_cg_f32(const float* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(CUDART_VERSION) && CUDART_VERSION >= 11400
+    float v;
+    asm volatile("ld.global.cg.L2::256B.f32 %0, [%1];"
+                 : "=f"(v)
+                 : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint8_t ld_cg_u8(const uint8_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(CUDART_VERSION) && CUDART_VERSION >= 11400
+    uint32_t v;
+    asm volatile("ld.global.cg.L2::256B.u8 %0, [%1];"
+                 : "=r"(v)
+                 : "l"(p));
+    return static_cast<uint8_t>(v);
+#else
+    return *p;
+#endif
+}
+
+// 2-row warp butterfly reduction: lane 0 holds sum(v0), lane 16 holds sum(v1).
+__device__ __forceinline__ float warp_sum2_bw120(float v0, float v1, uint32_t lane) {
+    const float cur  = (lane & 16u) ? v1 : v0;
+    const float peer = __shfl_xor_sync(0xffffffffu, (lane & 16u) ? v0 : v1, 16);
+    float s = cur + peer;
+    s += __shfl_xor_sync(0xffffffffu, s, 8);
+    s += __shfl_xor_sync(0xffffffffu, s, 4);
+    s += __shfl_xor_sync(0xffffffffu, s, 2);
+    s += __shfl_xor_sync(0xffffffffu, s, 1);
+    return s;
+}
+
+// 4-row warp butterfly reduction: lane 0 holds sum(v0), lane 8 sum(v1), lane 16 sum(v2), lane 24 sum(v3).
+__device__ __forceinline__ float warp_sum4_bw120(float v0, float v1, float v2, float v3, uint32_t lane) {
+    const float a      = (lane & 16u) ? v2 : v0;
+    const float b      = (lane & 16u) ? v3 : v1;
+    const float a_peer = __shfl_xor_sync(0xffffffffu, (lane & 16u) ? v0 : v2, 16);
+    const float b_peer = __shfl_xor_sync(0xffffffffu, (lane & 16u) ? v1 : v3, 16);
+    const float p0     = a + a_peer;
+    const float p1     = b + b_peer;
+    const float cur    = (lane & 8u) ? p1 : p0;
+    const float peer   = __shfl_xor_sync(0xffffffffu, (lane & 8u) ? p0 : p1, 8);
+    float s = cur + peer;
+    s += __shfl_xor_sync(0xffffffffu, s, 4);
+    s += __shfl_xor_sync(0xffffffffu, s, 2);
+    s += __shfl_xor_sync(0xffffffffu, s, 1);
+    return s;
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+[[maybe_unused]] __device__ __forceinline__ void q6_unpack16_h2(uint2 lo, uint32_t hi, __half2 (&w)[8]) {
+    const __half2 h_bias = __floats2half2_rn(1056.0f, 1056.0f);
+    w[0] = q6_h2_int_unpack(lo.x,       hi << 4, h_bias, 0x64006400u);
+    w[1] = q6_h2_int_unpack(lo.x >> 4,  hi << 2, h_bias, 0x64006400u);
+    w[2] = q6_h2_int_unpack(lo.x >> 8,  hi,      h_bias, 0x64006400u);
+    w[3] = q6_h2_int_unpack(lo.x >> 12, hi >> 2, h_bias, 0x64006400u);
+    w[4] = q6_h2_int_unpack(lo.y,       hi >> 4, h_bias, 0x64006400u);
+    w[5] = q6_h2_int_unpack(lo.y >> 4,  hi >> 6, h_bias, 0x64006400u);
+    w[6] = q6_h2_int_unpack(lo.y >> 8,  hi >> 8, h_bias, 0x64006400u);
+    w[7] = q6_h2_int_unpack(lo.y >> 12, hi >> 10, h_bias, 0x64006400u);
+}
+
+[[maybe_unused]] __device__ __forceinline__ float q6_dot16_from_h2(const __half2 (&w)[8],
+                                                  float4 x0, float4 x1, float4 x2, float4 x3) {
+    const float2 q01 = __half22float2(w[0]);
+    const float2 q23 = __half22float2(w[1]);
+    const float d0 = fmaf(q01.x, x0.x, fmaf(q01.y, x0.y, fmaf(q23.x, x0.z, q23.y * x0.w)));
+    const float2 q45 = __half22float2(w[2]);
+    const float2 q67 = __half22float2(w[3]);
+    const float d1 = fmaf(q45.x, x1.x, fmaf(q45.y, x1.y, fmaf(q67.x, x1.z, q67.y * x1.w)));
+    const float2 q89 = __half22float2(w[4]);
+    const float2 qab = __half22float2(w[5]);
+    const float d2 = fmaf(q89.x, x2.x, fmaf(q89.y, x2.y, fmaf(qab.x, x2.z, qab.y * x2.w)));
+    const float2 qcd = __half22float2(w[6]);
+    const float2 qef = __half22float2(w[7]);
+    const float d3 = fmaf(qcd.x, x3.x, fmaf(qcd.y, x3.y, fmaf(qef.x, x3.z, qef.y * x3.w)));
+    return ((d0 + d1) + d2) + d3;
+}
+#endif
+
+// B1a: 4-CTA DSM cluster fused RMSNorm (when NormMode=true) + Q6_32 hc.down [256, 8192] + silu(v/4)
+// + optional BF16 block_inject [4, 8192].
+// Grid: 64 clusters x 4 CTAs/cluster = 256 CTAs x 256 threads (8 warps/CTA).
+// Cluster `group` owns 4 down rows (`group*4 .. +3`); CTA rank `s` owns HC stream `s` (2048 cols = 2 Q6 blocks).
+// Warp `w` (0..7) owns row `j = w >> 1` and Q6 block `2*s + (w & 1)`: 1 Q6Block1024Pod/warp, 100% preloaded before pdl_wait().
+// Emits full-FP32 lo_out [B, 256] (already silu(v * 0.25f)) directly into partial_dev (<= 8 KB).
+template <bool NormMode, bool HasInject, int B, bool PdlV2>
+__global__ void __launch_bounds__(256)
+hc_norm_down_cluster4_q6_kernel(const uint8_t* __restrict__ blocks,
+                                const float* __restrict__ r_scales,
+                                const float* __restrict__ R_or_xn,
+                                const float* __restrict__ hc_norm,
+                                float eps,
+                                float* __restrict__ xn_out,
+                                float* __restrict__ lo_out,
+                                const uint16_t* __restrict__ block_inject_bf16,
+                                float* __restrict__ inject_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    static_assert(B >= 1 && B <= 8, "hc_norm_down_cluster4_q6_kernel requires 1 <= B <= 8");
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kHc = 4u;
+    constexpr uint32_t kCols = 8192u;
+    constexpr uint32_t kRows = 256u;
+    constexpr uint32_t kNblk = 8u;
+    constexpr uint32_t kRowsAll = HasInject ? 5u : 4u;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t group = blockIdx.x >> 2;  // 0..63
+    const uint32_t s = blockIdx.x & 3u;      // cluster rank = HC stream 0..3
+    const uint32_t row_base = group * 4u;
+    const bool has_inject_cta = HasInject && (group < 4u);
+
+    __shared__ __align__(16) float s_xn[kHidden];
+    __shared__ float s_ss[8];
+    __shared__ float s_part[B][4][2];
+    __shared__ float s_inj_w[B][8];
+    __shared__ float s_cta[4][kRowsAll][B];
+
+    // Early relaxed cluster arrive so rank 0 SMEM is guaranteed ready by the time remote stores execute.
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
+
+    // Preload 100% of immutable weights BEFORE pdl_wait().
+    const uint32_t j_w = warp >> 1;   // 0..3
+    const uint32_t half = warp & 1u;  // 0..1
+    const uint32_t blk = s * 2u + half;
+    const uint32_t p = lane >> 2;     // 0..7
+    const uint32_t c = lane & 3u;     // 0..3
+    const auto* bp = reinterpret_cast<const Q6Block1024Pod*>(
+        blocks + (static_cast<size_t>(row_base + j_w) * kNblk + blk) * 800ull);
+    const uint2 hi01 = ld_cg_u2(bp->hi_pair + lane);
+    const uint32_t gs_w = ld_cg_u32(reinterpret_cast<const uint32_t*>(bp->gs) + p);
+    const uint2 lo0 = ld_cg_u2(bp->lo + p * 8u + c);
+    const uint2 lo1 = ld_cg_u2(bp->lo + p * 8u + 4u + c);
+
+    const float r_sc_ep = (s == 0u && tid < 4u * static_cast<uint32_t>(B))
+                              ? ld_cg_f32(r_scales + row_base + (tid / static_cast<uint32_t>(B)))
+                              : 0.0f;
+
+    float4 h0 = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    float4 h1 = h0;
+    if constexpr (NormMode) {
+        const float* hp = hc_norm + static_cast<size_t>(s) * kHidden + tid * 8u;
+        h0 = ld_cg_f4(hp);
+        h1 = ld_cg_f4(hp + 4u);
+    }
+
+    uint4 iw = make_uint4(0u, 0u, 0u, 0u);
+    if (has_inject_cta) {
+        iw = ld_cg_u4(block_inject_bf16 + static_cast<size_t>(group) * kCols + static_cast<size_t>(s) * kHidden + tid * 8u);
+    }
+
+    if constexpr (PdlV2) {
+        ::extensa::pdl_wait();
+        // Trigger downstream hc_up_mix_fp8_bw120 right after predecessor finishes so hc_up preloads
+        // its immutable FP8 weights concurrently while hc_down computes (hc_up blocks at pdl_wait()).
+        ::extensa::pdl_trigger();
+    }
+
+    const float* const in_coh = PdlV2 ? pdl_coherent(R_or_xn) : R_or_xn;
+    const float gs0 = ue4m3_to_f32(static_cast<uint8_t>((gs_w >> ((c >> 1) * 8u)) & 0xFFu));
+    const float gs1 = ue4m3_to_f32(static_cast<uint8_t>((gs_w >> ((2u + (c >> 1)) * 8u)) & 0xFFu));
+
+    // Keep compact 7-reg Q6 block (hi01, gs_w, lo0, lo1) so all B=1..8 & NormMode stay <= 64 regs (STACK:0).
+    // Only pre-unpack into 16 __half2 regs when !NormMode && B >= 2 && B <= 4 where h0/h1 are absent.
+    constexpr bool kPreUnpack = (!NormMode) && (B >= 2) && (B <= 4);
+    __half2 w0_h2[kPreUnpack ? 8 : 1];
+    __half2 w1_h2[kPreUnpack ? 8 : 1];
+    if constexpr (kPreUnpack) {
+        q6_unpack16_h2(lo0, hi01.x, w0_h2);
+        q6_unpack16_h2(lo1, hi01.y, w1_h2);
+    }
+
+    float4* const s_xn4 = reinterpret_cast<float4*>(s_xn);
+    const uint32_t xf0_4 = (half * 1024u + p * 128u + c * 16u) >> 2;
+    const uint32_t xf1_4 = xf0_4 + 16u;
+
+#pragma unroll 1
+    for (int t = 0; t < B; ++t) {
+        const size_t stream_off = (static_cast<size_t>(t) * kHc + s) * kHidden + tid * 8u;
+        const float4 in0 = PdlV2 ? ld_coherent_f4(in_coh + stream_off) : *reinterpret_cast<const float4*>(in_coh + stream_off);
+        const float4 in1 = PdlV2 ? ld_coherent_f4(in_coh + stream_off + 4u) : *reinterpret_cast<const float4*>(in_coh + stream_off + 4u);
+
+        float4 v0, v1;
+        if constexpr (NormMode) {
+            float ss = in0.x * in0.x + in0.y * in0.y + in0.z * in0.z + in0.w * in0.w +
+                       in1.x * in1.x + in1.y * in1.y + in1.z * in1.z + in1.w * in1.w;
+            ss = warp_sum(ss);
+            if (lane == 0u) s_ss[warp] = ss;
+            __syncthreads();
+            float tot = (s_ss[0] + s_ss[1]) + (s_ss[2] + s_ss[3]) + (s_ss[4] + s_ss[5]) + (s_ss[6] + s_ss[7]);
+            const float inv_rms = rsqrtf(tot * (1.0f / static_cast<float>(kHidden)) + eps);
+            v0 = make_float4(in0.x * inv_rms * h0.x, in0.y * inv_rms * h0.y,
+                             in0.z * inv_rms * h0.z, in0.w * inv_rms * h0.w);
+            v1 = make_float4(in1.x * inv_rms * h1.x, in1.y * inv_rms * h1.y,
+                             in1.z * inv_rms * h1.z, in1.w * inv_rms * h1.w);
+            const uint32_t xn_writer = HasInject ? (4u + static_cast<uint32_t>(t & 3)) : static_cast<uint32_t>(t & 3);
+            if (xn_out != nullptr && group == xn_writer) {
+                *reinterpret_cast<float4*>(xn_out + stream_off) = v0;
+                *reinterpret_cast<float4*>(xn_out + stream_off + 4u) = v1;
+            }
+        } else {
+            v0 = in0;
+            v1 = in1;
+        }
+
+        s_xn4[tid * 2u] = v0;
+        s_xn4[tid * 2u + 1u] = v1;
+
+        if (has_inject_cta) {
+            const float2 w01 = bf16x2_to_f32x2(iw.x);
+            const float2 w23 = bf16x2_to_f32x2(iw.y);
+            const float2 w45 = bf16x2_to_f32x2(iw.z);
+            const float2 w67 = bf16x2_to_f32x2(iw.w);
+            float inj_acc = fmaf(w01.x, v0.x, fmaf(w01.y, v0.y, fmaf(w23.x, v0.z, w23.y * v0.w)));
+            inj_acc = fmaf(w45.x, v1.x, fmaf(w45.y, v1.y, fmaf(w67.x, v1.z, fmaf(w67.y, v1.w, inj_acc))));
+            inj_acc = warp_sum(inj_acc);
+            if (lane == 0u) s_inj_w[t][warp] = inj_acc;
+        }
+        __syncthreads();
+
+        float d0, d1;
+        if constexpr (kPreUnpack) {
+            d0 = q6_dot16_from_h2(w0_h2, s_xn4[xf0_4 + 0u], s_xn4[xf0_4 + 1u], s_xn4[xf0_4 + 2u], s_xn4[xf0_4 + 3u]);
+            d1 = q6_dot16_from_h2(w1_h2, s_xn4[xf1_4 + 0u], s_xn4[xf1_4 + 1u], s_xn4[xf1_4 + 2u], s_xn4[xf1_4 + 3u]);
+        } else {
+            d0 = q6_dot16_h2_f32(lo0, hi01.x, s_xn4[xf0_4 + 0u], s_xn4[xf0_4 + 1u], s_xn4[xf0_4 + 2u], s_xn4[xf0_4 + 3u]);
+            d1 = q6_dot16_h2_f32(lo1, hi01.y, s_xn4[xf1_4 + 0u], s_xn4[xf1_4 + 1u], s_xn4[xf1_4 + 2u], s_xn4[xf1_4 + 3u]);
+        }
+        const float acc = warp_sum(fmaf(d0, gs0, d1 * gs1));
+        if (lane == 0u) s_part[t][j_w][half] = acc;
+
+        if (t + 1 < B) __syncthreads();
+    }
+    __syncthreads();
+
+    // DSM reduction into rank 0.
+    asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory");
+    cooperative_groups::cluster_group cl = cooperative_groups::this_cluster();
+    const uint32_t rows_here = has_inject_cta ? 5u : 4u;
+    if (tid < rows_here * static_cast<uint32_t>(B)) {
+        const uint32_t j = tid / static_cast<uint32_t>(B);
+        const uint32_t t = tid % static_cast<uint32_t>(B);
+        float v = 0.0f;
+        if (j < 4u) {
+            v = s_part[t][j][0] + s_part[t][j][1];
+        } else {
+            v = ((s_inj_w[t][0] + s_inj_w[t][1]) + (s_inj_w[t][2] + s_inj_w[t][3])) +
+                ((s_inj_w[t][4] + s_inj_w[t][5]) + (s_inj_w[t][6] + s_inj_w[t][7]));
+        }
+        *cl.map_shared_rank(&s_cta[s][j][t], 0) = v;
+    }
+    cl.sync();
+    if (s != 0u) return;
+
+    if (tid < 4u * static_cast<uint32_t>(B)) {
+        const uint32_t j = tid / static_cast<uint32_t>(B);
+        const uint32_t t = tid % static_cast<uint32_t>(B);
+        const float v = ((s_cta[0][j][t] + s_cta[1][j][t]) + (s_cta[2][j][t] + s_cta[3][j][t])) * r_sc_ep;
+        const float q = v * 0.25f;
+        lo_out[static_cast<size_t>(t) * kRows + row_base + j] = q / (1.0f + __expf(-q));
+    }
+    if (has_inject_cta && tid < static_cast<uint32_t>(B)) {
+        const float v = (s_cta[0][4][tid] + s_cta[1][4][tid]) + (s_cta[2][4][tid] + s_cta[3][4][tid]);
+        inject_out[static_cast<size_t>(tid) * kHc + group] = v;
+    }
+#else
+    (void) blocks; (void) r_scales; (void) R_or_xn; (void) hc_norm; (void) eps;
+    (void) xn_out; (void) lo_out; (void) block_inject_bf16; (void) inject_out;
+#endif
+}
+
+// B1b: 1024-CTA, 2-warp (64t), 8-val/lane A16 FP8 hc.up [8192, 256] + 4-row parallel GrMix.
+// Zero SMEM, zero __syncthreads(), 100% pre-wait weight & scale preload, exact FP32 lo_in input.
+// Warp w (0..1) owns hidden dim d = blockIdx.x*2 + w (4 rows: s*2048 + d for s=0..3).
+template <int B, bool PdlV2>
+__global__ void __launch_bounds__(64)
+hc_up_mix_fp8_bw120_kernel(const uint8_t* __restrict__ up_data,
+                           const float* __restrict__ up_scales,
+                           const float* __restrict__ lo_in,
+                           const float* __restrict__ xn,
+                           float* __restrict__ mixed,
+                           uint16_t* __restrict__ mixed_f16) {
+    static_assert(B >= 1 && B <= 8, "hc_up_mix_fp8_bw120_kernel requires 1 <= B <= 8");
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kLo = 256u;
+    constexpr uint32_t kHc = 4u;
+
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t d = blockIdx.x * 2u + warp;
+
+    // Preload 100% of immutable FP8 weights (4 x uint2 = 32 B/lane) & row scales BEFORE pdl_wait().
+    uint2 wq[4];
+#pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const uint32_t row = s * kHidden + d;
+        wq[s] = ld_cg_u2(up_data + static_cast<size_t>(row) * kLo + lane * 8u);
+    }
+    const float sc = ((lane & 7u) == 0u) ? ld_cg_f32(up_scales + (lane >> 3) * kHidden + d) : 0.0f;
+
+    if constexpr (PdlV2) ::extensa::pdl_wait();
+    const float* const lo_coh = PdlV2 ? pdl_coherent(lo_in) : lo_in;
+    const float* const xn_coh = PdlV2 ? pdl_coherent(xn) : xn;
+
+    // Decode FP8 weights once into registers (reused across all B tokens).
+    float wf[4][8];
+#pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const float2 w01 = fp8x2_to_f32x2(static_cast<uint16_t>(wq[s].x & 0xFFFFu));
+        const float2 w23 = fp8x2_to_f32x2(static_cast<uint16_t>(wq[s].x >> 16));
+        const float2 w45 = fp8x2_to_f32x2(static_cast<uint16_t>(wq[s].y & 0xFFFFu));
+        const float2 w67 = fp8x2_to_f32x2(static_cast<uint16_t>(wq[s].y >> 16));
+        wf[s][0] = w01.x; wf[s][1] = w01.y; wf[s][2] = w23.x; wf[s][3] = w23.y;
+        wf[s][4] = w45.x; wf[s][5] = w45.y; wf[s][6] = w67.x; wf[s][7] = w67.y;
+    }
+
+#pragma unroll
+    for (int t = 0; t < B; ++t) {
+        const float* lo_t = lo_coh + static_cast<size_t>(t) * kLo + lane * 8u;
+        const float4 x0 = PdlV2 ? ld_coherent_f4(lo_t) : *reinterpret_cast<const float4*>(lo_t);
+        const float4 x1 = PdlV2 ? ld_coherent_f4(lo_t + 4u) : *reinterpret_cast<const float4*>(lo_t + 4u);
+
+        float raw[4];
+#pragma unroll
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            const float a0 = fmaf(wf[s][0], x0.x, fmaf(wf[s][1], x0.y, fmaf(wf[s][2], x0.z, wf[s][3] * x0.w)));
+            const float a1 = fmaf(wf[s][4], x1.x, fmaf(wf[s][5], x1.y, fmaf(wf[s][6], x1.z, wf[s][7] * x1.w)));
+            raw[s] = a0 + a1;
+        }
+        const float sum4 = warp_sum4_bw120(raw[0], raw[1], raw[2], raw[3], lane);
+        float prod = 0.0f;
+        if ((lane & 7u) == 0u) {
+            const uint32_t s = lane >> 3;
+            const size_t x_idx = (static_cast<size_t>(t) * kHc + s) * kHidden + d;
+            const float xv = PdlV2 ? ld_coherent_f32(xn_coh + x_idx) : xn_coh[x_idx];
+            prod = xv * (1.0f / (1.0f + __expf(-(sum4 * sc))));
+        }
+        const float p1 = __shfl_down_sync(0xffffffffu, prod, 8);
+        const float p2 = __shfl_down_sync(0xffffffffu, prod, 16);
+        const float p3 = __shfl_down_sync(0xffffffffu, prod, 24);
+        if (lane == 0u) {
+            const float m = 0.25f * ((prod + p1) + (p2 + p3));
+            const size_t dst = static_cast<size_t>(t) * kHidden + d;
+            mixed[dst] = m;
+            if (mixed_f16 != nullptr) mixed_f16[dst] = f32_to_f16_clamped(m);
+        }
+    }
+    if constexpr (PdlV2) ::extensa::pdl_trigger();
+}
+
+// B2a: 256-CTA, 2-warp (64t) PDL BF16 router GEMV [256, 2048] -> logits [B, 256] FP32.
+// 50% of BF16 weights preloaded before pdl_wait(); exact BF16 dot product preserving top-8 IDs.
+template <int B, bool PdlV2>
+__global__ void __launch_bounds__(64)
+router_gemv_bf16_bw120_kernel(const uint16_t* __restrict__ w_bf16,
+                              const float* __restrict__ x,
+                              float* __restrict__ logits) {
+    static_assert(B >= 1 && B <= 8, "router_gemv_bf16_bw120_kernel requires 1 <= B <= 8");
+    constexpr uint32_t kRows = 256u;
+    constexpr uint32_t kCols = 2048u;
+
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const uint16_t* wr = w_bf16 + static_cast<size_t>(row) * kCols + warp * 1024u + lane * 8u;
+    // Preload 50% of weights (phases 0 and 1) BEFORE pdl_wait().
+    const uint4 w0 = ld_cg_u4(wr);
+    const uint4 w1 = ld_cg_u4(wr + 256u);
+
+    if constexpr (PdlV2) ::extensa::pdl_wait();
+    const float* const x_coh = PdlV2 ? pdl_coherent(x) : x;
+
+    float acc[B];
+#pragma unroll
+    for (int t = 0; t < B; ++t) acc[t] = 0.0f;
+
+#pragma unroll
+    for (uint32_t ph = 0u; ph < 4u; ++ph) {
+        const uint4 wb = (ph == 0u) ? w0 : (ph == 1u) ? w1 : ld_cg_u4(wr + ph * 256u);
+        const float2 a0 = bf16x2_to_f32x2(wb.x);
+        const float2 a1 = bf16x2_to_f32x2(wb.y);
+        const float2 a2 = bf16x2_to_f32x2(wb.z);
+        const float2 a3 = bf16x2_to_f32x2(wb.w);
+        const uint32_t k_off = warp * 1024u + ph * 256u + lane * 8u;
+#pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const float* xp = x_coh + static_cast<size_t>(t) * kCols + k_off;
+            const float4 x0 = PdlV2 ? ld_coherent_f4(xp) : *reinterpret_cast<const float4*>(xp);
+            const float4 x1 = PdlV2 ? ld_coherent_f4(xp + 4u) : *reinterpret_cast<const float4*>(xp + 4u);
+            acc[t] = fmaf(a0.x, x0.x, fmaf(a0.y, x0.y, fmaf(a1.x, x0.z, fmaf(a1.y, x0.w, acc[t]))));
+            acc[t] = fmaf(a2.x, x1.x, fmaf(a2.y, x1.y, fmaf(a3.x, x1.z, fmaf(a3.y, x1.w, acc[t]))));
+        }
+    }
+
+    __shared__ float s_part[2][B];
+#pragma unroll
+    for (int t = 0; t < B; ++t) {
+        const float ws = warp_sum(acc[t]);
+        if (lane == 0u) s_part[warp][t] = ws;
+    }
+    __syncthreads();
+    if (tid < static_cast<uint32_t>(B)) {
+        logits[static_cast<size_t>(tid) * kRows + row] = s_part[0][tid] + s_part[1][tid];
+    }
+    if constexpr (PdlV2) ::extensa::pdl_trigger();
+}
+
+// B2b-1: 513-CTA, 2-warp (64t), 16-val/lane uint4 fused [1024, 2048] MXFP8 SwiGLU + shared_expert_gate.
+// CTAs 0..511: 1 SwiGLU row/CTA (2 K-split warps x 2 phases of 512 = 2048; Phase 0 = 50% preloaded before pdl_wait()).
+// CTA 512: shared_expert_gate [1, 2048] BF16 dot x_f32 -> gate_scalar [B].
+// Reads x_f32 directly (zero FP16 truncation, zero extra f32->f16 launch); loads x once per 8-elem half for both gate & up.
+template <int B, bool PdlV2>
+__global__ void __launch_bounds__(64)
+shared_gate_up_swiglu_bw120_kernel(const uint8_t* __restrict__ gate_w,
+                                   const uint8_t* __restrict__ gate_sc,
+                                   const uint8_t* __restrict__ up_w,
+                                   const uint8_t* __restrict__ up_sc,
+                                   const uint16_t* __restrict__ exp_gate_bf16,
+                                   const float* __restrict__ x_f32,
+                                   uint16_t* __restrict__ inter_f16,
+                                   float* __restrict__ gate_scalar) {
+    static_assert(B >= 1 && B <= 8, "shared_gate_up_swiglu_bw120_kernel requires 1 <= B <= 8");
+    constexpr uint32_t kInter = 512u;
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kNKblk = 64u;  // 2048 / 32
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ float s_g[2][B];
+    __shared__ float s_u[2][B];
+
+    if (blockIdx.x == kInter) {
+        // CTA 512: shared_expert_gate [1, 2048] BF16 dot x_f32 [0..B-1, 2048].
+        const uint16_t* wr = exp_gate_bf16 + warp * 1024u + lane * 8u;
+        const uint4 w0 = ld_cg_u4(wr);
+        const uint4 w1 = ld_cg_u4(wr + 256u);
+        if constexpr (PdlV2) ::extensa::pdl_wait();
+        const float* const x_coh = PdlV2 ? pdl_coherent(x_f32) : x_f32;
+        float acc[B];
+#pragma unroll
+        for (int t = 0; t < B; ++t) acc[t] = 0.0f;
+#pragma unroll
+        for (uint32_t ph = 0u; ph < 4u; ++ph) {
+            const uint4 wb = (ph == 0u) ? w0 : (ph == 1u) ? w1 : ld_cg_u4(wr + ph * 256u);
+            const float2 a0 = bf16x2_to_f32x2(wb.x);
+            const float2 a1 = bf16x2_to_f32x2(wb.y);
+            const float2 a2 = bf16x2_to_f32x2(wb.z);
+            const float2 a3 = bf16x2_to_f32x2(wb.w);
+            const uint32_t k_off = warp * 1024u + ph * 256u + lane * 8u;
+#pragma unroll
+            for (int t = 0; t < B; ++t) {
+                const float* xp = x_coh + static_cast<size_t>(t) * kHidden + k_off;
+                const float4 x0 = PdlV2 ? ld_coherent_f4(xp) : *reinterpret_cast<const float4*>(xp);
+                const float4 x1 = PdlV2 ? ld_coherent_f4(xp + 4u) : *reinterpret_cast<const float4*>(xp + 4u);
+                acc[t] = fmaf(a0.x, x0.x, fmaf(a0.y, x0.y, fmaf(a1.x, x0.z, fmaf(a1.y, x0.w, acc[t]))));
+                acc[t] = fmaf(a2.x, x1.x, fmaf(a2.y, x1.y, fmaf(a3.x, x1.z, fmaf(a3.y, x1.w, acc[t]))));
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const float ws = warp_sum(acc[t]);
+            if (lane == 0u) s_g[warp][t] = ws;
+        }
+        __syncthreads();
+        if (tid < static_cast<uint32_t>(B)) {
+            gate_scalar[tid] = s_g[0][tid] + s_g[1][tid];
+        }
+        if constexpr (PdlV2) ::extensa::pdl_trigger();
+        return;
+    }
+
+    const uint32_t row = blockIdx.x;
+    const uint8_t* gw_r = gate_w + static_cast<size_t>(row) * kHidden;
+    const uint8_t* gs_r = gate_sc + static_cast<size_t>(row) * kNKblk;
+    const uint8_t* uw_r = up_w + static_cast<size_t>(row) * kHidden;
+    const uint8_t* us_r = up_sc + static_cast<size_t>(row) * kNKblk;
+
+    // Preload Phase 0 (50% of gate & up weights + UE8M0 scales) BEFORE pdl_wait().
+    const uint32_t k0_base = warp * 1024u + lane * 16u;
+    const uint32_t blk0 = (warp * 32u) + (lane >> 1);
+    const uint4 wg0 = ld_cg_u4(gw_r + k0_base);
+    const uint4 wu0 = ld_cg_u4(uw_r + k0_base);
+    const uint8_t sg0 = ld_cg_u8(gs_r + blk0);
+    const uint8_t su0 = ld_cg_u8(us_r + blk0);
+
+    if constexpr (PdlV2) ::extensa::pdl_wait();
+    const float* const x_coh = PdlV2 ? pdl_coherent(x_f32) : x_f32;
+
+    float acc_g[B], acc_u[B];
+#pragma unroll
+    for (int t = 0; t < B; ++t) {
+        acc_g[t] = 0.0f;
+        acc_u[t] = 0.0f;
+    }
+
+    auto accum_half8 = [&](uint32_t wg_lo, uint32_t wg_hi, uint32_t wu_lo, uint32_t wu_hi,
+                           float sc_g, float sc_u, uint32_t k_off) {
+        const float2 g01 = fp8x2_to_f32x2(static_cast<uint16_t>(wg_lo & 0xFFFFu));
+        const float2 g23 = fp8x2_to_f32x2(static_cast<uint16_t>(wg_lo >> 16));
+        const float2 g45 = fp8x2_to_f32x2(static_cast<uint16_t>(wg_hi & 0xFFFFu));
+        const float2 g67 = fp8x2_to_f32x2(static_cast<uint16_t>(wg_hi >> 16));
+        const float2 u01 = fp8x2_to_f32x2(static_cast<uint16_t>(wu_lo & 0xFFFFu));
+        const float2 u23 = fp8x2_to_f32x2(static_cast<uint16_t>(wu_lo >> 16));
+        const float2 u45 = fp8x2_to_f32x2(static_cast<uint16_t>(wu_hi & 0xFFFFu));
+        const float2 u67 = fp8x2_to_f32x2(static_cast<uint16_t>(wu_hi >> 16));
+#pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const float* xp = x_coh + static_cast<size_t>(t) * kHidden + k_off;
+            const float4 x0 = PdlV2 ? ld_coherent_f4(xp) : *reinterpret_cast<const float4*>(xp);
+            const float4 x1 = PdlV2 ? ld_coherent_f4(xp + 4u) : *reinterpret_cast<const float4*>(xp + 4u);
+            const float dg = fmaf(g01.x, x0.x, fmaf(g01.y, x0.y, fmaf(g23.x, x0.z, fmaf(g23.y, x0.w,
+                             fmaf(g45.x, x1.x, fmaf(g45.y, x1.y, fmaf(g67.x, x1.z, g67.y * x1.w)))))));
+            const float du = fmaf(u01.x, x0.x, fmaf(u01.y, x0.y, fmaf(u23.x, x0.z, fmaf(u23.y, x0.w,
+                             fmaf(u45.x, x1.x, fmaf(u45.y, x1.y, fmaf(u67.x, x1.z, u67.y * x1.w)))))));
+            acc_g[t] = fmaf(dg, sc_g, acc_g[t]);
+            acc_u[t] = fmaf(du, sc_u, acc_u[t]);
+        }
+    };
+
+    // Phase 0 (from preloaded registers)
+    {
+        const float sc_g = ue8m0_to_f32(sg0);
+        const float sc_u = ue8m0_to_f32(su0);
+        accum_half8(wg0.x, wg0.y, wu0.x, wu0.y, sc_g, sc_u, k0_base);
+        accum_half8(wg0.z, wg0.w, wu0.z, wu0.w, sc_g, sc_u, k0_base + 8u);
+    }
+    // Phase 1
+    {
+        const uint32_t k1_base = k0_base + 512u;
+        const uint32_t blk1 = blk0 + 16u;
+        const uint4 wg1 = ld_cg_u4(gw_r + k1_base);
+        const uint4 wu1 = ld_cg_u4(uw_r + k1_base);
+        const float sc_g = ue8m0_to_f32(ld_cg_u8(gs_r + blk1));
+        const float sc_u = ue8m0_to_f32(ld_cg_u8(us_r + blk1));
+        accum_half8(wg1.x, wg1.y, wu1.x, wu1.y, sc_g, sc_u, k1_base);
+        accum_half8(wg1.z, wg1.w, wu1.z, wu1.w, sc_g, sc_u, k1_base + 8u);
+    }
+
+#pragma unroll
+    for (int t = 0; t < B; ++t) {
+        const float sum2 = warp_sum2_bw120(acc_g[t], acc_u[t], lane);
+        if (lane == 0u) s_g[warp][t] = sum2;
+        if (lane == 16u) s_u[warp][t] = sum2;
+    }
+    __syncthreads();
+    if (tid < static_cast<uint32_t>(B)) {
+        const float g = s_g[0][tid] + s_g[1][tid];
+        const float u = s_u[0][tid] + s_u[1][tid];
+        const float act = (g / (1.0f + __expf(-g))) * u;
+        inter_f16[static_cast<size_t>(tid) * kInter + row] = f32_to_f16_clamped(act);
+    }
+    if constexpr (PdlV2) ::extensa::pdl_trigger();
+}
+
+// B2b-2: 512-CTA, 2-warp (64t), 2 rows/warp, 16-val/lane uint4 MXFP8 [2048, 512] Down (+ optional SharedScale).
+// Zero SMEM, zero __syncthreads(), 100% of weights & scales preloaded before pdl_wait() (K = 512 = 1 single phase!).
+template <int B, bool ApplyScale, bool PdlV2>
+__global__ void __launch_bounds__(64)
+shared_down_scale_bw120_kernel(const uint8_t* __restrict__ down_w,
+                               const uint8_t* __restrict__ down_sc,
+                               const uint16_t* __restrict__ inter_f16,
+                               const float* __restrict__ gate_scalar,
+                               float* __restrict__ out) {
+    static_assert(B >= 1 && B <= 8, "shared_down_scale_bw120_kernel requires 1 <= B <= 8");
+    constexpr uint32_t kRows = 2048u;
+    constexpr uint32_t kCols = 512u;
+    constexpr uint32_t kNKblk = 16u;  // 512 / 32
+
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row0 = blockIdx.x * 4u + warp * 2u;
+    const uint32_t row1 = row0 + 1u;
+    const uint32_t k_off = lane * 16u;
+    const uint32_t blk = lane >> 1;
+
+    // Preload 100% of down weights & UE8M0 scales BEFORE pdl_wait().
+    const uint4 w0 = ld_cg_u4(down_w + static_cast<size_t>(row0) * kCols + k_off);
+    const uint4 w1 = ld_cg_u4(down_w + static_cast<size_t>(row1) * kCols + k_off);
+    const uint8_t s0 = ld_cg_u8(down_sc + static_cast<size_t>(row0) * kNKblk + blk);
+    const uint8_t s1 = ld_cg_u8(down_sc + static_cast<size_t>(row1) * kNKblk + blk);
+
+    if constexpr (PdlV2) ::extensa::pdl_wait();
+    const uint16_t* const x16_coh = PdlV2 ? pdl_coherent(inter_f16) : inter_f16;
+    const float* const gs_coh = (ApplyScale && PdlV2) ? pdl_coherent(gate_scalar) : gate_scalar;
+
+    const float sc0 = ue8m0_to_f32(s0);
+    const float sc1 = ue8m0_to_f32(s1);
+
+    float acc0[B], acc1[B];
+#pragma unroll
+    for (int t = 0; t < B; ++t) {
+        acc0[t] = 0.0f;
+        acc1[t] = 0.0f;
+    }
+
+    auto accum_half8 = [&](uint32_t w0_lo, uint32_t w0_hi, uint32_t w1_lo, uint32_t w1_hi, uint32_t ko) {
+        const float2 a01 = fp8x2_to_f32x2(static_cast<uint16_t>(w0_lo & 0xFFFFu));
+        const float2 a23 = fp8x2_to_f32x2(static_cast<uint16_t>(w0_lo >> 16));
+        const float2 a45 = fp8x2_to_f32x2(static_cast<uint16_t>(w0_hi & 0xFFFFu));
+        const float2 a67 = fp8x2_to_f32x2(static_cast<uint16_t>(w0_hi >> 16));
+        const float2 b01 = fp8x2_to_f32x2(static_cast<uint16_t>(w1_lo & 0xFFFFu));
+        const float2 b23 = fp8x2_to_f32x2(static_cast<uint16_t>(w1_lo >> 16));
+        const float2 b45 = fp8x2_to_f32x2(static_cast<uint16_t>(w1_hi & 0xFFFFu));
+        const float2 b67 = fp8x2_to_f32x2(static_cast<uint16_t>(w1_hi >> 16));
+#pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const uint16_t* xp = x16_coh + static_cast<size_t>(t) * kCols + ko;
+            const uint4 xv = PdlV2 ? ld_coherent_u4(xp) : *reinterpret_cast<const uint4*>(xp);
+            const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
+            const float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&xv.y));
+            const float2 x45 = __half22float2(*reinterpret_cast<const __half2*>(&xv.z));
+            const float2 x67 = __half22float2(*reinterpret_cast<const __half2*>(&xv.w));
+            const float d0 = fmaf(a01.x, x01.x, fmaf(a01.y, x01.y, fmaf(a23.x, x23.x, fmaf(a23.y, x23.y,
+                             fmaf(a45.x, x45.x, fmaf(a45.y, x45.y, fmaf(a67.x, x67.x, a67.y * x67.y)))))));
+            const float d1 = fmaf(b01.x, x01.x, fmaf(b01.y, x01.y, fmaf(b23.x, x23.x, fmaf(b23.y, x23.y,
+                             fmaf(b45.x, x45.x, fmaf(b45.y, x45.y, fmaf(b67.x, x67.x, b67.y * x67.y)))))));
+            acc0[t] = fmaf(d0, sc0, acc0[t]);
+            acc1[t] = fmaf(d1, sc1, acc1[t]);
+        }
+    };
+
+    accum_half8(w0.x, w0.y, w1.x, w1.y, k_off);
+    accum_half8(w0.z, w0.w, w1.z, w1.w, k_off + 8u);
+
+#pragma unroll
+    for (int t = 0; t < B; ++t) {
+        const float sum2 = warp_sum2_bw120(acc0[t], acc1[t], lane);
+        if (lane == 0u || lane == 16u) {
+            float val = sum2;
+            if constexpr (ApplyScale) {
+                const float gs = PdlV2 ? ld_coherent_f32(gs_coh + t) : gs_coh[t];
+                val *= (1.0f / (1.0f + __expf(-gs)));
+            }
+            const uint32_t dst_row = (lane == 0u) ? row0 : row1;
+            out[static_cast<size_t>(t) * kRows + dst_row] = val;
+        }
+    }
+    if constexpr (PdlV2) ::extensa::pdl_trigger();
+}
+
+std::atomic<int> g_bw120_hc_shared_override{-1};
+
+bool bw120_cluster4_supported() {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    constexpr int kMaxCachedDevs = 16;
+    static std::atomic<int> cached[kMaxCachedDevs]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev < kMaxCachedDevs) {
+        const int v = cached[dev].load(std::memory_order_acquire);
+        if (v != 0) return v > 0;
+    }
+    int major = 0, cl_ok = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&cl_ok, cudaDevAttrClusterLaunch, dev);
+    cudaFuncAttributes fa{};
+    const void* fn = reinterpret_cast<const void*>(hc_norm_down_cluster4_q6_kernel<false, false, 1, true>);
+    int result = -1;
+    if (cudaFuncGetAttributes(&fa, fn) == cudaSuccess) {
+        result = (major >= 9 && cl_ok != 0 && fa.binaryVersion >= 90) ? 1 : -1;
+    } else {
+        (void) cudaGetLastError();
+    }
+    if (dev < kMaxCachedDevs) {
+        cached[dev].store(result, std::memory_order_release);
+    }
+    return result > 0;
+#else
+    return false;
+#endif
+}
+
+template <bool NormMode, bool HasInject, int B, bool PdlV2>
+bool launch_hc_cluster4_q6_up_bw120(const Q6Matrix& down,
+                                    const Fp8Matrix& up,
+                                    const float* R_or_xn_dev,
+                                    const float* hc_norm_dev,
+                                    float eps,
+                                    float* xn_out_dev,
+                                    float* lo_scratch_dev,
+                                    float* mixed_dev,
+                                    const uint16_t* block_inject_bf16,
+                                    float* inject_out_dev,
+                                    uint16_t* mixed_f16_dev,
+                                    cudaStream_t cs,
+                                    std::string& err) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(256u);  // 64 clusters x 4 CTAs
+    cfg.blockDim = dim3(256u);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = cs;
+    cudaLaunchAttribute attrs[2]{};
+    attrs[0].id = cudaLaunchAttributeClusterDimension;
+    attrs[0].val.clusterDim = {4, 1, 1};
+    int num_attrs = 1;
+    if constexpr (PdlV2) {
+        if (::extensa::pdl_enabled()) {
+            attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attrs[1].val.programmaticStreamSerializationAllowed = 1;
+            num_attrs = 2;
+        }
+    }
+    cfg.attrs = attrs;
+    cfg.numAttrs = num_attrs;
+    const cudaError_t e1 = cudaLaunchKernelEx(
+        &cfg, hc_norm_down_cluster4_q6_kernel<NormMode, HasInject, B, PdlV2>,
+        down.blocks, down.row_scales, R_or_xn_dev, hc_norm_dev, eps,
+        xn_out_dev, lo_scratch_dev, block_inject_bf16, inject_out_dev);
+    if (e1 != cudaSuccess) {
+        err = std::string("hc_norm_down_cluster4_q6 launch: ") + cudaGetErrorString(e1);
+        return false;
+    }
+    if constexpr (PdlV2) {
+        return ::extensa::pdl_launch("hc_up_mix_fp8_bw120", err,
+                                     hc_up_mix_fp8_bw120_kernel<B, true>,
+                                     dim3(1024u), dim3(64u), 0, cs,
+                                     up.data, up.row_scales,
+                                     static_cast<const float*>(lo_scratch_dev),
+                                     static_cast<const float*>(NormMode ? xn_out_dev : R_or_xn_dev),
+                                     mixed_dev, mixed_f16_dev);
+    } else {
+        hc_up_mix_fp8_bw120_kernel<B, false><<<dim3(1024u), dim3(64u), 0, cs>>>(
+            up.data, up.row_scales,
+            static_cast<const float*>(lo_scratch_dev),
+            static_cast<const float*>(NormMode ? xn_out_dev : R_or_xn_dev),
+            mixed_dev, mixed_f16_dev);
+        const cudaError_t e2 = cudaGetLastError();
+        if (e2 != cudaSuccess) {
+            err = std::string("hc_up_mix_fp8_bw120 launch: ") + cudaGetErrorString(e2);
+            return false;
+        }
+        return true;
+    }
+#else
+    (void) down; (void) up; (void) R_or_xn_dev; (void) hc_norm_dev; (void) eps;
+    (void) xn_out_dev; (void) lo_scratch_dev; (void) mixed_dev;
+    (void) block_inject_bf16; (void) inject_out_dev; (void) mixed_f16_dev; (void) cs;
+    err = "hc_norm_down_cluster4_q6 requires CUDA 12+";
+    return false;
+#endif
+}
+
+template <bool NormMode, bool HasInject, bool PdlV2>
+bool dispatch_hc_cluster4_q6_up_bw120(const Q6Matrix& down,
+                                      const Fp8Matrix& up,
+                                      const float* R_or_xn_dev,
+                                      const float* hc_norm_dev,
+                                      float eps,
+                                      float* xn_out_dev,
+                                      float* lo_scratch_dev,
+                                      float* mixed_dev,
+                                      uint32_t batch,
+                                      const uint16_t* block_inject_bf16,
+                                      float* inject_out_dev,
+                                      uint16_t* mixed_f16_dev,
+                                      cudaStream_t cs,
+                                      std::string& err) {
+    switch (batch) {
+        case 1u: return launch_hc_cluster4_q6_up_bw120<NormMode, HasInject, 1, PdlV2>(
+            down, up, R_or_xn_dev, hc_norm_dev, eps, xn_out_dev, lo_scratch_dev, mixed_dev,
+            block_inject_bf16, inject_out_dev, mixed_f16_dev, cs, err);
+        case 2u: return launch_hc_cluster4_q6_up_bw120<NormMode, HasInject, 2, PdlV2>(
+            down, up, R_or_xn_dev, hc_norm_dev, eps, xn_out_dev, lo_scratch_dev, mixed_dev,
+            block_inject_bf16, inject_out_dev, mixed_f16_dev, cs, err);
+        case 3u: return launch_hc_cluster4_q6_up_bw120<NormMode, HasInject, 3, PdlV2>(
+            down, up, R_or_xn_dev, hc_norm_dev, eps, xn_out_dev, lo_scratch_dev, mixed_dev,
+            block_inject_bf16, inject_out_dev, mixed_f16_dev, cs, err);
+        case 4u: return launch_hc_cluster4_q6_up_bw120<NormMode, HasInject, 4, PdlV2>(
+            down, up, R_or_xn_dev, hc_norm_dev, eps, xn_out_dev, lo_scratch_dev, mixed_dev,
+            block_inject_bf16, inject_out_dev, mixed_f16_dev, cs, err);
+        case 5u: return launch_hc_cluster4_q6_up_bw120<NormMode, HasInject, 5, PdlV2>(
+            down, up, R_or_xn_dev, hc_norm_dev, eps, xn_out_dev, lo_scratch_dev, mixed_dev,
+            block_inject_bf16, inject_out_dev, mixed_f16_dev, cs, err);
+        case 6u: return launch_hc_cluster4_q6_up_bw120<NormMode, HasInject, 6, PdlV2>(
+            down, up, R_or_xn_dev, hc_norm_dev, eps, xn_out_dev, lo_scratch_dev, mixed_dev,
+            block_inject_bf16, inject_out_dev, mixed_f16_dev, cs, err);
+        case 7u: return launch_hc_cluster4_q6_up_bw120<NormMode, HasInject, 7, PdlV2>(
+            down, up, R_or_xn_dev, hc_norm_dev, eps, xn_out_dev, lo_scratch_dev, mixed_dev,
+            block_inject_bf16, inject_out_dev, mixed_f16_dev, cs, err);
+        case 8u: return launch_hc_cluster4_q6_up_bw120<NormMode, HasInject, 8, PdlV2>(
+            down, up, R_or_xn_dev, hc_norm_dev, eps, xn_out_dev, lo_scratch_dev, mixed_dev,
+            block_inject_bf16, inject_out_dev, mixed_f16_dev, cs, err);
+        default:
+            err = "hc_norm_down_cluster4_q6: batch must be in [1, 8]";
+            return false;
+    }
+}
+
+}  // namespace
+
+bool bw120_hc_shared_enabled() {
+    if (!large_blackwell_decode() || detail::sm61_device()) return false;
+    const int ov = g_bw120_hc_shared_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* v = std::getenv("EXTENSA_BW120_HC_SHARED");
+        return !(v && v[0] != 0 && std::atoi(v) == 0);
+    }();
+    return env_on;
+}
+
+void bw120_hc_shared_set_override(int mode) {
+    g_bw120_hc_shared_override.store(mode, std::memory_order_relaxed);
+}
+
+bool bw120_hc_cluster4_ready() {
+    return bw120_hc_shared_enabled() && bw120_cluster4_supported();
+}
+
+int bw120_hc_shared_get_override() {
+    return g_bw120_hc_shared_override.load(std::memory_order_relaxed);
+}
+
+bool hc_norm_read_bw120_q6_fp8_batch(const Q6Matrix& down,
+                                     const Fp8Matrix& up,
+                                     const float* R_dev,
+                                     const float* hc_norm_dev,
+                                     float eps,
+                                     float* xn_out_dev,
+                                     float* partial_dev,
+                                     float* mixed_dev,
+                                     uint32_t batch,
+                                     void* stream,
+                                     std::string& err,
+                                     const uint16_t* block_inject_bf16,
+                                     float* inject_out_dev,
+                                     uint16_t* mixed_f16_dev) {
+    if (batch == 0u || batch > 8u || down.rows != 256u || down.cols != 8192u ||
+        up.rows != 8192u || up.cols != 256u) {
+        err = "hc_norm_read_bw120_q6_fp8_batch: invalid dimensions or batch";
+        return false;
+    }
+    if (R_dev == nullptr || hc_norm_dev == nullptr || xn_out_dev == nullptr ||
+        partial_dev == nullptr || mixed_dev == nullptr) {
+        err = "hc_norm_read_bw120_q6_fp8_batch: null pointer";
+        return false;
+    }
+    if (down.bf16_ref != nullptr || up.bf16_ref != nullptr ||
+        down.is_nvfp4() || up.is_nvfp4() || up.is_q6_256() ||
+        down.blocks == nullptr || down.row_scales == nullptr ||
+        up.data == nullptr || up.row_scales == nullptr) {
+        err = "hc_norm_read_bw120_q6_fp8_batch requires packed Q6_32 down + FP8 up";
+        return false;
+    }
+    if (!bw120_cluster4_supported()) {
+        err = "hc_norm_read_bw120_q6_fp8_batch requires sm_90+ cluster launch support";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const bool has_inject = (block_inject_bf16 != nullptr && inject_out_dev != nullptr);
+    const bool use_pdl = pdl_v2_enabled();
+    if (use_pdl) {
+        return has_inject
+            ? dispatch_hc_cluster4_q6_up_bw120<true, true, true>(
+                  down, up, R_dev, hc_norm_dev, eps, xn_out_dev, partial_dev, mixed_dev, batch,
+                  block_inject_bf16, inject_out_dev, mixed_f16_dev, cs, err)
+            : dispatch_hc_cluster4_q6_up_bw120<true, false, true>(
+                  down, up, R_dev, hc_norm_dev, eps, xn_out_dev, partial_dev, mixed_dev, batch,
+                  nullptr, nullptr, mixed_f16_dev, cs, err);
+    }
+    return has_inject
+        ? dispatch_hc_cluster4_q6_up_bw120<true, true, false>(
+              down, up, R_dev, hc_norm_dev, eps, xn_out_dev, partial_dev, mixed_dev, batch,
+              block_inject_bf16, inject_out_dev, mixed_f16_dev, cs, err)
+        : dispatch_hc_cluster4_q6_up_bw120<true, false, false>(
+              down, up, R_dev, hc_norm_dev, eps, xn_out_dev, partial_dev, mixed_dev, batch,
+              nullptr, nullptr, mixed_f16_dev, cs, err);
+}
+
+bool router_gemv_bf16_bw120_batch(const uint16_t* router_gate_bf16_dev,
+                                  const float* x_dev,
+                                  float* logits_out_dev,
+                                  uint32_t batch,
+                                  void* stream,
+                                  std::string& err) {
+    if (batch == 0u || batch > 8u) {
+        err = "router_gemv_bf16_bw120_batch requires 1 <= batch <= 8";
+        return false;
+    }
+    if (router_gate_bf16_dev == nullptr || x_dev == nullptr || logits_out_dev == nullptr) {
+        err = "router_gemv_bf16_bw120_batch: null pointer";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const bool use_pdl = pdl_v2_enabled();
+    auto run_b = [&](auto b_tag) -> bool {
+        constexpr int B = decltype(b_tag)::value;
+        if (use_pdl) {
+            return ::extensa::pdl_launch("router_gemv_bf16_bw120", err,
+                                         router_gemv_bf16_bw120_kernel<B, true>,
+                                         dim3(256u), dim3(64u), 0, cs,
+                                         router_gate_bf16_dev, x_dev, logits_out_dev);
+        }
+        router_gemv_bf16_bw120_kernel<B, false><<<dim3(256u), dim3(64u), 0, cs>>>(
+            router_gate_bf16_dev, x_dev, logits_out_dev);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("router_gemv_bf16_bw120 launch: ") + cudaGetErrorString(e);
+            return false;
+        }
+        return true;
+    };
+    switch (batch) {
+        case 1u: return run_b(std::integral_constant<int, 1>{});
+        case 2u: return run_b(std::integral_constant<int, 2>{});
+        case 3u: return run_b(std::integral_constant<int, 3>{});
+        case 4u: return run_b(std::integral_constant<int, 4>{});
+        case 5u: return run_b(std::integral_constant<int, 5>{});
+        case 6u: return run_b(std::integral_constant<int, 6>{});
+        case 7u: return run_b(std::integral_constant<int, 7>{});
+        default: return run_b(std::integral_constant<int, 8>{});
+    }
+}
+
+bool shared_expert_fused_mxfp8_bw120_batch(const MxFp8Matrix& gate_w,
+                                           const MxFp8Matrix& up_w,
+                                           const MxFp8Matrix& down_w,
+                                           const uint16_t* expert_gate_bf16,
+                                           const float* x_dev,
+                                           uint16_t* inter_f16_dev,
+                                           float* out_dev,
+                                           float* gate_scalar_dev,
+                                           uint32_t batch,
+                                           bool apply_shared_scale,
+                                           void* stream,
+                                           std::string& err) {
+    if (batch == 0u || batch > 8u) {
+        err = "shared_expert_fused_mxfp8_bw120_batch requires 1 <= batch <= 8";
+        return false;
+    }
+    if (gate_w.rows != 512u || gate_w.cols != 2048u ||
+        up_w.rows != 512u || up_w.cols != 2048u ||
+        down_w.rows != 2048u || down_w.cols != 512u) {
+        err = "shared_expert_fused_mxfp8_bw120_batch requires [512, 2048] / [2048, 512]";
+        return false;
+    }
+    if (gate_w.bf16_ref != nullptr || up_w.bf16_ref != nullptr || down_w.bf16_ref != nullptr ||
+        gate_w.is_nvfp4() || up_w.is_nvfp4() || down_w.is_nvfp4() ||
+        gate_w.data == nullptr || gate_w.scales == nullptr ||
+        up_w.data == nullptr || up_w.scales == nullptr ||
+        down_w.data == nullptr || down_w.scales == nullptr ||
+        expert_gate_bf16 == nullptr || x_dev == nullptr ||
+        inter_f16_dev == nullptr || out_dev == nullptr || gate_scalar_dev == nullptr) {
+        err = "shared_expert_fused_mxfp8_bw120_batch requires packed MXFP8 weights and valid pointers";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const bool use_pdl = pdl_v2_enabled();
+    auto run_b = [&](auto b_tag) -> bool {
+        constexpr int B = decltype(b_tag)::value;
+        if (use_pdl) {
+            if (!::extensa::pdl_launch("shared_gate_up_swiglu_bw120", err,
+                                       shared_gate_up_swiglu_bw120_kernel<B, true>,
+                                       dim3(513u), dim3(64u), 0, cs,
+                                       gate_w.data, gate_w.scales, up_w.data, up_w.scales,
+                                       expert_gate_bf16, x_dev, inter_f16_dev, gate_scalar_dev)) {
+                return false;
+            }
+            if (apply_shared_scale) {
+                return ::extensa::pdl_launch("shared_down_scale_bw120", err,
+                                             shared_down_scale_bw120_kernel<B, true, true>,
+                                             dim3(512u), dim3(64u), 0, cs,
+                                             down_w.data, down_w.scales,
+                                             static_cast<const uint16_t*>(inter_f16_dev),
+                                             static_cast<const float*>(gate_scalar_dev), out_dev);
+            }
+            return ::extensa::pdl_launch("shared_down_bw120", err,
+                                         shared_down_scale_bw120_kernel<B, false, true>,
+                                         dim3(512u), dim3(64u), 0, cs,
+                                         down_w.data, down_w.scales,
+                                         static_cast<const uint16_t*>(inter_f16_dev),
+                                         static_cast<const float*>(nullptr), out_dev);
+        }
+        shared_gate_up_swiglu_bw120_kernel<B, false><<<dim3(513u), dim3(64u), 0, cs>>>(
+            gate_w.data, gate_w.scales, up_w.data, up_w.scales,
+            expert_gate_bf16, x_dev, inter_f16_dev, gate_scalar_dev);
+        if (apply_shared_scale) {
+            shared_down_scale_bw120_kernel<B, true, false><<<dim3(512u), dim3(64u), 0, cs>>>(
+                down_w.data, down_w.scales,
+                static_cast<const uint16_t*>(inter_f16_dev),
+                static_cast<const float*>(gate_scalar_dev), out_dev);
+        } else {
+            shared_down_scale_bw120_kernel<B, false, false><<<dim3(512u), dim3(64u), 0, cs>>>(
+                down_w.data, down_w.scales,
+                static_cast<const uint16_t*>(inter_f16_dev),
+                static_cast<const float*>(nullptr), out_dev);
+        }
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("shared_expert_fused_mxfp8_bw120 launch: ") + cudaGetErrorString(e);
+            return false;
+        }
+        return true;
+    };
+    switch (batch) {
+        case 1u: return run_b(std::integral_constant<int, 1>{});
+        case 2u: return run_b(std::integral_constant<int, 2>{});
+        case 3u: return run_b(std::integral_constant<int, 3>{});
+        case 4u: return run_b(std::integral_constant<int, 4>{});
+        case 5u: return run_b(std::integral_constant<int, 5>{});
+        case 6u: return run_b(std::integral_constant<int, 6>{});
+        case 7u: return run_b(std::integral_constant<int, 7>{});
+        default: return run_b(std::integral_constant<int, 8>{});
+    }
+}
+
 bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                                 const Fp8Matrix& up,
                                 const float* xn_dev,
@@ -3873,6 +4962,24 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     const bool large_bw = large_blackwell_decode();
     const bool packed_q6_fp8 = !down.is_nvfp4() && !up.is_nvfp4() && !up.is_q6_256();
     const bool has_inject = (block_inject_bf16 != nullptr && inject_out_dev != nullptr);
+    if (large_bw && packed_q6_fp8 && bw120_hc_shared_enabled() && bw120_cluster4_supported()) {
+        if (use_pdl_v2) {
+            return has_inject
+                ? dispatch_hc_cluster4_q6_up_bw120<false, true, true>(
+                      down, up, xn_dev, nullptr, 0.0f, nullptr, partial_dev, mixed_dev, batch,
+                      block_inject_bf16, inject_out_dev, mixed_f16_dev, cs, err)
+                : dispatch_hc_cluster4_q6_up_bw120<false, false, true>(
+                      down, up, xn_dev, nullptr, 0.0f, nullptr, partial_dev, mixed_dev, batch,
+                      nullptr, nullptr, mixed_f16_dev, cs, err);
+        }
+        return has_inject
+            ? dispatch_hc_cluster4_q6_up_bw120<false, true, false>(
+                  down, up, xn_dev, nullptr, 0.0f, nullptr, partial_dev, mixed_dev, batch,
+                  block_inject_bf16, inject_out_dev, mixed_f16_dev, cs, err)
+            : dispatch_hc_cluster4_q6_up_bw120<false, false, false>(
+                  down, up, xn_dev, nullptr, 0.0f, nullptr, partial_dev, mixed_dev, batch,
+                  nullptr, nullptr, mixed_f16_dev, cs, err);
+    }
     if (small_bw_hc_opt_active(use_pdl_v2, large_bw, packed_q6_fp8)) {
         const uint32_t n_inj_ctas = has_inject ? (4u * batch) : 0u;
         const uint32_t grid_down = 128u + n_inj_ctas;

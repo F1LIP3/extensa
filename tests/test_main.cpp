@@ -13,6 +13,7 @@
 #endif
 #include "test_fp16_scalar.hpp"
 #include "test_w100_t1d_hc_shared.hpp"
+#include "test_hc_shared_5090.hpp"
 #include "test_w100_q6_b1_cpu.hpp"
 #include "test_w100_wave2a_b8_verify.hpp"
 #include "test_w100_wave2d_small_bw.hpp"
@@ -1808,6 +1809,8 @@ int main(int argc, char** argv) {
             }
         };
         run_if("agent_setup", [] { test_agent_setup(); });
+        run_if("hc_shared_5090_cpu", [] { extensa::tests::test_hc_shared_5090_cpu(); });
+        run_if("hc_shared_5090_gpu", [] { extensa::tests::test_hc_shared_5090_gpu(); });
         run_if("anthropic_protocol", [] { test_anthropic_protocol(); });
         run_if("pin_unwind_reserve_cpu", [] { test_pin_unwind_reserve_cpu(); });
 #ifndef _WIN32
@@ -1901,6 +1904,7 @@ int main(int argc, char** argv) {
     test_track_a_security_and_protocols();
     EXTENSA_ASSERT(extensa::tests::test_fp16_scalar_rounding());
     extensa::tests::test_w100_t1d_hc_shared_5090_cpu();
+    extensa::tests::test_hc_shared_5090_cpu();
     extensa::tests::test_w100_q6_b1_and_l2_hints_cpu();
     extensa::tests::test_w100_wave2a_b8_verify_cpu();
     extensa::tests::test_pillar1_l2_and_bitmask_cpu();
@@ -1941,6 +1945,7 @@ int main(int argc, char** argv) {
     extensa::tests::test_w100_wave2d_router_pdl_gpu();
     extensa::tests::test_w100_wave2d_hc_opt_gpu();
     extensa::tests::test_w100_wave2d_shared_mxfp8_gpu();
+    extensa::tests::test_hc_shared_5090_gpu();
     test_w5_q6_fusion_parity();
     test_w5_gdn_qsa_parity();
     test_w5_spec_fold_parity();

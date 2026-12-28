@@ -37,6 +37,43 @@
 #endif
 #include <thread>
 
+namespace extensa::ops {
+bool bw120_hc_shared_enabled();
+bool bw120_hc_cluster4_ready();
+bool hc_norm_read_bw120_q6_fp8_batch(const Q6Matrix& down,
+                                     const Fp8Matrix& up,
+                                     const float* R_dev,
+                                     const float* hc_norm_dev,
+                                     float eps,
+                                     float* xn_out_dev,
+                                     float* partial_dev,
+                                     float* mixed_dev,
+                                     uint32_t batch,
+                                     void* stream,
+                                     std::string& err,
+                                     const uint16_t* block_inject_bf16 = nullptr,
+                                     float* inject_out_dev = nullptr,
+                                     uint16_t* mixed_f16_dev = nullptr);
+bool router_gemv_bf16_bw120_batch(const uint16_t* router_gate_bf16_dev,
+                                  const float* x_dev,
+                                  float* logits_out_dev,
+                                  uint32_t batch,
+                                  void* stream,
+                                  std::string& err);
+bool shared_expert_fused_mxfp8_bw120_batch(const MxFp8Matrix& gate_w,
+                                           const MxFp8Matrix& up_w,
+                                           const MxFp8Matrix& down_w,
+                                           const uint16_t* expert_gate_bf16,
+                                           const float* x_dev,
+                                           uint16_t* inter_f16_dev,
+                                           float* out_dev,
+                                           float* gate_scalar_dev,
+                                           uint32_t batch,
+                                           bool apply_shared_scale,
+                                           void* stream,
+                                           std::string& err);
+}  // namespace extensa::ops
+
 namespace extensa::models::qwen4_moe {
 
 namespace {
@@ -298,11 +335,38 @@ struct ScopedB1GreedyArgmaxRequest {
     ScopedB1GreedyArgmaxRequest& operator=(const ScopedB1GreedyArgmaxRequest&) = delete;
 };
 
+inline bool bw120_hc_packed_ok(const HyperConnWeights& hc) {
+    return hc.down.bf16_ref == nullptr && hc.up.bf16_ref == nullptr &&
+           !hc.down.is_nvfp4() && !hc.up.is_nvfp4() && !hc.up.is_q6_256() &&
+           hc.down.blocks != nullptr && hc.down.row_scales != nullptr &&
+           hc.up.data != nullptr && hc.up.row_scales != nullptr;
+}
+
+inline bool bw120_shared_mxfp8_ok(const LayerWeights& lw) {
+    return lw.shared_gate.bf16_ref == nullptr && lw.shared_up.bf16_ref == nullptr &&
+           lw.shared_down.bf16_ref == nullptr &&
+           !lw.shared_gate.is_nvfp4() && !lw.shared_up.is_nvfp4() && !lw.shared_down.is_nvfp4() &&
+           lw.shared_gate.rows == 512u && lw.shared_gate.cols == 2048u &&
+           lw.shared_up.rows == 512u && lw.shared_up.cols == 2048u &&
+           lw.shared_down.rows == 2048u && lw.shared_down.cols == 512u &&
+           lw.shared_expert_gate != nullptr;
+}
+
 }  // namespace
 
 bool Qwen4Engine::run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready) {
     using S = Qwen4A3BShape;
     const float eps = w_->config.rms_norm_eps;
+    if (ops::bw120_hc_cluster4_ready() && bw120_hc_packed_ok(hc) && !blas_.is_sm61()) {
+        if (!xn_ready) {
+            return ops::hc_norm_read_bw120_q6_fp8_batch(
+                hc.down, hc.up, d_R_, hc.hc_norm, eps, d_xn_, d_hc_gate_, d_mixed_, 1u, stream_, err,
+                has_inject ? hc.block_inject : nullptr, has_inject ? d_hc_inject_ : nullptr, nullptr);
+        }
+        return ops::hc_read_fused_q6_fp8_batch(
+            hc.down, hc.up, d_xn_, d_hc_gate_, d_mixed_, 1u, stream_, err,
+            has_inject ? hc.block_inject : nullptr, has_inject ? d_hc_inject_ : nullptr, nullptr);
+    }
     if (!xn_ready) {
         if (!kernels::rmsnorm_per_stream(d_R_, hc.hc_norm, d_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err)) return false;
     }
@@ -383,6 +447,9 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
         } else {
             if (lw.router_gate_q6.blocks != nullptr) {
                 if (!ops::gemv_q6(lw.router_gate_q6, d_mixed_, d_router_logits_, stream_, err)) return false;
+            } else if (ops::bw120_hc_shared_enabled() && !blas_.is_sm61()) {
+                if (!ops::router_gemv_bf16_bw120_batch(lw.router_gate, d_mixed_, d_router_logits_, 1u, stream_, err))
+                    return false;
             } else {
                 if (!ops::gemv_bf16(lw.router_gate, d_mixed_, d_router_logits_, S::kNumExperts, S::kHiddenSize, stream_, err))
                     return false;
@@ -396,12 +463,21 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
                 return false;
             }
         }
-        if (!ops::gemv_mxfp8(lw.shared_gate, d_mixed_, d_shared_gate_, stream_, err)) return false;
-        if (!ops::gemv_mxfp8(lw.shared_up, d_mixed_, d_shared_up_, stream_, err)) return false;
-        if (!kernels::swiglu(d_shared_gate_, d_shared_up_, d_shared_inter_, S::kSharedInter, stream_, err)) return false;
-        if (!ops::gemv_mxfp8(lw.shared_down, d_shared_inter_, d_shared_out_, stream_, err)) return false;
-        if (!ops::gemv_bf16(lw.shared_expert_gate, d_mixed_, d_shared_gate_scalar_, 1, S::kHiddenSize, stream_, err))
-            return false;
+        if (ops::bw120_hc_shared_enabled() && !blas_.is_sm61() && bw120_shared_mxfp8_ok(lw)) {
+            if (!ops::shared_expert_fused_mxfp8_bw120_batch(
+                    lw.shared_gate, lw.shared_up, lw.shared_down, lw.shared_expert_gate,
+                    d_mixed_, reinterpret_cast<uint16_t*>(d_shared_inter_),
+                    d_shared_out_, d_shared_gate_scalar_, 1u, /*apply_shared_scale=*/false, stream_, err)) {
+                return false;
+            }
+        } else {
+            if (!ops::gemv_mxfp8(lw.shared_gate, d_mixed_, d_shared_gate_, stream_, err)) return false;
+            if (!ops::gemv_mxfp8(lw.shared_up, d_mixed_, d_shared_up_, stream_, err)) return false;
+            if (!kernels::swiglu(d_shared_gate_, d_shared_up_, d_shared_inter_, S::kSharedInter, stream_, err)) return false;
+            if (!ops::gemv_mxfp8(lw.shared_down, d_shared_inter_, d_shared_out_, stream_, err)) return false;
+            if (!ops::gemv_bf16(lw.shared_expert_gate, d_mixed_, d_shared_gate_scalar_, 1, S::kHiddenSize, stream_, err))
+                return false;
+        }
         prof_end(stats_.prof_router_shared_ms);
 
         prof_start();
@@ -1031,12 +1107,17 @@ bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t
                                             uint16_t* mixed_f16_out, bool inject_ready) {
     using S = Qwen4A3BShape;
     const float eps = w_->config.rms_norm_eps;
+    const bool do_inject = has_inject && !inject_ready;
+    if (!xn_ready && batch <= 8u && ops::bw120_hc_cluster4_ready() && bw120_hc_packed_ok(hc) && !blas_.is_sm61()) {
+        return ops::hc_norm_read_bw120_q6_fp8_batch(
+            hc.down, hc.up, d_b_R_, hc.hc_norm, eps, d_b_xn_, d_b_hc_gate_, d_b_mixed_, batch, stream_, err,
+            do_inject ? hc.block_inject : nullptr, do_inject ? d_b_hc_inject_ : nullptr, mixed_f16_out);
+    }
     if (!xn_ready) {
         if (!kernels::rmsnorm_per_stream(d_b_R_, hc.hc_norm, d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err, batch)) {
             return false;
         }
     }
-    const bool do_inject = has_inject && !inject_ready;
     if (hc.down.bf16_ref != nullptr || hc.up.bf16_ref != nullptr) {
         if (!ops::gemv_q6_batch(hc.down, d_b_xn_, d_b_hc_lo_, batch, stream_, err)) return false;
         if (!kernels::gr_down_silu(d_b_hc_lo_, batch * S::kHcLowRank, S::kHcCount, stream_, err)) return false;
@@ -1143,6 +1224,9 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         } else {
             if (lw.router_gate_q6.blocks != nullptr) {
                 if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, err, router_x_f16)) return false;
+            } else if (ops::bw120_hc_shared_enabled() && !blas_.is_sm61() && batch <= 8u) {
+                if (!ops::router_gemv_bf16_bw120_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, stream_, err))
+                    return false;
             } else {
                 if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, stream_, err))
                     return false;
@@ -1168,16 +1252,33 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 }
             }
         }
-        for (uint32_t off = 0u; off < batch; off += 16u) {
-            const uint32_t b = std::min<uint32_t>(16u, batch - off);
-            if (!ops::shared_expert_fused_mxfp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
-                                                      lw.shared_expert_gate,
-                                                      d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                                      d_x_bf16_scratch_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                                      reinterpret_cast<uint16_t*>(d_b_tmp512_),
-                                                      d_b_tmp2048_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                                      d_b_small_b_ + off, b, stream_, err,
-                                                      /*x_f16_ready=*/mlp_x_f16_ready && !blas_.is_sm61())) {
+        const bool use_bw120_sh = ops::bw120_hc_shared_enabled() && !blas_.is_sm61() && bw120_shared_mxfp8_ok(lw);
+        for (uint32_t off = 0u; off < batch; off += (use_bw120_sh ? 8u : 16u)) {
+            const uint32_t b = std::min<uint32_t>(use_bw120_sh ? 8u : 16u, batch - off);
+            if (use_bw120_sh) {
+                if (!ops::shared_expert_fused_mxfp8_bw120_batch(
+                        lw.shared_gate, lw.shared_up, lw.shared_down, lw.shared_expert_gate,
+                        d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
+                        reinterpret_cast<uint16_t*>(d_b_tmp512_),
+                        d_b_tmp2048_ + static_cast<size_t>(off) * S::kHiddenSize,
+                        d_b_small_b_ + off, b, /*apply_shared_scale=*/false, stream_, err)) {
+                    return false;
+                }
+                if (!mlp_x_f16_ready) {
+                    if (!ops::convert_f32_to_f16(d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                 d_x_bf16_scratch_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                 b * S::kHiddenSize, stream_, err)) {
+                        return false;
+                    }
+                }
+            } else if (!ops::shared_expert_fused_mxfp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
+                                                             lw.shared_expert_gate,
+                                                             d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                             d_x_bf16_scratch_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                             reinterpret_cast<uint16_t*>(d_b_tmp512_),
+                                                             d_b_tmp2048_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                             d_b_small_b_ + off, b, stream_, err,
+                                                             /*x_f16_ready=*/mlp_x_f16_ready && !blas_.is_sm61())) {
                 return false;
             }
         }
@@ -2872,12 +2973,19 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (!cuda_event_record(ev_moe_fork_, stream_, rerr)) return false;
             if (!cuda_stream_wait_event(moe_aux_stream_, ev_moe_fork_, rerr)) return false;
             aux_join->forked = true;
-            if (!ops::shared_expert_fused_mxfp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
-                                                      lw.shared_expert_gate,
-                                                      d_b_mixed_, d_x_bf16_scratch_,
-                                                      reinterpret_cast<uint16_t*>(d_b_tmp512_),
-                                                      d_b_tmp2048_, d_b_small_b_, batch, moe_aux_stream_, rerr,
-                                                      /*x_f16_ready=*/true)) {
+            if (ops::bw120_hc_shared_enabled() && !use_sm61_q8_g && batch <= 8u && bw120_shared_mxfp8_ok(lw)) {
+                if (!ops::shared_expert_fused_mxfp8_bw120_batch(
+                        lw.shared_gate, lw.shared_up, lw.shared_down, lw.shared_expert_gate,
+                        d_b_mixed_, reinterpret_cast<uint16_t*>(d_b_tmp512_),
+                        d_b_tmp2048_, d_b_small_b_, batch, /*apply_shared_scale=*/false, moe_aux_stream_, rerr)) {
+                    return false;
+                }
+            } else if (!ops::shared_expert_fused_mxfp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
+                                                             lw.shared_expert_gate,
+                                                             d_b_mixed_, d_x_bf16_scratch_,
+                                                             reinterpret_cast<uint16_t*>(d_b_tmp512_),
+                                                             d_b_tmp2048_, d_b_small_b_, batch, moe_aux_stream_, rerr,
+                                                             /*x_f16_ready=*/true)) {
                 return false;
             }
             if (!cuda_event_record(ev_moe_join_, moe_aux_stream_, rerr)) return false;
@@ -2917,6 +3025,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         } else {
             if (lw.router_gate_q6.blocks != nullptr) {
                 if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, rerr, mlp_mixed_f16)) return false;
+            } else if (all_vram_g && ops::bw120_hc_shared_enabled() && !use_sm61_q8_g && batch <= 8u) {
+                if (!ops::router_gemv_bf16_bw120_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, stream_, rerr))
+                    return false;
             } else {
                 if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, stream_, rerr))
                     return false;
@@ -2961,6 +3072,18 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (!cuda_event_record_external(ev_router_, stream_, rerr)) return false;
         }
         if (fork_shared) return true;  // shared expert already queued on moe_aux_stream_ (joined by the caller)
+        if (all_vram_g && ops::bw120_hc_shared_enabled() && !use_sm61_q8_g && batch <= 8u && bw120_shared_mxfp8_ok(lw)) {
+            if (!ops::shared_expert_fused_mxfp8_bw120_batch(
+                    lw.shared_gate, lw.shared_up, lw.shared_down, lw.shared_expert_gate,
+                    d_b_mixed_, reinterpret_cast<uint16_t*>(d_b_tmp512_),
+                    d_b_tmp2048_, d_b_small_b_, batch, /*apply_shared_scale=*/false, stream_, rerr)) {
+                return false;
+            }
+            if (mlp_mixed_f16 == nullptr) {
+                return ops::convert_f32_to_f16(d_b_mixed_, d_x_bf16_scratch_, batch * S::kHiddenSize, stream_, rerr);
+            }
+            return true;
+        }
         return ops::shared_expert_fused_mxfp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
                                                     lw.shared_expert_gate,
                                                     d_b_mixed_, d_x_bf16_scratch_,
@@ -3100,15 +3223,25 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         EXTENSA_ASSERT(mode == 1u || mode == 2u);
         const auto& hc = w_->final_hc_mixer;
         const float* last_xn = d_xn_;
+        bool final_hc_done = false;
         if (final_xn_ready) {
             // final_hc_mixer.hc_norm was fused into layer 39's combine (d_b_xn_, per-row 8192-float stride).
             last_xn = d_b_xn_ + static_cast<size_t>(batch - 1u) * S::kHcStreamDim;
+        } else if (ops::bw120_hc_cluster4_ready() && bw120_hc_packed_ok(hc) && !blas_.is_sm61()) {
+            const float* last_R = d_b_R_ + static_cast<size_t>(batch - 1u) * S::kHcStreamDim;
+            if (!ops::hc_norm_read_bw120_q6_fp8_batch(hc.down, hc.up, last_R, hc.hc_norm, eps,
+                                                      d_xn_, d_hc_gate_, d_mixed_, 1u, stream_, rerr)) {
+                return false;
+            }
+            final_hc_done = true;
         } else {
             const float* last_R = d_b_R_ + static_cast<size_t>(batch - 1u) * S::kHcStreamDim;
             if (!kernels::rmsnorm_per_stream(last_R, hc.hc_norm, d_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, rerr))
                 return false;
         }
-        if (hc.down.bf16_ref == nullptr && hc.up.bf16_ref == nullptr && !blas_.is_sm61()) {
+        if (final_hc_done) {
+            // Already produced d_mixed_ via fused 4-CTA DSM cluster RMSNorm+hc.down + 1024-CTA hc.up+mix.
+        } else if (hc.down.bf16_ref == nullptr && hc.up.bf16_ref == nullptr && !blas_.is_sm61()) {
             // d_hc_gate_ (8192 floats) holds the <= 4 KB batch-1 Split-K partial; mixed row -> d_mixed_.
             if (!ops::hc_read_fused_q6_fp8_batch(hc.down, hc.up, last_xn, d_hc_gate_, d_mixed_, 1u, stream_, rerr))
                 return false;

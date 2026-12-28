@@ -1,0 +1,632 @@
+#pragma once
+
+#include "extensa/core/assert.hpp"
+#include "extensa/core/memory.hpp"
+#include "extensa/ops/gemv.hpp"
+#include "test_common.hpp"
+#include "test_w100_t1d_hc_shared.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <numeric>
+#include <string>
+#include <vector>
+
+namespace extensa::ops {
+bool bw120_hc_shared_enabled();
+void bw120_hc_shared_set_override(int mode);
+int bw120_hc_shared_get_override();
+bool bw120_hc_cluster4_ready();
+bool hc_norm_read_bw120_q6_fp8_batch(const Q6Matrix& down,
+                                     const Fp8Matrix& up,
+                                     const float* R_dev,
+                                     const float* hc_norm_dev,
+                                     float eps,
+                                     float* xn_out_dev,
+                                     float* partial_dev,
+                                     float* mixed_dev,
+                                     uint32_t batch,
+                                     void* stream,
+                                     std::string& err,
+                                     const uint16_t* block_inject_bf16 = nullptr,
+                                     float* inject_out_dev = nullptr,
+                                     uint16_t* mixed_f16_dev = nullptr);
+bool router_gemv_bf16_bw120_batch(const uint16_t* router_gate_bf16_dev,
+                                  const float* x_dev,
+                                  float* logits_out_dev,
+                                  uint32_t batch,
+                                  void* stream,
+                                  std::string& err);
+bool shared_expert_fused_mxfp8_bw120_batch(const MxFp8Matrix& gate_w,
+                                           const MxFp8Matrix& up_w,
+                                           const MxFp8Matrix& down_w,
+                                           const uint16_t* expert_gate_bf16,
+                                           const float* x_dev,
+                                           uint16_t* inter_f16_dev,
+                                           float* out_dev,
+                                           float* gate_scalar_dev,
+                                           uint32_t batch,
+                                           bool apply_shared_scale,
+                                           void* stream,
+                                           std::string& err);
+}  // namespace extensa::ops
+
+namespace extensa::tests {
+
+namespace hc_shared_5090_detail {
+
+struct ScopedBw120Overrides {
+    int prev_lb;
+    int prev_bw120;
+    ScopedBw120Overrides()
+        : prev_lb(ops::get_large_blackwell_override_for_test()),
+          prev_bw120(ops::bw120_hc_shared_get_override()) {}
+    ~ScopedBw120Overrides() {
+        ops::set_large_blackwell_override_for_test(prev_lb);
+        ops::bw120_hc_shared_set_override(prev_bw120);
+    }
+};
+
+inline float sigmoid_cpu(float x) {
+    return 1.0f / (1.0f + std::exp(-x));
+}
+
+inline float silu_cpu(float x) {
+    return x * sigmoid_cpu(x);
+}
+
+inline uint8_t rand_e4m3_byte(uint32_t& rng) {
+    // Keep exponent in [3..10] so weights are well-conditioned and non-NaN.
+    const uint32_t r = w100_t1d_detail::xorshift32(rng);
+    const uint8_t sign = static_cast<uint8_t>((r & 1u) << 7);
+    const uint8_t exp = static_cast<uint8_t>(3u + ((r >> 1) % 8u));
+    const uint8_t mant = static_cast<uint8_t>((r >> 5) & 7u);
+    return static_cast<uint8_t>(sign | (exp << 3) | mant);
+}
+
+inline float rand_sym_f32(uint32_t& rng, float scale = 0.5f) {
+    const uint32_t r = w100_t1d_detail::xorshift32(rng);
+    const float u = static_cast<float>(r & 0xFFFFu) * (1.0f / 32768.0f) - 1.0f;
+    return u * scale;
+}
+
+inline std::vector<int> top8_indices_cpu(const float* logits, uint32_t n) {
+    std::vector<int> idx(n);
+    std::iota(idx.begin(), idx.end(), 0);
+    std::partial_sort(idx.begin(), idx.begin() + 8, idx.end(), [&](int a, int b) {
+        if (logits[a] != logits[b]) return logits[a] > logits[b];
+        return a < b;
+    });
+    idx.resize(8);
+    return idx;
+}
+
+}  // namespace hc_shared_5090_detail
+
+inline void test_hc_shared_5090_cpu() {
+    using namespace hc_shared_5090_detail;
+    std::printf("[TEST] test_hc_shared_5090_cpu...\n");
+
+    // 1. Gating invariants: never activates on small/hybrid GPUs (e.g. 8 GB RTX 5060),
+    //    and cleanly honors opt-out override on large Blackwell.
+    {
+        ScopedBw120Overrides guard;
+        ops::set_large_blackwell_override_for_test(0);
+        ops::bw120_hc_shared_set_override(-1);
+        EXTENSA_ASSERT(!ops::bw120_hc_shared_enabled());
+        ops::bw120_hc_shared_set_override(1);
+        EXTENSA_ASSERT(!ops::bw120_hc_shared_enabled());  // strict < 128 SM guard
+
+        ops::set_large_blackwell_override_for_test(1);
+        ops::bw120_hc_shared_set_override(0);
+        EXTENSA_ASSERT(!ops::bw120_hc_shared_enabled());
+        ops::bw120_hc_shared_set_override(1);
+        EXTENSA_ASSERT(ops::bw120_hc_shared_enabled());
+    }
+
+    // 2. Verify warp_sum2 and warp_sum4 butterfly reductions algebraically across 32 lanes.
+    {
+        uint32_t rng = 0x5090B1B2u;
+        float v[4][32];
+        float ref[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int r = 0; r < 4; ++r) {
+            for (int l = 0; l < 32; ++l) {
+                v[r][l] = rand_sym_f32(rng, 2.0f);
+                ref[r] += v[r][l];
+            }
+        }
+        // Emulate warp_sum2_bw120
+        float s2[32];
+        for (int l = 0; l < 32; ++l) {
+            const float cur = (l & 16) ? v[1][l] : v[0][l];
+            const float peer = ((l ^ 16) & 16) ? v[0][l ^ 16] : v[1][l ^ 16];
+            s2[l] = cur + peer;
+        }
+        for (int off : {8, 4, 2, 1}) {
+            float nxt[32];
+            for (int l = 0; l < 32; ++l) nxt[l] = s2[l] + s2[l ^ off];
+            std::memcpy(s2, nxt, sizeof(s2));
+        }
+        EXTENSA_ASSERT(std::fabs(s2[0] - ref[0]) < 1e-4f);
+        EXTENSA_ASSERT(std::fabs(s2[16] - ref[1]) < 1e-4f);
+
+        // Emulate warp_sum4_bw120
+        float p0[32], p1[32], s4[32];
+        for (int l = 0; l < 32; ++l) {
+            const float a = (l & 16) ? v[2][l] : v[0][l];
+            const float b = (l & 16) ? v[3][l] : v[1][l];
+            const float ap = ((l ^ 16) & 16) ? v[0][l ^ 16] : v[2][l ^ 16];
+            const float bp = ((l ^ 16) & 16) ? v[1][l ^ 16] : v[3][l ^ 16];
+            p0[l] = a + ap;
+            p1[l] = b + bp;
+        }
+        for (int l = 0; l < 32; ++l) {
+            const float cur = (l & 8) ? p1[l] : p0[l];
+            const float peer = ((l ^ 8) & 8) ? p0[l ^ 8] : p1[l ^ 8];
+            s4[l] = cur + peer;
+        }
+        for (int off : {4, 2, 1}) {
+            float nxt[32];
+            for (int l = 0; l < 32; ++l) nxt[l] = s4[l] + s4[l ^ off];
+            std::memcpy(s4, nxt, sizeof(s4));
+        }
+        EXTENSA_ASSERT(std::fabs(s4[0] - ref[0]) < 1e-4f);
+        EXTENSA_ASSERT(std::fabs(s4[8] - ref[1]) < 1e-4f);
+        EXTENSA_ASSERT(std::fabs(s4[16] - ref[2]) < 1e-4f);
+        EXTENSA_ASSERT(std::fabs(s4[24] - ref[3]) < 1e-4f);
+    }
+
+    std::printf("  PASS test_hc_shared_5090_cpu\n");
+}
+
+inline void test_hc_shared_5090_gpu() {
+    using namespace hc_shared_5090_detail;
+    using namespace w100_t1d_detail;
+    std::printf("[TEST] test_hc_shared_5090_gpu...\n");
+
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        std::printf("  SKIP test_hc_shared_5090_gpu (no CUDA device)\n");
+        return;
+    }
+    int major = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    if (major < 8) {
+        std::printf("  SKIP test_hc_shared_5090_gpu (requires sm_80+; found sm_%d)\n", major);
+        return;
+    }
+
+    ScopedBw120Overrides guard;
+    ops::set_large_blackwell_override_for_test(1);
+    ops::bw120_hc_shared_set_override(1);
+
+    constexpr uint32_t kMaxB = 8u;
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kHc = 4u;
+    constexpr uint32_t kStreamDim = kHidden * kHc;  // 8192
+    constexpr uint32_t kHcLo = 256u;
+    constexpr uint32_t kNblk = 8u;
+    constexpr uint32_t kInter = 512u;
+    constexpr uint32_t kExperts = 256u;
+    constexpr float kEps = 1e-6f;
+
+    uint32_t rng = 0xCAFE5090u;
+    std::string err;
+
+    // -------------------------------------------------------------------------
+    // Part 1 (B1): 4-CTA DSM cluster RMSNorm+hc.down + 1024-CTA hc.up+mix
+    // -------------------------------------------------------------------------
+    if (ops::bw120_hc_cluster4_ready()) {
+        std::vector<Q6Block1024Cpu> h_down_blks(kHcLo * kNblk);
+        std::vector<float> h_down_w_ref(kHcLo * kStreamDim);
+        std::vector<float> h_down_sc(kHcLo);
+        for (uint32_t r = 0; r < kHcLo; ++r) {
+            h_down_sc[r] = 0.015f + 0.01f * static_cast<float>(r & 7u);
+            for (uint32_t b = 0; b < kNblk; ++b) {
+                int8_t qv[1024];
+                uint8_t gs[32];
+                for (uint32_t g = 0; g < 32u; ++g) {
+                    gs[g] = static_cast<uint8_t>(0x38u + ((xorshift32(rng) & 7u)));  // UE4M3 around 1.0..2.0
+                    const float gsf = e4m3_to_f32_cpu(gs[g]);
+                    for (uint32_t i = 0; i < 32u; ++i) {
+                        const int8_t q = static_cast<int8_t>(static_cast<int>(xorshift32(rng) % 63u) - 31);
+                        qv[g * 32u + i] = q;
+                        h_down_w_ref[static_cast<size_t>(r) * kStreamDim + b * 1024u + g * 32u + i] =
+                            static_cast<float>(q) * gsf * h_down_sc[r];
+                    }
+                }
+                pack_q6_block_cpu(qv, gs, h_down_blks[r * kNblk + b]);
+            }
+        }
+
+        std::vector<uint8_t> h_up_data(kStreamDim * kHcLo);
+        std::vector<float> h_up_sc(kStreamDim);
+        for (uint32_t r = 0; r < kStreamDim; ++r) {
+            h_up_sc[r] = 0.02f + 0.005f * static_cast<float>(r & 3u);
+            for (uint32_t k = 0; k < kHcLo; ++k) {
+                h_up_data[static_cast<size_t>(r) * kHcLo + k] = rand_e4m3_byte(rng);
+            }
+        }
+
+        std::vector<float> h_hc_norm(kStreamDim);
+        for (auto& v : h_hc_norm) v = 0.7f + 0.6f * std::fabs(rand_sym_f32(rng, 1.0f));
+
+        std::vector<uint16_t> h_inj_bf16(kHc * kStreamDim);
+        for (auto& v : h_inj_bf16) v = f32_to_bf16_cpu(rand_sym_f32(rng, 0.05f));
+
+        std::vector<float> h_R(kMaxB * kStreamDim);
+        for (auto& v : h_R) v = rand_sym_f32(rng, 1.0f);
+
+        // Allocate device buffers
+        uint8_t* d_down_blks = nullptr;
+        float* d_down_sc = nullptr;
+        uint8_t* d_up_data = nullptr;
+        float* d_up_sc = nullptr;
+        float* d_hc_norm = nullptr;
+        uint16_t* d_inj_bf16 = nullptr;
+        float* d_R = nullptr;
+        float* d_xn = nullptr;
+        float* d_partial = nullptr;
+        float* d_mixed = nullptr;
+        uint16_t* d_mixed_f16 = nullptr;
+        float* d_inj_out = nullptr;
+
+        EXTENSA_ASSERT(cudaMalloc(&d_down_blks, h_down_blks.size() * sizeof(Q6Block1024Cpu)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_down_sc, h_down_sc.size() * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_up_data, h_up_data.size()) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_up_sc, h_up_sc.size() * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_hc_norm, h_hc_norm.size() * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_inj_bf16, h_inj_bf16.size() * sizeof(uint16_t)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_R, h_R.size() * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_xn, kMaxB * kStreamDim * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_partial, kMaxB * kStreamDim * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_mixed, kMaxB * kHidden * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_mixed_f16, kMaxB * kHidden * sizeof(uint16_t)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_inj_out, kMaxB * kHc * sizeof(float)) == cudaSuccess);
+
+        EXTENSA_ASSERT(cudaMemcpy(d_down_blks, h_down_blks.data(), h_down_blks.size() * sizeof(Q6Block1024Cpu), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_down_sc, h_down_sc.data(), h_down_sc.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_up_data, h_up_data.data(), h_up_data.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_up_sc, h_up_sc.data(), h_up_sc.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_hc_norm, h_hc_norm.data(), h_hc_norm.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_inj_bf16, h_inj_bf16.data(), h_inj_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_R, h_R.data(), h_R.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        ops::Q6Matrix down_m{};
+        down_m.blocks = d_down_blks;
+        down_m.row_scales = d_down_sc;
+        down_m.rows = kHcLo;
+        down_m.cols = kStreamDim;
+
+        ops::Fp8Matrix up_m{};
+        up_m.data = d_up_data;
+        up_m.row_scales = d_up_sc;
+        up_m.rows = kStreamDim;
+        up_m.cols = kHcLo;
+
+        // Compute exact CPU FP32 reference for all B=8 tokens
+        std::vector<float> ref_xn(kMaxB * kStreamDim);
+        std::vector<float> ref_mixed(kMaxB * kHidden);
+        std::vector<float> ref_inj(kMaxB * kHc);
+        for (uint32_t t = 0; t < kMaxB; ++t) {
+            for (uint32_t s = 0; s < kHc; ++s) {
+                double ss = 0.0;
+                const size_t base = (static_cast<size_t>(t) * kHc + s) * kHidden;
+                for (uint32_t d = 0; d < kHidden; ++d) {
+                    const double v = h_R[base + d];
+                    ss += v * v;
+                }
+                const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(kHidden)) + kEps);
+                for (uint32_t d = 0; d < kHidden; ++d) {
+                    ref_xn[base + d] = h_R[base + d] * inv * h_hc_norm[static_cast<size_t>(s) * kHidden + d];
+                }
+            }
+            float lo[kHcLo];
+            for (uint32_t r = 0; r < kHcLo; ++r) {
+                double acc = 0.0;
+                for (uint32_t k = 0; k < kStreamDim; ++k) {
+                    acc += static_cast<double>(h_down_w_ref[static_cast<size_t>(r) * kStreamDim + k]) *
+                           static_cast<double>(ref_xn[static_cast<size_t>(t) * kStreamDim + k]);
+                }
+                lo[r] = silu_cpu(static_cast<float>(acc) * 0.25f);
+            }
+            for (uint32_t d = 0; d < kHidden; ++d) {
+                float mix_acc = 0.0f;
+                for (uint32_t s = 0; s < kHc; ++s) {
+                    const uint32_t row = s * kHidden + d;
+                    double dot = 0.0;
+                    for (uint32_t k = 0; k < kHcLo; ++k) {
+                        dot += static_cast<double>(e4m3_to_f32_cpu(h_up_data[static_cast<size_t>(row) * kHcLo + k])) *
+                               static_cast<double>(lo[k]);
+                    }
+                    const float g = sigmoid_cpu(static_cast<float>(dot) * h_up_sc[row]);
+                    mix_acc += ref_xn[(static_cast<size_t>(t) * kHc + s) * kHidden + d] * g;
+                }
+                ref_mixed[static_cast<size_t>(t) * kHidden + d] = 0.25f * mix_acc;
+            }
+            for (uint32_t j = 0; j < kHc; ++j) {
+                double acc = 0.0;
+                for (uint32_t k = 0; k < kStreamDim; ++k) {
+                    acc += static_cast<double>(bf16_to_f32_cpu(h_inj_bf16[static_cast<size_t>(j) * kStreamDim + k])) *
+                           static_cast<double>(ref_xn[static_cast<size_t>(t) * kStreamDim + k]);
+                }
+                ref_inj[static_cast<size_t>(t) * kHc + j] = static_cast<float>(acc);
+            }
+        }
+
+        // Verify NormMode=true across B = 1..8
+        for (uint32_t B = 1u; B <= kMaxB; ++B) {
+            EXTENSA_ASSERT(cudaMemset(d_xn, 0, B * kStreamDim * sizeof(float)) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemset(d_mixed, 0, B * kHidden * sizeof(float)) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemset(d_mixed_f16, 0, B * kHidden * sizeof(uint16_t)) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemset(d_inj_out, 0, B * kHc * sizeof(float)) == cudaSuccess);
+            const bool has_inj = (B != 3u);  // cover both HasInject=true and HasInject=false
+            EXTENSA_ASSERT_MSG(
+                ops::hc_norm_read_bw120_q6_fp8_batch(
+                    down_m, up_m, d_R, d_hc_norm, kEps, d_xn, d_partial, d_mixed, B, nullptr, err,
+                    has_inj ? d_inj_bf16 : nullptr, has_inj ? d_inj_out : nullptr, d_mixed_f16),
+                err.c_str());
+            EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
+
+            std::vector<float> got_xn(B * kStreamDim), got_mix(B * kHidden), got_inj(B * kHc);
+            std::vector<uint16_t> got_mix16(B * kHidden);
+            EXTENSA_ASSERT(cudaMemcpy(got_xn.data(), d_xn, got_xn.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(got_mix.data(), d_mixed, got_mix.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(got_mix16.data(), d_mixed_f16, got_mix16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+            if (has_inj) {
+                EXTENSA_ASSERT(cudaMemcpy(got_inj.data(), d_inj_out, got_inj.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            }
+
+            float max_xn = 0.f, max_mix = 0.f, max_mix16 = 0.f, max_inj = 0.f;
+            for (size_t i = 0; i < got_xn.size(); ++i) max_xn = std::max(max_xn, std::fabs(got_xn[i] - ref_xn[i]));
+            for (size_t i = 0; i < got_mix.size(); ++i) {
+                max_mix = std::max(max_mix, std::fabs(got_mix[i] - ref_mixed[i]));
+                max_mix16 = std::max(max_mix16, std::fabs(fp16_to_f32_cpu(got_mix16[i]) - ref_mixed[i]));
+            }
+            if (has_inj) {
+                for (size_t i = 0; i < got_inj.size(); ++i) max_inj = std::max(max_inj, std::fabs(got_inj[i] - ref_inj[i]));
+            }
+            EXTENSA_ASSERT(max_xn < 1e-4f);
+            EXTENSA_ASSERT(max_mix < 2e-3f);
+            EXTENSA_ASSERT(max_mix16 < 5e-3f);
+            EXTENSA_ASSERT(max_inj < 5e-3f);
+        }
+
+        // Verify NormMode=false via hc_read_fused_q6_fp8_batch (B=1, 4, 8) and opt-out parity
+        for (uint32_t B : {1u, 4u, 8u}) {
+            EXTENSA_ASSERT(cudaMemcpy(d_xn, ref_xn.data(), B * kStreamDim * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            ops::bw120_hc_shared_set_override(1);
+            EXTENSA_ASSERT_MSG(
+                ops::hc_read_fused_q6_fp8_batch(down_m, up_m, d_xn, d_partial, d_mixed, B, nullptr, err,
+                                                d_inj_bf16, d_inj_out, d_mixed_f16),
+                err.c_str());
+            EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
+            std::vector<float> got_bw(B * kHidden), got_inj(B * kHc);
+            EXTENSA_ASSERT(cudaMemcpy(got_bw.data(), d_mixed, got_bw.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(got_inj.data(), d_inj_out, got_inj.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+            ops::bw120_hc_shared_set_override(0);
+            EXTENSA_ASSERT_MSG(
+                ops::hc_read_fused_q6_fp8_batch(down_m, up_m, d_xn, d_partial, d_mixed, B, nullptr, err,
+                                                d_inj_bf16, d_inj_out, d_mixed_f16),
+                err.c_str());
+            EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
+            std::vector<float> got_leg(B * kHidden);
+            EXTENSA_ASSERT(cudaMemcpy(got_leg.data(), d_mixed, got_leg.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            ops::bw120_hc_shared_set_override(1);
+
+            float max_ref = 0.f, max_vs_leg = 0.f, max_inj = 0.f;
+            for (size_t i = 0; i < got_bw.size(); ++i) {
+                max_ref = std::max(max_ref, std::fabs(got_bw[i] - ref_mixed[i]));
+                max_vs_leg = std::max(max_vs_leg, std::fabs(got_bw[i] - got_leg[i]));
+            }
+            for (size_t i = 0; i < got_inj.size(); ++i) max_inj = std::max(max_inj, std::fabs(got_inj[i] - ref_inj[i]));
+            EXTENSA_ASSERT(max_ref < 2e-3f);
+            EXTENSA_ASSERT(max_vs_leg < 5e-3f);
+            EXTENSA_ASSERT(max_inj < 5e-3f);
+        }
+
+        cudaFree(d_down_blks); cudaFree(d_down_sc); cudaFree(d_up_data); cudaFree(d_up_sc);
+        cudaFree(d_hc_norm); cudaFree(d_inj_bf16); cudaFree(d_R); cudaFree(d_xn);
+        cudaFree(d_partial); cudaFree(d_mixed); cudaFree(d_mixed_f16); cudaFree(d_inj_out);
+        std::printf("  PASS B1 4-CTA DSM cluster RMSNorm+hc.down & 1024-CTA hc.up+mix (B=1..8)\n");
+    } else {
+        std::printf("  SKIP B1 DSM cluster subtest (device lacks sm_90+ cluster launch)\n");
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 2 (B2a): 256-CTA PDL BF16 router GEMV + exact top-8 expert IDs
+    // -------------------------------------------------------------------------
+    {
+        std::vector<uint16_t> h_rw(kExperts * kHidden);
+        for (auto& v : h_rw) v = f32_to_bf16_cpu(rand_sym_f32(rng, 0.25f));
+        std::vector<float> h_x(kMaxB * kHidden);
+        for (auto& v : h_x) v = rand_sym_f32(rng, 1.0f);
+
+        std::vector<float> ref_logits(kMaxB * kExperts);
+        for (uint32_t t = 0; t < kMaxB; ++t) {
+            for (uint32_t e = 0; e < kExperts; ++e) {
+                double acc = 0.0;
+                for (uint32_t k = 0; k < kHidden; ++k) {
+                    acc += static_cast<double>(bf16_to_f32_cpu(h_rw[static_cast<size_t>(e) * kHidden + k])) *
+                           static_cast<double>(h_x[static_cast<size_t>(t) * kHidden + k]);
+                }
+                ref_logits[static_cast<size_t>(t) * kExperts + e] = static_cast<float>(acc);
+            }
+        }
+
+        uint16_t* d_rw = nullptr;
+        float* d_x = nullptr;
+        float* d_logits = nullptr;
+        EXTENSA_ASSERT(cudaMalloc(&d_rw, h_rw.size() * sizeof(uint16_t)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_x, h_x.size() * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_logits, ref_logits.size() * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_rw, h_rw.data(), h_rw.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        for (uint32_t B : {1u, 2u, 4u, 8u}) {
+            EXTENSA_ASSERT(cudaMemset(d_logits, 0, B * kExperts * sizeof(float)) == cudaSuccess);
+            EXTENSA_ASSERT_MSG(ops::router_gemv_bf16_bw120_batch(d_rw, d_x, d_logits, B, nullptr, err), err.c_str());
+            EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
+            std::vector<float> got(B * kExperts);
+            EXTENSA_ASSERT(cudaMemcpy(got.data(), d_logits, got.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            float max_err = 0.f;
+            for (size_t i = 0; i < got.size(); ++i) max_err = std::max(max_err, std::fabs(got[i] - ref_logits[i]));
+            EXTENSA_ASSERT(max_err < 1e-3f);
+            for (uint32_t t = 0; t < B; ++t) {
+                auto ref_top8 = top8_indices_cpu(ref_logits.data() + t * kExperts, kExperts);
+                auto got_top8 = top8_indices_cpu(got.data() + t * kExperts, kExperts);
+                EXTENSA_ASSERT(ref_top8 == got_top8);
+            }
+        }
+        cudaFree(d_rw); cudaFree(d_x); cudaFree(d_logits);
+        std::printf("  PASS B2a 256-CTA PDL BF16 router GEMV + exact top-8 IDs (B=1..8)\n");
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 3 (B2b): 513/512-CTA MXFP8 [1024,2048] SwiGLU + [2048,512] SharedScale
+    // -------------------------------------------------------------------------
+    {
+        constexpr uint32_t kGuKblk = kHidden / 32u;  // 64
+        constexpr uint32_t kDnKblk = kInter / 32u;   // 16
+        std::vector<uint8_t> h_gw(kInter * kHidden), h_uw(kInter * kHidden), h_dw(kHidden * kInter);
+        std::vector<uint8_t> h_gs(kInter * kGuKblk), h_us(kInter * kGuKblk), h_ds(kHidden * kDnKblk);
+        for (auto& b : h_gw) b = rand_e4m3_byte(rng);
+        for (auto& b : h_uw) b = rand_e4m3_byte(rng);
+        for (auto& b : h_dw) b = rand_e4m3_byte(rng);
+        for (auto& s : h_gs) s = static_cast<uint8_t>(120u + (xorshift32(rng) % 5u));  // 2^-7..2^-3
+        for (auto& s : h_us) s = static_cast<uint8_t>(120u + (xorshift32(rng) % 5u));
+        for (auto& s : h_ds) s = static_cast<uint8_t>(120u + (xorshift32(rng) % 5u));
+
+        std::vector<uint16_t> h_eg(kHidden);
+        for (auto& v : h_eg) v = f32_to_bf16_cpu(rand_sym_f32(rng, 0.25f));
+        std::vector<float> h_x(kMaxB * kHidden);
+        for (auto& v : h_x) v = rand_sym_f32(rng, 0.75f);
+
+        // Exact CPU MXFP8 reference
+        std::vector<float> ref_out_raw(kMaxB * kHidden);
+        std::vector<float> ref_out_scaled(kMaxB * kHidden);
+        std::vector<float> ref_gs(kMaxB);
+        for (uint32_t t = 0; t < kMaxB; ++t) {
+            double gacc = 0.0;
+            for (uint32_t k = 0; k < kHidden; ++k) {
+                gacc += static_cast<double>(bf16_to_f32_cpu(h_eg[k])) *
+                        static_cast<double>(h_x[static_cast<size_t>(t) * kHidden + k]);
+            }
+            ref_gs[t] = static_cast<float>(gacc);
+            const float sig_g = sigmoid_cpu(ref_gs[t]);
+
+            uint16_t inter_h[kInter];
+            for (uint32_t r = 0; r < kInter; ++r) {
+                double ga = 0.0, ua = 0.0;
+                for (uint32_t blk = 0; blk < kGuKblk; ++blk) {
+                    const float sg = ue8m0_to_f32_cpu(h_gs[static_cast<size_t>(r) * kGuKblk + blk]);
+                    const float su = ue8m0_to_f32_cpu(h_us[static_cast<size_t>(r) * kGuKblk + blk]);
+                    double dg = 0.0, du = 0.0;
+                    for (uint32_t i = 0; i < 32u; ++i) {
+                        const uint32_t k = blk * 32u + i;
+                        const double xv = h_x[static_cast<size_t>(t) * kHidden + k];
+                        dg += static_cast<double>(e4m3_to_f32_cpu(h_gw[static_cast<size_t>(r) * kHidden + k])) * xv;
+                        du += static_cast<double>(e4m3_to_f32_cpu(h_uw[static_cast<size_t>(r) * kHidden + k])) * xv;
+                    }
+                    ga += dg * static_cast<double>(sg);
+                    ua += du * static_cast<double>(su);
+                }
+                inter_h[r] = f32_to_f16_clamped_cpu(silu_cpu(static_cast<float>(ga)) * static_cast<float>(ua));
+            }
+            for (uint32_t r = 0; r < kHidden; ++r) {
+                double da = 0.0;
+                for (uint32_t blk = 0; blk < kDnKblk; ++blk) {
+                    const float sd = ue8m0_to_f32_cpu(h_ds[static_cast<size_t>(r) * kDnKblk + blk]);
+                    double dd = 0.0;
+                    for (uint32_t i = 0; i < 32u; ++i) {
+                        const uint32_t k = blk * 32u + i;
+                        dd += static_cast<double>(e4m3_to_f32_cpu(h_dw[static_cast<size_t>(r) * kInter + k])) *
+                              static_cast<double>(fp16_to_f32_cpu(inter_h[k]));
+                    }
+                    da += dd * static_cast<double>(sd);
+                }
+                ref_out_raw[static_cast<size_t>(t) * kHidden + r] = static_cast<float>(da);
+                ref_out_scaled[static_cast<size_t>(t) * kHidden + r] = static_cast<float>(da) * sig_g;
+            }
+        }
+
+        uint8_t *d_gw = nullptr, *d_gs = nullptr, *d_uw = nullptr, *d_us = nullptr, *d_dw = nullptr, *d_ds = nullptr;
+        uint16_t *d_eg = nullptr, *d_inter = nullptr;
+        float *d_x = nullptr, *d_out = nullptr, *d_gsc = nullptr;
+        EXTENSA_ASSERT(cudaMalloc(&d_gw, h_gw.size()) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_gs, h_gs.size()) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_uw, h_uw.size()) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_us, h_us.size()) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_dw, h_dw.size()) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_ds, h_ds.size()) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_eg, h_eg.size() * sizeof(uint16_t)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_x, h_x.size() * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_inter, kMaxB * kInter * sizeof(uint16_t)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_out, kMaxB * kHidden * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&d_gsc, kMaxB * sizeof(float)) == cudaSuccess);
+
+        EXTENSA_ASSERT(cudaMemcpy(d_gw, h_gw.data(), h_gw.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_gs, h_gs.data(), h_gs.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_uw, h_uw.data(), h_uw.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_us, h_us.data(), h_us.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_dw, h_dw.data(), h_dw.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_ds, h_ds.data(), h_ds.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_eg, h_eg.data(), h_eg.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        ops::MxFp8Matrix gm{d_gw, d_gs, kInter, kHidden, nullptr};
+        ops::MxFp8Matrix um{d_uw, d_us, kInter, kHidden, nullptr};
+        ops::MxFp8Matrix dm{d_dw, d_ds, kHidden, kInter, nullptr};
+
+        for (uint32_t B = 1u; B <= kMaxB; ++B) {
+            // Raw mode (used by fused_moe_epilogue)
+            EXTENSA_ASSERT_MSG(
+                ops::shared_expert_fused_mxfp8_bw120_batch(gm, um, dm, d_eg, d_x, d_inter, d_out, d_gsc, B,
+                                                           /*apply_shared_scale=*/false, nullptr, err),
+                err.c_str());
+            EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
+            std::vector<float> got_raw(B * kHidden), got_gs(B);
+            EXTENSA_ASSERT(cudaMemcpy(got_raw.data(), d_out, got_raw.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemcpy(got_gs.data(), d_gsc, got_gs.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+            // Fused SharedScale mode (y = sigmoid(gate_scalar) * down(swiglu(x)))
+            EXTENSA_ASSERT_MSG(
+                ops::shared_expert_fused_mxfp8_bw120_batch(gm, um, dm, d_eg, d_x, d_inter, d_out, d_gsc, B,
+                                                           /*apply_shared_scale=*/true, nullptr, err),
+                err.c_str());
+            EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
+            std::vector<float> got_sc(B * kHidden);
+            EXTENSA_ASSERT(cudaMemcpy(got_sc.data(), d_out, got_sc.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+            float max_raw = 0.f, max_sc = 0.f, max_gs = 0.f, max_self = 0.f;
+            for (uint32_t t = 0; t < B; ++t) {
+                max_gs = std::max(max_gs, std::fabs(got_gs[t] - ref_gs[t]));
+                const float sg = sigmoid_cpu(got_gs[t]);
+                for (uint32_t r = 0; r < kHidden; ++r) {
+                    const size_t idx = static_cast<size_t>(t) * kHidden + r;
+                    max_raw = std::max(max_raw, std::fabs(got_raw[idx] - ref_out_raw[idx]));
+                    max_sc = std::max(max_sc, std::fabs(got_sc[idx] - ref_out_scaled[idx]));
+                    max_self = std::max(max_self, std::fabs(got_sc[idx] - got_raw[idx] * sg));
+                }
+            }
+            EXTENSA_ASSERT(max_gs < 1e-3f);
+            EXTENSA_ASSERT(max_raw < 2e-2f);
+            EXTENSA_ASSERT(max_sc < 2e-2f);
+            EXTENSA_ASSERT(max_self < 1e-5f);
+        }
+
+        cudaFree(d_gw); cudaFree(d_gs); cudaFree(d_uw); cudaFree(d_us); cudaFree(d_dw); cudaFree(d_ds);
+        cudaFree(d_eg); cudaFree(d_x); cudaFree(d_inter); cudaFree(d_out); cudaFree(d_gsc);
+        std::printf("  PASS B2b 513/512-CTA MXFP8 SwiGLU + Down & SharedScale (B=1..8)\n");
+    }
+
+    std::printf("  PASS test_hc_shared_5090_gpu\n");
+}
+
+}  // namespace extensa::tests
