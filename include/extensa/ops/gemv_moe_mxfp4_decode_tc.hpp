@@ -8,9 +8,10 @@
 namespace extensa::ops {
 
 // Runtime decode/verify MoE kernel selector (controlled via EXTENSA_M5_DECODE_MOE_MODE):
-//   - F16Tc:  Unified FP16-TC W4A16 (mma.sync.aligned.m16n8k16.f32.f16.f16.f32, 10-bit FP16 activations,
-//             exact E2M1->FP16 unpack, exact FP32 UE8M0 scale outside MMA, fused inter_f16, zero-atomic
-//             router-order partial reduce). Default on sm_80+.
+//   - F16Tc:  Unified FP16-TC W4A16 (mma.sync.aligned.m16n8k16.f32.f16.f16.f32, 2xFP16 paired
+//             hi + lo*1024 activations preserving ~21-bit precision, exact E2M1->FP16 unpack,
+//             exact FP32 UE8M0 scale outside MMA, fused inter_f16 pair, zero-atomic router-order
+//             partial reduce). Default on sm_80+.
 //   - SimtV2: Pure FP32 SIMT W4A16 fallback (hoisted E2M1->FP32 unpack outside token loop, tiled SMEM
 //             activations, 0% dead warp lanes on W1/W2, zero-atomic router-order partial reduce).
 //             Default on < sm_80 (sm_61/sm_75).
