@@ -1534,6 +1534,7 @@ int serve_mistral5(const std::string& dir, const m5::EngineOptions& opt, extensa
             }
             engine = std::move(next);
             facade = server::bind_serve_engine(engine.get());
+            facade.spec_label = "mtp";
         }
         return &facade;
     };

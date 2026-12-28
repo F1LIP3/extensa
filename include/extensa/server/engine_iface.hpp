@@ -105,6 +105,7 @@ inline int32_t sample_allowed_logits(const std::vector<float>& logits,
 // zero dispatch inside any model's forward/layer/token kernels).
 struct ServeEngine {
     void* ctx{nullptr};
+    const char* spec_label{"dflash2"};
     double host_pin_ratio{-1};
     uint32_t (*max_ctx_fn)(const void*){nullptr};
     int32_t (*current_pos_fn)(const void*){nullptr};

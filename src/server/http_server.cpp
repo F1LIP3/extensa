@@ -1864,7 +1864,7 @@ void run_generation(socket_t fd,
                  new_pf_tokens / std::max(res.prefill_sec, 1e-6),
                  res.completion_tokens, res.completion_tokens / std::max(res.decode_sec, 1e-6),
                  res.spec_rounds > 0
-                     ? (", dflash2=" +
+                     ? (std::string(", ") + (engine.spec_label ? engine.spec_label : "dflash2") + "=" +
                         std::to_string(1.0 + static_cast<double>(res.spec_accepted) / res.spec_rounds).substr(0, 4) +
                         "/r")
                            .c_str()
