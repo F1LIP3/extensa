@@ -73,6 +73,29 @@ void full_cuda_graph_set_override(int mode) {
     g_full_cuda_graph_override.store(mode, std::memory_order_relaxed);
 }
 
+namespace {
+std::atomic<int> g_wide_verify_graph_override{-1};
+int wide_verify_graph_env_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("EXTENSA_WIDE_VERIFY_GRAPH");
+        if (!v || v[0] == '\0') return -1;
+        return std::atoi(v);
+    }();
+    return mode;
+}
+}  // namespace
+
+int wide_verify_graph_mode(bool all_vram) {
+    return wide_verify_graph_mode_active(
+        ops::large_blackwell_decode(), all_vram,
+        wide_verify_graph_env_mode(),
+        g_wide_verify_graph_override.load(std::memory_order_relaxed));
+}
+
+void wide_verify_graph_set_override(int mode) {
+    g_wide_verify_graph_override.store(mode, std::memory_order_relaxed);
+}
+
 bool DecodeGraphManager::init(std::string& err) {
     release();
     env_mode_ = decode_graph_env_mode();

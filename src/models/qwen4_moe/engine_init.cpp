@@ -3006,6 +3006,7 @@ bool Qwen4Engine::reset(std::string& err) {
         if (!drafter_->reset(stream_, err)) return false;
     }
     if (!cuda_stream_sync(stream_, err)) return false;
+    decode_graphs_.invalidate_wide_verify();
     if (device_join_.h_arena != nullptr) {
         for (int i = 0; i < 2; ++i) {
             device_join_.h_arena->slots[i].gpu_router_seq = 0u;

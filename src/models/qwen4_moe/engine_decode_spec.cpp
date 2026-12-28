@@ -166,6 +166,19 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             grammar_forced_tail_start = 0u;
         }
     }
+    const bool all_vram_spec = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts &&
+                                w_->sc6_outlier_count == 0u);
+    const int wide_v_mode = (!profile_ && decode_graphs_.enabled(all_vram_spec && !blas_.is_sm61()) &&
+                             decode_graphs_.full_enabled(all_vram_spec && !blas_.is_sm61()))
+                                ? wide_verify_graph_mode(all_vram_spec)
+                                : 0;
+    auto snap_wide_verify_width = [&](uint32_t raw_v) -> uint32_t {
+        if (wide_v_mode == 2 && raw_v > kMaxLogitsRows) return kMaxLogitsRows;
+        if (wide_v_mode == 1 && raw_v > kMaxLogitsRows && raw_v < DecodeGraphManager::kWideVerifyBatch) {
+            return kMaxLogitsRows;
+        }
+        return (raw_v == 9u) ? 8u : raw_v;
+    };
     if (!ngram_hit && !constrained_active && !has_rep_pen && max_V >= 4u && history_tokens_.size() >= 12u) {
         const size_t n = history_tokens_.size();
         const bool is_stoch_req = (params.temperature > 0.0f);
@@ -198,11 +211,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                         draft_ids[take++] = cand;
                     }
                     if (take >= min_take) {
-                        V = take + 1u;
-                        // Phase 10A tile-stair snap: never cross the N=8 FP16 TC tile stair for a single 9th token!
-                        if (V == 9u) {
-                            V = 8u;
-                        }
+                        V = snap_wide_verify_width(take + 1u);
                         ngram_hit = true;
                         sam_skip_used = true;
                     }
@@ -256,8 +265,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                                 sh_prop.count, std::min<uint32_t>({target_cap, max_new_tokens, rem_ctx}) - 1u);
                             if (take >= 3u) {
                                 for (uint32_t k = 0u; k < take; ++k) draft_ids[k] = shadow_cand[k];
-                                V = take + 1u;
-                                if (V == 9u) V = 8u;
+                                V = snap_wide_verify_width(take + 1u);
                                 ngram_hit = true;
                                 sam_skip_used = true;
                             }
@@ -305,8 +313,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                     const uint32_t take = std::min<uint32_t>(suffix_prop.count, take_cap);
                     if (take >= 3u) {
                         for (uint32_t k = 0u; k < take; ++k) draft_ids[k] = suffix_cand[k];
-                        V = take + 1u;
-                        if (V == 9u) V = 8u;
+                        V = snap_wide_verify_width(take + 1u);
                         ngram_hit = true;
                         suffix_cache_used = true;
                     }

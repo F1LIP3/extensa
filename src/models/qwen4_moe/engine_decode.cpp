@@ -2379,9 +2379,12 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     const bool has_branch_g = (branch_split > 0u || tree.has_branch());
     // Auto-on only for all_vram on sm_75+; EXTENSA_DECODE_GRAPH / EXTENSA_FULL_CUDA_GRAPH override everywhere.
     // With full_graph_g, QSA kernels read *d_rope_delta_g so non-zero/changing rope_delta never breaks capture.
+    const bool wide_verify_g = (batch == DecodeGraphManager::kWideVerifyBatch && verify_mode && all_vram_g &&
+                                full_graph_g && ple_ram_round && !has_branch_g && verify_argmax_out_dev != nullptr &&
+                                wide_verify_graph_mode(all_vram_g) == 1);
     const bool use_decode_graph = (dump_sink == nullptr &&
                                    decode_graphs_.enabled(all_vram_g && !blas_.is_sm61()) && decode_graphs_.is_initialized() &&
-                                   dev_plan_ready_g && batch >= 1u && batch <= 8u &&
+                                   dev_plan_ready_g && batch >= 1u && (batch <= 8u || wide_verify_g) &&
                                    (!has_branch_g || all_vram_g) &&
                                    !profile_ && !has_nvme_spilled_kv() && vision_embs_bf16 == nullptr &&
                                    d_mrope_pos3d_all == nullptr && (full_graph_g || rope_delta_ == 0) &&
@@ -2720,14 +2723,18 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                kernels::qsa_radix_par_scratch_bytes(8u))
                                   ? static_cast<void*>(qsa_split_buf_g)
                                   : nullptr;
-        if (!kernels::qsa_indexer_select_window(d_b_tmp512_, S::kIdxProjOut, lw.idx_q_ln, nullptr,
-                                                d_idx_scores_, static_scores_stride_g, d_idx_cells_,
-                                                base_pos, batch, budget_g,
-                                                S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                eps, w_->config.rope_theta, stream_, rerr, kv, branch_split,
-                                                0, nullptr, false, false, par_scratch_g, tree, d_base_pos_g,
-                                                d_rope_delta_g)) {
-            return false;
+        for (uint32_t off = 0u; off < batch; off += 8u) {
+            const int32_t* bp = (off == 0u) ? d_base_pos_g : &decode_graphs_.device_params()->second_base_pos;
+            if (!kernels::qsa_indexer_select_window(
+                    d_b_tmp512_ + static_cast<size_t>(off) * S::kIdxProjOut, S::kIdxProjOut, lw.idx_q_ln, nullptr,
+                    d_idx_scores_, static_scores_stride_g,
+                    d_idx_cells_ + static_cast<size_t>(off) * static_cast<uint32_t>(budget_g),
+                    base_pos + static_cast<int32_t>(off), std::min<uint32_t>(8u, batch - off), budget_g,
+                    S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
+                    eps, w_->config.rope_theta, stream_, rerr, kv, branch_split,
+                    0, nullptr, false, false, par_scratch_g, tree, bp, d_rope_delta_g)) {
+                return false;
+            }
         }
         return kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, nullptr, nullptr, nullptr, nullptr,
                                                        d_b_tmp8192_, d_b_tmp4096_,
