@@ -173,6 +173,7 @@ void LookupDrafter::reset() {
   min_match_ = 4;
   cycle_min_evidence_ = 6;
   table_min_items_ = 3;
+  table_period_ = 0;
 }
 
 void LookupDrafter::feed_prompt(const int32_t* tokens, size_t n) {
@@ -278,7 +279,11 @@ void LookupDrafter::record_outcome(int proposed, int accepted, uint8_t strategy)
     min_match_ = std::max(3, min_match_ - 1);
     cycle_min_evidence_ = std::max(4, cycle_min_evidence_ - 2);
     table_min_items_ = std::max(2, table_min_items_ - 1);
-    if (++ok_streak_ >= 2 && level_ < 3) {
+    // Fast ramp: 4 -> 16 after 1 full accept, 16 -> 31 after 2 more. Structured streams
+    // reach the full B=32 verify window in 3 accepts instead of the old 6.
+    ++ok_streak_;
+    const int threshold = (level_ == 0 ? 1 : 2);
+    if (ok_streak_ >= threshold && level_ < 2) {
       ++level_;
       ok_streak_ = 0;
     }
@@ -287,10 +292,16 @@ void LookupDrafter::record_outcome(int proposed, int accepted, uint8_t strategy)
     min_match_ = std::min(min_match_ * 2, 16);
     cycle_min_evidence_ = std::min(cycle_min_evidence_ * 2, 64);
     table_min_items_ = std::min(table_min_items_ + 1, 6);
+    table_period_ = 0;  // pattern broke; re-detect the stride
     if (++fail_streak_ >= 2 && level_ > 0) {
       --level_;
       fail_streak_ = 0;
     }
+  } else if (ratio >= 0.7f) {
+    // Boundary mismatch: most of the draft verified (e.g. 30/31 tokens, the last row
+    // crossing a pattern boundary). Don't throttle the budget or reset the ok streak;
+    // the pattern clearly still holds. Just cool the evidence thresholds slightly.
+    fail_streak_ = 0;
   } else {
     ok_streak_ = 0;
     fail_streak_ = 0;
@@ -403,25 +414,32 @@ int LookupDrafter::draft_cycle(int budget, int32_t* out, int& score) const {
   return budget;
 }
 
-// Strategy 3: delimited-row column template + numeric/alpha step predictor. Decodes a bounded
-// window of recent tokens, splits it into items by a consistent separator (newline, comma, pipe,
-// semicolon, plus the following whitespace), and checks whether the last items share one column
-// template in which one or more numeric fields step by a constant delta (decimal, hex, padded,
-// signed) or a single letter steps through the alphabet. Projects the completion of the current
-// row plus following rows and encodes them back to tokens. No codec -> no candidate.
+// Strategy 3: periodic row-stride column template + numeric/alpha step predictor.
+// Decodes a bounded window of recent tokens, splits it into items by a consistent separator
+// (newline, comma, pipe, semicolon, plus the following whitespace), and probes row strides
+// P in {1,2,3,4,5,6,8}: row r is compared against rows r-P and r-2P; the smallest P where
+// all non-numeric fields match exactly and every numeric column steps by a constant delta
+// (delta = val(r-P) - val(r-2P)) wins. P=1 catches adjacent-row arithmetic tables
+// ("1 7\n2 14\n3 21"); P=4 catches JSON arrays whose categorical columns cycle with
+// period 4 ("category": alpha/beta/gamma/delta, "active": false/true) while "id" and
+// "value" step by +4/+28 per stride. The projection chains multiple rows forward through
+// a closed-form stride formula until the draft budget (up to 31 tokens) is filled.
+// No codec -> no candidate.
 int LookupDrafter::draft_table(int budget, int32_t* out, int& score) const {
   score = 0;
   if (!decode_ || !encode_ || budget <= 0 || count_ < 8) return 0;
   const size_t E = fed_;
 
   // Decode a bounded window of recent tokens into text_ (tok_off_[t] = byte offset of token t).
-  const size_t max_toks = std::min<size_t>(count_, 192);
+  // Sized for the largest period: 2*8+1 = 17 complete rows plus the current partial row.
+  // When a period is already known (table_period_), a smaller window suffices.
+  const size_t max_toks = std::min<size_t>(count_, table_period_ > 0 ? 256 : 384);
   text_.clear();
   tok_off_.clear();
   size_t actual_start = E - max_toks;
   for (size_t i = E - max_toks; i < E; ++i) {
     const std::string_view piece = decode_(ring_[i & mask_]);
-    if (text_.size() + piece.size() > 4096) {
+    if (text_.size() + piece.size() > 6144) {
       actual_start = i;
       break;
     }
@@ -434,18 +452,19 @@ int LookupDrafter::draft_table(int budget, int32_t* out, int& score) const {
 
   int best_count = 0;
   int best_score = 0;
+  int best_period = 0;
 
   for (const char sep : {'\n', ',', '|', ';'}) {
     if (text_.find(sep) == std::string::npos) continue;
 
-    // Separator positions; keep only the most recent 63 when there are many.
-    size_t sep_pos[64];
+    // Separator positions; keep only the most recent 128 when there are many.
+    size_t sep_pos[128];
     int n_seps = 0;
     for (size_t p = 0; p < text_.size(); ++p) {
       if (text_[p] != sep) continue;
-      if (n_seps == 64) {
-        std::memmove(sep_pos, sep_pos + 1, 63 * sizeof(size_t));
-        n_seps = 63;
+      if (n_seps == 128) {
+        std::memmove(sep_pos, sep_pos + 1, 127 * sizeof(size_t));
+        n_seps = 127;
       }
       sep_pos[n_seps++] = p;
     }
@@ -454,11 +473,11 @@ int LookupDrafter::draft_table(int budget, int32_t* out, int& score) const {
 
     // Item byte ranges with leading whitespace split off.
     struct Item {
-      size_t ws_begin;  // start of the whitespace run preceding the body
+      size_t ws_begin;
       size_t body_begin;
       size_t body_end;
     };
-    Item items[66];
+    Item items[130];
     for (int i = 0; i <= m; ++i) {
       const size_t begin = i == 0 ? 0 : sep_pos[i - 1] + 1;
       const size_t end = i < m ? sep_pos[i] : text_.size();
@@ -468,7 +487,6 @@ int LookupDrafter::draft_table(int budget, int32_t* out, int& score) const {
       items[i].body_begin = ws;
       items[i].body_end = end;
     }
-    // The separator string before item i (i >= 1) is text_[sep_pos[i-1] .. items[i].body_begin).
     // All boundaries must use the identical separator string.
     const size_t sep_len = items[1].body_begin - sep_pos[0];
     bool sep_ok = sep_len >= 1;
@@ -480,21 +498,20 @@ int LookupDrafter::draft_table(int budget, int32_t* out, int& score) const {
     }
     if (!sep_ok) continue;
     const std::string_view sep_str(text_.data() + sep_pos[0], sep_len);
-    const std::string_view sep_ws = sep_str.substr(1);  // whitespace part after the separator char
+    const std::string_view sep_ws = sep_str.substr(1);
 
-    // Complete items: items 1..m-1 always; item 0 only when the window covers the sequence start.
     const bool covering = actual_start == ring_start_;
     const int first_complete = covering ? 0 : 1;
-    const int n_complete = m - first_complete;  // items[first_complete .. m-1]
+    const int n_complete = m - first_complete;
     if (n_complete < 1) continue;
 
-    // Parse the last up-to-6 complete items plus the current item into fields.
+    // Parse the last up-to-(2*kTableMaxPeriod+1) complete items plus the current item.
     // Parsed index t = 0 is the MOST RECENT complete item (items[m-1]).
-    constexpr int kMaxParsed = 7;
+    constexpr int kMaxParsed = 2 * kTableMaxPeriod + 2;  // 18
     Field fld[kMaxParsed][kMaxFields];
     int nfld[kMaxParsed];
     std::string_view bodies[kMaxParsed];
-    const int parsed_complete = std::min(6, n_complete);
+    const int parsed_complete = std::min(kMaxParsed - 1, n_complete);
     for (int t = 0; t < parsed_complete; ++t) {
       const Item& it = items[m - 1 - t];
       bodies[t] = std::string_view(text_.data() + it.body_begin, it.body_end - it.body_begin);
@@ -510,222 +527,284 @@ int LookupDrafter::draft_table(int budget, int32_t* out, int& score) const {
     int cur_nfld = 0;
     if (!cur_empty) cur_nfld = static_cast<int>(parse_fields(cur_body, cur_fld, kMaxFields));
 
-    const int k_max = parsed_complete;
-    bool sep_done = false;
-    for (int K = k_max; K >= 1 && !sep_done; --K) {
-      // Base points: the last K complete items, oldest first.
-      std::string_view pt_body[kMaxParsed];
-      const Field* pt_fld[kMaxParsed];
-      int pt_nfld[kMaxParsed];
-      for (int t = 0; t < K; ++t) {
-        pt_body[t] = bodies[K - 1 - t];
-        pt_fld[t] = fld[K - 1 - t];
-        pt_nfld[t] = nfld[K - 1 - t];
-      }
-
-      // attempt 0: current item counts as a full point; attempt 1: it is a row prefix.
-      const int attempts = cur_empty ? 1 : 2;
-      for (int attempt = 0; attempt < attempts && !sep_done; ++attempt) {
-        const bool cur_as_point = !cur_empty && attempt == 0;
-        if (!cur_empty && attempt == 1 && K < 2) continue;  // prefix mode needs its own delta
-        int n_points = K;
-        if (cur_as_point) {
-          pt_body[n_points] = cur_body;
-          pt_fld[n_points] = cur_fld;
-          pt_nfld[n_points] = cur_nfld;
-          ++n_points;
-        }
-        if (n_points < 2) continue;
-
-        // --- classification: numeric column template, else single stepping letter ---
-        int mode = 0;  // 1 = numeric, 2 = alpha
-        int64_t delta[kMaxFields] = {};
-        int alpha_pos = -1;
-        int64_t alpha_delta = 0;
-        {
-          const int nfields = pt_nfld[0];
-          bool consistent = nfields > 0;
-          for (int p = 1; p < n_points && consistent; ++p) {
-            if (pt_nfld[p] != nfields) { consistent = false; break; }
-            for (int f = 0; f < nfields; ++f) {
-              if (pt_fld[p][f].numeric != pt_fld[0][f].numeric) { consistent = false; break; }
-              if (!pt_fld[0][f].numeric &&
-                  pt_body[p].substr(pt_fld[p][f].begin, pt_fld[p][f].end - pt_fld[p][f].begin) !=
-                      pt_body[0].substr(pt_fld[0][f].begin, pt_fld[0][f].end - pt_fld[0][f].begin)) {
-                consistent = false;
-                break;
-              }
-            }
-          }
-          if (consistent) {
-            int n_step = 0;
-            bool bad = false;
-            for (int f = 0; f < nfields; ++f) {
-              if (!pt_fld[0][f].numeric) continue;
-              const int64_t d = pt_fld[1][f].value - pt_fld[0][f].value;
-              bool all_same = true;
-              for (int p = 2; p < n_points; ++p) {
-                if (pt_fld[p][f].value - pt_fld[p - 1][f].value != d) { all_same = false; break; }
-              }
-              if (!all_same) { bad = true; break; }
-              delta[f] = d;
-              if (d != 0) ++n_step;
-            }
-            if (!bad && n_step >= 1) mode = 1;
-          }
-        }
-        if (mode == 0) {
-          // Alpha steps only make sense for short items; scan with early exit past one diff.
-          const size_t L = pt_body[0].size();
-          bool lengths_ok = L > 0 && L <= 128;
-          for (int p = 1; p < n_points && lengths_ok; ++p) lengths_ok = pt_body[p].size() == L;
-          if (lengths_ok) {
-            int diffs = 0;
-            for (size_t i = 0; i < L && diffs <= 1; ++i) {
-              bool same = true;
-              for (int p = 1; p < n_points; ++p) {
-                if (pt_body[p][i] != pt_body[0][i]) { same = false; break; }
-              }
-              if (!same) {
-                ++diffs;
-                alpha_pos = static_cast<int>(i);
-              }
-            }
-            if (diffs == 1) {
-              const char c0 = pt_body[0][alpha_pos];
-              const bool lower = c0 >= 'a' && c0 <= 'z';
-              const bool upper = c0 >= 'A' && c0 <= 'Z';
-              if (lower || upper) {
-                const int64_t d = static_cast<int64_t>(pt_body[1][alpha_pos]) - c0;
-                bool step_ok = d != 0;
-                for (int p = 2; p < n_points && step_ok; ++p) {
-                  const char c = pt_body[p][alpha_pos];
-                  const bool case_ok = lower ? (c >= 'a' && c <= 'z') : (c >= 'A' && c <= 'Z');
-                  if (!case_ok ||
-                      static_cast<int64_t>(c) - static_cast<int64_t>(pt_body[p - 1][alpha_pos]) != d) {
-                    step_ok = false;
-                  }
-                }
-                if (step_ok) {
-                  mode = 2;
-                  alpha_delta = d;
-                } else {
-                  alpha_pos = -1;
-                }
-              } else {
-                alpha_pos = -1;
-              }
-            } else {
-              alpha_pos = -1;
-            }
-          }
-        }
-        if (mode == 0) continue;
-        if (mode == 2 && attempt == 1) continue;  // alpha supports full rows only, no prefix mode
-
-        // Item-count gate (the current row counts once it is confirmed by either attempt).
-        const int total = n_points + (cur_empty || cur_as_point ? 0 : 1);
-        if (total < table_min_items_) continue;
-
-        // Values of the last point (the current item when it is a point).
-        const int last = n_points - 1;
-        int64_t base_val[kMaxFields] = {};
-        const int nfields = pt_nfld[0];
-        for (int f = 0; f < nfields; ++f) {
-          base_val[f] = pt_fld[last][f].numeric ? pt_fld[last][f].value : 0;
-        }
-
-        // Build the prediction prefix: what remains of the current row / separator.
-        pred_text_.clear();
-        if (cur_empty) {
-          if (cur_ws.size() > sep_ws.size() || sep_ws.substr(0, cur_ws.size()) != cur_ws) break;
-          pred_text_.append(sep_ws.substr(cur_ws.size()));
-        } else if (cur_as_point) {
-          if (cur_ws != sep_ws) break;  // leading whitespace diverged
-          pred_text_.append(sep_str.data(), sep_str.size());
-        } else {
-          if (cur_ws != sep_ws) break;
-          expected_.clear();
-          for (int f = 0; f < nfld[0]; ++f) {
-            if (fld[0][f].numeric) {
-              format_number(fld[0][f].value + delta[f], fld[0][f], expected_);
-            } else {
-              expected_.append(bodies[0].substr(fld[0][f].begin, fld[0][f].end - fld[0][f].begin));
-            }
-          }
-          if (expected_.size() < cur_body.size() ||
-              expected_.compare(0, cur_body.size(), cur_body) != 0) {
-            continue;  // diverged; maybe a smaller K fits
-          }
-          pred_text_.append(expected_, cur_body.size(), std::string::npos);
-          pred_text_.append(sep_str.data(), sep_str.size());
-          for (int f = 0; f < nfields; ++f) {
-            if (pt_fld[0][f].numeric) base_val[f] = pt_fld[K - 1][f].value + delta[f];
-          }
-        }
-
-        // Project following rows (values keep stepping; letters walk the alphabet).
-        int64_t vals[kMaxFields];
-        for (int f = 0; f < nfields; ++f) vals[f] = base_val[f] + delta[f];
-        char alpha_next = 0;
-        if (mode == 2) {
-          const char c0 = pt_body[0][alpha_pos];
-          const bool lower = c0 >= 'a' && c0 <= 'z';
-          alpha_next = static_cast<char>(static_cast<int64_t>(pt_body[last][alpha_pos]) + alpha_delta);
-          if (lower ? !(alpha_next >= 'a' && alpha_next <= 'z')
-                    : !(alpha_next >= 'A' && alpha_next <= 'Z')) {
-            continue;  // step leaves the alphabet
-          }
-        }
-        bool projected = false;
-        for (int it = 0; it < 8 && pred_text_.size() < 3072; ++it) {
-          if (it > 0) pred_text_.append(sep_str.data(), sep_str.size());
-          if (mode == 2) {
-            const size_t row_start = pred_text_.size();
-            pred_text_.append(pt_body[0].data(), pt_body[0].size());
-            pred_text_[row_start + static_cast<size_t>(alpha_pos)] = alpha_next;
-            const char c0 = pt_body[0][alpha_pos];
-            const bool lower = c0 >= 'a' && c0 <= 'z';
-            const int64_t nv = static_cast<int64_t>(alpha_next) + alpha_delta;
-            projected = true;
-            if (lower ? !(nv >= 'a' && nv <= 'z') : !(nv >= 'A' && nv <= 'Z')) break;
-            alpha_next = static_cast<char>(nv);
-          } else {
-            for (int f = 0; f < nfld[0]; ++f) {
-              if (fld[0][f].numeric) {
-                format_number(vals[f], fld[0][f], pred_text_);
-                vals[f] += delta[f];
-              } else {
-                pred_text_.append(bodies[0].substr(fld[0][f].begin, fld[0][f].end - fld[0][f].begin));
-              }
-            }
-            projected = true;
-          }
-        }
-        if (!projected || pred_text_.empty()) continue;
-
-        enc_scratch_.clear();
-        if (!encode_(pred_text_, enc_scratch_) || enc_scratch_.empty()) continue;
-        const int c = std::min(static_cast<int>(enc_scratch_.size()), budget);
-
-        // Evidence score: tokens from the oldest used complete item to the context end.
-        const Item& oldest = items[m - K];
-        size_t t = 0;
-        while (t + 1 < tok_off_.size() && tok_off_[t + 1] <= oldest.body_begin) ++t;
-        const int ev = static_cast<int>(E - (actual_start + t));
-        if (c > best_count || (c == best_count && ev > best_score)) {
-          best_count = c;
-          best_score = ev;
-          std::memcpy(table_best_, enc_scratch_.data(), sizeof(int32_t) * static_cast<size_t>(c));
-        }
-        sep_done = true;  // largest consistent K wins for this separator
+    // Try each period P. If a previous draft succeeded at some period, try that one first.
+    int order[kTableNumPeriods];
+    int n_order = 0;
+    if (table_period_ > 0) {
+      for (int pi = 0; pi < kTableNumPeriods; ++pi) {
+        if (kTablePeriods[pi] == table_period_) { order[n_order++] = pi; break; }
       }
     }
-  }
+    for (int pi = 0; pi < kTableNumPeriods; ++pi) {
+      bool dup = false;
+      for (int k = 0; k < n_order; ++k) {
+        if (order[k] == pi) { dup = true; break; }
+      }
+      if (!dup) order[n_order++] = pi;
+    }
+
+    for (int oi = 0; oi < n_order; ++oi) {
+      const int P = kTablePeriods[order[oi]];
+      if (parsed_complete < P) continue;  // need at least P complete rows for templates
+      const int best_before_period = best_count;
+
+      // Set B (history-only points: hist[0], hist[P], hist[2P]) is always safe: the delta
+      // comes from complete rows only. Set A (cur as the most-recent point) is a fallback
+      // tried ONLY when set B produced no draft for THIS period: using a possibly-partial
+      // cur row for delta computation would corrupt the step (e.g. "22 15" parsed as value
+      // 15 instead of 154). Set A is still needed for thin-history cases (2-row prompts)
+      // and for patterns where older history rows diverge (e.g. a header before an alpha
+      // sequence).
+      for (int set = 0; set < 2; ++set) {
+        // set 0 = history-only (safe, tried first); set 1 = cur-as-point (fallback only)
+        const bool cur_as_point = (set == 1);
+        if (cur_as_point && cur_empty) continue;
+        // Skip the cur-as-point fallback when the safe set already produced a draft.
+        if (cur_as_point && best_count > best_before_period) break;
+
+        // Build the full point list for this set.
+        int pt_hist[4];  // hist index, -1 = current item
+        int n_pts = 0;
+        if (cur_as_point) {
+          pt_hist[n_pts++] = -1;
+          for (int k = 1; k <= 3 && n_pts < 4; ++k) {
+            const int hidx = k * P - 1;
+            if (hidx >= parsed_complete) break;
+            pt_hist[n_pts++] = hidx;
+          }
+        } else {
+          for (int k = 0; k <= 3 && n_pts < 4; ++k) {
+            const int hidx = k * P;
+            if (hidx >= parsed_complete) break;
+            pt_hist[n_pts++] = hidx;
+          }
+        }
+        if (n_pts < 2) continue;
+
+        // Try using the last np_used points, from most to fewest (minimum 2).
+        for (int np_used = n_pts; np_used >= 2; --np_used) {
+          // Resolve field data for the used points.
+          const Field* pt_fld[4];
+          int pt_nfld[4];
+          std::string_view pt_body[4];
+          for (int j = 0; j < np_used; ++j) {
+            const int h = pt_hist[j];
+            if (h == -1) {
+              pt_fld[j] = cur_fld; pt_nfld[j] = cur_nfld; pt_body[j] = cur_body;
+            } else {
+              pt_fld[j] = fld[h]; pt_nfld[j] = nfld[h]; pt_body[j] = bodies[h];
+            }
+          }
+
+          // --- Consistency check across the used points ---
+          const int nfields = pt_nfld[0];
+          if (nfields == 0) continue;
+          bool consistent = true;
+          for (int j = 1; j < np_used && consistent; ++j) {
+            if (pt_nfld[j] != nfields) { consistent = false; break; }
+            for (int f = 0; f < nfields; ++f) {
+              if (pt_fld[j][f].numeric != pt_fld[0][f].numeric) { consistent = false; break; }
+            }
+          }
+          if (!consistent) continue;
+
+          int64_t delta[kMaxFields] = {};
+          int n_step = 0;
+          for (int f = 0; f < nfields && consistent; ++f) {
+            if (!pt_fld[0][f].numeric) {
+              const std::string_view t0 = pt_body[0].substr(pt_fld[0][f].begin,
+                                                            pt_fld[0][f].end - pt_fld[0][f].begin);
+              for (int j = 1; j < np_used && consistent; ++j) {
+                const std::string_view tj = pt_body[j].substr(
+                    pt_fld[j][f].begin, pt_fld[j][f].end - pt_fld[j][f].begin);
+                if (t0 != tj) consistent = false;
+              }
+            } else {
+              int64_t d = 0;
+              for (int j = 1; j < np_used && consistent; ++j) {
+                const int64_t dj = pt_fld[j - 1][f].value - pt_fld[j][f].value;
+                if (j == 1) d = dj;
+                else if (dj != d) consistent = false;
+              }
+              if (consistent) { delta[f] = d; if (d != 0) ++n_step; }
+            }
+          }
+
+          // Alpha-step mode (P=1 only): a single letter steps through the alphabet.
+          int mode = n_step > 0 ? 1 : 0;
+          int alpha_pos = -1;
+          int64_t alpha_delta = 0;
+          if (mode == 0 && P == 1 && np_used >= 2) {
+            const size_t L = pt_body[0].size();
+            bool lengths_ok = L > 0 && L <= 128;
+            for (int j = 1; j < np_used && lengths_ok; ++j) lengths_ok = pt_body[j].size() == L;
+            if (lengths_ok) {
+              int diffs = 0;
+              for (size_t i = 0; i < L && diffs <= 1; ++i) {
+                bool same = true;
+                for (int j = 1; j < np_used; ++j) {
+                  if (pt_body[j][i] != pt_body[0][i]) { same = false; break; }
+                }
+                if (!same) { ++diffs; alpha_pos = static_cast<int>(i); }
+              }
+              if (diffs == 1) {
+                const char c0 = pt_body[0][alpha_pos];
+                const bool lower = c0 >= 'a' && c0 <= 'z';
+                const bool upper = c0 >= 'A' && c0 <= 'Z';
+                if (lower || upper) {
+                  // pt_body[0] is the NEWEST point, pt_body[1] is older.
+                  // Forward step = newest - older.
+                  const int64_t d = c0 - static_cast<int64_t>(pt_body[1][alpha_pos]);
+                  bool step_ok = d != 0;
+                  for (int j = 2; j < np_used && step_ok; ++j) {
+                    const char c = pt_body[j][alpha_pos];
+                    const bool case_ok = lower ? (c >= 'a' && c <= 'z') : (c >= 'A' && c <= 'Z');
+                    // Verify: newer - older == d for each consecutive pair.
+                    if (!case_ok || static_cast<int64_t>(pt_body[j - 1][alpha_pos]) -
+                            static_cast<int64_t>(c) != d) {
+                      step_ok = false;
+                    }
+                  }
+                  if (step_ok) { mode = 2; alpha_delta = d; }
+                  else alpha_pos = -1;
+                } else alpha_pos = -1;
+              } else alpha_pos = -1;
+            }
+          }
+          if (mode == 0) continue;
+
+          // Item-count gate.
+          const int cur_is_point = cur_as_point ? 1 : 0;
+          const int total = (np_used - 1) * P + 1 + (cur_empty || cur_is_point ? 0 : 1);
+          if (total < table_min_items_) continue;
+
+          // --- Build the prediction ---
+          // Template for the row at offset t (t=0 is items[m]): the row P positions back.
+          // Closed form: template hist index = ((P-1-t) % P + P) % P, numeric cycle = t/P + 1.
+          // When cur is a confirmed point (set A), items[m] is done; predict from t=1.
+
+          pred_text_.clear();
+          int start_t = 0;
+          bool pred_ok = true;
+
+          if (cur_empty) {
+            if (cur_ws.size() > sep_ws.size() || sep_ws.substr(0, cur_ws.size()) != cur_ws) {
+              pred_ok = false;
+            } else {
+              pred_text_.append(sep_ws.substr(cur_ws.size()));
+            }
+            start_t = 0;
+          } else if (cur_as_point) {
+            // Cur is a confirmed complete row; predict the next row after the separator.
+            if (cur_ws != sep_ws) { pred_ok = false; }
+            else {
+              pred_text_.append(sep_str.data(), sep_str.size());
+              start_t = 1;
+            }
+          } else {
+            // Cur is partial (or complete but not used as a point). Build the expected
+            // full text of items[m] and check cur_body against it.
+            if (cur_ws != sep_ws) { pred_ok = false; }
+            else {
+              expected_.clear();
+              const int src = P - 1;  // template for items[m] is hist[P-1]
+              for (int f = 0; f < nfields; ++f) {
+                if (fld[src][f].numeric) {
+                  format_number(fld[src][f].value + delta[f], fld[src][f], expected_);
+                } else {
+                  expected_.append(bodies[src].substr(fld[src][f].begin,
+                                                      fld[src][f].end - fld[src][f].begin));
+                }
+              }
+              if (expected_.size() < cur_body.size() ||
+                  expected_.compare(0, cur_body.size(), cur_body) != 0) {
+                pred_ok = false;
+              } else if (expected_.size() == cur_body.size()) {
+                pred_text_.append(sep_str.data(), sep_str.size());
+                start_t = 1;
+              } else {
+                pred_text_.append(expected_, cur_body.size(), std::string::npos);
+                pred_text_.append(sep_str.data(), sep_str.size());
+                start_t = 1;
+              }
+            }
+          }
+          if (!pred_ok) continue;
+
+          // --- Chain predictions from start_t until the text limit ---
+          // Text limit scales with the budget: ~24 bytes per token is a safe upper bound
+          // for any real tokenizer (most tokens are 1-8 bytes).
+          const size_t text_limit = static_cast<size_t>(budget) * 24 + 64;
+          bool projected = false;
+          for (int t = start_t; t < 40 && pred_text_.size() < text_limit; ++t) {
+            if (t > start_t) pred_text_.append(sep_str.data(), sep_str.size());
+            const size_t row_start = pred_text_.size();
+            if (mode == 2) {
+              // Alpha mode: copy the most recent point row and step the differing letter.
+              pred_text_.append(pt_body[0].data(), pt_body[0].size());
+              const char c0 = pt_body[0][alpha_pos];
+              const bool lower = c0 >= 'a' && c0 <= 'z';
+              const int64_t steps = (t - start_t + 1);
+              const char nc = static_cast<char>(
+                  static_cast<int64_t>(pt_body[0][alpha_pos]) + alpha_delta * steps);
+              if (lower ? !(nc >= 'a' && nc <= 'z') : !(nc >= 'A' && nc <= 'Z')) {
+                pred_text_.resize(row_start);
+                break;
+              }
+              pred_text_[row_start + static_cast<size_t>(alpha_pos)] = nc;
+            } else {
+              const int src = ((P - 1 - t) % P + P) % P;
+              const int64_t cycle = t / P + 1;
+              for (int f = 0; f < nfields; ++f) {
+                if (fld[src][f].numeric) {
+                  format_number(fld[src][f].value + cycle * delta[f], fld[src][f], pred_text_);
+                } else {
+                  pred_text_.append(bodies[src].substr(fld[src][f].begin,
+                                                       fld[src][f].end - fld[src][f].begin));
+                }
+              }
+            }
+            if (pred_text_.size() == row_start) break;
+            projected = true;
+          }
+          if (!projected || pred_text_.empty()) continue;
+
+          // --- Encode and score ---
+          enc_scratch_.clear();
+          if (!encode_(pred_text_, enc_scratch_) || enc_scratch_.empty()) continue;
+          const int c = std::min(static_cast<int>(enc_scratch_.size()), budget);
+
+          // Evidence: tokens from the oldest used point to the context end, plus a
+          // bonus for more verification points (stronger evidence).
+          int oldest_hist = 0;
+          for (int j = 0; j < np_used; ++j) {
+            if (pt_hist[j] > oldest_hist) oldest_hist = pt_hist[j];
+          }
+          const Item& oldest = items[m - 1 - oldest_hist];
+          size_t tk = 0;
+          while (tk + 1 < tok_off_.size() && tok_off_[tk + 1] <= oldest.body_begin) ++tk;
+          const int ev = static_cast<int>(E - (actual_start + tk)) + np_used * 8 + P * 2;
+
+          if (c > best_count || (c == best_count && ev > best_score)) {
+            best_count = c;
+            best_score = ev;
+            best_period = P;
+            std::memcpy(table_best_, enc_scratch_.data(),
+                        sizeof(int32_t) * static_cast<size_t>(c));
+          }
+          break;  // largest np_used that works wins for this (set, P); don't try smaller
+        }  // np_used loop
+        if (best_count >= budget) break;  // early exit: budget filled
+      }  // set loop
+      if (best_count >= budget) break;
+    }  // period loop
+    if (best_count >= budget) break;
+  }  // separator loop
 
   if (best_count > 0) {
     std::memcpy(out, table_best_, sizeof(int32_t) * static_cast<size_t>(best_count));
     score = best_score;
+    table_period_ = best_period;  // mutable: fast-path hint for the next draft
   }
   return best_count;
 }

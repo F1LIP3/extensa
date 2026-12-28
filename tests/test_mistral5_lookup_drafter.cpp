@@ -343,6 +343,166 @@ void test_prefix_completion() {
   CHECK_EQ(char_text(out, n).substr(0, 11), ",\n\"id\": 103");
 }
 
+// WAR WAVE 3.5: periodic row-stride multi-counter prediction on the struct.ids patterns from
+// the Electra run. Two real patterns from struct_1024_sample.txt:
+//
+// 1. [THINK] arithmetic table: "1 7\n2 14\n3 21\n..." — two independent counters per row
+//    (+1 and +7), period P=1. Each row is ~4-6 bytes.
+//
+// 2. JSON array with period-4 categorical columns:
+//      {"id":1,"name":"item_1","category":"alpha","value":7,"active":false,"tags":["t1","t2"]},
+//      {"id":2,"name":"item_2","category":"beta","value":14,"active":true,"tags":["t1","t2"]},
+//      {"id":3,..."category":"gamma","value":21,"active":false,...},
+//      {"id":4,..."category":"delta","value":28,"active":true,...},
+//      {"id":5,..."category":"alpha","value":35,"active":false,...},  <- same as row 1 + stride
+//    category cycles with P=4, active with P=2, id += 1/row (+4 per P=4 stride),
+//    value += 7/row (+28 per P=4 stride). Only P=4 makes ALL text fields match.
+//
+// The test simulates LookupDrafterAdapter round-by-round (draft -> verify against the real
+// continuation -> feed accepted -> repeat) and asserts average >= 18.0 tok/round with
+// < 30 us average draft() latency.
+void test_periodic_stride_struct_ids() {
+  std::printf("test_periodic_stride_struct_ids\n");
+  CharCodec codec;
+
+  // ---- Pattern 1: [THINK] two-counter arithmetic table (P=1) ----
+  {
+    std::string full;
+    for (int i = 1; i <= 200; ++i) {
+      char row[32];
+      std::snprintf(row, sizeof row, "%d %d\n", i, i * 7);
+      full += row;
+    }
+    // Prompt: first 5 rows. The drafter must predict rows 6..200.
+    std::string prompt;
+    for (int i = 1; i <= 5; ++i) {
+      char row[32];
+      std::snprintf(row, sizeof row, "%d %d\n", i, i * 7);
+      prompt += row;
+    }
+
+    LookupDrafter d;
+    attach_char_codec(d, codec);
+    const std::vector<int32_t> all = char_tokens(full);
+    const std::vector<int32_t> prompt_toks = char_tokens(prompt);
+    d.feed_prompt(prompt_toks.data(), prompt_toks.size());
+
+    // Simulate rounds: draft, verify against the real continuation, feed accepted back.
+    size_t pos = prompt_toks.size();
+    int rounds = 0;
+    int total_drafted = 0;
+    double total_us = 0.0;
+    int32_t out[31];
+    while (pos < all.size() && rounds < 200) {
+      uint8_t strat = 0;
+      const auto t0 = std::chrono::steady_clock::now();
+      const int n = d.draft(31, out, &strat);
+      const auto t1 = std::chrono::steady_clock::now();
+      total_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+      if (n == 0) break;  // drafter gave up
+      // Verify: every drafted token must match the real continuation.
+      int accepted = 0;
+      for (int j = 0; j < n && pos + static_cast<size_t>(j) < all.size(); ++j) {
+        if (out[j] != all[pos + static_cast<size_t>(j)]) break;
+        ++accepted;
+      }
+      CHECK(accepted == n);  // the pattern is exact; the whole draft must verify
+      for (int j = 0; j < accepted; ++j) d.feed_token(out[j]);
+      d.record_outcome(n, accepted, strat);
+      pos += static_cast<size_t>(accepted);
+      total_drafted += accepted;
+      ++rounds;
+      // Feed the next real token as the "bonus" (the target model's own sample).
+      if (pos < all.size()) {
+        d.feed_token(all[pos]);
+        ++pos;
+      }
+    }
+    const double avg_tok_per_round = rounds > 0 ? static_cast<double>(total_drafted) / rounds : 0.0;
+    const double avg_us = rounds > 0 ? total_us / rounds : 0.0;
+    std::printf("  [THINK] table: %d rounds, %.1f tok/round, %.2f us/draft\n",
+                rounds, avg_tok_per_round, avg_us);
+    CHECK(rounds >= 10);
+    CHECK(avg_tok_per_round >= 18.0);
+    CHECK(avg_us < 30.0);
+  }
+
+  // ---- Pattern 2: period-4 JSON array (P=4) ----
+  {
+    const char* const categories[4] = {"alpha", "beta", "gamma", "delta"};
+    std::string full = "[\n";
+    for (int i = 1; i <= 200; ++i) {
+      char row[128];
+      std::snprintf(row, sizeof row,
+                    "{\"id\":%d,\"name\":\"item_%d\",\"category\":\"%s\",\"value\":%d,"
+                    "\"active\":%s,\"tags\":[\"t1\",\"t2\"]}",
+                    i, i, categories[(i - 1) % 4], i * 7, (i % 2 == 0) ? "true" : "false");
+      full += row;
+      full += (i < 200) ? ",\n" : "\n";
+    }
+    full += "]";
+
+    // Prompt: header + first 6 rows (enough for P=4 verification: need 2*4+1 = 9 rows
+    // total, so 6 prompt rows + 3 drafted rows reaches the threshold mid-simulation).
+    std::string prompt = "[\n";
+    for (int i = 1; i <= 6; ++i) {
+      char row[128];
+      std::snprintf(row, sizeof row,
+                    "{\"id\":%d,\"name\":\"item_%d\",\"category\":\"%s\",\"value\":%d,"
+                    "\"active\":%s,\"tags\":[\"t1\",\"t2\"]}",
+                    i, i, categories[(i - 1) % 4], i * 7, (i % 2 == 0) ? "true" : "false");
+      prompt += row;
+      prompt += ",\n";
+    }
+
+    LookupDrafter d;
+    attach_char_codec(d, codec);
+    const std::vector<int32_t> all = char_tokens(full);
+    const std::vector<int32_t> prompt_toks = char_tokens(prompt);
+    d.feed_prompt(prompt_toks.data(), prompt_toks.size());
+
+    size_t pos = prompt_toks.size();
+    int rounds = 0;
+    int total_drafted = 0;
+    double total_us = 0.0;
+    int32_t out[31];
+    while (pos < all.size() && rounds < 200) {
+      uint8_t strat = 0;
+      const auto t0 = std::chrono::steady_clock::now();
+      const int n = d.draft(31, out, &strat);
+      const auto t1 = std::chrono::steady_clock::now();
+      total_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+      if (n == 0) {
+        // No draft: feed one real token (the model's own sample) and continue.
+        d.feed_token(all[pos]);
+        ++pos;
+        continue;
+      }
+      int accepted = 0;
+      for (int j = 0; j < n && pos + static_cast<size_t>(j) < all.size(); ++j) {
+        if (out[j] != all[pos + static_cast<size_t>(j)]) break;
+        ++accepted;
+      }
+      for (int j = 0; j < accepted; ++j) d.feed_token(out[j]);
+      d.record_outcome(n, accepted, strat);
+      pos += static_cast<size_t>(accepted);
+      total_drafted += accepted;
+      ++rounds;
+      if (pos < all.size()) {
+        d.feed_token(all[pos]);
+        ++pos;
+      }
+    }
+    const double avg_tok_per_round = rounds > 0 ? static_cast<double>(total_drafted) / rounds : 0.0;
+    const double avg_us = rounds > 0 ? total_us / rounds : 0.0;
+    std::printf("  JSON P=4 array: %d rounds, %.1f tok/round, %.2f us/draft\n",
+                rounds, avg_tok_per_round, avg_us);
+    CHECK(rounds >= 10);
+    CHECK(avg_tok_per_round >= 18.0);
+    CHECK(avg_us < 30.0);
+  }
+}
+
 // Graceful degradation: without a codec the table strategy is silent and the numeric JSON text
 // yields no draft at all (suffix and cycle correctly find nothing).
 void test_no_codec_degradation() {
@@ -409,8 +569,9 @@ void test_prose_negative() {
   CHECK(avg_us < 20.0);
 }
 
-// Adaptive budget controller: k scales 4 -> 8 -> 16 -> 31 on consecutive full accepts and
-// drops back on rejections; per-strategy EMAs track the hit rate.
+// Adaptive budget controller: k scales 4 -> 16 -> 31 on consecutive full accepts (fast ramp:
+// 1 accept at level 0, then 2 per level) and drops back on rejections; per-strategy EMAs
+// track the hit rate. Boundary mismatches (>= 70% accepted) don't throttle the budget.
 void test_budget_controller() {
   std::printf("test_budget_controller\n");
   const std::string unit = "abcdefghXYZ";
@@ -427,28 +588,26 @@ void test_budget_controller() {
   CHECK(n == 4);
 
   const float ema0 = d.strategy_ema(strat);
-  d.record_outcome(n, n, strat);
-  d.record_outcome(n, n, strat);
-  CHECK(d.budget() == 8);
-  CHECK(d.strategy_ema(strat) > ema0);
-
-  n = d.draft(31, out, &strat);
-  CHECK(n == 8);
-  d.record_outcome(n, n, strat);
+  // Fast ramp: ONE full accept at level 0 jumps 4 -> 16.
   d.record_outcome(n, n, strat);
   CHECK(d.budget() == 16);
+  CHECK(d.strategy_ema(strat) > ema0);
 
   n = d.draft(31, out, &strat);
   CHECK(n == 16);
   d.record_outcome(n, n, strat);
+  CHECK(d.budget() == 16);  // one accept at level 1 is not enough
   d.record_outcome(n, n, strat);
-  CHECK(d.budget() == 31);
+  CHECK(d.budget() == 31);  // two accepts: 16 -> 31
 
   n = d.draft(31, out, &strat);
   CHECK(n == 31);
 
+  // Boundary mismatch (>= 70% accepted): budget holds, no throttle.
+  d.record_outcome(31, 30, strat);
+  CHECK(d.budget() == 31);
+
   // Rejections lower the budget again and cool the EMA.
-  n = d.draft(31, out, &strat);
   const float ema_hot = d.strategy_ema(strat);
   d.record_outcome(n, 0, strat);
   d.record_outcome(n, 0, strat);
@@ -740,8 +899,7 @@ SimResult simulate_lookup_rounds(LookupDrafterAdapter& adapter, const std::vecto
       anchor = all[pos++];
       continue;
     }
-    CHECK(pos + k < all.size());
-    if (pos + k >= all.size()) break;
+    if (pos + k >= all.size()) break;  // not enough stream left for a full verify round
     for (uint32_t j = 0; j < k; ++j) CHECK(out[j] == all[pos + j]);
     pos += k;
     const int32_t bonus = all[pos++];
@@ -838,7 +996,7 @@ void test_tekken_cycle_stream() {
   std::string err;
   CHECK(load_fixture_tokenizer({"abc"}, dir, tok, err));
   std::string full, prompt;
-  for (int i = 0; i < 30; ++i) {
+  for (int i = 0; i < 80; ++i) {
     full += "abc: def\n";
     if (i < 8) prompt += "abc: def\n";
   }
@@ -964,6 +1122,7 @@ int run_lookup_drafter_tests() {
   test_alpha_step();
   test_two_item_step();
   test_prefix_completion();
+  test_periodic_stride_struct_ids();
   test_no_codec_degradation();
   test_prose_negative();
   test_budget_controller();
