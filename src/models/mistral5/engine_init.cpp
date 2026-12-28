@@ -68,8 +68,10 @@ Mistral5Engine::~Mistral5Engine() {
         if (e)
             cuda_event_destroy(e);
     for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_, scan_stream_})
-        if (s)
+        if (s) {
+            gpu::release_q6_dp4a_scratch(s);
             cuda_stream_destroy(s);
+        }
 }
 
 // Run once to size, then again with the allocated base. Auxiliary MoE work has
@@ -279,7 +281,10 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     if (!opts.lora_dir.empty() && !adapter.load(opts.lora_dir, opts.lora_scale, err, opts.lora_partial, &c))
         return false;
     DeviceInfo dev;
-    if (!query_device_info(0, dev, err) || !cuda_stream_create(stream_, err, -1) ||
+    if (!query_device_info(0, dev, err))
+        return false;
+    gpu::cache_decode_grid_hint();
+    if (!cuda_stream_create(stream_, err, -1) ||
         !cuda_stream_create(moe_aux_stream_, err) || !cuda_stream_create(copy_stream_, err) ||
         !cuda_stream_create(evict_stream_, err) || !cuda_stream_create(scan_stream_, err, -1) || !cuda_event_create_disable_timing(copied_, err) ||
         !cuda_event_create_disable_timing(evicted_, err) ||
@@ -427,8 +432,14 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
             !gpu::ensure_q6_dp4a_scratch(moe_aux_stream_, q8_b, c.dim, err))
             return false;
     }
-    return load_weights(ar, refs, adapter, err) && adapter.verify_all_applied(err) && cuda_sync(err) &&
-           kernels::dsa_gvr_init_scratch(err) && init_store(ar, dir, opts, err) && reset(err);
+    if (!load_weights(ar, refs, adapter, err) || !adapter.verify_all_applied(err) || !cuda_sync(err) ||
+        !kernels::dsa_gvr_init_scratch(err) || !init_store(ar, dir, opts, err))
+        return false;
+    if (workspace(ws_base_) != ws) {
+        err = "workspace size drifted after initialization";
+        return false;
+    }
+    return reset(err);
 }
 
 bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap& r, Mistral5LoraAdapter& adapter,

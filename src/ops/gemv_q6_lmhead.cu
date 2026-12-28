@@ -3875,6 +3875,7 @@ bool q6_repack_bitplane_inplace(const Q6Matrix& w, void* stream, std::string& er
 }
 
 uint64_t gemv_q6_lmhead_screen_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t max_batch, uint32_t max_top_k) {
+    cache_decode_grid_hint();
     const uint32_t b = (max_batch > 8u) ? 8u : ((max_batch == 0u) ? 1u : max_batch);
     const uint32_t k = (max_top_k > 64u) ? 64u : ((max_top_k == 0u) ? 1u : max_top_k);
     const uint32_t max_tiles = (rows + 15u) / 16u;
@@ -4145,6 +4146,7 @@ static_assert(topk_bytes(true, 2048, 8, 64) <= (1u << 20));
 }  // namespace
 
 uint64_t gemv_q6_lmhead_topk_scratch_bytes(uint32_t cols, uint32_t batch, uint32_t top_k) {
+    cache_decode_grid_hint();
     return topk_bytes(large_blackwell_decode(), cols, batch, top_k);
 }
 
