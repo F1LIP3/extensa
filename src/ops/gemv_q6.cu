@@ -4043,7 +4043,10 @@ hc_norm_down_cluster4_q6_b1_kernel(const uint8_t* __restrict__ blocks,
         iw = ld_cg_u4(block_inject_bf16 + static_cast<size_t>(group) * kCols + static_cast<size_t>(s) * kHidden + tid * 8u);
     }
 
-    if constexpr (PdlV2) ::extensa::pdl_wait();
+    if constexpr (PdlV2) {
+        ::extensa::pdl_wait();
+        ::extensa::pdl_trigger();
+    }
 
     const float* const in_coh = PdlV2 ? pdl_coherent(R_or_xn) : R_or_xn;
     const float gs0 = ue4m3_to_f32(static_cast<uint8_t>((gs_w >> ((c >> 1) * 8u)) & 0xFFu));
@@ -4113,7 +4116,6 @@ hc_norm_down_cluster4_q6_b1_kernel(const uint8_t* __restrict__ blocks,
         }
         *cl.map_shared_rank(&s_cta[s][tid], 0) = v;
     }
-    if constexpr (PdlV2) ::extensa::pdl_trigger();
     cl.sync();
     if (s != 0u) return;
 
@@ -4236,7 +4238,10 @@ hc_down_cluster8_q6_tc_kernel(const uint8_t* __restrict__ blocks,
         iw = ld_cg_u4(block_inject_bf16 + static_cast<size_t>(group) * kCols + sk * 1024u + tid * 8u);
     }
 
-    if constexpr (PdlV2) ::extensa::pdl_wait();
+    if constexpr (PdlV2) {
+        ::extensa::pdl_wait();
+        ::extensa::pdl_trigger();
+    }
     const float* const xn_coh = PdlV2 ? pdl_coherent(xn) : xn;
 
     // Issue step 1 weight loads before consuming step 0's MMAs.
@@ -4323,7 +4328,6 @@ hc_down_cluster8_q6_tc_kernel(const uint8_t* __restrict__ blocks,
         const float iv = (s_inj_w[tid][0] + s_inj_w[tid][1]) + (s_inj_w[tid][2] + s_inj_w[tid][3]);
         *cl.map_shared_rank(&s_cta_inj[sk][tid], 0) = iv;
     }
-    if constexpr (PdlV2) ::extensa::pdl_trigger();
     cl.sync();
     if (sk != 0u) return;
 
@@ -4586,6 +4590,7 @@ router_gemv_bf16_bw120_kernel(const uint16_t* __restrict__ w_bf16,
     accum_chunk(w0, tid);
     const uint4 w1 = ld_cg_u4(w_vec + tid + 128u);
     accum_chunk(w1, tid + 128u);
+    if constexpr (PdlV2) ::extensa::pdl_trigger();
 
     __shared__ float smem[B][4];
 #pragma unroll
@@ -4602,7 +4607,6 @@ router_gemv_bf16_bw120_kernel(const uint16_t* __restrict__ w_bf16,
             if (tid == 0u) logits[static_cast<size_t>(t) * kRows + row] = total;
         }
     }
-    if constexpr (PdlV2) ::extensa::pdl_trigger();
 }
 
 // B2a (B=5..8): 128-CTA, 4-warp (128t), 2 rows/CTA PDL BF16 router GEMV [256, 2048] -> logits [B, 256] FP32.
@@ -4671,6 +4675,7 @@ router_gemv_bf16_2r_bw120_kernel(const uint16_t* __restrict__ w_bf16,
     const uint4 wa1 = ld_cg_u4(w_vec0 + tid + 128u);
     const uint4 wb1 = ld_cg_u4(w_vec1 + tid + 128u);
     accum_pair(wa1, wb1, tid + 128u);
+    if constexpr (PdlV2) ::extensa::pdl_trigger();
 
     __shared__ float smem[2][B][4];
 #pragma unroll
@@ -4696,7 +4701,6 @@ router_gemv_bf16_2r_bw120_kernel(const uint16_t* __restrict__ w_bf16,
             }
         }
     }
-    if constexpr (PdlV2) ::extensa::pdl_trigger();
 }
 
 // B2b-1 (B=1): 513-CTA, 2-warp (64t), 16-val/lane uint4 fused [1024, 2048] MXFP8 SwiGLU + shared_expert_gate.
@@ -4763,7 +4767,10 @@ shared_gate_up_swiglu_bw120_b1_kernel(const uint8_t* __restrict__ gate_w,
     const uint8_t sg0 = ld_cg_u8(gs_r + blk0);
     const uint8_t su0 = ld_cg_u8(us_r + blk0);
 
-    if constexpr (PdlV2) ::extensa::pdl_wait();
+    if constexpr (PdlV2) {
+        ::extensa::pdl_wait();
+        ::extensa::pdl_trigger();
+    }
     const float* const x_coh = PdlV2 ? pdl_coherent(x_f32) : x_f32;
 
     float acc_g = 0.0f, acc_u = 0.0f;
@@ -4813,7 +4820,6 @@ shared_gate_up_swiglu_bw120_b1_kernel(const uint8_t* __restrict__ gate_w,
         const float u = s_u[0] + s_u[1];
         inter_f16[row] = f32_to_f16_clamped(bw120_silu_safe(g) * u);
     }
-    if constexpr (PdlV2) ::extensa::pdl_trigger();
 }
 
 // B2b-2 (B=1): 512-CTA, 2-warp (64t), 2 rows/warp, 16-val/lane uint4 MXFP8 [2048, 512] Down (+ optional SharedScale).
@@ -4963,7 +4969,10 @@ shared_gate_up_swiglu_cluster4_tc_kernel(const uint8_t* __restrict__ gate_w,
     uint8_t s1_cur = ld_cg_u8(s_r1 + blk0);
     uint2 sg_wb = has_sg ? ld_cg_u2(exp_gate_bf16 + q * 512u + tid * 4u) : make_uint2(0u, 0u);
 
-    if constexpr (PdlV2) ::extensa::pdl_wait();
+    if constexpr (PdlV2) {
+        ::extensa::pdl_wait();
+        ::extensa::pdl_trigger();
+    }
     const float* const x32_coh = PdlV2 ? pdl_coherent(x_f32) : x_f32;
     const uint16_t* const x16_coh = (!XFromF32 && PdlV2) ? pdl_coherent(x_f16) : x_f16;
 
@@ -5060,7 +5069,6 @@ shared_gate_up_swiglu_cluster4_tc_kernel(const uint8_t* __restrict__ gate_w,
         const float sv = (s_sg[tid][0] + s_sg[tid][1]) + (s_sg[tid][2] + s_sg[tid][3]);
         *cl.map_shared_rank(&s_cta_sg[q][tid], 0) = sv;
     }
-    if constexpr (PdlV2) ::extensa::pdl_trigger();
     cl.sync();
     if (q != 0u) return;
 
