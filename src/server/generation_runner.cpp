@@ -669,15 +669,18 @@ void run_generation(socket_t fd,
             res.stop_reason = StopReasonKind::Eos;
         } else if (emit_generated_tok(cur_tok)) {
             std::vector<int32_t> step_toks;
+            bool complete_round = false;
             while (generated.size() < max_tokens && res.client_alive) {
                 if (std::chrono::steady_clock::now() >= metrics.next_update) metrics.publish();
                 if (cancel_check.is_cancelled()) {
                     if (shutting_down()) return;
-                    // Only the poll after a fully emitted step qualifies. A failed send exits the loop.
-                    res.cancel_decode(engine, !step_toks.empty() && params.images.empty() && !server_stop_requested(),
+                    // Only the poll after a fully emitted step qualifies (both speculative and non-speculative).
+                    // A failed send exits the loop.
+                    res.cancel_decode(engine, complete_round && params.images.empty() && !server_stop_requested(),
                                       prompt_ids, generated, res.err);
                     break;
                 }
+                complete_round = false;
                 if (params.mistral_tool_prefix && params.mistral_tool_prefix->is_constraining()) {
                     if (!forced_decoder.next(cur_tok, generated, cur_tok, res.err)) {
                         res.stop_reason = StopReasonKind::Error;
@@ -706,6 +709,7 @@ void run_generation(socket_t fd,
                         if (generated.size() >= max_tokens) break;
                     }
                     if (stop_now) break;
+                    complete_round = !step_toks.empty();
                 } else {
                     if (!engine.forward_token_and_sample(cur_tok, params.sampling, generated, cur_tok, res.err,
                                                          params.grammar_runner.get(),
@@ -718,6 +722,7 @@ void run_generation(socket_t fd,
                         break;
                     }
                     if (!emit_generated_tok(cur_tok)) break;
+                    complete_round = true;
                 }
             }
         }

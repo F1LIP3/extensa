@@ -143,6 +143,7 @@ struct Qwen4Engine::PrefillChunk {
     int32_t next_prev_tok2{};
     bool ple_fetch_ok{};
     std::string ple_fetch_err{};
+    PleFetchStatsDelta ple_fetch_stats{};
     std::thread ple_fetch_thread{};
     std::thread bounce_pref_thread{};
     bool bounce_pref_ok{true};

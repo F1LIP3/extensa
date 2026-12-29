@@ -747,6 +747,19 @@ struct ScriptedEngine {
     std::vector<std::vector<int32_t>> rankings;       // per masked sample: token IDs, most likely first
     size_t masked_samples{0};
     ServeEngineStats stats{};
+
+    // Reset only per-request fields (leaving `stats` immutable for concurrent Metrics::publish reads).
+    void reset_for_request() {
+        script.clear();
+        samples = 0;
+        prompt.clear();
+        ckpt_hints.clear();
+        sys_hint = 0;
+        forwarded.clear();
+        grammar_active.clear();
+        rankings.clear();
+        masked_samples = 0;
+    }
 };
 
 ServeEngine bind(ScriptedEngine* st) {
@@ -969,7 +982,7 @@ void test_mistral_http_server() {
         return ids;
     };
     const auto post = [&](const char* path, const std::string& body, const std::vector<int32_t>& script) {
-        st = ScriptedEngine{};
+        st.reset_for_request();
         st.script = script;
         return roundtrip(port, path, body);
     };
@@ -1146,7 +1159,7 @@ void test_mistral_http_server() {
     };
     const auto masked = [&](const std::string& fields, std::vector<std::vector<int32_t>> rankings,
                             const std::vector<int32_t>& script) {
-        st = ScriptedEngine{};
+        st.reset_for_request();
         st.rankings = std::move(rankings);
         st.script = script;
         return render(roundtrip(port, "/v1/chat/completions", "{" + hi + "," + fields + "}"));

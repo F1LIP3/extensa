@@ -77,6 +77,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                                    server::ToolChoiceRunner* tool_choice) {
     using S = Qwen4A3BShape;
     using Clock = std::chrono::steady_clock;
+    assert_gpu_owner_thread();
     out_tokens.clear();
     if (max_new_tokens == 0) return true;
 
@@ -120,6 +121,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const uint32_t B = std::min<uint32_t>(drafter_->block_size(), spec_window_);
     const uint32_t rem_ctx = static_cast<uint32_t>(max_ctx_ - static_cast<uint32_t>(pos_));
     const uint32_t max_V = std::min<uint32_t>({B, max_new_tokens, rem_ctx});
+    MutationGuard mut_guard(engine_state_);
 
     // 1. Grammar/ToolChoice Forced Speculation (0.00 ms draft!) OR Stage 6A O(1) Online Suffix Automaton (SAM)
     //    + Cross-Request Suffix Cache (EXTENSA_SUFFIX_CACHE=1 default, strictly lossless at T=0 and T>0!)
@@ -1784,6 +1786,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     ++stats_.spec_rounds;
     stats_.spec_drafted += n_draft_verify;
     stats_.spec_accepted += (accepted - 1u);
+    mut_guard.commit();
+    EXTENSA_ASSERT(pos_ > 0 && static_cast<size_t>(pos_) == history_tokens_.size());
     return true;
 }
 

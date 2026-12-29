@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <optional>
 
 namespace extensa::models::qwen4_moe {
 
@@ -266,22 +267,20 @@ bool Qwen4Engine::configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts
 }
 
 bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushed) {
+    assert_gpu_owner_thread();
     if (out_flushed) *out_flushed = 0u;
     if (!disk_cache_.enabled()) return true;
 
     uint32_t flushed = 0u;
 
     // 1. Capture live engine state into RAM (or force-flush streaming directly to disk above the elastic RAM budget).
-    // Sleep and stop can run right after a failed request, before the next-request reset. Every forward
-    // path commits prev_tok1_/prev_tok2_ before touching layer state and advances pos_/history only on
-    // success, so a partial layer failure breaks this invariant: skip capture of such dirty live state.
-    const size_t n_hist = history_tokens_.size();
-    const bool live_clean = n_hist >= 2u && static_cast<size_t>(pos_) == n_hist &&
-                            prev_tok1_ == history_tokens_[n_hist - 1u] &&
-                            prev_tok2_ == history_tokens_[n_hist - 2u] && cuda_is_healthy();
+    // Sleep and stop can run right after a failed or salvaged request; only Clean state with matching pos/history
+    // is checkpoint-consistent (replaces the fragile [T,T] prev_tok1_/prev_tok2_ heuristic).
+    const bool live_clean = (engine_state_ == EngineState::Clean) &&
+                            static_cast<size_t>(pos_) == history_tokens_.size() && cuda_is_healthy();
     std::string live_err;
     bool live_ok = true;
-    if (!last_req_aborted_ && !has_multimodal_history_ && !history_tokens_.empty() &&
+    if (engine_state_ != EngineState::SalvagedAbort && !has_multimodal_history_ && !history_tokens_.empty() &&
         pos_ >= static_cast<int32_t>(disk_cache_.min_persist_tokens())) {
         bool stream_saved = false;
         if (!live_clean) {
@@ -349,6 +348,7 @@ uint32_t Qwen4Engine::kv_spill_pages() const {
 bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_flush, bool* out_stream_saved,
                                         RadixPrefixCache::Role role, bool skip_disk_save) {
     using KV = kernels::QsaKvView;
+    assert_gpu_owner_thread();
     if (out_stream_saved) *out_stream_saved = false;
     if (has_multimodal_history_ || history_tokens_.empty() || pos_ <= 0) return true;
     if (!sync_commit_stream(err)) return false;
@@ -756,6 +756,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                                           uint32_t sys_hint,
                                           bool full_prompt) {
     using KV = kernels::QsaKvView;
+    assert_gpu_owner_thread();
     out_restored_tokens = 0u;
     if (!disk_cache_.enabled() || prompt.empty()) return false;
     const size_t longest_disk_n = disk_cache_.find_longest_prefix_len(prompt, allow_exact);
@@ -783,6 +784,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         uint64_t file_bytes = 0;
         bool touched_live = false;
         bool hard_engine_err = false;
+        std::optional<MutationGuard> stream_mut_guard;
         double prep_ms = 0.0, cons_total_ms = 0.0, cons_vram_ms = 0.0, cons_host_ms = 0.0, cons_nvme_ms = 0.0;
         uint32_t n_vram = 0u, n_host = 0u, n_nvme = 0u;
         uint32_t expected_stream_pages = 0u;
@@ -817,6 +819,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                 written_stream_pages = 0u;
                 stream_page_seen.assign(need_pages, 0u);
                 touched_live = true;
+                stream_mut_guard.emplace(engine_state_);
                 auto fail_hard = [&]() -> bool {
                     hard_engine_err = true;
                     return false;
@@ -905,6 +908,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                 err = !derr.empty() ? derr : "CUDA/OOM error during streaming disk prefix restore";
             }
             if (touched_live) {
+                if (stream_mut_guard) stream_mut_guard->commit_as(EngineState::Dirty);
                 std::string reset_err;
                 if (!reset(reset_err) && err.empty()) err = reset_err;
             }
@@ -928,6 +932,8 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         round_decode_hits_ = 0;
         round_decode_misses_ = 0;
         decode_miss_ema_ = 0.25f;
+        if (stream_mut_guard) stream_mut_guard->commit();
+        EXTENSA_ASSERT(static_cast<size_t>(pos_) == history_tokens_.size());
 
         if (full_prompt && history_tokens_ == prompt) track_disk_prompt(disk_cache_, prompt);
         out_restored_tokens = static_cast<uint32_t>(history_tokens_.size());
@@ -1009,6 +1015,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
 
 bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& err) {
     using KV = kernels::QsaKvView;
+    assert_gpu_owner_thread();
     const uint64_t page_bytes = kv_page_bytes();
     const uint32_t expected_pages =
         cp.pos > 0 ? ((static_cast<uint32_t>(cp.pos) + KV::kPageTokens - 1u) / KV::kPageTokens) : 0u;
@@ -1027,7 +1034,9 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     if (!flush_deferred_borrowed_slots(err)) return false;
     EXTENSA_ASSERT(deferred_active_slots_ == 0xFFFFFFFFu);
 
+    MutationGuard mut_guard(engine_state_);
     auto fail_and_reset = [&]() -> bool {
+        mut_guard.commit_as(EngineState::Dirty);
         std::string reset_err;
         if (!reset(reset_err) && !reset_err.empty()) {
             err += "; reset failed: " + reset_err;
@@ -1111,6 +1120,8 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     round_decode_hits_ = 0;
     round_decode_misses_ = 0;
     decode_miss_ema_ = 0.25f;
+    mut_guard.commit();
+    EXTENSA_ASSERT(static_cast<size_t>(pos_) == history_tokens_.size());
     return true;
 }
 
@@ -1133,6 +1144,7 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
                                                         bool& out_engine_dirty,
                                                         std::string& err) {
     using Status = server::CompactPrefixStatus;
+    assert_gpu_owner_thread();
     out_engine_dirty = false;
     err.clear();
 
@@ -1153,7 +1165,7 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
     if (radix_cache_.find_exact(target_tokens) != nullptr) {
         return Status::Skipped;
     }
-    if (history_tokens_.size() == target_tokens.size() &&
+    if (is_live_clean() && history_tokens_.size() == target_tokens.size() &&
         static_cast<size_t>(pos_) == target_tokens.size() &&
         std::equal(history_tokens_.begin(), history_tokens_.end(), target_tokens.begin())) {
         return Status::Skipped;
@@ -1168,17 +1180,17 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
     // before restoring base_cp so clients that resend reasoning on Turn 2 keep fast radix restore
     // instead of replaying Turn 1 from base_cp!
     const bool already_at_base =
-        (history_tokens_.size() == base_tokens.size() &&
+        (is_live_clean() && history_tokens_.size() == base_tokens.size() &&
          static_cast<size_t>(pos_) == base_tokens.size() &&
          std::equal(history_tokens_.begin(), history_tokens_.end(), base_tokens.begin()));
     if (!already_at_base) {
-        if (!last_req_aborted_ && history_tokens_.size() > base_tokens.size() &&
+        if (is_live_clean() && history_tokens_.size() > base_tokens.size() &&
             static_cast<size_t>(pos_) == history_tokens_.size()) {
             std::string perr;
             if (!save_checkpoint_entry(perr, /*force_streaming_flush=*/false, nullptr,
                                        RadixPrefixCache::Role::Optional, /*skip_disk_save=*/true)) {
                 err = perr.empty() ? "failed to park live branch before compaction" : perr;
-                last_req_aborted_ = true;
+                engine_state_ = EngineState::Dirty;
                 out_engine_dirty = true;
                 return Status::Error;
             }
@@ -1196,11 +1208,10 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
             }
         }
         if (!restore_checkpoint_entry(*base_cp, err)) {
-            last_req_aborted_ = true;
+            engine_state_ = EngineState::Dirty;
             out_engine_dirty = true;
             return Status::Error;
         }
-        last_req_aborted_ = false;
     }
 
     // If preempted right after restore, live state is 100% clean at base_tokens (ready for instant continuation!).
@@ -1216,7 +1227,7 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
         // The pre-<think> base_cp remains intact and protected in radix_cache_.
         std::string rerr;
         if (!reset(rerr)) {
-            last_req_aborted_ = true;
+            engine_state_ = EngineState::Dirty;
             out_engine_dirty = true;
             err = rerr.empty() ? "post-cancel engine reset failed" : ("post-cancel engine reset failed: " + rerr);
             return Status::Error;
@@ -1232,7 +1243,7 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
 
     // Store as Optional leaf so base_cp stays Role::Prompt-protected while sharing all completed KV pages!
     if (!save_checkpoint_entry(err, /*force_streaming_flush=*/false, nullptr, RadixPrefixCache::Role::Optional)) {
-        last_req_aborted_ = true;
+        engine_state_ = EngineState::Dirty;
         out_engine_dirty = true;
         return Status::Error;
     }
@@ -2155,12 +2166,26 @@ bool Qwen4Engine::finish_decode_ple(uint8_t* dst, std::string& err) {
 bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
                                              uint32_t n_tok,
                                              uint8_t* dst_fp8,
-                                             std::string& err) {
+                                             std::string& err,
+                                             PleFetchStatsDelta* out_stats) {
     using S = Qwen4A3BShape;
+    auto add_ram_hits = [&](uint64_t delta) {
+        if (out_stats != nullptr) out_stats->ram_hits += delta;
+        else stats_.ple_ram_hits += delta;
+    };
+    auto add_ssd_io = [&](uint64_t reads, double ms) {
+        if (out_stats != nullptr) {
+            out_stats->ssd_reads += reads;
+            out_stats->io_ms += ms;
+        } else {
+            stats_.ple_ssd_reads += reads;
+            stats_.ple_io_ms += ms;
+        }
+    };
     const uint32_t total = n_tok * S::kPleNumHeads;
     if (w_->ple.is_ram_resident()) {
         w_->ple.fetch_rows_ram(row_ids, total, dst_fp8);
-        stats_.ple_ram_hits += total;
+        add_ram_hits(total);
         return true;
     }
     std::vector<uint64_t> miss_rows;
@@ -2175,7 +2200,7 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
             std::memcpy(dst_fp8 + static_cast<size_t>(i) * S::kPleRowDim,
                         ple_cache_data_.data() + static_cast<size_t>(idx) * S::kPleRowDim,
                         S::kPleRowDim);
-            ++stats_.ple_ram_hits;
+            add_ram_hits(1u);
         } else {
             miss_rows.push_back(gid);
             miss_pos.push_back(i);
@@ -2244,8 +2269,7 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
                 offset += req.nbytes;
             }
             if (!w_->ple.io.read_batch(reqs.data(), reqs.size(), err)) return false;
-            stats_.ple_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            stats_.ple_ssd_reads += reqs.size();
+            add_ssd_io(reqs.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 
             for (size_t i = 0; i < sorted_pos.size(); ++i) {
                 const uint32_t u_idx = sorted_uidx[i];
@@ -2266,8 +2290,7 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
                 const size_t cnt = std::min<size_t>(128u, uniq_rows.size() - off);
                 if (!w_->ple.fetch_rows(uniq_rows.data() + off, cnt, tmp.data() + off * S::kPleRowDim, err)) return false;
             }
-            stats_.ple_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            stats_.ple_ssd_reads += uniq_rows.size();
+            add_ssd_io(uniq_rows.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 
             for (size_t i = 0; i < sorted_pos.size(); ++i) {
                 const uint32_t u_idx = sorted_uidx[i];

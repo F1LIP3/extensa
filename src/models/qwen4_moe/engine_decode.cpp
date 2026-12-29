@@ -240,59 +240,6 @@ inline bool maybe_stage_nvme_kv_pages(EngineT* self,
     return true;
 }
 
-// Phase 14B: Thread-local handoff from resolve_and_run_moe_batch() -> forward_chunk() so MoE combine fuses
-// directly into HC post-residual + next RMSNorm with zero edits to engine.hpp!
-struct PendingMoeCombine {
-    const Qwen4Engine* owner{nullptr};
-    uint32_t has_gpu_mask{0u};
-    uint32_t has_cpu_mask{0u};
-    bool cpu_out_f16{false};
-    bool defer_combine{false};
-    bool valid{false};
-    const uint16_t* mapped_cpu_out_f16{nullptr};
-};
-
-thread_local PendingMoeCombine tl_pending_moe_combine{};
-
-struct ScopedPendingMoeCombineClear {
-    ~ScopedPendingMoeCombineClear() { tl_pending_moe_combine = {}; }
-};
-
-// all_vram B=1 decode: forward_token() redirects into forward_chunk()'s fused batched lambdas + all_vram graph.
-// The marker stops forward_chunk() from routing batch=1 straight back to forward_token() (zero engine.hpp edits).
-thread_local bool tl_b1_graph_redirect = false;
-
-struct ScopedB1GraphRedirect {
-    ScopedB1GraphRedirect() {
-        EXTENSA_ASSERT(!tl_b1_graph_redirect);
-        tl_b1_graph_redirect = true;
-    }
-    ~ScopedB1GraphRedirect() { tl_b1_graph_redirect = false; }
-    ScopedB1GraphRedirect(const ScopedB1GraphRedirect&) = delete;
-    ScopedB1GraphRedirect& operator=(const ScopedB1GraphRedirect&) = delete;
-};
-
-// forward_token_and_sample() greedy request: the redirected all_vram B=1 graph may replace the full lm_head with a
-// fused (screened) argmax into d_argmax_id_ (b1_lmhead_mode = 2). forward_chunk() sets `done` only when it actually
-// did so; otherwise d_logits_ holds the exact full logits and the caller falls back to sample_next().
-// Plain forward_token() never sets `requested`, so dump-logits & friends always get full d_logits_.
-struct B1GreedyArgmaxRequest {
-    bool requested{false};
-    bool done{false};
-};
-thread_local B1GreedyArgmaxRequest tl_b1_greedy{};
-
-struct ScopedB1GreedyArgmaxRequest {
-    ScopedB1GreedyArgmaxRequest() {
-        EXTENSA_ASSERT(!tl_b1_greedy.requested);
-        tl_b1_greedy = B1GreedyArgmaxRequest{true, false};
-    }
-    ~ScopedB1GreedyArgmaxRequest() { tl_b1_greedy = B1GreedyArgmaxRequest{}; }
-    bool done() const { return tl_b1_greedy.done; }
-    ScopedB1GreedyArgmaxRequest(const ScopedB1GreedyArgmaxRequest&) = delete;
-    ScopedB1GreedyArgmaxRequest& operator=(const ScopedB1GreedyArgmaxRequest&) = delete;
-};
-
 }  // namespace
 
 bool Qwen4Engine::run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready) {
@@ -639,7 +586,13 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
 }
 
 bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::string& err) {
+    return forward_token_impl(token_id, compute_logits, err, nullptr);
+}
+
+bool Qwen4Engine::forward_token_impl(int32_t token_id, bool compute_logits, std::string& err,
+                                     ForwardChunkOptions* b1_opts) {
     using S = Qwen4A3BShape;
+    assert_gpu_owner_thread();
     if (pos_ < 0 || static_cast<uint32_t>(pos_) >= max_ctx_) {
         err = "context length exceeded (max_ctx=" + std::to_string(max_ctx_) + ")";
         return false;
@@ -653,7 +606,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
     // instead of ~950 eager launches/token below. Every condition here is also required by forward_chunk()'s
     // graph gate; forward_chunk() re-checks after its housekeeping and stays correct (eager batched) if a
     // rare mid-call flip (e.g. NVMe KV spill) disables the graph.
-    if (!tl_b1_graph_redirect) {
+    if (b1_opts == nullptr || !b1_opts->b1_graph_redirect) {
         const bool all_vram_tok = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts &&
                                    w_->sc6_outlier_count == 0u && d_expert_to_slot_ != nullptr &&
                                    w_->expert_cache_vram.base() != nullptr);
@@ -661,14 +614,19 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         if (all_vram_tok && !blas_.is_sm61() && decode_graphs_.enabled(/*all_vram=*/true) && decode_graphs_.is_initialized() &&
             !profile_ && !has_nvme_spilled_kv() && rope_delta_ == 0 && d_idx_scores_ == d_idx_scores_static_ &&
             static_cast<uint64_t>(pos_) + 1ull <= kStaticIdxScoresMaxCtx) {
-            ScopedB1GraphRedirect redirect;
-            return forward_chunk(&token_id, 1u, compute_logits, err);
+            ForwardChunkOptions local_opts{};
+            ForwardChunkOptions* opts = b1_opts ? b1_opts : &local_opts;
+            opts->b1_graph_redirect = true;
+            return forward_chunk(&token_id, 1u, compute_logits, err,
+                                 false, false, nullptr, nullptr, nullptr, 0u, 0u,
+                                 nullptr, nullptr, 0u, nullptr, TreeSpecDesc{}, opts);
         }
     }
     if (token_id < 0 || static_cast<uint32_t>(token_id) >= S::kVocabSize) {
         err = "token_id out of vocab range: " + std::to_string(token_id);
         return false;
     }
+    MutationGuard mut_guard(engine_state_);
     uint64_t ple_rows[S::kPleNumHeads];
     compute_ple_row_ids(token_id, prev_tok1_, prev_tok2_, w_->ple, ple_rows);
     ScopedPleWait ple_wait;
@@ -975,6 +933,8 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
     history_tokens_.push_back(token_id);
     ngram_index_range(old_hist, history_tokens_.size());
     ++stats_.tokens_processed;
+    mut_guard.commit();
+    EXTENSA_ASSERT(pos_ > 0 && static_cast<size_t>(pos_) == history_tokens_.size());
     return true;
 }
 
@@ -985,6 +945,7 @@ bool Qwen4Engine::forward_token_and_sample(int32_t token_id,
                                            std::string& err,
                                            const server::JsonGrammarRunner* grammar,
                                            server::ToolChoiceRunner* tool_choice) {
+    assert_gpu_owner_thread();
     // Mirrors sample_next()'s plain greedy branch: no active grammar / constraining tool_choice, T <= 0, no
     // repetition penalty. Only then may the all_vram B=1 graph skip the full logits write (b1_lmhead_mode = 2).
     const bool grammar_active = (grammar != nullptr && grammar->is_active());
@@ -993,9 +954,10 @@ bool Qwen4Engine::forward_token_and_sample(int32_t token_id,
     const bool greedy = (!grammar_active && !tc_active && params.temperature <= 0.0f &&
                          params.repetition_penalty == 1.0f && !profile_);
     if (greedy) {
-        ScopedB1GreedyArgmaxRequest req;
-        if (!forward_token(token_id, /*compute_logits=*/true, err)) return false;
-        if (req.done()) {
+        ForwardChunkOptions b1_opts{};
+        b1_opts.b1_greedy_requested = true;
+        if (!forward_token_impl(token_id, /*compute_logits=*/true, err, &b1_opts)) return false;
+        if (b1_opts.b1_greedy_done) {
             if (!cuda_copy_d2h_async(h_argmax_id_, d_argmax_id_, sizeof(int32_t), stream_, err)) return false;
             if (!cuda_stream_sync(stream_, err)) return false;
             out_token = *h_argmax_id_;
@@ -1082,7 +1044,7 @@ bool Qwen4Engine::ensure_device_join_arena(std::string& err) {
 }
 
 bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode, bool pre_moe_graphed,
-                                            bool mlp_x_f16_ready) {
+                                            bool mlp_x_f16_ready, PendingMoeCombine* pending_combine) {
     using S = Qwen4A3BShape;
     const auto& lw = w_->layers[layer_idx];
     const auto& el = w_->expert_layout;
@@ -1199,10 +1161,10 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         const uint32_t all_gpu_mask = (batch >= 32u) ? 0xFFFFFFFFu : ((1u << batch) - 1u);
         stats_.expert_cache_hits += static_cast<uint64_t>(batch) * S::kTopK;
         if (verify_mode) stats_.decode_expert_hits += static_cast<uint64_t>(batch) * S::kTopK;
-        if (tl_pending_moe_combine.owner == this && tl_pending_moe_combine.defer_combine) {
-            tl_pending_moe_combine.has_gpu_mask = all_gpu_mask;
-            tl_pending_moe_combine.has_cpu_mask = 0u;
-            tl_pending_moe_combine.valid = true;
+        if (pending_combine != nullptr && pending_combine->defer_combine) {
+            pending_combine->has_gpu_mask = all_gpu_mask;
+            pending_combine->has_cpu_mask = 0u;
+            pending_combine->valid = true;
             return true;
         }
         return kernels::add_gated_shared_batch(d_b_block_out_, d_b_tmp2048_, d_b_small_b_,
@@ -1878,13 +1840,13 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         if (tok_has_cpu_miss[t] != 0u) has_cpu_mask |= (1u << t);
     }
     const bool cpu_ret_f16 = (has_cpu_mask != 0u && use_gpu_q8_f16);
-    if (tl_pending_moe_combine.owner == this && tl_pending_moe_combine.defer_combine) {
-        tl_pending_moe_combine.has_gpu_mask = has_gpu_mask;
-        tl_pending_moe_combine.has_cpu_mask = has_cpu_mask;
-        tl_pending_moe_combine.cpu_out_f16 = cpu_ret_f16;
-        tl_pending_moe_combine.mapped_cpu_out_f16 =
+    if (pending_combine != nullptr && pending_combine->defer_combine) {
+        pending_combine->has_gpu_mask = has_gpu_mask;
+        pending_combine->has_cpu_mask = has_cpu_mask;
+        pending_combine->cpu_out_f16 = cpu_ret_f16;
+        pending_combine->mapped_cpu_out_f16 =
             (direct_mapped_cpu_ret && d_mapped_slot != nullptr) ? d_mapped_slot->cpu_out_f16 : nullptr;
-        tl_pending_moe_combine.valid = true;
+        pending_combine->valid = true;
     } else if (cpu_ret_f16) {
         if (direct_mapped_cpu_ret) {
             if (!kernels::add_gated_shared_batch_f16_cpu_mapped(d_b_block_out_, d_b_tmp2048_, d_b_small_b_,
@@ -2093,13 +2055,16 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                 uint32_t* vision_cursor,
                                 uint32_t vision_emb_count,
                                 const int32_t* d_mrope_pos3d_all,
-                                TreeSpecDesc tree) {
+                                TreeSpecDesc tree,
+                                ForwardChunkOptions* chunk_opts) {
     using S = Qwen4A3BShape;
+    assert_gpu_owner_thread();
     if (batch == 0) return true;
     stats_.chunk_forward_tokens += batch;
+    const bool b1_redirect = (chunk_opts != nullptr && chunk_opts->b1_graph_redirect);
     if (batch == 1 && !verify_mode && vision_embs_bf16 == nullptr && d_mrope_pos3d_all == nullptr &&
-        !tl_b1_graph_redirect) {
-        return forward_token(token_ids[0], compute_last_logits, err);
+        !b1_redirect) {
+        return forward_token_impl(token_ids[0], compute_last_logits, err, chunk_opts);
     }
     if (pos_ < 0 || static_cast<uint32_t>(pos_) + batch > max_ctx_) {
         err = "context length exceeded in forward_chunk";
@@ -2154,6 +2119,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             }
         }
     }
+
+    MutationGuard mut_guard(engine_state_);
 
     // Snapshot once per round: the resident flag only flips false -> true, so a round that saw it true always
     // takes the RAM copy in submit_decode_ple / fetch_ple_batch_with_cache and may use the flat 40-layer graph.
@@ -2280,7 +2247,6 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     // into d_b_xn_, so seed attn_xn_ready from it and do not recompute the L0 norm.
     bool attn_xn_ready = w5_fusion_switches().f6;
     bool attn_inject_ready = false;
-    ScopedPendingMoeCombineClear clear_pending_combine;
 
     auto prof_start = [&]() {
         if (profile_ && verify_mode) (void) cuda_event_record(ev_a_, stream_, err);
@@ -2297,7 +2263,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     const bool all_vram_g = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts &&
                              w_->sc6_outlier_count == 0u);
     // B=1 decode redirected from forward_token(): all_vram only (hybrid GPUs keep forward_token eager).
-    const bool b1_decode_g = (!verify_mode && batch == 1u && tl_b1_graph_redirect && all_vram_g);
+    const bool b1_decode_g = (!verify_mode && batch == 1u && b1_redirect && all_vram_g);
     // Device-planned MoE needs a frozen, uploaded expert map. `freeze_map` holds once every slot is filled
     // OR every expert is placed: all_vram has free_slot_cursor_ == kTotalExperts < active_expert_slots_,
     // so the old `free_slot_cursor_ >= active_expert_slots_` test never fired a graph on 24-96 GB GPUs.
@@ -2802,8 +2768,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     const bool b1_argmax_ok_g = (lmh_packed_g &&
                                  static_cast<uint64_t>((lmh.rows + 15u) / 16u) * sizeof(uint64_t) <= logits_bytes_g);
     uint8_t b1_lmhead_mode = 0u;
+    const bool b1_greedy_req = (chunk_opts != nullptr && chunk_opts->b1_greedy_requested);
     if (b1_decode_g && use_decode_graph && compute_last_logits) {
-        b1_lmhead_mode = (tl_b1_greedy.requested && (b1_screen_g || b1_argmax_ok_g)) ? 2u : 1u;
+        b1_lmhead_mode = (b1_greedy_req && (b1_screen_g || b1_argmax_ok_g)) ? 2u : 1u;
     }
     bool last_logits_in_graph = false;
     auto enqueue_last_logits = [&](uint8_t mode, bool final_xn_ready, std::string& rerr) -> bool {
@@ -2967,7 +2934,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             run_layers_loop = false;
             if (b1_lmhead_mode != 0u) {
                 last_logits_in_graph = true;
-                if (b1_lmhead_mode == 2u) tl_b1_greedy.done = true;
+                if (b1_lmhead_mode == 2u && chunk_opts != nullptr) chunk_opts->b1_greedy_done = true;
             }
         }
     }
@@ -3357,17 +3324,13 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
 
         // Batched MoE (grouped GPU hits + grouped CPU misses)
         const bool defer_combine = (verify_mode && !profile_ && batch <= 32u);
-        tl_pending_moe_combine = PendingMoeCombine{
-            .owner = this,
-            .has_gpu_mask = 0u,
-            .has_cpu_mask = 0u,
-            .cpu_out_f16 = false,
-            .defer_combine = defer_combine,
-            .valid = false,
-            .mapped_cpu_out_f16 = nullptr,
-        };
+        PendingMoeCombine comb{};
+        comb.defer_combine = defer_combine;
         prof_start();
-        if (!resolve_and_run_moe_batch(l, batch, err, verify_mode, use_decode_graph, (!blas_.is_sm61() && batch <= 8u))) return false;
+        if (!resolve_and_run_moe_batch(l, batch, err, verify_mode, use_decode_graph,
+                                       (!blas_.is_sm61() && batch <= 8u), &comb)) {
+            return false;
+        }
         prof_end(stats_.prof_moe_gpu_ms);
 
         // Phase 9C: Record ev_promo_wait_ immediately after Layer 39 MoE finishes on stream_, then launch
@@ -3379,9 +3342,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
 
         // Fused MoE Combine + MLP HC Write + next layer's Attn HC (or final_hc_mixer) RMSNorm!
         prof_start();
-        const PendingMoeCombine comb = tl_pending_moe_combine;
-        tl_pending_moe_combine = {};
-        if (comb.owner == this && comb.valid) {
+        if (comb.valid) {
             const float* next_gamma = nullptr;
             const uint16_t* next_block_inject = nullptr;
             if (l + 1u < S::kNumLayers && (l + 1u) != S::kPleLayerIndex) {
@@ -3469,6 +3430,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     for (uint32_t t = 0; t < batch; ++t) history_tokens_.push_back(token_ids[t]);
     if (!verify_mode) ngram_index_range(old_hist, history_tokens_.size());
     stats_.tokens_processed += batch;
+    mut_guard.commit();
+    EXTENSA_ASSERT(pos_ > 0 && static_cast<size_t>(pos_) == history_tokens_.size());
     return true;
 }
 

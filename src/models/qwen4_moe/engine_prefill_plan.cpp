@@ -589,8 +589,10 @@ bool Qwen4Engine::PrefillChunk::start_ple_async() {
     if (engine.ple_mega_buf_.size() < ple_mega_bytes) engine.ple_mega_buf_.resize(ple_mega_bytes);
     ple_fetch_ok = false;
     ple_fetch_err.clear();
+    ple_fetch_stats = {};
     ple_fetch_thread = std::thread([this]() {
-        ple_fetch_ok = engine.fetch_ple_batch_with_cache(ple_rows.data(), batch, engine.ple_mega_buf_.data(), ple_fetch_err);
+        ple_fetch_ok = engine.fetch_ple_batch_with_cache(ple_rows.data(), batch, engine.ple_mega_buf_.data(),
+                                                         ple_fetch_err, &ple_fetch_stats);
     });
     return true;
 }
@@ -852,6 +854,11 @@ bool Qwen4Engine::PrefillChunk::run_ple() {
     // Join background deduplicated+coalesced mega-batch PLE fetch launched at top of forward_prefill_gpu!
     const auto t_ple_join0 = moe_subprofile ? pf_t0() : std::chrono::steady_clock::time_point{};
     if (ple_fetch_thread.joinable()) ple_fetch_thread.join();
+    // Merge worker stats on the GPU owner thread after join (eliminates data race on engine.stats_).
+    engine.stats_.ple_ram_hits += ple_fetch_stats.ram_hits;
+    engine.stats_.ple_ssd_reads += ple_fetch_stats.ssd_reads;
+    engine.stats_.ple_io_ms += ple_fetch_stats.io_ms;
+    ple_fetch_stats = {};
     if (moe_subprofile) {
         sub_ple_wait_ms += std::chrono::duration<double, std::milli>(pf_t0() - t_ple_join0).count();
     }

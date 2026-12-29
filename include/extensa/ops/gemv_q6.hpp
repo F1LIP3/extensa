@@ -202,7 +202,7 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
 //   Plane 0 (68% of bytes): rows * (cols/1024) * 544 B = {hi4[64] (bits 5..2), gs[32]}
 //   Plane 1 (32% of bytes): rows * (cols/1024) * 256 B = {lo2_pair[32] (bits 1..0)}
 // Idempotent; no-op on sm_61 or bf16_ref. All gemv_q6* functions transparently dispatch bit-plane matrices.
-bool q6_repack_bitplane_inplace(const Q6Matrix& w, void* stream, std::string& err);
+bool q6_repack_bitplane_inplace(Q6Matrix& w, void* stream, std::string& err);
 bool q6_is_bitplane(const Q6Matrix& w);
 bool q6_is_bitplane_hi4(const Q6Matrix& w);
 void q6_unregister_bitplane(const void* blocks_ptr);

@@ -39,6 +39,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
                                 std::string& err,
                                 CancelCheck cancel,
                                 bool* out_cancelled) {
+    assert_gpu_owner_thread();
     if (out_cancelled) *out_cancelled = false;
     auto check_cancelled = [&]() -> bool {
         if (cancel.is_cancelled()) {
@@ -53,6 +54,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         err = "KV cache context limit (" + std::to_string(max_ctx_) + ") exceeded";
         return false;
     }
+    MutationGuard mut_guard(engine_state_);
 
     // Auto-select full 248K draft vocab for non-ASCII / multilingual prompts, 40960 + dynamic 1024-token supplement otherwise!
     if (drafter_) {
@@ -123,6 +125,8 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
             }
             off += chunk;
         }
+        mut_guard.commit();
+        EXTENSA_ASSERT(static_cast<size_t>(pos_) == history_tokens_.size());
         return true;
     }
 
@@ -138,6 +142,8 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         if (!forward_chunk(token_ids + off, chunk, is_last && compute_last_logits, err)) return false;
         off += chunk;
     }
+    mut_guard.commit();
+    EXTENSA_ASSERT(static_cast<size_t>(pos_) == history_tokens_.size());
     return true;
 }
 
@@ -260,9 +266,15 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
         return save_prompt();
     };
 
-    const bool park_live = should_auto_park(history_tokens_.size(), std::exchange(last_req_aborted_, false));
+    assert_gpu_owner_thread();
+    const bool live_reusable =
+        (engine_state_ == EngineState::Clean || engine_state_ == EngineState::SalvagedAbort) &&
+        static_cast<size_t>(pos_) == history_tokens_.size();
+    const bool skip_park = (engine_state_ != EngineState::Clean);
+    if (engine_state_ == EngineState::SalvagedAbort) engine_state_ = EngineState::Clean;
+    const bool park_live = should_auto_park(history_tokens_.size(), skip_park);
     // 1a. Wave 2 Exact-Retry Live Hit (0 tokens prefilled, bit-exact 992 KB raw FP32 logits restored in <0.1 ms!)
-    if (use_logit_cache && !has_multimodal_history_ && !history_tokens_.empty() &&
+    if (live_reusable && use_logit_cache && !has_multimodal_history_ && !history_tokens_.empty() &&
         prompt_ids.size() == history_tokens_.size() &&
         std::equal(history_tokens_.begin(), history_tokens_.end(), prompt_ids.begin())) {
         if (const std::vector<float>* cached_logits = prefix_logit_cache_.find_exact(prompt_ids);
@@ -287,7 +299,8 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
     }
 
     // 1b. Check exact live continuation (zero-copy instant continuation!)
-    if (!has_multimodal_history_ && !history_tokens_.empty() && prompt_ids.size() > history_tokens_.size() &&
+    if (live_reusable && !has_multimodal_history_ && !history_tokens_.empty() &&
+        prompt_ids.size() > history_tokens_.size() &&
         std::equal(history_tokens_.begin(), history_tokens_.end(), prompt_ids.begin())) {
         out_cached_tokens = static_cast<uint32_t>(history_tokens_.size());
         radix_cache_.record_hit(out_cached_tokens);
@@ -558,6 +571,8 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
 
     // Mark multimodal history BEFORE mutating any KV/GDN state so even a cancelled or failed
     // multimodal prefill can never be parked into the text-only radix_cache_ by a later request.
+    assert_gpu_owner_thread();
+    MutationGuard mut_guard(engine_state_);
     has_multimodal_history_ = true;
 
     if (drafter_) {
@@ -660,6 +675,8 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
     }
     rope_delta_ = rope_delta_after;
     has_multimodal_history_ = true;
+    mut_guard.commit();
+    EXTENSA_ASSERT(static_cast<size_t>(pos_) == history_tokens_.size());
     return true;
 }
 
@@ -779,11 +796,17 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
     }
 
     if (sys_prefix_hint > first_vision_idx) sys_prefix_hint = 0;
+    assert_gpu_owner_thread();
     begin_prefix_lookup(out_expanded_ids, sys_prefix_hint);
-    const bool park_live = should_auto_park(history_tokens_.size(), std::exchange(last_req_aborted_, false));
+    const bool live_reusable =
+        (engine_state_ == EngineState::Clean || engine_state_ == EngineState::SalvagedAbort) &&
+        static_cast<size_t>(pos_) == history_tokens_.size();
+    const bool skip_park = (engine_state_ != EngineState::Clean);
+    if (engine_state_ == EngineState::SalvagedAbort) engine_state_ = EngineState::Clean;
+    const bool park_live = should_auto_park(history_tokens_.size(), skip_park);
     // 1. Prefix-cache lookup BEFORE touching NPU/GPU vision (skips vision completely for cached images!).
     size_t start_off = 0u;
-    if (mm_cache_on && has_multimodal_history_ && !history_tokens_.empty() &&
+    if (live_reusable && mm_cache_on && has_multimodal_history_ && !history_tokens_.empty() &&
         history_tokens_.size() < out_expanded_ids.size() &&
         std::equal(history_tokens_.begin(), history_tokens_.end(), out_expanded_ids.begin()) &&
         image_spans_match_prefix(history_image_spans_, cur_spans, history_tokens_.size())) {
@@ -791,7 +814,7 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
         start_off = history_tokens_.size();
         out_cached_tokens = static_cast<uint32_t>(start_off);
         radix_cache_.record_hit(out_cached_tokens);
-    } else if (!has_multimodal_history_ && !history_tokens_.empty() &&
+    } else if (live_reusable && !has_multimodal_history_ && !history_tokens_.empty() &&
                history_tokens_.size() <= first_vision_idx &&
                std::equal(history_tokens_.begin(), history_tokens_.end(), out_expanded_ids.begin())) {
         // Direct live pure-text continuation right up to the first image!

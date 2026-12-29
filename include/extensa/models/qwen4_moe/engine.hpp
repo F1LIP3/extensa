@@ -25,6 +25,7 @@
 #include <functional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace extensa::server {
@@ -202,6 +203,9 @@ public:
     int32_t radix_lcp() const { return radix_lcp_; }
     uint32_t kv_spill_pages() const;
     int32_t current_pos() const { return pos_; }
+    EngineState engine_state() const noexcept { return engine_state_; }
+    bool is_live_clean() const noexcept { return engine_state_ == EngineState::Clean; }
+    void bind_owner_thread() noexcept { gpu_owner_tid_ = std::this_thread::get_id(); }
     uint32_t max_ctx() const { return max_ctx_; }
     bool q4_kv() const { return q4_kv_; }
     bool gdn_state_fp16() const { return gdn_state_fp16_; }
@@ -284,13 +288,36 @@ public:
     bool save_warm_profile(const std::string& path, std::string& err) const;
 
 private:
+    struct PendingMoeCombine {
+        uint32_t has_gpu_mask{0u};
+        uint32_t has_cpu_mask{0u};
+        bool cpu_out_f16{false};
+        bool defer_combine{false};
+        bool valid{false};
+        const uint16_t* mapped_cpu_out_f16{nullptr};
+    };
+
+    struct ForwardChunkOptions {
+        bool b1_graph_redirect{false};
+        bool b1_greedy_requested{false};
+        bool b1_greedy_done{false};
+    };
+
+    void assert_gpu_owner_thread() const noexcept {
+        EXTENSA_ASSERT_MSG(gpu_owner_tid_ == std::thread::id{} || gpu_owner_tid_ == std::this_thread::get_id(),
+                           "Qwen4Engine GPU method called from non-owner thread");
+    }
+
+    bool forward_token_impl(int32_t token_id, bool compute_logits, std::string& err,
+                            ForwardChunkOptions* b1_opts);
     bool fetch_ple_with_cache(const uint64_t row_ids[Qwen4A3BShape::kPleNumHeads],
                               uint8_t* dst_2048,
                               std::string& err);
     bool fetch_ple_batch_with_cache(const uint64_t* row_ids,
                                     uint32_t n_tok,
                                     uint8_t* dst_fp8,
-                                    std::string& err);
+                                    std::string& err,
+                                    PleFetchStatsDelta* out_stats = nullptr);
     bool submit_decode_ple(const uint64_t* rows, uint32_t tokens, uint8_t* dst, std::string& err);
     bool finish_decode_ple(uint8_t* dst, std::string& err);
     bool run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready = false);
@@ -298,7 +325,8 @@ private:
                                    uint16_t* mixed_f16_out = nullptr, bool inject_ready = false);
     bool resolve_and_run_moe(uint32_t layer_idx, std::string& err);
     bool resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode = false,
-                                   bool pre_moe_graphed = false, bool mlp_x_f16_ready = false);
+                                   bool pre_moe_graphed = false, bool mlp_x_f16_ready = false,
+                                   PendingMoeCombine* pending_combine = nullptr);
     bool forward_chunk(const int32_t* token_ids,
                        uint32_t batch,
                        bool compute_last_logits,
@@ -314,7 +342,8 @@ private:
                        uint32_t* vision_cursor = nullptr,
                        uint32_t vision_emb_count = 0u,
                        const int32_t* d_mrope_pos3d_all = nullptr,
-                       TreeSpecDesc tree = {});
+                       TreeSpecDesc tree = {},
+                       ForwardChunkOptions* chunk_opts = nullptr);
     bool forward_prefill_gpu(const int32_t* token_ids,
                              uint32_t batch,
                              bool compute_last_logits,
@@ -367,7 +396,8 @@ private:
     std::vector<ImageSpanKey> history_image_spans_;
     int32_t prev_tok1_{-1};
     int32_t prev_tok2_{-1};
-    bool last_req_aborted_{false};
+    EngineState engine_state_{EngineState::Uninitialized};
+    std::thread::id gpu_owner_tid_{};
     std::vector<int32_t> history_tokens_;
 
     // Zero-VRAM O(1) Online Suffix Automaton (SAM) over committed token history.
@@ -993,13 +1023,20 @@ private:
         uint32_t slot_q8_target[2]{0u, 0u};
         bool init_failed{false};
 
-        ~DeviceJoinState() {
+        void release() {
             if (h_arena != nullptr) {
                 cuda_free_pinned_small(h_arena);
                 h_arena = nullptr;
                 d_arena = nullptr;
             }
+            slot_seq[0] = 0u;
+            slot_seq[1] = 0u;
+            slot_q8_target[0] = 0u;
+            slot_q8_target[1] = 0u;
+            init_failed = false;
         }
+
+        ~DeviceJoinState() { release(); }
     };
     DeviceJoinState device_join_{};
     bool ensure_device_join_arena(std::string& err);

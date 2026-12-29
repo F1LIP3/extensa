@@ -1,5 +1,6 @@
 #pragma once
 
+#include "extensa/core/assert.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/models/qwen4_moe/shape.hpp"
 #include "extensa/ops/cpu_nvfp4.hpp"
@@ -481,6 +482,83 @@ private:
     uint64_t hits_{0u};
     uint64_t misses_{0u};
     std::vector<Entry> entries_;
+};
+
+// Explicit engine live-state lifecycle (replaces overloaded last_req_aborted_ and [T,T] live_clean heuristic).
+enum class EngineState : uint8_t {
+    Uninitialized = 0,
+    Clean,          // Live GDN/QSA/KV state matches history_tokens_[0..pos_) exactly
+    Mutating,       // Mid-mutation (forward/restore/reset in progress)
+    SalvagedAbort,  // Cleanly salvaged after client disconnect (skip auto-park, valid for live reuse)
+    Dirty,          // Partial/failed mutation — MUST reset() before reuse or checkpointing
+};
+
+// Nested-safe RAII guard for GPU/KV state mutations. Any early/error return before commit() leaves state Dirty.
+class MutationGuard {
+public:
+    explicit MutationGuard(EngineState& state, EngineState success_state = EngineState::Clean) noexcept
+        : state_(&state), success_state_(success_state), owned_(state != EngineState::Mutating) {
+        if (owned_) *state_ = EngineState::Mutating;
+    }
+    MutationGuard(const MutationGuard&) = delete;
+    MutationGuard& operator=(const MutationGuard&) = delete;
+    ~MutationGuard() {
+        if (state_ != nullptr) *state_ = EngineState::Dirty;
+    }
+
+    void commit() noexcept {
+        if (state_ != nullptr) {
+            if (owned_ && *state_ == EngineState::Mutating) *state_ = success_state_;
+            state_ = nullptr;
+        }
+    }
+
+    void commit_as(EngineState s) noexcept {
+        if (state_ != nullptr) {
+            if (owned_) *state_ = s;
+            state_ = nullptr;
+        }
+    }
+
+private:
+    EngineState* state_{nullptr};
+    EngineState success_state_{EngineState::Clean};
+    bool owned_{true};
+};
+
+// Checked byte-arena bump allocator for contiguous pinned/device scratch blocks.
+struct BumpLayout {
+    uint8_t* base{nullptr};
+    uint64_t capacity{0};
+    uint64_t offset{0};
+
+    BumpLayout() = default;
+    BumpLayout(uint8_t* ptr, uint64_t cap) noexcept : base(ptr), capacity(cap), offset(0) {}
+
+    template <typename T>
+    T* alloc(uint64_t count, uint64_t alignment = alignof(T)) {
+        EXTENSA_ASSERT(alignment != 0u && (alignment & (alignment - 1u)) == 0u);
+        const uint64_t aligned = (offset + alignment - 1ull) & ~(alignment - 1ull);
+        const uint64_t bytes = count * sizeof(T);
+        EXTENSA_ASSERT_MSG(aligned <= capacity && bytes <= capacity - aligned, "BumpLayout capacity exceeded");
+        offset = aligned + bytes;
+        if (base == nullptr) return nullptr;
+        return reinterpret_cast<T*>(base + aligned);
+    }
+
+    uint8_t* alloc_bytes(uint64_t bytes, uint64_t alignment = 64u) {
+        return alloc<uint8_t>(bytes, alignment);
+    }
+
+    uint64_t used() const noexcept { return offset; }
+    uint64_t remaining() const noexcept { return capacity - offset; }
+};
+
+// Thread-local-free stats delta for background PLE prefill fetch (merged on GPU owner thread after join).
+struct PleFetchStatsDelta {
+    uint64_t ram_hits{0};
+    uint64_t ssd_reads{0};
+    double io_ms{0.0};
 };
 
 }  // namespace extensa::models::qwen4_moe

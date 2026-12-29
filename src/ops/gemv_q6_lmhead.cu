@@ -558,26 +558,19 @@ struct Q6Lo2Block1024Pod {
 };
 static_assert(sizeof(Q6Lo2Block1024Pod) == 256);
 
-struct Q6BitPlaneEntry {
-    const void* blocks{nullptr};
-    uint32_t total_rows{0};
-    uint32_t cols{0};
-};
-
-
-std::mutex g_q6_bp_mu;
-std::vector<Q6BitPlaneEntry> g_q6_bp_entries;
+// Inline Q6Matrix bitplane metadata with lock-free monotonic epoch invalidation (no global mutex/registry).
+std::atomic<uint32_t> g_q6_bp_epoch{1u};
+std::atomic<const void*> g_q6_bp_last_ptr{nullptr};
 
 bool lookup_q6_bitplane(const Q6Matrix& w, uint32_t& out_total_rows) {
-    if (w.blocks == nullptr || w.bf16_ref != nullptr) return false;
-    std::lock_guard<std::mutex> lk(g_q6_bp_mu);
-    for (const auto& e : g_q6_bp_entries) {
-        if (e.blocks == static_cast<const void*>(w.blocks) && e.cols == w.cols && w.rows <= e.total_rows) {
-            out_total_rows = e.total_rows;
-            return true;
-        }
+    if (w.blocks == nullptr || w.bf16_ref != nullptr || w.bitplane_total_rows == 0u || w.rows > w.bitplane_total_rows) {
+        return false;
     }
-    return false;
+    if (w.bitplane_epoch != g_q6_bp_epoch.load(std::memory_order_acquire)) {
+        return false;
+    }
+    out_total_rows = w.bitplane_total_rows;
+    return true;
 }
 
 __device__ __forceinline__ uint32_t q6_bp_h2_unpack(uint32_t hi4_s, uint32_t lo2_s, __half2 sc) {
@@ -3637,22 +3630,18 @@ bool q6_is_bitplane_hi4(const Q6Matrix& w) {
 
 void q6_unregister_bitplane(const void* blocks_ptr) {
     if (!blocks_ptr) return;
-    std::lock_guard<std::mutex> lk(g_q6_bp_mu);
-    for (auto it = g_q6_bp_entries.begin(); it != g_q6_bp_entries.end();) {
-        if (it->blocks == blocks_ptr) {
-            it = g_q6_bp_entries.erase(it);
-        } else {
-            ++it;
-        }
+    if (g_q6_bp_last_ptr.load(std::memory_order_acquire) == blocks_ptr) {
+        g_q6_bp_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        g_q6_bp_last_ptr.store(nullptr, std::memory_order_release);
     }
 }
 
 void q6_clear_bitplane_registry(bool /*free_device_mem*/) {
-    std::lock_guard<std::mutex> lk(g_q6_bp_mu);
-    g_q6_bp_entries.clear();
+    g_q6_bp_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    g_q6_bp_last_ptr.store(nullptr, std::memory_order_release);
 }
 
-bool q6_repack_bitplane_inplace(const Q6Matrix& w, void* stream, std::string& err) {
+bool q6_repack_bitplane_inplace(Q6Matrix& w, void* stream, std::string& err) {
     if (w.rows == 0u || w.cols == 0u || w.blocks == nullptr || w.bf16_ref != nullptr) return true;
     if ((w.cols & 1023u) != 0u) {
         err = "q6_repack_bitplane_inplace requires cols % 1024 == 0";
@@ -3724,22 +3713,9 @@ bool q6_repack_bitplane_inplace(const Q6Matrix& w, void* stream, std::string& er
         return false;
     }
 
-    {
-        std::lock_guard<std::mutex> lk(g_q6_bp_mu);
-        bool updated = false;
-        for (auto& e : g_q6_bp_entries) {
-            if (e.blocks == static_cast<const void*>(w.blocks)) {
-                e.total_rows = w.rows;
-                e.cols = w.cols;
-                updated = true;
-                break;
-            }
-        }
-        if (!updated) {
-            g_q6_bp_entries.push_back(Q6BitPlaneEntry{
-                static_cast<const void*>(w.blocks), w.rows, w.cols});
-        }
-    }
+    w.bitplane_total_rows = w.rows;
+    w.bitplane_epoch = g_q6_bp_epoch.load(std::memory_order_acquire);
+    g_q6_bp_last_ptr.store(static_cast<const void*>(w.blocks), std::memory_order_release);
     return true;
 }
 

@@ -1,4 +1,5 @@
 #include "test_common.hpp"
+#include "extensa/ops/tensor_views.hpp"
 #ifdef EXTENSA_MODEL_MISTRAL5
 #include "extensa/models/mistral5/engine.hpp"
 #endif
@@ -6,6 +7,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <type_traits>
 #ifndef _WIN32
 #include <sys/stat.h>
 #endif
@@ -644,7 +646,7 @@ std::string http_headers_of(const std::string& raw_resp) {
 struct MockServeState {
     uint32_t max_ctx{4096};
     int32_t cur_pos{0};
-    bool cuda_healthy{true};
+    std::atomic<bool> cuda_healthy{true};
     uint32_t next_cached_tokens{0};
     std::vector<int32_t> scripted_tokens;
     size_t next_tok_idx{0};
@@ -688,7 +690,9 @@ extensa::server::ServeEngine make_mock_serve_engine(MockServeState* st) {
     e.active_expert_slots_fn = [](const void*) -> uint32_t { return 0u; };
     e.has_drafter_fn = [](const void*) -> bool { return false; };
     e.get_stats_fn = [](const void* p) -> ServeEngineStats { return static_cast<const MockServeState*>(p)->stats; };
-    e.is_cuda_healthy_fn = [](const void* p) -> bool { return static_cast<const MockServeState*>(p)->cuda_healthy; };
+    e.is_cuda_healthy_fn = [](const void* p) -> bool {
+        return static_cast<const MockServeState*>(p)->cuda_healthy.load(std::memory_order_acquire);
+    };
     e.reset_fn = [](void* p, std::string&) -> bool {
         auto* s = static_cast<MockServeState*>(p);
         s->cur_pos = 0;
@@ -2451,7 +2455,7 @@ void test_track_a_security_and_protocols() {
             }
 
             // Sticky fatal CUDA error -> 503 Service Unavailable
-            mock.cuda_healthy = false;
+            mock.cuda_healthy.store(false, std::memory_order_release);
             const std::string ok_body = R"({"model":"m","max_tokens":4,"messages":[{"role":"user","content":"x"}]})";
             const std::string req_503 =
                 "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\n"
@@ -2470,7 +2474,7 @@ void test_track_a_security_and_protocols() {
                 check_cap(j.value, -1);
                 check_model(port, cfg, -1);
             }
-            mock.cuda_healthy = true;
+            mock.cuda_healthy.store(true, std::memory_order_release);
         }
 
         // 9i. GET /metrics with >4096 B model_id -> valid untruncated JSON
@@ -2550,7 +2554,7 @@ void test_track_a_security_and_protocols() {
             std::atomic<bool> is_awake_flag{true};
             std::atomic<bool> sleep_should_succeed{false};
             std::atomic<int> sleep_calls{0};
-            mock.cuda_healthy = true;
+            mock.cuda_healthy.store(true, std::memory_order_release);
 
             std::atomic<int> wakes{0};
             mock.stats.kv_vram_cap_pages.reset();  // Unsupported while awake.
@@ -2716,7 +2720,7 @@ void test_track_a_security_and_protocols() {
             std::atomic<bool> sleep_should_succeed{false};
             std::atomic<int> sleep_calls{0};
             std::atomic<int> wake_calls{0};
-            mock.cuda_healthy = true;
+            mock.cuda_healthy.store(true, std::memory_order_release);
             mock.stats.kv_vram_cap_pages = 5;  // Stale limits from earlier fixtures must not leak.
             mock.stats.kv_page_tokens = 1024;
             ServerHooks whooks;
@@ -2859,7 +2863,7 @@ void test_track_a_security_and_protocols() {
             std::atomic<int> resets{0};
             std::atomic<bool> fail_load{true};
             std::atomic<bool> reset_ok{true};
-            mock.cuda_healthy = true;
+            mock.cuda_healthy.store(true, std::memory_order_release);
             auto mock_reset = [&]() -> bool {
                 resets.fetch_add(1, std::memory_order_acq_rel);
                 if (!reset_ok.load(std::memory_order_acquire)) return false;
@@ -3161,7 +3165,137 @@ void test_b0_a2_pcie_link_calibration() {
     eng.set_deterministic_promotions(false);
     EXTENSA_ASSERT(!eng.deterministic_promotions());
     std::printf("[PASS] qwen4_deterministic_promotions_toggle\n");
+
+    // Wave 3A-engine CPU seam tests: EngineState / MutationGuard ([T,T] dirty abort), BumpLayout, release()/reset().
+    {
+        using namespace extensa::models::qwen4_moe;
+
+        // 1. EngineState & MutationGuard transitions (normal, early-exit dirty, nested, and [T,T] tail).
+        EngineState st = EngineState::Clean;
+        {
+            MutationGuard g(st);
+            EXTENSA_ASSERT(st == EngineState::Mutating);
+            g.commit();
+        }
+        EXTENSA_ASSERT(st == EngineState::Clean);
+
+        // Simulated [T, T] identical-token tail failure: prev_tok1/prev_tok2 still match history tail,
+        // but an uncommitted MutationGuard unambiguously marks the engine Dirty.
+        std::vector<int32_t> hist = {77, 77};
+        int32_t prev1 = 77;
+        int32_t prev2 = 77;
+        {
+            MutationGuard outer(st);
+            EXTENSA_ASSERT(st == EngineState::Mutating);
+            prev2 = prev1;
+            prev1 = 77;  // Identical to hist.back()! Legacy [T,T] live_clean heuristic falsely passed here.
+            {
+                MutationGuard inner(st);
+                EXTENSA_ASSERT(st == EngineState::Mutating);
+                // Inner fails without committing -> immediately taints state Dirty; outer commit() cannot mask it!
+            }
+            EXTENSA_ASSERT(st == EngineState::Dirty);
+            outer.commit();
+        }
+        EXTENSA_ASSERT(prev1 == hist.back() && prev2 == hist[hist.size() - 2u]);
+        EXTENSA_ASSERT(st == EngineState::Dirty);
+
+        // Nested outer + inner commit -> Clean; explicit commit_as(Dirty) + reset guard -> Clean.
+        {
+            MutationGuard outer(st);
+            {
+                MutationGuard inner(st);
+                inner.commit();
+            }
+            EXTENSA_ASSERT(st == EngineState::Mutating);
+            outer.commit();
+        }
+        EXTENSA_ASSERT(st == EngineState::Clean);
+        {
+            MutationGuard restore_guard(st);
+            restore_guard.commit_as(EngineState::Dirty);
+            EXTENSA_ASSERT(st == EngineState::Dirty);
+            MutationGuard reset_guard(st);
+            EXTENSA_ASSERT(st == EngineState::Mutating);
+            reset_guard.commit();
+        }
+        EXTENSA_ASSERT(st == EngineState::Clean);
+
+        // 2. BumpLayout dry-run sizing + bound aligned slicing (verifies exact contiguous 6,144 B g_meta layout).
+        auto run_layout = [](uint8_t* base, size_t cap, void** out_ptrs) -> size_t {
+            BumpLayout b(base, cap);
+            auto* a = b.alloc<int32_t>(16u, 64u);
+            auto* f = b.alloc<float>(8u, 64u);
+            auto* gm_start = b.alloc_bytes(0u, 64u);
+            auto* gm0 = b.alloc<const uint8_t*>(256u, 8u);
+            auto* gm1 = b.alloc<uint32_t>(256u, 4u);
+            auto* gm2 = b.alloc<uint32_t>(256u, 4u);
+            auto* gm3 = b.alloc<uint32_t>(256u, 4u);
+            auto* gm4 = b.alloc<float>(256u, 4u);
+            const size_t gm_end = b.used();
+            if (out_ptrs) {
+                out_ptrs[0] = a;
+                out_ptrs[1] = f;
+                out_ptrs[2] = gm_start;
+                out_ptrs[3] = gm0;
+                out_ptrs[4] = gm1;
+                out_ptrs[5] = gm2;
+                out_ptrs[6] = gm3;
+                out_ptrs[7] = gm4;
+                EXTENSA_ASSERT(gm_end - static_cast<size_t>(gm_start - base) == 6144u);
+                EXTENSA_ASSERT(b.remaining() == cap - gm_end);
+            }
+            return b.used();
+        };
+        const size_t need_bytes = run_layout(nullptr, UINT64_MAX, nullptr);
+        EXTENSA_ASSERT(need_bytes >= 6144u + 128u);
+        alignas(64) std::vector<uint8_t> backing(need_bytes + 64u, 0u);
+        uintptr_t raw = reinterpret_cast<uintptr_t>(backing.data());
+        uint8_t* aligned_base = reinterpret_cast<uint8_t*>((raw + 63u) & ~uintptr_t{63u});
+        void* ptrs[8]{};
+        const size_t used_bytes = run_layout(aligned_base, need_bytes, ptrs);
+        EXTENSA_ASSERT(used_bytes == need_bytes);
+        EXTENSA_ASSERT(reinterpret_cast<uintptr_t>(ptrs[0]) % 64u == 0u);
+        EXTENSA_ASSERT(reinterpret_cast<uintptr_t>(ptrs[1]) % 64u == 0u);
+        EXTENSA_ASSERT(ptrs[2] == ptrs[3]);
+        EXTENSA_ASSERT(static_cast<uint8_t*>(ptrs[4]) - static_cast<uint8_t*>(ptrs[3]) == 2048);
+        EXTENSA_ASSERT(static_cast<uint8_t*>(ptrs[5]) - static_cast<uint8_t*>(ptrs[4]) == 1024);
+        EXTENSA_ASSERT(static_cast<uint8_t*>(ptrs[6]) - static_cast<uint8_t*>(ptrs[5]) == 1024);
+        EXTENSA_ASSERT(static_cast<uint8_t*>(ptrs[7]) - static_cast<uint8_t*>(ptrs[6]) == 1024);
+
+        // 3. Qwen4Engine CPU lifecycle: default Uninitialized, idempotent release(), CPU reset() -> Clean, salvage reject.
+        Qwen4Engine life;
+        EXTENSA_ASSERT(life.engine_state() == EngineState::Uninitialized && !life.is_live_clean());
+        life.release();
+        EXTENSA_ASSERT(life.engine_state() == EngineState::Uninitialized);
+        std::string lerr;
+        EXTENSA_ASSERT(!life.salvage_decode_abort({1, 2}, {3, 4}, lerr));
+        EXTENSA_ASSERT_MSG(life.reset(lerr), lerr.c_str());
+        EXTENSA_ASSERT(life.engine_state() == EngineState::Clean && life.is_live_clean() && life.current_pos() == 0);
+        EXTENSA_ASSERT(!life.salvage_decode_abort({1, 2}, {3, 4}, lerr));
+        EXTENSA_ASSERT(life.engine_state() == EngineState::Clean);
+        life.release();
+        EXTENSA_ASSERT(life.engine_state() == EngineState::Uninitialized && !life.is_live_clean());
+        std::printf("[PASS] wave3a_engine_state_bumplayout_release_reset\n");
+    }
 #endif
+    // Wave 3A-engine Q6Matrix inline bitplane metadata & trivially-copyable invariant (model-independent).
+    {
+        static_assert(std::is_trivially_copyable_v<extensa::ops::Q6Matrix>,
+                      "Q6Matrix must remain trivially copyable");
+        static_assert(std::is_trivially_copyable_v<extensa::ops::DenseWeightView>,
+                      "DenseWeightView must remain trivially copyable");
+        extensa::ops::Q6Matrix m{};
+        EXTENSA_ASSERT(m.bitplane_total_rows == 0u && m.bitplane_epoch == 0u);
+        EXTENSA_ASSERT(!extensa::ops::q6_is_bitplane(m));
+
+        // Simulated bitplane tag survives trivial copy and is invalidated lock-free by clear_bitplane_registry().
+        extensa::ops::q6_clear_bitplane_registry(false);
+        extensa::ops::Q6Matrix copy{};
+        std::memcpy(&copy, &m, sizeof(m));
+        EXTENSA_ASSERT(copy.bitplane_total_rows == 0u && !extensa::ops::q6_is_bitplane(copy));
+        std::printf("[PASS] wave3a_q6_matrix_inline_bitplane_trivially_copyable\n");
+    }
 }
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE

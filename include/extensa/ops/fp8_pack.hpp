@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <type_traits>
 
 namespace extensa::ops {
 
@@ -127,6 +128,8 @@ struct Q6Matrix {
     uint32_t cols{0};
     uint16_t* bf16_ref{nullptr};     // optional unquantized BF16 reference (EXTENSA_DENSE_BF16=1 for KLD measurement)
     uint8_t* nvfp4_gscales{nullptr}; // optional NVFP4 [rows, cols / 16] UE4M3 group scales (Phase 14A)
+    uint32_t bitplane_total_rows{0}; // >0 iff blocks was repacked in-place to hi4+lo2 bitplane layout
+    uint32_t bitplane_epoch{0};      // monotonic repack epoch (lock-free invalidation without global mutex)
 
     bool is_nvfp4() const { return nvfp4_gscales != nullptr; }
     Nvfp4Matrix as_nvfp4() const { return Nvfp4Matrix{blocks, nvfp4_gscales, row_scales, rows, cols}; }
@@ -135,6 +138,7 @@ struct Q6Matrix {
     uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * row_bytes(); }
     uint64_t row_scale_bytes() const { return static_cast<uint64_t>(rows) * sizeof(float); }
 };
+static_assert(std::is_trivially_copyable_v<Q6Matrix>, "Q6Matrix must remain trivially copyable for DenseWeightView");
 
 // Quantize a [rows, cols] BF16 matrix on device into sector-aligned Q6Block1024 (requires cols % 1024 == 0).
 bool quantize_bf16_to_q6_32(const void* src_bf16_dev,

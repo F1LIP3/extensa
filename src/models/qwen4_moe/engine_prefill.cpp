@@ -18,8 +18,12 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                       uint32_t vision_emb_count,
                                       const int32_t* d_mrope_pos3d_all,
                                       bool defer_restore) {
+    assert_gpu_owner_thread();
+    MutationGuard mut_guard(engine_state_);
     if (forward_prefill_gpu_impl(token_ids, batch, compute_last_logits, err, cancel, out_cancelled, vision_embs_bf16,
                                  vision_cursor, vision_emb_count, d_mrope_pos3d_all, defer_restore)) {
+        mut_guard.commit();
+        EXTENSA_ASSERT(static_cast<size_t>(pos_) == history_tokens_.size());
         return true;
     }
     // Every failed or cancelled exit restores the deferred low-water tail so no resident expert slot is left

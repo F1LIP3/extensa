@@ -451,6 +451,23 @@ void Qwen4Engine::release() {
     d_idx_scores_borrowed_slots_ = 0;
     radix_cache_.clear();
     disk_cache_.close();
+    disk_cache_dir_.clear();
+    disk_cache_fingerprint_ = 0ull;
+    disk_cache_kv_mode_ = 0u;
+    has_stream_saved_ = false;
+    last_stream_save_tokens_ = 0u;
+    multimodal_checkpoints_.clear();
+    multimodal_prompt_.reset();
+    vision_emb_cache_.clear();
+    vision_emb_lru_seq_ = 0;
+    prefix_logit_cache_.clear();
+    suffix_req_buf_.clear();
+    suffix_req_last_pos_ = -1;
+    decode_ple_.reset();
+    device_join_.release();
+    promo_wait_recorded_ = false;
+    round_log_has_pending_ = false;
+    for (auto& log : round_layer_log_) log.valid = 0u;
     in_place_round_promos_.clear();
     d_decode_pcie_stage_ = nullptr;
     d_p_unique_slots_ = nullptr;
@@ -576,6 +593,12 @@ void Qwen4Engine::release() {
     if (w_ != nullptr) w_->ple.close_ram_mappings();
     w_ = nullptr;
     drafter_ = nullptr;
+    engine_state_ = EngineState::Uninitialized;
+    gpu_owner_tid_ = std::thread::id{};
+    EXTENSA_ASSERT(w_ == nullptr && engine_state_ == EngineState::Uninitialized &&
+                   multimodal_checkpoints_.empty() && vision_emb_cache_.empty() &&
+                   suffix_req_buf_.empty() && disk_cache_dir_.empty() &&
+                   device_join_.h_arena == nullptr);
 }
 
 uint64_t resolve_vram_headroom_mib(uint64_t cli_headroom_mib,
@@ -1129,30 +1152,37 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     }
 
     // 4. Small pinned host block (decode + B=32 batch buffers + 4-slot async LRFU promo ring = ~7.8 MiB)
-    const uint64_t pinned_total = (1ull << 20) + kPromoRing * slot_bytes;
+    constexpr uint64_t kPinnedScratchBytes = 1ull << 20;
+    const uint64_t pinned_total = kPinnedScratchBytes + kPromoRing * slot_bytes;
     if (!cuda_alloc_pinned_small(h_pinned_block_, pinned_total, err)) return false;
     auto* hb = static_cast<uint8_t*>(h_pinned_block_);
-    h_router_ids_ = reinterpret_cast<int32_t*>(hb);
-    h_router_weights_ = reinterpret_cast<float*>(hb + 256);
-    h_argmax_id_ = reinterpret_cast<int32_t*>(hb + 512);
-    h_slot_ptrs_ = reinterpret_cast<const uint8_t**>(hb + 768);
-    h_hit_weights_ = reinterpret_cast<float*>(hb + 1024);
-    h_ple_fp8_ = hb + 2048;
-    h_mixed_ = reinterpret_cast<float*>(hb + 4096);
-    h_cpu_moe_out_ = reinterpret_cast<float*>(hb + 4096 + S::kHiddenSize * 4u);
+    BumpLayout pinned(hb, kPinnedScratchBytes);
+    h_router_ids_ = pinned.alloc<int32_t>(S::kTopK, 256u);
+    h_router_weights_ = pinned.alloc<float>(S::kTopK, 256u);
+    h_argmax_id_ = pinned.alloc<int32_t>(1u, 256u);
+    h_slot_ptrs_ = pinned.alloc<const uint8_t*>(S::kTopK, 256u);
+    h_hit_weights_ = pinned.alloc<float>(S::kTopK, 256u);
+    h_ple_fp8_ = pinned.alloc_bytes(S::kPleEmbedDim, 256u);
+    h_mixed_ = pinned.alloc<float>(S::kHiddenSize, 256u);
+    h_cpu_moe_out_ = pinned.alloc<float>(S::kHiddenSize, 256u);
 
-    h_b_ids_ = reinterpret_cast<int32_t*>(hb + 32768);
-    h_b_weights_ = reinterpret_cast<float*>(hb + 36864);
-    h_b_slot_ptrs_ = reinterpret_cast<const uint8_t**>(hb + 40960);
-    h_b_hit_weights_ = reinterpret_cast<float*>(hb + 45056);
+    h_b_ids_ = pinned.alloc<int32_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK, 256u);
+    h_b_weights_ = pinned.alloc<float>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK, 256u);
+    h_b_slot_ptrs_ = pinned.alloc<const uint8_t*>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK, 256u);
+    h_b_hit_weights_ = pinned.alloc<float>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK, 256u);
     // Contiguous 6,144 B layout matching d_g_meta (1 single H2D copy per layer!)
-    h_g_unique_slots_ = reinterpret_cast<const uint8_t**>(hb + 49152);                  // +0    (2048 B)
-    h_g_unique_off_ = reinterpret_cast<uint32_t*>(hb + 51200);                          // +2048 (1024 B)
-    h_g_unique_cnt_ = reinterpret_cast<uint32_t*>(hb + 52224);                          // +3072 (1024 B)
-    h_g_pair_tok_ = reinterpret_cast<uint32_t*>(hb + 53248);                            // +4096 (1024 B)
-    h_g_pair_w_ = reinterpret_cast<float*>(hb + 54272);                                 // +5120 (1024 B)
-    h_verify_res_ = reinterpret_cast<kernels::VerifyAcceptResult*>(hb + 61184);          // 256 B
-    h_verify_argmax_ids_ = reinterpret_cast<int32_t*>(hb + 61440);                      // 64 B
+    {
+        constexpr uint64_t kMetaBytes = 6144u;
+        BumpLayout g_meta(pinned.alloc_bytes(kMetaBytes, 256u), kMetaBytes);
+        h_g_unique_slots_ = g_meta.alloc<const uint8_t*>(256u, 8u);
+        h_g_unique_off_ = g_meta.alloc<uint32_t>(256u, 4u);
+        h_g_unique_cnt_ = g_meta.alloc<uint32_t>(256u, 4u);
+        h_g_pair_tok_ = g_meta.alloc<uint32_t>(256u, 4u);
+        h_g_pair_w_ = g_meta.alloc<float>(256u, 4u);
+        EXTENSA_ASSERT(g_meta.used() == kMetaBytes);
+    }
+    h_verify_res_ = pinned.alloc<kernels::VerifyAcceptResult>(1u, 256u);
+    h_verify_argmax_ids_ = pinned.alloc<int32_t>(kMaxVerifyWindow, 64u);
     if (d_w5c_params_) {
         void* w5c_hp = nullptr;
         if (!cuda_alloc_pinned_small(w5c_hp, sizeof(kernels::VerifyAcceptParams), err)) return false;
@@ -1175,25 +1205,29 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         }
         w5c_unified_ready_ = true;
     }
-    h_verify_draft_ids_ = reinterpret_cast<int32_t*>(hb + 61568);                       // 64 B
-    h_b_ple_fp8_ = hb + 65536;                                                          // 32 KB (16 * 2048)
-    h_b_emb_ = reinterpret_cast<uint16_t*>(hb + 131072);                                // 128 KB
-    h_b_mixed_ = reinterpret_cast<float*>(hb + 262144);                                 // 256 KB
-    h_b_cpu_out_ = reinterpret_cast<float*>(hb + 524288);                               // 256 KB
-    // Contiguous 6,144 B Phase 4 PCIe-split metadata block (inside free [786432..1048576) region!)
-    h_p_unique_slots_ = reinterpret_cast<const uint8_t**>(hb + 786432);                 // +0    (2048 B)
-    h_p_unique_off_ = reinterpret_cast<uint32_t*>(hb + 788480);                         // +2048 (1024 B)
-    h_p_unique_cnt_ = reinterpret_cast<uint32_t*>(hb + 789504);                         // +3072 (1024 B)
-    h_p_pair_tok_ = reinterpret_cast<uint32_t*>(hb + 790528);                           // +4096 (1024 B)
-    h_p_pair_w_ = reinterpret_cast<float*>(hb + 791552);                                // +5120 (1024 B)
-    // Phase 13A: Relocate 1,024-entry page pointer tables into free [792576..1048576) tail (0 extra pinned RAM!)
-    h_kv_page_ptrs_ = reinterpret_cast<uint8_t**>(hb + 792576);                         // up to 1024 page ptrs (8192 B)
-    h_idx_page_ptrs_ = reinterpret_cast<uint8_t**>(hb + 800768);                        // up to 1024 idx ptrs  (8192 B)
-    // B7: GPU-quantized Q8_16 D2H packet (48 KB) + FP16 CPU partial return (64 KB) inside free [811008..925696) tail!
-    h_b_q8_pkt_ = hb + 811008;                                                          // 48 KB (16 * 128 * 24 B)
-    h_b_cpu_out_f16_ = reinterpret_cast<uint16_t*>(hb + 860160);                        // 64 KB (16 * 2048 * 2 B)
+    h_verify_draft_ids_ = pinned.alloc<int32_t>(kMaxVerifyWindow, 64u);
+    h_b_ple_fp8_ = pinned.alloc_bytes(static_cast<uint64_t>(kMaxDecodeChunk) * S::kPleEmbedDim, 256u);
+    h_b_emb_ = pinned.alloc<uint16_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize, 256u);
+    h_b_mixed_ = pinned.alloc<float>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize, 256u);
+    h_b_cpu_out_ = pinned.alloc<float>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize, 256u);
+    // Contiguous 6,144 B Phase 4 PCIe-split metadata block (1 single H2D copy per layer!)
+    {
+        constexpr uint64_t kMetaBytes = 6144u;
+        BumpLayout p_meta(pinned.alloc_bytes(kMetaBytes, 256u), kMetaBytes);
+        h_p_unique_slots_ = p_meta.alloc<const uint8_t*>(256u, 8u);
+        h_p_unique_off_ = p_meta.alloc<uint32_t>(256u, 4u);
+        h_p_unique_cnt_ = p_meta.alloc<uint32_t>(256u, 4u);
+        h_p_pair_tok_ = p_meta.alloc<uint32_t>(256u, 4u);
+        h_p_pair_w_ = p_meta.alloc<float>(256u, 4u);
+        EXTENSA_ASSERT(p_meta.used() == kMetaBytes);
+    }
+    h_kv_page_ptrs_ = pinned.alloc<uint8_t*>(kMaxKvPages, 256u);
+    h_idx_page_ptrs_ = pinned.alloc<uint8_t*>(kMaxKvPages, 256u);
+    h_b_q8_pkt_ = pinned.alloc_bytes(static_cast<uint64_t>(kMaxDecodeChunk) * (S::kHiddenSize >> 4) * 24u, 256u);
+    h_b_cpu_out_f16_ = pinned.alloc<uint16_t>(static_cast<uint64_t>(kMaxDecodeChunk) * S::kHiddenSize, 256u);
+    EXTENSA_ASSERT(pinned.used() <= kPinnedScratchBytes);
 
-    h_promo_bounce_ = hb + (1ull << 20);
+    h_promo_bounce_ = hb + kPinnedScratchBytes;
     for (uint32_t p = 0; p < kPromoRing; ++p) {
         promo_ring_[p].h_bounce = h_promo_bounce_ + static_cast<uint64_t>(p) * slot_bytes;
     }
@@ -1379,6 +1413,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         }
     }
 
+    bind_owner_thread();
     return reset(err);
 }
 
@@ -1422,28 +1457,39 @@ void Qwen4Engine::ngram_rebuild() {
 
 bool Qwen4Engine::salvage_decode_abort(const std::vector<int32_t>& prompt, const std::vector<int32_t>& generated,
                                       std::string& err) {
-    if (!has_drafter() || has_multimodal_history_ || !cuda_is_healthy() ||
+    assert_gpu_owner_thread();
+    if (engine_state_ != EngineState::Clean || has_multimodal_history_ || !cuda_is_healthy() ||
         !matches_decode_history(history_tokens_, prompt, generated) ||
         pos_ <= 0 || static_cast<size_t>(pos_) != history_tokens_.size() || history_tokens_.size() > max_ctx_ ||
-        prev_tok1_ != history_tokens_.back() || prev_tok2_ != history_tokens_[history_tokens_.size() - 2] ||
-        !drafter_->ring_matches_position(pos_)) return false;
+        prev_tok1_ != history_tokens_.back() ||
+        (history_tokens_.size() >= 2u && prev_tok2_ != history_tokens_[history_tokens_.size() - 2]) ||
+        (has_drafter() && !drafter_->ring_matches_position(pos_))) return false;
     const uint32_t pages = 1u + (static_cast<uint32_t>(pos_) - 1u) / kernels::QsaKvView::kPageTokens;
     if (pages > allocated_kv_pages_ || pages > kv_pages_.size()) return false;
     for (uint32_t p = 0; p < pages; ++p) {
         if (!kv_pages_[p].dev_ptr && kv_pages_[p].nvme_slot < 0) return false;
     }
-    if (!sync_commit_stream(err) || !drafter_->flush_pending_commit(stream_, err) ||
+    if (!sync_commit_stream(err) || (has_drafter() && !drafter_->flush_pending_commit(stream_, err)) ||
         !drain_round_promotions(true, err) || !cuda_stream_sync(copy_stream_, err) ||
         !cuda_stream_sync(stream_, err) || !cuda_is_healthy()) return false;
-    last_req_aborted_ = true;
+    engine_state_ = EngineState::SalvagedAbort;
     return true;
 }
 
 bool Qwen4Engine::reset(std::string& err) {
-    last_req_aborted_ = false;
+    assert_gpu_owner_thread();
+    MutationGuard guard(engine_state_, EngineState::Clean);
     if (!sync_commit_stream(err)) return false;
     if (!flush_deferred_borrowed_slots(err)) return false;
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
+    promo_wait_recorded_ = false;
+    arm_probe_pending_ = false;
+    arm_probe_hits_ = 0u;
+    round_log_has_pending_ = false;
+    for (auto& log : round_layer_log_) log.valid = 0u;
+    in_place_round_promos_.clear();
+    suffix_req_buf_.clear();
+    suffix_req_last_pos_ = -1;
     pos_ = 0;
     rope_delta_ = 0;
     has_multimodal_history_ = false;
@@ -1469,7 +1515,9 @@ bool Qwen4Engine::reset(std::string& err) {
     if (drafter_) {
         if (!drafter_->reset(stream_, err)) return false;
     }
-    if (!cuda_stream_sync(stream_, err)) return false;
+    if (stream_ != nullptr || d_state_base_ != nullptr || drafter_ != nullptr) {
+        if (!cuda_stream_sync(stream_, err)) return false;
+    }
     if (device_join_.h_arena != nullptr) {
         for (int i = 0; i < 2; ++i) {
             device_join_.h_arena->slots[i].gpu_router_seq = 0u;
@@ -1478,6 +1526,8 @@ bool Qwen4Engine::reset(std::string& err) {
             device_join_.slot_q8_target[i] = 0u;
         }
     }
+    guard.commit();
+    EXTENSA_ASSERT(pos_ == 0 && history_tokens_.empty() && engine_state_ == EngineState::Clean);
     return true;
 }
 

@@ -1116,7 +1116,6 @@ int cmd_serve_qwen4(const std::string& model_dir,
     bool teardown_pending = false;
     auto reset_context = [&]() -> bool {
         if (cuda_device_reset()) {
-            ops::q6_clear_bitplane_registry(/*free_device_mem=*/false);
             ops::reset_sm61_q8_scratch_state(/*free_device_mem=*/false);
             return true;
         }
