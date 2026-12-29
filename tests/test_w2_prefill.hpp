@@ -614,33 +614,6 @@ inline void test_w2_moe_and_dense_prefill_bench() {
         });
         std::printf("[w2-bench] moe-wave (32 Zipf experts, %u pairs): base_fp4tc=%.3fms  opt_1term=%.3fms (%.2fx vs base)\n",
                     total_pairs, ms_base, ms_opt, ms_base / std::max(ms_opt, 1e-6));
-
-        // 4c. Dense NVFP4 prefill TC parity test (gemm_nvfp4_prefill_tc)
-        Nvfp4Matrix dw{};
-        dw.data = d_slots_blob + L.down_data_off;
-        dw.group_scales = d_slots_blob + L.down_scale_off;
-        dw.row_scales = d_pw;  // reuse valid positive floats (total_pairs >= 2048)
-        dw.rows = kH;
-        dw.cols = kI;
-        // Build reference via cublas BF16 dequant path
-        uint16_t* d_w_bf16 = reinterpret_cast<uint16_t*>(d_inter_f16);  // >= 2048*512*2 = 2 MiB
-        uint16_t* d_x_bf16 = d_x_f16;                                   // >= 256*512*2
-        EXTENSA_ASSERT(blas.gemm_nvfp4_batch(dw, d_x, d_out_base, 256u, d_w_bf16, d_x_bf16, stream, err));
-        EXTENSA_ASSERT(gemm_nvfp4_prefill_tc(dw, d_x, d_out_opt, 256u, d_x_sc, stream, err));
-        EXTENSA_ASSERT(cuda_stream_sync(stream, err));
-        std::vector<float> dr(256u * kH), do2(256u * kH);
-        EXTENSA_ASSERT(cuda_copy_d2h_async(dr.data(), d_out_base, dr.size() * sizeof(float), stream, err));
-        EXTENSA_ASSERT(cuda_copy_d2h_async(do2.data(), d_out_opt, do2.size() * sizeof(float), stream, err));
-        EXTENSA_ASSERT(cuda_stream_sync(stream, err));
-        double d_dot = 0.0, d_nr = 0.0, d_no = 0.0;
-        for (size_t i = 0; i < dr.size(); ++i) {
-            d_dot += static_cast<double>(dr[i]) * static_cast<double>(do2[i]);
-            d_nr += static_cast<double>(dr[i]) * static_cast<double>(dr[i]);
-            d_no += static_cast<double>(do2[i]) * static_cast<double>(do2[i]);
-        }
-        const double d_cos = d_dot / (std::sqrt(d_nr) * std::sqrt(d_no) + 1e-12);
-        std::printf("[w2-test] dense-nvfp4-prefill-tc parity [256x2048x512]: cos=%.6f\n", d_cos);
-        EXTENSA_ASSERT(d_cos > 0.995);
     }
 
     cuda_event_destroy(ev0);

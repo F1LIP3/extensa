@@ -391,74 +391,24 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
     seg.layer_end = layer_end;
 
     // Whole-step all_vram segments always know is_sparse_now on the host and
-    // already hold separate dense/sparse exec slots; flat single-capture graphs
-    // avoid 10x nested CUDA conditional child-graph dispatch overhead (~1 ms/round
-    // measured on RTX 5090 Blackwell).
-    const bool use_cond = false;
-    void*& target_exec = (!use_cond && is_sparse_now) ? seg.sparse_exec : seg.unified_exec;
+    // hold separate dense/sparse flat exec slots.
+    void*& target_exec = is_sparse_now ? seg.sparse_exec : seg.unified_exec;
 
     auto capture = [&]() -> bool {
-        if (use_cond) {
-            void* graph = nullptr;
-            if (!cuda_graph_create(graph, err)) return false;
-            auto cleanup = [&]() { cuda_graph_destroy(graph); };
-            auto cap = [&](void* tg, const std::function<bool(std::string&)>& fn) -> bool {
-                if (!cuda_stream_begin_capture_to_graph(stream, tg, err)) return false;
-                const bool ok = fn(err);
-                std::string ee;
-                const bool eok = cuda_stream_end_capture_to_graph(stream, ee);
-                if (!ok) return false;
-                if (!eok) { err = ee; return false; }
-                return true;
-            };
-
-            for (uint32_t l = layer_begin; l < layer_end; ++l) {
-                const bool qsa = cbs.is_qsa_layer ? cbs.is_qsa_layer(l) : false;
-                if (!cap(graph, [&](std::string& e) { return cbs.record_pre_qsa(l, e); })) {
-                    cleanup();
-                    return false;
-                }
-                if (qsa) {
-                    void* sp_g = nullptr;
-                    void* dn_g = nullptr;
-                    if (!cuda_graph_add_if_node(graph, &d_params_->is_sparse, /*want_else=*/true, sp_g, dn_g, err)) {
-                        cleanup();
-                        return false;
-                    }
-                    if (!cap(sp_g, [&](std::string& e) { return cbs.record_qsa_body(l, true, e); }) ||
-                        !cap(dn_g, [&](std::string& e) { return cbs.record_qsa_body(l, false, e); })) {
-                        cleanup();
-                        return false;
-                    }
-                }
-                if (!cap(graph, [&](std::string& e) { return cbs.record_post_qsa(l, e); })) {
-                    cleanup();
-                    return false;
-                }
-            }
-            if (with_tail && !cap(graph, [&](std::string& e) { return cbs.record_tail(e); })) {
-                cleanup();
-                return false;
-            }
-            const bool iok = cuda_graph_instantiate(graph, target_exec, err);
-            cleanup();
-            if (!iok) return false;
-        } else {
-            if (!cuda_stream_begin_capture(stream, err)) return false;
-            const bool ok = enqueue_segment();
-            std::string ee;
-            void* exec = nullptr;
-            const bool eok = cuda_stream_end_capture_instantiate(stream, exec, ee);
-            if (!ok) {
-                cuda_graph_exec_destroy(exec);
-                return false;
-            }
-            if (!eok) {
-                err = ee;
-                return false;
-            }
-            target_exec = exec;
+        if (!cuda_stream_begin_capture(stream, err)) return false;
+        const bool ok = enqueue_segment();
+        std::string ee;
+        void* exec = nullptr;
+        const bool eok = cuda_stream_end_capture_instantiate(stream, exec, ee);
+        if (!ok) {
+            cuda_graph_exec_destroy(exec);
+            return false;
         }
+        if (!eok) {
+            err = ee;
+            return false;
+        }
+        target_exec = exec;
         return true;
     };
     if (target_exec == nullptr) {

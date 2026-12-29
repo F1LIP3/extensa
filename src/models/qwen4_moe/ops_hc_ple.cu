@@ -2195,9 +2195,7 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
                                                 TreeSpecDesc tree,
                                                 float spec_relaxed_tau,
                                                 float spec_relaxed_entropy,
-                                                bool greedy_relaxed,
-                                                bool dual_shaping_ema,
-                                                float shaped_top_p) {
+                                                bool greedy_relaxed) {
     constexpr uint32_t kMaxV = 16u;
     constexpr uint32_t kMaxK = 64u;
     __shared__ int32_t s_p_ids[kMaxV][kMaxK];
@@ -2258,8 +2256,7 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
     if (wid >= 1u && wid <= 7u && lane == 0u) {
         const uint32_t m = wid - 1u;
         constexpr float kLegacyBetaGrid[7] = {0.55f, 0.65f, 0.75f, 0.85f, 0.95f, 1.05f, 1.15f};
-        constexpr float kDualBetaGrid[7]   = {0.45f, 0.55f, 0.65f, 0.75f, 0.85f, 0.95f, 1.05f};
-        const float beta_m = dual_shaping_ema ? kDualBetaGrid[m] : kLegacyBetaGrid[m];
+        const float beta_m = kLegacyBetaGrid[m];
         const float inv_dt = 1.0f / fmaxf(beta_m * temperature, 1e-4f);
 
         auto compute_ov = [&](uint32_t target_row, uint32_t dist_idx) -> float {
@@ -2276,14 +2273,12 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
             }
             const float inv_qs = (qsum > 0.0f) ? (1.0f / qsum) : (1.0f / static_cast<float>(rk));
             for (uint32_t i = 0u; i < rk; ++i) qp[i] *= inv_qs;
-            const float eff_q_top_p =
-                (dual_shaping_ema && !(dist_idx == 0u && qd.entropy >= 1.2f)) ? shaped_top_p : top_p;
             uint32_t qcut = rk;
-            if (eff_q_top_p < 1.0f) {
+            if (top_p < 1.0f) {
                 float cum = 0.0f;
                 for (uint32_t i = 0u; i < rk; ++i) {
                     cum += qp[i];
-                    if (cum >= eff_q_top_p) {
+                    if (cum >= top_p) {
                         qcut = i + 1u;
                         break;
                     }
@@ -4286,16 +4281,11 @@ bool verify_accept_stochastic_batch_ex(const int32_t* tk_ids_dev,
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
-    // Retired shaping toggles folded to their unset defaults: dual-shaping EMA off, so the
-    // kernel keeps the legacy beta grid and raw top_p.
-    const bool dual_ema = false;
-    const float shaped_top_p = top_p;
     return pdl_launch("verify_accept_stochastic_batch", err, verify_accept_stochastic_kernel,
                       dim3(1u), dim3(256u), 0, cs,
                       tk_ids_dev, tk_vals_dev, V, eff_k, draft_ids_dev, draft_dists_dev,
                       has_stoch_draft, use_block_verify, temperature, top_p, seed, base_pos,
-                      eos_id, eot_id, out_res_dev, tree, spec_relaxed_tau, spec_relaxed_entropy, greedy_relaxed,
-                      dual_ema, shaped_top_p);
+                      eos_id, eot_id, out_res_dev, tree, spec_relaxed_tau, spec_relaxed_entropy, greedy_relaxed);
 }
 
 bool verify_accept_stochastic_batch(const int32_t* tk_ids_dev,

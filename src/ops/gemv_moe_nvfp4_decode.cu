@@ -173,26 +173,14 @@ __global__ void nvfp4_down_reduce_kernel(const uint8_t* const* __restrict__ slot
 // Native cvt.rn.bf16x2.e4m3x2 / cvt.rn.f16x2.e2m1x2 + Top-8-Before-Softmax Router
 // =============================================================================
 
-template <bool StreamHints>
-__device__ __forceinline__ uint4 stream8_ld_w_v4(const void* p, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(CUDART_VERSION) && CUDART_VERSION >= 13040
-    if constexpr (StreamHints) {
-        uint4 v;
-        asm volatile("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                     : "l"(p), "l"(static_cast<unsigned long long>(pol)));
-        return v;
-    }
-#endif
+__device__ __forceinline__ uint4 stream8_ld_w_v4(const void* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    (void) pol;
     uint4 v;
     asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p));
     return v;
 #else
-    (void) pol;
     return *reinterpret_cast<const uint4*>(p);
 #endif
 }
@@ -236,20 +224,6 @@ __device__ __forceinline__ void sc6_stream8_unpack_dual_pairs(uint16_t raw_a,
     const uint32_t vb = ((p0 >> 16) | (p1 & 0xFFFF0000u)) >> sh;
     out_a = static_cast<uint16_t>(((va & 0x3Fu) + base_a) | ((((va >> 6) & 0x3Fu) + base_a) << 8));
     out_b = static_cast<uint16_t>(((vb & 0x3Fu) + base_b) | ((((vb >> 6) & 0x3Fu) + base_b) << 8));
-}
-
-// Native Blackwell sm_120a E4M3x2 -> BF16x2 conversion (qwengine 2.0 commit 8f50fa4).
-[[maybe_unused]] __device__ __forceinline__ uint32_t stream8_e4m3x2_to_bf16x2_u32(uint16_t pair) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    uint32_t out;
-    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(pair));
-    return out;
-#else
-    const __half2 h2 = __half2(fp8x2_e4m3_to_halfraw2(pair));
-    const float2 f2 = __half22float2(h2);
-    const __nv_bfloat162 b2 = __floats2bfloat162_rn(f2.x, f2.y);
-    return *reinterpret_cast<const uint32_t*>(&b2);
-#endif
 }
 
 // Decode 1x32-bit NVFP4 word (8 E2M1 weights -> 4 packed FP16x2 registers).
@@ -313,38 +287,12 @@ __device__ __forceinline__ void stream8_mma_chunk128(
     }
 }
 
-// 8-row variant of stream8_mma_chunk128: MMA rows 8..15 are constant zero (no second-row load or
-// unpack). Row g sees exactly the MMA sequence of the 16-row helper, so its result is bit-identical.
-template <bool PdlV2>
-__device__ __forceinline__ void stream8_mma_chunk128_r8(float (&d)[4], const uint4& q0, uint16_t s0_pair,
-                                                        const uint16_t* x_ptr) {
-    const __half2 s0_h2 = __half2(fp8x2_e4m3_to_halfraw2(s0_pair));
-    const uint32_t w0[4] = {q0.x, q0.y, q0.z, q0.w};
-#pragma unroll
-    for (int w = 0; w < 4; ++w) {
-        uint32_t a[4];
-        stream8_f16x2_from_e2m1x4(w0[w], a);
-        const __half2 sc0 = (w < 2) ? __low2half2(s0_h2) : __high2half2(s0_h2);
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const __half2 ca = __hmul2(*reinterpret_cast<const __half2*>(&a[k]), sc0);
-            a[k] = *reinterpret_cast<const uint32_t*>(&ca);
-        }
-        uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-        if (x_ptr != nullptr) {
-            xv = PdlV2 ? ld_coherent_u4(x_ptr + w * 8u) : *reinterpret_cast<const uint4*>(x_ptr + w * 8u);
-        }
-        mma_m16n8k16_f16(d, a[0], 0u, a[1], 0u, xv.x, xv.y);
-        mma_m16n8k16_f16(d, a[2], 0u, a[3], 0u, xv.z, xv.w);
-    }
-}
-
 // 8-CTA/SM Streaming NVFP4 Grouped Gate+Up+SwiGLU Decode Kernel (batch <= 8, hidden_size % 128 == 0):
 // - Grid: (ceil(inter_size / 8), num_unique), Block: 128 (4 warps splitting K across 128-col chunks).
 // - MMA rows 0..7 = Gate[tile*8..+7], MMA rows 8..15 = Up[tile*8..+7]: zero cross-warp up exchange!
 // - Single 64-bit `slot` + 32-bit offsets keeps BOTH PdlV2=1 and Sc6=1 at <= 64 regs & 0 stack spills (8 CTAs/SM)!
-// - Bank-conflict-free s_red[4][4][32] warp reduction + L2::evict_first + Blackwell PDL v2 + SC6 6-bit scales!
-template <bool HasSoftcap, bool StreamHints, bool PdlV2, bool Sc6 = false>
+// - Bank-conflict-free s_red[4][4][32] warp reduction + Blackwell PDL v2 + SC6 6-bit scales!
+template <bool HasSoftcap, bool PdlV2, bool Sc6 = false>
 __global__ void __launch_bounds__(128, 8)
 nvfp4_grouped_gate_up_stream8_kernel(const uint8_t* const* __restrict__ unique_slots,
                                      const uint32_t* __restrict__ unique_off,
@@ -363,7 +311,6 @@ nvfp4_grouped_gate_up_stream8_kernel(const uint8_t* const* __restrict__ unique_s
                                      float gate_softcap = 0.0f,
                                      float up_softcap = 0.0f,
                                      bool early_trigger = false) {
-    const uint64_t pol = stream_evict_policy<StreamHints>();
     if constexpr (PdlV2) {
         ::extensa::pdl_wait();
         asm volatile("" ::: "memory");
@@ -426,8 +373,8 @@ nvfp4_grouped_gate_up_stream8_kernel(const uint8_t* const* __restrict__ unique_s
             const uint32_t c = (kc << 2) + t;  // 32-element block index
             const uint32_t w_off = row_data_off + (c << 4);
             const uint32_t sc_off = row_scale_off + (Sc6 ? (kc * 6u + ((t < 3u) ? (t << 1) : 4u)) : (c << 1));
-            const uint4 qg = stream8_ld_w_v4<StreamHints>(slot + (static_cast<uint32_t>(gate_data_off) + w_off), pol);
-            const uint4 qu = stream8_ld_w_v4<StreamHints>(slot + (static_cast<uint32_t>(up_data_off) + w_off), pol);
+            const uint4 qg = stream8_ld_w_v4(slot + (static_cast<uint32_t>(gate_data_off) + w_off));
+            const uint4 qu = stream8_ld_w_v4(slot + (static_cast<uint32_t>(up_data_off) + w_off));
             uint16_t sg = stream8_ld_scale2(slot + (static_cast<uint32_t>(gate_scale_off) + sc_off));
             uint16_t su = stream8_ld_scale2(slot + (static_cast<uint32_t>(up_scale_off) + sc_off));
             if constexpr (Sc6) {
@@ -489,13 +436,11 @@ nvfp4_grouped_gate_up_stream8_kernel(const uint8_t* const* __restrict__ unique_s
     }
 }
 
-// Bank-Conflict-Free part[2][kDownWarps][4][32] + Wave-Aligned DownPar={1,2,4} NVFP4 Down Decode Kernel:
-// - Grid: (ceil(hidden_size / 16)), Block: 4 * DownPar * 32 (4 K-groups x DownPar experts in flight).
-// - DownPar=4 (default): 512 thr @ 2 CTAs/SM (4 K-groups x 4 experts in flight).
-//   DownPar=1/2 wave-align modes were rejected on A/B/B/A testing.
-// - ZERO global atomicAdd contention, ZERO cudaMemsetAsync when ZeroOut == true, L2::evict_first, PDL v2, SC6!
-template <bool ZeroOut, uint32_t DownPar = 4u, bool StreamHints = true, bool PdlV2 = true, bool Sc6 = false>
-__global__ void __launch_bounds__(4u * DownPar * 32u, (DownPar == 1u) ? 8 : ((DownPar == 2u) ? 4 : 2))
+// Bank-Conflict-Free part[2][kDownWarps][4][32] NVFP4 Down Decode Kernel:
+// - Grid: (ceil(hidden_size / 16)), Block: 512 (4 K-groups x 4 experts in flight), 2 CTAs/SM.
+// - ZERO global atomicAdd contention, ZERO cudaMemsetAsync when ZeroOut == true, PDL v2, SC6!
+template <bool ZeroOut, bool PdlV2 = true, bool Sc6 = false>
+__global__ void __launch_bounds__(512, 2)
 nvfp4_grouped_down_stream8_kernel(const uint8_t* const* __restrict__ unique_slots,
                                   const uint32_t* __restrict__ unique_off,
                                   const uint32_t* __restrict__ unique_cnt,
@@ -511,8 +456,9 @@ nvfp4_grouped_down_stream8_kernel(const uint8_t* const* __restrict__ unique_slot
                                   uint64_t down_scale_off,
                                   uint64_t meta_off,
                                   const uint32_t* __restrict__ num_unique_dev = nullptr) {
+    constexpr uint32_t kDownPar = 4u;
     constexpr uint32_t kDownGroups = 4u;
-    constexpr uint32_t kDownWarps = kDownGroups * DownPar;
+    constexpr uint32_t kDownWarps = kDownGroups * kDownPar;
     constexpr uint32_t kThreads = kDownWarps * 32u;
     constexpr uint32_t kMaxM = 8u;
     constexpr uint32_t kTile = 16u;
@@ -520,7 +466,7 @@ nvfp4_grouped_down_stream8_kernel(const uint8_t* const* __restrict__ unique_slot
     constexpr uint32_t kMaxCachedU = 64u;
 
     __shared__ float s_part[2][kDownWarps][4][32];
-    __shared__ float s_ybuf[DownPar][kMaxM][kYbufStride];
+    __shared__ float s_ybuf[kDownPar][kMaxM][kYbufStride];
     __shared__ const uint8_t* s_slot[kMaxCachedU];
     __shared__ uint32_t s_off[kMaxCachedU];
     __shared__ uint32_t s_cnt[kMaxCachedU];
@@ -533,10 +479,9 @@ nvfp4_grouped_down_stream8_kernel(const uint8_t* const* __restrict__ unique_slot
     const uint32_t g = lane >> 2;
     const uint32_t t = lane & 3u;
     const uint32_t tile = blockIdx.x;
-    const uint64_t pol = stream_evict_policy<StreamHints>();
 
     // Zero-init s_ybuf BEFORE pdl_wait() so SMEM init overlaps with gate_up_stream8 epilogue!
-    constexpr uint32_t kYbufElems = DownPar * kMaxM * kYbufStride;
+    constexpr uint32_t kYbufElems = kDownPar * kMaxM * kYbufStride;
     float* ybuf_flat = &s_ybuf[0][0][0];
     for (uint32_t i = tid; i < kYbufElems; i += kThreads) {
         ybuf_flat[i] = 0.0f;
@@ -562,7 +507,7 @@ nvfp4_grouped_down_stream8_kernel(const uint8_t* const* __restrict__ unique_slot
     }
     __syncthreads();
 
-    const uint32_t p = (DownPar == 1u) ? 0u : (warp / kDownGroups);
+    const uint32_t p = warp / kDownGroups;
     const uint32_t j_warp = warp & (kDownGroups - 1u);
     const uint32_t r0 = tile * kTile + g;
     const uint32_t r1 = r0 + 8u;
@@ -577,7 +522,7 @@ nvfp4_grouped_down_stream8_kernel(const uint8_t* const* __restrict__ unique_slot
 
     uint32_t stage = 0u;
 #pragma unroll 1
-    for (uint32_t base = 0u; base < U; base += DownPar) {
+    for (uint32_t base = 0u; base < U; base += kDownPar) {
         const uint32_t st = stage;
         const uint32_t u = base + p;
         const uint32_t cnt = (u < U) ? ((u < kMaxCachedU) ? s_cnt[u] : (PdlV2 ? ld_coherent_u32(unique_cnt + u) : unique_cnt[u])) : 0u;
@@ -598,8 +543,8 @@ nvfp4_grouped_down_stream8_kernel(const uint8_t* const* __restrict__ unique_slot
                 const uint32_t c = (kc << 2) + t;
                 const uint32_t c16 = c << 4;
                 const uint32_t sc_step = Sc6 ? (kc * 6u + ((t < 3u) ? (t << 1) : 4u)) : (c << 1);
-                const uint4 q0 = stream8_ld_w_v4<StreamHints>(dw_base + (r0_data_off + c16), pol);
-                const uint4 q1 = stream8_ld_w_v4<StreamHints>(dw_base + (r1_data_off + c16), pol);
+                const uint4 q0 = stream8_ld_w_v4(dw_base + (r0_data_off + c16));
+                const uint4 q1 = stream8_ld_w_v4(dw_base + (r1_data_off + c16));
                 uint16_t sc0 = stream8_ld_scale2(ds_base + (r0_scale_off + sc_step));
                 uint16_t sc1 = stream8_ld_scale2(ds_base + (r1_scale_off + sc_step));
                 if constexpr (Sc6) {
@@ -647,215 +592,7 @@ nvfp4_grouped_down_stream8_kernel(const uint8_t* const* __restrict__ unique_slot
         if (row < hidden_size) {
             float acc = 0.0f;
 #pragma unroll
-            for (uint32_t pp = 0u; pp < DownPar; ++pp) {
-                acc += s_ybuf[pp][n][r];
-            }
-            const size_t dst_idx = static_cast<size_t>(n) * hidden_size + row;
-            if constexpr (ZeroOut) {
-                out[dst_idx] = acc;
-            } else {
-                out[dst_idx] += acc;
-            }
-        }
-    }
-}
-
-// Large-Blackwell 8-row NVFP4 Down Decode Kernel (170-SM RTX 5090: 256 CTAs instead of 128):
-// - Grid: (ceil(hidden_size / 8)), Block: 512 (4 K-groups x DownPar=4 expert slots), 2 CTAs/SM.
-// - Each warp streams TWO experts per iteration (slot p handles u = base + p and u = base + p + 4),
-//   so every CTA keeps the 16-row kernel's bytes in flight while halving the serial expert loop.
-// - Slot p still accumulates experts p, p+4, p+8, ... in the same order with the same fmaf chain,
-//   and each row's MMA sequence is unchanged: output is bit-identical to the 16-row kernel.
-// - ZERO global atomics, ZERO memset, CUDA-graph safe via num_unique_dev.
-template <bool ZeroOut, bool StreamHints = false, bool PdlV2 = true, bool Sc6 = false>
-__global__ void __launch_bounds__(512, 2)
-nvfp4_grouped_down_stream8_r8_kernel(const uint8_t* const* __restrict__ unique_slots,
-                                     const uint32_t* __restrict__ unique_off,
-                                     const uint32_t* __restrict__ unique_cnt,
-                                     uint32_t max_unique,
-                                     const uint32_t* __restrict__ pair_tok,
-                                     const float* __restrict__ pair_w,
-                                     const uint16_t* __restrict__ inter_f16,
-                                     float* __restrict__ out,
-                                     uint32_t batch,
-                                     uint32_t hidden_size,
-                                     uint32_t inter_size,
-                                     uint64_t down_data_off,
-                                     uint64_t down_scale_off,
-                                     uint64_t meta_off,
-                                     const uint32_t* __restrict__ num_unique_dev = nullptr) {
-    constexpr uint32_t DownPar = 4u;
-    constexpr uint32_t kDownGroups = 4u;
-    constexpr uint32_t kDownWarps = kDownGroups * DownPar;
-    constexpr uint32_t kThreads = kDownWarps * 32u;
-    constexpr uint32_t kMaxM = 8u;
-    constexpr uint32_t kTile = 8u;
-    constexpr uint32_t kYbufStride = kTile + 2u;
-    constexpr uint32_t kMaxCachedU = 64u;
-    constexpr uint32_t kExpPerWarp = 2u;
-    constexpr uint32_t kUStep = DownPar * kExpPerWarp;
-
-    __shared__ float s_part[2][kDownWarps][kExpPerWarp][2][32];
-    __shared__ float s_ybuf[DownPar][kMaxM][kYbufStride];
-    __shared__ const uint8_t* s_slot[kMaxCachedU];
-    __shared__ uint32_t s_off[kMaxCachedU];
-    __shared__ uint32_t s_cnt[kMaxCachedU];
-    __shared__ float s_sc2[kMaxCachedU];
-    __shared__ uint8_t s_dbase[kMaxCachedU];
-
-    const uint32_t tid = threadIdx.x;
-    const uint32_t warp = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    const uint32_t g = lane >> 2;
-    const uint32_t t = lane & 3u;
-    const uint32_t tile = blockIdx.x;
-    const uint64_t pol = stream_evict_policy<StreamHints>();
-
-    constexpr uint32_t kYbufElems = DownPar * kMaxM * kYbufStride;
-    float* ybuf_flat = &s_ybuf[0][0][0];
-    for (uint32_t i = tid; i < kYbufElems; i += kThreads) {
-        ybuf_flat[i] = 0.0f;
-    }
-
-    if constexpr (PdlV2) {
-        ::extensa::pdl_wait();
-        asm volatile("" ::: "memory");
-    }
-
-    uint32_t U = num_unique_dev ? (PdlV2 ? ld_coherent_u32(num_unique_dev) : *num_unique_dev) : max_unique;
-    if (U > max_unique) U = max_unique;
-
-    if (tid < U && tid < kMaxCachedU) {
-        const uint8_t* sl = PdlV2 ? stream8_ld_coherent_ptr(unique_slots + tid) : unique_slots[tid];
-        s_slot[tid] = sl;
-        s_off[tid] = PdlV2 ? ld_coherent_u32(unique_off + tid) : unique_off[tid];
-        s_cnt[tid] = PdlV2 ? ld_coherent_u32(unique_cnt + tid) : unique_cnt[tid];
-        const auto* meta = reinterpret_cast<const ExpertMetaSc6Pod*>(sl + meta_off);
-        s_sc2[tid] = meta->down_weight_scale2;
-        if constexpr (Sc6) s_dbase[tid] = static_cast<uint8_t>((meta->sc6_bases >> 16) & 0xFFu);
-    }
-    __syncthreads();
-
-    const uint32_t p = warp / kDownGroups;
-    const uint32_t j_warp = warp & (kDownGroups - 1u);
-    const uint32_t r0 = tile * kTile + g;
-    const uint32_t r0_s = (r0 < hidden_size) ? r0 : (hidden_size - 1u);
-    const uint32_t num_groups = inter_size >> 4;
-    const uint32_t row_scale_bytes = Sc6 ? ((num_groups * 3u) >> 2) : num_groups;
-    const uint32_t r0_data_off = r0_s * (inter_size >> 1);
-    const uint32_t r0_scale_off = r0_s * row_scale_bytes;
-    const uint32_t n_kchunks = inter_size >> 7;
-
-    const auto ld_cnt = [&](uint32_t u) -> uint32_t {
-        return (u < U) ? ((u < kMaxCachedU) ? s_cnt[u] : (PdlV2 ? ld_coherent_u32(unique_cnt + u) : unique_cnt[u])) : 0u;
-    };
-    const auto ld_off = [&](uint32_t u) -> uint32_t {
-        return (u < kMaxCachedU) ? s_off[u] : (PdlV2 ? ld_coherent_u32(unique_off + u) : unique_off[u]);
-    };
-    const auto ld_slot = [&](uint32_t u) -> const uint8_t* {
-        return (u < kMaxCachedU) ? s_slot[u] : (PdlV2 ? stream8_ld_coherent_ptr(unique_slots + u) : unique_slots[u]);
-    };
-
-    uint32_t stage = 0u;
-#pragma unroll 1
-    for (uint32_t base = 0u; base < U; base += kUStep) {
-        const uint32_t st = stage;
-        const uint32_t ua = base + p;
-        const uint32_t ub = ua + DownPar;
-        const uint32_t cnt_a = ld_cnt(ua);
-        const uint32_t cnt_b = ld_cnt(ub);
-        const uint32_t off_a = (cnt_a > 0u) ? ld_off(ua) : 0u;
-        const uint32_t off_b = (cnt_b > 0u) ? ld_off(ub) : 0u;
-        float da[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float db[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (cnt_a > 0u || cnt_b > 0u) {
-            // Warp-uniform: cnt_a/cnt_b depend only on (base, p).
-            const uint8_t* slot_a = (cnt_a > 0u) ? ld_slot(ua) : nullptr;
-            const uint8_t* slot_b = (cnt_b > 0u) ? ld_slot(ub) : nullptr;
-            uint32_t dbase_a = 0u, dbase_b = 0u;
-            if constexpr (Sc6) {
-                if (cnt_a > 0u) {
-                    dbase_a = (ua < kMaxCachedU) ? static_cast<uint32_t>(s_dbase[ua])
-                                                 : ((reinterpret_cast<const ExpertMetaSc6Pod*>(slot_a + meta_off)->sc6_bases >> 16) & 0xFFu);
-                }
-                if (cnt_b > 0u) {
-                    dbase_b = (ub < kMaxCachedU) ? static_cast<uint32_t>(s_dbase[ub])
-                                                 : ((reinterpret_cast<const ExpertMetaSc6Pod*>(slot_b + meta_off)->sc6_bases >> 16) & 0xFFu);
-                }
-            }
-            const uint16_t* x_a = (g < cnt_a) ? (inter_f16 + static_cast<size_t>(off_a + g) * inter_size) : nullptr;
-            const uint16_t* x_b = (g < cnt_b) ? (inter_f16 + static_cast<size_t>(off_b + g) * inter_size) : nullptr;
-#pragma unroll 1
-            for (uint32_t kc = j_warp; kc < n_kchunks; kc += kDownGroups) {
-                const uint32_t c = (kc << 2) + t;
-                const uint32_t c16 = c << 4;
-                const uint32_t sc_step = Sc6 ? (kc * 6u + ((t < 3u) ? (t << 1) : 4u)) : (c << 1);
-                // Issue both experts' weight + scale loads before any MMA.
-                uint4 qa = make_uint4(0u, 0u, 0u, 0u), qb = make_uint4(0u, 0u, 0u, 0u);
-                uint16_t sa = 0u, sb = 0u;
-                if (cnt_a > 0u) {
-                    qa = stream8_ld_w_v4<StreamHints>(slot_a + down_data_off + (r0_data_off + c16), pol);
-                    sa = stream8_ld_scale2(slot_a + down_scale_off + (r0_scale_off + sc_step));
-                }
-                if (cnt_b > 0u) {
-                    qb = stream8_ld_w_v4<StreamHints>(slot_b + down_data_off + (r0_data_off + c16), pol);
-                    sb = stream8_ld_scale2(slot_b + down_scale_off + (r0_scale_off + sc_step));
-                }
-                if constexpr (Sc6) {
-                    sc6_stream8_unpack_dual_pairs(sa, sb, g, t, dbase_a, dbase_b, sa, sb);
-                }
-                if (cnt_a > 0u) stream8_mma_chunk128_r8<PdlV2>(da, qa, sa, x_a ? (x_a + (c << 5)) : nullptr);
-                if (cnt_b > 0u) stream8_mma_chunk128_r8<PdlV2>(db, qb, sb, x_b ? (x_b + (c << 5)) : nullptr);
-            }
-        }
-
-        s_part[st][warp][0][0][lane] = da[0];
-        s_part[st][warp][0][1][lane] = da[1];
-        s_part[st][warp][1][0][lane] = db[0];
-        s_part[st][warp][1][1][lane] = db[1];
-        __syncthreads();
-
-        // A token can change column parity (and thus writer warp) between experts.
-        // Finish a before b to preserve the 16-row kernel's ascending-u order per slot.
-#pragma unroll
-        for (uint32_t e = 0u; e < kExpPerWarp; ++e) {
-            if (j_warp < 2u) {
-                const uint32_t v = j_warp;
-                const uint32_t col = 2u * t + v;
-                const uint32_t cnt = e ? cnt_b : cnt_a;
-                if (cnt > 0u && col < cnt && col < kMaxM) {
-                    const uint32_t u = e ? ub : ua;
-                    const uint32_t off = e ? off_b : off_a;
-                    float sum = 0.0f;
-#pragma unroll
-                    for (uint32_t grp = 0u; grp < kDownGroups; ++grp) {
-                        sum += s_part[st][p * kDownGroups + grp][e][v][lane];
-                    }
-                    const uint32_t tok = PdlV2 ? ld_coherent_u32(pair_tok + off + col) : pair_tok[off + col];
-                    const float sc2 = (u < kMaxCachedU)
-                        ? s_sc2[u]
-                        : reinterpret_cast<const ExpertMetaSc6Pod*>(ld_slot(u) + meta_off)->down_weight_scale2;
-                    const float w_eff = (PdlV2 ? ld_coherent_f32(pair_w + off + col) : pair_w[off + col]) * sc2;
-                    if (tok < batch) {
-                        s_ybuf[p][tok][g] = fmaf(sum, w_eff, s_ybuf[p][tok][g]);
-                    }
-                }
-            }
-            if (e + 1u < kExpPerWarp) __syncthreads();
-        }
-        stage ^= 1u;
-    }
-    if constexpr (PdlV2) ::extensa::pdl_trigger();
-    __syncthreads();
-
-    for (uint32_t idx = tid; idx < kTile * batch; idx += kThreads) {
-        const uint32_t r = idx & (kTile - 1u);
-        const uint32_t n = idx >> 3;
-        const uint32_t row = tile * kTile + r;
-        if (row < hidden_size) {
-            float acc = 0.0f;
-#pragma unroll
-            for (uint32_t pp = 0u; pp < DownPar; ++pp) {
+            for (uint32_t pp = 0u; pp < kDownPar; ++pp) {
                 acc += s_ybuf[pp][n][r];
             }
             const size_t dst_idx = static_cast<size_t>(n) * hidden_size + row;
@@ -2305,49 +2042,22 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                             cudaStream_t cs,
                             std::string& err) {
                     const dim3 grid_gu_s8((inter_size + 7u) / 8u, num_unique);
-                    // Large Blackwell (>= 128 SMs): 8-row down tiles -> 256 CTAs (2 resident/SM) instead of 128.
-                    // Benchmark on RTX 5090 showed the 16-row stream8 down kernel beats the 8-row split
-                    // (full m16 MMA utilization + single barrier per 8-expert group; -0.22 ms/round).
-                    const bool down_r8 = false;
-                    const dim3 grid_d_s8(down_r8 ? (hidden_size + 7u) / 8u : (hidden_size + 15u) / 16u);
+                    const dim3 grid_d_s8((hidden_size + 15u) / 16u);
                     const bool use_pdl_v2 = pdl_v2_enabled();
                     auto launch_down = [&](auto pdl_tag) -> bool {
                         constexpr bool PDL = decltype(pdl_tag)::value;
-                        constexpr uint32_t DownPar = 4u;
-                        constexpr uint32_t kDownThr = 4u * DownPar * 32u;
-                        if (down_r8) {
-                            const auto kernel = zero_out ? nvfp4_grouped_down_stream8_r8_kernel<true, false, PDL, Sc6>
-                                                         : nvfp4_grouped_down_stream8_r8_kernel<false, false, PDL, Sc6>;
-                            if constexpr (PDL) {
-                                return ::extensa::pdl_launch("nvfp4_grouped_down_stream8_r8", err, kernel,
-                                                             grid_d_s8, dim3(kDownThr), 0, cs,
-                                                             unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
-                                                             inter_f16, out_dev, batch, hidden_size, inter_size,
-                                                             down_data_off, down_scale_off, meta_off, num_unique_dev);
-                            } else {
-                                kernel<<<grid_d_s8, kDownThr, 0, cs>>>(
-                                    unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
-                                    inter_f16, out_dev, batch, hidden_size, inter_size,
-                                    down_data_off, down_scale_off, meta_off, num_unique_dev);
-                                const cudaError_t ce = cudaGetLastError();
-                                if (ce != cudaSuccess) {
-                                    err = std::string("nvfp4_grouped_down_stream8_r8 launch: ") + cudaGetErrorString(ce);
-                                    return false;
-                                }
-                                return true;
-                            }
-                        }
+                        constexpr uint32_t kDownThr = 512u;
                         if constexpr (PDL) {
                             if (zero_out) {
                                 return ::extensa::pdl_launch("nvfp4_grouped_down_stream8", err,
-                                                             nvfp4_grouped_down_stream8_kernel<true, DownPar, false, true, Sc6>,
+                                                             nvfp4_grouped_down_stream8_kernel<true, true, Sc6>,
                                                              grid_d_s8, dim3(kDownThr), 0, cs,
                                                              unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
                                                              inter_f16, out_dev, batch, hidden_size, inter_size,
                                                              down_data_off, down_scale_off, meta_off, num_unique_dev);
                             } else {
                                 return ::extensa::pdl_launch("nvfp4_grouped_down_stream8", err,
-                                                             nvfp4_grouped_down_stream8_kernel<false, DownPar, false, true, Sc6>,
+                                                             nvfp4_grouped_down_stream8_kernel<false, true, Sc6>,
                                                              grid_d_s8, dim3(kDownThr), 0, cs,
                                                              unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
                                                              inter_f16, out_dev, batch, hidden_size, inter_size,
@@ -2355,12 +2065,12 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                             }
                         } else {
                             if (zero_out) {
-                                nvfp4_grouped_down_stream8_kernel<true, DownPar, false, false, Sc6><<<grid_d_s8, kDownThr, 0, cs>>>(
+                                nvfp4_grouped_down_stream8_kernel<true, false, Sc6><<<grid_d_s8, kDownThr, 0, cs>>>(
                                     unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
                                     inter_f16, out_dev, batch, hidden_size, inter_size,
                                     down_data_off, down_scale_off, meta_off, num_unique_dev);
                             } else {
-                                nvfp4_grouped_down_stream8_kernel<false, DownPar, false, false, Sc6><<<grid_d_s8, kDownThr, 0, cs>>>(
+                                nvfp4_grouped_down_stream8_kernel<false, false, Sc6><<<grid_d_s8, kDownThr, 0, cs>>>(
                                     unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
                                     inter_f16, out_dev, batch, hidden_size, inter_size,
                                     down_data_off, down_scale_off, meta_off, num_unique_dev);
@@ -2380,7 +2090,7 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                         if constexpr (PDL) {
                             if (has_softcap) {
                                 if (!::extensa::pdl_launch("nvfp4_grouped_gate_up_stream8", err,
-                                                           nvfp4_grouped_gate_up_stream8_kernel<true, false, true, Sc6>,
+                                                           nvfp4_grouped_gate_up_stream8_kernel<true, true, Sc6>,
                                                            grid_gu_s8, dim3(128u), 0, cs,
                                                            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                                            x_f16_dev, inter_f16, hidden_size, inter_size,
@@ -2388,7 +2098,7 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                                                            num_unique_dev, gate_softcap, up_softcap, early_trig)) return false;
                             } else {
                                 if (!::extensa::pdl_launch("nvfp4_grouped_gate_up_stream8", err,
-                                                           nvfp4_grouped_gate_up_stream8_kernel<false, false, true, Sc6>,
+                                                           nvfp4_grouped_gate_up_stream8_kernel<false, true, Sc6>,
                                                            grid_gu_s8, dim3(128u), 0, cs,
                                                            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                                            x_f16_dev, inter_f16, hidden_size, inter_size,
@@ -2397,13 +2107,13 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                             }
                         } else {
                             if (has_softcap) {
-                                nvfp4_grouped_gate_up_stream8_kernel<true, false, false, Sc6><<<grid_gu_s8, 128u, 0, cs>>>(
+                                nvfp4_grouped_gate_up_stream8_kernel<true, false, Sc6><<<grid_gu_s8, 128u, 0, cs>>>(
                                     unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                     x_f16_dev, inter_f16, hidden_size, inter_size,
                                     gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev,
                                     gate_softcap, up_softcap, early_trig);
                             } else {
-                                nvfp4_grouped_gate_up_stream8_kernel<false, false, false, Sc6><<<grid_gu_s8, 128u, 0, cs>>>(
+                                nvfp4_grouped_gate_up_stream8_kernel<false, false, Sc6><<<grid_gu_s8, 128u, 0, cs>>>(
                                     unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                     x_f16_dev, inter_f16, hidden_size, inter_size,
                                     gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev,

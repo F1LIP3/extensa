@@ -362,67 +362,6 @@ __global__ void bf16_to_nvfp4_mse_kernel(const __nv_bfloat16* __restrict__ src,
     }
 }
 
-// Pack [rows, cols] FP8-E4M3 matrix into 2-bit Lloyd-Max stride-4 __dp4a codes.
-// Grid: rows, Block: 128 threads (each thread packs 16 weights/iter -> 1 uint32).
-__global__ void fp8_to_screen2bit_kernel(const uint8_t* __restrict__ src_fp8,
-                                         const float* __restrict__ src_scales,
-                                         uint32_t* __restrict__ dst_data,
-                                         float* __restrict__ dst_scales,
-                                         uint32_t rows,
-                                         uint32_t cols) {
-    const uint32_t row = blockIdx.x;
-    if (row >= rows) return;
-    const uint32_t tid = threadIdx.x;
-    const uint8_t* row_in = src_fp8 + static_cast<uint64_t>(row) * cols;
-    const uint32_t nwords = cols >> 4;
-    uint32_t* row_out = dst_data + static_cast<uint64_t>(row) * nwords;
-
-    // 1. Compute row RMS of FP8 values
-    float sq = 0.0f;
-    for (uint32_t c = tid; c < cols; c += 128u) {
-        const float v = __half2float(fp8_e4m3_to_halfraw(row_in[c]));
-        sq = fmaf(v, v, sq);
-    }
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, offset);
-    }
-    __shared__ float s_sq[4];
-    if ((tid & 31u) == 0) s_sq[tid >> 5] = sq;
-    __syncthreads();
-    const float rms = sqrtf((s_sq[0] + s_sq[1] + s_sq[2] + s_sq[3]) / static_cast<float>(cols));
-    const float thr = 0.9816f * rms;  // Optimal Gaussian Lloyd-Max 2-bit threshold
-    if (tid == 0) {
-        dst_scales[row] = 0.5f * rms * src_scales[row];
-    }
-
-    // 2. Quantize 16 weights -> stride-4 bit-interleaved uint32_t for single-instruction __dp4a unpack:
-    //    byte b (0..3) = q[b] | (q[b+4]<<2) | (q[b+8]<<4) | (q[b+12]<<6).
-    for (uint32_t w = tid; w < nwords; w += 128u) {
-        const uint32_t base = w * 16u;
-        uint8_t q[16];
-#pragma unroll
-        for (uint32_t j = 0; j < 16u; ++j) {
-            const float v = __half2float(fp8_e4m3_to_halfraw(row_in[base + j]));
-            uint8_t code;
-            if (v < -thr) code = 0u;
-            else if (v < 0.0f) code = 1u;
-            else if (v < thr) code = 2u;
-            else code = 3u;
-            q[j] = code;
-        }
-        uint32_t packed = 0u;
-#pragma unroll
-        for (uint32_t b = 0; b < 4u; ++b) {
-            const uint32_t byte_val = static_cast<uint32_t>(q[b])
-                                    | (static_cast<uint32_t>(q[b + 4u]) << 2)
-                                    | (static_cast<uint32_t>(q[b + 8u]) << 4)
-                                    | (static_cast<uint32_t>(q[b + 12u]) << 6);
-            packed |= (byte_val << (8u * b));
-        }
-        row_out[w] = packed;
-    }
-}
-
 struct Q6Block1024 {
     uint2 lo[64];      // 512 B (16 x 32B sectors)
     uint2 hi_pair[32]; // 256 B (8 x 32B sectors): hi_pair[p*4 + c] = {hi(p*8+c), hi(p*8+4+c)}
@@ -713,25 +652,6 @@ bool fp8_nvfp4_lookup(const void* data_ptr, Fp8Nvfp4Desc& out) {
     auto it = g_fp8_nvfp4_map.find(data_ptr);
     if (it == g_fp8_nvfp4_map.end()) return false;
     out = it->second;
-    return true;
-}
-
-bool pack_fp8_to_screen2bit(const Fp8Matrix& src,
-                            uint32_t* dst_data_dev,
-                            float* dst_row_scales_dev,
-                            std::string& err) {
-    if (src.rows == 0 || src.cols == 0) return true;
-    if ((src.cols & 15u) != 0) {
-        err = "pack_fp8_to_screen2bit requires cols % 16 == 0";
-        return false;
-    }
-    fp8_to_screen2bit_kernel<<<src.rows, 128u>>>(
-        src.data, src.row_scales, dst_data_dev, dst_row_scales_dev, src.rows, src.cols);
-    const cudaError_t st = cudaGetLastError();
-    if (st != cudaSuccess) {
-        err = std::string("fp8_to_screen2bit_kernel launch failed: ") + cudaGetErrorString(st);
-        return false;
-    }
     return true;
 }
 

@@ -96,11 +96,6 @@ struct alignas(16) DraftStochParams {
 };
 static_assert(sizeof(DraftStochParams) == 64u, "DraftStochParams must remain 64 bytes");
 
-// Widened 7-warp counterfactual draft shaping multiplier grid (kept for Packet C/D compatibility).
-inline constexpr float kDualShapingBetaGrid[kStochBetaGridSize] = {
-    0.45f, 0.55f, 0.65f, 0.75f, 0.85f, 0.95f, 1.05f
-};
-
 // Phase 10A: Closed-Form Online Speculative Draft-Width Cost Model (always enabled).
 // Tracks live EMA per-slot conditional acceptance probabilities sigma[j] (calibrated against drafter probs)
 // and measured step costs (fixed overhead D + fixed GPU verify cost + sublinear CPU MoE miss slope + N=8 TC stair).
@@ -387,11 +382,6 @@ public:
     const StochAltBranch& last_stoch_alt() const { return last_stoch_alt_; }
     bool copy_draft_dist_slot(uint32_t dst_slot, uint32_t src_slot, uint32_t count, void* stream, std::string& err);
 
-    // OnlineSPEC retired in Pass 1 (always returns nullptr / no-op until engine callers are removed).
-    OnlineSpecEntry* online_bias_dev() const { return nullptr; }
-    OnlineSpecEntry* online_bias_host() { return nullptr; }
-    const OnlineSpecEntry* online_bias_host() const { return nullptr; }
-    void reset_online_bias_host();
     ShadowViewSam& shadow_sam() { return shadow_sam_; }
     const ShadowViewSam& shadow_sam() const { return shadow_sam_; }
     void set_shadow_tokenizer(const tokenizer::TiktokenTokenizer* tok) { ext_shadow_tok_ = tok; }
@@ -541,7 +531,6 @@ private:
     DraftTreeConfig* d_tree_cfg_{nullptr};
     TreeSpecDesc* d_out_tree_{nullptr};
     DFlashCommitMeta* d_commit_meta_{nullptr};
-    OnlineSpecEntry* d_online_bias_{nullptr}; // 32 KB prompt-local OnlineSPEC table (fits inside runtime_vram_ slack = 0 MiB extra!)
     float* d_topk_scratch_{nullptr}; // 2-stage shared-memory topk_logprobs scratch (~160 KB)
 
     // Small pinned host staging for async D2H/H2D
@@ -826,26 +815,7 @@ bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
                                 const DraftTreeConfig* tree_cfg_dev = nullptr,
                                 TreeSpecDesc* out_tree_dev = nullptr,
                                 float* out_conf_dev = nullptr,
-                                float* out_conf_exp_dev = nullptr,
-                                const OnlineSpecEntry* online_bias_dev = nullptr);
-
-// Retired OnlineSPEC kernels (no-op stubs retained until engine callers are removed).
-bool online_spec_reset(OnlineSpecEntry* table_dev, void* stream, std::string& err);
-
-bool online_spec_update(OnlineSpecEntry* table_dev,
-                        const int32_t* tk_ids_dev,
-                        const float* tk_vals_dev,
-                        uint32_t V,
-                        uint32_t eff_k,
-                        const DraftPosDist* draft_dists_dev,
-                        uint32_t max_rows_to_update,
-                        float temperature,
-                        float top_p,
-                        float alpha,
-                        float eta,
-                        void* stream,
-                        std::string& err,
-                        TreeSpecDesc tree = {});
+                                float* out_conf_exp_dev = nullptr);
 
 // Phase 14B: Decode Per-Layer Kernel Fusions (100% bit-exact FP32):
 // 1. Fused GDN 4-tap causal conv1d + SiLU + Q/K L2-norm + alpha/beta gate/beta preprocess in ONE launch!

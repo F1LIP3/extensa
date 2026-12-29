@@ -1558,13 +1558,4 @@ bool gemm_fp8_qmma_sf_dense(const uint8_t* w_fp8_dev,
                             void* stream,
                             std::string& err);
 
-// Compute-bound Blackwell sm_120a mxf4nvf4 dense NVFP4 prefill GEMM (M >= 64, K % 128 == 0, N % 64 == 0).
-bool gemm_nvfp4_prefill_tc(const Nvfp4Matrix& w,
-                           const float* x_f32_dev,
-                           float* y_f32_dev,
-                           uint32_t batch,
-                           uint8_t* x_fp4_scratch_dev,
-                           void* stream,
-                           std::string& err);
-
 }  // namespace extensa::ops

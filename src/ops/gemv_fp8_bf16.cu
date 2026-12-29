@@ -1367,9 +1367,7 @@ __global__ void gemv_mxfp8_batch_warp_kernel(const uint8_t* __restrict__ w_data,
 //   - Zero FP16 scale underflow/overflow (UE8M0 covers 2^-126..2^+126 in FP32)
 //   - Full hardware/SWAR parity on sm_120a, sm_121a, sm_89, and sm_86
 //   - TwoN=false handles 1 <= batch <= 8; TwoN=true handles 9 <= batch <= 16 (single weight pass!).
-// HalfTile=true (large Blackwell only): 8 rows/CTA (2x CTAs). MMA rows 8..15 are zero and each row keeps
-// the same per-warp K order and reduction tree, so outputs are bit-identical to the 16-row tiles.
-template <bool TwoN, bool HalfTile = false, bool PdlV2 = false>
+template <bool TwoN, bool PdlV2 = false>
 __global__ void __launch_bounds__(256)
 shared_gate_up_swiglu_gate_mxfp8_tc_kernel(const uint8_t* __restrict__ gate_w,
                                            const uint8_t* __restrict__ gate_sc,
@@ -1435,11 +1433,11 @@ shared_gate_up_swiglu_gate_mxfp8_tc_kernel(const uint8_t* __restrict__ gate_w,
     const uint32_t sw = warp & 3u;  // 0..3 split-K warp
     const uint32_t g = lane >> 2;
     const uint32_t c = lane & 3u;
-    const uint32_t row0 = blockIdx.x * (HalfTile ? 8u : 16u);
+    const uint32_t row0 = blockIdx.x * 16u;
     const uint32_t r0 = row0 + g;
     const uint32_t r1 = row0 + g + 8u;
     const bool r0_ok = (r0 < inter_size);
-    const bool r1_ok = !HalfTile && (r1 < inter_size);
+    const bool r1_ok = (r1 < inter_size);
     const uint32_t r0_s = r0_ok ? r0 : (inter_size - 1u);
     const uint32_t r1_s = r1_ok ? r1 : (inter_size - 1u);
 
@@ -1459,75 +1457,59 @@ shared_gate_up_swiglu_gate_mxfp8_tc_kernel(const uint8_t* __restrict__ gate_w,
     // Each step processes one exact 32-element MXFP8 block:
     //   c=0..3 load 4 x uint2 = 32 contiguous FP8 bytes (1 exact GDDR7 sector)
     //   and 4 x uint4 = 32 contiguous FP16 activations, all sharing one UE8M0 scale per row!
-    // HalfTile halves the per-step loads, so issue 4 K-blocks per trip (kUnroll = 1 keeps the
-    // 16-row loop exactly as before).
-    constexpr uint32_t kUnroll = HalfTile ? 4u : 1u;
-    for (uint32_t blk_base = sw; blk_base < n_kblk; blk_base += 4u * kUnroll) {
-#pragma unroll
-        for (uint32_t ui = 0; ui < kUnroll; ++ui) {
-            const uint32_t blk = blk_base + 4u * ui;
-            if (kUnroll > 1u && blk >= n_kblk) break;
-            const uint32_t k0 = blk << 5;
-            const uint2 w0 = *reinterpret_cast<const uint2*>(w_r0 + k0 + c * 8u);
-            const uint2 w1 = HalfTile ? make_uint2(0u, 0u) : *reinterpret_cast<const uint2*>(w_r1 + k0 + c * 8u);
+    for (uint32_t blk = sw; blk < n_kblk; blk += 4u) {
+        const uint32_t k0 = blk << 5;
+        const uint2 w0 = *reinterpret_cast<const uint2*>(w_r0 + k0 + c * 8u);
+        const uint2 w1 = *reinterpret_cast<const uint2*>(w_r1 + k0 + c * 8u);
 
-            const uint32_t a0_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.x & 0xFFFFu));
-            const uint32_t a1_0 = HalfTile ? 0u : fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.x & 0xFFFFu));
-            const uint32_t a2_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.x >> 16));
-            const uint32_t a3_0 = HalfTile ? 0u : fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.x >> 16));
+        const uint32_t a0_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.x & 0xFFFFu));
+        const uint32_t a1_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.x & 0xFFFFu));
+        const uint32_t a2_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.x >> 16));
+        const uint32_t a3_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.x >> 16));
 
-            const uint32_t a0_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.y & 0xFFFFu));
-            const uint32_t a1_1 = HalfTile ? 0u : fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.y & 0xFFFFu));
-            const uint32_t a2_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.y >> 16));
-            const uint32_t a3_1 = HalfTile ? 0u : fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.y >> 16));
+        const uint32_t a0_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.y & 0xFFFFu));
+        const uint32_t a1_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.y & 0xFFFFu));
+        const uint32_t a2_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.y >> 16));
+        const uint32_t a3_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.y >> 16));
 
-            const float sc0 = ue8m0_to_f32(s_r0[blk]);
-            const float sc1 = HalfTile ? 0.0f : ue8m0_to_f32(s_r1[blk]);
+        const float sc0 = ue8m0_to_f32(s_r0[blk]);
+        const float sc1 = ue8m0_to_f32(s_r1[blk]);
 
-            {
-                uint4 xv = make_uint4(0, 0, 0, 0);
-                if (x_g0) xv = PdlV2 ? ld_coherent_u4(x_g0 + k0 + c * 8u) : *reinterpret_cast<const uint4*>(x_g0 + k0 + c * 8u);
-                float t[4] = {0.f, 0.f, 0.f, 0.f};
-                mma_m16n8k16_f16(t, a0_0, a1_0, a2_0, a3_0, xv.x, xv.y);
-                mma_m16n8k16_f16(t, a0_1, a1_1, a2_1, a3_1, xv.z, xv.w);
-                d0[0] = fmaf(t[0], sc0, d0[0]);
-                d0[1] = fmaf(t[1], sc0, d0[1]);
-                if constexpr (!HalfTile) {
-                    d0[2] = fmaf(t[2], sc1, d0[2]);
-                    d0[3] = fmaf(t[3], sc1, d0[3]);
-                }
-            }
-            if constexpr (TwoN) {
-                uint4 xv = make_uint4(0, 0, 0, 0);
-                if (x_g1) xv = PdlV2 ? ld_coherent_u4(x_g1 + k0 + c * 8u) : *reinterpret_cast<const uint4*>(x_g1 + k0 + c * 8u);
-                float t[4] = {0.f, 0.f, 0.f, 0.f};
-                mma_m16n8k16_f16(t, a0_0, a1_0, a2_0, a3_0, xv.x, xv.y);
-                mma_m16n8k16_f16(t, a0_1, a1_1, a2_1, a3_1, xv.z, xv.w);
-                d1[0] = fmaf(t[0], sc0, d1[0]);
-                d1[1] = fmaf(t[1], sc0, d1[1]);
-                if constexpr (!HalfTile) {
-                    d1[2] = fmaf(t[2], sc1, d1[2]);
-                    d1[3] = fmaf(t[3], sc1, d1[3]);
-                }
-            }
+        {
+            uint4 xv = make_uint4(0, 0, 0, 0);
+            if (x_g0) xv = PdlV2 ? ld_coherent_u4(x_g0 + k0 + c * 8u) : *reinterpret_cast<const uint4*>(x_g0 + k0 + c * 8u);
+            float t[4] = {0.f, 0.f, 0.f, 0.f};
+            mma_m16n8k16_f16(t, a0_0, a1_0, a2_0, a3_0, xv.x, xv.y);
+            mma_m16n8k16_f16(t, a0_1, a1_1, a2_1, a3_1, xv.z, xv.w);
+            d0[0] = fmaf(t[0], sc0, d0[0]);
+            d0[1] = fmaf(t[1], sc0, d0[1]);
+            d0[2] = fmaf(t[2], sc1, d0[2]);
+            d0[3] = fmaf(t[3], sc1, d0[3]);
+        }
+        if constexpr (TwoN) {
+            uint4 xv = make_uint4(0, 0, 0, 0);
+            if (x_g1) xv = PdlV2 ? ld_coherent_u4(x_g1 + k0 + c * 8u) : *reinterpret_cast<const uint4*>(x_g1 + k0 + c * 8u);
+            float t[4] = {0.f, 0.f, 0.f, 0.f};
+            mma_m16n8k16_f16(t, a0_0, a1_0, a2_0, a3_0, xv.x, xv.y);
+            mma_m16n8k16_f16(t, a0_1, a1_1, a2_1, a3_1, xv.z, xv.w);
+            d1[0] = fmaf(t[0], sc0, d1[0]);
+            d1[1] = fmaf(t[1], sc0, d1[1]);
+            d1[2] = fmaf(t[2], sc1, d1[2]);
+            d1[3] = fmaf(t[3], sc1, d1[3]);
         }
     }
 
-    __shared__ float s_red[8][HalfTile ? 8u : 16u][kMaxB];
+    __shared__ float s_red[8][16][kMaxB];
     const uint32_t col0 = 2u * c, col1 = 2u * c + 1u;
     s_red[warp][g][col0] = d0[0];
     s_red[warp][g][col1] = d0[1];
-    if constexpr (!HalfTile) {
-        s_red[warp][g + 8u][col0] = d0[2];
-        s_red[warp][g + 8u][col1] = d0[3];
-    }
+    s_red[warp][g + 8u][col0] = d0[2];
+    s_red[warp][g + 8u][col1] = d0[3];
     if constexpr (TwoN) {
         s_red[warp][g][col0 + 8u] = d1[0];
         s_red[warp][g][col1 + 8u] = d1[1];
-        if constexpr (!HalfTile) {
-            s_red[warp][g + 8u][col0 + 8u] = d1[2];
-            s_red[warp][g + 8u][col1 + 8u] = d1[3];
-        }
+        s_red[warp][g + 8u][col0 + 8u] = d1[2];
+        s_red[warp][g + 8u][col1 + 8u] = d1[3];
     }
     __syncthreads();
 
@@ -1550,18 +1532,16 @@ shared_gate_up_swiglu_gate_mxfp8_tc_kernel(const uint8_t* __restrict__ gate_w,
                 inter_f16[static_cast<size_t>(c1) * inter_size + r0] = swiglu_f16(gv, uv);
             }
         }
-        if constexpr (!HalfTile) {
-            if (r1_ok) {
-                if (c0 < batch) {
-                    const float gv = (s_red[0][g + 8u][c0] + s_red[1][g + 8u][c0]) + (s_red[2][g + 8u][c0] + s_red[3][g + 8u][c0]);
-                    const float uv = (s_red[4][g + 8u][c0] + s_red[5][g + 8u][c0]) + (s_red[6][g + 8u][c0] + s_red[7][g + 8u][c0]);
-                    inter_f16[static_cast<size_t>(c0) * inter_size + r1] = swiglu_f16(gv, uv);
-                }
-                if (c1 < batch) {
-                    const float gv = (s_red[0][g + 8u][c1] + s_red[1][g + 8u][c1]) + (s_red[2][g + 8u][c1] + s_red[3][g + 8u][c1]);
-                    const float uv = (s_red[4][g + 8u][c1] + s_red[5][g + 8u][c1]) + (s_red[6][g + 8u][c1] + s_red[7][g + 8u][c1]);
-                    inter_f16[static_cast<size_t>(c1) * inter_size + r1] = swiglu_f16(gv, uv);
-                }
+        if (r1_ok) {
+            if (c0 < batch) {
+                const float gv = (s_red[0][g + 8u][c0] + s_red[1][g + 8u][c0]) + (s_red[2][g + 8u][c0] + s_red[3][g + 8u][c0]);
+                const float uv = (s_red[4][g + 8u][c0] + s_red[5][g + 8u][c0]) + (s_red[6][g + 8u][c0] + s_red[7][g + 8u][c0]);
+                inter_f16[static_cast<size_t>(c0) * inter_size + r1] = swiglu_f16(gv, uv);
+            }
+            if (c1 < batch) {
+                const float gv = (s_red[0][g + 8u][c1] + s_red[1][g + 8u][c1]) + (s_red[2][g + 8u][c1] + s_red[3][g + 8u][c1]);
+                const float uv = (s_red[4][g + 8u][c1] + s_red[5][g + 8u][c1]) + (s_red[6][g + 8u][c1] + s_red[7][g + 8u][c1]);
+                inter_f16[static_cast<size_t>(c1) * inter_size + r1] = swiglu_f16(gv, uv);
             }
         }
     }
@@ -1570,7 +1550,7 @@ shared_gate_up_swiglu_gate_mxfp8_tc_kernel(const uint8_t* __restrict__ gate_w,
 
 // Zero-barrier 4-way Split-K Block-32 MXFP8 down_proj reading FP16 activations directly from L1/L2!
 // TwoN=false handles 1 <= batch <= 8; TwoN=true handles 9 <= batch <= 16 in a single weight pass.
-template <bool TwoN, bool HalfTile = false, bool PdlV2 = false>
+template <bool TwoN, bool PdlV2 = false>
 __global__ void __launch_bounds__(128)
 gemv_mxfp8_f16in_tc_batch_kernel(const uint8_t* __restrict__ w_data,
                                  const uint8_t* __restrict__ w_scales,
@@ -1590,11 +1570,11 @@ gemv_mxfp8_f16in_tc_batch_kernel(const uint8_t* __restrict__ w_data,
     }
     const uint32_t g = lane >> 2;
     const uint32_t c = lane & 3u;
-    const uint32_t row0 = blockIdx.x * (HalfTile ? 8u : 16u);
+    const uint32_t row0 = blockIdx.x * 16u;
     const uint32_t r0 = row0 + g;
     const uint32_t r1 = row0 + g + 8u;
     const bool r0_ok = (r0 < rows);
-    const bool r1_ok = !HalfTile && (r1 < rows);
+    const bool r1_ok = (r1 < rows);
     const uint32_t r0_s = r0_ok ? r0 : (rows - 1u);
     const uint32_t r1_s = r1_ok ? r1 : (rows - 1u);
 
@@ -1608,75 +1588,59 @@ gemv_mxfp8_f16in_tc_batch_kernel(const uint8_t* __restrict__ w_data,
 
     float d0[4] = {0.f, 0.f, 0.f, 0.f};
     float d1[4] = {0.f, 0.f, 0.f, 0.f};
-    // HalfTile halves the per-step loads, so issue 4 K-blocks per trip (kUnroll = 1 keeps the
-    // 16-row loop exactly as before).
-    constexpr uint32_t kUnroll = HalfTile ? 4u : 1u;
-    for (uint32_t blk_base = warp; blk_base < n_kblk; blk_base += 4u * kUnroll) {
-#pragma unroll
-        for (uint32_t ui = 0; ui < kUnroll; ++ui) {
-            const uint32_t blk = blk_base + 4u * ui;
-            if (kUnroll > 1u && blk >= n_kblk) break;
-            const uint32_t k0 = blk << 5;
-            const uint2 w0 = *reinterpret_cast<const uint2*>(w_r0 + k0 + c * 8u);
-            const uint2 w1 = HalfTile ? make_uint2(0u, 0u) : *reinterpret_cast<const uint2*>(w_r1 + k0 + c * 8u);
+    for (uint32_t blk = warp; blk < n_kblk; blk += 4u) {
+        const uint32_t k0 = blk << 5;
+        const uint2 w0 = *reinterpret_cast<const uint2*>(w_r0 + k0 + c * 8u);
+        const uint2 w1 = *reinterpret_cast<const uint2*>(w_r1 + k0 + c * 8u);
 
-            const uint32_t a0_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.x & 0xFFFFu));
-            const uint32_t a1_0 = HalfTile ? 0u : fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.x & 0xFFFFu));
-            const uint32_t a2_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.x >> 16));
-            const uint32_t a3_0 = HalfTile ? 0u : fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.x >> 16));
+        const uint32_t a0_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.x & 0xFFFFu));
+        const uint32_t a1_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.x & 0xFFFFu));
+        const uint32_t a2_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.x >> 16));
+        const uint32_t a3_0 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.x >> 16));
 
-            const uint32_t a0_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.y & 0xFFFFu));
-            const uint32_t a1_1 = HalfTile ? 0u : fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.y & 0xFFFFu));
-            const uint32_t a2_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.y >> 16));
-            const uint32_t a3_1 = HalfTile ? 0u : fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.y >> 16));
+        const uint32_t a0_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.y & 0xFFFFu));
+        const uint32_t a1_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.y & 0xFFFFu));
+        const uint32_t a2_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.y >> 16));
+        const uint32_t a3_1 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.y >> 16));
 
-            const float sc0 = ue8m0_to_f32(s_r0[blk]);
-            const float sc1 = HalfTile ? 0.0f : ue8m0_to_f32(s_r1[blk]);
+        const float sc0 = ue8m0_to_f32(s_r0[blk]);
+        const float sc1 = ue8m0_to_f32(s_r1[blk]);
 
-            {
-                uint4 xv = make_uint4(0, 0, 0, 0);
-                if (x_g0) xv = PdlV2 ? ld_coherent_u4(x_g0 + k0 + c * 8u) : *reinterpret_cast<const uint4*>(x_g0 + k0 + c * 8u);
-                float t[4] = {0.f, 0.f, 0.f, 0.f};
-                mma_m16n8k16_f16(t, a0_0, a1_0, a2_0, a3_0, xv.x, xv.y);
-                mma_m16n8k16_f16(t, a0_1, a1_1, a2_1, a3_1, xv.z, xv.w);
-                d0[0] = fmaf(t[0], sc0, d0[0]);
-                d0[1] = fmaf(t[1], sc0, d0[1]);
-                if constexpr (!HalfTile) {
-                    d0[2] = fmaf(t[2], sc1, d0[2]);
-                    d0[3] = fmaf(t[3], sc1, d0[3]);
-                }
-            }
-            if constexpr (TwoN) {
-                uint4 xv = make_uint4(0, 0, 0, 0);
-                if (x_g1) xv = PdlV2 ? ld_coherent_u4(x_g1 + k0 + c * 8u) : *reinterpret_cast<const uint4*>(x_g1 + k0 + c * 8u);
-                float t[4] = {0.f, 0.f, 0.f, 0.f};
-                mma_m16n8k16_f16(t, a0_0, a1_0, a2_0, a3_0, xv.x, xv.y);
-                mma_m16n8k16_f16(t, a0_1, a1_1, a2_1, a3_1, xv.z, xv.w);
-                d1[0] = fmaf(t[0], sc0, d1[0]);
-                d1[1] = fmaf(t[1], sc0, d1[1]);
-                if constexpr (!HalfTile) {
-                    d1[2] = fmaf(t[2], sc1, d1[2]);
-                    d1[3] = fmaf(t[3], sc1, d1[3]);
-                }
-            }
+        {
+            uint4 xv = make_uint4(0, 0, 0, 0);
+            if (x_g0) xv = PdlV2 ? ld_coherent_u4(x_g0 + k0 + c * 8u) : *reinterpret_cast<const uint4*>(x_g0 + k0 + c * 8u);
+            float t[4] = {0.f, 0.f, 0.f, 0.f};
+            mma_m16n8k16_f16(t, a0_0, a1_0, a2_0, a3_0, xv.x, xv.y);
+            mma_m16n8k16_f16(t, a0_1, a1_1, a2_1, a3_1, xv.z, xv.w);
+            d0[0] = fmaf(t[0], sc0, d0[0]);
+            d0[1] = fmaf(t[1], sc0, d0[1]);
+            d0[2] = fmaf(t[2], sc1, d0[2]);
+            d0[3] = fmaf(t[3], sc1, d0[3]);
+        }
+        if constexpr (TwoN) {
+            uint4 xv = make_uint4(0, 0, 0, 0);
+            if (x_g1) xv = PdlV2 ? ld_coherent_u4(x_g1 + k0 + c * 8u) : *reinterpret_cast<const uint4*>(x_g1 + k0 + c * 8u);
+            float t[4] = {0.f, 0.f, 0.f, 0.f};
+            mma_m16n8k16_f16(t, a0_0, a1_0, a2_0, a3_0, xv.x, xv.y);
+            mma_m16n8k16_f16(t, a0_1, a1_1, a2_1, a3_1, xv.z, xv.w);
+            d1[0] = fmaf(t[0], sc0, d1[0]);
+            d1[1] = fmaf(t[1], sc0, d1[1]);
+            d1[2] = fmaf(t[2], sc1, d1[2]);
+            d1[3] = fmaf(t[3], sc1, d1[3]);
         }
     }
 
-    __shared__ float s_red[4][HalfTile ? 8u : 16u][kMaxB];
+    __shared__ float s_red[4][16][kMaxB];
     const uint32_t col0 = 2u * c, col1 = 2u * c + 1u;
     s_red[warp][g][col0] = d0[0];
     s_red[warp][g][col1] = d0[1];
-    if constexpr (!HalfTile) {
-        s_red[warp][g + 8u][col0] = d0[2];
-        s_red[warp][g + 8u][col1] = d0[3];
-    }
+    s_red[warp][g + 8u][col0] = d0[2];
+    s_red[warp][g + 8u][col1] = d0[3];
     if constexpr (TwoN) {
         s_red[warp][g][col0 + 8u] = d1[0];
         s_red[warp][g][col1 + 8u] = d1[1];
-        if constexpr (!HalfTile) {
-            s_red[warp][g + 8u][col0 + 8u] = d1[2];
-            s_red[warp][g + 8u][col1 + 8u] = d1[3];
-        }
+        s_red[warp][g + 8u][col0 + 8u] = d1[2];
+        s_red[warp][g + 8u][col1 + 8u] = d1[3];
     }
     __syncthreads();
 
@@ -1692,15 +1656,13 @@ gemv_mxfp8_f16in_tc_batch_kernel(const uint8_t* __restrict__ w_data,
                 y[static_cast<size_t>(c1) * rows + r0] =
                     (s_red[0][g][c1] + s_red[1][g][c1]) + (s_red[2][g][c1] + s_red[3][g][c1]);
         }
-        if constexpr (!HalfTile) {
-            if (r1_ok) {
-                if (c0 < batch)
-                    y[static_cast<size_t>(c0) * rows + r1] =
-                        (s_red[0][g + 8u][c0] + s_red[1][g + 8u][c0]) + (s_red[2][g + 8u][c0] + s_red[3][g + 8u][c0]);
-                if (c1 < batch)
-                    y[static_cast<size_t>(c1) * rows + r1] =
-                        (s_red[0][g + 8u][c1] + s_red[1][g + 8u][c1]) + (s_red[2][g + 8u][c1] + s_red[3][g + 8u][c1]);
-            }
+        if (r1_ok) {
+            if (c0 < batch)
+                y[static_cast<size_t>(c0) * rows + r1] =
+                    (s_red[0][g + 8u][c0] + s_red[1][g + 8u][c0]) + (s_red[2][g + 8u][c0] + s_red[3][g + 8u][c0]);
+            if (c1 < batch)
+                y[static_cast<size_t>(c1) * rows + r1] =
+                    (s_red[0][g + 8u][c1] + s_red[1][g + 8u][c1]) + (s_red[2][g + 8u][c1] + s_red[3][g + 8u][c1]);
         }
     }
     if constexpr (PdlV2) ::extensa::pdl_trigger();
@@ -2829,10 +2791,6 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
     } else {
         // PDL v2 chain (x->FP16, gate_up, down): every kernel pdl_wait()s before touching activations and
         // pdl_trigger()s after its stores, so the shared expert no longer breaks PDL around the MoE.
-        // Full 16-row m16n8k16 tiles beat both 8-row HalfTile (Wave 2) and scalar FP8 B=1 vector kernels (Wave 4)
-        // on RTX 5090; keep them for all batch 1..16 with PDL enabled on large Blackwell.
-        const bool half_tile = false;
-        const uint32_t tile_rows = half_tile ? 8u : 16u;
         auto run = [&](auto pdl_tag) -> bool {
             constexpr bool PDL = decltype(pdl_tag)::value;
             auto launch = [&](const char* name, auto kernel, dim3 grid, dim3 block, auto&&... args) -> bool {
@@ -2853,27 +2811,21 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
                 if (!launch("f32_to_f16_vec", f32_to_f16_vec_pdl_kernel<PDL>, dim3((total_x + 1023u) / 1024u), dim3(256u),
                             x_dev, x_f16_dev, total_x)) return false;
             }
-            const uint32_t n_gu_blocks = (gate_w.rows + tile_rows - 1u) / tile_rows;
-            const uint32_t n_dn_blocks = (down_w.rows + tile_rows - 1u) / tile_rows;
-            auto launch_tc = [&](auto two_n_tag, auto half_tag) -> bool {
+            const uint32_t n_gu_blocks = (gate_w.rows + 15u) / 16u;
+            const uint32_t n_dn_blocks = (down_w.rows + 15u) / 16u;
+            auto launch_tc = [&](auto two_n_tag) -> bool {
                 constexpr bool TN = decltype(two_n_tag)::value;
-                constexpr bool HT = decltype(half_tag)::value;
-                if (!launch("shared_gate_up_swiglu_gate_mxfp8_tc", shared_gate_up_swiglu_gate_mxfp8_tc_kernel<TN, HT, PDL>,
+                if (!launch("shared_gate_up_swiglu_gate_mxfp8_tc", shared_gate_up_swiglu_gate_mxfp8_tc_kernel<TN, PDL>,
                             dim3(n_gu_blocks + 1u), dim3(256u),
                             gate_w.data, gate_w.scales, up_w.data, up_w.scales, expert_gate_bf16,
                             x_dev, static_cast<const uint16_t*>(x_f16_dev), inter_f16_dev, gate_scalar_dev,
                             batch, gate_w.rows, gate_w.cols, n_gu_blocks)) return false;
-                return launch("gemv_mxfp8_f16in_tc_batch", gemv_mxfp8_f16in_tc_batch_kernel<TN, HT, PDL>,
+                return launch("gemv_mxfp8_f16in_tc_batch", gemv_mxfp8_f16in_tc_batch_kernel<TN, PDL>,
                               dim3(n_dn_blocks), dim3(128u),
                               down_w.data, down_w.scales, static_cast<const uint16_t*>(inter_f16_dev), out_dev,
                               batch, down_w.rows, down_w.cols);
             };
-            if (batch <= 8u) {
-                return half_tile ? launch_tc(std::false_type{}, std::true_type{})
-                                 : launch_tc(std::false_type{}, std::false_type{});
-            }
-            return half_tile ? launch_tc(std::true_type{}, std::true_type{})
-                             : launch_tc(std::true_type{}, std::false_type{});
+            return (batch <= 8u) ? launch_tc(std::false_type{}) : launch_tc(std::true_type{});
         };
         // PDL chaining is large-Blackwell only: hybrid / small GPUs (RTX 5060 Laptop) keep the pre-Wave-4 launches.
         const bool use_pdl_v2 = pdl_v2_enabled() && large_blackwell_decode();

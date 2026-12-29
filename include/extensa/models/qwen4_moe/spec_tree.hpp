@@ -73,89 +73,6 @@ inline uint32_t choose_stoch_alt_branch_width(uint32_t V_chosen,
     return 0u;
 }
 
-// Strictly causal monotonic per-slot draft temperature multiplier beta_p(H_p):
-// - On sharp/coding turns (H_p <= 1.2): p=0..2 stay at base_mult (0.60), p>=3 gently sharpen down to 0.48.
-// - On high-entropy creative turns (H_p -> 2.5+): p=0 softens (+0.28 -> 0.88) to preserve creative ranks 17..40,
-//   p=1..2 moderate (+0.12 / +0.06), and deeper block-diffusion slots p=3..6 sharpen monotonically.
-// Strictly causal: depends ONLY on slot index `p` and pre-draw nominal entropy `H_p` -> 0% TVD drift!
-EXTENSA_TREE_HD float compute_slot_shaped_beta(uint32_t p, float H_p, float base_mult) {
-    const float h_hi = fminf(1.0f, fmaxf(0.0f, (H_p - 1.2f) * (1.0f / 1.3f)));
-    float beta = base_mult;
-    if (p == 0u) {
-        beta = base_mult + h_hi * 0.28f;
-    } else if (p == 1u) {
-        beta = base_mult + h_hi * 0.12f;
-    } else if (p == 2u) {
-        beta = base_mult + h_hi * 0.06f;
-    } else {
-        const uint32_t dp = (p - 2u < 4u) ? (p - 2u) : 4u;
-        beta = fmaxf(0.45f, base_mult - 0.03f * static_cast<float>(dp));
-    }
-    return fminf(1.25f, fmaxf(0.35f, beta));
-}
-
-// Strictly causal calibrated lossless MoE-only tail masking (0% TVD, 0.0000 KLD):
-// Trims dead linear verify tail slots p >= min_tail_p (default 4 -> V >= 5 always) BEFORE Layer 0
-// whenever causal cumulative survival prod_{j=0}^{p-1} causal_slot_probs[j] < tau.
-uint32_t compute_moe_tail_mask_window(const float* causal_slot_probs,
-                                      uint32_t current_V,
-                                      float tau,
-                                      uint32_t min_tail_p = 4u);
-
-// Zero-VRAM 32 KB OnlineSPEC prompt-local logit-residual open-addressed hash table (4,096 x 8 B = 32,768 B exact).
-// Reset on every new request/prompt; updated after each verified round with EMA of clip(log p - log q_raw, -2, +2).
-inline constexpr uint32_t kOnlineSpecTableCap = 4096u;
-inline constexpr uint32_t kOnlineSpecTableMask = kOnlineSpecTableCap - 1u;
-inline constexpr uint32_t kOnlineSpecMaxProbe = 8u;
-inline constexpr float kOnlineSpecEta = 0.25f;
-inline constexpr float kOnlineSpecClip = 2.0f;
-
-struct alignas(8) OnlineSpecEntry {
-    int32_t key{-1};
-    float bias{0.0f};
-};
-static_assert(sizeof(OnlineSpecEntry) == 8u, "OnlineSpecEntry must be 8 bytes");
-static_assert(sizeof(OnlineSpecEntry) * kOnlineSpecTableCap == 32768u, "OnlineSPEC table must be exactly 32 KB");
-
-EXTENSA_TREE_HD uint32_t online_spec_hash(int32_t tok) {
-    return (static_cast<uint32_t>(tok) * 2654435761u) >> 20;
-}
-
-EXTENSA_TREE_HD float online_spec_lookup(const OnlineSpecEntry* table, int32_t tok) {
-    if (table == nullptr || tok < 0) return 0.0f;
-    const uint32_t h0 = online_spec_hash(tok);
-    for (uint32_t probe = 0u; probe < kOnlineSpecMaxProbe; ++probe) {
-        const OnlineSpecEntry e = table[(h0 + probe) & kOnlineSpecTableMask];
-        if (e.key == tok) return e.bias;
-        if (e.key < 0) return 0.0f;
-    }
-    return 0.0f;
-}
-
-EXTENSA_TREE_HD void online_spec_update_entry(OnlineSpecEntry* table,
-                                              int32_t tok,
-                                              float residual,
-                                              float eta = kOnlineSpecEta) {
-    if (table == nullptr || tok < 0) return;
-    const float clipped = fminf(kOnlineSpecClip, fmaxf(-kOnlineSpecClip, residual));
-    const uint32_t h0 = online_spec_hash(tok);
-    uint32_t target_slot = h0 & kOnlineSpecTableMask;
-    for (uint32_t probe = 0u; probe < kOnlineSpecMaxProbe; ++probe) {
-        const uint32_t idx = (h0 + probe) & kOnlineSpecTableMask;
-        const int32_t k = table[idx].key;
-        if (k == tok) {
-            table[idx].bias = (1.0f - eta) * table[idx].bias + eta * clipped;
-            return;
-        }
-        if (k < 0) {
-            target_slot = idx;
-            break;
-        }
-    }
-    table[target_slot].key = tok;
-    table[target_slot].bias = eta * clipped;
-}
-
 // Causal prefix-confidence verify window trim (100% lossless, zero lookahead bias):
 // Verifies draft slot j only while prod_{i<j} conf[i] * conf_expected[j] >= tau,
 // keeping at least kmin drafts (clamped to max_V - 1).
@@ -368,7 +285,6 @@ static_assert(sizeof(TreeSpecDesc) == 64u, "TreeSpecDesc must be exactly 64 byte
 struct alignas(16) DraftTreeConfig {
     uint32_t max_nodes{8u};          // upper bound on V (<= 8, clamped by max_V, max_new_tokens, rem_ctx)
     uint32_t tree_enabled{1u};       // (0 -> linear / legacy 2-branch only)
-    uint32_t kcand32_enabled{1u};    // deprecated (kcand32 retired)
     uint32_t sam_alt_len{0u};        // 0..3 tokens of Hybrid SAM Branch B continuation
     int32_t sam_alt_ids[3]{-1, -1, -1};
     int32_t reanchor_tok{-1};        // previous round's first rejected draft token (for 1-tok shift match)
@@ -380,72 +296,10 @@ struct alignas(16) DraftTreeConfig {
     uint32_t reanchor_count{0u};     // 0..8 top probs of previous round's rejected row (EXTENSA_DFLASH_REANCHOR=1)
     float reanchor_lambda{0.35f};    // lossless mixture weight lambda in q' = (1-lambda)*q_df2 + lambda*p_rej
     uint32_t min_nodes{3u};          // minimum verify window V
-    uint32_t causal_6p2_enabled{0u}; // Wave 2: entropy-gated asymmetric 5+2 SpecTr-GBV tree (H0 > thresh)
     int32_t reanchor_top_ids[8]{};
     float reanchor_top_probs[8]{};
-    float causal_6p2_entropy_thresh{2.0f};
-    float online_spec_alpha{0.0f};   // > 0 activates 32 KB OnlineSPEC prompt-local bias lookup
-    float moe_tail_mask_tau{0.0f};   // > 0 allows causal tail trimming on 5+2 Branch A deep slots
-    uint32_t pad1{0u};
 };
 static_assert(sizeof(DraftTreeConfig) <= 256u, "DraftTreeConfig must fit in 256-byte pinned staging slot");
-
-// Wave 3 (all_vram large Blackwell): arm the stochastic 6-template DP + SpecTr-GBV tree for one draft round.
-// Bounds the tree to [min_nodes, max_nodes] (max_nodes already clamped by max_V = min(B, max_new_tokens, rem_ctx))
-// and seeds the DP with the live SpecCostModel per-depth sigma[] + measured step costs. Leaves the ReAnchor and
-// SAM fields untouched so callers may set them before or after.
-void configure_stoch_tree(DraftTreeConfig& cfg,
-                          uint32_t max_nodes,
-                          uint32_t min_nodes,
-                          const float* sigma,
-                          uint32_t n_sigma,
-                          float draft_overhead_ms,
-                          float verify_fixed_ms,
-                          float verify_var_unit_ms);
-
-// Host invariant check on a drafter-emitted tree before it drives verify_ids, SpecTr-GBV verify and the tree
-// commit: 2 <= n_nodes <= min(max_nodes, kMaxNodes), strict topological parents, consistent depth / child_mask /
-// ancestor chains, and det_mask confined to real non-root nodes.
-bool drafted_tree_valid(const TreeSpecDesc& t, uint32_t max_nodes);
-
-// Wave 2: Strictly causal entropy-gated asymmetric 5+2 SpecTr-GBV tree selector (identical on GPU and CPU!).
-// Computed from pre-draw slot-0 entropy H0 ONLY -> 0% TVD drift!
-// - H0 <= thresh (coding & sharp tech): pure linear V=max_n (100% identical to baseline!)
-// - H0 > thresh (creative turns): packs [anchor, a0..a4, b0, b1] (5+2 = V=8 exact, or (V-2)+2 for V<8)
-//   with optional lossless low-tau tail trimming on Branch A's deepest dead slot while preserving b0, b1!
-EXTENSA_TREE_HD TreeSpecDesc select_causal_6p2_tree(const DraftTreeConfig& cfg,
-                                                    float H0,
-                                                    uint32_t max_nodes_override = 0u) {
-    const uint32_t raw_max = (max_nodes_override > 0u && max_nodes_override < cfg.max_nodes)
-                                 ? max_nodes_override
-                                 : cfg.max_nodes;
-    const uint32_t max_n = (raw_max > TreeSpecDesc::kMaxNodes)
-                               ? TreeSpecDesc::kMaxNodes
-                               : ((raw_max < 2u) ? 2u : raw_max);
-    if (cfg.causal_6p2_enabled == 0u || max_n < 5u || H0 <= cfg.causal_6p2_entropy_thresh) {
-        return TreeSpecDesc::make_linear(max_n);
-    }
-    uint32_t v_a = max_n - 2u;  // 6 for max_n=8 -> [anchor, a0..a4] + [b0, b1] = 8 nodes exact
-    if (cfg.moe_tail_mask_tau > 0.0f && v_a >= 6u) {
-        const float a0 = fminf(0.99f, fmaxf(0.25f, 1.0f - 0.14f * H0));
-        const float s0 = 0.5f * a0 + 0.5f * fminf(0.99f, fmaxf(0.05f, cfg.sigma[0]));
-        float cum = s0;
-        uint32_t keep_a = 1u;
-        for (uint32_t d = 1u; d + 1u < v_a; ++d) {
-            const float sd = fminf(0.99f, fmaxf(0.05f, cfg.sigma[d]));
-            cum *= sd;
-            if (d >= 3u && cum < cfg.moe_tail_mask_tau) {
-                break;
-            }
-            ++keep_a;
-        }
-        const uint32_t eff_a_drafts = (keep_a < 3u) ? 3u : keep_a;
-        if (eff_a_drafts + 1u < v_a) {
-            v_a = eff_a_drafts + 1u;
-        }
-    }
-    return TreeSpecDesc::make_two_branch(v_a, 2u);
-}
 
 // MoE-aware 6-template Pareto topology DP (identical on GPU and CPU!).
 // Evaluates the 6 Pareto topologies (and trimmed V = min_nodes..max_nodes prefixes when MoE miss cost is high)

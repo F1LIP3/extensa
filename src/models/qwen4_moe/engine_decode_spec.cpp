@@ -402,7 +402,6 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         // Linear drafts still use the previous rejected row for re-anchoring.
         DraftTreeConfig draft_cfg{};
         draft_cfg.tree_enabled = 0u;
-        draft_cfg.kcand32_enabled = 0u;
         if (use_stoch && ReAnchorState::enabled()) {
             const auto& ra = drafter_->reanchor_state();
             if (ra.bonus_anchor == anchor_tok && ra.stoch_rej_count > 0u && ra.stoch_rej_tok >= 0) {

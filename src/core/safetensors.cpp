@@ -404,27 +404,6 @@ void SafeTensorsArchive::unmap_shard(uint32_t shard_index, bool evict_page_cache
 #endif
 }
 
-void SafeTensorsArchive::advise_range_willneed(uint32_t shard_index, uint64_t offset, uint64_t length) const {
-    if (shard_index >= shards_.size() || length == 0) return;
-#ifdef _WIN32
-    (void) offset;
-#else
-    const auto& s = shards_[shard_index];
-    if (s.mapped == nullptr || offset >= s.file_size) return;
-    const uint64_t clamped_len = std::min(length, s.file_size - offset);
-    static const uint64_t kPage = []() -> uint64_t {
-        const long p = ::sysconf(_SC_PAGESIZE);
-        return (p > 0) ? static_cast<uint64_t>(p) : 4096ull;
-    }();
-    const uint64_t aligned_off = offset & ~(kPage - 1ull);
-    const uint64_t end = std::min(s.file_size, offset + clamped_len);
-    if (end > aligned_off) {
-        (void) ::madvise(const_cast<uint8_t*>(s.mapped) + aligned_off,
-                         static_cast<size_t>(end - aligned_off), MADV_WILLNEED);
-    }
-#endif
-}
-
 void SafeTensorsArchive::evict_range_dontneed(uint32_t shard_index, uint64_t offset, uint64_t length) const {
     if (shard_index >= shards_.size() || length == 0) return;
 #ifdef _WIN32

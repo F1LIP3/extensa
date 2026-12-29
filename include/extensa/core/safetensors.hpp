@@ -72,9 +72,8 @@ public:
     bool map_shard(uint32_t shard_index, std::string& err, bool willneed = true);
     void unmap_shard(uint32_t shard_index, bool evict_page_cache = true);
 
-    // Issue POSIX MADV_WILLNEED / POSIX_FADV_DONTNEED on a sub-range [offset, offset + length) of a shard.
+    // Issue POSIX_FADV_DONTNEED on a sub-range [offset, offset + length) of a shard.
     // No-op on Windows or out-of-range inputs.
-    void advise_range_willneed(uint32_t shard_index, uint64_t offset, uint64_t length) const;
     void evict_range_dontneed(uint32_t shard_index, uint64_t offset, uint64_t length) const;
 
     const TensorInfo* find(std::string_view name) const;

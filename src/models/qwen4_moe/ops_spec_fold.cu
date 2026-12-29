@@ -228,8 +228,6 @@ verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
     const float top_p = params->top_p;
     const float spec_relaxed_tau = params->spec_relaxed_tau;
     const float spec_relaxed_entropy = params->spec_relaxed_entropy;
-    // Retired toggle (dual-shaping EMA always off): legacy beta grid + raw top_p on q.
-    constexpr bool dual_shaping_ema = false;
 
     // draft_ids[r] == verify_ids[r+1] (verify_ids[0] is the anchor).
     const int32_t* __restrict__ draft_ids = params->verify_ids + 1;
@@ -285,14 +283,8 @@ verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
     // 2. B1: Warps 1..7 compute 7-grid counterfactual overlap for BOTH p=0 AND p>=1.
     if (wid >= 1u && wid <= 7u && lane == 0u) {
         const uint32_t m = wid - 1u;
-        // Wave 5B spill fix: the old constexpr kLegacyBetaGrid[7]/kDualBetaGrid[7] arrays were
-        // dynamically indexed by m and materialized into local memory. A select chain over the
-        // same exact float constants (m = wid-1 is 0..6) is bit-identical and register-only.
-        const float beta_m = dual_shaping_ema
-                                 ? (m == 0u ? 0.45f : m == 1u ? 0.55f : m == 2u ? 0.65f
-                                    : m == 3u ? 0.75f : m == 4u ? 0.85f : m == 5u ? 0.95f : 1.05f)
-                                 : (m == 0u ? 0.55f : m == 1u ? 0.65f : m == 2u ? 0.75f
-                                    : m == 3u ? 0.85f : m == 4u ? 0.95f : m == 5u ? 1.05f : 1.15f);
+        const float beta_m = (m == 0u ? 0.55f : m == 1u ? 0.65f : m == 2u ? 0.75f
+                              : m == 3u ? 0.85f : m == 4u ? 0.95f : m == 5u ? 1.05f : 1.15f);
         const float inv_dt = 1.0f / fmaxf(beta_m * temperature, 1e-4f);
 
         auto compute_ov = [&](uint32_t target_row, uint32_t dist_idx) -> float {
@@ -309,14 +301,12 @@ verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
             }
             const float inv_qs = (qsum > 0.0f) ? (1.0f / qsum) : (1.0f / static_cast<float>(rk));
             for (uint32_t i = 0u; i < rk; ++i) qp[i] *= inv_qs;
-            const float eff_q_top_p =
-                (dual_shaping_ema && !(dist_idx == 0u && qd.entropy >= 1.2f)) ? top_p : top_p;
             uint32_t qcut = rk;
-            if (eff_q_top_p < 1.0f) {
+            if (top_p < 1.0f) {
                 float cum = 0.0f;
                 for (uint32_t i = 0u; i < rk; ++i) {
                     cum += qp[i];
-                    if (cum >= eff_q_top_p) {
+                    if (cum >= top_p) {
                         qcut = i + 1u;
                         break;
                     }

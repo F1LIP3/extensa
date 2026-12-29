@@ -201,25 +201,6 @@ public:
                      float gate_softcap = 0.0f,
                      float up_softcap = 0.0f);
 
-    // Grouped batched execution for prefill: loads ONE expert's weights ONCE from DDR5 RAM
-    // and accumulates weighted outputs for all `n_tok` tokens routed to that expert!
-    void run_single_expert_batched(const uint8_t* host_slot,
-                                   const float* const* x_ptrs,
-                                   const float* weights,
-                                   float* const* out_ptrs,
-                                   uint32_t n_tok,
-                                   uint32_t hidden_size,
-                                   uint32_t inter_size,
-                                   uint64_t gate_data_off,
-                                   uint64_t gate_scale_off,
-                                   uint64_t up_data_off,
-                                   uint64_t up_scale_off,
-                                   uint64_t down_data_off,
-                                   uint64_t down_scale_off,
-                                   uint64_t meta_off,
-                                   float gate_softcap = 0.0f,
-                                   float up_softcap = 0.0f);
-
     // Single-barrier grouped layer misses for prefill (B<=32) & DFlash2 verification (B<=8):
     // Quantizes x_batch[batch, hidden] ONCE, runs ALL unique missed experts in just 2 barriers total,
     // unpacking each NVFP4 weight row ONCE across all tokens routed to that expert!
@@ -336,7 +317,6 @@ public:
     uint32_t hybrid_probe_arm_count() const { return hybrid_num_arms_; }
     uint32_t hybrid_probe_arm_threads(uint32_t i) const { return (i < hybrid_num_arms_) ? hybrid_arms_[i].threads : 0u; }
     bool down_pf16_enabled() const { return down_pf16_; }
-    bool micro_v3_enabled() const { return true; }
 
 private:
     struct Job {
@@ -350,8 +330,6 @@ private:
         const float* x_scales{nullptr};
         float* out_f32{nullptr};
         uint16_t* out_f16{nullptr};
-        const uint8_t* single_slot{nullptr};
-        float* const* batch_out_ptrs{nullptr};
         const uint32_t* unique_off{nullptr};
         const uint32_t* unique_cnt{nullptr};
         const uint32_t* pair_tok{nullptr};

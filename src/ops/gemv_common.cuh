@@ -3,7 +3,6 @@
 #include "extensa/core/pdl.cuh"
 #include "extensa/ops/fp_unpack.cuh"
 #include "extensa/ops/gemv.hpp"
-#include "extensa/ops/l2.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -382,45 +381,6 @@ __device__ __forceinline__ uint64_t ld_coherent_u64(const uint64_t* p) {
 #else
     return *p;
 #endif
-}
-
-template <bool StreamHints>
-__device__ __forceinline__ uint64_t stream_evict_policy() {
-    if constexpr (StreamHints) {
-        return l2::policy<l2::Evict::first>();
-    } else {
-        return 0ull;
-    }
-}
-
-template <bool StreamHints>
-__device__ __forceinline__ uint4 ld_w_u4(const void* p, uint64_t pol) {
-    if constexpr (StreamHints) {
-        return l2::ld_stream<l2::Evict::first>(p, pol);
-    } else {
-        (void) pol;
-        return *reinterpret_cast<const uint4*>(p);
-    }
-}
-
-template <bool StreamHints>
-__device__ __forceinline__ uint2 ld_w_u2(const void* p, uint64_t pol) {
-    if constexpr (StreamHints) {
-        return l2::ld_stream_u2<l2::Evict::first>(p, pol);
-    } else {
-        (void) pol;
-        return *reinterpret_cast<const uint2*>(p);
-    }
-}
-
-template <bool StreamHints>
-__device__ __forceinline__ uint32_t ld_w_u32(const void* p, uint64_t pol) {
-    if constexpr (StreamHints) {
-        return l2::ld_stream_u32<l2::Evict::first>(p, pol);
-    } else {
-        (void) pol;
-        return *reinterpret_cast<const uint32_t*>(p);
-    }
 }
 
 // Coherent version of load_x_f16_16_clamped for predecessor activations read after pdl_wait().

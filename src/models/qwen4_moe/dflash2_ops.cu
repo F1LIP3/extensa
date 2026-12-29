@@ -2611,8 +2611,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                            const DraftTreeConfig* __restrict__ tree_cfg_dev,
                            TreeSpecDesc* __restrict__ out_tree_dev,
                            float* __restrict__ out_conf,
-                           float* __restrict__ out_conf_exp,
-                           const OnlineSpecEntry* __restrict__ online_bias_table) {
+                           float* __restrict__ out_conf_exp) {
     const uint32_t tid = threadIdx.x;   // 0..511
     const uint32_t warp = tid >> 5;     // 0..15
     const uint32_t lane = tid & 31u;    // 0..31
@@ -2631,7 +2630,6 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
     __shared__ TreeSpecDesc s_tree;
     __shared__ int32_t s_node_tok[TreeSpecDesc::kMaxNodes];
     __shared__ uint32_t s_kids[TreeSpecDesc::kMaxNodes];
-    __shared__ uint8_t s_parents[TreeSpecDesc::kMaxNodes];
     __shared__ float s_top4_nom[4];
     __shared__ float s_wred[2];
     __shared__ float s_Hp_sh;
@@ -2651,29 +2649,17 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
     ::extensa::pdl_wait();
     // Avoid copying DraftStochParams (64 B) onto every thread's local stack (qwengine 057977c!).
     const uint32_t sp_flags = params->flags;
-    const bool kcand32 = ((sp_flags & 1u) != 0u);
     const bool legacy_noncausal_probs = ((sp_flags & 4u) != 0u);
-    const bool p0_kcand40 = ((sp_flags & 8u) != 0u);
-    const bool slot_shaping = ((sp_flags & 16u) != 0u);
-    const bool online_bias_on = false;
-    const float online_alpha = 0.0f;
-    (void) online_bias_table;
-    (void) online_bias_on;
-    (void) online_alpha;
     const uint32_t eff_k_p1 = min(max(params->eff_k, 1u), min(cand_stride, DraftPosDist::kMaxK));
-    const uint32_t eff_k_p0 = (p0_kcand40 && params->eff_k_p0 > 0u)
-                                  ? min(max(params->eff_k_p0, eff_k_p1), min(cand_stride, DraftPosDist::kMaxK))
-                                  : eff_k_p1;
     const float target_t = fmaxf(params->target_temp, 1e-4f);
     const float inv_target_t = 1.0f / target_t;
     const float rep_penalty = params->rep_penalty;
     const uint32_t n_pen = params->n_pen;
     const bool has_rp = (rep_penalty != 1.0f);
-    const bool tree_mode = (tree_cfg_dev != nullptr &&
-                            (tree_cfg_dev->tree_enabled != 0u || tree_cfg_dev->causal_6p2_enabled != 0u));
+    const bool tree_mode = (tree_cfg_dev != nullptr && tree_cfg_dev->tree_enabled != 0u);
     // Fast linear PCIe prefetch path: overlap slot p+1's 16 succ_cb rows with slot p's pred_cb load!
     // Cuts 14 serial PCIe round-trips down to 7 on standard T>0 decode (identical math, 0 ULP diff).
-    const bool can_prefetch = (!tree_mode && !p0_kcand40 && !kcand32 && eff_k_p1 <= 16u);
+    const bool can_prefetch = (!tree_mode && eff_k_p1 <= 16u);
 
     uint32_t linear_step = 0u;
     uint32_t tree_cursor = 0u;
@@ -2750,10 +2736,8 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
         const uint32_t cur_u = s_eval_u;
         const uint32_t p = s_eval_p;
         const int32_t prev = s_eval_prev;
-        const uint32_t eff_k = (p == 0u) ? eff_k_p0 : eff_k_p1;
-        const uint32_t n_bi = (p == 0u && p0_kcand40)
-                                  ? eff_k
-                                  : (kcand32 ? min(eff_k, 32u) : min(eff_k, 16u));
+        const uint32_t eff_k = eff_k_p1;
+        const uint32_t n_bi = min(eff_k, 16u);
 
         // Prefetch slot p+1's successor rows over PCIe in parallel with slot p's pred_cb row load!
         uint4 succ_next = make_uint4(0u, 0u, 0u, 0u);
@@ -2888,10 +2872,9 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
             const float sp_fixed_mult = params->fixed_mult;
             const float b_lo = (p == 0u) ? params->beta_low_h : params->beta_low_h_p1;
             const float b_hi = (p == 0u) ? params->beta_high_h : params->beta_high_h_p1;
-            const float base_mult = (sp_fixed_mult > 0.0f)
-                                        ? fminf(2.0f, fmaxf(0.1f, sp_fixed_mult))
-                                        : fminf(1.25f, fmaxf(0.35f, (H_p_par < 1.2f) ? b_lo : b_hi));
-            const float mult = slot_shaping ? compute_slot_shaped_beta(p, H_p_par, base_mult) : base_mult;
+            const float mult = (sp_fixed_mult > 0.0f)
+                                   ? fminf(2.0f, fmaxf(0.1f, sp_fixed_mult))
+                                   : fminf(1.25f, fmaxf(0.35f, (H_p_par < 1.2f) ? b_lo : b_hi));
             const float inv_dt = 1.0f / fmaxf(mult * target_t, 1e-4f);
             const float ex = (tid < eff_k) ? expf((s_score[tid] - max_s) * inv_dt) : 0.0f;
             if (tid < eff_k) s_probs[tid] = ex;
@@ -2998,8 +2981,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 const int32_t chosen_id = dist_ids[pick];
                 out_tokens[p] = chosen_id;
                 if (out_probs != nullptr) {
-                    // Preserve Wave 1 adaptive V=4..8 calibration (exp(s_lp[pick])) unless kcand32=1 requests alpha_hat.
-                    out_probs[p] = (!legacy_noncausal_probs || kcand32)
+                    out_probs[p] = !legacy_noncausal_probs
                                        ? alpha_hat
                                        : expf(fminf(0.0f, s_lp[min(pick, eff_k - 1u)]));
                 }
@@ -3079,11 +3061,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                     for (uint32_t i = 0u; i < 4u; ++i) s_top4_nom[i] = (i < t4) ? (probs_nom[i] * inv_nom) : 0.0f;
                     uint32_t max_nodes_clamped = min(tree_cfg_dev->max_nodes, min(n_pos + 1u, TreeSpecDesc::kMaxNodes));
                     if (max_nodes_clamped < 2u) max_nodes_clamped = 2u;
-                    if (tree_cfg_dev->causal_6p2_enabled != 0u) {
-                        s_tree = select_causal_6p2_tree(*tree_cfg_dev, H_p, max_nodes_clamped);
-                    } else {
-                        s_tree = select_optimal_tree_topology(*tree_cfg_dev, H_p, s_top4_nom, t4, max_nodes_clamped);
-                    }
+                    s_tree = select_optimal_tree_topology(*tree_cfg_dev, H_p, s_top4_nom, t4, max_nodes_clamped);
                 }
 
                 // Collect stochastic children of cur_u in topological order (SMEM s_kids avoids local stack spill)
@@ -3149,7 +3127,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                             s_node_tok[c] = chosen_id;
                             out_tokens[d_idx] = chosen_id;
                             if (out_probs != nullptr) {
-                                out_probs[d_idx] = (!legacy_noncausal_probs || kcand32)
+                                out_probs[d_idx] = !legacy_noncausal_probs
                                                        ? alpha_hat
                                                        : expf(fminf(0.0f, s_lp[min(orig_i, eff_k - 1u)]));
                             }
@@ -3213,72 +3191,6 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                     }
                     out_tokens[n_pos] = alt_id;
                     if (out_probs != nullptr) out_probs[n_pos] = alt_pr;
-
-                    const uint32_t max_n = min(tree_cfg_dev->max_nodes, min(n_pos + 1u, TreeSpecDesc::kMaxNodes));
-                    if (kcand32 && tree_cfg_dev->sam_alt_len >= 1u && tree_cfg_dev->sam_alt_ids[0] >= 0 && max_n >= 3u) {
-                        const int32_t s0 = tree_cfg_dev->sam_alt_ids[0];
-                        bool already_root = false;
-                        for (uint32_t c = 1u; c < s_tree.n_nodes; ++c) {
-                            if (s_tree.parent[c] == 0u && s_node_tok[c] == s0) {
-                                already_root = true;
-                                break;
-                            }
-                        }
-                        if (!already_root) {
-                            const uint32_t sam_len = min(tree_cfg_dev->sam_alt_len, 3u);
-                            for (uint32_t i = 0u; i < TreeSpecDesc::kMaxNodes; ++i) {
-                                s_parents[i] = (i < s_tree.n_nodes) ? s_tree.parent[i] : 0u;
-                            }
-                            uint8_t det_m = s_tree.det_mask;
-                            uint32_t b = s_tree.n_nodes;
-                            uint32_t take = 0u;
-                            if (s_tree.n_nodes < max_n) {
-                                b = s_tree.n_nodes;
-                                take = min(sam_len, max_n - s_tree.n_nodes);
-                            } else if (s_tree.root_fork_mask != 0u) {
-                                uint32_t last_rb = 1u;
-                                for (uint32_t c = 2u; c < s_tree.n_nodes; ++c) {
-                                    if (s_tree.parent[c] == 0u) last_rb = c;
-                                }
-                                if (last_rb >= 2u) {
-                                    b = last_rb;
-                                    take = min(sam_len, s_tree.n_nodes - b);
-                                }
-                            } else if (s_tree.n_nodes >= 4u) {
-                                take = min(sam_len, min(2u, s_tree.n_nodes - 3u));
-                                b = s_tree.n_nodes - take;
-                            }
-                            if (take > 0u && b >= 2u && b + take <= max_n) {
-                                det_m &= static_cast<uint8_t>((1u << b) - 1u);
-                                for (uint32_t k = 0u; k < take; ++k) {
-                                    const uint32_t node = b + k;
-                                    const int32_t sid = tree_cfg_dev->sam_alt_ids[k];
-                                    if (sid < 0) {
-                                        take = k;
-                                        break;
-                                    }
-                                    s_parents[node] = (k == 0u) ? 0u : static_cast<uint8_t>(node - 1u);
-                                    det_m |= static_cast<uint8_t>(1u << node);
-                                    s_node_tok[node] = sid;
-                                    out_tokens[node - 1u] = sid;
-                                    if (out_probs != nullptr) out_probs[node - 1u] = 0.55f;
-                                    if (out_conf != nullptr) out_conf[node - 1u] = 0.55f;
-                                    if (out_conf_exp != nullptr) out_conf_exp[node - 1u] = 0.55f;
-                                    if (out_dists != nullptr) {
-                                        DraftPosDist& dist = out_dists[node - 1u];
-                                        dist.count = 1u;
-                                        dist.raw_count = 0u;
-                                        dist.entropy = 0.0f;
-                                        dist.ids[0] = sid;
-                                        dist.probs[0] = 1.0f;
-                                    }
-                                }
-                                if (take > 0u) {
-                                    s_tree = TreeSpecDesc::from_parents(b + take, s_parents, det_m);
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -3849,8 +3761,7 @@ bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
                                 const DraftTreeConfig* tree_cfg_dev,
                                 TreeSpecDesc* out_tree_dev,
                                 float* out_conf_dev,
-                                float* out_conf_exp_dev,
-                                const OnlineSpecEntry* online_bias_dev) {
+                                float* out_conf_exp_dev) {
     if (rank != 256u || cand_stride == 0u || cand_stride > DraftPosDist::kMaxK) {
         err = "lazy_sample_candidate_path requires rank == 256 and 1 <= cand_stride <= 64";
         return false;
@@ -3861,32 +3772,7 @@ bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
                                  cand_ids_dev, cand_lp_dev, cand_lse_dev, sel_h_dev, pred_cb_dev, succ_cb_dev, anchor_tok_dev,
                                  stoch_params_dev, pen_ids_dev, pen_counts_dev, n_pos, cand_stride, vocab_size,
                                  out_tokens_dev, out_probs_dev, out_dists_dev, tree_cfg_dev, out_tree_dev,
-                                 out_conf_dev, out_conf_exp_dev, online_bias_dev);
-}
-
-bool online_spec_reset(OnlineSpecEntry* table_dev, void* stream, std::string& err) {
-    (void) table_dev; (void) stream; (void) err;
-    return true;
-}
-
-bool online_spec_update(OnlineSpecEntry* table_dev,
-                        const int32_t* tk_ids_dev,
-                        const float* tk_vals_dev,
-                        uint32_t V,
-                        uint32_t eff_k,
-                        const DraftPosDist* draft_dists_dev,
-                        uint32_t max_rows_to_update,
-                        float temperature,
-                        float top_p,
-                        float alpha,
-                        float eta,
-                        void* stream,
-                        std::string& err,
-                        TreeSpecDesc tree) {
-    (void) table_dev; (void) tk_ids_dev; (void) tk_vals_dev; (void) V; (void) eff_k;
-    (void) draft_dists_dev; (void) max_rows_to_update; (void) temperature; (void) top_p;
-    (void) alpha; (void) eta; (void) stream; (void) err; (void) tree;
-    return true;
+                                 out_conf_dev, out_conf_exp_dev);
 }
 
 bool gdn_conv_silu_preprocess_window(float* hist_dev,

@@ -1346,17 +1346,6 @@ inline bool check_launch_v4(const char* name, std::string& err) {
     return true;
 }
 
-// Device ordinal may change between calls; cache attributes by ordinal, not globally.
-inline int device_sm_count(int dev) {
-    static std::atomic<int> counts[64]{};
-    int count = counts[dev].load(std::memory_order_relaxed);
-    if (count == 0) {
-        if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return 0;
-        counts[dev].store(count, std::memory_order_relaxed);
-    }
-    return count;
-}
-
 inline int device_sm() {
     static const int cached = []() -> int {
         int dev = 0;
@@ -1425,16 +1414,10 @@ inline bool gdn_wy_v4_prefill_impl(void* state_dev,
         (void) cudaFuncSetAttribute(detail::gdn_wy_scan_v4_kernel<kFp16TransposedState, kF16Qkv, kF16Out, 32>,
                                     cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared);
-        (void) cudaFuncSetAttribute(detail::gdn_wy_scan_v4_kernel<kFp16TransposedState, kF16Qkv, kF16Out, 16>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
         configured_epoch[dev].store(epoch, std::memory_order_relaxed);
     }
 
     const uint32_t ratio = h_v / h_k;
-    // Benchmark on RTX 5090 pp32K showed 32-value tiles (128 CTAs) beat 16-value tiles by 60-80 ms
-    // due to 2x higher arithmetic intensity per state load.
-    const bool narrow_scan = false;
     const uint32_t stripe = L.max_chunks * kChunk;
     for (uint32_t off = 0u; off < batch; off += stripe) {
         const uint32_t st_tok = std::min<uint32_t>(stripe, batch - off);
@@ -1445,17 +1428,10 @@ inline bool gdn_wy_v4_prefill_impl(void* state_dev,
             ws, off, st_tok, n_ch, qkv_stride, key_dim, h_k, h_v, ratio, eps);
         if (!detail::check_launch_v4("gdn_wy_prep_v4", err)) return false;
 
-        if (narrow_scan) {
-            detail::gdn_wy_scan_v4_kernel<kFp16TransposedState, kF16Qkv, kF16Out, 16><<<dim3(8u, h_v), 128u, 0, cs>>>(
-                qkv_dev, ws, state_dev, out_dev,
-                off, st_tok, n_ch, qkv_stride, key_dim, h_v, ratio,
-                write_state || !is_last);
-        } else {
-            detail::gdn_wy_scan_v4_kernel<kFp16TransposedState, kF16Qkv, kF16Out, 32><<<dim3(4u, h_v), 256u, 0, cs>>>(
-                qkv_dev, ws, state_dev, out_dev,
-                off, st_tok, n_ch, qkv_stride, key_dim, h_v, ratio,
-                write_state || !is_last);
-        }
+        detail::gdn_wy_scan_v4_kernel<kFp16TransposedState, kF16Qkv, kF16Out, 32><<<dim3(4u, h_v), 256u, 0, cs>>>(
+            qkv_dev, ws, state_dev, out_dev,
+            off, st_tok, n_ch, qkv_stride, key_dim, h_v, ratio,
+            write_state || !is_last);
         if (!detail::check_launch_v4("gdn_wy_scan_v4", err)) return false;
     }
     return true;
@@ -1487,34 +1463,6 @@ inline bool gdn_wy_v4_prefill_f16io(void* state_dev,
     return gdn_wy_v4_prefill_impl<false, true, true>(
         state_dev, qkv_f16_dev, alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev,
         scratch_dev, out_f16_dev, batch, qkv_stride, key_dim, h_k, h_v, eps, stream, err, write_state);
-}
-
-inline bool gdn_wy_v4_prefill_f32io(void* state_dev,
-                                    bool state_is_fp16,
-                                    const float* qkv_f32_dev,
-                                    const float* alpha_dev,
-                                    const float* beta_in_dev,
-                                    const float* dt_bias_dev,
-                                    const float* a_negexp_dev,
-                                    void* scratch_dev,
-                                    float* out_f32_dev,
-                                    uint32_t batch,
-                                    uint32_t qkv_stride,
-                                    uint32_t key_dim,
-                                    uint32_t h_k,
-                                    uint32_t h_v,
-                                    float eps,
-                                    void* stream,
-                                    std::string& err,
-                                    bool write_state = true) {
-    if (state_is_fp16) {
-        return gdn_wy_v4_prefill_impl<true, false, false>(
-            state_dev, qkv_f32_dev, alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev,
-            scratch_dev, out_f32_dev, batch, qkv_stride, key_dim, h_k, h_v, eps, stream, err, write_state);
-    }
-    return gdn_wy_v4_prefill_impl<false, false, false>(
-        state_dev, qkv_f32_dev, alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev,
-        scratch_dev, out_f32_dev, batch, qkv_stride, key_dim, h_k, h_v, eps, stream, err, write_state);
 }
 
 }  // namespace extensa::models::qwen4_moe::kernels::gdn_v4

@@ -584,19 +584,6 @@ bool shared_expert_fused_nvfp4_batch(const Nvfp4Matrix& gate_w,
                                      bool apply_sigmoid_gate = false,
                                      bool x_f16_ready = false);
 
-// Phase 14A: Fused Blackwell NVFP4 Hyper-Connection Read (4-way Split-K NVFP4 hc.down + block_inject,
-// 2-tile 64-block NVFP4 hc.up + silu(x/4) + pre_gated_mix). Supports 1 <= batch <= 8, [256, 8192] & [8192, 256].
-bool hc_read_fused_nvfp4_batch(const Nvfp4Matrix& down,
-                               const Nvfp4Matrix& up,
-                               const float* xn_dev,
-                               float* partial_dev,
-                               float* mixed_dev,
-                               uint32_t batch,
-                               void* stream,
-                               std::string& err,
-                               const uint16_t* block_inject_bf16 = nullptr,
-                               float* inject_out_dev = nullptr);
-
 // Returns true when Blackwell sm_100+/sm_120a native W4A4 FP4 Tensor Core prefill MoE is available & enabled
 // (default enabled on sm_100+, toggleable via EXTENSA_PREFILL_FP4_TC=1/0).
 bool prefill_fp4_tc_enabled();

@@ -166,35 +166,22 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
                                        float fixed_mult,
                                        float beta_low_h_p1,
                                        float beta_high_h_p1,
-                                       bool kcand32,
                                        int32_t* out_tokens,
                                        float* out_probs,
                                        DraftPosDist* out_dists,
                                        float* out_conf = nullptr,
                                        float* out_conf_exp = nullptr,
-                                       float top_p_p0_high_h = 0.0f,
-                                       uint32_t eff_k_p0_override = 0u,
-                                       bool p0_kcand40 = false,
-                                       bool slot_shaping = false,
-                                       const OnlineSpecEntry* online_bias = nullptr,
-                                       float online_alpha = 0.0f) {
+                                       float top_p_p0_high_h = 0.0f) {
     std::vector<float> ph(rank);
-    const uint32_t eff_k_p1 = std::min<uint32_t>(std::max<uint32_t>(target_top_k, 1u),
-                                                 std::min<uint32_t>(cand_stride, DraftPosDist::kMaxK));
-    const uint32_t eff_k_p0 = (p0_kcand40 && eff_k_p0_override > 0u)
-                                  ? std::min<uint32_t>(std::max<uint32_t>(eff_k_p0_override, eff_k_p1),
-                                                       std::min<uint32_t>(cand_stride, DraftPosDist::kMaxK))
-                                  : eff_k_p1;
+    const uint32_t eff_k = std::min<uint32_t>(std::max<uint32_t>(target_top_k, 1u),
+                                              std::min<uint32_t>(cand_stride, DraftPosDist::kMaxK));
+    const uint32_t n_bi = std::min<uint32_t>(eff_k, 16u);
     const float t_eff = std::max(target_temp, 1e-4f);
     const float inv_target_t = 1.0f / t_eff;
     int32_t prev = anchor_tok;
     (void) cand_lse;
 
     for (uint32_t p = 0; p < n_pos; ++p) {
-        const uint32_t eff_k = (p == 0u) ? eff_k_p0 : eff_k_p1;
-        const uint32_t n_bi = (p == 0u && p0_kcand40)
-                                  ? eff_k
-                                  : (kcand32 ? std::min<uint32_t>(eff_k, 32u) : std::min<uint32_t>(eff_k, 16u));
         const uint16_t* pred_row = pred_cb + static_cast<size_t>(prev) * rank;
         const float* h_row = sel_h + static_cast<size_t>(p) * rank;
         for (uint32_t r = 0; r < rank; ++r) {
@@ -212,19 +199,13 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
             }
             sum_dot += dot;
             const float lp = cand_lp[static_cast<size_t>(p) * cand_stride + c];
-            const float bias_add = (online_bias != nullptr && online_alpha > 0.0f && cid >= 0)
-                                       ? (online_alpha * online_spec_lookup(online_bias, cid))
-                                       : 0.0f;
-            scored[c] = {lp + dot + bias_add, cid};
+            scored[c] = {lp + dot, cid};
         }
         const float mean_dot = sum_dot / static_cast<float>(n_bi);
         for (uint32_t c = n_bi; c < eff_k; ++c) {
             const int32_t cid = cand_ids[static_cast<size_t>(p) * cand_stride + c];
             const float lp = cand_lp[static_cast<size_t>(p) * cand_stride + c];
-            const float bias_add = (online_bias != nullptr && online_alpha > 0.0f && cid >= 0)
-                                       ? (online_alpha * online_spec_lookup(online_bias, cid))
-                                       : 0.0f;
-            scored[c] = {lp + mean_dot + bias_add, cid};
+            scored[c] = {lp + mean_dot, cid};
         }
         for (uint32_t i = 1u; i < eff_k; ++i) {
             const auto key = scored[i];
@@ -253,9 +234,8 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
 
         const float b_lo = (p == 0u) ? beta_low_h : beta_low_h_p1;
         const float b_hi = (p == 0u) ? beta_high_h : beta_high_h_p1;
-        const float base_mult = (fixed_mult > 0.0f) ? std::clamp(fixed_mult, 0.1f, 2.0f)
-                                                    : std::clamp((H_p < 1.2f) ? b_lo : b_hi, 0.35f, 1.25f);
-        const float mult = slot_shaping ? compute_slot_shaped_beta(p, H_p, base_mult) : base_mult;
+        const float mult = (fixed_mult > 0.0f) ? std::clamp(fixed_mult, 0.1f, 2.0f)
+                                               : std::clamp((H_p < 1.2f) ? b_lo : b_hi, 0.35f, 1.25f);
         const float inv_t = 1.0f / std::max(mult * t_eff, 1e-4f);
 
         float probs[DraftPosDist::kMaxK];
@@ -742,7 +722,6 @@ void DFlash2Drafter::release() {
     d_tree_cfg_ = nullptr;
     d_out_tree_ = nullptr;
     d_commit_meta_ = nullptr;
-    d_online_bias_ = nullptr;
     shadow_sam_.reset();
     shadow_tok_.reset();
     shadow_tok_dir_.clear();
@@ -1219,7 +1198,6 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     d_cand_lp_ = alloc_f32(static_cast<uint64_t>(B) * DraftPosDist::kMaxK);
     d_cand_lse_ = alloc_f32(B);
     d_draft_dists_ = static_cast<DraftPosDist*>(runtime_vram_.alloc(16ull * sizeof(DraftPosDist), 256));
-    d_online_bias_ = nullptr;
     d_topk_scratch_ = alloc_f32(dflash2_kernels::topk_logprobs_scratch_floats(B, cfg_.vocab_size, DraftPosDist::kMaxK));
     d_sp_logits_ = alloc_f32(static_cast<uint64_t>(B) * kMaxSuppTokens);
     // Contiguous 1024-byte H2D control slab (exact same layout on host h_pinned_ -> 1 H2D DMA instead of 4!):
@@ -1287,8 +1265,6 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     load_sec_ = std::chrono::duration<double>(Clock::now() - t0).count();
     return true;
 }
-
-void DFlash2Drafter::reset_online_bias_host() {}
 
 const tokenizer::TiktokenTokenizer* DFlash2Drafter::ensure_shadow_tokenizer(const std::string& model_dir) {
     if (ext_shadow_tok_ != nullptr) return ext_shadow_tok_;
@@ -1550,16 +1526,11 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
 
     const bool stochastic = (draft_temp > 0.0f && (out_dists != nullptr || out_gpu_stoch_used != nullptr));
     const bool gpu_sel_active = use_gpu_selector_;
-    const bool kcand32 = false;
-    const bool p0_kcand40 = false;
     const uint32_t k_cand = cfg_.selector_top_k;
     const uint32_t row0_k_cand = 0u;
     const uint32_t cand_stride = k_cand;
     const uint32_t eff_k_clamped = std::min<uint32_t>(
         std::max<uint32_t>(target_top_k > 0u ? target_top_k : k_cand, 1u), k_cand);
-    const uint32_t eff_k_p0_clamped = eff_k_clamped;
-    const bool slot_shaping_active = false;
-    const float online_alpha = 0.0f;
     const bool tree_mode = (stochastic && gpu_sel_active);
     if (stochastic && gpu_sel_active) {
         DraftStochParams sp{};
@@ -1568,7 +1539,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         sp.target_temp = draft_temp;
         sp.top_p = draft_top_p;
         sp.eff_k = eff_k_clamped;
-        sp.eff_k_p0 = eff_k_p0_clamped;
+        sp.eff_k_p0 = eff_k_clamped;
         sp.rep_penalty = rep_penalty;
         sp.n_pen = (pen_ids_dev && pen_counts_dev) ? n_pen : 0u;
         sp.beta_low_h = beta_low_h;
@@ -1587,7 +1558,6 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         } else {
             tc.tree_enabled = 0u;
         }
-        tc.online_spec_alpha = online_alpha;
         *h_tree_cfg_ = tc;
     }
 
@@ -1946,8 +1916,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                             d_anchor_pos_ + 1, d_stoch_params_, pen_ids_dev, pen_counts_dev,
                             D1, cand_stride, cfg_.selector_rank, cfg_.vocab_size,
                             d_out_draft_, d_out_probs_, d_draft_dists_, stream, err,
-                            d_tree_cfg_, d_out_tree_, d_out_conf_, d_out_conf_exp_,
-                            d_online_bias_)) {
+                            d_tree_cfg_, d_out_tree_, d_out_conf_, d_out_conf_exp_)) {
                         return false;
                     }
                     if (!cuda_copy_d2h_async(h_out_draft_, d_out_draft_, 256ull + sizeof(TreeSpecDesc), stream, err)) {
@@ -2059,10 +2028,9 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                               anchor_tok, pos, D1, cand_stride, eff_k_clamped, cfg_.selector_rank,
                                               draft_temp, draft_top_p, draft_seed,
                                               beta_low_h, beta_high_h, fixed_mult,
-                                              beta_low_h_p1, beta_high_h_p1, kcand32,
+                                              beta_low_h_p1, beta_high_h_p1,
                                               out_draft, out_probs, out_dists, out_conf, out_conf_exp,
-                                              top_p_p0_high_h, eff_k_p0_clamped, p0_kcand40, slot_shaping_active,
-                                              nullptr, online_alpha);
+                                              top_p_p0_high_h);
         } else {
             dflash2_select_candidate_path_cpu(h_cand_ids_, h_cand_lp_, h_sel_h_,
                                               pred_ptr, succ_ptr,
