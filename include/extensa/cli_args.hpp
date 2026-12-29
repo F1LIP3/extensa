@@ -71,6 +71,7 @@ struct CliOptions {
     std::string prefix_cache_disk_mib;
     std::string suffix_cache_path;
     std::string suffix_seed_dir;
+    std::string dump_last_hidden;
 };
 
 struct CliParseResult {

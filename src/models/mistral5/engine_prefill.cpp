@@ -1,6 +1,7 @@
 #include "extensa/models/mistral5/engine.hpp"
 #include "extensa/models/mistral5/ops_moe_m5.hpp"
 #include <algorithm>
+#include <numeric>
 
 namespace extensa::models::mistral5 {
 namespace gpu = extensa::ops;
@@ -524,6 +525,91 @@ bool Mistral5Engine::bulk_block(size_t j, uint32_t n, std::string& err) {
     });
 }
 
+bool Mistral5Engine::dump_last_hidden_rows(std::span<const int32_t> tokens, const float* hidden_dev,
+                                           uint32_t seq_pos_base, std::string& err) {
+    const size_t count = tokens.size();
+    if (count == 0)
+        return true;
+    const uint32_t d = cfg_.dim;
+    const uint32_t k = std::min<uint32_t>(kMtpHiddenTopK, cfg_.vocab_size);
+    if (!hidden_writer_.is_open() &&
+        !hidden_writer_.open(dump_last_hidden_path_, d, k, cfg_.vocab_size,
+                             kMtpHiddenFlagTopK | kMtpHiddenFlagPostNorm, err))
+        return false;
+    const bool use_q6_topk = head_.q6.blocks != nullptr && head_.q6.bf16_ref == nullptr && (d & 1023u) == 0u;
+    if (use_q6_topk) {
+        constexpr uint32_t kMaxTile = 8u;
+        const uint64_t sb = align_up(gpu::gemv_q6_lmhead_topk_scratch_bytes(d, kMaxTile, k), 256);
+        const uint64_t need = sb + align_up(uint64_t(kMaxTile) * k * sizeof(int32_t), 256) +
+                              align_up(uint64_t(kMaxTile) * k * sizeof(float), 256);
+        if (!hidden_dump_scratch_.base() || hidden_dump_scratch_.capacity() < need) {
+            hidden_dump_scratch_.release();
+            if (!hidden_dump_scratch_.init(need, err))
+                return false;
+        }
+        hidden_dump_scratch_.reset();
+        void* topk_ws = hidden_dump_scratch_.alloc(sb);
+        auto* ids_dev = static_cast<int32_t*>(hidden_dump_scratch_.alloc(uint64_t(kMaxTile) * k * sizeof(int32_t)));
+        auto* vals_dev = static_cast<float*>(hidden_dump_scratch_.alloc(uint64_t(kMaxTile) * k * sizeof(float)));
+        std::vector<float> h_f32(size_t(kMaxTile) * d);
+        std::vector<uint16_t> h_bf16(size_t(kMaxTile) * d);
+        std::vector<int32_t> topk_ids(size_t(kMaxTile) * k);
+        std::vector<float> topk_vals(size_t(kMaxTile) * k);
+        for (size_t off = 0; off < count; off += kMaxTile) {
+            const uint32_t b = static_cast<uint32_t>(std::min<size_t>(kMaxTile, count - off));
+            if (!gpu::gemv_q6_lmhead_topk_batch(head_.q6, hidden_dev + off * d, b, k, topk_ws, ids_dev, vals_dev,
+                                                stream_, err) ||
+                !cuda_copy_d2h_async(h_f32.data(), hidden_dev + off * d, uint64_t(b) * d * sizeof(float), stream_,
+                                     err) ||
+                !cuda_copy_d2h_async(topk_ids.data(), ids_dev, uint64_t(b) * k * sizeof(int32_t), stream_, err) ||
+                !cuda_copy_d2h_async(topk_vals.data(), vals_dev, uint64_t(b) * k * sizeof(float), stream_, err) ||
+                !cuda_stream_sync(stream_, err))
+                return false;
+            for (size_t i = 0; i < size_t(b) * d; ++i)
+                h_bf16[i] = f32_to_bf16_rne(h_f32[i]);
+            if (!hidden_writer_.write_rows(tokens.subspan(off, b), seq_pos_base + static_cast<uint32_t>(off),
+                                           std::span<const uint16_t>(h_bf16.data(), size_t(b) * d),
+                                           std::span<const int32_t>(topk_ids.data(), size_t(b) * k),
+                                           std::span<const float>(topk_vals.data(), size_t(b) * k), err))
+                return false;
+        }
+    } else {
+        const uint64_t need = uint64_t(cfg_.vocab_size) * sizeof(float);
+        if (!hidden_dump_scratch_.base() || hidden_dump_scratch_.capacity() < need) {
+            hidden_dump_scratch_.release();
+            if (!hidden_dump_scratch_.init(need, err))
+                return false;
+        }
+        hidden_dump_scratch_.reset();
+        auto* row_logits_dev = static_cast<float*>(hidden_dump_scratch_.alloc(need));
+        std::vector<float> h_f32(d), row_logits(cfg_.vocab_size);
+        std::vector<uint16_t> h_bf16(d);
+        std::vector<int32_t> order(cfg_.vocab_size), topk_ids(k);
+        std::vector<float> topk_vals(k);
+        for (size_t off = 0; off < count; ++off) {
+            if (!linear(head_, hidden_dev + off * d, row_logits_dev, 1, err) ||
+                !cuda_copy_d2h_async(h_f32.data(), hidden_dev + off * d, uint64_t(d) * sizeof(float), stream_, err) ||
+                !cuda_copy_d2h_async(row_logits.data(), row_logits_dev, need, stream_, err) ||
+                !cuda_stream_sync(stream_, err))
+                return false;
+            std::iota(order.begin(), order.end(), 0);
+            std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int32_t a, int32_t b) {
+                return row_logits[a] == row_logits[b] ? a < b : row_logits[a] > row_logits[b];
+            });
+            for (uint32_t j = 0; j < k; ++j) {
+                topk_ids[j] = order[j];
+                topk_vals[j] = row_logits[order[j]];
+            }
+            for (uint32_t i = 0; i < d; ++i)
+                h_bf16[i] = f32_to_bf16_rne(h_f32[i]);
+            if (!hidden_writer_.write_rows(tokens.subspan(off, 1), seq_pos_base + static_cast<uint32_t>(off), h_bf16,
+                                           topk_ids, topk_vals, err))
+                return false;
+        }
+    }
+    return hidden_writer_.flush_header(err);
+}
+
 bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err, CancelCheck cancel, bool* cancelled) {
     const uint32_t n = tokens.size();
     const uint64_t d = cfg_.dim;
@@ -538,6 +624,7 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
     bulk_n_ = n;
     workspace(lender_.lent_base());
     bool blas_ws_bound = false;
+    const size_t before = history_.size();
     auto pass = [&] {
         if (blas_ws_ && !blas_.set_workspace(blas_ws_, kBulkBlasWsBytes, err))
             return false;
@@ -563,17 +650,24 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
             if (!bulk_block(j, n, err))
                 return false;
         }
-        for (uint32_t t = 0; mtp_active() && t < n; t += kBulkRows) {
+        const bool want_trunk = mtp_active() || !dump_last_hidden_path_.empty();
+        for (uint32_t t = 0; want_trunk && t < n; t += kBulkRows) {
             const auto part = tokens.subspan(t, std::min(kBulkRows, n - t));
-            if (!kernels::wide_res_read_rmsnorm(h_ + 3 * d * t, readout_, final_norm_, nullptr, trunk_, d, part.size(),
-                                                cfg_.norm_eps, stream_, err) ||
-                !catchup(part, err))
+            float* h_dst = mtp_active() ? trunk_ : x_;
+            if (!kernels::wide_res_read_rmsnorm(h_ + 3 * d * t, readout_, final_norm_, nullptr, h_dst, d, part.size(),
+                                                cfg_.norm_eps, stream_, err))
                 return false;
-            history_.insert(history_.end(), part.begin(), part.end());
+            if (!dump_last_hidden_path_.empty() &&
+                !dump_last_hidden_rows(part, h_dst, static_cast<uint32_t>(before + t), err))
+                return false;
+            if (mtp_active()) {
+                if (!catchup(part, err))
+                    return false;
+                history_.insert(history_.end(), part.begin(), part.end());
+            }
         }
         return true;
     };
-    const size_t before = history_.size();
     bool ok = pass();
     // Nothing may still touch the borrowed slots when their experts return.
     std::string restore_err;
@@ -620,8 +714,20 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
                 --n;  // single rows select the decode kernels
             if (!run_bulk(ids.first(n), err, cancel, cancelled))
                 return false;
-        } else if (!run(ids.first(n), n == ids.size(), err))
-            return false;
+        } else {
+            if (!run(ids.first(n), n == ids.size(), err))
+                return false;
+            if (!dump_last_hidden_path_.empty()) {
+                const uint32_t rows = static_cast<uint32_t>(n);
+                float* h_src = mtp_active() ? trunk_ : x_;
+                if (!mtp_active() &&
+                    !kernels::wide_res_read_rmsnorm(h_, readout_, final_norm_, nullptr, h_src, cfg_.dim, rows,
+                                                    cfg_.norm_eps, stream_, err))
+                    return false;
+                if (!dump_last_hidden_rows(ids.first(n), h_src, static_cast<uint32_t>(history_.size() - n), err))
+                    return false;
+            }
+        }
         ids = ids.subspan(n);
     }
     return cuda_stream_sync(stream_, err);

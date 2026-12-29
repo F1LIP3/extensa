@@ -1266,6 +1266,7 @@ int serve_mistral5(const std::string& dir, const m5::EngineOptions& opt, extensa
         if (!engine) {
             auto next = std::make_unique<m5::Mistral5Engine>();
             if (!next->init(dir, opt, error)) return nullptr;
+            if (!opt.dump_last_hidden_path.empty()) next->set_dump_last_hidden(opt.dump_last_hidden_path);
             if (next->config().vocab_size != tok.vocab_size()) {
                 error = "tokenizer vocabulary mismatch";
                 return nullptr;
@@ -1326,6 +1327,7 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
     }
     auto init_start = std::chrono::steady_clock::now();
     if (!engine.init(dir, opt, err)) return 1;
+    if (!opt.dump_last_hidden_path.empty()) engine.set_dump_last_hidden(opt.dump_last_hidden_path);
     if (profile)
         std::fprintf(stderr, "[m5] init=%.3fs hot=%u/%llu mtp=%d pinned_tier=%d\n",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - init_start).count(),
@@ -1481,6 +1483,7 @@ int main(int argc, char** argv) {
         opt.expert_store = expert_store;
         opt.bf16_kv = opts.bf16_kv;
         opt.min_p = opts.min_p;
+        opt.dump_last_hidden_path = opts.dump_last_hidden;
         if (opts.vram_headroom_mib > (UINT64_MAX >> 21)) return 2;
         opt.headroom_bytes = opts.vram_headroom_mib << 20;
         if (opts.dense_mode.empty()) {

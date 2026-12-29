@@ -8,6 +8,7 @@
 #include "extensa/kit/spec_lookup.hpp"
 #include "extensa/kit/workspace_binder.hpp"
 #include "extensa/models/mistral5/weights.hpp"
+#include "extensa/models/mistral5/hidden_dump.hpp"
 #include "extensa/models/mistral5/mtp.hpp"
 #include "extensa/models/mistral5/mtp_fast_draft.hpp"
 #include "extensa/models/mistral5/lora.hpp"
@@ -40,6 +41,8 @@ struct EngineOptions {
     uint64_t headroom_bytes = 256ull << 20;
     // Resident experts in LRU order: read at init, written on destruction. Empty disables either side.
     std::string warm_profile_in, warm_profile_out;
+    // Optional EXTMTP01 hidden-state dump path populated during Mistral 5 prefill.
+    std::string dump_last_hidden_path;
 };
 
 class Mistral5Engine {
@@ -55,6 +58,7 @@ class Mistral5Engine {
     bool has_drafter() const { return plan_.mtp_enabled || suffix_enabled_; }
     void set_deterministic_prefill(bool enabled) { deterministic_prefill_ = enabled; }
     bool deterministic_prefill() const { return deterministic_prefill_; }
+    void set_dump_last_hidden(std::string path) { dump_last_hidden_path_ = std::move(path); }
     extensa::kit::LookupDrafterAdapter& lookup_drafter() { return lookup_drafter_; }
     const extensa::kit::LookupDrafterAdapter& lookup_drafter() const { return lookup_drafter_; }
     extensa::kit::CrossRequestSuffixCache& suffix_cache() { return suffix_cache_; }
@@ -197,6 +201,7 @@ class Mistral5Engine {
     bool bulk_gdp(const Block&, uint32_t, std::string&);
     bool bulk_dsa(const Block&, uint32_t, std::string&);
     bool bulk_experts(uint32_t, uint32_t, std::string&, bool routes_copied = false);
+    bool dump_last_hidden_rows(std::span<const int32_t>, const float*, uint32_t, std::string&);
 
     Mistral5Config cfg_;
     Mistral5MemoryPlan plan_;
@@ -335,5 +340,8 @@ class Mistral5Engine {
     uint32_t *off_{}, *count_{}, *pair_tok_{}, *pair_pos_{}, *num_unique_{};
     float* pair_w_{};
     void *wy_{}, *routing_{}, *experts_{}, *screen_{}, *split_{}, *q2_ws_{}, *x_q8_buf_{}, *route_x_q8_buf_{};
+    std::string dump_last_hidden_path_;
+    MtpHiddenWriter hidden_writer_;
+    VramArena hidden_dump_scratch_;
 };
 } // namespace extensa::models::mistral5

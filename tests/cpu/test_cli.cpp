@@ -233,6 +233,13 @@ void test_cli_flag_parsing() {
     }
     expect(srv, {"--sse-keepalive-ms"}, 2, "missing value for --sse-keepalive-ms", "unknown flag");
     expect(gen, {"--sse-keepalive-ms", "100"}, 2, "--sse-keepalive-ms is only valid for serve", nullptr);
+    // --dump-last-hidden: valid on generate/dump-logits/serve for Mistral 5 only.
+    expect(gen, {"--dump-last-hidden"}, 2, "missing value for --dump-last-hidden", "unknown flag");
+    expect(gen, {"--dump-last-hidden", "out.extmtp"}, 1, nullptr, "only valid for");
+    expect(dump, {"--dump-last-hidden", "out.extmtp"}, 1, nullptr, "only valid for");
+    expect(srv, {"--dump-last-hidden", "out.extmtp"}, 1, nullptr, "only valid for");
+    expect({"inspect", missing_model}, {"--dump-last-hidden", "out.extmtp"}, 2,
+           "--dump-last-hidden is only valid for generate, dump-logits or serve", nullptr);
     // --version / --help: version string and the warm-profile location line.
     expect({"--version"}, {}, 0, (std::string("extensa ") + kExtensaVersion).c_str(), nullptr);
     expect({"--help"}, {}, 0, "extensa/warm-cache/<model>-<hash>.bin", nullptr);

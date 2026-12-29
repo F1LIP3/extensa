@@ -91,7 +91,7 @@ bool cli_flag_takes_value(std::string_view a) {
         "--rep-penalty", "--seed", "--host", "--port", "--model-name", "--api-key-file", "--cors-origin",
         "--idle-sleep", "--sse-keepalive-ms", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
         "--min-p", "--dense-mode", "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from", "--prefill-stride",
-        "--suffix-cache-path", "--suffix-seed-dir",
+        "--suffix-cache-path", "--suffix-seed-dir", "--dump-last-hidden",
     };
     for (const auto f : kValueFlags) {
         if (a == f) return true;
@@ -213,6 +213,7 @@ std::string cli_usage() {
         "  Warm expert profile (generate/serve, override with --expert-profile): $XDG_CACHE_HOME/extensa/warm-cache/<model>-<hash>.bin\n"
         "  (~/.cache/... without XDG_CACHE_HOME), read fallback <model_dir>/.extensa-warm-cache.bin.\n"
         "  Mistral 5: --mtp | --no-mtp | --spec-draft-k 0..3 (default auto), --lora-partial skips routed experts.\n"
+        "  Mistral 5: --dump-last-hidden PATH streams prefill BF16 h_last + token_id + top-32 logits (EXTMTP01).\n"
         "  --lora-allow-unapplied: skip unsupported routed-expert tensors in --lora (default: strict).\n"
         "  --dflash: if the optional drafter fails to load, warn and continue without speculation.\n"
         "  --spec-relaxed (qwen4_moe): bare, 1, on or true = preset 0.5/1.2; 1.0 = tau 1; 0 or off disables.\n"
@@ -425,6 +426,8 @@ CliParseResult parse_cli_args(int argc, const char* const* argv) {
             opts.suffix_cache_path = argv[++i];
         } else if (a == "--suffix-seed-dir" && i + 1 < argc) {
             opts.suffix_seed_dir = argv[++i];
+        } else if (a == "--dump-last-hidden" && i + 1 < argc) {
+            opts.dump_last_hidden = argv[++i];
         } else if (a == "--dense-mode" && i + 1 < argc) {
             opts.dense_mode = argv[++i];
         } else if (a == "--min-p" && i + 1 < argc) {
@@ -484,6 +487,10 @@ CliParseResult parse_cli_args(int argc, const char* const* argv) {
     if (opts.rows_from != 0 && opts.cmd != "dump-logits") {
         return fail("error: --rows-from is only valid for dump-logits");
     }
+    if (!opts.dump_last_hidden.empty() && opts.cmd != "generate" && opts.cmd != "dump-logits" &&
+        opts.cmd != "serve") {
+        return fail("error: --dump-last-hidden is only valid for generate, dump-logits or serve");
+    }
 
     return result;
 }
@@ -512,6 +519,9 @@ CliDiagnostic validate_cli_command(CliOptions& opts) {
 const char* validate_cli_model_options(const CliOptions& opts, ModelArch arch) {
     if (opts.mtp_depth && arch != ModelArch::Mistral5) {
         return "MTP options require Mistral 5";
+    }
+    if (!opts.dump_last_hidden.empty() && arch != ModelArch::Mistral5) {
+        return "error: --dump-last-hidden requires Mistral 5";
     }
     if (arch == ModelArch::Qwen4Moe) {
         if (opts.bf16_kv || opts.min_p != 0 || !opts.dense_mode.empty()) {

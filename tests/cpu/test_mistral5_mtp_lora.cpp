@@ -8,6 +8,7 @@
 #include "extensa/kit/moe_cache.hpp"
 #include "extensa/kit/moe_mailbox.hpp"
 #include "extensa/kit/workspace_binder.hpp"
+#include "extensa/models/mistral5/hidden_dump.hpp"
 #include "extensa/models/mistral5/lora.hpp"
 #include "extensa/ops/tensor_views.hpp"
 #include "extensa/models/mistral5/mtp.hpp"
@@ -967,12 +968,85 @@ void test_kit_moe_cache_and_mailbox() {
     }
 }
 
+void test_mtp_hidden_dump_format() {
+    using namespace extensa::models::mistral5;
+    TempDir dir;
+    const auto path = (dir.path / "hidden_shard.extmtp").string();
+    std::string err;
+
+    // Verify BF16 round-to-nearest-even encoding matches bit-level expectation.
+    CHECK(f32_to_bf16_rne(1.0f) == 0x3F80u);
+    CHECK(f32_to_bf16_rne(-2.5f) == 0xC020u);
+    CHECK(f32_to_bf16_rne(0.0f) == 0x0000u);
+
+    constexpr uint32_t kDim = 8;
+    constexpr uint32_t kTopK = 4;
+    constexpr uint32_t kVocab = 128;
+    {
+        MtpHiddenWriter writer;
+        CHECK(writer.open(path, kDim, kTopK, kVocab, kMtpHiddenFlagTopK | kMtpHiddenFlagPostNorm, err));
+        const std::vector<int32_t> seq0_toks = {1, 42, 99};
+        std::vector<uint16_t> seq0_h(3 * kDim);
+        for (size_t i = 0; i < seq0_h.size(); ++i) seq0_h[i] = f32_to_bf16_rne(0.25f * static_cast<float>(i + 1));
+        const std::vector<int32_t> seq0_ids = {10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33};
+        const std::vector<float> seq0_logits = {4.0f, 3.0f, 2.0f, 1.0f, 5.0f, 2.5f, 1.5f, 0.5f, 6.0f, 3.5f, 2.5f, 1.0f};
+        CHECK(writer.write_rows(seq0_toks, 0u, seq0_h, seq0_ids, seq0_logits, err));
+
+        // Second document starts at seq_pos = 0.
+        const std::vector<int32_t> seq1_toks = {1, 7};
+        std::vector<uint16_t> seq1_h(2 * kDim, f32_to_bf16_rne(-1.5f));
+        const std::vector<int32_t> seq1_ids = {5, 6, 7, 8, 9, 10, 11, 12};
+        const std::vector<float> seq1_logits = {2.0f, 1.0f, 0.0f, -1.0f, 3.0f, 2.0f, 1.0f, 0.0f};
+        CHECK(writer.write_rows(seq1_toks, 0u, seq1_h, seq1_ids, seq1_logits, err));
+        CHECK(writer.flush_header(err));
+        CHECK(writer.num_tokens() == 5ull);
+    }
+
+    MtpHiddenHeader hdr{};
+    CHECK(read_mtp_hidden_header(path, hdr, err));
+    CHECK(hdr.version == kMtpHiddenVersion);
+    CHECK(hdr.hidden_dim == kDim && hdr.top_k == kTopK && hdr.vocab_size == kVocab);
+    CHECK(hdr.flags == (kMtpHiddenFlagTopK | kMtpHiddenFlagPostNorm));
+    CHECK(hdr.num_tokens == 5ull);
+
+    const uint64_t expected_size = sizeof(MtpHiddenHeader) + 5ull * mtp_hidden_record_bytes(kDim, kTopK);
+    CHECK(std::filesystem::file_size(path) == expected_size);
+
+    // Read back record #3 (first token of second document: token_id=1, seq_pos=0, h=-1.5).
+    std::ifstream ifs(path, std::ios::binary);
+    CHECK(ifs.good());
+    ifs.seekg(static_cast<std::streamoff>(sizeof(MtpHiddenHeader) + 3ull * mtp_hidden_record_bytes(kDim, kTopK)));
+    int32_t tid = -1;
+    uint32_t pos = 999u;
+    std::vector<uint16_t> h_back(kDim);
+    std::vector<int32_t> ids_back(kTopK);
+    std::vector<float> logits_back(kTopK);
+    ifs.read(reinterpret_cast<char*>(&tid), sizeof(tid));
+    ifs.read(reinterpret_cast<char*>(&pos), sizeof(pos));
+    ifs.read(reinterpret_cast<char*>(h_back.data()), static_cast<std::streamsize>(kDim * sizeof(uint16_t)));
+    ifs.read(reinterpret_cast<char*>(ids_back.data()), static_cast<std::streamsize>(kTopK * sizeof(int32_t)));
+    ifs.read(reinterpret_cast<char*>(logits_back.data()), static_cast<std::streamsize>(kTopK * sizeof(float)));
+    CHECK(tid == 1 && pos == 0u);
+    CHECK(h_back[0] == f32_to_bf16_rne(-1.5f) && ids_back[0] == 5 && logits_back[0] == 2.0f);
+
+    // Corrupt magic must be rejected.
+    const auto bad_path = (dir.path / "bad.extmtp").string();
+    {
+        std::ofstream ofs(bad_path, std::ios::binary);
+        std::string zeros(64, '\0');
+        ofs.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    }
+    MtpHiddenHeader bad_hdr{};
+    CHECK(!read_mtp_hidden_header(bad_path, bad_hdr, err));
+}
+
 int run_tests() {
     test_mtp_math_and_cache();
     test_suffix_drafter();
     test_lora_mapping_merge_and_scales();
     test_kit_workspace_graph_runner();
     test_kit_moe_cache_and_mailbox();
+    test_mtp_hidden_dump_format();
     if (g_failures == 0) {
         std::printf("Mistral 5 MTP/LoRA tests passed\n");
         return 0;
