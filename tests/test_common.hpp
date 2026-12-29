@@ -78,6 +78,7 @@ void test_http_transport_helpers();
 void test_track_a_security_and_protocols();
 void test_p1_cpu_topology_physical_cores();
 void test_p1_iouring_timeout_and_pread_fallback();
+void test_wave0_p0_safety_cpu();
 void test_b0_a2_pcie_link_calibration();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_p1_ple_cache_layout();

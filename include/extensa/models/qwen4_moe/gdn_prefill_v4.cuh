@@ -22,6 +22,8 @@
 //      - 128-reg budget -> ZERO register spills; 100% coalesced LDG.64 for Q, K, and prefetched T, P!
 //      - Clean sm_75 / sm_80 / sm_86 / sm_89 / sm_120a portability with 0 warnings.
 
+#include "extensa/core/memory.hpp"
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -1414,9 +1416,9 @@ inline bool gdn_wy_v4_prefill_impl(void* state_dev,
         err = "gdn_wy_v4_prefill: invalid CUDA device";
         return false;
     }
-    const uint64_t bit = 1ull << dev;
-    static std::atomic<uint64_t> configured{0};
-    if (!(configured.load(std::memory_order_acquire) & bit)) {
+    static std::atomic<uint64_t> configured_epoch[64]{};
+    const uint64_t epoch = extensa::cuda_context_epoch();
+    if (configured_epoch[dev].load(std::memory_order_relaxed) != epoch) {
         (void) cudaFuncSetAttribute(detail::gdn_wy_prep_v4_kernel<kF16Qkv>,
                                     cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared);
@@ -1426,7 +1428,7 @@ inline bool gdn_wy_v4_prefill_impl(void* state_dev,
         (void) cudaFuncSetAttribute(detail::gdn_wy_scan_v4_kernel<kFp16TransposedState, kF16Qkv, kF16Out, 16>,
                                     cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared);
-        configured.fetch_or(bit, std::memory_order_release);
+        configured_epoch[dev].store(epoch, std::memory_order_relaxed);
     }
 
     const uint32_t ratio = h_v / h_k;

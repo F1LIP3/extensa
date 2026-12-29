@@ -2680,10 +2680,17 @@ static uint32_t choose_radix_par_p(uint32_t b, uint32_t max_blocks) {
 static QsaRadixParRowState* get_lazy_radix_par_scratch(uint32_t rows) {
     if (rows > 8u) return nullptr;
     static std::mutex mu;
+    static uint64_t cached_epoch = 0;
     static std::unordered_map<int, QsaRadixParRowState*> cached;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
+    const uint64_t epoch = extensa::cuda_context_epoch();
     std::lock_guard<std::mutex> lk(mu);
+    if (cached_epoch != epoch) {
+        // Primary CUDA context was reset; drop dead device pointers without calling cudaFree.
+        cached.clear();
+        cached_epoch = epoch;
+    }
     if (const auto it = cached.find(dev); it != cached.end()) return it->second;
     QsaRadixParRowState* ptr = nullptr;
     if (cudaMalloc(&ptr, 8u * sizeof(QsaRadixParRowState)) != cudaSuccess) {

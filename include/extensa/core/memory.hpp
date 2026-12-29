@@ -335,7 +335,17 @@ void cuda_graph_exec_destroy(void* graph_exec);
 bool cuda_get_device(int& out_device, std::string& err);
 bool cuda_set_device(int device, std::string& err);
 bool cuda_device_reset();
+// Monotonic CUDA primary-context epoch (starts at 1, incremented on every successful cudaDeviceReset()).
+// Process-static per-context CUDA state (cudaFuncSetAttribute carveouts, lazy device scratch) must key on this.
+uint64_t cuda_context_epoch();
+// Optional callback invoked after a successful cudaDeviceReset() (callbacks must NOT cudaFree dead pointers).
+using CudaContextResetHook = void (*)();
+void register_cuda_context_reset_hook(CudaContextResetHook hook);
+// CPU-only test hooks to exercise context-reset epoch transitions and fatal error alignment without a GPU.
+void cuda_simulate_context_reset_for_test();
+void cuda_set_fatal_error_for_test(int cuda_err_code);
 // Sticky fatal CUDA error state (true = healthy; false = unrecoverable device/context error).
+// Cleared when a full cudaDeviceReset() succeeds and destroys the faulted primary context.
 bool cuda_is_healthy();
 std::string cuda_fatal_error_message();
 

@@ -442,16 +442,18 @@ inline void test_nvme_spill_linux_iouring_and_fallback_cpu() {
     }
 
     // 5. Regression: mixed hard error + stalled SQE in one io_uring batch MUST fail immediately,
-    // cancel remaining in-flight SQEs cleanly, and NEVER fall into timed_out fallback and return true.
+    // cancel and drain remaining in-flight SQEs cleanly (so buffers are never written after return),
+    // and NEVER fall into timed_out fallback and return true.
     {
         int pfd[2]{-1, -1};
         if (::pipe(pfd) == 0) {
             NvmeLinuxBatchReader pipe_reader;
-            pipe_reader.set_timeout_ms_for_test(500u);
+            pipe_reader.set_timeout_ms_for_test(100u);
             uint8_t b0[64]{};
             uint8_t b1[64]{};
+            std::memset(b1, 0xA5, sizeof(b1));
             // Non-zero offset (4096) on a pipe returns immediate -ESPIPE (hard_err);
-            // offset -1 blocks on empty pipe until cancelled by ring teardown.
+            // offset -1 blocks on empty pipe until cancelled and drained before ring teardown.
             const NvmeReadSlice mixed[2] = {
                 NvmeReadSlice{4096ull, b0, sizeof(b0)},
                 NvmeReadSlice{static_cast<uint64_t>(-1), b1, sizeof(b1)},
@@ -460,14 +462,24 @@ inline void test_nvme_spill_linux_iouring_and_fallback_cpu() {
             const bool ok = pipe_reader.read_batch(pfd[0], mixed, 2u, /*evict_page_cache=*/false, err);
             EXTENSA_ASSERT(!ok);
             EXTENSA_ASSERT(!err.empty());
-            // When io_uring ran (not pre-failed in sandbox), ring must be torn down to cancel the stalled SQE.
+            // When io_uring ran (not pre-failed in sandbox), ring must be torn down after cancel+drain.
             EXTENSA_ASSERT(!pipe_reader.ring_active());
+            // Write into the pipe write-end after return: if the stalled SQE was properly cancelled
+            // and drained, no lingering kernel io-wq read can overwrite b1.
+            uint8_t payload[64];
+            std::memset(payload, 0x5A, sizeof(payload));
+            const ssize_t wr = ::write(pfd[1], payload, sizeof(payload));
+            EXTENSA_ASSERT(wr == static_cast<ssize_t>(sizeof(payload)));
+            for (uint8_t byte : b1) {
+                EXTENSA_ASSERT(byte == 0xA5u);
+            }
             ::close(pfd[0]);
             ::close(pfd[1]);
         }
     }
 
-    // 5b. Regression: pure stalled io_uring batch hits -ETIME timeout, tears down ring, and falls back to pread.
+    // 5b. Regression: pure stalled io_uring batch hits -ETIME timeout, cancels+drains SQEs,
+    // tears down ring, and falls back to pread without leaving lingering kernel writes.
     {
         int pfd[2]{-1, -1};
         if (::pipe(pfd) == 0) {
@@ -475,6 +487,8 @@ inline void test_nvme_spill_linux_iouring_and_fallback_cpu() {
             stall_reader.set_timeout_ms_for_test(40u);
             uint8_t b0[64]{};
             uint8_t b1[64]{};
+            std::memset(b0, 0xA5, sizeof(b0));
+            std::memset(b1, 0xA5, sizeof(b1));
             const NvmeReadSlice stalled[2] = {
                 NvmeReadSlice{static_cast<uint64_t>(-1), b0, sizeof(b0)},
                 NvmeReadSlice{static_cast<uint64_t>(-1), b1, sizeof(b1)},
@@ -485,6 +499,12 @@ inline void test_nvme_spill_linux_iouring_and_fallback_cpu() {
             EXTENSA_ASSERT(!err.empty());
             EXTENSA_ASSERT(!stall_reader.ring_active() && stall_reader.ring_failed());
             EXTENSA_ASSERT(stall_reader.pread_fallbacks() >= 1u);
+            uint8_t payload[64];
+            std::memset(payload, 0x5A, sizeof(payload));
+            const ssize_t wr = ::write(pfd[1], payload, sizeof(payload));
+            EXTENSA_ASSERT(wr == static_cast<ssize_t>(sizeof(payload)));
+            for (uint8_t byte : b0) EXTENSA_ASSERT(byte == 0xA5u);
+            for (uint8_t byte : b1) EXTENSA_ASSERT(byte == 0xA5u);
             ::close(pfd[0]);
             ::close(pfd[1]);
         }

@@ -1,12 +1,12 @@
 #include "ops_common.cuh"
 #include "../../ops/gemv_common.cuh"
+#include "extensa/core/memory.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/models/qwen4_moe/ops_gdn.hpp"
 #include "extensa/models/qwen4_moe/gdn_prefill_v4.cuh"
 
 #include <atomic>
 #include <cstdlib>
-#include <mutex>
 
 namespace extensa::models::qwen4_moe::kernels {
 using namespace detail;
@@ -3313,11 +3313,13 @@ bool gdn_wy_prep(const float* qkv_dev,
     auto* base = static_cast<uint8_t*>(scratch_dev);
     auto* hdr = reinterpret_cast<GdnWyV2Header*>(base);
     auto* recs = reinterpret_cast<GdnWyChunkRec*>(base + L.off_recs);
-    static std::once_flag prep_v3_carveout_once;
-    std::call_once(prep_v3_carveout_once, [] {
+    static std::atomic<uint64_t> prep_v3_carveout_epoch{0};
+    const uint64_t epoch = extensa::cuda_context_epoch();
+    if (prep_v3_carveout_epoch.load(std::memory_order_relaxed) != epoch) {
         (void) cudaFuncSetAttribute(gdn_wy_prep_v3_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared);
-    });
+        prep_v3_carveout_epoch.store(epoch, std::memory_order_relaxed);
+    }
     gdn_wy_prep_v3_kernel<false><<<dim3(h_k, L.n_chunks), 128u, 0, cs>>>(
         static_cast<const void*>(qkv_dev), alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev,
         hdr, recs, batch, L.n_chunks, qkv_stride, key_dim, h_k, h_v, h_v / h_k, eps);
@@ -3348,11 +3350,13 @@ bool gdn_wy_prep_f16in(const uint16_t* qkv_f16_dev,
     auto* base = static_cast<uint8_t*>(scratch_dev);
     auto* hdr = reinterpret_cast<GdnWyV2Header*>(base);
     auto* recs = reinterpret_cast<GdnWyChunkRec*>(base + L.off_recs);
-    static std::once_flag prep_v3_f16_carveout_once;
-    std::call_once(prep_v3_f16_carveout_once, [] {
+    static std::atomic<uint64_t> prep_v3_f16_carveout_epoch{0};
+    const uint64_t epoch = extensa::cuda_context_epoch();
+    if (prep_v3_f16_carveout_epoch.load(std::memory_order_relaxed) != epoch) {
         (void) cudaFuncSetAttribute(gdn_wy_prep_v3_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared);
-    });
+        prep_v3_f16_carveout_epoch.store(epoch, std::memory_order_relaxed);
+    }
     gdn_wy_prep_v3_kernel<true><<<dim3(h_k, L.n_chunks), 128u, 0, cs>>>(
         static_cast<const void*>(qkv_f16_dev), alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev,
         hdr, recs, batch, L.n_chunks, qkv_stride, key_dim, h_k, h_v, h_v / h_k, eps);
@@ -3378,12 +3382,14 @@ static bool gdn_wy_state_and_out_impl(void* state_void,
     const auto* base = static_cast<const uint8_t*>(scratch_dev);
     const auto* hdr = reinterpret_cast<const GdnWyV2Header*>(base);
     const auto* recs = reinterpret_cast<const GdnWyChunkRec*>(base + L.off_recs);
-    static std::once_flag scan_v3_carveout_once;
-    std::call_once(scan_v3_carveout_once, [] {
+    static std::atomic<uint64_t> scan_v3_carveout_epoch{0};
+    const uint64_t epoch = extensa::cuda_context_epoch();
+    if (scan_v3_carveout_epoch.load(std::memory_order_relaxed) != epoch) {
         (void) cudaFuncSetAttribute(gdn_wy_scan_v3_kernel<kFp16TransposedState, false, false>,
                                     cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared);
-    });
+        scan_v3_carveout_epoch.store(epoch, std::memory_order_relaxed);
+    }
     gdn_wy_scan_v3_kernel<kFp16TransposedState, false, false><<<dim3(4u, h_v), 128u, 0, cs>>>(
         hdr, recs, state_void, static_cast<void*>(out_dev), batch, L.n_chunks, h_v, write_state);
     return check_launch("gdn_wy_scan_v3", err);
@@ -3408,22 +3414,25 @@ bool gdn_wy_state_and_out_f16io(void* state_dev,
     const auto* base = static_cast<const uint8_t*>(scratch_dev);
     const auto* hdr = reinterpret_cast<const GdnWyV2Header*>(base);
     const auto* recs = reinterpret_cast<const GdnWyChunkRec*>(base + L.off_recs);
+    const uint64_t epoch = extensa::cuda_context_epoch();
     if (state_is_fp16) {
-        static std::once_flag carveout_once;
-        std::call_once(carveout_once, [] {
+        static std::atomic<uint64_t> carveout_epoch{0};
+        if (carveout_epoch.load(std::memory_order_relaxed) != epoch) {
             (void) cudaFuncSetAttribute(gdn_wy_scan_v3_kernel<true, true, true>,
                                         cudaFuncAttributePreferredSharedMemoryCarveout,
                                         cudaSharedmemCarveoutMaxShared);
-        });
+            carveout_epoch.store(epoch, std::memory_order_relaxed);
+        }
         gdn_wy_scan_v3_kernel<true, true, true><<<dim3(4u, h_v), 128u, 0, cs>>>(
             hdr, recs, state_dev, static_cast<void*>(out_f16_dev), batch, L.n_chunks, h_v, write_state);
     } else {
-        static std::once_flag carveout_once;
-        std::call_once(carveout_once, [] {
+        static std::atomic<uint64_t> carveout_epoch{0};
+        if (carveout_epoch.load(std::memory_order_relaxed) != epoch) {
             (void) cudaFuncSetAttribute(gdn_wy_scan_v3_kernel<false, true, true>,
                                         cudaFuncAttributePreferredSharedMemoryCarveout,
                                         cudaSharedmemCarveoutMaxShared);
-        });
+            carveout_epoch.store(epoch, std::memory_order_relaxed);
+        }
         gdn_wy_scan_v3_kernel<false, true, true><<<dim3(4u, h_v), 128u, 0, cs>>>(
             hdr, recs, state_dev, static_cast<void*>(out_f16_dev), batch, L.n_chunks, h_v, write_state);
     }

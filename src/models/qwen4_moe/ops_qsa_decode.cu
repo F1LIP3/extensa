@@ -7,7 +7,7 @@
 #include "ops_qsa_common.cuh"
 #include "extensa/ops/gemv.hpp"
 
-#include <mutex>
+#include <atomic>
 
 namespace extensa::models::qwen4_moe::kernels {
 using namespace qsa_internal;
@@ -2866,10 +2866,11 @@ static uint32_t choose_qsa_tc_splits(uint32_t batch, uint32_t h_q, uint32_t max_
 }
 
 static void ensure_qsa_decode_tc_smem_carveout(bool q4_kv) {
-    static std::once_flag i4_once;
-    static std::once_flag i8_once;
+    static std::atomic<uint64_t> i4_epoch{0};
+    static std::atomic<uint64_t> i8_epoch{0};
+    const uint64_t epoch = extensa::cuda_context_epoch();
     if (q4_kv) {
-        std::call_once(i4_once, [] {
+        if (i4_epoch.load(std::memory_order_relaxed) != epoch) {
             qsa_set_max_smem(reinterpret_cast<const void*>(qsa_sparse_splitkv_i4_tc_kernel<false, true>));
             qsa_set_max_smem(reinterpret_cast<const void*>(qsa_sparse_splitkv_i4_tc_kernel<false, false>));
             qsa_set_max_smem(reinterpret_cast<const void*>(qsa_sparse_splitkv_i4_tc_kernel<true, true>));
@@ -2878,11 +2879,13 @@ static void ensure_qsa_decode_tc_smem_carveout(bool q4_kv) {
             qsa_set_max_smem(reinterpret_cast<const void*>(qsa_dense_splitkv_2tok_i4_tc_kernel<false, false>));
             qsa_set_max_smem(reinterpret_cast<const void*>(qsa_dense_splitkv_2tok_i4_tc_kernel<true, true>));
             qsa_set_max_smem(reinterpret_cast<const void*>(qsa_dense_splitkv_2tok_i4_tc_kernel<true, false>));
-        });
+            i4_epoch.store(epoch, std::memory_order_relaxed);
+        }
     } else {
-        std::call_once(i8_once, [] {
+        if (i8_epoch.load(std::memory_order_relaxed) != epoch) {
             qsa_set_max_smem(reinterpret_cast<const void*>(qsa_sparse_splitkv_i8_tc_kernel));
-        });
+            i8_epoch.store(epoch, std::memory_order_relaxed);
+        }
     }
 }
 

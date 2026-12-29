@@ -1192,6 +1192,11 @@ bool qsa_prefill_i4_tc_fp8q_bf16_window(const uint8_t* q_fp8_dev,
 bool fuse_router_hc_enabled();
 void fuse_router_hc_set_override(int mode);
 
+// QSA FP8 QMMA.SF runtime toggle (cached once from EXTENSA_QSA_QMMA_SF or sm_120+ default;
+// override <0 = env/default, 0 = off, >0 = on).
+bool qsa_qmma_sf_enabled();
+void qsa_qmma_sf_set_override(int mode);
+
 // Wave 2 Deliverable 3: Low-register (REG <= 48) sister-op fusion executed 40x/round at the MLP boundary:
 // Fuses router top-8 (+ optional GPU-hit route planner) + shared_expert_gate BF16 dot product +
 // optional interleaved Q8_16 activation quantizer + optional FP16 activation pre-convert in ONE launch!

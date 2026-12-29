@@ -681,6 +681,9 @@ struct IoUringStore::MtPool {
                             const uint64_t slot_idx = io_uring_cqe_get_data64(cqe);
                             const int32_t res = cqe->res;
                             ++drained;
+#ifdef LIBURING_UDATA_TIMEOUT
+                            if (slot_idx == LIBURING_UDATA_TIMEOUT) continue;
+#endif
                             if (slot_idx >= qd) {
                                 if (w.ok) {
                                     w.err = "worker io_uring returned out-of-range CQE slot index";
@@ -719,10 +722,26 @@ struct IoUringStore::MtPool {
                         }
 
                         if (rc == -ETIME && (drained == 0u || !w.ok || next_sub == e_idx) && completed < total) {
-                            // Genuine stall: exit ring to cancel in-flight SQEs, then finish remaining reqs via pread.
+                            // Genuine stall: cancel and drain all in-flight SQEs before tearing down
+                            // the ring or falling back to pread() into the same destination buffers.
+                            const uint32_t inflight_now = qd - n_free;
+                            const uint32_t unsubmitted = io_uring_sq_ready(&ring);
+                            const uint32_t kernel_inflight =
+                                (inflight_now > unsubmitted) ? (inflight_now - unsubmitted) : 0u;
+                            const bool drained_ok = uring_cancel_and_drain(
+                                &ring, slot_inflight.data(), qd, kernel_inflight, static_cast<uint64_t>(qd));
                             io_uring_queue_exit(&ring);
                             ring_alive = false;
                             w.timed_out = true;
+                            if (!drained_ok) {
+                                // Quarantine bounce_pool so kernel I/O can never touch freed memory.
+                                bounce_pool = nullptr;
+                                if (w.ok) {
+                                    w.err = "worker io_uring cancel_and_drain failed after timeout";
+                                    w.ok = false;
+                                }
+                                break;
+                            }
                             for (uint32_t s = 0u; s < qd && w.ok; ++s) {
                                 if (slot_inflight[s]) {
                                     if (!owner->pread_one(cur_reqs[pend[s].req_idx], w.err)) {
@@ -749,10 +768,20 @@ struct IoUringStore::MtPool {
                         }
                     }
 
-                    // If an error occurred with SQEs still inflight, exit ring so bounce_pool stays safe.
+                    // If an error occurred with SQEs still inflight, cancel and drain before exiting ring
+                    // so bounce_pool and caller destination buffers are never written after teardown.
                     if (!w.ok && ring_alive && n_free < qd) {
+                        const uint32_t inflight_now = qd - n_free;
+                        const uint32_t unsubmitted = io_uring_sq_ready(&ring);
+                        const uint32_t kernel_inflight =
+                            (inflight_now > unsubmitted) ? (inflight_now - unsubmitted) : 0u;
+                        const bool drained_ok = uring_cancel_and_drain(
+                            &ring, slot_inflight.data(), qd, kernel_inflight, static_cast<uint64_t>(qd));
                         io_uring_queue_exit(&ring);
                         ring_alive = false;
+                        if (!drained_ok) {
+                            bounce_pool = nullptr;
+                        }
                     }
                 }
             }
@@ -1078,32 +1107,65 @@ void IoUringStore::fallback_to_sync() {
 
 // Closing a ring alone is not a buffer lifetime fence. Request cancellation,
 // then consume both the original reads (including races) and the cancel CQEs.
-// This ring has a single issuer and never uses SQPOLL.
-void IoUringStore::cancel_and_drain(size_t submitted, size_t done) {
-    size_t remaining = submitted - done;
-    if (remaining && io_uring_sq_ready(ring_) == 0) {
-        for (size_t i = 0; i < submitted; ++i) {
-            if (completed_[i]) continue;
-            io_uring_sqe* sqe = io_uring_get_sqe(ring_);
-            EXTENSA_ASSERT(sqe != nullptr);
-            io_uring_prep_cancel64(sqe, i, 0);
+bool uring_cancel_and_drain(io_uring* ring,
+                            const uint8_t* inflight_flags,
+                            size_t num_slots,
+                            size_t inflight_count,
+                            uint64_t cancel_tag) {
+    if (ring == nullptr || inflight_count == 0u) return true;
+    size_t remaining = inflight_count;
+    if (io_uring_sq_ready(ring) == 0u && inflight_flags != nullptr) {
+        for (size_t i = 0u; i < num_slots; ++i) {
+            if (!inflight_flags[i]) continue;
+            io_uring_sqe* sqe = io_uring_get_sqe(ring);
+            if (sqe == nullptr) {
+                while (io_uring_sq_ready(ring) > 0u) {
+                    const int rc = io_uring_submit(ring);
+                    if (rc == -EINTR) continue;
+                    if (rc <= 0) break;
+                    remaining += static_cast<size_t>(rc);
+                }
+                sqe = io_uring_get_sqe(ring);
+                if (sqe == nullptr) break;
+            }
+            io_uring_prep_cancel64(sqe, static_cast<uint64_t>(i), 0);
             // Outside the read slot range. UINT64_MAX is reserved by liburing.
-            io_uring_sqe_set_data64(sqe, queue_depth_);
+            io_uring_sqe_set_data64(sqe, cancel_tag);
         }
-        while (io_uring_sq_ready(ring_)) {
-            const int rc = io_uring_submit(ring_);
+        while (io_uring_sq_ready(ring) > 0u) {
+            const int rc = io_uring_submit(ring);
             if (rc == -EINTR) continue;
             if (rc <= 0) break;
             remaining += static_cast<size_t>(rc);
         }
     }
-    while (remaining) {
+    while (remaining > 0u) {
         io_uring_cqe* cqe = nullptr;
-        const int rc = io_uring_wait_cqe(ring_, &cqe);
+        const int rc = io_uring_wait_cqe(ring, &cqe);
         if (rc == -EINTR) continue;
-        EXTENSA_ASSERT_MSG(rc == 0, "cannot release buffers without draining io_uring");
-        io_uring_cqe_seen(ring_, cqe);
+        if (rc < 0) return false;
+        const uint64_t udata = io_uring_cqe_get_data64(cqe);
+        io_uring_cqe_seen(ring, cqe);
+#ifdef LIBURING_UDATA_TIMEOUT
+        if (udata == LIBURING_UDATA_TIMEOUT) continue;
+#else
+        (void) udata;
+#endif
         --remaining;
+    }
+    return true;
+}
+
+void IoUringStore::cancel_and_drain(size_t submitted, size_t done) {
+    const size_t remaining = (done < submitted) ? (submitted - done) : 0u;
+    if (remaining > 0u) {
+        std::vector<uint8_t> inflight(submitted, 0u);
+        for (size_t i = 0u; i < submitted; ++i) {
+            inflight[i] = completed_[i] ? 0u : 1u;
+        }
+        const bool ok = uring_cancel_and_drain(ring_, inflight.data(), submitted, remaining,
+                                               static_cast<uint64_t>(queue_depth_));
+        EXTENSA_ASSERT_MSG(ok, "cannot release buffers without draining io_uring");
     }
     active_reqs_ = nullptr;
     active_count_ = 0;

@@ -531,7 +531,8 @@ public:
               uint64_t vram_headroom_mib = 64,
               uint32_t ple_cache_mb = 0,
               bool q4_kv = false,
-              bool direct_ple_explicit = false);
+              bool direct_ple_explicit = false,
+              bool vram_headroom_explicit = false);
     void release();
     bool has_drafter() const { return drafter_ != nullptr && drafter_->is_loaded(); }
 
@@ -1474,6 +1475,13 @@ bool add_gated_shared_batch_f16_cpu_mapped(float* routed_out_dev,
                                            std::string& err);
 
 }  // namespace kernels
+
+// Resolve effective VRAM headroom in MiB with CLI-beats-env precedence:
+// explicit --vram-headroom overrides EXTENSA_VRAM_HEADROOM_MIB; otherwise a valid
+// non-empty env value in [16, 1024] overrides the default.
+uint64_t resolve_vram_headroom_mib(uint64_t cli_headroom_mib,
+                                   bool cli_explicit,
+                                   const char* env_val);
 
 }  // namespace extensa::models::qwen4_moe
 

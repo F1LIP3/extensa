@@ -8,7 +8,6 @@
 #include "ops_qsa_common.cuh"
 
 #include <atomic>
-#include <mutex>
 
 namespace extensa::models::qwen4_moe::kernels {
 using namespace qsa_internal;
@@ -3499,11 +3498,32 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
 #endif
 }
 
+static std::atomic<int> g_qsa_qmma_sf_override{-1};  // <0: env/default, 0: off, >0: on
+
 }  // namespace
 
+void qsa_qmma_sf_set_override(int mode) {
+    g_qsa_qmma_sf_override.store(mode, std::memory_order_relaxed);
+}
+
+bool qsa_qmma_sf_enabled() {
+    const int ov = g_qsa_qmma_sf_override.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    if (ov > 0) return true;
+    static const int kEnvMode = []() -> int {
+        if (const char* env = std::getenv("EXTENSA_QSA_QMMA_SF"); env && env[0] != '\0') {
+            return std::atoi(env) != 0 ? 1 : 0;
+        }
+        return -1;
+    }();
+    if (kEnvMode >= 0) return kEnvMode != 0;
+    return qsa_device_sm() >= 120;
+}
+
 static void ensure_qsa_prefill_tc_smem_carveout() {
-    static std::once_flag once;
-    std::call_once(once, [] {
+    static std::atomic<uint64_t> configured_epoch{0};
+    const uint64_t epoch = extensa::cuda_context_epoch();
+    if (configured_epoch.load(std::memory_order_relaxed) != epoch) {
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_dense_i4_tc_4q_kernel<false, false, true>));
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_dense_i4_tc_4q_kernel<false, false, false>));
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_dense_i4_tc_4q_kernel<true, true, true>));
@@ -3518,15 +3538,18 @@ static void ensure_qsa_prefill_tc_smem_carveout() {
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i4_tc_4q_bn64_kernel<true, true, true, false>));
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i4_tc_4q_bn64_kernel<true, true, false, true>));
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i4_tc_4q_bn64_kernel<true, true, false, false>));
-    });
+        configured_epoch.store(epoch, std::memory_order_relaxed);
+    }
 }
 
 static void ensure_qsa_radix12_smem_carveout() {
-    static std::once_flag once;
-    std::call_once(once, [] {
+    static std::atomic<uint64_t> configured_epoch{0};
+    const uint64_t epoch = extensa::cuda_context_epoch();
+    if (configured_epoch.load(std::memory_order_relaxed) != epoch) {
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_indexer_radix12_fused_kernel<true>));
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_indexer_radix12_fused_kernel<false>));
-    });
+        configured_epoch.store(epoch, std::memory_order_relaxed);
+    }
 }
 
 namespace qsa_internal {
@@ -3752,19 +3775,20 @@ static bool qsa_prefill_i8_tc_window_impl(const float* q_dev,
     EXTENSA_ASSERT(qsa_prefill_i8_tc_window_supported(h_q, h_kv, head_dim, kv));
     // Sparse selections are block bases, either compact or in every fourth cell.
     EXTENSA_ASSERT(selected_cells_batch == nullptr || budget <= 0 || (budget & 3) == 0);
-    // cudaFuncSetAttribute is per device: track configured devices in a bitmask (multi-GPU safe).
-    static std::atomic<uint64_t> smem_configured_devices{0ull};
+    // cudaFuncSetAttribute is per device and per CUDA primary context:
+    // key each device slot on cuda_context_epoch() so multi-GPU and --idle-sleep resets re-apply cleanly.
+    static std::atomic<uint64_t> smem_configured_epoch[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         err = "qsa_prefill_i8_tc_window: cudaGetDevice failed";
         return false;
     }
     EXTENSA_ASSERT(dev >= 0 && dev < 64);
-    const uint64_t dev_bit = 1ull << static_cast<uint32_t>(dev);
-    if ((smem_configured_devices.load(std::memory_order_acquire) & dev_bit) == 0ull) {
+    const uint64_t epoch = extensa::cuda_context_epoch();
+    if (smem_configured_epoch[dev].load(std::memory_order_relaxed) != epoch) {
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i8_tc_2q_kernel<false>));
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i8_tc_2q_kernel<true>));
-        smem_configured_devices.fetch_or(dev_bit, std::memory_order_acq_rel);
+        smem_configured_epoch[dev].store(epoch, std::memory_order_relaxed);
     }
     auto cs = static_cast<cudaStream_t>(stream);
     if (compact_blocks) {

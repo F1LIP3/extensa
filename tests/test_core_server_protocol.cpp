@@ -2426,8 +2426,157 @@ void test_p1_iouring_timeout_and_pread_fallback() {
         std::filesystem::remove(tmp_path2, ec2);
     }
 
+#ifndef _WIN32
+    // F. Multi-ring (MtPool) stalled pipe timeout must cancel+drain in-flight SQEs cleanly before
+    // exiting worker rings and falling back to pread (no lingering kernel writes after return).
+    {
+        const char* prev_mt = std::getenv("EXTENSA_PLE_MT_URING");
+        const std::string saved_mt = prev_mt ? std::string(prev_mt) : std::string();
+        const bool had_mt = (prev_mt != nullptr);
+        const char* prev_w = std::getenv("EXTENSA_IOURING_WORKERS");
+        const std::string saved_w = prev_w ? std::string(prev_w) : std::string();
+        const bool had_w = (prev_w != nullptr);
+
+        compat::set_env("EXTENSA_IOURING_TIMEOUT_MS", "40");
+        compat::set_env("EXTENSA_PLE_MT_URING", "1");
+        compat::set_env("EXTENSA_IOURING_WORKERS", "2");
+
+        int pfd[2] = {-1, -1};
+        if (::pipe(pfd) == 0) {
+            const std::string fd_path = "/proc/self/fd/" + std::to_string(pfd[0]);
+            IoUringStore io;
+            if (io.init({fd_path, tmp_path}, 64u, /*use_direct_io=*/false, err)) {
+                constexpr size_t kMtN = 520u;  // >= 512 triggers MtPool path
+                std::vector<uint8_t> pipe_dst0(64u, 0xA5u);
+                std::vector<uint8_t> pipe_dst1(64u, 0xA5u);
+                std::vector<std::vector<uint8_t>> file_bufs(kMtN - 2u, std::vector<uint8_t>(64u, 0xCCu));
+                std::vector<IoReadReq> reqs;
+                reqs.reserve(kMtN);
+                // Put one stalled pipe read in worker 0's half and one in worker 1's half.
+                reqs.push_back(IoReadReq{0u, static_cast<uint64_t>(-1), 64u, pipe_dst0.data()});
+                for (size_t i = 0; i < 259u; ++i) {
+                    reqs.push_back(IoReadReq{1u, static_cast<uint64_t>((i * 64u) % (kFileBytes - 64u)), 64u,
+                                             file_bufs[i].data()});
+                }
+                reqs.push_back(IoReadReq{0u, static_cast<uint64_t>(-1), 64u, pipe_dst1.data()});
+                for (size_t i = 259u; i < kMtN - 2u; ++i) {
+                    reqs.push_back(IoReadReq{1u, static_cast<uint64_t>((i * 64u) % (kFileBytes - 64u)), 64u,
+                                             file_bufs[i].data()});
+                }
+
+                err.clear();
+                const bool ok = io.read_batch(reqs.data(), reqs.size(), err);
+                EXTENSA_ASSERT(!ok);
+                EXTENSA_ASSERT(!err.empty());
+                EXTENSA_ASSERT(io.used_pread_fallback() && io.pread_fallback_events() == 1u);
+
+                // Write to pipe after return: cancelled+drained SQEs must never overwrite pipe_dst0/1.
+                uint8_t payload[64];
+                std::memset(payload, 0x5A, sizeof(payload));
+                const ssize_t wr = ::write(pfd[1], payload, sizeof(payload));
+                EXTENSA_ASSERT(wr == static_cast<ssize_t>(sizeof(payload)));
+                for (uint8_t b : pipe_dst0) EXTENSA_ASSERT(b == 0xA5u);
+                for (uint8_t b : pipe_dst1) EXTENSA_ASSERT(b == 0xA5u);
+
+                // Subsequent reads on the regular file work cleanly over pread fallback.
+                IoReadReq post_req{1u, 17u, 64u, file_bufs[0].data()};
+                EXTENSA_ASSERT_MSG(io.read_batch(&post_req, 1u, err), err.c_str());
+                EXTENSA_ASSERT(std::memcmp(file_bufs[0].data(), ref.data() + 17u, 64u) == 0);
+            }
+            ::close(pfd[0]);
+            ::close(pfd[1]);
+        }
+
+        restore_env();
+        if (had_mt) {
+            compat::set_env("EXTENSA_PLE_MT_URING", saved_mt.c_str());
+        } else {
+            compat::unset_env("EXTENSA_PLE_MT_URING");
+        }
+        if (had_w) {
+            compat::set_env("EXTENSA_IOURING_WORKERS", saved_w.c_str());
+        } else {
+            compat::unset_env("EXTENSA_IOURING_WORKERS");
+        }
+    }
+#endif
+
     std::filesystem::remove(tmp_path);
-    std::printf("[PASS] p1_iouring_timeout_and_pread_fallback (happy path, 0ms fallback buffered+direct, 50ms stalled pipe, 2048-req multi-ring parity)\n");
+    std::printf("[PASS] p1_iouring_timeout_and_pread_fallback (happy path, 0ms fallback buffered+direct, 50ms stalled pipe, 2048-req multi-ring parity + MtPool cancel-and-drain)\n");
+}
+
+namespace {
+std::atomic<uint32_t> g_test_reset_hook_calls{0};
+void test_cuda_reset_hook_cb() {
+    g_test_reset_hook_calls.fetch_add(1u, std::memory_order_relaxed);
+}
+}  // namespace
+
+void test_wave0_p0_safety_cpu() {
+    using namespace extensa;
+
+    // 1. CUDA context epoch monotonicity, reset hook registration/deduplication,
+    //    and g_fatal_cuda_err clearing across context reset.
+    {
+        const uint64_t e0 = cuda_context_epoch();
+        EXTENSA_ASSERT(e0 >= 1ull);
+        g_test_reset_hook_calls.store(0u, std::memory_order_relaxed);
+        register_cuda_context_reset_hook(&test_cuda_reset_hook_cb);
+        register_cuda_context_reset_hook(&test_cuda_reset_hook_cb);  // deduplicated
+        register_cuda_context_reset_hook(nullptr);                   // ignored
+
+        EXTENSA_ASSERT(cuda_is_healthy());
+        EXTENSA_ASSERT(cuda_fatal_error_message().empty());
+        cuda_set_fatal_error_for_test(700);  // cudaErrorIllegalAddress (avoid cudaGetErrorString -> cuInit in --cpu-only)
+        EXTENSA_ASSERT(!cuda_is_healthy());
+
+        cuda_simulate_context_reset_for_test();
+        const uint64_t e1 = cuda_context_epoch();
+        EXTENSA_ASSERT(e1 == e0 + 1ull);
+        EXTENSA_ASSERT(g_test_reset_hook_calls.load(std::memory_order_relaxed) == 1u);
+        EXTENSA_ASSERT(cuda_is_healthy());
+        EXTENSA_ASSERT(cuda_fatal_error_message().empty());
+
+        cuda_simulate_context_reset_for_test();
+        EXTENSA_ASSERT(cuda_context_epoch() == e1 + 1ull);
+        EXTENSA_ASSERT(g_test_reset_hook_calls.load(std::memory_order_relaxed) == 2u);
+    }
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+    // 2. --vram-headroom CLI-beats-env precedence (and empty/out-of-range env handling).
+    {
+        using namespace extensa::models::qwen4_moe;
+        // Explicit CLI overrides valid env (including when CLI equals the default 64 MiB).
+        EXTENSA_ASSERT(resolve_vram_headroom_mib(128u, /*cli_explicit=*/true, "256") == 128u);
+        EXTENSA_ASSERT(resolve_vram_headroom_mib(64u, /*cli_explicit=*/true, "256") == 64u);
+        EXTENSA_ASSERT(resolve_vram_headroom_mib(0u, /*cli_explicit=*/true, "256") == 0u);
+        // Non-explicit CLI accepts valid env in [16, 1024].
+        EXTENSA_ASSERT(resolve_vram_headroom_mib(64u, /*cli_explicit=*/false, "16") == 16u);
+        EXTENSA_ASSERT(resolve_vram_headroom_mib(64u, /*cli_explicit=*/false, "256") == 256u);
+        EXTENSA_ASSERT(resolve_vram_headroom_mib(64u, /*cli_explicit=*/false, "1024") == 1024u);
+        // Unset, empty, malformed, or out-of-range env keeps the default.
+        EXTENSA_ASSERT(resolve_vram_headroom_mib(64u, /*cli_explicit=*/false, nullptr) == 64u);
+        EXTENSA_ASSERT(resolve_vram_headroom_mib(64u, /*cli_explicit=*/false, "") == 64u);
+        EXTENSA_ASSERT(resolve_vram_headroom_mib(64u, /*cli_explicit=*/false, "0") == 64u);
+        EXTENSA_ASSERT(resolve_vram_headroom_mib(64u, /*cli_explicit=*/false, "15") == 64u);
+        EXTENSA_ASSERT(resolve_vram_headroom_mib(64u, /*cli_explicit=*/false, "1025") == 64u);
+        EXTENSA_ASSERT(resolve_vram_headroom_mib(64u, /*cli_explicit=*/false, "-32") == 64u);
+        EXTENSA_ASSERT(resolve_vram_headroom_mib(64u, /*cli_explicit=*/false, "abc") == 64u);
+        EXTENSA_ASSERT(resolve_vram_headroom_mib(64u, /*cli_explicit=*/false, "128mb") == 64u);
+    }
+
+    // 3. Cached QSA QMMA.SF toggle override hook works without touching CUDA.
+    {
+        using namespace extensa::models::qwen4_moe::kernels;
+        qsa_qmma_sf_set_override(0);
+        EXTENSA_ASSERT(!qsa_qmma_sf_enabled());
+        qsa_qmma_sf_set_override(1);
+        EXTENSA_ASSERT(qsa_qmma_sf_enabled());
+        qsa_qmma_sf_set_override(-1);
+    }
+#endif
+
+    std::printf("[PASS] wave0_p0_safety_cpu (cuda_context_epoch + hooks + fatal err reset, --vram-headroom CLI>env, qsa_qmma_sf cache/override)\n");
 }
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE

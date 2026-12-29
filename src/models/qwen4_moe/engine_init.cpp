@@ -587,6 +587,21 @@ void Qwen4Engine::release() {
     drafter_ = nullptr;
 }
 
+uint64_t resolve_vram_headroom_mib(uint64_t cli_headroom_mib,
+                                   bool cli_explicit,
+                                   const char* env_val) {
+    if (cli_explicit) return cli_headroom_mib;
+    if (env_val != nullptr && env_val[0] != '\0') {
+        char* end = nullptr;
+        errno = 0;
+        const long long v = std::strtoll(env_val, &end, 10);
+        if (errno == 0 && end != env_val && *end == '\0' && v >= 16ll && v <= 1024ll) {
+            return static_cast<uint64_t>(v);
+        }
+    }
+    return cli_headroom_mib;
+}
+
 bool Qwen4Engine::init(Qwen4Weights* weights,
                        uint32_t max_ctx,
                        std::string& err,
@@ -594,7 +609,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
                        uint64_t vram_headroom_mib,
                        uint32_t ple_cache_mb,
                        bool q4_kv,
-                       bool direct_ple_explicit) {
+                       bool direct_ple_explicit,
+                       bool vram_headroom_explicit) {
     using S = Qwen4A3BShape;
     release();
     w_ = weights;
@@ -852,11 +868,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
 
     // 2. Stage 4 R1: Allocate Unified VRAM Expert Cache AFTER runtime_vram_ and blas_ are allocated!
     if (w_->expert_cache_vram.base() == nullptr && w_->pinned_experts.host_base() != nullptr) {
-        uint64_t hm_mib = vram_headroom_mib;
-        if (const char* env_hm = std::getenv("EXTENSA_VRAM_HEADROOM_MIB")) {
-            const int v = std::atoi(env_hm);
-            if (v >= 16 && v <= 1024) hm_mib = static_cast<uint64_t>(v);
-        }
+        const uint64_t hm_mib = resolve_vram_headroom_mib(
+            vram_headroom_mib, vram_headroom_explicit, std::getenv("EXTENSA_VRAM_HEADROOM_MIB"));
         if (!w_->allocate_expert_cache(max_ctx_, hm_mib << 20, err, q4_kv_)) return false;
     }
 
@@ -1695,8 +1708,20 @@ bool NvmeLinuxBatchReader::read_batch(int fd, const NvmeReadSlice* slices, uint3
             submitted += static_cast<uint32_t>(rc);
         }
         if (submit_failed) {
-            // Tear down the ring so any unsubmitted or in-flight SQEs are cancelled cleanly,
-            // then complete this batch and remaining slices via pread().
+            // Cancel and drain any already-submitted SQEs before tearing down the ring
+            // or falling back to pread() into the same destination buffers.
+            if (submitted > 0u) {
+                uint8_t inflight[kNvmeSpillUringQd]{};
+                for (uint32_t i = 0u; i < cnt; ++i) inflight[i] = done[i] ? 0u : 1u;
+                const bool drained_ok = uring_cancel_and_drain(ring_, inflight, cnt, submitted,
+                                                               static_cast<uint64_t>(kNvmeSpillUringQd));
+                if (!drained_ok) {
+                    close();
+                    ring_failed_ = true;
+                    err = "NVMe KV spill io_uring cancel_and_drain failed after submit error";
+                    return false;
+                }
+            }
             close();
             ring_failed_ = true;
             ++pread_fallbacks_;
@@ -1788,7 +1813,13 @@ bool NvmeLinuxBatchReader::read_batch(int fd, const NvmeReadSlice* slices, uint3
         // by a subsequent timeout fallback on another slice.
         if (hard_err) {
             if (reaped < submitted || timed_out) {
-                // Cancel any remaining in-flight SQEs before returning so buffers are never written after return.
+                // Cancel and drain all remaining in-flight SQEs before tearing down the ring
+                // so kernel io-wq can never write into caller staging buffers after return.
+                uint8_t inflight[kNvmeSpillUringQd]{};
+                for (uint32_t i = 0u; i < cnt; ++i) inflight[i] = done[i] ? 0u : 1u;
+                const uint32_t rem = (reaped < submitted) ? (submitted - reaped) : 0u;
+                (void) uring_cancel_and_drain(ring_, inflight, cnt, rem,
+                                              static_cast<uint64_t>(kNvmeSpillUringQd));
                 close();
                 ring_failed_ = true;
             }
@@ -1797,8 +1828,17 @@ bool NvmeLinuxBatchReader::read_batch(int fd, const NvmeReadSlice* slices, uint3
         }
 
         if (timed_out) {
+            uint8_t inflight[kNvmeSpillUringQd]{};
+            for (uint32_t i = 0u; i < cnt; ++i) inflight[i] = done[i] ? 0u : 1u;
+            const uint32_t rem = (reaped < submitted) ? (submitted - reaped) : 0u;
+            const bool drained_ok = uring_cancel_and_drain(ring_, inflight, cnt, rem,
+                                                           static_cast<uint64_t>(kNvmeSpillUringQd));
             close();
             ring_failed_ = true;
+            if (!drained_ok) {
+                err = "NVMe KV spill io_uring cancel_and_drain failed after timeout";
+                return false;
+            }
             ++pread_fallbacks_;
             for (uint32_t i = 0u; i < cnt; ++i) {
                 const auto& s = slices[base + i];

@@ -115,12 +115,12 @@ static void test_w1_qmma_sf(cudaStream_t stream) {
     K::QsaKvView kv{};
     kv.q4_kv = true;
 
-    set_env_val("EXTENSA_QSA_QMMA_SF", "0");
+    K::qsa_qmma_sf_set_override(0);
     EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(d_q_fp8, d_q_sc, d_k, d_ksc, d_v, d_vsc,
                                                              d_qfull, d_out_plain, kBasePos, kBatch,
                                                              kHq, kHkv, kD, stream, err, d_sel, kBudget, kv, true),
                        err.c_str());
-    set_env_val("EXTENSA_QSA_QMMA_SF", "1");
+    K::qsa_qmma_sf_set_override(1);
     EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(d_q_fp8, d_q_sc, d_k, d_ksc, d_v, d_vsc,
                                                              d_qfull, d_out_sf, kBasePos, kBatch,
                                                              kHq, kHkv, kD, stream, err, d_sel, kBudget, kv, true),
@@ -139,21 +139,21 @@ static void test_w1_qmma_sf(cudaStream_t stream) {
     const ErrStats st = compare_f32(fp, fs);
     EXTENSA_ASSERT_MSG(st.max_abs <= 1e-6, "QMMA.SF vs plain QMMA must be bit-exact!");
 
-    set_env_val("EXTENSA_QSA_QMMA_SF", "0");
+    K::qsa_qmma_sf_set_override(0);
     const float ms_plain = time_cuda_ms(stream, 4, 20, [&]() {
         EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(d_q_fp8, d_q_sc, d_k, d_ksc, d_v, d_vsc,
                                                                  d_qfull, d_out_plain, kBasePos, kBatch,
                                                                  kHq, kHkv, kD, stream, err, d_sel, kBudget, kv, true),
                            err.c_str());
     });
-    set_env_val("EXTENSA_QSA_QMMA_SF", "1");
+    K::qsa_qmma_sf_set_override(1);
     const float ms_sf = time_cuda_ms(stream, 4, 20, [&]() {
         EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(d_q_fp8, d_q_sc, d_k, d_ksc, d_v, d_vsc,
                                                                  d_qfull, d_out_sf, kBasePos, kBatch,
                                                                  kHq, kHkv, kD, stream, err, d_sel, kBudget, kv, true),
                            err.c_str());
     });
-    set_env_val("EXTENSA_QSA_QMMA_SF", nullptr);
+    K::qsa_qmma_sf_set_override(-1);
 
     std::printf("[PASS] w1_qmma_sf_prefill_4q_bn64 (max_abs=%.2e rel_l2=%.2e | plain=%.3f ms -> QMMA.SF=%.3f ms [%.2fx])\n",
                 st.max_abs, st.rel_l2, ms_plain, ms_sf, ms_plain / std::max(1e-4f, ms_sf));
@@ -202,11 +202,11 @@ static void test_w1_qmma_sf(cudaStream_t stream) {
         kv_idx.idx_fp8 = true;
         kv_idx.q4_kv = true;
 
-        set_env_val("EXTENSA_QSA_QMMA_SF", "0");
+        K::qsa_qmma_sf_set_override(0);
         EXTENSA_ASSERT_MSG(K::qsa_indexer_score_fp8_prefill(d_qk, kIdxStride, d_ln, d_sc_p, kScStride,
                                                             kBasePos, kBatch, kBudget, 4u, kIdxDim, 64u,
                                                             1e-6f, 1e7, stream, err, kv_idx), err.c_str());
-        set_env_val("EXTENSA_QSA_QMMA_SF", "1");
+        K::qsa_qmma_sf_set_override(1);
         EXTENSA_ASSERT_MSG(K::qsa_indexer_score_fp8_prefill(d_qk, kIdxStride, d_ln, d_sc_s, kScStride,
                                                             kBasePos, kBatch, kBudget, 4u, kIdxDim, 64u,
                                                             1e-6f, 1e7, stream, err, kv_idx), err.c_str());
@@ -218,19 +218,19 @@ static void test_w1_qmma_sf(cudaStream_t stream) {
         const ErrStats sti = compare_f32(hsp, hss);
         EXTENSA_ASSERT_MSG(sti.max_abs <= 1e-6, "QMMA.SF prefill indexer parity failed!");
 
-        set_env_val("EXTENSA_QSA_QMMA_SF", "0");
+        K::qsa_qmma_sf_set_override(0);
         const float ms_idx_p = time_cuda_ms(stream, 4, 30, [&]() {
             EXTENSA_ASSERT_MSG(K::qsa_indexer_score_fp8_prefill(d_qk, kIdxStride, d_ln, d_sc_p, kScStride,
                                                                 kBasePos, kBatch, kBudget, 4u, kIdxDim, 64u,
                                                                 1e-6f, 1e7, stream, err, kv_idx), err.c_str());
         });
-        set_env_val("EXTENSA_QSA_QMMA_SF", "1");
+        K::qsa_qmma_sf_set_override(1);
         const float ms_idx_s = time_cuda_ms(stream, 4, 30, [&]() {
             EXTENSA_ASSERT_MSG(K::qsa_indexer_score_fp8_prefill(d_qk, kIdxStride, d_ln, d_sc_s, kScStride,
                                                                 kBasePos, kBatch, kBudget, 4u, kIdxDim, 64u,
                                                                 1e-6f, 1e7, stream, err, kv_idx), err.c_str());
         });
-        set_env_val("EXTENSA_QSA_QMMA_SF", nullptr);
+        K::qsa_qmma_sf_set_override(-1);
         std::printf("[PASS] w1_qmma_sf_prefill_indexer (max_abs=%.2e rel_l2=%.2e | plain=%.3f ms -> QMMA.SF=%.3f ms [%.2fx])\n",
                     sti.max_abs, sti.rel_l2, ms_idx_p, ms_idx_s, ms_idx_p / std::max(1e-4f, ms_idx_s));
 
@@ -251,8 +251,9 @@ static void test_w1_qmma_sf(cudaStream_t stream) {
         EXTENSA_ASSERT(cudaMalloc(&d_out_tail, out_elems * sizeof(uint16_t)) == cudaSuccess);
         struct TailCase { uint32_t t0; uint32_t n; };
         const TailCase tails[] = {{8u, 3u}, {64u, 17u}, {493u, 17u}};  // aligned + unaligned tail windows
-        for (const char* sf : {"0", "1"}) {
-            set_env_val("EXTENSA_QSA_QMMA_SF", sf);
+        for (const int sf_mode : {0, 1}) {
+            const char* sf = sf_mode ? "1" : "0";
+            K::qsa_qmma_sf_set_override(sf_mode);
             EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(d_q_fp8, d_q_sc, d_k, d_ksc, d_v, d_vsc,
                                                                      d_qfull, d_out_plain, kBasePos, kBatch,
                                                                      kHq, kHkv, kD, stream, err, d_sel, kBudget,
@@ -299,7 +300,7 @@ static void test_w1_qmma_sf(cudaStream_t stream) {
                 EXTENSA_ASSERT_MSG(sentinel_ok, "4q_bn64 odd-batch tail wrote past the batch");
             }
         }
-        set_env_val("EXTENSA_QSA_QMMA_SF", nullptr);
+        K::qsa_qmma_sf_set_override(-1);
         std::printf("[PASS] qsa_bn64_odd_tail_parity (batch=3 and batch=17 vs full-batch rows, plain + QMMA.SF)\n");
         (void) cudaFree(d_out_tail);
     }

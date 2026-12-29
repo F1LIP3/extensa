@@ -12,6 +12,20 @@ struct io_uring;
 
 namespace extensa {
 
+#ifndef _WIN32
+// Closing an io_uring alone is not a buffer lifetime fence: kernel io-wq workers may
+// still be writing into caller/bounce buffers after io_uring_queue_exit().
+// Cancel every in-flight SQE marked non-zero in inflight_flags[0..num_slots-1]
+// (each submitted with user_data == slot index), then drain both the inflight_count
+// original read CQEs and all cancel CQEs. cancel_tag must lie outside [0, num_slots)
+// and must not equal UINT64_MAX. Returns true iff every in-flight CQE was drained.
+bool uring_cancel_and_drain(io_uring* ring,
+                            const uint8_t* inflight_flags,
+                            size_t num_slots,
+                            size_t inflight_count,
+                            uint64_t cancel_tag);
+#endif
+
 struct IoReadReq {
     uint32_t file_index{0};
     uint64_t file_offset{0};

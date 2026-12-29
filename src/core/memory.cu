@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1751,16 +1752,61 @@ bool cuda_set_device(int device, std::string& err) {
     return check_cuda(cudaSetDevice(device), "cudaSetDevice", err);
 }
 
+namespace {
+std::atomic<uint64_t> g_cuda_context_epoch{1};
+std::mutex g_reset_hooks_mu;
+std::vector<CudaContextResetHook> g_reset_hooks;
+std::atomic<int> g_pdl_override{-1};  // <0: env/default, 0: off, >0: on (if cc >= 9.0)
+std::atomic<int> g_pdl_hw_cached{-1}; // -1: unknown, 0: unsupported, 1: supported
+
+void notify_cuda_context_reset() {
+    g_cuda_context_epoch.fetch_add(1ull, std::memory_order_acq_rel);
+    g_fatal_cuda_err.store(0, std::memory_order_release);
+    g_pdl_hw_cached.store(-1, std::memory_order_release);
+    std::vector<CudaContextResetHook> hooks;
+    {
+        std::lock_guard<std::mutex> lk(g_reset_hooks_mu);
+        hooks = g_reset_hooks;
+    }
+    for (CudaContextResetHook fn : hooks) {
+        if (fn != nullptr) fn();
+    }
+}
+}  // namespace
+
+uint64_t cuda_context_epoch() {
+    return g_cuda_context_epoch.load(std::memory_order_acquire);
+}
+
+void register_cuda_context_reset_hook(CudaContextResetHook hook) {
+    if (hook == nullptr) return;
+    std::lock_guard<std::mutex> lk(g_reset_hooks_mu);
+    if (std::find(g_reset_hooks.begin(), g_reset_hooks.end(), hook) == g_reset_hooks.end()) {
+        g_reset_hooks.push_back(hook);
+    }
+}
+
+void cuda_simulate_context_reset_for_test() {
+    notify_cuda_context_reset();
+}
+
+void cuda_set_fatal_error_for_test(int cuda_err_code) {
+    g_fatal_cuda_err.store(cuda_err_code, std::memory_order_release);
+}
+
 bool cuda_device_reset() {
     const auto sync = cudaDeviceSynchronize();
     const auto reset = cudaDeviceReset();
+    if (reset == cudaSuccess) {
+        // Primary context was destroyed: bump epoch, clear sticky per-context error, notify hooks.
+        notify_cuda_context_reset();
+    } else if (is_fatal_cuda_error(reset)) {
+        g_fatal_cuda_err.store(static_cast<int>(reset), std::memory_order_release);
+    } else if (is_fatal_cuda_error(sync)) {
+        g_fatal_cuda_err.store(static_cast<int>(sync), std::memory_order_release);
+    }
     return sync == cudaSuccess && reset == cudaSuccess;
 }
-
-namespace {
-std::atomic<int> g_pdl_override{-1};  // <0: env/default, 0: off, >0: on (if cc >= 9.0)
-std::atomic<int> g_pdl_hw_cached{-1}; // -1: unknown, 0: unsupported, 1: supported
-}  // namespace
 
 bool pdl_supported() {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12000

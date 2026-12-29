@@ -7,6 +7,7 @@
 #pragma once
 
 #include "ops_common.cuh"
+#include "extensa/core/memory.hpp"
 
 #include <atomic>
 #include <cstdlib>
@@ -460,10 +461,7 @@ inline bool use_qsa_prefill_v2() {
 }
 
 inline bool use_qsa_qmma_sf() {
-    if (const char* env = std::getenv("EXTENSA_QSA_QMMA_SF"); env && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return qsa_device_sm() >= 120;
+    return qsa_qmma_sf_enabled();
 }
 
 inline bool is_sm61_qsa() {

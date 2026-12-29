@@ -668,6 +668,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
                        bool raw_prompt,
                        bool profile,
                        uint64_t vram_headroom_mib,
+                       bool vram_headroom_explicit,
                        uint32_t ple_cache_mb,
                        bool json_object_mode,
                        const std::string& json_schema_file,
@@ -774,7 +775,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
     // direct_ple is still true here only for --direct-ple, dump-logits, or hosts outside the high-RAM auto policy,
     // so it doubles as the "keep the 64 MiB PLE row cache default" signal for Qwen4Engine::init.
     if (!eng.init(&w, ctx_tokens, err, drafter.get(), vram_headroom_mib, ple_cache_mb, q4_kv,
-                  /*direct_ple_explicit=*/direct_ple)) {
+                  /*direct_ple_explicit=*/direct_ple, /*vram_headroom_explicit=*/vram_headroom_explicit)) {
         std::fprintf(stderr, "engine init error: %s\n", err.c_str());
         return 1;
     }
@@ -1188,6 +1189,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                     bool kv_mode_explicit,
                     bool direct_ple,
                     uint64_t vram_headroom_mib,
+                    bool vram_headroom_explicit,
                     uint32_t ple_cache_mb,
                     const extensa::ExpertStoreOptions& expert_store,
                     extensa::DiskPrefixCacheOptions prefix_cache_opts,
@@ -1311,7 +1313,8 @@ int cmd_serve_qwen4(const std::string& model_dir,
         }
         auto eng = std::make_unique<Qwen4Engine>();
         if (!eng->init(w.get(), ctx_tokens, werr, drafter.get(),
-                       vram_headroom_mib, ple_cache_mb, eff_q4_kv, /*direct_ple_explicit=*/direct_ple)) {
+                       vram_headroom_mib, ple_cache_mb, eff_q4_kv, /*direct_ple_explicit=*/direct_ple,
+                       /*vram_headroom_explicit=*/vram_headroom_explicit)) {
             eng.reset();  // Engine references weights and drafter, even on partial init.
             w.reset();
             drafter.reset();
@@ -1769,6 +1772,7 @@ int main(int argc, char** argv) {
     bool json_object_mode = false;
     std::string json_schema_file;
     uint64_t vram_headroom_mib = 64;
+    bool vram_headroom_explicit = false;
     uint32_t ple_cache_mb = 0;
     std::string expert_store_mode;
     std::string expert_store_path;
@@ -1930,6 +1934,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "invalid --vram-headroom (expected unsigned integer MiB)\n");
                 return 2;
             }
+            vram_headroom_explicit = true;
         } else if (a == "--ple-cache-mb" && i + 1 < argc) {
             uint32_t v = 0;
             if (!parse_u32_cli(argv[++i], v, 1u, UINT32_MAX)) {
@@ -2240,7 +2245,7 @@ int main(int argc, char** argv) {
                                       expert_profile, deterministic_promotions, prompt,
                                       pretokenized_ids, image_paths, effort, ctx_tokens, q4_kv, kv_mode_explicit,
                                       max_tokens, temperature, top_p, top_k, rep_penalty, seed, direct_ple, raw_prompt,
-                                      profile, vram_headroom_mib, ple_cache_mb, json_object_mode, json_schema_file,
+                                      profile, vram_headroom_mib, vram_headroom_explicit, ple_cache_mb, json_object_mode, json_schema_file,
                                       expert_store, prefix_cache_opts);
         }
         if (cmd == "dump-logits") {
@@ -2257,7 +2262,7 @@ int main(int argc, char** argv) {
                                    spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
                                    expert_profile, host, port,
                                    eff_name, api_key_file, cors_origin, idle_sleep_sec, lazy_start, sse_keepalive_ms, serve_temp, top_p, top_k, effort,
-                                   ctx_tokens, q4_kv, kv_mode_explicit, direct_ple, vram_headroom_mib, ple_cache_mb,
+                                   ctx_tokens, q4_kv, kv_mode_explicit, direct_ple, vram_headroom_mib, vram_headroom_explicit, ple_cache_mb,
                                    expert_store, prefix_cache_opts, prefix_cache_explicit);
         }
 #else
