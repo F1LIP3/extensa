@@ -37,8 +37,8 @@ bool Qwen4Engine::open_nvme_spill_file(std::string& err) {
     if (nvme_spill_fd_ >= 0) return true;
 #endif
     std::string dir;
-    if (!cfg_.kv_spill_dir.empty()) {
-        dir = cfg_.kv_spill_dir;
+    if (!shared_.cfg.kv_spill_dir.empty()) {
+        dir = shared_.cfg.kv_spill_dir;
     } else if (disk_cache_.enabled() && !disk_cache_.cache_dir().empty()) {
         dir = disk_cache_.cache_dir();
     } else {
@@ -688,35 +688,35 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
                                       std::string& err) {
     using S = Qwen4A3BShape;
     using KV = kernels::QsaKvView;
-    if (nvme_spilled_pages_ == 0u) return true;
+    if (seq_.nvme_spilled_pages == 0u) return true;
     EXTENSA_ASSERT(qsa_layer < S::kNumQsaLayers);
 
     uint64_t needed_mask[16]{};
     if (d_cells != nullptr && count > 0u) {
         if (h_nvme_cells_buf_.size() < count) h_nvme_cells_buf_.resize(count);
         if (!cuda_copy_d2h_async(h_nvme_cells_buf_.data(), d_cells,
-                                 static_cast<uint64_t>(count) * sizeof(int32_t), stream_, err)) {
+                                 static_cast<uint64_t>(count) * sizeof(int32_t), dev_.stream, err)) {
             return false;
         }
-        if (!cuda_stream_sync(stream_, err)) return false;
+        if (!cuda_stream_sync(dev_.stream, err)) return false;
         for (uint32_t i = 0u; i < count; ++i) {
             const int32_t cell = h_nvme_cells_buf_[i];
             if (cell < 0) continue;
             const uint32_t tok = static_cast<uint32_t>(cell);
             if (tok > max_token_pos) continue;
             const uint32_t pid = tok >> KV::kPageShift;
-            if (pid < allocated_kv_pages_) {
+            if (pid < seq_.allocated_kv_pages) {
                 needed_mask[pid >> 6] |= (1ull << (pid & 63u));
             }
         }
         // Always include the causal tail page in case sparse attention attends directly to trailing tokens.
         const uint32_t tail_pid = max_token_pos >> KV::kPageShift;
-        if (tail_pid < allocated_kv_pages_) {
+        if (tail_pid < seq_.allocated_kv_pages) {
             needed_mask[tail_pid >> 6] |= (1ull << (tail_pid & 63u));
         }
     } else {
-        if (!cuda_stream_sync(stream_, err)) return false;
-        const uint32_t max_pid = std::min<uint32_t>(allocated_kv_pages_, (max_token_pos >> KV::kPageShift) + 1u);
+        if (!cuda_stream_sync(dev_.stream, err)) return false;
+        const uint32_t max_pid = std::min<uint32_t>(seq_.allocated_kv_pages, (max_token_pos >> KV::kPageShift) + 1u);
         for (uint32_t pid = 0u; pid < max_pid; ++pid) {
             needed_mask[pid >> 6] |= (1ull << (pid & 63u));
         }
@@ -729,7 +729,7 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
         while (m != 0ull) {
             const uint32_t bit = static_cast<uint32_t>(std::countr_zero(m));
             const uint32_t pid = (w << 6) + bit;
-            if (pid < allocated_kv_pages_) {
+            if (pid < seq_.allocated_kv_pages) {
                 needed_pages[n_needed++] = pid;
             }
             m &= (m - 1ull);
@@ -741,7 +741,7 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
     const uint64_t page_bytes = kv_page_bytes();
     const uint64_t layer_stride = kv_layer_stride();
     constexpr uint32_t kPadLayers = S::kNumQsaLayers - 1u;
-    const size_t map_size = static_cast<size_t>(max_kv_pages_) * S::kNumQsaLayers;
+    const size_t map_size = static_cast<size_t>(seq_.max_kv_pages) * S::kNumQsaLayers;
     if (nvme_page_layer_to_slot_.size() != map_size) {
         nvme_page_layer_to_slot_.assign(map_size, -1);
     }
@@ -757,7 +757,7 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
             auto& sl = nvme_stage_slots_[static_cast<size_t>(s_idx)];
             sl.pinned_gen = nvme_stage_gen_;
             sl.last_used = ++nvme_lru_tick_;
-            h_kv_page_ptrs_[pid] =
+            seq_.h_kv_page_ptrs[pid] =
                 sl.chunk_dev_base + static_cast<size_t>(kPadLayers + sl.local_idx - qsa_layer) * layer_stride;
         } else {
             miss_pages[n_miss++] = pid;
@@ -775,13 +775,13 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
     // Only queries host MemAvailable when current pool is below the bounded cross-layer working set,
     // so steady-state tokens pay zero /proc/meminfo overhead; extra growth is soft/best-effort.
     const uint64_t desired_cross_layer =
-        static_cast<uint64_t>(std::min<uint32_t>(n_needed, nvme_spilled_pages_)) * S::kNumQsaLayers;
+        static_cast<uint64_t>(std::min<uint32_t>(n_needed, seq_.nvme_spilled_pages)) * S::kNumQsaLayers;
     const uint32_t proactive_ceiling = static_cast<uint32_t>(
         std::min<uint64_t>(desired_cross_layer, kMaxProactiveNvmeStageSlots));
     if (nvme_stage_slots_.size() < proactive_ceiling) {
         const uint64_t mem_avail = query_host_mem_available();
         const uint32_t target_slots = compute_nvme_stage_target_slots(
-            n_needed, nvme_spilled_pages_, static_cast<uint32_t>(nvme_stage_slots_.size()),
+            n_needed, seq_.nvme_spilled_pages, static_cast<uint32_t>(nvme_stage_slots_.size()),
             layer_stride, mem_avail, S::kNumQsaLayers, kNvmeStageChunkSlots,
             kMaxProactiveNvmeStageSlots, kNvmeKvSpillMinFreeRamBytes);
         while (nvme_stage_slots_.size() < target_slots) {
@@ -800,8 +800,8 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
         NvmePendingStageRead pending[kMaxKvPages];
         const uint32_t n_read_miss = nvme_stage_phase_a_reserve(
             miss_pages, n_miss, qsa_layer, S::kNumQsaLayers, page_bytes, layer_stride,
-            nvme_stage_gen_, allocated_kv_pages_, kv_pages_.data(), +get_slot_fn,
-            nvme_stage_slots_, nvme_page_layer_to_slot_, h_kv_page_ptrs_, pending);
+            nvme_stage_gen_, seq_.allocated_kv_pages, seq_.kv_pages.data(), +get_slot_fn,
+            nvme_stage_slots_, nvme_page_layer_to_slot_, seq_.h_kv_page_ptrs, pending);
 
         // Phase B: read all missed layer slices directly into pinned-mapped staging buffers.
 #if defined(_WIN32)
@@ -902,11 +902,11 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
         // Phase C: publish verified staging slots only after every read in the staging call succeeded.
         nvme_stage_phase_c_commit(pending, n_read_miss, qsa_layer, S::kNumQsaLayers, layer_stride,
                                   nvme_stage_gen_, nvme_lru_tick_, stats_.nvme_kv_page_reads,
-                                  nvme_stage_slots_, nvme_page_layer_to_slot_, h_kv_page_ptrs_);
+                                  nvme_stage_slots_, nvme_page_layer_to_slot_, seq_.h_kv_page_ptrs);
     }
 
-    const bool ok = cuda_copy_h2d_async(d_kv_page_ptrs_, h_kv_page_ptrs_,
-                                        static_cast<uint64_t>(allocated_kv_pages_) * sizeof(uint8_t*), stream_, err);
+    const bool ok = cuda_copy_h2d_async(seq_.d_kv_page_ptrs, seq_.h_kv_page_ptrs,
+                                        static_cast<uint64_t>(seq_.allocated_kv_pages) * sizeof(uint8_t*), dev_.stream, err);
     stats_.nvme_kv_stage_ms +=
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_stage0).count();
     return ok;
@@ -914,15 +914,15 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
 
 bool Qwen4Engine::read_live_kv_page(uint32_t page_idx, uint8_t* dst, std::string& err) {
     using S = Qwen4A3BShape;
-    EXTENSA_ASSERT(page_idx < allocated_kv_pages_);
+    EXTENSA_ASSERT(page_idx < seq_.allocated_kv_pages);
     const uint64_t page_bytes = kv_page_bytes();
     const uint64_t layer_stride = kv_layer_stride();
     const uint64_t idx_pool_off = kv_idx_pool_off();
     const uint64_t idx_layer_stride = kv_idx_layer_stride();
-    const auto& pm = kv_pages_[page_idx];
+    const auto& pm = seq_.kv_pages[page_idx];
     if (pm.in_vram) {
-        if (!cuda_copy_d2h_async(dst, pm.dev_ptr, page_bytes, stream_, err)) return false;
-        return cuda_stream_sync(stream_, err);
+        if (!cuda_copy_d2h_async(dst, pm.dev_ptr, page_bytes, dev_.stream, err)) return false;
+        return cuda_stream_sync(dev_.stream, err);
     }
     if (pm.host_ptr != nullptr) {
         std::memcpy(dst, pm.host_ptr, static_cast<size_t>(page_bytes));
@@ -938,9 +938,9 @@ bool Qwen4Engine::read_live_kv_page(uint32_t page_idx, uint8_t* dst, std::string
         for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
             const uint8_t* src_idx = pm.idx_vram_ptr + static_cast<size_t>(ql) * idx_layer_stride;
             uint8_t* dst_idx = dst + static_cast<size_t>(ql) * layer_stride + idx_pool_off;
-            if (!cuda_copy_d2h_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) return false;
+            if (!cuda_copy_d2h_async(dst_idx, src_idx, idx_layer_stride, dev_.stream, err)) return false;
         }
-        return cuda_stream_sync(stream_, err);
+        return cuda_stream_sync(dev_.stream, err);
     }
     if (pm.idx_host_ptr != nullptr) {
         const auto* idx_src = static_cast<const uint8_t*>(pm.idx_host_ptr);
@@ -955,15 +955,15 @@ bool Qwen4Engine::read_live_kv_page(uint32_t page_idx, uint8_t* dst, std::string
 
 bool Qwen4Engine::write_live_kv_page(uint32_t page_idx, const uint8_t* src, std::string& err) {
     using S = Qwen4A3BShape;
-    EXTENSA_ASSERT(page_idx < allocated_kv_pages_);
+    EXTENSA_ASSERT(page_idx < seq_.allocated_kv_pages);
     const uint64_t page_bytes = kv_page_bytes();
     const uint64_t layer_stride = kv_layer_stride();
     const uint64_t idx_pool_off = kv_idx_pool_off();
     const uint64_t idx_layer_stride = kv_idx_layer_stride();
-    const auto& pm = kv_pages_[page_idx];
+    const auto& pm = seq_.kv_pages[page_idx];
     if (pm.in_vram) {
-        if (!cuda_copy_h2d_async(pm.dev_ptr, src, page_bytes, stream_, err)) return false;
-        return cuda_stream_sync(stream_, err);
+        if (!cuda_copy_h2d_async(pm.dev_ptr, src, page_bytes, dev_.stream, err)) return false;
+        return cuda_stream_sync(dev_.stream, err);
     }
     if (pm.host_ptr != nullptr) {
         std::memcpy(pm.host_ptr, src, static_cast<size_t>(page_bytes));
@@ -980,7 +980,7 @@ bool Qwen4Engine::write_live_kv_page(uint32_t page_idx, const uint8_t* src, std:
             return false;
         }
         // Invalidate any cached staging slots for this page
-        if (nvme_page_layer_to_slot_.size() == static_cast<size_t>(max_kv_pages_) * S::kNumQsaLayers) {
+        if (nvme_page_layer_to_slot_.size() == static_cast<size_t>(seq_.max_kv_pages) * S::kNumQsaLayers) {
             for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
                 const size_t key = static_cast<size_t>(page_idx) * S::kNumQsaLayers + ql;
                 const int32_t s = nvme_page_layer_to_slot_[key];
@@ -999,9 +999,9 @@ bool Qwen4Engine::write_live_kv_page(uint32_t page_idx, const uint8_t* src, std:
         for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
             const uint8_t* src_idx = src + static_cast<size_t>(ql) * layer_stride + idx_pool_off;
             uint8_t* dst_idx = pm.idx_vram_ptr + static_cast<size_t>(ql) * idx_layer_stride;
-            if (!cuda_copy_h2d_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) return false;
+            if (!cuda_copy_h2d_async(dst_idx, src_idx, idx_layer_stride, dev_.stream, err)) return false;
         }
-        return cuda_stream_sync(stream_, err);
+        return cuda_stream_sync(dev_.stream, err);
     }
     if (pm.idx_host_ptr != nullptr) {
         auto* idx_dst = static_cast<uint8_t*>(pm.idx_host_ptr);

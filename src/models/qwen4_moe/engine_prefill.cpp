@@ -19,11 +19,11 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                       const int32_t* d_mrope_pos3d_all,
                                       bool defer_restore) {
     assert_gpu_owner_thread();
-    MutationGuard mut_guard(engine_state_);
+    MutationGuard mut_guard(seq_.engine_state);
     if (forward_prefill_gpu_impl(token_ids, batch, compute_last_logits, err, cancel, out_cancelled, vision_embs_bf16,
                                  vision_cursor, vision_emb_count, d_mrope_pos3d_all, defer_restore)) {
         mut_guard.commit();
-        EXTENSA_ASSERT(static_cast<size_t>(pos_) == history_tokens_.size());
+        EXTENSA_ASSERT(static_cast<size_t>(seq_.pos) == seq_.history_tokens.size());
         return true;
     }
     // Every failed or cancelled exit restores the deferred low-water tail so no resident expert slot is left
@@ -46,14 +46,14 @@ bool Qwen4Engine::PrefillChunk::run(const PrefillMegaBatchPlan& plan, Clock::tim
     }
     if (!bind_workspace(plan)) return false;
     init_prompt_hits();
-    eps = engine.w_->config.rms_norm_eps;
-    base_pos = engine.pos_;
-    budget = static_cast<int32_t>(engine.w_->config.indexer_budget);
+    eps = engine.shared_.w->config.rms_norm_eps;
+    base_pos = engine.seq_.pos;
+    budget = static_cast<int32_t>(engine.shared_.w->config.indexer_budget);
 
     if (!upload_embeddings()) return false;
     configure_dense();
     init_moe();
-    qsa_subprofile = engine.cfg_.qsa_subprofile;
+    qsa_subprofile = engine.shared_.cfg.qsa_subprofile;
     pf_add(pf_setup_t0, pf_setup_ms);
     configure_moe_dispatch();
 
@@ -64,7 +64,7 @@ bool Qwen4Engine::PrefillChunk::run(const PrefillMegaBatchPlan& plan, Clock::tim
             err = "cancelled";
             return fail();
         }
-        const auto& lw = engine.w_->layers[l];
+        const auto& lw = engine.shared_.w->layers[l];
         const bool has_next_layer = l + 1u < S::kNumLayers;
         if (!prefetch_layer_experts(l, has_next_layer)) return false;
         if (l == S::kPleLayerIndex && !run_ple()) return false;
@@ -87,10 +87,10 @@ bool Qwen4Engine::PrefillChunk::run(const PrefillMegaBatchPlan& plan, Clock::tim
 
     if (!finish()) return false;
     print_profile();
-    engine.pos_ += static_cast<int32_t>(batch);
-    const size_t old_hist = engine.history_tokens_.size();
-    engine.history_tokens_.insert(engine.history_tokens_.end(), token_ids, token_ids + batch);
-    engine.ngram_index_range(old_hist, engine.history_tokens_.size());
+    engine.seq_.pos += static_cast<int32_t>(batch);
+    const size_t old_hist = engine.seq_.history_tokens.size();
+    engine.seq_.history_tokens.insert(engine.seq_.history_tokens.end(), token_ids, token_ids + batch);
+    engine.ngram_index_range(old_hist, engine.seq_.history_tokens.size());
     return true;
 }
 

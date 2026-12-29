@@ -339,9 +339,9 @@ void DFlash2Drafter::release() {
     h_tree_cfg_ = nullptr;
     h_out_tree_ = nullptr;
     h_commit_meta_ = nullptr;
-    pending_commit_ = {};
-    unified_reseed_armed_ = false;
-    unified_embed_mapped_dev_ = nullptr;
+    seq_.pending_commit = {};
+    seq_.unified_reseed_armed = false;
+    seq_.unified_embed_mapped_dev = nullptr;
     d_cand_lse_ = nullptr;
     d_stoch_params_ = nullptr;
     d_draft_dists_ = nullptr;
@@ -366,20 +366,20 @@ void DFlash2Drafter::release() {
     d_out_probs_ = nullptr;
     d_out_conf_ = nullptr;
     d_out_conf_exp_ = nullptr;
-    supp_bitset_.clear();
-    supp_count_ = 0;
-    supp_ring_cursor_ = kSpecialCount;
-    supp_dirty_ = true;
+    seq_.supp_bitset.clear();
+    seq_.supp_count = 0;
+    seq_.supp_ring_cursor = kSpecialCount;
+    seq_.supp_dirty = true;
     runtime_vram_.release();
     weights_vram_.release();
     host_pred_cb_.clear();
     host_succ_cb_.clear();
     layers_.clear();
-    d_ring_k_.clear();
-    d_ring_v_.clear();
-    d_ring_k_sc_.clear();
-    d_ring_v_sc_.clear();
-    kv_ring_int8_ = false;
+    seq_.d_ring_k.clear();
+    seq_.d_ring_v.clear();
+    seq_.d_ring_k_sc.clear();
+    seq_.d_ring_v_sc.clear();
+    seq_.kv_ring_int8 = false;
     nvfp4_all_active_ = false;
     loaded_ = false;
 }
@@ -441,16 +441,16 @@ void DFlash2Drafter::promote_selector_codebooks_to_vram(uint64_t cb_bytes) {
 
 void DFlash2Drafter::reset_supplement() {
     if (!loaded_ || !h_supp_ids_) return;
-    std::fill(supp_bitset_.begin(), supp_bitset_.end(), static_cast<uint8_t>(0));
-    supp_count_ = 0;
+    std::fill(seq_.supp_bitset.begin(), seq_.supp_bitset.end(), static_cast<uint8_t>(0));
+    seq_.supp_count = 0;
     const uint32_t sp_end = std::min<uint32_t>(cfg_.vocab_size, kSpecialBase + kSpecialCount);
-    for (uint32_t id = kSpecialBase; id < sp_end && supp_count_ < kMaxSuppTokens; ++id) {
+    for (uint32_t id = kSpecialBase; id < sp_end && seq_.supp_count < kMaxSuppTokens; ++id) {
         if (draft_vocab_limit_ > 0u && id < draft_vocab_limit_) continue;
-        h_supp_ids_[supp_count_++] = static_cast<int32_t>(id);
-        supp_bitset_[id >> 3] |= static_cast<uint8_t>(1u << (id & 7u));
+        h_supp_ids_[seq_.supp_count++] = static_cast<int32_t>(id);
+        seq_.supp_bitset[id >> 3] |= static_cast<uint8_t>(1u << (id & 7u));
     }
-    supp_ring_cursor_ = supp_count_;
-    supp_dirty_ = true;
+    seq_.supp_ring_cursor = seq_.supp_count;
+    seq_.supp_dirty = true;
 }
 
 void DFlash2Drafter::set_draft_vocab_limit(uint32_t limit) {
@@ -459,26 +459,26 @@ void DFlash2Drafter::set_draft_vocab_limit(uint32_t limit) {
     if (!loaded_ || !h_supp_ids_ || limit == 0u) return;
     // Remove any supplement token now covered by [0..limit) to guarantee zero duplicate scoring!
     uint32_t write_idx = 0;
-    for (uint32_t i = 0; i < supp_count_; ++i) {
+    for (uint32_t i = 0; i < seq_.supp_count; ++i) {
         const int32_t id = h_supp_ids_[i];
         if (id >= 0 && static_cast<uint32_t>(id) >= limit) {
             h_supp_ids_[write_idx++] = id;
         } else if (id >= 0 && static_cast<uint32_t>(id) < cfg_.vocab_size) {
-            supp_bitset_[static_cast<uint32_t>(id) >> 3] &= static_cast<uint8_t>(~(1u << (static_cast<uint32_t>(id) & 7u)));
+            seq_.supp_bitset[static_cast<uint32_t>(id) >> 3] &= static_cast<uint8_t>(~(1u << (static_cast<uint32_t>(id) & 7u)));
         }
     }
-    supp_count_ = write_idx;
-    if (supp_ring_cursor_ < kSpecialCount || supp_ring_cursor_ >= supp_count_) {
-        supp_ring_cursor_ = std::min<uint32_t>(kSpecialCount, supp_count_);
+    seq_.supp_count = write_idx;
+    if (seq_.supp_ring_cursor < kSpecialCount || seq_.supp_ring_cursor >= seq_.supp_count) {
+        seq_.supp_ring_cursor = std::min<uint32_t>(kSpecialCount, seq_.supp_count);
     }
-    supp_dirty_ = true;
+    seq_.supp_dirty = true;
 }
 
 void DFlash2Drafter::add_supplement_tokens(const int32_t* ids, uint32_t count) {
     if (!loaded_ || !h_supp_ids_ || !ids || count == 0u || draft_vocab_limit_ == 0u) return;
     const uint32_t min_id = draft_vocab_limit_;
     const uint32_t vocab = cfg_.vocab_size;
-    const uint32_t dyn_base = std::min<uint32_t>(kSpecialCount, supp_count_);
+    const uint32_t dyn_base = std::min<uint32_t>(kSpecialCount, seq_.supp_count);
     const uint32_t dyn_span = (kMaxSuppTokens > dyn_base) ? (kMaxSuppTokens - dyn_base) : 0u;
     for (uint32_t i = 0; i < count; ++i) {
         const int32_t tok = ids[i];
@@ -486,26 +486,26 @@ void DFlash2Drafter::add_supplement_tokens(const int32_t* ids, uint32_t count) {
         const uint32_t u = static_cast<uint32_t>(tok);
         if (u < min_id || u >= vocab) continue;
         const uint8_t bit = static_cast<uint8_t>(1u << (u & 7u));
-        if ((supp_bitset_[u >> 3] & bit) != 0u) continue;
+        if ((seq_.supp_bitset[u >> 3] & bit) != 0u) continue;
 
-        if (supp_count_ < kMaxSuppTokens) {
-            h_supp_ids_[supp_count_++] = tok;
-            supp_bitset_[u >> 3] |= bit;
-            supp_dirty_ = true;
+        if (seq_.supp_count < kMaxSuppTokens) {
+            h_supp_ids_[seq_.supp_count++] = tok;
+            seq_.supp_bitset[u >> 3] |= bit;
+            seq_.supp_dirty = true;
         } else if (dyn_span > 0u) {
-            if (supp_ring_cursor_ < dyn_base || supp_ring_cursor_ >= kMaxSuppTokens) {
-                supp_ring_cursor_ = dyn_base;
+            if (seq_.supp_ring_cursor < dyn_base || seq_.supp_ring_cursor >= kMaxSuppTokens) {
+                seq_.supp_ring_cursor = dyn_base;
             }
-            const int32_t old = h_supp_ids_[supp_ring_cursor_];
+            const int32_t old = h_supp_ids_[seq_.supp_ring_cursor];
             if (old >= 0 && static_cast<uint32_t>(old) < vocab) {
-                supp_bitset_[static_cast<uint32_t>(old) >> 3] &=
+                seq_.supp_bitset[static_cast<uint32_t>(old) >> 3] &=
                     static_cast<uint8_t>(~(1u << (static_cast<uint32_t>(old) & 7u)));
             }
-            h_supp_ids_[supp_ring_cursor_] = tok;
-            supp_bitset_[u >> 3] |= bit;
-            ++supp_ring_cursor_;
-            if (supp_ring_cursor_ >= kMaxSuppTokens) supp_ring_cursor_ = dyn_base;
-            supp_dirty_ = true;
+            h_supp_ids_[seq_.supp_ring_cursor] = tok;
+            seq_.supp_bitset[u >> 3] |= bit;
+            ++seq_.supp_ring_cursor;
+            if (seq_.supp_ring_cursor >= kMaxSuppTokens) seq_.supp_ring_cursor = dyn_base;
+            seq_.supp_dirty = true;
         }
     }
 }
@@ -513,8 +513,8 @@ void DFlash2Drafter::add_supplement_tokens(const int32_t* ids, uint32_t count) {
 bool DFlash2Drafter::in_supplement(int32_t tok) const {
     if (!loaded_ || tok < 0) return false;
     const uint32_t u = static_cast<uint32_t>(tok);
-    if (u >= cfg_.vocab_size || (u >> 3) >= supp_bitset_.size()) return false;
-    return (supp_bitset_[u >> 3] & static_cast<uint8_t>(1u << (u & 7u))) != 0u;
+    if (u >= cfg_.vocab_size || (u >> 3) >= seq_.supp_bitset.size()) return false;
+    return (seq_.supp_bitset[u >> 3] & static_cast<uint8_t>(1u << (u & 7u))) != 0u;
 }
 
 bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
@@ -770,33 +770,33 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
 
     // 3. Allocate runtime VRAM (sliding-window INT8 or BF16 KV ring + taps + block activations)
     //    INT8 KV ring is default when vram_reclaim_enabled() is active (~49% smaller ring, -5.16 MiB).
-    kv_ring_int8_ = df2_kv_int8_enabled();
+    seq_.kv_ring_int8 = df2_kv_int8_enabled();
     ring_cap_ = cfg_.sliding_window + 64u;
-    const uint64_t ring_plane = kv_ring_int8_
+    const uint64_t ring_plane = seq_.kv_ring_int8
         ? (static_cast<uint64_t>(ring_cap_) * KV * sizeof(int8_t))
         : (static_cast<uint64_t>(ring_cap_) * KV * sizeof(uint16_t));
-    const uint64_t scale_plane = kv_ring_int8_
+    const uint64_t scale_plane = seq_.kv_ring_int8
         ? (static_cast<uint64_t>(ring_cap_) * cfg_.num_key_value_heads * sizeof(uint16_t))
         : 0ull;
     const uint64_t ring_bytes = static_cast<uint64_t>(cfg_.num_hidden_layers) * 2u *
-                                (align_up(ring_plane, 256) + (kv_ring_int8_ ? align_up(scale_plane, 256) : 0ull));
+                                (align_up(ring_plane, 256) + (seq_.kv_ring_int8 ? align_up(scale_plane, 256) : 0ull));
     const uint64_t runtime_cap = ring_bytes + (3840ull << 10);
     if (!runtime_vram_.init(runtime_cap, err)) return false;
 
-    d_ring_base_ = runtime_vram_.base();
-    d_ring_k_.resize(cfg_.num_hidden_layers);
-    d_ring_v_.resize(cfg_.num_hidden_layers);
-    d_ring_k_sc_.assign(cfg_.num_hidden_layers, nullptr);
-    d_ring_v_sc_.assign(cfg_.num_hidden_layers, nullptr);
+    seq_.d_ring_base = runtime_vram_.base();
+    seq_.d_ring_k.resize(cfg_.num_hidden_layers);
+    seq_.d_ring_v.resize(cfg_.num_hidden_layers);
+    seq_.d_ring_k_sc.assign(cfg_.num_hidden_layers, nullptr);
+    seq_.d_ring_v_sc.assign(cfg_.num_hidden_layers, nullptr);
     for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
-        d_ring_k_[l] = static_cast<uint16_t*>(runtime_vram_.alloc(ring_plane, 256));
-        d_ring_v_[l] = static_cast<uint16_t*>(runtime_vram_.alloc(ring_plane, 256));
-        if (kv_ring_int8_) {
-            d_ring_k_sc_[l] = static_cast<uint16_t*>(runtime_vram_.alloc(scale_plane, 256));
-            d_ring_v_sc_[l] = static_cast<uint16_t*>(runtime_vram_.alloc(scale_plane, 256));
+        seq_.d_ring_k[l] = static_cast<uint16_t*>(runtime_vram_.alloc(ring_plane, 256));
+        seq_.d_ring_v[l] = static_cast<uint16_t*>(runtime_vram_.alloc(ring_plane, 256));
+        if (seq_.kv_ring_int8) {
+            seq_.d_ring_k_sc[l] = static_cast<uint16_t*>(runtime_vram_.alloc(scale_plane, 256));
+            seq_.d_ring_v_sc[l] = static_cast<uint16_t*>(runtime_vram_.alloc(scale_plane, 256));
         }
     }
-    ring_total_bytes_ = runtime_vram_.used();
+    seq_.ring_total_bytes = runtime_vram_.used();
 
     auto alloc_f32 = [&](uint64_t n) -> float* {
         return static_cast<float*>(runtime_vram_.alloc(n * sizeof(float), 256));
@@ -878,14 +878,14 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     h_commit_meta_ = reinterpret_cast<DFlashCommitMeta*>(hb + lay.off_ctrl_slab + 256);// +256
     h_stoch_params_ = reinterpret_cast<DraftStochParams*>(hb + lay.off_ctrl_slab + 512);// +512
     h_tree_cfg_ = reinterpret_cast<DraftTreeConfig*>(hb + lay.off_ctrl_slab + 768);    // +768
-    pending_commit_ = {};
+    seq_.pending_commit = {};
 
-    if (!cuda_memset_zero(d_ring_base_, ring_total_bytes_, err)) return false;
+    if (!cuda_memset_zero(seq_.d_ring_base, seq_.ring_total_bytes, err)) return false;
     if (!cuda_sync(err)) return false;
     promote_selector_codebooks_to_vram(cb_bytes);
     shadow_sam_.reset();
 
-    supp_bitset_.assign((cfg_.vocab_size + 7u) / 8u, static_cast<uint8_t>(0));
+    seq_.supp_bitset.assign((cfg_.vocab_size + 7u) / 8u, static_cast<uint8_t>(0));
     loaded_ = true;
     reset_supplement();
     load_sec_ = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -917,10 +917,10 @@ bool DFlash2Drafter::reset(void* stream, std::string& err) {
     cost_model_stoch_.reset_acceptance();
     sam_skip_greedy_.reset();
     sam_skip_stoch_.reset();
-    pending_commit_ = {};
+    seq_.pending_commit = {};
     disarm_unified_reseed();
     shadow_sam_.reset();
-    return cuda_memset_zero_async(d_ring_base_, ring_total_bytes_, stream, err);
+    return cuda_memset_zero_async(seq_.d_ring_base, seq_.ring_total_bytes, stream, err);
 }
 
 int DFlash2Drafter::tap_slot(uint32_t layer_idx) const {
@@ -971,10 +971,10 @@ bool DFlash2Drafter::commit_from_taps(const float* taps_dev, uint32_t count, int
             if (!ops::gemv_q6_batch(L.kv, d_ctx_, d_kvb_, count, stream, err)) return false;
         }
         if (!dflash2_kernels::qk_rope_ring_write(nullptr, d_kvb_, d_kvb_ + KV, nullptr, L.k_norm, nullptr,
-                                                 d_ring_k_[l], d_ring_v_[l], count, pos0, ring_cap_,
+                                                 seq_.d_ring_k[l], seq_.d_ring_v[l], count, pos0, ring_cap_,
                                                  0, cfg_.num_key_value_heads, cfg_.head_dim,
                                                  cfg_.rms_norm_eps, cfg_.rope_theta, stream, err,
-                                                 nullptr, 2u * KV, d_ring_k_sc_[l], d_ring_v_sc_[l])) {
+                                                 nullptr, 2u * KV, seq_.d_ring_k_sc[l], seq_.d_ring_v_sc[l])) {
             return false;
         }
     }
@@ -1023,31 +1023,31 @@ bool DFlash2Drafter::defer_commit(uint32_t count,
                                   uint32_t branch_b_start,
                                   uint64_t path_packed) {
     if (!loaded_ || count == 0u) return true;
-    if (pending_commit_.count > 0u) {
+    if (seq_.pending_commit.count > 0u) {
         if (!flush_pending_commit(stream, err)) return false;
     }
     if (count <= 8u) {
-        pending_commit_.count = count;
-        pending_commit_.pos0 = pos0;
-        pending_commit_.branch_b_start = branch_b_start;
-        pending_commit_.path_packed = path_packed;
+        seq_.pending_commit.count = count;
+        seq_.pending_commit.pos0 = pos0;
+        seq_.pending_commit.branch_b_start = branch_b_start;
+        seq_.pending_commit.path_packed = path_packed;
         return true;
     }
     return commit(count, pos0, stream, err, branch_b_start, path_packed);
 }
 
 bool DFlash2Drafter::flush_pending_commit(void* stream, std::string& err) {
-    if (!loaded_ || pending_commit_.count == 0u) {
-        pending_commit_.count = 0u;
+    if (!loaded_ || seq_.pending_commit.count == 0u) {
+        seq_.pending_commit.count = 0u;
         // Wave 5C: an armed device meta is redundant once its mirror is flushed/cleared.
-        unified_reseed_armed_ = false;
+        seq_.unified_reseed_armed = false;
         return true;
     }
-    const DFlashCommitMeta m = pending_commit_;
-    pending_commit_ = {};
+    const DFlashCommitMeta m = seq_.pending_commit;
+    seq_.pending_commit = {};
     // Wave 5C: taps committed eagerly from the host mirror; the device meta (if any) is no
     // longer needed, so the next draft() must not fuse it a second time.
-    unified_reseed_armed_ = false;
+    seq_.unified_reseed_armed = false;
     return commit(m.count, m.pos0, stream, err, m.branch_b_start, m.path_packed);
 }
 
@@ -1099,15 +1099,15 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     const uint16_t* emb_table = target_w.host_embed_tokens.data();
     // A caller can replace the bonus token between rounds. Keep the pending
     // taps, but upload the actual anchor and the host commit meta in that case.
-    if (unified_reseed_armed_ &&
-        (anchor_tok != unified_anchor_ || !has_pending_commit() || !ring_matches_position(pos))) {
+    if (seq_.unified_reseed_armed &&
+        (anchor_tok != seq_.unified_anchor || !has_pending_commit() || !ring_matches_position(pos))) {
         disarm_unified_reseed();
     }
     // Wave 5C unified spec graph: when armed, the previous round's spec-fold accept kernel wrote
     // the next anchor token into d_anchor_pos_[1]; the anchor embedding row is re-seeded on-device
     // by spec_fold_df2_load_anchor_embed_dev (no host memcpy + H2D for the anchor row).
     const bool unified_embed_ok =
-        (unified_reseed_armed_ && unified_embed_mapped_dev_ != nullptr &&
+        (seq_.unified_reseed_armed && seq_.unified_embed_mapped_dev != nullptr &&
          mask_init_emb_key_ == static_cast<const void*>(emb_table));
     if (!unified_embed_ok) {
         std::memcpy(h_emb_, emb_table + static_cast<size_t>(anchor_tok) * H, H * sizeof(uint16_t));
@@ -1121,7 +1121,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             return false;
         mask_init_emb_key_ = static_cast<const void*>(emb_table);
     } else if (unified_embed_ok) {
-        if (!kernels::spec_fold_df2_load_anchor_embed_dev(unified_embed_mapped_dev_, d_anchor_pos_ + 1,
+        if (!kernels::spec_fold_df2_load_anchor_embed_dev(seq_.unified_embed_mapped_dev, d_anchor_pos_ + 1,
                                                           d_emb_bf16_, H, cfg_.vocab_size, stream, err))
             return false;
     } else {
@@ -1136,16 +1136,16 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                              target_w.lm_head.bf16_ref == nullptr);
     const uint32_t eff_vocab = use_pruned ? draft_vocab_limit_ : target_w.lm_head.rows;
 
-    if (use_pruned && supp_dirty_) {
-        *h_supp_count_ = supp_count_;
-        if (supp_count_ > 0u) {
-            if (!cuda_copy_h2d_async(d_supp_ids_, h_supp_ids_, static_cast<uint64_t>(supp_count_) * sizeof(int32_t),
+    if (use_pruned && seq_.supp_dirty) {
+        *h_supp_count_ = seq_.supp_count;
+        if (seq_.supp_count > 0u) {
+            if (!cuda_copy_h2d_async(d_supp_ids_, h_supp_ids_, static_cast<uint64_t>(seq_.supp_count) * sizeof(int32_t),
                                      stream, err)) {
                 return false;
             }
         }
         if (!cuda_copy_h2d_async(d_supp_count_, h_supp_count_, sizeof(uint32_t), stream, err)) return false;
-        supp_dirty_ = false;
+        seq_.supp_dirty = false;
     }
 
     const bool stochastic = (draft_temp > 0.0f && (out_dists != nullptr || out_gpu_stoch_used != nullptr));
@@ -1190,19 +1190,19 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     // previous round's spec-fold accept kernel); consume it as fused_commit without touching the
     // host pending_commit_ mirror -- the device slot is authoritative and the ctrl-slab upload
     // below must not clobber it with stale pinned bytes.
-    const bool unified_armed = unified_reseed_armed_;
-    const bool fused_commit = unified_armed || (pending_commit_.count > 0u && pending_commit_.count <= 8u);
+    const bool unified_armed = seq_.unified_reseed_armed;
+    const bool fused_commit = unified_armed || (seq_.pending_commit.count > 0u && seq_.pending_commit.count <= 8u);
     if (fused_commit && !unified_armed) {
-        *h_commit_meta_ = pending_commit_;
-        pending_commit_ = {};
-    } else if (pending_commit_.count > 8u) {
+        *h_commit_meta_ = seq_.pending_commit;
+        seq_.pending_commit = {};
+    } else if (seq_.pending_commit.count > 8u) {
         if (!flush_pending_commit(stream, err)) return false;
     }
     if (unified_armed) {
-        unified_reseed_armed_ = false;  // one-shot: consumed by this draft()
+        seq_.unified_reseed_armed = false;  // one-shot: consumed by this draft()
         // Wave 5C: the host mirror of the device meta is consumed together with it (the fused
         // commit kernels below read d_commit_meta_ on-device).
-        pending_commit_ = {};
+        seq_.pending_commit = {};
     }
 
     // Upload anchor_pos + commit_meta + stoch_params + tree_cfg in ONE contiguous H2D DMA!
@@ -1300,10 +1300,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                     for (uint32_t l = 0u; l < 5u; ++l) {
                         kv_w5[l] = layers_[l].kv_fp4;
                         k_norm5[l] = layers_[l].k_norm;
-                        ring_k5[l] = d_ring_k_[l];
-                        ring_v5[l] = d_ring_v_[l];
-                        ring_k_sc5[l] = d_ring_k_sc_[l];
-                        ring_v_sc5[l] = d_ring_v_sc_[l];
+                        ring_k5[l] = seq_.d_ring_k[l];
+                        ring_v5[l] = seq_.d_ring_v[l];
+                        ring_k_sc5[l] = seq_.d_ring_k_sc[l];
+                        ring_v_sc5[l] = seq_.d_ring_v_sc[l];
                     }
                     if (!dflash2_kernels::df2_nvfp4_commit_kv5_f16in(kv_w5, d_ctx_f16, d_commit_kv_all,
                                                                      d_commit_meta_, kCommitBatch, stream, err)) {
@@ -1341,11 +1341,11 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                             if (!ops::gemv_q6_batch(L.kv, d_ctx_, d_kvb_, kCommitBatch, stream, err)) return false;
                         }
                         if (!dflash2_kernels::qk_rope_ring_write(nullptr, d_kvb_, d_kvb_ + KV, nullptr, L.k_norm, nullptr,
-                                                                 d_ring_k_[l], d_ring_v_[l], kCommitBatch, 0, ring_cap_,
+                                                                 seq_.d_ring_k[l], seq_.d_ring_v[l], kCommitBatch, 0, ring_cap_,
                                                                  0u, cfg_.num_key_value_heads, cfg_.head_dim,
                                                                  cfg_.rms_norm_eps, cfg_.rope_theta, stream, err,
                                                                  &d_commit_meta_->pos0, 2u * KV,
-                                                                 d_ring_k_sc_[l], d_ring_v_sc_[l], &d_commit_meta_->count)) {
+                                                                 seq_.d_ring_k_sc[l], seq_.d_ring_v_sc[l], &d_commit_meta_->count)) {
                             return false;
                         }
                     }
@@ -1401,19 +1401,19 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                     }
                 }
                 if (!dflash2_kernels::qk_rope_ring_write(d_q_, d_kvb_, d_kvb_ + KV, L.q_norm, L.k_norm, d_qo_,
-                                                         d_ring_k_[l], d_ring_v_[l], B, 0, ring_cap_,
+                                                         seq_.d_ring_k[l], seq_.d_ring_v[l], B, 0, ring_cap_,
                                                          cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
                                                          cfg_.rms_norm_eps, cfg_.rope_theta, stream, err,
-                                                         d_anchor_pos_, 2u * KV, d_ring_k_sc_[l], d_ring_v_sc_[l])) {
+                                                         d_anchor_pos_, 2u * KV, seq_.d_ring_k_sc[l], seq_.d_ring_v_sc[l])) {
                     return false;
                 }
                 const bool swa_f16_direct = fast_tc && swa_split_ok;
-                if (!dflash2_kernels::sliding_window_gqa(d_qo_, d_ring_k_[l], d_ring_v_[l],
+                if (!dflash2_kernels::sliding_window_gqa(d_qo_, seq_.d_ring_k[l], seq_.d_ring_v[l],
                                                          swa_f16_direct ? nullptr : d_ao_,
                                                          B, 0, cfg_.sliding_window, ring_cap_, cfg_.is_causal,
                                                          cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
                                                          stream, err, d_anchor_pos_, d_logits_buf, swa_scratch_floats,
-                                                         d_ring_k_sc_[l], d_ring_v_sc_[l],
+                                                         seq_.d_ring_k_sc[l], seq_.d_ring_v_sc[l],
                                                          swa_f16_direct ? d_ao_f16 : nullptr)) {
                     return false;
                 }
@@ -1673,21 +1673,21 @@ bool DFlash2Drafter::save_ring_checkpoint(std::vector<uint8_t>& out_bytes, void*
         out_bytes.clear();
         return true;
     }
-    out_bytes.resize(ring_total_bytes_);
-    if (!cuda_copy_d2h_async(out_bytes.data(), d_ring_base_, ring_total_bytes_, stream, err)) return false;
+    out_bytes.resize(seq_.ring_total_bytes);
+    if (!cuda_copy_d2h_async(out_bytes.data(), seq_.d_ring_base, seq_.ring_total_bytes, stream, err)) return false;
     return cuda_stream_sync(stream, err);
 }
 
 bool DFlash2Drafter::restore_ring_checkpoint(const std::vector<uint8_t>& bytes, void* stream, std::string& err) {
     shadow_sam_.reset();
-    pending_commit_ = {};
+    seq_.pending_commit = {};
     disarm_unified_reseed();
     if (!loaded_) return true;
-    if (bytes.size() != ring_total_bytes_) {
+    if (bytes.size() != seq_.ring_total_bytes) {
         err = "dflash2: ring checkpoint size mismatch";
         return false;
     }
-    if (!cuda_copy_h2d_async(d_ring_base_, bytes.data(), ring_total_bytes_, stream, err)) return false;
+    if (!cuda_copy_h2d_async(seq_.d_ring_base, bytes.data(), seq_.ring_total_bytes, stream, err)) return false;
     return cuda_stream_sync(stream, err);
 }
 

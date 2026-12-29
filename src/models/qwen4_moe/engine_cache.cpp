@@ -254,10 +254,10 @@ bool Qwen4Engine::configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts
     DiskPrefixCacheContext ctx;
     ctx.model_fingerprint = model_fingerprint;
     // Tag bit 0x100 for Phase 9B FP16 transposed GDN state so legacy FP32 disk entries never corrupt FP16 state!
-    ctx.kv_mode = (q4_kv_ ? 1u : 0u) | (gdn_state_fp16_ ? 0x100u : 0u);
-    ctx.state_bytes = state_zero_bytes_;
+    ctx.kv_mode = (shared_.q4_kv ? 1u : 0u) | (shared_.gdn_state_fp16 ? 0x100u : 0u);
+    ctx.state_bytes = seq_.state_zero_bytes;
     ctx.kv_page_bytes = kv_page_bytes();
-    ctx.dflash_ring_bytes = drafter_ ? drafter_->ring_checkpoint_bytes() : 0ull;
+    ctx.dflash_ring_bytes = shared_.drafter ? shared_.drafter->ring_checkpoint_bytes() : 0ull;
     ctx.check_dflash_bytes = true;
     if (!disk_cache_.open(opts, ctx, err)) return false;
     disk_cache_dir_ = opts.dir;
@@ -276,12 +276,12 @@ bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushe
     // 1. Capture live engine state into RAM (or force-flush streaming directly to disk above the elastic RAM budget).
     // Sleep and stop can run right after a failed or salvaged request; only Clean state with matching pos/history
     // is checkpoint-consistent (replaces the fragile [T,T] prev_tok1_/prev_tok2_ heuristic).
-    const bool live_clean = (engine_state_ == EngineState::Clean) &&
-                            static_cast<size_t>(pos_) == history_tokens_.size() && cuda_is_healthy();
+    const bool live_clean = (seq_.engine_state == EngineState::Clean) &&
+                            static_cast<size_t>(seq_.pos) == seq_.history_tokens.size() && cuda_is_healthy();
     std::string live_err;
     bool live_ok = true;
-    if (engine_state_ != EngineState::SalvagedAbort && !has_multimodal_history_ && !history_tokens_.empty() &&
-        pos_ >= static_cast<int32_t>(disk_cache_.min_persist_tokens())) {
+    if (seq_.engine_state != EngineState::SalvagedAbort && !seq_.has_multimodal_history && !seq_.history_tokens.empty() &&
+        seq_.pos >= static_cast<int32_t>(disk_cache_.min_persist_tokens())) {
         bool stream_saved = false;
         if (!live_clean) {
             std::fprintf(stderr, "[extensa] prefix-cache: live state is not checkpoint-consistent, skipping capture\n");
@@ -308,7 +308,7 @@ bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushe
                                                /*prune_superseded_ancestors=*/true);
     flushed += leaf_flushed;
     // Also persist raw 992 KB boundary logit sidecars for cached leaf checkpoints on disk!
-    if (cfg_.prefix_logit_cache && !disk_cache_dir_.empty()) {
+    if (shared_.cfg.prefix_logit_cache && !disk_cache_dir_.empty()) {
         for (const auto& le : prefix_logit_cache_.entries()) {
             if (le.tokens.size() >= disk_cache_.min_persist_tokens() && !le.logits.empty()) {
                 std::string lerr;
@@ -336,10 +336,10 @@ bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushe
 
 uint32_t Qwen4Engine::kv_spill_pages() const {
     constexpr uint32_t page = kernels::QsaKvView::kPageTokens;
-    const auto live = std::min(allocated_kv_pages_, (static_cast<uint32_t>(std::max(0, pos_)) + page - 1) / page);
+    const auto live = std::min(seq_.allocated_kv_pages, (static_cast<uint32_t>(std::max(0, seq_.pos)) + page - 1) / page);
     uint32_t spilled = 0;
     for (uint32_t i = 0; i < live; ++i) {
-        const auto& p = kv_pages_[i];
+        const auto& p = seq_.kv_pages[i];
         if (!p.in_vram && (p.host_ptr || p.nvme_slot >= 0)) ++spilled;
     }
     return spilled;
@@ -350,12 +350,12 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     using KV = kernels::QsaKvView;
     assert_gpu_owner_thread();
     if (out_stream_saved) *out_stream_saved = false;
-    if (has_multimodal_history_ || history_tokens_.empty() || pos_ <= 0) return true;
+    if (seq_.has_multimodal_history || seq_.history_tokens.empty() || seq_.pos <= 0) return true;
     if (!sync_commit_stream(err)) return false;
-    if (!cuda_stream_sync(stream_, err)) return false;
+    if (!cuda_stream_sync(dev_.stream, err)) return false;
 
-    const uint32_t n_pages = (static_cast<uint32_t>(pos_) + KV::kPageTokens - 1u) / KV::kPageTokens;
-    if (n_pages > allocated_kv_pages_) return true;
+    const uint32_t n_pages = (static_cast<uint32_t>(seq_.pos) + KV::kPageTokens - 1u) / KV::kPageTokens;
+    if (n_pages > seq_.allocated_kv_pages) return true;
 
     const bool prompt = role == RadixPrefixCache::Role::Prompt;
     // Protect the new prompt as pending: if neither RAM nor disk admits it, the previous reusable
@@ -368,7 +368,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
         }
     } pending{prompt && disk_cache_.enabled() ? &disk_cache_ : nullptr, {}};
     if (pending.disk) {
-        pending.tokens = history_tokens_;
+        pending.tokens = seq_.history_tokens;
         disk_cache_.track_pending_prompt(pending.tokens);
     }
 
@@ -386,8 +386,8 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     const uint64_t protect_cap = RadixPrefixCache::protect_cap_for(ram_cap);
     radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, nullptr, make_ram_evict_cb(nullptr));
     // If this exact token sequence is already checkpointed in the Radix Tree, just bump its LRU!
-    if (PrefixCheckpoint* existing = radix_cache_.find_exact(history_tokens_)) {
-        if (prompt) disk_cache_.commit_prompt(history_tokens_);
+    if (PrefixCheckpoint* existing = radix_cache_.find_exact(seq_.history_tokens)) {
+        if (prompt) disk_cache_.commit_prompt(seq_.history_tokens);
         radix_cache_.protect(role, existing, protect_cap);
         existing->last_used_seq = radix_cache_.next_lru();
         if (!skip_disk_save && disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
@@ -404,7 +404,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
 
     // Deduplicate all completed 1,024-token KV pages against the deepest ancestor checkpoint in the Radix Tree!
     // Every full page p with (p + 1) * 1024 <= parent->pos is 100% immutable -> zero PCIe D2H and zero extra RAM!
-    PrefixCheckpoint* parent_cp = radix_cache_.find_longest_prefix(history_tokens_, /*allow_exact=*/false);
+    PrefixCheckpoint* parent_cp = radix_cache_.find_longest_prefix(seq_.history_tokens, /*allow_exact=*/false);
     uint32_t shared_full_pages = 0u;
     if (parent_cp && parent_cp->pos > 0) {
         shared_full_pages = std::min<uint32_t>(
@@ -416,8 +416,8 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     const uint64_t idx_pool_off = kv_idx_pool_off();
     const uint64_t idx_layer_stride = kv_idx_layer_stride();
     const uint32_t new_pages = n_pages - shared_full_pages;
-    const uint64_t new_bytes = state_zero_bytes_ + static_cast<uint64_t>(new_pages) * page_bytes +
-                               (drafter_ ? drafter_->ring_checkpoint_bytes() : 0ull);
+    const uint64_t new_bytes = seq_.state_zero_bytes + static_cast<uint64_t>(new_pages) * page_bytes +
+                               (shared_.drafter ? shared_.drafter->ring_checkpoint_bytes() : 0ull);
 
     uint64_t reserve_cap = ram_cap;
     bool fits_ram =
@@ -448,48 +448,48 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     auto stream_live = [&]() -> bool {
         if (skip_disk_save) return true;
         if (role != RadixPrefixCache::Role::Optional)
-            std::fprintf(stderr, "[extensa] prefix-cache: no RAM admission for checkpoint at %d\n", pos_);
+            std::fprintf(stderr, "[extensa] prefix-cache: no RAM admission for checkpoint at %d\n", seq_.pos);
         // Phase 13A + v3: Stream large checkpoints (above the elastic RAM budget, e.g. 256K-1M) directly from live
         // kv_pages_ to NVMe DiskPrefixCache using 1 reusable page buffer (0 RAM doubling!).
         // In lazy mode, throttle active streaming saves to at most once per >= 16,384 new tokens AND >= 60s
         // (bypassed on --idle-sleep/shutdown via force_streaming_flush=true).
-        if (disk_cache_.enabled() && history_tokens_.size() >= disk_cache_.min_persist_tokens()) {
+        if (disk_cache_.enabled() && seq_.history_tokens.size() >= disk_cache_.min_persist_tokens()) {
             const auto now = std::chrono::steady_clock::now();
             const int64_t elapsed_sec =
                 has_stream_saved_
                     ? std::chrono::duration_cast<std::chrono::seconds>(now - last_stream_save_time_).count()
                     : 0;
             if (!prompt && should_throttle_streaming_disk_save(disk_cache_.write_mode(), force_streaming_flush, has_stream_saved_,
-                                                    static_cast<uint32_t>(history_tokens_.size()),
+                                                    static_cast<uint32_t>(seq_.history_tokens.size()),
                                                     last_stream_save_tokens_, elapsed_sec, kLazyStreamMinNewTokens,
                                                     kLazyStreamMinIntervalSec)) {
                 return true;
             }
-            if (!disk_cache_.touch_if_present(history_tokens_)) {
+            if (!disk_cache_.touch_if_present(seq_.history_tokens)) {
                 const uint32_t ext_pages =
-                    std::min<uint32_t>(n_pages, static_cast<uint32_t>(history_tokens_.size() / KV::kPageTokens));
+                    std::min<uint32_t>(n_pages, static_cast<uint32_t>(seq_.history_tokens.size() / KV::kPageTokens));
                 const uint64_t est_file_bytes =
-                    128ull + static_cast<uint64_t>(history_tokens_.size()) * sizeof(int32_t) + state_zero_bytes_ +
-                    (drafter_ ? drafter_->ring_checkpoint_bytes() : 0ull) +
+                    128ull + static_cast<uint64_t>(seq_.history_tokens.size()) * sizeof(int32_t) + seq_.state_zero_bytes +
+                    (shared_.drafter ? shared_.drafter->ring_checkpoint_bytes() : 0ull) +
                     static_cast<uint64_t>(ext_pages) * sizeof(uint64_t) +
                     static_cast<uint64_t>(n_pages) * page_bytes;
                 if (est_file_bytes <= disk_cache_.disk_budget_bytes()) {
-                    std::vector<uint8_t> state_buf(state_zero_bytes_);
-                    if (!cuda_copy_d2h_async(state_buf.data(), d_state_base_, state_zero_bytes_, stream_, err)) {
+                    std::vector<uint8_t> state_buf(seq_.state_zero_bytes);
+                    if (!cuda_copy_d2h_async(state_buf.data(), seq_.d_state_base, seq_.state_zero_bytes, dev_.stream, err)) {
                         return false;
                     }
                     std::vector<uint8_t> dflash_buf;
-                    if (drafter_) {
-                        if (!drafter_->flush_pending_commit(stream_, err)) return false;
-                        if (!drafter_->save_ring_checkpoint(dflash_buf, stream_, err)) return false;
+                    if (shared_.drafter) {
+                        if (!shared_.drafter->flush_pending_commit(dev_.stream, err)) return false;
+                        if (!shared_.drafter->save_ring_checkpoint(dflash_buf, dev_.stream, err)) return false;
                     }
-                    if (!cuda_stream_sync(stream_, err)) return false;
+                    if (!cuda_stream_sync(dev_.stream, err)) return false;
 
                     DiskCheckpointMeta meta;
-                    meta.tokens = &history_tokens_;
-                    meta.pos = pos_;
-                    meta.prev_tok1 = prev_tok1_;
-                    meta.prev_tok2 = prev_tok2_;
+                    meta.tokens = &seq_.history_tokens;
+                    meta.pos = seq_.pos;
+                    meta.prev_tok1 = seq_.prev_tok1;
+                    meta.prev_tok2 = seq_.prev_tok2;
                     meta.state_bytes = &state_buf;
                     meta.dflash_ring_bytes = &dflash_buf;
                     meta.kv_pages = n_pages;
@@ -506,9 +506,9 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
                         std::fprintf(stderr, "[extensa] prefix-cache streaming disk save warning: %s\n", derr.c_str());
                     } else if (saved) {
                         has_stream_saved_ = true;
-                        last_stream_save_tokens_ = static_cast<uint32_t>(history_tokens_.size());
+                        last_stream_save_tokens_ = static_cast<uint32_t>(seq_.history_tokens.size());
                         last_stream_save_time_ = now;
-                        (void) disk_cache_.prune_superseded_ancestors(history_tokens_);
+                        (void) disk_cache_.prune_superseded_ancestors(seq_.history_tokens);
                         if (out_stream_saved) *out_stream_saved = true;
                     }
                 }
@@ -519,23 +519,23 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     if (!fits_ram) return stream_live();
 
     auto cp = std::make_unique<PrefixCheckpoint>();
-    cp->tokens = history_tokens_;
-    cp->pos = pos_;
-    cp->prev_tok1 = prev_tok1_;
-    cp->prev_tok2 = prev_tok2_;
+    cp->tokens = seq_.history_tokens;
+    cp->pos = seq_.pos;
+    cp->prev_tok1 = seq_.prev_tok1;
+    cp->prev_tok2 = seq_.prev_tok2;
     cp->last_used_seq = radix_cache_.next_lru();
-    cp->rope_delta = rope_delta_;
+    cp->rope_delta = seq_.rope_delta;
     cp->kv_pages = n_pages;
     cp->kv_page_data.resize(n_pages);
     for (uint32_t p = 0; p < shared_full_pages; ++p) {
         cp->kv_page_data[p] = parent_cp->kv_page_data[p];  // ZERO copy, ZERO extra RAM!
     }
     auto reserve_guard = radix_cache_.reserve_transaction(
-        *cp, new_bytes, role, kMaxCheckpoints, reserve_cap, make_ram_evict_cb(&history_tokens_));
+        *cp, new_bytes, role, kMaxCheckpoints, reserve_cap, make_ram_evict_cb(&seq_.history_tokens));
     if (!reserve_guard) {
         if (prompt) return stream_live();
         if (role != RadixPrefixCache::Role::Optional)
-            std::fprintf(stderr, "[extensa] prefix-cache: insufficient RAM for protected checkpoint at %d\n", pos_);
+            std::fprintf(stderr, "[extensa] prefix-cache: insufficient RAM for protected checkpoint at %d\n", seq_.pos);
         return true;
     }
     if (elastic_admitted && profile_) {
@@ -547,34 +547,34 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
                      static_cast<double>(hmem.available_bytes) / (1024.0 * 1024.0),
                      static_cast<double>(elastic_min_os_reserve) / (1024.0 * 1024.0));
     }
-    cp->state_bytes.resize(state_zero_bytes_);
-    if (!cuda_copy_d2h_async(cp->state_bytes.data(), d_state_base_, state_zero_bytes_, stream_, err)) return false;
-    if (drafter_) {
-        if (!drafter_->flush_pending_commit(stream_, err)) return false;
-        if (!drafter_->save_ring_checkpoint(cp->dflash_ring_bytes, stream_, err)) return false;
+    cp->state_bytes.resize(seq_.state_zero_bytes);
+    if (!cuda_copy_d2h_async(cp->state_bytes.data(), seq_.d_state_base, seq_.state_zero_bytes, dev_.stream, err)) return false;
+    if (shared_.drafter) {
+        if (!shared_.drafter->flush_pending_commit(dev_.stream, err)) return false;
+        if (!shared_.drafter->save_ring_checkpoint(cp->dflash_ring_bytes, dev_.stream, err)) return false;
     }
     for (uint32_t p = shared_full_pages; p < n_pages; ++p) {
         auto pg = std::make_shared<std::vector<uint8_t>>(page_bytes);
-        if (kv_pages_[p].in_vram) {
-            if (!cuda_copy_d2h_async(pg->data(), kv_pages_[p].dev_ptr, page_bytes, stream_, err))
+        if (seq_.kv_pages[p].in_vram) {
+            if (!cuda_copy_d2h_async(pg->data(), seq_.kv_pages[p].dev_ptr, page_bytes, dev_.stream, err))
                 return false;
-        } else if (kv_pages_[p].host_ptr) {
-            std::memcpy(pg->data(), kv_pages_[p].host_ptr, page_bytes);
-            if (kv_pages_[p].idx_vram_ptr != nullptr) {
+        } else if (seq_.kv_pages[p].host_ptr) {
+            std::memcpy(pg->data(), seq_.kv_pages[p].host_ptr, page_bytes);
+            if (seq_.kv_pages[p].idx_vram_ptr != nullptr) {
                 for (uint32_t ql = 0u; ql < Qwen4A3BShape::kNumQsaLayers; ++ql) {
-                    const uint8_t* src_idx = kv_pages_[p].idx_vram_ptr + static_cast<size_t>(ql) * idx_layer_stride;
+                    const uint8_t* src_idx = seq_.kv_pages[p].idx_vram_ptr + static_cast<size_t>(ql) * idx_layer_stride;
                     uint8_t* dst_idx = pg->data() + static_cast<size_t>(ql) * layer_stride + idx_pool_off;
-                    if (!cuda_copy_d2h_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) return false;
+                    if (!cuda_copy_d2h_async(dst_idx, src_idx, idx_layer_stride, dev_.stream, err)) return false;
                 }
-            } else if (kv_pages_[p].idx_host_ptr != nullptr) {
-                const auto* idx_src = static_cast<const uint8_t*>(kv_pages_[p].idx_host_ptr);
+            } else if (seq_.kv_pages[p].idx_host_ptr != nullptr) {
+                const auto* idx_src = static_cast<const uint8_t*>(seq_.kv_pages[p].idx_host_ptr);
                 for (uint32_t ql = 0u; ql < Qwen4A3BShape::kNumQsaLayers; ++ql) {
                     std::memcpy(pg->data() + static_cast<size_t>(ql) * layer_stride + idx_pool_off,
                                 idx_src + static_cast<size_t>(ql) * idx_layer_stride,
                                 static_cast<size_t>(idx_layer_stride));
                 }
             }
-        } else if (kv_pages_[p].nvme_slot >= 0) {
+        } else if (seq_.kv_pages[p].nvme_slot >= 0) {
             if (!read_live_kv_page(p, pg->data(), err)) return false;
         } else {
             err = "KV page missing backing store during checkpoint save";
@@ -582,7 +582,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
         }
         cp->kv_page_data[p] = std::move(pg);
     }
-    if (!cuda_stream_sync(stream_, err)) return false;
+    if (!cuda_stream_sync(dev_.stream, err)) return false;
 
     PrefixCheckpoint* stored = radix_cache_.insert(std::move(cp));
     if (prompt && stored) disk_cache_.commit_prompt(stored->tokens);
@@ -622,20 +622,20 @@ PrefixCheckpoint* Qwen4Engine::find_longest_multimodal_checkpoint(const std::vec
 
 bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err, bool prompt_end) {
     using KV = kernels::QsaKvView;
-    if (!has_multimodal_history_ || history_tokens_.empty() || pos_ <= 0 || history_image_spans_.empty()) {
+    if (!seq_.has_multimodal_history || seq_.history_tokens.empty() || seq_.pos <= 0 || seq_.history_image_spans.empty()) {
         return true;
     }
     if (!sync_commit_stream(err)) return false;
-    if (!cuda_stream_sync(stream_, err)) return false;
+    if (!cuda_stream_sync(dev_.stream, err)) return false;
 
-    const uint32_t n_pages = (static_cast<uint32_t>(pos_) + KV::kPageTokens - 1u) / KV::kPageTokens;
-    if (n_pages > allocated_kv_pages_) return true;
+    const uint32_t n_pages = (static_cast<uint32_t>(seq_.pos) + KV::kPageTokens - 1u) / KV::kPageTokens;
+    if (n_pages > seq_.allocated_kv_pages) return true;
 
     // If this exact multimodal prefix is already checkpointed, just bump its LRU!
     for (auto& existing : multimodal_checkpoints_) {
-        if (existing && existing->tokens.size() == history_tokens_.size() &&
-            existing->image_spans == history_image_spans_ &&
-            std::equal(existing->tokens.begin(), existing->tokens.end(), history_tokens_.begin())) {
+        if (existing && existing->tokens.size() == seq_.history_tokens.size() &&
+            existing->image_spans == seq_.history_image_spans &&
+            std::equal(existing->tokens.begin(), existing->tokens.end(), seq_.history_tokens.begin())) {
             existing->last_used_seq = radix_cache_.next_lru();
             if (prompt_end) multimodal_prompt_ = existing;
             return true;
@@ -644,11 +644,11 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err, bool prompt
 
     // Deduplicate completed 1,024-token KV pages against the deepest matching ancestor checkpoint
     // in either multimodal_checkpoints_ or pure-text radix_cache_ (strictly before first vision token).
-    PrefixCheckpoint* parent_cp = find_longest_multimodal_checkpoint(history_tokens_, history_image_spans_, false);
-    const size_t first_img = history_image_spans_.front().start_pos;
+    PrefixCheckpoint* parent_cp = find_longest_multimodal_checkpoint(seq_.history_tokens, seq_.history_image_spans, false);
+    const size_t first_img = seq_.history_image_spans.front().start_pos;
     if (first_img > 0u) {
-        std::vector<int32_t> text_prefix(history_tokens_.begin(),
-                                         history_tokens_.begin() + static_cast<ptrdiff_t>(first_img));
+        std::vector<int32_t> text_prefix(seq_.history_tokens.begin(),
+                                         seq_.history_tokens.begin() + static_cast<ptrdiff_t>(first_img));
         PrefixCheckpoint* text_parent = radix_cache_.find_longest_prefix(text_prefix, /*allow_exact=*/true);
         if (text_parent && (!parent_cp || text_parent->tokens.size() > parent_cp->tokens.size())) {
             parent_cp = text_parent;
@@ -666,7 +666,7 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err, bool prompt
     const uint64_t idx_pool_off = kv_idx_pool_off();
     const uint64_t idx_layer_stride = kv_idx_layer_stride();
     const uint32_t new_pages = n_pages - shared_full_pages;
-    const uint64_t new_bytes = state_zero_bytes_ + static_cast<uint64_t>(new_pages) * page_bytes;
+    const uint64_t new_bytes = seq_.state_zero_bytes + static_cast<uint64_t>(new_pages) * page_bytes;
 
     const HostMemInfo hmem = query_host_mem_info();
     const uint64_t ram_cap =
@@ -695,18 +695,18 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err, bool prompt
     }
 
     auto cp = std::make_shared<PrefixCheckpoint>();
-    cp->tokens = history_tokens_;
-    cp->pos = pos_;
-    cp->rope_delta = rope_delta_;
-    cp->prev_tok1 = prev_tok1_;
-    cp->prev_tok2 = prev_tok2_;
-    cp->image_spans = history_image_spans_;
+    cp->tokens = seq_.history_tokens;
+    cp->pos = seq_.pos;
+    cp->rope_delta = seq_.rope_delta;
+    cp->prev_tok1 = seq_.prev_tok1;
+    cp->prev_tok2 = seq_.prev_tok2;
+    cp->image_spans = seq_.history_image_spans;
     cp->last_used_seq = radix_cache_.next_lru();
-    cp->state_bytes.resize(state_zero_bytes_);
-    if (!cuda_copy_d2h_async(cp->state_bytes.data(), d_state_base_, state_zero_bytes_, stream_, err)) return false;
-    if (drafter_) {
-        if (!drafter_->flush_pending_commit(stream_, err)) return false;
-        if (!drafter_->save_ring_checkpoint(cp->dflash_ring_bytes, stream_, err)) return false;
+    cp->state_bytes.resize(seq_.state_zero_bytes);
+    if (!cuda_copy_d2h_async(cp->state_bytes.data(), seq_.d_state_base, seq_.state_zero_bytes, dev_.stream, err)) return false;
+    if (shared_.drafter) {
+        if (!shared_.drafter->flush_pending_commit(dev_.stream, err)) return false;
+        if (!shared_.drafter->save_ring_checkpoint(cp->dflash_ring_bytes, dev_.stream, err)) return false;
     }
     cp->kv_pages = n_pages;
     cp->kv_page_data.resize(n_pages);
@@ -715,25 +715,25 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err, bool prompt
     }
     for (uint32_t p = shared_full_pages; p < n_pages; ++p) {
         auto pg = std::make_shared<std::vector<uint8_t>>(page_bytes);
-        if (kv_pages_[p].in_vram) {
-            if (!cuda_copy_d2h_async(pg->data(), kv_pages_[p].dev_ptr, page_bytes, stream_, err)) return false;
-        } else if (kv_pages_[p].host_ptr) {
-            std::memcpy(pg->data(), kv_pages_[p].host_ptr, page_bytes);
-            if (kv_pages_[p].idx_vram_ptr != nullptr) {
+        if (seq_.kv_pages[p].in_vram) {
+            if (!cuda_copy_d2h_async(pg->data(), seq_.kv_pages[p].dev_ptr, page_bytes, dev_.stream, err)) return false;
+        } else if (seq_.kv_pages[p].host_ptr) {
+            std::memcpy(pg->data(), seq_.kv_pages[p].host_ptr, page_bytes);
+            if (seq_.kv_pages[p].idx_vram_ptr != nullptr) {
                 for (uint32_t ql = 0u; ql < Qwen4A3BShape::kNumQsaLayers; ++ql) {
-                    const uint8_t* src_idx = kv_pages_[p].idx_vram_ptr + static_cast<size_t>(ql) * idx_layer_stride;
+                    const uint8_t* src_idx = seq_.kv_pages[p].idx_vram_ptr + static_cast<size_t>(ql) * idx_layer_stride;
                     uint8_t* dst_idx = pg->data() + static_cast<size_t>(ql) * layer_stride + idx_pool_off;
-                    if (!cuda_copy_d2h_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) return false;
+                    if (!cuda_copy_d2h_async(dst_idx, src_idx, idx_layer_stride, dev_.stream, err)) return false;
                 }
-            } else if (kv_pages_[p].idx_host_ptr != nullptr) {
-                const auto* idx_src = static_cast<const uint8_t*>(kv_pages_[p].idx_host_ptr);
+            } else if (seq_.kv_pages[p].idx_host_ptr != nullptr) {
+                const auto* idx_src = static_cast<const uint8_t*>(seq_.kv_pages[p].idx_host_ptr);
                 for (uint32_t ql = 0u; ql < Qwen4A3BShape::kNumQsaLayers; ++ql) {
                     std::memcpy(pg->data() + static_cast<size_t>(ql) * layer_stride + idx_pool_off,
                                 idx_src + static_cast<size_t>(ql) * idx_layer_stride,
                                 static_cast<size_t>(idx_layer_stride));
                 }
             }
-        } else if (kv_pages_[p].nvme_slot >= 0) {
+        } else if (seq_.kv_pages[p].nvme_slot >= 0) {
             if (!read_live_kv_page(p, pg->data(), err)) return false;
         } else {
             err = "KV page missing backing store during checkpoint save";
@@ -741,7 +741,7 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err, bool prompt
         }
         cp->kv_page_data[p] = std::move(pg);
     }
-    if (!cuda_stream_sync(stream_, err)) return false;
+    if (!cuda_stream_sync(dev_.stream, err)) return false;
 
     if (prompt_end) multimodal_prompt_ = cp;
     multimodal_checkpoints_.push_back(std::move(cp));
@@ -810,7 +810,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                     hdr_info.pos > 0 ? ((static_cast<uint32_t>(hdr_info.pos) + KV::kPageTokens - 1u) / KV::kPageTokens)
                                      : 0u;
                 if (hdr_info.tokens.size() <= min_len_exclusive || hdr_info.pos <= 0 ||
-                    hdr_info.state_bytes.size() != state_zero_bytes_ || hdr_info.kv_pages != need_pages ||
+                    hdr_info.state_bytes.size() != seq_.state_zero_bytes || hdr_info.kv_pages != need_pages ||
                     (need_pages > 0u && hdr_info.kv_page_bytes != kv_page_bytes())) {
                     perr = "invalid streaming checkpoint metadata";
                     return false;
@@ -819,7 +819,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                 written_stream_pages = 0u;
                 stream_page_seen.assign(need_pages, 0u);
                 touched_live = true;
-                stream_mut_guard.emplace(engine_state_);
+                stream_mut_guard.emplace(seq_.engine_state);
                 auto fail_hard = [&]() -> bool {
                     hard_engine_err = true;
                     return false;
@@ -839,13 +839,13 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                 const auto t3 = now_tp();
                 trim_host_kv_pool(0u);
                 const auto t4 = now_tp();
-                if (!cuda_copy_h2d_async(d_state_base_, hdr_info.state_bytes.data(), state_zero_bytes_, stream_, perr)) {
+                if (!cuda_copy_h2d_async(seq_.d_state_base, hdr_info.state_bytes.data(), seq_.state_zero_bytes, dev_.stream, perr)) {
                     return fail_hard();
                 }
-                if (drafter_) {
-                    if (!drafter_->restore_ring_checkpoint(hdr_info.dflash_ring_bytes, stream_, perr)) return fail_hard();
+                if (shared_.drafter) {
+                    if (!shared_.drafter->restore_ring_checkpoint(hdr_info.dflash_ring_bytes, dev_.stream, perr)) return fail_hard();
                 }
-                if (!cuda_stream_sync(stream_, perr)) return fail_hard();
+                if (!cuda_stream_sync(dev_.stream, perr)) return fail_hard();
                 if (profile_) {
                     const auto t5 = now_tp();
                     std::fprintf(stderr,
@@ -872,9 +872,9 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                 }
                 const auto tcb = std::chrono::steady_clock::now();
                 int kind = 1;  // 0=vram, 1=host, 2=nvme
-                if (p < kv_pages_.size()) {
-                    if (kv_pages_[p].in_vram) kind = 0;
-                    else if (kv_pages_[p].host_ptr == nullptr && kv_pages_[p].nvme_slot >= 0) kind = 2;
+                if (p < seq_.kv_pages.size()) {
+                    if (seq_.kv_pages[p].in_vram) kind = 0;
+                    else if (seq_.kv_pages[p].host_ptr == nullptr && seq_.kv_pages[p].nvme_slot >= 0) kind = 2;
                 }
                 const bool wok = write_live_kv_page(p, src, cerr);
                 const double c_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tcb).count();
@@ -915,28 +915,28 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
             return false;
         }
 
-        history_tokens_ = std::move(info.tokens);
+        seq_.history_tokens = std::move(info.tokens);
         ngram_rebuild();
-        pos_ = info.pos;
-        rope_delta_ = 0;
-        has_multimodal_history_ = false;
-        history_image_spans_.clear();
-        prev_tok1_ = info.prev_tok1;
-        prev_tok2_ = info.prev_tok2;
-        if (drafter_) {
-            drafter_->reset_supplement();
-            drafter_->add_supplement_tokens(history_tokens_.data(), static_cast<uint32_t>(history_tokens_.size()));
+        seq_.pos = info.pos;
+        seq_.rope_delta = 0;
+        seq_.has_multimodal_history = false;
+        seq_.history_image_spans.clear();
+        seq_.prev_tok1 = info.prev_tok1;
+        seq_.prev_tok2 = info.prev_tok2;
+        if (shared_.drafter) {
+            shared_.drafter->reset_supplement();
+            shared_.drafter->add_supplement_tokens(seq_.history_tokens.data(), static_cast<uint32_t>(seq_.history_tokens.size()));
         }
-        draft_oov_rej_ = 0;
-        draft_oov_rounds_ = 0;
+        seq_.draft_oov_rej = 0;
+        seq_.draft_oov_rounds = 0;
         round_decode_hits_ = 0;
         round_decode_misses_ = 0;
         decode_miss_ema_ = 0.25f;
         if (stream_mut_guard) stream_mut_guard->commit();
-        EXTENSA_ASSERT(static_cast<size_t>(pos_) == history_tokens_.size());
+        EXTENSA_ASSERT(static_cast<size_t>(seq_.pos) == seq_.history_tokens.size());
 
-        if (full_prompt && history_tokens_ == prompt) track_disk_prompt(disk_cache_, prompt);
-        out_restored_tokens = static_cast<uint32_t>(history_tokens_.size());
+        if (full_prompt && seq_.history_tokens == prompt) track_disk_prompt(disk_cache_, prompt);
+        out_restored_tokens = static_cast<uint32_t>(seq_.history_tokens.size());
         const double restore_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "[extensa] prefix-cache: streamed %u tokens from disk (%.1f MiB in %.1f ms)\n",
@@ -974,7 +974,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
     }
 
     const uint64_t new_bytes =
-        state_zero_bytes_ + static_cast<uint64_t>(disk_cp->kv_pages - shared_full_pages) * kv_page_bytes();
+        seq_.state_zero_bytes + static_cast<uint64_t>(disk_cp->kv_pages - shared_full_pages) * kv_page_bytes();
 
     // Restore GPU/KV state first; keep in RAM Radix Tree when it fits within the RAM cap.
     if (!restore_checkpoint_entry(*disk_cp, err)) {
@@ -1019,7 +1019,7 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     const uint64_t page_bytes = kv_page_bytes();
     const uint32_t expected_pages =
         cp.pos > 0 ? ((static_cast<uint32_t>(cp.pos) + KV::kPageTokens - 1u) / KV::kPageTokens) : 0u;
-    if (cp.pos < 0 || cp.state_bytes.size() != state_zero_bytes_ || cp.kv_pages != expected_pages ||
+    if (cp.pos < 0 || cp.state_bytes.size() != seq_.state_zero_bytes || cp.kv_pages != expected_pages ||
         cp.kv_page_data.size() != cp.kv_pages) {
         err = "invalid checkpoint entry";
         return false;
@@ -1034,7 +1034,7 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     if (!flush_deferred_borrowed_slots(err)) return false;
     EXTENSA_ASSERT(deferred_active_slots_ == 0xFFFFFFFFu);
 
-    MutationGuard mut_guard(engine_state_);
+    MutationGuard mut_guard(seq_.engine_state);
     auto fail_and_reset = [&]() -> bool {
         mut_guard.commit_as(EngineState::Dirty);
         std::string reset_err;
@@ -1050,7 +1050,7 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
                              /*allow_spill_unwritten=*/true, /*for_full_restore=*/true)) {
             return fail_and_reset();
         }
-        if (allocated_kv_pages_ < cp.kv_pages) {
+        if (seq_.allocated_kv_pages < cp.kv_pages) {
             err = "checkpoint restore allocated fewer KV pages than expected";
             return fail_and_reset();
         }
@@ -1058,70 +1058,70 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     // Phase 13A: Immediately return any excess pinned host KV pages left over from a longer previous run!
     trim_host_kv_pool(0u);
 
-    if (!cuda_copy_h2d_async(d_state_base_, cp.state_bytes.data(), state_zero_bytes_, stream_, err)) {
+    if (!cuda_copy_h2d_async(seq_.d_state_base, cp.state_bytes.data(), seq_.state_zero_bytes, dev_.stream, err)) {
         return fail_and_reset();
     }
-    if (drafter_) {
-        if (!drafter_->restore_ring_checkpoint(cp.dflash_ring_bytes, stream_, err)) return fail_and_reset();
+    if (shared_.drafter) {
+        if (!shared_.drafter->restore_ring_checkpoint(cp.dflash_ring_bytes, dev_.stream, err)) return fail_and_reset();
     }
     const uint64_t layer_stride = kv_layer_stride();
     const uint64_t idx_pool_off = kv_idx_pool_off();
     const uint64_t idx_layer_stride = kv_idx_layer_stride();
     for (uint32_t p = 0; p < cp.kv_pages; ++p) {
         const uint8_t* page_src = cp.kv_page_data[p]->data();
-        if (kv_pages_[p].in_vram) {
-            if (!cuda_copy_h2d_async(kv_pages_[p].dev_ptr, page_src, page_bytes, stream_, err)) {
+        if (seq_.kv_pages[p].in_vram) {
+            if (!cuda_copy_h2d_async(seq_.kv_pages[p].dev_ptr, page_src, page_bytes, dev_.stream, err)) {
                 return fail_and_reset();
             }
-        } else if (kv_pages_[p].host_ptr) {
-            std::memcpy(kv_pages_[p].host_ptr, page_src, page_bytes);
-            if (kv_pages_[p].idx_vram_ptr != nullptr) {
+        } else if (seq_.kv_pages[p].host_ptr) {
+            std::memcpy(seq_.kv_pages[p].host_ptr, page_src, page_bytes);
+            if (seq_.kv_pages[p].idx_vram_ptr != nullptr) {
                 for (uint32_t ql = 0u; ql < Qwen4A3BShape::kNumQsaLayers; ++ql) {
                     const uint8_t* src_idx = page_src +
                                              static_cast<size_t>(ql) * layer_stride + idx_pool_off;
-                    uint8_t* dst_idx = kv_pages_[p].idx_vram_ptr + static_cast<size_t>(ql) * idx_layer_stride;
-                    if (!cuda_copy_h2d_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) {
+                    uint8_t* dst_idx = seq_.kv_pages[p].idx_vram_ptr + static_cast<size_t>(ql) * idx_layer_stride;
+                    if (!cuda_copy_h2d_async(dst_idx, src_idx, idx_layer_stride, dev_.stream, err)) {
                         return fail_and_reset();
                     }
                 }
-            } else if (kv_pages_[p].idx_host_ptr != nullptr) {
-                auto* idx_dst = static_cast<uint8_t*>(kv_pages_[p].idx_host_ptr);
+            } else if (seq_.kv_pages[p].idx_host_ptr != nullptr) {
+                auto* idx_dst = static_cast<uint8_t*>(seq_.kv_pages[p].idx_host_ptr);
                 for (uint32_t ql = 0u; ql < Qwen4A3BShape::kNumQsaLayers; ++ql) {
                     std::memcpy(idx_dst + static_cast<size_t>(ql) * idx_layer_stride,
                                 page_src + static_cast<size_t>(ql) * layer_stride + idx_pool_off,
                                 static_cast<size_t>(idx_layer_stride));
                 }
             }
-        } else if (kv_pages_[p].nvme_slot >= 0) {
+        } else if (seq_.kv_pages[p].nvme_slot >= 0) {
             if (!write_live_kv_page(p, page_src, err)) return fail_and_reset();
         } else {
             err = "live KV page has no backing storage during checkpoint restore";
             return fail_and_reset();
         }
     }
-    if (!cuda_stream_sync(stream_, err)) return fail_and_reset();
+    if (!cuda_stream_sync(dev_.stream, err)) return fail_and_reset();
 
     // Commit live logical history ONLY after all state, KV pages, and indexer slices are fully restored.
-    history_tokens_ = cp.tokens;
+    seq_.history_tokens = cp.tokens;
     ngram_rebuild();
-    pos_ = cp.pos;
-    rope_delta_ = cp.rope_delta;
-    has_multimodal_history_ = !cp.image_spans.empty();
-    history_image_spans_ = cp.image_spans;
-    prev_tok1_ = cp.prev_tok1;
-    prev_tok2_ = cp.prev_tok2;
+    seq_.pos = cp.pos;
+    seq_.rope_delta = cp.rope_delta;
+    seq_.has_multimodal_history = !cp.image_spans.empty();
+    seq_.history_image_spans = cp.image_spans;
+    seq_.prev_tok1 = cp.prev_tok1;
+    seq_.prev_tok2 = cp.prev_tok2;
     cp.last_used_seq = radix_cache_.next_lru();
-    if (drafter_) {
-        drafter_->reset_supplement();
-        drafter_->add_supplement_tokens(history_tokens_.data(), static_cast<uint32_t>(history_tokens_.size()));
+    if (shared_.drafter) {
+        shared_.drafter->reset_supplement();
+        shared_.drafter->add_supplement_tokens(seq_.history_tokens.data(), static_cast<uint32_t>(seq_.history_tokens.size()));
     }
-    draft_oov_rej_ = 0;
-    draft_oov_rounds_ = 0;
+    seq_.draft_oov_rej = 0;
+    seq_.draft_oov_rounds = 0;
     round_decode_hits_ = 0;
     round_decode_misses_ = 0;
     decode_miss_ema_ = 0.25f;
     mut_guard.commit();
-    EXTENSA_ASSERT(static_cast<size_t>(pos_) == history_tokens_.size());
+    EXTENSA_ASSERT(static_cast<size_t>(seq_.pos) == seq_.history_tokens.size());
     return true;
 }
 
@@ -1149,10 +1149,10 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
     err.clear();
 
     if (cancel.is_cancelled()) return Status::Preempted;
-    if (has_multimodal_history_ || !cuda_is_healthy() || base_tokens.empty() || suffix_tokens.empty()) {
+    if (seq_.has_multimodal_history || !cuda_is_healthy() || base_tokens.empty() || suffix_tokens.empty()) {
         return Status::Skipped;
     }
-    if (base_tokens.size() >= max_ctx_ || suffix_tokens.size() >= max_ctx_ - base_tokens.size()) {
+    if (base_tokens.size() >= shared_.max_ctx || suffix_tokens.size() >= shared_.max_ctx - base_tokens.size()) {
         return Status::Skipped;
     }
 
@@ -1165,9 +1165,9 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
     if (radix_cache_.find_exact(target_tokens) != nullptr) {
         return Status::Skipped;
     }
-    if (is_live_clean() && history_tokens_.size() == target_tokens.size() &&
-        static_cast<size_t>(pos_) == target_tokens.size() &&
-        std::equal(history_tokens_.begin(), history_tokens_.end(), target_tokens.begin())) {
+    if (is_live_clean() && seq_.history_tokens.size() == target_tokens.size() &&
+        static_cast<size_t>(seq_.pos) == target_tokens.size() &&
+        std::equal(seq_.history_tokens.begin(), seq_.history_tokens.end(), target_tokens.begin())) {
         return Status::Skipped;
     }
 
@@ -1180,17 +1180,17 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
     // before restoring base_cp so clients that resend reasoning on Turn 2 keep fast radix restore
     // instead of replaying Turn 1 from base_cp!
     const bool already_at_base =
-        (is_live_clean() && history_tokens_.size() == base_tokens.size() &&
-         static_cast<size_t>(pos_) == base_tokens.size() &&
-         std::equal(history_tokens_.begin(), history_tokens_.end(), base_tokens.begin()));
+        (is_live_clean() && seq_.history_tokens.size() == base_tokens.size() &&
+         static_cast<size_t>(seq_.pos) == base_tokens.size() &&
+         std::equal(seq_.history_tokens.begin(), seq_.history_tokens.end(), base_tokens.begin()));
     if (!already_at_base) {
-        if (is_live_clean() && history_tokens_.size() > base_tokens.size() &&
-            static_cast<size_t>(pos_) == history_tokens_.size()) {
+        if (is_live_clean() && seq_.history_tokens.size() > base_tokens.size() &&
+            static_cast<size_t>(seq_.pos) == seq_.history_tokens.size()) {
             std::string perr;
             if (!save_checkpoint_entry(perr, /*force_streaming_flush=*/false, nullptr,
                                        RadixPrefixCache::Role::Optional, /*skip_disk_save=*/true)) {
                 err = perr.empty() ? "failed to park live branch before compaction" : perr;
-                engine_state_ = EngineState::Dirty;
+                seq_.engine_state = EngineState::Dirty;
                 out_engine_dirty = true;
                 return Status::Error;
             }
@@ -1199,7 +1199,7 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
             }
             // If RAM admission declined parking the uncompacted live branch (e.g. low host memory),
             // keep the live branch intact rather than overwriting it without a RAM fallback.
-            if (radix_cache_.find_exact(history_tokens_) == nullptr) {
+            if (radix_cache_.find_exact(seq_.history_tokens) == nullptr) {
                 return Status::Skipped;
             }
             base_cp = radix_cache_.find_exact(base_tokens);
@@ -1208,7 +1208,7 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
             }
         }
         if (!restore_checkpoint_entry(*base_cp, err)) {
-            engine_state_ = EngineState::Dirty;
+            seq_.engine_state = EngineState::Dirty;
             out_engine_dirty = true;
             return Status::Error;
         }
@@ -1227,7 +1227,7 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
         // The pre-<think> base_cp remains intact and protected in radix_cache_.
         std::string rerr;
         if (!reset(rerr)) {
-            engine_state_ = EngineState::Dirty;
+            seq_.engine_state = EngineState::Dirty;
             out_engine_dirty = true;
             err = rerr.empty() ? "post-cancel engine reset failed" : ("post-cancel engine reset failed: " + rerr);
             return Status::Error;
@@ -1243,7 +1243,7 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
 
     // Store as Optional leaf so base_cp stays Role::Prompt-protected while sharing all completed KV pages!
     if (!save_checkpoint_entry(err, /*force_streaming_flush=*/false, nullptr, RadixPrefixCache::Role::Optional)) {
-        engine_state_ = EngineState::Dirty;
+        seq_.engine_state = EngineState::Dirty;
         out_engine_dirty = true;
         return Status::Error;
     }
@@ -1253,7 +1253,7 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
 bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, uint32_t* out_loaded) {
     using S = Qwen4A3BShape;
     if (out_loaded) *out_loaded = 0;
-    if (path.empty() || !w_ || w_->expert_cache_slots == 0) return true;
+    if (path.empty() || !shared_.w || shared_.w->expert_cache_slots == 0) return true;
     if (free_slot_cursor_ >= S::kTotalExperts) {
         if (out_loaded) *out_loaded = S::kTotalExperts;
         return true;  // All 10,240 experts already resident in VRAM (24-128 GB GPU fast path!)
@@ -1270,7 +1270,7 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     std::vector<uint32_t> order;
     order.reserve(S::kTotalExperts);
     for (uint32_t gid = 0; gid < S::kTotalExperts; ++gid) {
-        if (!w_->is_expert_cpu_only(gid)) order.push_back(gid);
+        if (!shared_.w->is_expert_cpu_only(gid)) order.push_back(gid);
     }
     std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return scores[a] > scores[b]; });
 
@@ -1290,7 +1290,7 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
 
     // Drain any active promotions first
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
-    if (!cuda_stream_sync(copy_stream_, err)) return false;
+    if (!cuda_stream_sync(dev_.copy_stream, err)) return false;
     for (auto& ps : promo_ring_) ps.active = false;
 
     lrfu_inv_decay_ = 1.0;
@@ -1300,18 +1300,18 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     std::fill(slot_to_expert_.begin(), slot_to_expert_.end(), -1);
     free_slot_cursor_ = 0;
 
-    uint8_t* cache_base = w_->expert_cache_vram.base();
-    const uint8_t* host_base = w_->pinned_experts.host_base();
-    const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
+    uint8_t* cache_base = shared_.w->expert_cache_vram.base();
+    const uint8_t* host_base = shared_.w->pinned_experts.host_base();
+    const uint64_t slot_bytes = shared_.w->expert_layout.slot_bytes;
 
     // --expert-store mmap (MADV_RANDOM): pipeline readahead with a bounded sliding window (~54 MiB)
     // so large warm caches do not over-prefetch and evict early pages before the copy loop reaches them.
-    const bool file_backed = w_->pinned_experts.is_file_backed();
+    const bool file_backed = shared_.w->pinned_experts.is_file_backed();
     constexpr uint32_t kWarmLookahead = 32u;
     if (file_backed) {
         const uint32_t init_n = std::min(to_load, kWarmLookahead);
         for (uint32_t slot = 0; slot < init_n; ++slot) {
-            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot]) * slot_bytes,
+            shared_.w->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot]) * slot_bytes,
                                                slot_bytes);
         }
     }
@@ -1321,33 +1321,33 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     uint32_t bounce_seq = 0u;
     for (uint32_t slot = 0; slot < to_load; ++slot) {
         if (file_backed && slot + kWarmLookahead < to_load) {
-            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot + kWarmLookahead]) * slot_bytes,
+            shared_.w->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot + kWarmLookahead]) * slot_bytes,
                                                slot_bytes);
         }
         const uint32_t gid = order[slot];
         const uint64_t exp_off = static_cast<uint64_t>(gid) * slot_bytes;
         const uint8_t* src_host = host_base + exp_off;
         uint8_t* dst_vram = cache_base + static_cast<uint64_t>(slot) * slot_bytes;
-        if (w_->pinned_experts.is_range_fully_pinned(exp_off, slot_bytes)) {
-            if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, slot_bytes, copy_stream_, err)) return false;
+        if (shared_.w->pinned_experts.is_range_fully_pinned(exp_off, slot_bytes)) {
+            if (!shared_.w->pinned_experts.copy_h2d_async(dst_vram, exp_off, slot_bytes, dev_.copy_stream, err)) return false;
         } else {
             auto& ps = promo_ring_[bounce_seq % kPromoRing];
             if (bounce_seq >= kPromoRing) {
                 if (!cuda_event_sync(ps.ev_done, err)) return false;
             }
             std::memcpy(ps.h_bounce, src_host, slot_bytes);
-            if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, slot_bytes, copy_stream_, err)) return false;
-            if (!cuda_event_record(ps.ev_done, copy_stream_, err)) return false;
+            if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, slot_bytes, dev_.copy_stream, err)) return false;
+            if (!cuda_event_record(ps.ev_done, dev_.copy_stream, err)) return false;
             ++bounce_seq;
         }
         expert_to_slot_[gid] = static_cast<int32_t>(slot);
         slot_to_expert_[slot] = static_cast<int32_t>(gid);
     }
-    if (!cuda_stream_sync(copy_stream_, err)) return false;
+    if (!cuda_stream_sync(dev_.copy_stream, err)) return false;
     // B5: Free duplicate OS page cache for all VRAM-resident experts (~5.45 GiB on 16 GB laptops).
     if (file_backed) {
         for (uint32_t slot = 0; slot < to_load; ++slot) {
-            w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(order[slot]) * slot_bytes,
+            shared_.w->pinned_experts.advise_dontneed(static_cast<uint64_t>(order[slot]) * slot_bytes,
                                                slot_bytes);
         }
     }
@@ -1386,11 +1386,11 @@ int32_t Qwen4Engine::try_claim_inplace_victim(uint32_t layer_idx, float proj_sco
 void Qwen4Engine::apply_deferred_round_bookkeeping() {
     using S = Qwen4A3BShape;
     // Harvest asynchronous online GPU-arm probe if ready (zero stream sync!).
-    if (arm_probe_pending_ && ev_arm_start_ != nullptr && ev_arm_end_ != nullptr &&
-        cuda_event_query_ready(ev_arm_end_)) {
-        const double g_ms = static_cast<double>(cuda_event_elapsed_ms(ev_arm_start_, ev_arm_end_));
-        update_gpu_arm_ema(gpu_base_ms_, gpu_per_hit_ms_, arm_probe_hits_, g_ms);
-        arm_probe_pending_ = false;
+    if (dev_.arm_probe_pending && dev_.ev_arm_start != nullptr && dev_.ev_arm_end != nullptr &&
+        cuda_event_query_ready(dev_.ev_arm_end)) {
+        const double g_ms = static_cast<double>(cuda_event_elapsed_ms(dev_.ev_arm_start, dev_.ev_arm_end));
+        update_gpu_arm_ema(gpu_base_ms_, gpu_per_hit_ms_, dev_.arm_probe_hits, g_ms);
+        dev_.arm_probe_pending = false;
     }
     if (!round_log_has_pending_) return;
 
@@ -1439,7 +1439,7 @@ void Qwen4Engine::apply_deferred_round_bookkeeping() {
             const uint32_t cnt = static_cast<uint32_t>(log.miss_cnt[i]);
             expert_lrfu_[gid] += static_cast<float>(static_cast<double>(lrfu_sublinear_weight(cnt)) * scale);
 
-            if (active_expert_slots_ < S::kTopK || expert_to_slot_[gid] >= 0 || (w_ && w_->is_expert_cpu_only(gid))) continue;
+            if (active_expert_slots_ < S::kTopK || expert_to_slot_[gid] >= 0 || (shared_.w && shared_.w->is_expert_cpu_only(gid))) continue;
             const uint32_t prev_step = expert_last_miss_step_[gid];
             expert_last_miss_step_[gid] = cur_step;
             const uint32_t steps_since =
@@ -1520,7 +1520,7 @@ void Qwen4Engine::seed_promo_backlog(const std::vector<float>& prompt_hits) {
     std::vector<uint32_t> cand;
     cand.reserve(512u);
     for (uint32_t g = 0u; g < S::kTotalExperts; ++g) {
-        if (expert_to_slot_[g] < 0 && !(w_ && w_->is_expert_cpu_only(g)) &&
+        if (expert_to_slot_[g] < 0 && !(shared_.w && shared_.w->is_expert_cpu_only(g)) &&
             g < prompt_hits.size() && prompt_hits[g] > 0.0f && expert_lrfu_[g] > 0.0f) {
             cand.push_back(g);
         }
@@ -1538,8 +1538,8 @@ void Qwen4Engine::seed_promo_backlog(const std::vector<float>& prompt_hits) {
 void Qwen4Engine::publish_in_place_promos() {
     using S = Qwen4A3BShape;
     if (in_place_round_promos_.empty()) return;
-    const bool file_backed = (w_ != nullptr && w_->pinned_experts.is_file_backed());
-    const uint64_t slot_bytes = (w_ != nullptr) ? w_->expert_layout.slot_bytes : S::kExpertSlotBytes;
+    const bool file_backed = (shared_.w != nullptr && shared_.w->pinned_experts.is_file_backed());
+    const uint64_t slot_bytes = (shared_.w != nullptr) ? shared_.w->expert_layout.slot_bytes : S::kExpertSlotBytes;
     for (const auto& pp : in_place_round_promos_) {
         promo_queued_bit_[pp.expert_gid] = 0;
         miss_seen_bit_[pp.expert_gid] = 0;
@@ -1550,7 +1550,7 @@ void Qwen4Engine::publish_in_place_promos() {
             heap_push(pp.vram_slot);
             device_expert_map_dirty_ = true;
             if (file_backed) {
-                w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * slot_bytes,
+                shared_.w->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * slot_bytes,
                                                    slot_bytes);
             }
         }
@@ -1564,19 +1564,19 @@ bool Qwen4Engine::drain_round_promotions(bool blocking, std::string& err) {
         apply_deferred_round_bookkeeping();
     }
     if (!in_place_round_promos_.empty()) {
-        if (blocking && copy_stream_ != nullptr) {
-            if (!cuda_stream_sync(copy_stream_, err)) return false;
+        if (blocking && dev_.copy_stream != nullptr) {
+            if (!cuda_stream_sync(dev_.copy_stream, err)) return false;
         }
         publish_in_place_promos();
     }
     if (pending_round_promos_.empty()) return true;
     if (blocking) {
-        if (!cuda_event_sync(ev_promo_batch_done_, err)) return false;
-    } else if (!cuda_event_query_ready(ev_promo_batch_done_)) {
+        if (!cuda_event_sync(dev_.ev_promo_batch_done, err)) return false;
+    } else if (!cuda_event_query_ready(dev_.ev_promo_batch_done)) {
         return true;
     }
-    const bool file_backed = (w_ != nullptr && w_->pinned_experts.is_file_backed());
-    const uint64_t slot_bytes = (w_ != nullptr) ? w_->expert_layout.slot_bytes : S::kExpertSlotBytes;
+    const bool file_backed = (shared_.w != nullptr && shared_.w->pinned_experts.is_file_backed());
+    const uint64_t slot_bytes = (shared_.w != nullptr) ? shared_.w->expert_layout.slot_bytes : S::kExpertSlotBytes;
     for (const auto& pp : pending_round_promos_) {
         if (pp.vram_slot < active_expert_slots_) {
             slot_to_expert_[pp.vram_slot] = static_cast<int32_t>(pp.expert_gid);
@@ -1585,7 +1585,7 @@ bool Qwen4Engine::drain_round_promotions(bool blocking, std::string& err) {
             heap_push(pp.vram_slot);
             device_expert_map_dirty_ = true;
             if (file_backed) {
-                w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * slot_bytes,
+                shared_.w->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * slot_bytes,
                                                    slot_bytes);
             }
         }
@@ -1647,8 +1647,8 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         finalize_queue(/*clear_all=*/false);
         return false;
     }
-    if (!pending_round_promos_.empty() || active_expert_slots_ < S::kTopK || !w_ ||
-        !w_->expert_cache_vram.base() || !w_->pinned_experts.host_base()) {
+    if (!pending_round_promos_.empty() || active_expert_slots_ < S::kTopK || !shared_.w ||
+        !shared_.w->expert_cache_vram.base() || !shared_.w->pinned_experts.host_base()) {
         finalize_queue(/*clear_all=*/false);
         return true;
     }
@@ -1672,14 +1672,14 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
                                (rounds_since_prefill_ <= 4u && round_miss_rate >= 0.30f) ||
                                (round_miss_rate >= decode_miss_ema_ + 0.08f && round_miss_rate >= 0.35f));
     const float hyst = severe_spike ? 1.06f : 1.15f;
-    uint8_t* cache_base = w_->expert_cache_vram.base();
-    const uint8_t* host_base = w_->pinned_experts.host_base();
-    const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
+    uint8_t* cache_base = shared_.w->expert_cache_vram.base();
+    const uint8_t* host_base = shared_.w->pinned_experts.host_base();
+    const uint64_t slot_bytes = shared_.w->expert_layout.slot_bytes;
 
     bool waited_stream = false;
     uint32_t launched = 0u;
     uint32_t bounce_seq = 0u;
-    const bool file_backed = w_->pinned_experts.is_file_backed();
+    const bool file_backed = shared_.w->pinned_experts.is_file_backed();
     // B5: Pipeline advise_willneed 4 slots ahead for mmap / unpinned candidates & recycle promo_ring_
     // with CUDA event waits so mmap promotions are NOT capped at kPromoRing=8!
     constexpr size_t kMmapLookahead = 4u;
@@ -1687,8 +1687,8 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         size_t adv_n = 0u;
         for (size_t qi = 0; qi < active_q.size() && adv_n < kMmapLookahead; ++qi) {
             const uint32_t g = active_q[qi];
-            if (expert_to_slot_[g] < 0 && !w_->is_expert_cpu_only(g)) {
-                w_->pinned_experts.advise_willneed_if_cold(static_cast<uint64_t>(g) * slot_bytes,
+            if (expert_to_slot_[g] < 0 && !shared_.w->is_expert_cpu_only(g)) {
+                shared_.w->pinned_experts.advise_willneed_if_cold(static_cast<uint64_t>(g) * slot_bytes,
                                                            slot_bytes);
                 ++adv_n;
             }
@@ -1699,21 +1699,21 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
     for (size_t qi = 0; qi < active_q.size(); ++qi) {
         const uint32_t gid = active_q[qi];
         if (launched >= max_burst) break;
-        if (expert_to_slot_[gid] >= 0 || w_->is_expert_cpu_only(gid)) {
+        if (expert_to_slot_[gid] >= 0 || shared_.w->is_expert_cpu_only(gid)) {
             promo_queued_bit_[gid] = 0;
             continue;
         }
 
         if (file_backed && qi + kMmapLookahead < active_q.size()) {
             const uint32_t fg = active_q[qi + kMmapLookahead];
-            if (expert_to_slot_[fg] < 0 && !w_->is_expert_cpu_only(fg)) {
-                w_->pinned_experts.advise_willneed_if_cold(static_cast<uint64_t>(fg) * slot_bytes,
+            if (expert_to_slot_[fg] < 0 && !shared_.w->is_expert_cpu_only(fg)) {
+                shared_.w->pinned_experts.advise_willneed_if_cold(static_cast<uint64_t>(fg) * slot_bytes,
                                                            slot_bytes);
             }
         }
 
         const uint64_t exp_off = static_cast<uint64_t>(gid) * slot_bytes;
-        const bool exp_pinned = w_->pinned_experts.is_range_fully_pinned(exp_off, slot_bytes);
+        const bool exp_pinned = shared_.w->pinned_experts.is_range_fully_pinned(exp_off, slot_bytes);
         uint32_t ring_idx = 0u;
         if (!exp_pinned) {
             bool found_ring = false;
@@ -1746,9 +1746,9 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
 
         if (!waited_stream) {
             if (!pre_recorded_wait) {
-                if (!cuda_event_record(ev_promo_wait_, stream_, err)) { finalize_queue(true); return false; }
+                if (!cuda_event_record(dev_.ev_promo_wait, dev_.stream, err)) { finalize_queue(true); return false; }
             }
-            if (!cuda_stream_wait_event(copy_stream_, ev_promo_wait_, err)) { finalize_queue(true); return false; }
+            if (!cuda_stream_wait_event(dev_.copy_stream, dev_.ev_promo_wait, err)) { finalize_queue(true); return false; }
             waited_stream = true;
         }
         uint8_t* dst_vram = cache_base + static_cast<uint64_t>(victim) * slot_bytes;
@@ -1760,11 +1760,11 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
                 if (!cuda_event_sync(ps.ev_done, err)) { finalize_queue(true); return false; }
             }
             std::memcpy(ps.h_bounce, host_base + exp_off, slot_bytes);
-            if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, slot_bytes, copy_stream_, err)) {
+            if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, slot_bytes, dev_.copy_stream, err)) {
                 finalize_queue(true);
                 return false;
             }
-            if (!cuda_event_record(ps.ev_done, copy_stream_, err)) {
+            if (!cuda_event_record(ps.ev_done, dev_.copy_stream, err)) {
                 finalize_queue(true);
                 return false;
             }
@@ -1776,13 +1776,13 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         ++launched;
     }
     if (!pinned_batch.empty()) {
-        if (!w_->pinned_experts.copy_h2d_batch_async(pinned_batch.data(), pinned_batch.size(), copy_stream_, err)) {
+        if (!shared_.w->pinned_experts.copy_h2d_batch_async(pinned_batch.data(), pinned_batch.size(), dev_.copy_stream, err)) {
             finalize_queue(true);
             return false;
         }
     }
     if (!pending_round_promos_.empty()) {
-        if (!cuda_event_record(ev_promo_batch_done_, copy_stream_, err)) { finalize_queue(true); return false; }
+        if (!cuda_event_record(dev_.ev_promo_batch_done, dev_.copy_stream, err)) { finalize_queue(true); return false; }
     }
     finalize_queue(/*clear_all=*/false);
     return true;
@@ -1836,10 +1836,10 @@ bool Qwen4Engine::submit_decode_ple(const uint64_t* rows, uint32_t tokens, uint8
     EXTENSA_ASSERT(tokens <= kMaxVerifyWindow);
     batch.misses = 0;
     batch.count = 0;
-    if (w_->ple.is_ram_resident()) {
+    if (shared_.w->ple.is_ram_resident()) {
         // Page-cache resident table: copy straight from the mapping (0 io_uring syscalls; finish is a no-op).
         const uint32_t n = tokens * S::kPleNumHeads;
-        w_->ple.fetch_rows_ram(rows, n, dst);
+        shared_.w->ple.fetch_rows_ram(rows, n, dst);
         stats_.ple_ram_hits += n;
         return true;
     }
@@ -1869,11 +1869,11 @@ bool Qwen4Engine::submit_decode_ple(const uint64_t* rows, uint32_t tokens, uint8
         const size_t start = bytes;
         const size_t limit = tokens == 1 ? next + 1 : batch.misses;
         auto& read = batch.reads[batch.count++];
-        read = plan_ple_run(w_->ple, batch.rows, limit, next, bytes, batch.offsets);
+        read = plan_ple_run(shared_.w->ple, batch.rows, limit, next, bytes, batch.offsets);
         EXTENSA_ASSERT(bytes <= sizeof(batch.data));
         read.dst = batch.data + start;
     }
-    if (!w_->ple.io.submit_batch(batch.reads, batch.count, err)) return false;
+    if (!shared_.w->ple.io.submit_batch(batch.reads, batch.count, err)) return false;
     stats_.ple_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;
 }
@@ -1885,7 +1885,7 @@ bool Qwen4Engine::finish_decode_ple(uint8_t* dst, std::string& err) {
     if (!batch.count) return true;
     // Charge only the time on the host critical path, excluding overlapped work.
     const auto t0 = std::chrono::steady_clock::now();
-    if (!w_->ple.io.wait_batch(err)) return false;
+    if (!shared_.w->ple.io.wait_batch(err)) return false;
     stats_.ple_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     stats_.ple_ssd_reads += batch.count;
     for (size_t i = 0; i < batch.misses; ++i) {
@@ -1919,8 +1919,8 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
         }
     };
     const uint32_t total = n_tok * S::kPleNumHeads;
-    if (w_->ple.is_ram_resident()) {
-        w_->ple.fetch_rows_ram(row_ids, total, dst_fp8);
+    if (shared_.w->ple.is_ram_resident()) {
+        shared_.w->ple.fetch_rows_ram(row_ids, total, dst_fp8);
         add_ram_hits(total);
         return true;
     }
@@ -1949,7 +1949,7 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
         std::vector<uint64_t> uniq_rows;
         std::vector<uint32_t> sorted_pos;
         std::vector<uint32_t> sorted_uidx;
-        const bool can_pack = (total < (1u << 20)) && (w_->ple.total_rows < (1ull << 44));
+        const bool can_pack = (total < (1u << 20)) && (shared_.w->ple.total_rows < (1ull << 44));
         if (can_pack) {
             std::vector<uint64_t> packed(miss_rows.size());
             for (size_t i = 0; i < miss_rows.size(); ++i) {
@@ -1983,7 +1983,7 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
             }
         }
 
-        const bool can_coalesce = (w_->ple.rows_per_shard > 0u) && (uniq_rows.size() > 1u);
+        const bool can_coalesce = (shared_.w->ple.rows_per_shard > 0u) && (uniq_rows.size() > 1u);
 
         const auto t0 = std::chrono::steady_clock::now();
         if (can_coalesce) {
@@ -1995,7 +1995,7 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
             size_t total_coal_bytes = 0u;
             size_t u = 0u;
             while (u < uniq_rows.size()) {
-                reqs.push_back(plan_ple_run(w_->ple, uniq_rows.data(), uniq_rows.size(), u,
+                reqs.push_back(plan_ple_run(shared_.w->ple, uniq_rows.data(), uniq_rows.size(), u,
                                             total_coal_bytes, uniq_buf_off.data()));
             }
             std::vector<uint8_t> coal_buf(total_coal_bytes);
@@ -2004,7 +2004,7 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
                 req.dst = coal_buf.data() + offset;
                 offset += req.nbytes;
             }
-            if (!w_->ple.io.read_batch(reqs.data(), reqs.size(), err)) return false;
+            if (!shared_.w->ple.io.read_batch(reqs.data(), reqs.size(), err)) return false;
             add_ssd_io(reqs.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 
             for (size_t i = 0; i < sorted_pos.size(); ++i) {
@@ -2024,7 +2024,7 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
             // Submit in batches of up to 128 unique rows (matches IoUringStore queue_depth=128)
             for (size_t off = 0; off < uniq_rows.size(); off += 128u) {
                 const size_t cnt = std::min<size_t>(128u, uniq_rows.size() - off);
-                if (!w_->ple.fetch_rows(uniq_rows.data() + off, cnt, tmp.data() + off * S::kPleRowDim, err)) return false;
+                if (!shared_.w->ple.fetch_rows(uniq_rows.data() + off, cnt, tmp.data() + off * S::kPleRowDim, err)) return false;
             }
             add_ssd_io(uniq_rows.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 
@@ -2049,8 +2049,8 @@ bool Qwen4Engine::fetch_ple_with_cache(const uint64_t row_ids[Qwen4A3BShape::kPl
                                        uint8_t* dst_2048,
                                        std::string& err) {
     using S = Qwen4A3BShape;
-    if (w_->ple.is_ram_resident()) {
-        w_->ple.fetch_rows_ram(row_ids, S::kPleNumHeads, dst_2048);
+    if (shared_.w->ple.is_ram_resident()) {
+        shared_.w->ple.fetch_rows_ram(row_ids, S::kPleNumHeads, dst_2048);
         stats_.ple_ram_hits += S::kPleNumHeads;
         return true;
     }
@@ -2075,7 +2075,7 @@ bool Qwen4Engine::fetch_ple_with_cache(const uint64_t row_ids[Qwen4A3BShape::kPl
     if (n_miss > 0) {
         uint8_t tmp[S::kPleNumHeads * S::kPleRowDim];
         const auto t0 = std::chrono::steady_clock::now();
-        if (!w_->ple.fetch_rows(miss_rows, n_miss, tmp, err)) return false;
+        if (!shared_.w->ple.fetch_rows(miss_rows, n_miss, tmp, err)) return false;
         stats_.ple_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         stats_.ple_ssd_reads += n_miss;
 

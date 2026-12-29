@@ -20,8 +20,8 @@ namespace extensa::models::qwen4_moe {
 
 bool Qwen4Engine::copy_logits_to_host(std::vector<float>& out_logits, std::string& err) {
     out_logits.resize(Qwen4A3BShape::kVocabSize);
-    if (!cuda_copy_d2h_async(out_logits.data(), d_logits_, out_logits.size() * sizeof(float), stream_, err)) return false;
-    return cuda_stream_sync(stream_, err);
+    if (!cuda_copy_d2h_async(out_logits.data(), d_logits_, out_logits.size() * sizeof(float), dev_.stream, err)) return false;
+    return cuda_stream_sync(dev_.stream, err);
 }
 
 bool Qwen4Engine::sample_next(const SamplingParams& params,
@@ -73,13 +73,13 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
                 // Phase 13A: Use d_b_tmp8192_ (262,144 floats = 1 MiB, free before topk/argmax!) for up to 65,536 unique tokens.
                 auto* d_pen_ids = reinterpret_cast<int32_t*>(d_b_tmp8192_);
                 auto* d_pen_cnt = reinterpret_cast<uint32_t*>(d_b_tmp8192_ + kMaxGpuPenUnique);
-                if (!cuda_copy_h2d_async(d_pen_ids, pen_ids.data(), pen_ids.size() * sizeof(int32_t), stream_, err))
+                if (!cuda_copy_h2d_async(d_pen_ids, pen_ids.data(), pen_ids.size() * sizeof(int32_t), dev_.stream, err))
                     return false;
-                if (!cuda_copy_h2d_async(d_pen_cnt, pen_counts.data(), pen_counts.size() * sizeof(uint32_t), stream_, err))
+                if (!cuda_copy_h2d_async(d_pen_cnt, pen_counts.data(), pen_counts.size() * sizeof(uint32_t), dev_.stream, err))
                     return false;
                 if (!kernels::apply_repetition_penalty_batch(
                         d_logits_, 1u, S::kVocabSize, d_pen_ids, d_pen_cnt, static_cast<uint32_t>(pen_ids.size()),
-                        nullptr, 0u, params.repetition_penalty, stream_, err)) {
+                        nullptr, 0u, params.repetition_penalty, dev_.stream, err)) {
                     return false;
                 }
             }
@@ -97,14 +97,14 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
             auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
             auto* d_tk_vals = d_b_tmp4096_ + kGramTopK;
             if (!kernels::topk_batch_f32(d_logits_, 1u, S::kVocabSize, kGramTopK, d_b_tmp8192_, d_tk_ids, d_tk_vals,
-                                         stream_, err)) {
+                                         dev_.stream, err)) {
                 return false;
             }
             int32_t h_ids[kGramTopK]{};
             float h_vals[kGramTopK]{};
-            if (!cuda_copy_d2h_async(h_ids, d_tk_ids, kGramTopK * sizeof(int32_t), stream_, err)) return false;
-            if (!cuda_copy_d2h_async(h_vals, d_tk_vals, kGramTopK * sizeof(float), stream_, err)) return false;
-            if (!cuda_stream_sync(stream_, err)) return false;
+            if (!cuda_copy_d2h_async(h_ids, d_tk_ids, kGramTopK * sizeof(int32_t), dev_.stream, err)) return false;
+            if (!cuda_copy_d2h_async(h_vals, d_tk_vals, kGramTopK * sizeof(float), dev_.stream, err)) return false;
+            if (!cuda_stream_sync(dev_.stream, err)) return false;
             for (uint32_t i = 0u; i < kGramTopK; ++i) {
                 if (grammar->is_token_allowed(grammar->state(), h_ids[i])) {
                     allowed.emplace_back(h_vals[i], h_ids[i]);
@@ -149,7 +149,7 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
         }
         float norm_sum = 0.0f;
         for (uint32_t i = 0u; i < cut; ++i) norm_sum += probs[i];
-        float r = ops::philox_u01(params.seed, static_cast<uint32_t>(pos_), ops::kPhiloxSample) * norm_sum;
+        float r = ops::philox_u01(params.seed, static_cast<uint32_t>(seq_.pos), ops::kPhiloxSample) * norm_sum;
         for (uint32_t i = 0u; i < cut; ++i) {
             r -= probs[i];
             if (r <= 0.0f) {
@@ -171,14 +171,14 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
             auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
             auto* d_tk_vals = d_b_tmp4096_ + kGramTopK;
             if (!kernels::topk_batch_f32(d_logits_, 1u, S::kVocabSize, kGramTopK, d_b_tmp8192_, d_tk_ids, d_tk_vals,
-                                         stream_, err)) {
+                                         dev_.stream, err)) {
                 return false;
             }
             int32_t h_ids[kGramTopK]{};
             float h_vals[kGramTopK]{};
-            if (!cuda_copy_d2h_async(h_ids, d_tk_ids, kGramTopK * sizeof(int32_t), stream_, err)) return false;
-            if (!cuda_copy_d2h_async(h_vals, d_tk_vals, kGramTopK * sizeof(float), stream_, err)) return false;
-            if (!cuda_stream_sync(stream_, err)) return false;
+            if (!cuda_copy_d2h_async(h_ids, d_tk_ids, kGramTopK * sizeof(int32_t), dev_.stream, err)) return false;
+            if (!cuda_copy_d2h_async(h_vals, d_tk_vals, kGramTopK * sizeof(float), dev_.stream, err)) return false;
+            if (!cuda_stream_sync(dev_.stream, err)) return false;
             for (uint32_t i = 0u; i < kGramTopK; ++i) {
                 if (tool_choice->is_token_allowed(tool_choice->state(), h_ids[i])) {
                     allowed.emplace_back(h_vals[i], h_ids[i]);
@@ -225,7 +225,7 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
         }
         float norm_sum = 0.0f;
         for (uint32_t i = 0u; i < cut; ++i) norm_sum += probs[i];
-        float r = ops::philox_u01(params.seed, static_cast<uint32_t>(pos_), ops::kPhiloxSample) * norm_sum;
+        float r = ops::philox_u01(params.seed, static_cast<uint32_t>(seq_.pos), ops::kPhiloxSample) * norm_sum;
         for (uint32_t i = 0u; i < cut; ++i) {
             r -= probs[i];
             if (r <= 0.0f) {
@@ -238,9 +238,9 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
     }
 
     if (params.temperature <= 0.0f && (!has_rep_pen || gpu_rep_pen_applied)) {
-        if (!kernels::argmax_batch_f32(d_logits_, 1u, S::kVocabSize, d_b_tmp8192_, d_argmax_id_, stream_, err)) return false;
-        if (!cuda_copy_d2h_async(h_argmax_id_, d_argmax_id_, sizeof(int32_t), stream_, err)) return false;
-        if (!cuda_stream_sync(stream_, err)) return false;
+        if (!kernels::argmax_batch_f32(d_logits_, 1u, S::kVocabSize, d_b_tmp8192_, d_argmax_id_, dev_.stream, err)) return false;
+        if (!cuda_copy_d2h_async(h_argmax_id_, d_argmax_id_, sizeof(int32_t), dev_.stream, err)) return false;
+        if (!cuda_stream_sync(dev_.stream, err)) return false;
         out_token = *h_argmax_id_;
         return true;
     }
@@ -252,13 +252,13 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
     if (params.temperature > 0.0f && (!has_rep_pen || gpu_rep_pen_applied) && k <= 64u) {
         auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
         auto* d_tk_vals = d_b_tmp4096_ + k;
-        if (!kernels::topk_batch_f32(d_logits_, 1u, S::kVocabSize, k, d_b_tmp8192_, d_tk_ids, d_tk_vals, stream_, err))
+        if (!kernels::topk_batch_f32(d_logits_, 1u, S::kVocabSize, k, d_b_tmp8192_, d_tk_ids, d_tk_vals, dev_.stream, err))
             return false;
         std::vector<int32_t> h_ids(k);
         std::vector<float> h_vals(k);
-        if (!cuda_copy_d2h_async(h_ids.data(), d_tk_ids, k * sizeof(int32_t), stream_, err)) return false;
-        if (!cuda_copy_d2h_async(h_vals.data(), d_tk_vals, k * sizeof(float), stream_, err)) return false;
-        if (!cuda_stream_sync(stream_, err)) return false;
+        if (!cuda_copy_d2h_async(h_ids.data(), d_tk_ids, k * sizeof(int32_t), dev_.stream, err)) return false;
+        if (!cuda_copy_d2h_async(h_vals.data(), d_tk_vals, k * sizeof(float), dev_.stream, err)) return false;
+        if (!cuda_stream_sync(dev_.stream, err)) return false;
         top.resize(k);
         for (uint32_t i = 0; i < k; ++i) top[i] = {h_vals[i], h_ids[i]};
     } else {
@@ -314,7 +314,7 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
 
     float norm_sum = 0.0f;
     for (uint32_t i = 0; i < cut; ++i) norm_sum += probs[i];
-    float r = ops::philox_u01(params.seed, static_cast<uint32_t>(pos_), ops::kPhiloxSample) * norm_sum;
+    float r = ops::philox_u01(params.seed, static_cast<uint32_t>(seq_.pos), ops::kPhiloxSample) * norm_sum;
     for (uint32_t i = 0; i < cut; ++i) {
         r -= probs[i];
         if (r <= 0.0f) {

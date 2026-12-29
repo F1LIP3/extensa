@@ -850,9 +850,22 @@ int cmd_serve_qwen4(const std::string& model_dir,
         return 1;
     }
 
-    std::unique_ptr<DFlash2Drafter> drafter;
-    std::unique_ptr<Qwen4Weights> weights;
-    std::unique_ptr<Qwen4Engine> engine;
+    // Ordered owner bundle: C++ reverse member destruction guarantees engine -> drafter -> weights
+    // on every return, error, or shutdown path so dangling weight/drafter pointers are impossible.
+    struct LoadedModelBundle {
+        std::unique_ptr<Qwen4Weights> weights;
+        std::unique_ptr<DFlash2Drafter> drafter;
+        std::unique_ptr<Qwen4Engine> engine;
+
+        bool any_loaded() const noexcept { return engine != nullptr || drafter != nullptr || weights != nullptr; }
+        bool is_awake() const noexcept { return engine != nullptr; }
+        void reset() noexcept {
+            engine.reset();
+            drafter.reset();
+            weights.reset();
+        }
+    };
+    LoadedModelBundle bundle;
     server::ServeEngine facade;
 
     const bool dense_bf16 = extensa::env::parse_env_bool("EXTENSA_DENSE_BF16", false);
@@ -865,9 +878,10 @@ int cmd_serve_qwen4(const std::string& model_dir,
     bool kv_auto_resolved = kv_mode_explicit;
 
     auto load_engine = [&](std::string& werr) -> server::ServeEngine* {
-        if (engine) return &facade;
+        if (bundle.is_awake()) return &facade;
         DeviceInfo dev{};
-        auto w = std::make_unique<Qwen4Weights>();
+        LoadedModelBundle next;
+        next.weights = std::make_unique<Qwen4Weights>();
         if (retain_ram || prefix_cache_opts.enabled()) {
             // SleepingWeights guards only host experts/embeddings (dense GPU weights reload on wake),
             // so dense_policy_bits is intentionally omitted here and included in disk_fp below.
@@ -875,13 +889,14 @@ int cmd_serve_qwen4(const std::string& model_dir,
                                                  dflash_dir, dense_bf16);
         }
         if (sleeping.present()) {
-            w->resumed_host = sleeping.take(*w, model_fp, query_host_mem_available(), cuda_is_healthy());
-            if (w->resumed_host) std::fprintf(stderr, "[extensa] reusing host expert arena on wake\n");
+            next.weights->resumed_host =
+                sleeping.take(*next.weights, model_fp, query_host_mem_available(), cuda_is_healthy());
+            if (next.weights->resumed_host) std::fprintf(stderr, "[extensa] reusing host expert arena on wake\n");
         }
-        w->expert_store = expert_store;
-        w->lora_dir = lora_dir;
-        w->lora_scale = lora_scale;
-        w->lora_allow_unapplied = lora_allow_unapplied;
+        next.weights->expert_store = expert_store;
+        next.weights->lora_dir = lora_dir;
+        next.weights->lora_scale = lora_scale;
+        next.weights->lora_allow_unapplied = lora_allow_unapplied;
 
         {
             std::unique_ptr<AsyncGpuWake> gpu_wake = std::move(initial_gpu_wake);
@@ -890,7 +905,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                 gpu_wake->start(0);
                 prefetch_dflash_async(dflash_dir);
             }
-            if (!w->resumed_host && !w->preload_host(model_dir, direct_ple, &gpu_wake->done, werr)) {
+            if (!next.weights->resumed_host && !next.weights->preload_host(model_dir, direct_ple, &gpu_wake->done, werr)) {
                 return nullptr;
             }
             if (!gpu_wake->wait(dev, werr)) return nullptr;
@@ -908,34 +923,31 @@ int cmd_serve_qwen4(const std::string& model_dir,
                              ctx_tokens, AutoConfigPolicy::kInt4AutoCtxThreshold);
             }
         }
-        w->q4_kv = eff_q4_kv;
+        next.weights->q4_kv = eff_q4_kv;
 
-        drafter = load_optional_drafter(dflash_dir, tok);
+        next.drafter = load_optional_drafter(dflash_dir, tok);
 
         std::fprintf(stderr, "[extensa] loading %s for OpenAI server (ctx=%u)...\n", model_dir.c_str(), ctx_tokens);
-        if (!w->load(model_dir, dev, ctx_tokens, direct_ple, werr, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
-            drafter.reset();
+        if (!next.weights->load(model_dir, dev, ctx_tokens, direct_ple, werr,
+                                /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
             return nullptr;
         }
-        auto eng = std::make_unique<Qwen4Engine>();
-        if (!eng->init(w.get(), ctx_tokens, werr, drafter.get(),
-                       vram_headroom_mib, ple_cache_mb, eff_q4_kv, /*direct_ple_explicit=*/direct_ple,
-                       /*vram_headroom_explicit=*/vram_headroom_explicit)) {
-            eng.reset();  // Engine references weights and drafter, even on partial init.
-            w.reset();
-            drafter.reset();
-            return nullptr;
+        next.engine = std::make_unique<Qwen4Engine>();
+        if (!next.engine->init(next.weights.get(), ctx_tokens, werr, next.drafter.get(),
+                               vram_headroom_mib, ple_cache_mb, eff_q4_kv, /*direct_ple_explicit=*/direct_ple,
+                               /*vram_headroom_explicit=*/vram_headroom_explicit)) {
+            return nullptr;  // ~LoadedModelBundle destroys engine -> drafter -> weights automatically.
         }
-        eng->set_spec_window(spec_window);
+        next.engine->set_spec_window(spec_window);
         if (spec_relaxed_set) {
-            eng->set_spec_relaxed(spec_relaxed_tau, spec_relaxed_entropy);
+            next.engine->set_spec_relaxed(spec_relaxed_tau, spec_relaxed_entropy);
         }
         if (prefix_cache_opts.enabled()) {
             const uint32_t dense_pol_bits = dense_packing_fingerprint_bits(dev, dense_bf16);
             const uint64_t disk_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
-                                                               drafter ? dflash_dir : "", dense_bf16, dense_pol_bits);
+                                                               next.drafter ? dflash_dir : "", dense_bf16, dense_pol_bits);
             std::string derr;
-            if (!eng->configure_disk_prefix_cache(prefix_cache_opts, disk_fp, derr)) {
+            if (!next.engine->configure_disk_prefix_cache(prefix_cache_opts, disk_fp, derr)) {
                 std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
             }
         }
@@ -943,14 +955,14 @@ int cmd_serve_qwen4(const std::string& model_dir,
         uint32_t warm_loaded = 0;
         const auto t_warm0 = std::chrono::steady_clock::now();
         std::string wwarn;
-        (void) eng->load_warm_profile(warm_path, wwarn, &warm_loaded);
+        (void) next.engine->load_warm_profile(warm_path, wwarn, &warm_loaded);
         const double warm_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_warm0).count();
         std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots (warm=%u in %.2fs) [KV=%s]%s%s\n",
-                     w->dense_load_sec, w->experts_load_sec, w->expert_cache_slots, Qwen4A3BShape::kTotalExperts,
-                     warm_loaded, warm_sec, eng->q4_kv() ? "INT4" : "INT8", w->lora_loaded ? " [LoRA ON]" : "",
-                     eng->has_drafter() ? " [DFlash2 ON]" : "");
-        if (eng->disk_prefix_cache_enabled()) {
-            const auto rc = eng->radix_cache_stats();
+                     next.weights->dense_load_sec, next.weights->experts_load_sec, next.weights->expert_cache_slots,
+                     Qwen4A3BShape::kTotalExperts, warm_loaded, warm_sec, next.engine->q4_kv() ? "INT4" : "INT8",
+                     next.weights->lora_loaded ? " [LoRA ON]" : "", next.engine->has_drafter() ? " [DFlash2 ON]" : "");
+        if (next.engine->disk_prefix_cache_enabled()) {
+            const auto rc = next.engine->radix_cache_stats();
             std::fprintf(stderr, "[extensa] disk prefix-cache: %u checkpoints (%.1f / %.0f MiB, v3 %s) in %s\n",
                          rc.disk_checkpoints,
                          static_cast<double>(rc.disk_bytes) / (1024.0 * 1024.0),
@@ -958,10 +970,9 @@ int cmd_serve_qwen4(const std::string& model_dir,
                          prefix_cache_opts.write_mode == DiskPrefixCacheWriteMode::Eager ? "eager" : "lazy",
                          prefix_cache_opts.dir.c_str());
         }
-        weights = std::move(w);
-        engine = std::move(eng);
-        facade = server::bind_serve_engine(engine.get());
-        const auto& store = weights->pinned_experts;
+        bundle = std::move(next);
+        facade = server::bind_serve_engine(bundle.engine.get());
+        const auto& store = bundle.weights->pinned_experts;
         if (store.capacity()) facade.host_pin_ratio = double(store.pinned_bytes()) / store.capacity();
         facade.validate_image_fn = [](const void*, server::RawImagePayload& img, std::string& derr) -> bool {
             if (img.decoded_width > 0 && img.decoded_height > 0 &&
@@ -1024,39 +1035,39 @@ int cmd_serve_qwen4(const std::string& model_dir,
             load_engine, reset_context,
             [&]() {
                 sleeping.clear();
-                drafter.reset();
+                bundle.reset();
                 return reset_context();
             },
             idle_sleep_sec, lazy_start, teardown_pending, werr);
     };
 
     auto flush_before_teardown = [&]() {
-        if (!engine) return;
-        if (engine->disk_prefix_cache_enabled()) {
+        if (!bundle.is_awake()) return;
+        if (bundle.engine->disk_prefix_cache_enabled()) {
             std::string cerr;
-            if (!engine->flush_disk_prefix_cache(cerr)) {
+            if (!bundle.engine->flush_disk_prefix_cache(cerr)) {
                 std::fprintf(stderr, "[extensa] prefix-cache flush warning: %s\n", cerr.c_str());
             }
         }
         const auto save_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Write, {}, lora_dir);
         if (!save_path.empty()) {
             std::string serr;
-            (void) engine->save_warm_profile(save_path, serr);
+            (void) bundle.engine->save_warm_profile(save_path, serr);
         }
     };
     auto sleep_now = [&]() -> bool {
-        if (!engine && !weights && !drafter && !teardown_pending) return true;
-        if (engine || weights || drafter) {
+        if (!bundle.any_loaded() && !teardown_pending) return true;
+        if (bundle.any_loaded()) {
             flush_before_teardown();
             std::fprintf(stderr, "[extensa] idle-sleep triggered: releasing VRAM...\n");
             facade = server::ServeEngine{};
-            engine.reset();
-            drafter.reset();
+            bundle.engine.reset();
+            bundle.drafter.reset();
             std::string sync_err;
-            if (retain_ram && weights && cuda_is_healthy() && cuda_sync(sync_err)) {
-                sleeping.retain(*weights, model_fp, query_host_mem_available(), cuda_is_healthy());
+            if (retain_ram && bundle.weights && cuda_is_healthy() && cuda_sync(sync_err)) {
+                sleeping.retain(*bundle.weights, model_fp, query_host_mem_available(), cuda_is_healthy());
             }
-            weights.reset();
+            bundle.weights.reset();
         }
         if (!reset_context()) {
             teardown_pending = true;
@@ -1099,8 +1110,8 @@ int cmd_serve_qwen4(const std::string& model_dir,
     hooks.idle_maintenance = [&]() {
         if (sleeping.present()) sleeping.trim(query_host_mem_available(), cuda_is_healthy());
     };
-    hooks.is_awake = [&]() { return engine != nullptr; };
-    hooks.peek_engine = [&]() -> server::ServeEngine* { return engine ? &facade : nullptr; };
+    hooks.is_awake = [&]() { return bundle.is_awake(); };
+    hooks.peek_engine = [&]() -> server::ServeEngine* { return bundle.is_awake() ? &facade : nullptr; };
 
     const int rc = server::run_openai_server(hooks, tok, scfg, err);
     sleeping.clear();
@@ -1112,9 +1123,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
     }
     flush_before_teardown();
     facade = server::ServeEngine{};
-    engine.reset();
-    drafter.reset();
-    weights.reset();
+    bundle.reset();
     return rc;
 }
 

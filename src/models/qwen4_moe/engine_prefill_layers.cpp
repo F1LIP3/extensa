@@ -66,12 +66,12 @@ inline bool maybe_stage_nvme_kv_pages(EngineT* self,
 }  // namespace
 
 void Qwen4Engine::PrefillChunk::configure_dense() {
-    const bool dense_bf16_ref = (engine.w_->layers[0].shared_gate.bf16_ref != nullptr);
-    use_fp8_tc = !pf_f32 && !dense_bf16_ref && engine.blas_.fp8_tc_supported() && ops::prefill_fp8_tc_enabled();
+    const bool dense_bf16_ref = (engine.shared_.w->layers[0].shared_gate.bf16_ref != nullptr);
+    use_fp8_tc = !pf_f32 && !dense_bf16_ref && engine.dev_.blas.fp8_tc_supported() && ops::prefill_fp8_tc_enabled();
     use_l2_discard = !pf_f32 && ops::prefill_l2_discard_enabled();
 
     large_tiles = use_fp8_tc && batch > 256u && has_large_prefill_l2();
-    use_qmma = use_fp8_tc && (engine.blas_.cc() >= 120);
+    use_qmma = use_fp8_tc && (engine.dev_.blas.cc() >= 120);
 }
 
 bool Qwen4Engine::PrefillChunk::run_hc_tiled(const HyperConnWeights& hc, bool has_inject,
@@ -81,10 +81,10 @@ bool Qwen4Engine::PrefillChunk::run_hc_tiled(const HyperConnWeights& hc, bool ha
     if (pf_f32) {
         float* w_down = ws.d_w_f32_primary;                                                      // 8 MiB
         float* w_up = ws.d_w_f32_primary + static_cast<size_t>(S::kHcLowRank) * S::kHcStreamDim; // 8 MiB
-        if (!engine.blas_.dequant_q6_to_f32(hc.down, w_down, engine.stream_, err)) return false;
-        if (!engine.blas_.dequant_fp8_to_f32(hc.up, w_up, engine.stream_, err)) return false;
+        if (!engine.dev_.blas.dequant_q6_to_f32(hc.down, w_down, engine.dev_.stream, err)) return false;
+        if (!engine.dev_.blas.dequant_fp8_to_f32(hc.up, w_up, engine.dev_.stream, err)) return false;
         if (has_inject) {
-            if (!engine.blas_.convert_bf16_to_f32(hc.block_inject, ws.d_w_small_f32, S::kHcCount * S::kHcStreamDim, engine.stream_, err))
+            if (!engine.dev_.blas.convert_bf16_to_f32(hc.block_inject, ws.d_w_small_f32, S::kHcCount * S::kHcStreamDim, engine.dev_.stream, err))
                 return false;
         }
         for (uint32_t off = 0; off < batch; off += ws.T) {
@@ -94,25 +94,25 @@ bool Qwen4Engine::PrefillChunk::run_hc_tiled(const HyperConnWeights& hc, bool ha
                 if (!kernels::gr_post_residual_rmsnorm(R_tile,
                                                        ws.d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
                                                        ws.d_m_hc_inject + static_cast<size_t>(off) * S::kHcCount,
-                                                       hc.hc_norm, ws.d_t_xn, S::kHiddenSize, S::kHcCount, eps, engine.stream_, err, tc))
+                                                       hc.hc_norm, ws.d_t_xn, S::kHiddenSize, S::kHcCount, eps, engine.dev_.stream, err, tc))
                     return false;
             } else {
-                if (!kernels::rmsnorm_per_stream(R_tile, hc.hc_norm, ws.d_t_xn, S::kHiddenSize, S::kHcCount, eps, engine.stream_, err, tc))
+                if (!kernels::rmsnorm_per_stream(R_tile, hc.hc_norm, ws.d_t_xn, S::kHiddenSize, S::kHcCount, eps, engine.dev_.stream, err, tc))
                     return false;
             }
-            if (!engine.blas_.gemm_f32_raw(w_down, ws.d_t_xn, ws.d_t_hc_lo, tc, S::kHcLowRank, S::kHcStreamDim, engine.stream_, err))
+            if (!engine.dev_.blas.gemm_f32_raw(w_down, ws.d_t_xn, ws.d_t_hc_lo, tc, S::kHcLowRank, S::kHcStreamDim, engine.dev_.stream, err))
                 return false;
             if (has_inject) {
-                if (!engine.blas_.gemm_f32_raw(ws.d_w_small_f32, ws.d_t_xn, ws.d_m_hc_inject + static_cast<size_t>(off) * S::kHcCount,
-                                        tc, S::kHcCount, S::kHcStreamDim, engine.stream_, err))
+                if (!engine.dev_.blas.gemm_f32_raw(ws.d_w_small_f32, ws.d_t_xn, ws.d_m_hc_inject + static_cast<size_t>(off) * S::kHcCount,
+                                        tc, S::kHcCount, S::kHcStreamDim, engine.dev_.stream, err))
                     return false;
             }
-            if (!kernels::gr_down_silu(ws.d_t_hc_lo, tc * S::kHcLowRank, S::kHcCount, engine.stream_, err)) return false;
-            if (!engine.blas_.gemm_f32_raw(w_up, ws.d_t_hc_lo, ws.d_t_hc_gate, tc, S::kHcStreamDim, S::kHcLowRank, engine.stream_, err))
+            if (!kernels::gr_down_silu(ws.d_t_hc_lo, tc * S::kHcLowRank, S::kHcCount, engine.dev_.stream, err)) return false;
+            if (!engine.dev_.blas.gemm_f32_raw(w_up, ws.d_t_hc_lo, ws.d_t_hc_gate, tc, S::kHcStreamDim, S::kHcLowRank, engine.dev_.stream, err))
                 return false;
             if (!kernels::gr_pre_gated_mix(ws.d_t_xn, ws.d_t_hc_gate,
                                            ws.d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
-                                           S::kHiddenSize, S::kHcCount, engine.stream_, err, tc))
+                                           S::kHiddenSize, S::kHcCount, engine.dev_.stream, err, tc))
                 return false;
         }
         return true;
@@ -149,7 +149,7 @@ bool Qwen4Engine::PrefillChunk::run_hc_tiled(const HyperConnWeights& hc, bool ha
             d_hc_gate_bf16 = ws.d_w_bf16_primary;
             d_t_xn_bf16 = ws.d_w_bf16_extra;
         }
-        if (!engine.blas_.dequant_q6_to_fp8(hc.down, w_down_fp8, engine.stream_, err)) return false;
+        if (!engine.dev_.blas.dequant_q6_to_fp8(hc.down, w_down_fp8, engine.dev_.stream, err)) return false;
 
         const uint32_t T_hc = large_tiles ? kHcBigTile : std::min<uint32_t>(ws.T, 256u);
         for (uint32_t off = 0; off < batch; off += T_hc) {
@@ -163,17 +163,17 @@ bool Qwen4Engine::PrefillChunk::run_hc_tiled(const HyperConnWeights& hc, bool ha
                     hc.hc_norm, d_t_xn_bf16, d_hc_x_fp8, d_hc_x_sc,
                     has_inject ? hc.block_inject : nullptr,
                     has_inject ? inj_tile : nullptr,
-                    S::kHiddenSize, S::kHcCount, eps, engine.stream_, err, tc,
+                    S::kHiddenSize, S::kHcCount, eps, engine.dev_.stream, err, tc,
                     /*streaming_r=*/true))
                 return false;
-            if (!engine.blas_.gemm_fp8_raw(w_down_fp8, hc.down.row_scales, d_hc_x_fp8, d_hc_x_sc, d_hc_lo_f32,
-                                    tc, S::kHcLowRank, S::kHcStreamDim, ops::BlasContext::kQ6Fp8Alpha, engine.stream_, err))
+            if (!engine.dev_.blas.gemm_fp8_raw(w_down_fp8, hc.down.row_scales, d_hc_x_fp8, d_hc_x_sc, d_hc_lo_f32,
+                                    tc, S::kHcLowRank, S::kHcStreamDim, ops::BlasContext::kQ6Fp8Alpha, engine.dev_.stream, err))
                 return false;
-            if (!engine.blas_.silu_scale_quantize_f32_to_fp8(d_hc_lo_f32, d_hc_lo_fp8, d_hc_lo_sc,
-                                                      tc, S::kHcLowRank, 1.0f / static_cast<float>(S::kHcCount), engine.stream_, err))
+            if (!engine.dev_.blas.silu_scale_quantize_f32_to_fp8(d_hc_lo_f32, d_hc_lo_fp8, d_hc_lo_sc,
+                                                      tc, S::kHcLowRank, 1.0f / static_cast<float>(S::kHcCount), engine.dev_.stream, err))
                 return false;
             if (!dense_fp8(hc.up.data, hc.up.row_scales, d_hc_lo_fp8, d_hc_lo_sc, d_hc_gate_bf16,
-                           tc, S::kHcStreamDim, S::kHcLowRank, 1.0f, engine.stream_, err))
+                           tc, S::kHcStreamDim, S::kHcLowRank, 1.0f, engine.dev_.stream, err))
                 return false;
             if ((mixed_fp8_out != nullptr || !write_mixed_f32)) {
                 if (!kernels::gr_pre_gated_mix_bf16_xn_gate_quant(
@@ -182,13 +182,13 @@ bool Qwen4Engine::PrefillChunk::run_hc_tiled(const HyperConnWeights& hc, bool ha
                         mixed_bf16_out ? (mixed_bf16_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr,
                         mixed_fp8_out ? (mixed_fp8_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr,
                         mixed_scales_out ? (mixed_scales_out + off) : nullptr,
-                        S::kHiddenSize, S::kHcCount, engine.stream_, err, tc))
+                        S::kHiddenSize, S::kHcCount, engine.dev_.stream, err, tc))
                     return false;
             } else {
                 if (!kernels::gr_pre_gated_mix_bf16_xn_gate(
                         d_t_xn_bf16, d_hc_gate_bf16,
                         ws.d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
-                        S::kHiddenSize, S::kHcCount, engine.stream_, err, tc,
+                        S::kHiddenSize, S::kHcCount, engine.dev_.stream, err, tc,
                         mixed_bf16_out ? (mixed_bf16_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr))
                     return false;
             }
@@ -199,8 +199,8 @@ bool Qwen4Engine::PrefillChunk::run_hc_tiled(const HyperConnWeights& hc, bool ha
     // Phase 2 BF16 HC fallback path (sm_86 / EXTENSA_PREFILL_FP8_TC=0 / EXTENSA_DENSE_BF16=1)
     uint16_t* w_down = ws.d_w_bf16_primary;
     uint16_t* w_up = ws.d_w_bf16_primary + static_cast<size_t>(S::kHcLowRank) * S::kHcStreamDim;
-    if (!engine.blas_.dequant_q6_to_bf16(hc.down, w_down, engine.stream_, err)) return false;
-    if (!engine.blas_.dequant_fp8_to_bf16(hc.up, w_up, engine.stream_, err)) return false;
+    if (!engine.dev_.blas.dequant_q6_to_bf16(hc.down, w_down, engine.dev_.stream, err)) return false;
+    if (!engine.dev_.blas.dequant_fp8_to_bf16(hc.up, w_up, engine.dev_.stream, err)) return false;
 
     const uint32_t T_hc = std::min<uint32_t>(ws.T, 128u);
     for (uint32_t off = 0; off < batch; off += T_hc) {
@@ -210,28 +210,28 @@ bool Qwen4Engine::PrefillChunk::run_hc_tiled(const HyperConnWeights& hc, bool ha
             if (!kernels::gr_post_residual_rmsnorm(R_tile,
                                                    ws.d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
                                                    ws.d_m_hc_inject + static_cast<size_t>(off) * S::kHcCount,
-                                                   hc.hc_norm, ws.d_t_xn, S::kHiddenSize, S::kHcCount, eps, engine.stream_, err, tc,
+                                                   hc.hc_norm, ws.d_t_xn, S::kHiddenSize, S::kHcCount, eps, engine.dev_.stream, err, tc,
                                                    ws.d_t_x_bf16))
                 return false;
         } else {
-            if (!kernels::rmsnorm_per_stream(R_tile, hc.hc_norm, ws.d_t_xn, S::kHiddenSize, S::kHcCount, eps, engine.stream_, err, tc,
+            if (!kernels::rmsnorm_per_stream(R_tile, hc.hc_norm, ws.d_t_xn, S::kHiddenSize, S::kHcCount, eps, engine.dev_.stream, err, tc,
                                              ws.d_t_x_bf16))
                 return false;
         }
-        if (!engine.blas_.gemm_bf16_raw(w_down, ws.d_t_x_bf16, ws.d_t_hc_lo, tc, S::kHcLowRank, S::kHcStreamDim, engine.stream_, err)) return false;
+        if (!engine.dev_.blas.gemm_bf16_raw(w_down, ws.d_t_x_bf16, ws.d_t_hc_lo, tc, S::kHcLowRank, S::kHcStreamDim, engine.dev_.stream, err)) return false;
         if (has_inject) {
-            if (!engine.blas_.gemm_bf16_raw(hc.block_inject, ws.d_t_x_bf16, ws.d_m_hc_inject + static_cast<size_t>(off) * S::kHcCount,
-                                     tc, S::kHcCount, S::kHcStreamDim, engine.stream_, err))
+            if (!engine.dev_.blas.gemm_bf16_raw(hc.block_inject, ws.d_t_x_bf16, ws.d_m_hc_inject + static_cast<size_t>(off) * S::kHcCount,
+                                     tc, S::kHcCount, S::kHcStreamDim, engine.dev_.stream, err))
                 return false;
         }
-        if (!kernels::gr_down_silu_to_bf16(ws.d_t_hc_lo, ws.d_t_x_bf16, tc * S::kHcLowRank, S::kHcCount, engine.stream_, err))
+        if (!kernels::gr_down_silu_to_bf16(ws.d_t_hc_lo, ws.d_t_x_bf16, tc * S::kHcLowRank, S::kHcCount, engine.dev_.stream, err))
             return false;
-        if (!engine.blas_.gemm_bf16_raw_to_bf16(w_up, ws.d_t_x_bf16, d_t_hc_gate_bf16, tc, S::kHcStreamDim, S::kHcLowRank, engine.stream_, err))
+        if (!engine.dev_.blas.gemm_bf16_raw_to_bf16(w_up, ws.d_t_x_bf16, d_t_hc_gate_bf16, tc, S::kHcStreamDim, S::kHcLowRank, engine.dev_.stream, err))
             return false;
         if (!kernels::gr_pre_gated_mix_bf16_gate(
                 ws.d_t_xn, d_t_hc_gate_bf16,
                 ws.d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
-                S::kHiddenSize, S::kHcCount, engine.stream_, err, tc,
+                S::kHiddenSize, S::kHcCount, engine.dev_.stream, err, tc,
                 mixed_bf16_out ? (mixed_bf16_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr))
             return false;
     }
@@ -246,7 +246,7 @@ bool Qwen4Engine::PrefillChunk::run_attention(uint32_t l, const LayerWeights& lw
     uint8_t* d_m_attn_fp8 = attn_fp8_prequant ? reinterpret_cast<uint8_t*>(ws.d_m_shared_out) : nullptr;
     auto* d_m_attn_sc = attn_fp8_prequant ? reinterpret_cast<float*>(d_m_attn_fp8 + attn_fp8_bytes) : nullptr;
     const bool need_attn_f32 =
-        !attn_fp8_prequant || (engine.drafter_ && l > 0u && ws.keep_taps > 0u && engine.drafter_->tap_slot(l - 1u) >= 0);
+        !attn_fp8_prequant || (engine.shared_.drafter && l > 0u && ws.keep_taps > 0u && engine.shared_.drafter->tap_slot(l - 1u) >= 0);
     uint16_t* attn_mixed_bf16 =
         ((!pf_f32 && !use_fp8_tc) || (attn_fp8_prequant && !lw.is_qsa)) ? ws.d_m_mixed_bf16 : nullptr;
     if (!run_hc_tiled(lw.attn_hc, /*has_inject=*/true, /*post_res_from_block_out=*/pending_mlp_post_res,
@@ -256,11 +256,11 @@ bool Qwen4Engine::PrefillChunk::run_attention(uint32_t l, const LayerWeights& lw
     pf_add(thc0, pf_hc_ms);
 
     // DFlash2 learned HC mixed-input taps (only last sliding_window tokens!)
-    if (engine.drafter_ && l > 0 && ws.keep_taps > 0) {
-        const int slot = engine.drafter_->tap_slot(l - 1u);
+    if (engine.shared_.drafter && l > 0 && ws.keep_taps > 0) {
+        const int slot = engine.shared_.drafter->tap_slot(l - 1u);
         if (slot >= 0) {
-            if (!engine.drafter_->record_tap_mixed_to(ws.d_m_mixed + static_cast<size_t>(tap_start) * S::kHiddenSize,
-                                               ws.d_m_taps, ws.keep_taps, static_cast<uint32_t>(slot), engine.stream_, err))
+            if (!engine.shared_.drafter->record_tap_mixed_to(ws.d_m_mixed + static_cast<size_t>(tap_start) * S::kHiddenSize,
+                                               ws.d_m_taps, ws.keep_taps, static_cast<uint32_t>(slot), engine.dev_.stream, err))
                 return fail();
         }
     }
@@ -281,41 +281,41 @@ bool Qwen4Engine::PrefillChunk::run_gdn(const LayerWeights& lw, bool attn_fp8_pr
         float* w_out_f32 = ws.d_w_f32_extra + static_cast<size_t>(S::kGdnValDim) * S::kHiddenSize; // 32 MiB
         float* w_in_a_f32 = ws.d_w_small_f32;
         float* w_in_b_f32 = ws.d_w_small_f32 + static_cast<size_t>(S::kGdnValHeads) * S::kHiddenSize;
-        if (!engine.blas_.dequant_q6_to_f32(lw.gdn_qkv, w_qkv_f32, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_f32(lw.gdn_z, w_z_f32, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_f32(lw.gdn_out, w_out_f32, engine.stream_, err)) return fail();
-        if (!engine.blas_.convert_bf16_to_f32(lw.gdn_in_a, w_in_a_f32, S::kGdnValHeads * S::kHiddenSize, engine.stream_, err)) return fail();
-        if (!engine.blas_.convert_bf16_to_f32(lw.gdn_in_b, w_in_b_f32, S::kGdnValHeads * S::kHiddenSize, engine.stream_, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_f32(lw.gdn_qkv, w_qkv_f32, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_f32(lw.gdn_z, w_z_f32, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_f32(lw.gdn_out, w_out_f32, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.convert_bf16_to_f32(lw.gdn_in_a, w_in_a_f32, S::kGdnValHeads * S::kHiddenSize, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.convert_bf16_to_f32(lw.gdn_in_b, w_in_b_f32, S::kGdnValHeads * S::kHiddenSize, engine.dev_.stream, err)) return fail();
         for (uint32_t off = 0; off < batch; off += ws.T) {
             const uint32_t tc = std::min<uint32_t>(ws.T, batch - off);
             const float* mx_f32 = ws.d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize;
-            if (!engine.blas_.gemm_f32_raw(w_qkv_f32, mx_f32, ws.d_t_tmp8192, tc, S::kGdnQkvDim, S::kHiddenSize, engine.stream_, err)) return fail();
-            if (!engine.blas_.gemm_f32_raw(w_z_f32, mx_f32, ws.d_t_tmp4096, tc, S::kGdnValDim, S::kHiddenSize, engine.stream_, err)) return fail();
-            if (!engine.blas_.gemm_f32_raw(w_in_a_f32, mx_f32, ws.d_t_small_a, tc, S::kGdnValHeads, S::kHiddenSize, engine.stream_, err)) return fail();
-            if (!engine.blas_.gemm_f32_raw(w_in_b_f32, mx_f32, ws.d_t_small_b, tc, S::kGdnValHeads, S::kHiddenSize, engine.stream_, err)) return fail();
-            if (!kernels::gdn_conv_silu_prefill_par(engine.d_gdn_conv_hist_[gdn_idx], ws.d_t_tmp8192, lw.gdn_conv1d, ws.d_t_xn,
-                                                    tc, S::kGdnQkvDim, engine.stream_, err))
+            if (!engine.dev_.blas.gemm_f32_raw(w_qkv_f32, mx_f32, ws.d_t_tmp8192, tc, S::kGdnQkvDim, S::kHiddenSize, engine.dev_.stream, err)) return fail();
+            if (!engine.dev_.blas.gemm_f32_raw(w_z_f32, mx_f32, ws.d_t_tmp4096, tc, S::kGdnValDim, S::kHiddenSize, engine.dev_.stream, err)) return fail();
+            if (!engine.dev_.blas.gemm_f32_raw(w_in_a_f32, mx_f32, ws.d_t_small_a, tc, S::kGdnValHeads, S::kHiddenSize, engine.dev_.stream, err)) return fail();
+            if (!engine.dev_.blas.gemm_f32_raw(w_in_b_f32, mx_f32, ws.d_t_small_b, tc, S::kGdnValHeads, S::kHiddenSize, engine.dev_.stream, err)) return fail();
+            if (!kernels::gdn_conv_silu_prefill_par(engine.seq_.d_gdn_conv_hist[gdn_idx], ws.d_t_tmp8192, lw.gdn_conv1d, ws.d_t_xn,
+                                                    tc, S::kGdnQkvDim, engine.dev_.stream, err))
                 return fail();
             if (!kernels::gdn_preprocess_window(ws.d_t_xn, ws.d_t_small_a, ws.d_t_small_b, lw.gdn_dt_bias, lw.gdn_a_negexp,
                                                 ws.d_t_small_a, ws.d_t_small_b, tc, S::kGdnQkvDim, S::kGdnKeyDim,
-                                                S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim, eps, engine.stream_, err))
+                                                S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim, eps, engine.dev_.stream, err))
                 return fail();
-            if (engine.gdn_state_fp16_) {
-                if (!kernels::gdn_recurrent_window_f16(static_cast<uint16_t*>(engine.d_gdn_state_[gdn_idx]),
+            if (engine.shared_.gdn_state_fp16) {
+                if (!kernels::gdn_recurrent_window_f16(static_cast<uint16_t*>(engine.seq_.d_gdn_state[gdn_idx]),
                                                        ws.d_t_xn, ws.d_t_small_a, ws.d_t_small_b, ws.d_t_tmp4096,
                                                        tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
-                                                       engine.stream_, err, ws.d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true,
+                                                       engine.dev_.stream, err, ws.d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true,
                                                        /*raw_out_scratch_dev=*/ws.d_t_tmp8192))
                     return fail();
             } else {
-                if (!kernels::gdn_recurrent_window(static_cast<float*>(engine.d_gdn_state_[gdn_idx]),
+                if (!kernels::gdn_recurrent_window(static_cast<float*>(engine.seq_.d_gdn_state[gdn_idx]),
                                                    ws.d_t_xn, ws.d_t_small_a, ws.d_t_small_b, ws.d_t_tmp4096,
                                                    tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
-                                                   engine.stream_, err, ws.d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true))
+                                                   engine.dev_.stream, err, ws.d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true))
                     return fail();
             }
-            if (!engine.blas_.gemm_f32_raw(w_out_f32, ws.d_t_tmp4096, ws.d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
-                                    tc, S::kHiddenSize, S::kGdnValDim, engine.stream_, err))
+            if (!engine.dev_.blas.gemm_f32_raw(w_out_f32, ws.d_t_tmp4096, ws.d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                    tc, S::kHiddenSize, S::kGdnValDim, engine.dev_.stream, err))
                 return fail();
         }
     } else if (use_fp8_tc) {
@@ -324,9 +324,9 @@ bool Qwen4Engine::PrefillChunk::run_gdn(const LayerWeights& lw, bool attn_fp8_pr
         uint8_t* w_qkv = wp;                                                              // 16 MiB (8192 x 2048)
         uint8_t* w_z = wp + (16ull << 20);                                                //  8 MiB (4096 x 2048)
         uint8_t* w_out = wp + (24ull << 20);                                              //  8 MiB (2048 x 4096)
-        if (!engine.blas_.dequant_q6_to_fp8(lw.gdn_qkv, w_qkv, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_fp8(lw.gdn_z, w_z, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_fp8(lw.gdn_out, w_out, engine.stream_, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_fp8(lw.gdn_qkv, w_qkv, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_fp8(lw.gdn_z, w_z, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_fp8(lw.gdn_out, w_out, engine.dev_.stream, err)) return fail();
 
         auto* ex = reinterpret_cast<uint8_t*>(ws.d_w_bf16_extra);
         // Phase 8B: 1024-token FP16 super-tile cuts GDN FP8 weight reloads 2x (17 -> 9 waves @ 8.4K)
@@ -396,105 +396,105 @@ bool Qwen4Engine::PrefillChunk::run_gdn(const LayerWeights& lw, bool attn_fp8_pr
                 cur_mx_sc = d_m_attn_sc + off;
                 cur_mx_bf16 = ws.d_m_mixed_bf16 + static_cast<size_t>(off) * S::kHiddenSize;
             } else {
-                if (!engine.blas_.quantize_f32_to_fp8_and_bf16(ws.d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
-                                                        d_mx_fp8, d_mx_sc, d_mx_bf16, sc, S::kHiddenSize, engine.stream_, err))
+                if (!engine.dev_.blas.quantize_f32_to_fp8_and_bf16(ws.d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
+                                                        d_mx_fp8, d_mx_sc, d_mx_bf16, sc, S::kHiddenSize, engine.dev_.stream, err))
                     return fail();
             }
             if (!dense_fp8(w_qkv, lw.gdn_qkv.row_scales, cur_mx_fp8, cur_mx_sc, d_qkv_super_bf16,
-                           sc, S::kGdnQkvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.stream_, err))
+                           sc, S::kGdnQkvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.dev_.stream, err))
                 return fail();
             if (!dense_fp8(w_z, lw.gdn_z.row_scales, cur_mx_fp8, cur_mx_sc, d_z_super_bf16,
-                           sc, S::kGdnValDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.stream_, err))
+                           sc, S::kGdnValDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.dev_.stream, err))
                 return fail();
-            if (!engine.blas_.gemm_bf16_raw(lw.gdn_in_a, cur_mx_bf16, d_in_a, sc, S::kGdnValHeads, S::kHiddenSize, engine.stream_, err))
+            if (!engine.dev_.blas.gemm_bf16_raw(lw.gdn_in_a, cur_mx_bf16, d_in_a, sc, S::kGdnValHeads, S::kHiddenSize, engine.dev_.stream, err))
                 return fail();
-            if (!engine.blas_.gemm_bf16_raw(lw.gdn_in_b, cur_mx_bf16, d_in_b, sc, S::kGdnValHeads, S::kHiddenSize, engine.stream_, err))
+            if (!engine.dev_.blas.gemm_bf16_raw(lw.gdn_in_b, cur_mx_bf16, d_in_b, sc, S::kGdnValHeads, S::kHiddenSize, engine.dev_.stream, err))
                 return fail();
 
             if (sc >= 16u) {
-                if (!kernels::gdn_conv_silu_prefill_par_bf16in_f16out(engine.d_gdn_conv_hist_[gdn_idx], d_qkv_super_bf16,
+                if (!kernels::gdn_conv_silu_prefill_par_bf16in_f16out(engine.seq_.d_gdn_conv_hist[gdn_idx], d_qkv_super_bf16,
                                                                       lw.gdn_conv1d, d_qkv_conv_f16, sc, S::kGdnQkvDim,
-                                                                      engine.stream_, err))
+                                                                      engine.dev_.stream, err))
                     return fail();
-                if (!kernels::gdn_wy_prefill_f16io(engine.d_gdn_state_[gdn_idx], engine.gdn_state_fp16_,
+                if (!kernels::gdn_wy_prefill_f16io(engine.seq_.d_gdn_state[gdn_idx], engine.shared_.gdn_state_fp16,
                                                    d_qkv_conv_f16, d_in_a, d_in_b,
                                                    lw.gdn_dt_bias, lw.gdn_a_negexp,
                                                    d_wy_scratch_super, d_gdn_raw_f16,
                                                    sc, S::kGdnQkvDim, S::kGdnKeyDim,
                                                    S::kGdnKeyHeads, S::kGdnValHeads,
-                                                   eps, engine.stream_, err, /*write_state=*/true))
+                                                   eps, engine.dev_.stream, err, /*write_state=*/true))
                     return fail();
                 if (!kernels::gdn_out_norm_gate_f16in_bf16z_to_fp8(d_gdn_raw_f16, d_z_super_bf16, lw.gdn_norm,
                                                                    d_out_in_fp8, d_out_in_sc,
-                                                                   S::kGdnValHeads, S::kGdnHeadDim, eps, engine.stream_, err, sc))
+                                                                   S::kGdnValHeads, S::kGdnHeadDim, eps, engine.dev_.stream, err, sc))
                     return fail();
             } else {
-                if (!kernels::gdn_conv_silu_prefill_par_bf16in(engine.d_gdn_conv_hist_[gdn_idx], d_qkv_super_bf16,
-                                                               lw.gdn_conv1d, ws.d_t_xn, sc, S::kGdnQkvDim, engine.stream_, err))
+                if (!kernels::gdn_conv_silu_prefill_par_bf16in(engine.seq_.d_gdn_conv_hist[gdn_idx], d_qkv_super_bf16,
+                                                               lw.gdn_conv1d, ws.d_t_xn, sc, S::kGdnQkvDim, engine.dev_.stream, err))
                     return fail();
                 if (!kernels::gdn_preprocess_window(ws.d_t_xn, d_in_a, d_in_b, lw.gdn_dt_bias, lw.gdn_a_negexp,
                                                     d_in_a, d_in_b, sc, S::kGdnQkvDim, S::kGdnKeyDim,
-                                                    S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim, eps, engine.stream_, err))
+                                                    S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim, eps, engine.dev_.stream, err))
                     return fail();
-                if (engine.gdn_state_fp16_) {
-                    if (!kernels::gdn_recurrent_window_f16(static_cast<uint16_t*>(engine.d_gdn_state_[gdn_idx]),
+                if (engine.shared_.gdn_state_fp16) {
+                    if (!kernels::gdn_recurrent_window_f16(static_cast<uint16_t*>(engine.seq_.d_gdn_state[gdn_idx]),
                                                            ws.d_t_xn, d_in_a, d_in_b, ws.d_t_tmp8192,
                                                            sc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
-                                                           engine.stream_, err, /*z_dev=*/nullptr, /*gamma_dev=*/nullptr, eps, /*write_state=*/true))
+                                                           engine.dev_.stream, err, /*z_dev=*/nullptr, /*gamma_dev=*/nullptr, eps, /*write_state=*/true))
                         return fail();
                 } else {
-                    if (!kernels::gdn_recurrent_window(static_cast<float*>(engine.d_gdn_state_[gdn_idx]),
+                    if (!kernels::gdn_recurrent_window(static_cast<float*>(engine.seq_.d_gdn_state[gdn_idx]),
                                                        ws.d_t_xn, d_in_a, d_in_b, ws.d_t_tmp8192,
                                                        sc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
-                                                       engine.stream_, err, /*z_dev=*/nullptr, /*gamma_dev=*/nullptr, eps, /*write_state=*/true))
+                                                       engine.dev_.stream, err, /*z_dev=*/nullptr, /*gamma_dev=*/nullptr, eps, /*write_state=*/true))
                         return fail();
                 }
                 if (!kernels::gdn_out_norm_gate_bf16z_to_fp8(ws.d_t_tmp8192, d_z_super_bf16, lw.gdn_norm,
                                                              d_out_in_fp8, d_out_in_sc,
-                                                             S::kGdnValHeads, S::kGdnHeadDim, eps, engine.stream_, err, sc))
+                                                             S::kGdnValHeads, S::kGdnHeadDim, eps, engine.dev_.stream, err, sc))
                     return fail();
             }
             if (!dense_fp8(w_out, lw.gdn_out.row_scales, d_out_in_fp8, d_out_in_sc,
                            ws.d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
-                           sc, S::kHiddenSize, S::kGdnValDim, ops::BlasContext::kQ6Fp8Alpha, engine.stream_, err))
+                           sc, S::kHiddenSize, S::kGdnValDim, ops::BlasContext::kQ6Fp8Alpha, engine.dev_.stream, err))
                 return fail();
         }
     } else {
         uint16_t* w_qkv = ws.d_w_bf16_primary;                                            // 32 MiB (8192 x 2048)
         uint16_t* w_z = ws.d_w_bf16_extra;                                                 // 16 MiB (4096 x 2048)
         uint16_t* w_out = ws.d_w_bf16_extra + static_cast<size_t>(S::kGdnValDim) * S::kHiddenSize;  // 16 MiB (2048 x 4096)
-        if (!engine.blas_.dequant_q6_to_bf16(lw.gdn_qkv, w_qkv, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_bf16(lw.gdn_z, w_z, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_bf16(lw.gdn_out, w_out, engine.stream_, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_bf16(lw.gdn_qkv, w_qkv, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_bf16(lw.gdn_z, w_z, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_bf16(lw.gdn_out, w_out, engine.dev_.stream, err)) return fail();
 
         for (uint32_t off = 0; off < batch; off += ws.T) {
             const uint32_t tc = std::min<uint32_t>(ws.T, batch - off);
             const uint16_t* mx_bf16 = ws.d_m_mixed_bf16 + static_cast<size_t>(off) * S::kHiddenSize;
-            if (!engine.blas_.gemm_bf16_raw(w_qkv, mx_bf16, ws.d_t_tmp8192, tc, S::kGdnQkvDim, S::kHiddenSize, engine.stream_, err)) return fail();
-            if (!engine.blas_.gemm_bf16_raw(w_z, mx_bf16, ws.d_t_tmp4096, tc, S::kGdnValDim, S::kHiddenSize, engine.stream_, err)) return fail();
-            if (!engine.blas_.gemm_bf16_raw(lw.gdn_in_a, mx_bf16, ws.d_t_small_a, tc, S::kGdnValHeads, S::kHiddenSize, engine.stream_, err))
+            if (!engine.dev_.blas.gemm_bf16_raw(w_qkv, mx_bf16, ws.d_t_tmp8192, tc, S::kGdnQkvDim, S::kHiddenSize, engine.dev_.stream, err)) return fail();
+            if (!engine.dev_.blas.gemm_bf16_raw(w_z, mx_bf16, ws.d_t_tmp4096, tc, S::kGdnValDim, S::kHiddenSize, engine.dev_.stream, err)) return fail();
+            if (!engine.dev_.blas.gemm_bf16_raw(lw.gdn_in_a, mx_bf16, ws.d_t_small_a, tc, S::kGdnValHeads, S::kHiddenSize, engine.dev_.stream, err))
                 return fail();
-            if (!engine.blas_.gemm_bf16_raw(lw.gdn_in_b, mx_bf16, ws.d_t_small_b, tc, S::kGdnValHeads, S::kHiddenSize, engine.stream_, err))
+            if (!engine.dev_.blas.gemm_bf16_raw(lw.gdn_in_b, mx_bf16, ws.d_t_small_b, tc, S::kGdnValHeads, S::kHiddenSize, engine.dev_.stream, err))
                 return fail();
-            if (!kernels::gdn_conv_silu_prefill_par(engine.d_gdn_conv_hist_[gdn_idx], ws.d_t_tmp8192, lw.gdn_conv1d, ws.d_t_xn,
-                                                    tc, S::kGdnQkvDim, engine.stream_, err))
+            if (!kernels::gdn_conv_silu_prefill_par(engine.seq_.d_gdn_conv_hist[gdn_idx], ws.d_t_tmp8192, lw.gdn_conv1d, ws.d_t_xn,
+                                                    tc, S::kGdnQkvDim, engine.dev_.stream, err))
                 return fail();
             if (tc >= 16u) {
-                if (engine.gdn_state_fp16_) {
-                    if (!kernels::gdn_wy_prefill_f16(static_cast<uint16_t*>(engine.d_gdn_state_[gdn_idx]),
+                if (engine.shared_.gdn_state_fp16) {
+                    if (!kernels::gdn_wy_prefill_f16(static_cast<uint16_t*>(engine.seq_.d_gdn_state[gdn_idx]),
                                                      ws.d_t_xn, ws.d_t_small_a, ws.d_t_small_b,
                                                      lw.gdn_dt_bias, lw.gdn_a_negexp, ws.d_t_tmp4096,
                                                      ws.d_m_moe_inter, tc, S::kGdnQkvDim, S::kGdnKeyDim,
-                                                     S::kGdnKeyHeads, S::kGdnValHeads, engine.stream_, err,
+                                                     S::kGdnKeyHeads, S::kGdnValHeads, engine.dev_.stream, err,
                                                      ws.d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true,
                                                      /*raw_out_scratch_dev=*/ws.d_t_tmp8192))
                         return fail();
                 } else {
-                    if (!kernels::gdn_wy_prefill(static_cast<float*>(engine.d_gdn_state_[gdn_idx]),
+                    if (!kernels::gdn_wy_prefill(static_cast<float*>(engine.seq_.d_gdn_state[gdn_idx]),
                                                  ws.d_t_xn, ws.d_t_small_a, ws.d_t_small_b,
                                                  lw.gdn_dt_bias, lw.gdn_a_negexp, ws.d_t_tmp4096,
                                                  ws.d_m_moe_inter, tc, S::kGdnQkvDim, S::kGdnKeyDim,
-                                                 S::kGdnKeyHeads, S::kGdnValHeads, engine.stream_, err,
+                                                 S::kGdnKeyHeads, S::kGdnValHeads, engine.dev_.stream, err,
                                                  ws.d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true,
                                                  /*raw_out_scratch_dev=*/ws.d_t_tmp8192))
                         return fail();
@@ -502,26 +502,26 @@ bool Qwen4Engine::PrefillChunk::run_gdn(const LayerWeights& lw, bool attn_fp8_pr
             } else {
                 if (!kernels::gdn_preprocess_window(ws.d_t_xn, ws.d_t_small_a, ws.d_t_small_b, lw.gdn_dt_bias, lw.gdn_a_negexp,
                                                     ws.d_t_small_a, ws.d_t_small_b, tc, S::kGdnQkvDim, S::kGdnKeyDim,
-                                                    S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim, eps, engine.stream_, err))
+                                                    S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim, eps, engine.dev_.stream, err))
                     return fail();
-                if (engine.gdn_state_fp16_) {
-                    if (!kernels::gdn_recurrent_window_f16(static_cast<uint16_t*>(engine.d_gdn_state_[gdn_idx]),
+                if (engine.shared_.gdn_state_fp16) {
+                    if (!kernels::gdn_recurrent_window_f16(static_cast<uint16_t*>(engine.seq_.d_gdn_state[gdn_idx]),
                                                            ws.d_t_xn, ws.d_t_small_a, ws.d_t_small_b, ws.d_t_tmp4096,
                                                            tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
-                                                           engine.stream_, err, ws.d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true,
+                                                           engine.dev_.stream, err, ws.d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true,
                                                            /*raw_out_scratch_dev=*/ws.d_t_tmp8192))
                         return fail();
                 } else {
-                    if (!kernels::gdn_recurrent_window(static_cast<float*>(engine.d_gdn_state_[gdn_idx]),
+                    if (!kernels::gdn_recurrent_window(static_cast<float*>(engine.seq_.d_gdn_state[gdn_idx]),
                                                        ws.d_t_xn, ws.d_t_small_a, ws.d_t_small_b, ws.d_t_tmp4096,
                                                        tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
-                                                       engine.stream_, err, ws.d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true))
+                                                       engine.dev_.stream, err, ws.d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true))
                         return fail();
                 }
             }
-            if (!engine.blas_.convert_f32_to_bf16(ws.d_t_tmp4096, ws.d_t_x_bf16, tc * S::kGdnValDim, engine.stream_, err)) return fail();
-            if (!engine.blas_.gemm_bf16_raw(w_out, ws.d_t_x_bf16, ws.d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
-                                     tc, S::kHiddenSize, S::kGdnValDim, engine.stream_, err))
+            if (!engine.dev_.blas.convert_f32_to_bf16(ws.d_t_tmp4096, ws.d_t_x_bf16, tc * S::kGdnValDim, engine.dev_.stream, err)) return fail();
+            if (!engine.dev_.blas.gemm_bf16_raw(w_out, ws.d_t_x_bf16, ws.d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                     tc, S::kHiddenSize, S::kGdnValDim, engine.dev_.stream, err))
                 return fail();
         }
     }
@@ -539,33 +539,33 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
         float* w_k_f32 = w_o_f32 + static_cast<size_t>(S::kHiddenSize) * (S::kQsaQHeads * S::kQsaHeadDim); // 4 MiB
         float* w_v_f32 = w_k_f32 + static_cast<size_t>(S::kQsaKvDim) * S::kHiddenSize;                    // 4 MiB
         float* w_idx_f32 = w_v_f32 + static_cast<size_t>(S::kQsaKvDim) * S::kHiddenSize;                  // 5 MiB (total 45 MiB <= 64 MiB!)
-        if (!engine.blas_.dequant_q6_to_f32(lw.qsa_q, w_q_f32, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_f32(lw.qsa_o, w_o_f32, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_f32(lw.qsa_k, w_k_f32, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_f32(lw.qsa_v, w_v_f32, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_f32(lw.idx_qk, w_idx_f32, engine.stream_, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_f32(lw.qsa_q, w_q_f32, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_f32(lw.qsa_o, w_o_f32, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_f32(lw.qsa_k, w_k_f32, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_f32(lw.qsa_v, w_v_f32, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_f32(lw.idx_qk, w_idx_f32, engine.dev_.stream, err)) return fail();
 
         for (uint32_t off = 0; off < batch; off += ws.T) {
             const uint32_t tc = std::min<uint32_t>(ws.T, batch - off);
             const int32_t cur_base = base_pos + static_cast<int32_t>(off);
             const float* mx_f32 = ws.d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize;
-            if (!engine.blas_.gemm_f32_raw(w_q_f32, mx_f32, ws.d_t_tmp8192, tc, lw.qsa_q.rows, S::kHiddenSize, engine.stream_, err)) return fail();
-            if (!engine.blas_.gemm_f32_raw(w_k_f32, mx_f32, ws.d_t_tmp512_c, tc, S::kQsaKvDim, S::kHiddenSize, engine.stream_, err)) return fail();
-            if (!engine.blas_.gemm_f32_raw(w_v_f32, mx_f32, ws.d_t_tmp512_b, tc, S::kQsaKvDim, S::kHiddenSize, engine.stream_, err)) return fail();
-            if (!engine.blas_.gemm_f32_raw(w_idx_f32, mx_f32, ws.d_t_tmp512, tc, S::kIdxProjOut, S::kHiddenSize, engine.stream_, err)) return fail();
+            if (!engine.dev_.blas.gemm_f32_raw(w_q_f32, mx_f32, ws.d_t_tmp8192, tc, lw.qsa_q.rows, S::kHiddenSize, engine.dev_.stream, err)) return fail();
+            if (!engine.dev_.blas.gemm_f32_raw(w_k_f32, mx_f32, ws.d_t_tmp512_c, tc, S::kQsaKvDim, S::kHiddenSize, engine.dev_.stream, err)) return fail();
+            if (!engine.dev_.blas.gemm_f32_raw(w_v_f32, mx_f32, ws.d_t_tmp512_b, tc, S::kQsaKvDim, S::kHiddenSize, engine.dev_.stream, err)) return fail();
+            if (!engine.dev_.blas.gemm_f32_raw(w_idx_f32, mx_f32, ws.d_t_tmp512, tc, S::kIdxProjOut, S::kHiddenSize, engine.dev_.stream, err)) return fail();
             const auto kv = engine.kv_view(qsa_idx);
             if (!kernels::qsa_prep_qkv_rope_i8_window(ws.d_t_tmp8192, ws.d_t_tmp512_c, ws.d_t_tmp512_b,
                                                       lw.qsa_q_norm, lw.qsa_k_norm, ws.d_t_hc_gate,
                                                       nullptr, nullptr, nullptr, nullptr,
                                                       cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
-                                                      S::kQsaHeadDim, S::kQsaRopeDim, eps, engine.w_->config.rope_theta,
-                                                      engine.stream_, err, kv, 0u, engine.rope_delta_, d_mrope_pos3d_all))
+                                                      S::kQsaHeadDim, S::kQsaRopeDim, eps, engine.shared_.w->config.rope_theta,
+                                                      engine.dev_.stream, err, kv, 0u, engine.seq_.rope_delta, d_mrope_pos3d_all))
                 return fail();
             if (!kernels::qsa_indexer_append_k_window(ws.d_t_tmp512, S::kIdxProjOut, S::kIdxQHeads * S::kIdxHeadDim,
-                                                      lw.idx_k_ln, engine.d_idx_tail_[qsa_idx], nullptr,
+                                                      lw.idx_k_ln, engine.seq_.d_idx_tail[qsa_idx], nullptr,
                                                       cur_base, tc, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                      eps, engine.w_->config.rope_theta, nullptr, 0, 0, engine.stream_, err, kv,
-                                                      0u, nullptr, engine.rope_delta_, d_mrope_pos3d_all))
+                                                      eps, engine.shared_.w->config.rope_theta, nullptr, 0, 0, engine.dev_.stream, err, kv,
+                                                      0u, nullptr, engine.seq_.rope_delta, d_mrope_pos3d_all))
                 return fail();
             const uint32_t pf_split_floats = ws.T * S::kHcStreamDim;
             if (cur_base + static_cast<int32_t>(tc) <= budget) {
@@ -575,7 +575,7 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                 if (!qsa_prefill_attn_i8_window(ws.d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                              ws.d_t_tmp8192, ws.d_t_tmp4096,
                                                              cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
-                                                             S::kQsaHeadDim, engine.stream_, err, nullptr, 0, kv,
+                                                             S::kQsaHeadDim, engine.dev_.stream, err, nullptr, 0, kv,
                                                              ws.d_t_xn, 0u, pf_split_floats))
                     return fail();
             } else {
@@ -588,8 +588,8 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                             ws.d_t_idx_cells + static_cast<size_t>(isub) * static_cast<uint32_t>(budget),
                             cur_base + static_cast<int32_t>(isub), ic, budget,
                             S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                            eps, engine.w_->config.rope_theta, engine.stream_, err, kv,
-                            0u, engine.rope_delta_, d_mrope_pos3d_all,
+                            eps, engine.shared_.w->config.rope_theta, engine.dev_.stream, err, kv,
+                            0u, engine.seq_.rope_delta, d_mrope_pos3d_all,
                             /*scores_full_batch=*/true, /*compact_blocks=*/false, ws.d_t_xn))
                         return fail();
                 }
@@ -599,13 +599,13 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                 if (!qsa_prefill_attn_i8_window(ws.d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                              ws.d_t_tmp8192, ws.d_t_tmp4096,
                                                              cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
-                                                             S::kQsaHeadDim, engine.stream_, err,
+                                                             S::kQsaHeadDim, engine.dev_.stream, err,
                                                              ws.d_t_idx_cells, budget, kv,
                                                              ws.d_t_xn, 0u, pf_split_floats))
                     return fail();
             }
-            if (!engine.blas_.gemm_f32_raw(w_o_f32, ws.d_t_tmp4096, ws.d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
-                                    tc, S::kHiddenSize, S::kQsaQHeads * S::kQsaHeadDim, engine.stream_, err))
+            if (!engine.dev_.blas.gemm_f32_raw(w_o_f32, ws.d_t_tmp4096, ws.d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                    tc, S::kHiddenSize, S::kQsaQHeads * S::kQsaHeadDim, engine.dev_.stream, err))
                 return fail();
         }
     } else if (use_fp8_tc) {
@@ -618,11 +618,11 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
         uint8_t* w_v = wp + (25ull << 20);                                                //  1 MiB ( 512 x 2048)
         uint8_t* w_idx = wp + (26ull << 20);                                              // 1.25 MiB (640 x 2048)
         const auto ts_deq = pf_t0();
-        if (!engine.blas_.dequant_q6_to_fp8(lw.qsa_q, w_q, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_fp8(lw.qsa_o, w_o, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_fp8(lw.qsa_k, w_k, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_fp8(lw.qsa_v, w_v, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_fp8(lw.idx_qk, w_idx, engine.stream_, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_fp8(lw.qsa_q, w_q, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_fp8(lw.qsa_o, w_o, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_fp8(lw.qsa_k, w_k, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_fp8(lw.qsa_v, w_v, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_fp8(lw.idx_qk, w_idx, engine.dev_.stream, err)) return fail();
         qsa_sub_add(ts_deq, qsa_sub_deq_ms);
 
         auto* ex = reinterpret_cast<uint8_t*>(ws.d_w_bf16_extra);
@@ -676,22 +676,22 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                     cur_mx_fp8 = d_m_attn_fp8 + static_cast<size_t>(off) * S::kHiddenSize;
                     cur_mx_sc = d_m_attn_sc + off;
                 } else {
-                    if (!engine.blas_.quantize_f32_to_fp8_rowwise(ws.d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
-                                                           d_mx_fp8, d_mx_sc, sc, S::kHiddenSize, engine.stream_, err))
+                    if (!engine.dev_.blas.quantize_f32_to_fp8_rowwise(ws.d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
+                                                           d_mx_fp8, d_mx_sc, sc, S::kHiddenSize, engine.dev_.stream, err))
                         return fail();
                 }
                 if (!dense_fp8(w_q, lw.qsa_q.row_scales, cur_mx_fp8, cur_mx_sc, d_q_super_bf16,
                                sc, lw.qsa_q.rows, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha,
-                               engine.stream_, err))
+                               engine.dev_.stream, err))
                     return fail();
-                if (!engine.blas_.gemm_fp8_raw(w_k, lw.qsa_k.row_scales, cur_mx_fp8, cur_mx_sc, d_k_super,
-                                        sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.stream_, err))
+                if (!engine.dev_.blas.gemm_fp8_raw(w_k, lw.qsa_k.row_scales, cur_mx_fp8, cur_mx_sc, d_k_super,
+                                        sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.dev_.stream, err))
                     return fail();
-                if (!engine.blas_.gemm_fp8_raw(w_v, lw.qsa_v.row_scales, cur_mx_fp8, cur_mx_sc, d_v_super,
-                                        sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.stream_, err))
+                if (!engine.dev_.blas.gemm_fp8_raw(w_v, lw.qsa_v.row_scales, cur_mx_fp8, cur_mx_sc, d_v_super,
+                                        sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.dev_.stream, err))
                     return fail();
-                if (!engine.blas_.gemm_fp8_raw(w_idx, lw.idx_qk.row_scales, cur_mx_fp8, cur_mx_sc, d_idx_super,
-                                        sc, S::kIdxProjOut, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.stream_, err))
+                if (!engine.dev_.blas.gemm_fp8_raw(w_idx, lw.idx_qk.row_scales, cur_mx_fp8, cur_mx_sc, d_idx_super,
+                                        sc, S::kIdxProjOut, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.dev_.stream, err))
                     return fail();
                 qsa_sub_add(ts_proj, qsa_sub_proj_ms);
 
@@ -700,15 +700,15 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                         d_q_super_bf16, d_k_super, d_v_super, lw.qsa_q_norm, lw.qsa_k_norm,
                         d_q_fp8_super, d_q_sc_super, nullptr, nullptr, nullptr, nullptr,
                         cur_base, sc, S::kQsaQHeads, S::kQsaKvHeads,
-                        S::kQsaHeadDim, S::kQsaRopeDim, eps, engine.w_->config.rope_theta,
-                        engine.stream_, err, kv, engine.rope_delta_, d_mrope_pos3d_all))
+                        S::kQsaHeadDim, S::kQsaRopeDim, eps, engine.shared_.w->config.rope_theta,
+                        engine.dev_.stream, err, kv, engine.seq_.rope_delta, d_mrope_pos3d_all))
                     return fail();
                 if (!kernels::qsa_indexer_append_k_window(
                         d_idx_super, S::kIdxProjOut, S::kIdxQHeads * S::kIdxHeadDim,
-                        lw.idx_k_ln, engine.d_idx_tail_[qsa_idx], nullptr,
+                        lw.idx_k_ln, engine.seq_.d_idx_tail[qsa_idx], nullptr,
                         cur_base, sc, S::kIdxHeadDim, S::kQsaRopeDim,
-                        eps, engine.w_->config.rope_theta, nullptr, 0, 0, engine.stream_, err, kv,
-                        0u, nullptr, engine.rope_delta_, d_mrope_pos3d_all))
+                        eps, engine.shared_.w->config.rope_theta, nullptr, 0, 0, engine.dev_.stream, err, kv,
+                        0u, nullptr, engine.seq_.rope_delta, d_mrope_pos3d_all))
                     return fail();
                 qsa_sub_add(ts_kv, qsa_sub_kv_ms);
 
@@ -721,7 +721,7 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                             d_q_fp8_super, d_q_sc_super, nullptr, nullptr, nullptr, nullptr,
                             d_q_super_bf16, d_o_bf16_super, cur_base, sc,
                             S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim,
-                            engine.stream_, err, nullptr, 0, kv, true))
+                            engine.dev_.stream, err, nullptr, 0, kv, true))
                         return fail();
                     qsa_sub_add(ts_att, qsa_sub_attn_dense_ms);
                 } else {
@@ -744,7 +744,7 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                                 d_idx_super + static_cast<size_t>(isub) * S::kIdxProjOut, S::kIdxProjOut,
                                 lw.idx_q_ln, idx_scores_buf, ws.sparse_scores_stride, ibase, ic, budget,
                                 S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                eps, engine.w_->config.rope_theta, engine.stream_, err, kv, engine.rope_delta_, d_mrope_pos3d_all))
+                                eps, engine.shared_.w->config.rope_theta, engine.dev_.stream, err, kv, engine.seq_.rope_delta, d_mrope_pos3d_all))
                             return fail();
                         qsa_sub_add(ts_is, qsa_sub_idx_score_ms);
 
@@ -752,7 +752,7 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                         if (!kernels::qsa_indexer_topk_prefill(
                                 idx_scores_buf, ws.sparse_scores_stride,
                                 ws.d_t_idx_cells + static_cast<size_t>(isub) * blk_stride,
-                                ibase, ic, budget, /*compact_blocks=*/true, engine.stream_, err, ws.d_t_xn))
+                                ibase, ic, budget, /*compact_blocks=*/true, engine.dev_.stream, err, ws.d_t_xn))
                             return fail();
                         qsa_sub_add(ts_it, qsa_sub_idx_topk_ms);
                     }
@@ -766,19 +766,19 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                             d_q_fp8_super, d_q_sc_super, nullptr, nullptr, nullptr, nullptr,
                             d_q_super_bf16, d_o_bf16_super, cur_base, sc,
                             S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim,
-                            engine.stream_, err, ws.d_t_idx_cells, budget, kv, /*compact_blocks=*/true))
+                            engine.dev_.stream, err, ws.d_t_idx_cells, budget, kv, /*compact_blocks=*/true))
                         return fail();
                     qsa_sub_add(ts_att, qsa_sub_attn_sparse_ms);
                 }
 
                 const auto ts_out = pf_t0();
-                if (!engine.blas_.quantize_bf16_to_fp8_rowwise(d_o_bf16_super, d_o_in_fp8, d_o_in_sc,
-                                                        sc, S::kQsaQHeads * S::kQsaHeadDim, engine.stream_, err))
+                if (!engine.dev_.blas.quantize_bf16_to_fp8_rowwise(d_o_bf16_super, d_o_in_fp8, d_o_in_sc,
+                                                        sc, S::kQsaQHeads * S::kQsaHeadDim, engine.dev_.stream, err))
                     return fail();
                 if (!dense_fp8(w_o, lw.qsa_o.row_scales, d_o_in_fp8, d_o_in_sc,
                                ws.d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
                                sc, S::kHiddenSize, S::kQsaQHeads * S::kQsaHeadDim, ops::BlasContext::kQ6Fp8Alpha,
-                               engine.stream_, err))
+                               engine.dev_.stream, err))
                     return fail();
                 qsa_sub_add(ts_out, qsa_sub_out_ms);
             }
@@ -810,21 +810,21 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                     cur_mx_fp8 = d_m_attn_fp8 + static_cast<size_t>(off) * S::kHiddenSize;
                     cur_mx_sc = d_m_attn_sc + off;
                 } else {
-                    if (!engine.blas_.quantize_f32_to_fp8_rowwise(ws.d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
-                                                           d_mx_fp8, d_mx_sc, sc, S::kHiddenSize, engine.stream_, err))
+                    if (!engine.dev_.blas.quantize_f32_to_fp8_rowwise(ws.d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
+                                                           d_mx_fp8, d_mx_sc, sc, S::kHiddenSize, engine.dev_.stream, err))
                         return fail();
                 }
                 if (!dense_fp8(w_q, lw.qsa_q.row_scales, cur_mx_fp8, cur_mx_sc, d_q_super,
-                               sc, lw.qsa_q.rows, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.stream_, err))
+                               sc, lw.qsa_q.rows, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.dev_.stream, err))
                     return fail();
-                if (!engine.blas_.gemm_fp8_raw(w_k, lw.qsa_k.row_scales, cur_mx_fp8, cur_mx_sc, d_k_super,
-                                        sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.stream_, err))
+                if (!engine.dev_.blas.gemm_fp8_raw(w_k, lw.qsa_k.row_scales, cur_mx_fp8, cur_mx_sc, d_k_super,
+                                        sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.dev_.stream, err))
                     return fail();
-                if (!engine.blas_.gemm_fp8_raw(w_v, lw.qsa_v.row_scales, cur_mx_fp8, cur_mx_sc, d_v_super,
-                                        sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.stream_, err))
+                if (!engine.dev_.blas.gemm_fp8_raw(w_v, lw.qsa_v.row_scales, cur_mx_fp8, cur_mx_sc, d_v_super,
+                                        sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.dev_.stream, err))
                     return fail();
-                if (!engine.blas_.gemm_fp8_raw(w_idx, lw.idx_qk.row_scales, cur_mx_fp8, cur_mx_sc, d_idx_super,
-                                        sc, S::kIdxProjOut, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.stream_, err))
+                if (!engine.dev_.blas.gemm_fp8_raw(w_idx, lw.idx_qk.row_scales, cur_mx_fp8, cur_mx_sc, d_idx_super,
+                                        sc, S::kIdxProjOut, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, engine.dev_.stream, err))
                     return fail();
                 qsa_sub_add(ts_proj, qsa_sub_proj_ms);
 
@@ -848,14 +848,14 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                                                               lw.qsa_q_norm, lw.qsa_k_norm, ws.d_t_hc_gate,
                                                               nullptr, nullptr, nullptr, nullptr,
                                                               cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
-                                                              S::kQsaHeadDim, S::kQsaRopeDim, eps, engine.w_->config.rope_theta,
-                                                              engine.stream_, err, kv, 0u, engine.rope_delta_, d_mrope_pos3d_all))
+                                                              S::kQsaHeadDim, S::kQsaRopeDim, eps, engine.shared_.w->config.rope_theta,
+                                                              engine.dev_.stream, err, kv, 0u, engine.seq_.rope_delta, d_mrope_pos3d_all))
                         return fail();
                     if (!kernels::qsa_indexer_append_k_window(idx_sub, S::kIdxProjOut, S::kIdxQHeads * S::kIdxHeadDim,
-                                                              lw.idx_k_ln, engine.d_idx_tail_[qsa_idx], nullptr,
+                                                              lw.idx_k_ln, engine.seq_.d_idx_tail[qsa_idx], nullptr,
                                                               cur_base, tc, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                              eps, engine.w_->config.rope_theta, nullptr, 0, 0, engine.stream_, err, kv,
-                                                              0u, nullptr, engine.rope_delta_, d_mrope_pos3d_all))
+                                                              eps, engine.shared_.w->config.rope_theta, nullptr, 0, 0, engine.dev_.stream, err, kv,
+                                                              0u, nullptr, engine.seq_.rope_delta, d_mrope_pos3d_all))
                         return fail();
                     qsa_sub_add(ts_kv, qsa_sub_kv_ms);
                     if (cur_base + static_cast<int32_t>(tc) <= budget) {
@@ -866,7 +866,7 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                         if (!qsa_prefill_attn_i8_window(ws.d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                      q_sub, attn_out,
                                                                      cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
-                                                                     S::kQsaHeadDim, engine.stream_, err, nullptr, 0, kv,
+                                                                     S::kQsaHeadDim, engine.dev_.stream, err, nullptr, 0, kv,
                                                                      ws.d_t_xn, 0u, pf_split_floats))
                             return fail();
                         qsa_sub_add(ts_att, qsa_sub_attn_dense_ms);
@@ -883,13 +883,13 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                                 if (!kernels::qsa_indexer_score_fp8_prefill(
                                         idx_isub, S::kIdxProjOut, lw.idx_q_ln, ws.d_t_idx_scores, ws.sparse_scores_stride,
                                         ibase, ic, budget, S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                        eps, engine.w_->config.rope_theta, engine.stream_, err, kv, engine.rope_delta_, d_mrope_pos3d_all))
+                                        eps, engine.shared_.w->config.rope_theta, engine.dev_.stream, err, kv, engine.seq_.rope_delta, d_mrope_pos3d_all))
                                     return fail();
                                 qsa_sub_add(ts_is, qsa_sub_idx_score_ms);
                                 const auto ts_it = pf_t0();
                                 if (!kernels::qsa_indexer_topk_prefill(
                                         ws.d_t_idx_scores, ws.sparse_scores_stride, cells_isub,
-                                        ibase, ic, budget, compact, engine.stream_, err, ws.d_t_xn))
+                                        ibase, ic, budget, compact, engine.dev_.stream, err, ws.d_t_xn))
                                     return fail();
                                 qsa_sub_add(ts_it, qsa_sub_idx_topk_ms);
                             } else {
@@ -898,8 +898,8 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                                                                         ws.d_t_idx_scores, ws.sparse_scores_stride, cells_isub,
                                                                         ibase, ic, budget,
                                                                         S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                                        eps, engine.w_->config.rope_theta, engine.stream_, err, kv,
-                                                                        0u, engine.rope_delta_, d_mrope_pos3d_all,
+                                                                        eps, engine.shared_.w->config.rope_theta, engine.dev_.stream, err, kv,
+                                                                        0u, engine.seq_.rope_delta, d_mrope_pos3d_all,
                                                                         /*scores_full_batch=*/true, /*compact_blocks=*/false, ws.d_t_xn))
                                     return fail();
                                 qsa_sub_add(ts_is, qsa_sub_idx_score_ms);
@@ -913,19 +913,19 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                             if (!kernels::qsa_internal::qsa_prefill_i8_tc_compact_window(
                                     ws.d_t_hc_gate, nullptr, nullptr, nullptr, nullptr, q_sub, attn_out,
                                     cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim,
-                                    engine.stream_, err, ws.d_t_idx_cells, budget, kv))
+                                    engine.dev_.stream, err, ws.d_t_idx_cells, budget, kv))
                                 return fail();
                         } else if (!qsa_prefill_attn_i8_window(
                                        ws.d_t_hc_gate, nullptr, nullptr, nullptr, nullptr, q_sub, attn_out,
                                        cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim,
-                                       engine.stream_, err, ws.d_t_idx_cells, budget, kv, ws.d_t_xn, 0u, pf_split_floats))
+                                       engine.dev_.stream, err, ws.d_t_idx_cells, budget, kv, ws.d_t_xn, 0u, pf_split_floats))
                             return fail();
                         qsa_sub_add(ts_att, qsa_sub_attn_sparse_ms);
                     }
                     const auto ts_qout = pf_t0();
-                    if (!engine.blas_.quantize_f32_to_fp8_rowwise(attn_out,
+                    if (!engine.dev_.blas.quantize_f32_to_fp8_rowwise(attn_out,
                                                            d_o_in_fp8 + static_cast<size_t>(sub) * (S::kQsaQHeads * S::kQsaHeadDim),
-                                                           d_o_in_sc + sub, tc, S::kQsaQHeads * S::kQsaHeadDim, engine.stream_, err))
+                                                           d_o_in_sc + sub, tc, S::kQsaQHeads * S::kQsaHeadDim, engine.dev_.stream, err))
                         return fail();
                     qsa_sub_add(ts_qout, qsa_sub_out_ms);
                 }
@@ -933,7 +933,7 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                 if (!dense_fp8(w_o, lw.qsa_o.row_scales, d_o_in_fp8, d_o_in_sc,
                                ws.d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
                                sc, S::kHiddenSize, S::kQsaQHeads * S::kQsaHeadDim, ops::BlasContext::kQ6Fp8Alpha,
-                               engine.stream_, err))
+                               engine.dev_.stream, err))
                     return fail();
                 qsa_sub_add(ts_out, qsa_sub_out_ms);
             }
@@ -944,33 +944,33 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
         uint16_t* w_k = w_o + static_cast<size_t>(S::kHiddenSize) * (S::kQsaQHeads * S::kQsaHeadDim);  // 2 MiB
         uint16_t* w_v = w_k + static_cast<size_t>(S::kQsaKvDim) * S::kHiddenSize;                      // 2 MiB
         uint16_t* w_idx = w_v + static_cast<size_t>(S::kQsaKvDim) * S::kHiddenSize;                    // 2.5 MiB (total 22.5 MiB <= 32 MiB!)
-        if (!engine.blas_.dequant_q6_to_bf16(lw.qsa_q, w_q, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_bf16(lw.qsa_o, w_o, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_bf16(lw.qsa_k, w_k, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_bf16(lw.qsa_v, w_v, engine.stream_, err)) return fail();
-        if (!engine.blas_.dequant_q6_to_bf16(lw.idx_qk, w_idx, engine.stream_, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_bf16(lw.qsa_q, w_q, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_bf16(lw.qsa_o, w_o, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_bf16(lw.qsa_k, w_k, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_bf16(lw.qsa_v, w_v, engine.dev_.stream, err)) return fail();
+        if (!engine.dev_.blas.dequant_q6_to_bf16(lw.idx_qk, w_idx, engine.dev_.stream, err)) return fail();
 
         for (uint32_t off = 0; off < batch; off += ws.T) {
             const uint32_t tc = std::min<uint32_t>(ws.T, batch - off);
             const int32_t cur_base = base_pos + static_cast<int32_t>(off);
             const uint16_t* mx_bf16 = ws.d_m_mixed_bf16 + static_cast<size_t>(off) * S::kHiddenSize;
-            if (!engine.blas_.gemm_bf16_raw(w_q, mx_bf16, ws.d_t_tmp8192, tc, lw.qsa_q.rows, S::kHiddenSize, engine.stream_, err)) return fail();
-            if (!engine.blas_.gemm_bf16_raw(w_k, mx_bf16, ws.d_t_tmp512_c, tc, S::kQsaKvDim, S::kHiddenSize, engine.stream_, err)) return fail();
-            if (!engine.blas_.gemm_bf16_raw(w_v, mx_bf16, ws.d_t_tmp512_b, tc, S::kQsaKvDim, S::kHiddenSize, engine.stream_, err)) return fail();
-            if (!engine.blas_.gemm_bf16_raw(w_idx, mx_bf16, ws.d_t_tmp512, tc, S::kIdxProjOut, S::kHiddenSize, engine.stream_, err)) return fail();
+            if (!engine.dev_.blas.gemm_bf16_raw(w_q, mx_bf16, ws.d_t_tmp8192, tc, lw.qsa_q.rows, S::kHiddenSize, engine.dev_.stream, err)) return fail();
+            if (!engine.dev_.blas.gemm_bf16_raw(w_k, mx_bf16, ws.d_t_tmp512_c, tc, S::kQsaKvDim, S::kHiddenSize, engine.dev_.stream, err)) return fail();
+            if (!engine.dev_.blas.gemm_bf16_raw(w_v, mx_bf16, ws.d_t_tmp512_b, tc, S::kQsaKvDim, S::kHiddenSize, engine.dev_.stream, err)) return fail();
+            if (!engine.dev_.blas.gemm_bf16_raw(w_idx, mx_bf16, ws.d_t_tmp512, tc, S::kIdxProjOut, S::kHiddenSize, engine.dev_.stream, err)) return fail();
             const auto kv = engine.kv_view(qsa_idx);
             if (!kernels::qsa_prep_qkv_rope_i8_window(ws.d_t_tmp8192, ws.d_t_tmp512_c, ws.d_t_tmp512_b,
                                                       lw.qsa_q_norm, lw.qsa_k_norm, ws.d_t_hc_gate,
                                                       nullptr, nullptr, nullptr, nullptr,
                                                       cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
-                                                      S::kQsaHeadDim, S::kQsaRopeDim, eps, engine.w_->config.rope_theta,
-                                                      engine.stream_, err, kv, 0u, engine.rope_delta_, d_mrope_pos3d_all))
+                                                      S::kQsaHeadDim, S::kQsaRopeDim, eps, engine.shared_.w->config.rope_theta,
+                                                      engine.dev_.stream, err, kv, 0u, engine.seq_.rope_delta, d_mrope_pos3d_all))
                 return fail();
             if (!kernels::qsa_indexer_append_k_window(ws.d_t_tmp512, S::kIdxProjOut, S::kIdxQHeads * S::kIdxHeadDim,
-                                                      lw.idx_k_ln, engine.d_idx_tail_[qsa_idx], nullptr,
+                                                      lw.idx_k_ln, engine.seq_.d_idx_tail[qsa_idx], nullptr,
                                                       cur_base, tc, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                      eps, engine.w_->config.rope_theta, nullptr, 0, 0, engine.stream_, err, kv,
-                                                      0u, nullptr, engine.rope_delta_, d_mrope_pos3d_all))
+                                                      eps, engine.shared_.w->config.rope_theta, nullptr, 0, 0, engine.dev_.stream, err, kv,
+                                                      0u, nullptr, engine.seq_.rope_delta, d_mrope_pos3d_all))
                 return fail();
             const uint32_t pf_split_floats = ws.T * S::kHcStreamDim;
             if (cur_base + static_cast<int32_t>(tc) <= budget) {
@@ -980,7 +980,7 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                 if (!qsa_prefill_attn_i8_window(ws.d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                              ws.d_t_tmp8192, ws.d_t_tmp4096,
                                                              cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
-                                                             S::kQsaHeadDim, engine.stream_, err, nullptr, 0, kv,
+                                                             S::kQsaHeadDim, engine.dev_.stream, err, nullptr, 0, kv,
                                                              ws.d_t_xn, 0u, pf_split_floats))
                     return fail();
             } else {
@@ -993,8 +993,8 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                             ws.d_t_idx_cells + static_cast<size_t>(isub) * static_cast<uint32_t>(budget),
                             cur_base + static_cast<int32_t>(isub), ic, budget,
                             S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                            eps, engine.w_->config.rope_theta, engine.stream_, err, kv,
-                            0u, engine.rope_delta_, d_mrope_pos3d_all,
+                            eps, engine.shared_.w->config.rope_theta, engine.dev_.stream, err, kv,
+                            0u, engine.seq_.rope_delta, d_mrope_pos3d_all,
                             /*scores_full_batch=*/true, /*compact_blocks=*/false, ws.d_t_xn))
                         return fail();
                 }
@@ -1004,15 +1004,15 @@ bool Qwen4Engine::PrefillChunk::run_qsa(const LayerWeights& lw, bool attn_fp8_pr
                 if (!qsa_prefill_attn_i8_window(ws.d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                              ws.d_t_tmp8192, ws.d_t_tmp4096,
                                                              cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
-                                                             S::kQsaHeadDim, engine.stream_, err,
+                                                             S::kQsaHeadDim, engine.dev_.stream, err,
                                                              ws.d_t_idx_cells, budget, kv,
                                                              ws.d_t_xn, 0u, pf_split_floats))
                     return fail();
             }
-            if (!engine.blas_.convert_f32_to_bf16(ws.d_t_tmp4096, ws.d_t_x_bf16, tc * (S::kQsaQHeads * S::kQsaHeadDim), engine.stream_, err))
+            if (!engine.dev_.blas.convert_f32_to_bf16(ws.d_t_tmp4096, ws.d_t_x_bf16, tc * (S::kQsaQHeads * S::kQsaHeadDim), engine.dev_.stream, err))
                 return fail();
-            if (!engine.blas_.gemm_bf16_raw(w_o, ws.d_t_x_bf16, ws.d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
-                                     tc, S::kHiddenSize, S::kQsaQHeads * S::kQsaHeadDim, engine.stream_, err))
+            if (!engine.dev_.blas.gemm_bf16_raw(w_o, ws.d_t_x_bf16, ws.d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                     tc, S::kHiddenSize, S::kQsaQHeads * S::kQsaHeadDim, engine.dev_.stream, err))
                 return fail();
         }
     }
@@ -1044,7 +1044,7 @@ bool Qwen4Engine::PrefillChunk::write_mlp_residual(uint32_t l, bool has_next_lay
     if (has_next_layer && (l + 1u) != S::kPleLayerIndex) {
         pending_mlp_post_res = true;
     } else {
-        if (!kernels::gr_post_residual(ws.d_m_R, ws.d_m_block_out, ws.d_m_hc_inject, S::kHiddenSize, S::kHcCount, engine.stream_, err, batch))
+        if (!kernels::gr_post_residual(ws.d_m_R, ws.d_m_block_out, ws.d_m_hc_inject, S::kHiddenSize, S::kHcCount, engine.dev_.stream, err, batch))
             return fail();
         pending_mlp_post_res = false;
     }
@@ -1053,12 +1053,12 @@ bool Qwen4Engine::PrefillChunk::write_mlp_residual(uint32_t l, bool has_next_lay
 
 bool Qwen4Engine::PrefillChunk::record_final_tap(uint32_t l) {
     // Fallback tap if target_layer_ids includes final layer
-    if (engine.drafter_ && l + 1u == S::kNumLayers && ws.keep_taps > 0) {
-        const int slot = engine.drafter_->tap_slot(l);
+    if (engine.shared_.drafter && l + 1u == S::kNumLayers && ws.keep_taps > 0) {
+        const int slot = engine.shared_.drafter->tap_slot(l);
         if (slot >= 0) {
             // Only needed if a custom drafter taps layer 39 (Qwen4-DFlash2 taps 19,23,27,31,35)
-            if (!engine.drafter_->record_tap(ws.d_m_R + static_cast<size_t>(tap_start) * S::kHcStreamDim,
-                                      std::min<uint32_t>(ws.keep_taps, 32u), static_cast<uint32_t>(slot), engine.stream_, err))
+            if (!engine.shared_.drafter->record_tap(ws.d_m_R + static_cast<size_t>(tap_start) * S::kHcStreamDim,
+                                      std::min<uint32_t>(ws.keep_taps, 32u), static_cast<uint32_t>(slot), engine.dev_.stream, err))
                 return fail();
         }
     }

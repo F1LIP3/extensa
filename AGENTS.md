@@ -45,7 +45,7 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/models/qwen4_moe/engine_init.cpp` | `Qwen4Engine::init`/`reset`/`release`: VRAM layout, PLE cache sizing, KV pages, NVMe spill |
 | `src/models/qwen4_moe/engine_prefill.cpp` | `forward_prefill_gpu`: megabatch plan, prefill VRAM layout, MoE split between GPU and CPU |
 | `src/models/qwen4_moe/engine_prefill_cache.cpp` | `prefill_cached`, prefix lookup, `forward_batch`, multimodal prefill and image encoding |
-| `src/models/qwen4_moe/engine_decode.cpp` | `forward_token`/`forward_chunk`, `resolve_and_run_moe`, hyper-connection reads |
+| `src/models/qwen4_moe/engine_decode.cpp`, `engine_decode_moe.cpp` | `forward_token`/`forward_chunk` per-layer helpers, hyper-connection reads, and isolated MoE decode routing/dispatch (`resolve_and_run_moe*`, device-join) |
 | `src/models/qwen4_moe/engine_decode_spec.cpp` | `speculative_step` and verify-state rollback |
 | `src/models/qwen4_moe/engine_cache.cpp` | Prefix logit cache, disk prefix cache, round promotions, PLE fetch cache |
 | `src/models/qwen4_moe/decode_graph.cpp` | `DecodeGraphManager`: thin Qwen4 adapter over `kit::CudaGraphManager` (`DecodeGraphKey` in `decode_graph.hpp`) |

@@ -35,15 +35,15 @@ uint32_t Qwen4Engine::estimate_active_slots_after_kv(uint32_t needed_tokens) con
     using KV = kernels::QsaKvView;
     const uint32_t needed_pages = std::max<uint32_t>(1u, (needed_tokens + KV::kPageTokens - 1u) / KV::kPageTokens);
     uint32_t active = active_expert_slots_;
-    if (needed_pages <= allocated_kv_pages_ || w_ == nullptr || w_->expert_cache_vram.base() == nullptr) return active;
+    if (needed_pages <= seq_.allocated_kv_pages || shared_.w == nullptr || shared_.w->expert_cache_vram.base() == nullptr) return active;
     const uint32_t slots_per_page = kv_slots_per_page();
     // Same floor as ensure_kv_pages: hostless all-VRAM never carves into the resident experts + prefill reserve.
     const uint32_t expert_floor =
-        (w_->pinned_experts.host_base() == nullptr && w_->expert_cache_slots >= S::kTotalExperts)
-            ? std::min<uint32_t>(w_->expert_cache_slots, S::kTotalExperts + all_vram_prefill_reserve_slots())
+        (shared_.w->pinned_experts.host_base() == nullptr && shared_.w->expert_cache_slots >= S::kTotalExperts)
+            ? std::min<uint32_t>(shared_.w->expert_cache_slots, S::kTotalExperts + all_vram_prefill_reserve_slots())
             : 0u;
-    uint32_t vram_pages = vram_kv_pages_;
-    for (uint32_t p = allocated_kv_pages_; p < needed_pages; ++p) {
+    uint32_t vram_pages = seq_.vram_kv_pages;
+    for (uint32_t p = seq_.allocated_kv_pages; p < needed_pages; ++p) {
         if (vram_pages < vram_kv_page_cap_ && active >= std::max<uint32_t>(16u, expert_floor) + slots_per_page) {
             active -= slots_per_page;
             ++vram_pages;
@@ -56,7 +56,7 @@ bool Qwen4Engine::drain_kv_growth_transfers(std::string& err) {
     // Drain any in-flight overlapped state commit & LRFU promotions before mutating KV pages or tail expert slots!
     if (!sync_commit_stream(err)) return false;
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
-    if (!cuda_stream_sync(copy_stream_, err)) return false;
+    if (!cuda_stream_sync(dev_.copy_stream, err)) return false;
     for (auto& ps : promo_ring_) {
         if (ps.active) {
             if (ps.vram_slot < active_expert_slots_) {
@@ -86,26 +86,26 @@ uint8_t* Qwen4Engine::carve_kv_expert_slots(uint32_t slots) {
     if (deferred_active_slots_ != 0xFFFFFFFFu && deferred_active_slots_ >= active_expert_slots_) {
         deferred_active_slots_ = 0xFFFFFFFFu;
     }
-    return w_->expert_cache_vram.base() + static_cast<uint64_t>(new_active) * w_->expert_layout.slot_bytes;
+    return shared_.w->expert_cache_vram.base() + static_cast<uint64_t>(new_active) * shared_.w->expert_layout.slot_bytes;
 }
 
 bool Qwen4Engine::grow_kv_index_scores(uint32_t needed_pages, uint32_t expert_floor, std::string& err) {
     using S = Qwen4A3BShape;
     using KV = kernels::QsaKvView;
-    const auto* cache_base = w_->expert_cache_vram.base();
+    const auto* cache_base = shared_.w->expert_cache_vram.base();
     // Phase 13A: Lazy d_idx_scores_ growth ONLY when live context crosses static 128K cap (0 small-job VRAM tax!).
     const uint64_t needed_score_blocks =
         static_cast<uint64_t>(needed_pages) * (KV::kPageTokens / S::kIdxCompressRatio) + 1024u;
     if (needed_score_blocks > d_idx_scores_cap_blocks_) {
-        if (!cuda_stream_sync(stream_, err)) return false;
+        if (!cuda_stream_sync(dev_.stream, err)) return false;
         const uint64_t full_blocks =
-            static_cast<uint64_t>(max_kv_pages_) * (KV::kPageTokens / S::kIdxCompressRatio) + 1024u;
+            static_cast<uint64_t>(seq_.max_kv_pages) * (KV::kPageTokens / S::kIdxCompressRatio) + 1024u;
         const uint64_t need_bytes =
             align_up(static_cast<uint64_t>(kMaxLogitsRows) * full_blocks * sizeof(float), 256);
-        const uint64_t slot_bytes = (w_ != nullptr) ? w_->expert_layout.slot_bytes : S::kExpertSlotBytes;
+        const uint64_t slot_bytes = (shared_.w != nullptr) ? shared_.w->expert_layout.slot_bytes : S::kExpertSlotBytes;
         const uint32_t need_slots =
             static_cast<uint32_t>((need_bytes + slot_bytes - 1ull) / slot_bytes);
-        const uint32_t min_keep = std::max<uint32_t>((w_->expert_cache_slots >= 2600u) ? 2400u : 64u, expert_floor);
+        const uint32_t min_keep = std::max<uint32_t>((shared_.w->expert_cache_slots >= 2600u) ? 2400u : 64u, expert_floor);
         if (cache_base != nullptr && active_expert_slots_ >= min_keep + need_slots) {
             d_idx_scores_ = reinterpret_cast<float*>(carve_kv_expert_slots(need_slots));
             d_idx_scores_cap_blocks_ = full_blocks;
@@ -127,13 +127,13 @@ uint8_t* Qwen4Engine::alloc_kv_index_page(uint32_t expert_floor) {
     const uint32_t idx_slots_per_chunk = kv_idx_slots_per_chunk();
     const uint32_t idx_pages_per_chunk = kv_idx_pages_per_chunk();
     const uint64_t idx_page_bytes = kv_idx_page_bytes();
-    const auto* cache_base = w_->expert_cache_vram.base();
+    const auto* cache_base = shared_.w->expert_cache_vram.base();
     if (!free_idx_vram_pool_.empty()) {
         uint8_t* ptr = free_idx_vram_pool_.back();
         free_idx_vram_pool_.pop_back();
         return ptr;
     }
-    const uint32_t min_keep = std::max<uint32_t>((w_->expert_cache_slots >= 2600u) ? 2400u : 64u, expert_floor);
+    const uint32_t min_keep = std::max<uint32_t>((shared_.w->expert_cache_slots >= 2600u) ? 2400u : 64u, expert_floor);
     if (cache_base == nullptr || active_expert_slots_ < min_keep + idx_slots_per_chunk) return nullptr;
     uint8_t* chunk_base = carve_kv_expert_slots(idx_slots_per_chunk);
     for (uint32_t k = idx_pages_per_chunk - 1u; k >= 1u; --k) {
@@ -143,7 +143,7 @@ uint8_t* Qwen4Engine::alloc_kv_index_page(uint32_t expert_floor) {
 }
 
 bool Qwen4Engine::prepare_kv_spill(const KvGrowth& growth, std::string& err) {
-    if (!growth.fast_restore && !cuda_stream_sync(stream_, err)) return false;
+    if (!growth.fast_restore && !cuda_stream_sync(dev_.stream, err)) return false;
     if (!open_nvme_spill_file(err)) return false;
     if ((nvme_next_slot_ & 15u) != 0u || nvme_spill_dir_.empty()) return true;
     uint64_t avail_disk = 0;
@@ -166,9 +166,9 @@ uint32_t Qwen4Engine::adaptive_kv_host_cap([[maybe_unused]] uint32_t needed_toke
     using KV = kernels::QsaKvView;
     const uint64_t page_bytes = kv_page_bytes();
     const uint64_t layer_stride = kv_layer_stride();
-    if (host_kv_page_cap_ == UINT32_MAX && nvme_spill_enabled_ && w_ != nullptr &&
-        !w_->pinned_experts.is_file_backed() && w_->pinned_experts.pinned_bytes() > 0) {
-        auto& arena = w_->pinned_experts;
+    if (host_kv_page_cap_ == UINT32_MAX && nvme_spill_enabled_ && shared_.w != nullptr &&
+        !shared_.w->pinned_experts.is_file_backed() && shared_.w->pinned_experts.pinned_bytes() > 0) {
+        auto& arena = shared_.w->pinned_experts;
         if (expert_pin_initial_cap_bytes_ == 0) expert_pin_initial_cap_bytes_ = arena.pinned_bytes();
         const HostMemInfo hmem = query_host_mem_info();
         const uint64_t wddm_ceiling = compute_wddm_pin_ceiling(hmem.total_bytes);
@@ -181,7 +181,7 @@ uint32_t Qwen4Engine::adaptive_kv_host_cap([[maybe_unused]] uint32_t needed_toke
             static_cast<uint64_t>(kPadLayers + kNvmeStageChunkSlots) * layer_stride;
         const uint64_t stage_misc_pin = std::max<uint64_t>(768ull << 20, stage_bytes + (256ull << 20));
         const AdaptivePinBudget plan = compute_adaptive_pin_budget(
-            needed_tokens, KV::kPageTokens, page_bytes, vram_kv_page_cap_, host_kv_pages_,
+            needed_tokens, KV::kPageTokens, page_bytes, vram_kv_page_cap_, seq_.host_kv_pages,
             arena.pinned_bytes(), expert_pin_initial_cap_bytes_, pin_floor, wddm_ceiling,
             hmem.available_bytes, static_cast<uint32_t>(free_host_kv_pool_.size()), stage_misc_pin);
         adaptive_host_kv_cap = plan.max_host_kv_pages;
@@ -223,7 +223,7 @@ bool Qwen4Engine::spill_host_kv_page(int32_t host_victim, KvGrowth& growth,
     const uint64_t idx_layer_stride = kv_idx_layer_stride();
     const uint64_t idx_page_bytes = kv_idx_page_bytes();
     if (!prepare_kv_spill(growth, err)) return false;
-    auto& vm = kv_pages_[static_cast<size_t>(host_victim)];
+    auto& vm = seq_.kv_pages[static_cast<size_t>(host_victim)];
     // Guarantee qsa_indexer NEVER touches kv.pages[host_victim] after NVMe spill!
     if (vm.idx_vram_ptr == nullptr && vm.idx_host_ptr == nullptr) {
         void* idx_hp = nullptr;
@@ -239,7 +239,7 @@ bool Qwen4Engine::spill_host_kv_page(int32_t host_victim, KvGrowth& growth,
             }
         }
         vm.idx_host_ptr = idx_hp;
-        h_idx_page_ptrs_[host_victim] = static_cast<uint8_t*>(idx_dp);
+        seq_.h_idx_page_ptrs[host_victim] = static_cast<uint8_t*>(idx_dp);
     }
     const uint32_t slot = nvme_next_slot_;
     // growth.fast_restore: slot bytes are unwritten placeholder content and restore will overwrite
@@ -258,9 +258,9 @@ bool Qwen4Engine::spill_host_kv_page(int32_t host_victim, KvGrowth& growth,
     vm.host_ptr = nullptr;
     vm.dev_ptr = nullptr;
     vm.nvme_slot = static_cast<int32_t>(slot);
-    h_kv_page_ptrs_[host_victim] = nullptr;
-    if (host_kv_pages_ > 0u) --host_kv_pages_;
-    ++nvme_spilled_pages_;
+    seq_.h_kv_page_ptrs[host_victim] = nullptr;
+    if (seq_.host_kv_pages > 0u) --seq_.host_kv_pages;
+    ++seq_.nvme_spilled_pages;
     nvme_page_mask_[static_cast<uint32_t>(host_victim) >> 6] |=
         (1ull << (static_cast<uint32_t>(host_victim) & 63u));
     ++stats_.nvme_kv_page_spills;
@@ -285,10 +285,10 @@ bool Qwen4Engine::spill_vram_kv_page(uint32_t p, int32_t cold, KvGrowth& growth,
     if (idx_vp != nullptr) {
         if (!growth.fast_restore) {
             for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
-                const uint8_t* src_idx = kv_pages_[cold].dev_ptr +
+                const uint8_t* src_idx = seq_.kv_pages[cold].dev_ptr +
                                          static_cast<size_t>(ql) * layer_stride + idx_pool_off;
                 uint8_t* dst_idx = idx_vp + static_cast<size_t>(ql) * idx_layer_stride;
-                if (!cuda_copy_d2d_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) {
+                if (!cuda_copy_d2d_async(dst_idx, src_idx, idx_layer_stride, dev_.stream, err)) {
                     rollback_idx_vp();
                     return false;
                 }
@@ -300,10 +300,10 @@ bool Qwen4Engine::spill_vram_kv_page(uint32_t p, int32_t cold, KvGrowth& growth,
         idx_dev_p = static_cast<uint8_t*>(idx_dp);
         if (!growth.fast_restore) {
             for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
-                const uint8_t* src_idx = kv_pages_[cold].dev_ptr +
+                const uint8_t* src_idx = seq_.kv_pages[cold].dev_ptr +
                                          static_cast<size_t>(ql) * layer_stride + idx_pool_off;
                 uint8_t* dst_idx = static_cast<uint8_t*>(idx_hp) + static_cast<size_t>(ql) * idx_layer_stride;
-                if (!cuda_copy_d2h_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) {
+                if (!cuda_copy_d2h_async(dst_idx, src_idx, idx_layer_stride, dev_.stream, err)) {
                     rollback_idx_vp();
                     return false;
                 }
@@ -315,8 +315,8 @@ bool Qwen4Engine::spill_vram_kv_page(uint32_t p, int32_t cold, KvGrowth& growth,
         if (h_nvme_spill_bounce_.size() < page_bytes) {
             h_nvme_spill_bounce_.resize(static_cast<size_t>(page_bytes));
         }
-        if (!cuda_copy_d2h_async(h_nvme_spill_bounce_.data(), kv_pages_[cold].dev_ptr, page_bytes, stream_, err) ||
-            !cuda_stream_sync(stream_, err)) {
+        if (!cuda_copy_d2h_async(h_nvme_spill_bounce_.data(), seq_.kv_pages[cold].dev_ptr, page_bytes, dev_.stream, err) ||
+            !cuda_stream_sync(dev_.stream, err)) {
             rollback_idx_vp();
             return false;
         }
@@ -329,18 +329,18 @@ bool Qwen4Engine::spill_vram_kv_page(uint32_t p, int32_t cold, KvGrowth& growth,
         growth.deferred_nvme_bytes += page_bytes;
     }
     ++nvme_next_slot_;
-    uint8_t* reused_vram = kv_pages_[cold].dev_ptr;
-    const uint32_t reused_slab = kv_pages_[cold].vram_slab;
-    kv_pages_[cold] = KvPageMeta{false, 0u, nullptr, nullptr, idx_vp, idx_hp, static_cast<int32_t>(slot)};
-    h_kv_page_ptrs_[cold] = nullptr;
-    h_idx_page_ptrs_[cold] = idx_dev_p;
-    ++nvme_spilled_pages_;
+    uint8_t* reused_vram = seq_.kv_pages[cold].dev_ptr;
+    const uint32_t reused_slab = seq_.kv_pages[cold].vram_slab;
+    seq_.kv_pages[cold] = KvPageMeta{false, 0u, nullptr, nullptr, idx_vp, idx_hp, static_cast<int32_t>(slot)};
+    seq_.h_kv_page_ptrs[cold] = nullptr;
+    seq_.h_idx_page_ptrs[cold] = idx_dev_p;
+    ++seq_.nvme_spilled_pages;
     nvme_page_mask_[static_cast<uint32_t>(cold) >> 6] |=
         (1ull << (static_cast<uint32_t>(cold) & 63u));
     ++stats_.nvme_kv_page_spills;
-    kv_pages_[p] = KvPageMeta{true, reused_slab, nullptr, reused_vram, nullptr, nullptr, -1};
-    h_kv_page_ptrs_[p] = reused_vram;
-    h_idx_page_ptrs_[p] = nullptr;
+    seq_.kv_pages[p] = KvPageMeta{true, reused_slab, nullptr, reused_vram, nullptr, nullptr, -1};
+    seq_.h_kv_page_ptrs[p] = reused_vram;
+    seq_.h_idx_page_ptrs[p] = nullptr;
     return true;
 }
 
@@ -354,15 +354,15 @@ Qwen4Engine::KvSpillOutcome Qwen4Engine::spill_kv_page(uint32_t p, int32_t cold,
     // d_kv_page_ptrs_[write_start_page .. needed_pages - 1]!
     // Only checkpoint restore (allow_spill_unwritten=true) may pre-assign NVMe slots to unwritten pages.
     const uint32_t write_start_page =
-        static_cast<uint32_t>(std::max<int32_t>(pos_, 0)) / KV::kPageTokens;
+        static_cast<uint32_t>(std::max<int32_t>(seq_.pos, 0)) / KV::kPageTokens;
     const uint32_t spill_limit =
-        growth.allow_spill_unwritten ? allocated_kv_pages_ : std::min<uint32_t>(allocated_kv_pages_, write_start_page);
+        growth.allow_spill_unwritten ? seq_.allocated_kv_pages : std::min<uint32_t>(seq_.allocated_kv_pages, write_start_page);
 
     // Find the oldest immutable host-resident page (< spill_limit) to spill to NVMe and reuse its pinned host buffer!
     int32_t host_victim = -1;
     auto find_host_victim = [&](uint32_t lo, uint32_t hi) -> int32_t {
         for (uint32_t i = lo; i < hi; ++i) {
-            if (!kv_pages_[i].in_vram && kv_pages_[i].host_ptr != nullptr && kv_pages_[i].nvme_slot < 0) {
+            if (!seq_.kv_pages[i].in_vram && seq_.kv_pages[i].host_ptr != nullptr && seq_.kv_pages[i].nvme_slot < 0) {
                 return static_cast<int32_t>(i);
             }
         }
@@ -395,17 +395,17 @@ bool Qwen4Engine::place_kv_page_in_host(uint32_t p, int32_t cold, void* host_p, 
     const uint64_t idx_layer_stride = kv_idx_layer_stride();
     EXTENSA_ASSERT(host_p != nullptr && host_dev_p != nullptr);
     if (cold >= 0) {
-        if (!growth.fast_restore && !cuda_stream_sync(stream_, err)) {
+        if (!growth.fast_restore && !cuda_stream_sync(dev_.stream, err)) {
             free_host_kv_pool_.emplace_back(host_p, host_dev_p);
             return false;
         }
         uint8_t* idx_vp = alloc_kv_index_page(growth.expert_floor);
         if (idx_vp != nullptr && !growth.fast_restore) {
             for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
-                const uint8_t* src_idx = kv_pages_[cold].dev_ptr +
+                const uint8_t* src_idx = seq_.kv_pages[cold].dev_ptr +
                                          static_cast<size_t>(ql) * layer_stride + idx_pool_off;
                 uint8_t* dst_idx = idx_vp + static_cast<size_t>(ql) * idx_layer_stride;
-                if (!cuda_copy_d2d_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) {
+                if (!cuda_copy_d2d_async(dst_idx, src_idx, idx_layer_stride, dev_.stream, err)) {
                     free_idx_vram_pool_.push_back(idx_vp);
                     free_host_kv_pool_.emplace_back(host_p, host_dev_p);
                     return false;
@@ -413,42 +413,42 @@ bool Qwen4Engine::place_kv_page_in_host(uint32_t p, int32_t cold, void* host_p, 
             }
         }
         if (!growth.fast_restore &&
-            (!cuda_copy_d2h_async(host_p, kv_pages_[cold].dev_ptr, page_bytes, stream_, err) ||
-             !cuda_stream_sync(stream_, err))) {
+            (!cuda_copy_d2h_async(host_p, seq_.kv_pages[cold].dev_ptr, page_bytes, dev_.stream, err) ||
+             !cuda_stream_sync(dev_.stream, err))) {
             if (idx_vp != nullptr) free_idx_vram_pool_.push_back(idx_vp);
             free_host_kv_pool_.emplace_back(host_p, host_dev_p);
             return false;
         }
-        uint8_t* reused_vram = kv_pages_[cold].dev_ptr;
-        const uint32_t reused_slab = kv_pages_[cold].vram_slab;
-        kv_pages_[cold] = KvPageMeta{false, 0u, host_p, host_dev_p, idx_vp, nullptr, -1};
-        ++host_kv_pages_;
-        h_kv_page_ptrs_[cold] = host_dev_p;
-        h_idx_page_ptrs_[cold] = idx_vp;
-        kv_pages_[p] = KvPageMeta{true, reused_slab, nullptr, reused_vram, nullptr, nullptr, -1};
-        h_kv_page_ptrs_[p] = reused_vram;
-        h_idx_page_ptrs_[p] = nullptr;
+        uint8_t* reused_vram = seq_.kv_pages[cold].dev_ptr;
+        const uint32_t reused_slab = seq_.kv_pages[cold].vram_slab;
+        seq_.kv_pages[cold] = KvPageMeta{false, 0u, host_p, host_dev_p, idx_vp, nullptr, -1};
+        ++seq_.host_kv_pages;
+        seq_.h_kv_page_ptrs[cold] = host_dev_p;
+        seq_.h_idx_page_ptrs[cold] = idx_vp;
+        seq_.kv_pages[p] = KvPageMeta{true, reused_slab, nullptr, reused_vram, nullptr, nullptr, -1};
+        seq_.h_kv_page_ptrs[p] = reused_vram;
+        seq_.h_idx_page_ptrs[p] = nullptr;
     } else {
         uint8_t* idx_vp = alloc_kv_index_page(growth.expert_floor);
-        kv_pages_[p] = KvPageMeta{false, 0u, host_p, host_dev_p, idx_vp, nullptr, -1};
-        ++host_kv_pages_;
-        h_kv_page_ptrs_[p] = host_dev_p;
-        h_idx_page_ptrs_[p] = idx_vp;
+        seq_.kv_pages[p] = KvPageMeta{false, 0u, host_p, host_dev_p, idx_vp, nullptr, -1};
+        ++seq_.host_kv_pages;
+        seq_.h_kv_page_ptrs[p] = host_dev_p;
+        seq_.h_idx_page_ptrs[p] = idx_vp;
     }
     return true;
 }
 
 bool Qwen4Engine::grow_kv_page(KvGrowth& growth, std::string& err) {
-    const uint32_t p = allocated_kv_pages_;
+    const uint32_t p = seq_.allocated_kv_pages;
     const uint32_t slots_per_page = kv_slots_per_page();
     const uint64_t page_bytes = kv_page_bytes();
-    if (w_->expert_cache_vram.base() != nullptr && vram_kv_pages_ < vram_kv_page_cap_ &&
+    if (shared_.w->expert_cache_vram.base() != nullptr && seq_.vram_kv_pages < vram_kv_page_cap_ &&
         active_expert_slots_ >= std::max<uint32_t>(16u, growth.expert_floor) + slots_per_page) {
         uint8_t* dev_p = carve_kv_expert_slots(slots_per_page);
-        kv_pages_[p] = KvPageMeta{true, vram_kv_pages_, nullptr, dev_p, nullptr, nullptr, -1};
-        ++vram_kv_pages_;
-        h_kv_page_ptrs_[p] = dev_p;
-        h_idx_page_ptrs_[p] = nullptr;
+        seq_.kv_pages[p] = KvPageMeta{true, seq_.vram_kv_pages, nullptr, dev_p, nullptr, nullptr, -1};
+        ++seq_.vram_kv_pages;
+        seq_.h_kv_page_ptrs[p] = dev_p;
+        seq_.h_idx_page_ptrs[p] = nullptr;
         return true;
     }
 
@@ -457,8 +457,8 @@ bool Qwen4Engine::grow_kv_page(KvGrowth& growth, std::string& err) {
     // while keeping its ~0.32 MiB compressed FP8 pooled QSA indexer keys resident in GDDR7 VRAM!
     int32_t cold = -1;
     const uint32_t start_idx = (vram_kv_page_cap_ > 2u) ? 2u : 0u;
-    for (uint32_t i = start_idx; i < allocated_kv_pages_; ++i) {
-        if (kv_pages_[i].in_vram) {
+    for (uint32_t i = start_idx; i < seq_.allocated_kv_pages; ++i) {
+        if (seq_.kv_pages[i].in_vram) {
             cold = static_cast<int32_t>(i);
             break;
         }
@@ -471,10 +471,10 @@ bool Qwen4Engine::grow_kv_page(KvGrowth& growth, std::string& err) {
             ? query_host_mem_available()
             : 0ull;
     bool want_nvme_spill = should_spill_kv_page_to_nvme(
-        host_kv_pages_, host_kv_page_cap_, mem_avail, page_bytes,
+        seq_.host_kv_pages, host_kv_page_cap_, mem_avail, page_bytes,
         nvme_spill_enabled_, kNvmeKvSpillMinFreeRamBytes);
     if (!want_nvme_spill && growth.adaptive_host_cap != UINT32_MAX &&
-        host_kv_pages_ >= growth.adaptive_host_cap) {
+        seq_.host_kv_pages >= growth.adaptive_host_cap) {
         want_nvme_spill = true;
     }
 
@@ -529,13 +529,13 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens,
     // when the restore caller immediately overwrites every allocated page 0..needed_pages-1 and its indexer
     // slices before any kernel reads them. Incremental callers (including tests with allow_spill_unwritten=true)
     // keep full eviction copies so existing page contents are never discarded.
-    EXTENSA_ASSERT(!for_full_restore || allocated_kv_pages_ == 0u);
-    const bool fast_ensure = for_full_restore && allow_spill_unwritten && (allocated_kv_pages_ == 0u);
+    EXTENSA_ASSERT(!for_full_restore || seq_.allocated_kv_pages == 0u);
+    const bool fast_ensure = for_full_restore && allow_spill_unwritten && (seq_.allocated_kv_pages == 0u);
     using S = Qwen4A3BShape;
     using KV = kernels::QsaKvView;
     const uint32_t needed_pages = std::max<uint32_t>(1u, (needed_tokens + KV::kPageTokens - 1u) / KV::kPageTokens);
-    if (needed_pages <= allocated_kv_pages_) return true;
-    if (needed_pages > max_kv_pages_) {
+    if (needed_pages <= seq_.allocated_kv_pages) return true;
+    if (needed_pages > seq_.max_kv_pages) {
         err = "KV page request exceeds max_ctx";
         return false;
     }
@@ -552,11 +552,11 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens,
                                         self->active_expert_slots_ < Qwen4A3BShape::kTotalExperts;
             if (!lost_residency && self->d_idx_scores_ == idx_scores_before) return;
             std::string sync_err;
-            if (!cuda_stream_sync(self->stream_, sync_err)) {
+            if (!cuda_stream_sync(self->dev_.stream, sync_err)) {
                 std::fprintf(stderr, "[extensa] warning: stream sync before graph invalidation failed: %s\n",
                              sync_err.c_str());
             }
-            self->decode_graphs_.invalidate_graphs();
+            self->dev_.decode_graphs.invalidate_graphs();
         }
     } kv_graph_guard{this, active_expert_slots_, d_idx_scores_};
 
@@ -565,9 +565,9 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens,
     // Host arena released (24 GB+ all-VRAM): never carve KV / idx_scores / idx pages out of the 10,240 resident
     // experts OR the prefill scratch reserve above them (otherwise prefill silently degrades to 16-token chunks).
     const uint32_t expert_floor =
-        (w_ != nullptr && w_->pinned_experts.host_base() == nullptr &&
-         w_->expert_cache_slots >= S::kTotalExperts)
-            ? std::min<uint32_t>(w_->expert_cache_slots, S::kTotalExperts + all_vram_prefill_reserve_slots())
+        (shared_.w != nullptr && shared_.w->pinned_experts.host_base() == nullptr &&
+         shared_.w->expert_cache_slots >= S::kTotalExperts)
+            ? std::min<uint32_t>(shared_.w->expert_cache_slots, S::kTotalExperts + all_vram_prefill_reserve_slots())
             : 0u;
 
     if (!grow_kv_index_scores(needed_pages, expert_floor, err)) return false;
@@ -575,12 +575,12 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens,
     // Ensure device page pointer tables stay synchronized even if a later iteration fails mid-loop.
     bool ptrs_dirty = false;
     auto sync_ptrs_best_effort = [&]() {
-        if (!ptrs_dirty || allocated_kv_pages_ == 0u) return;
+        if (!ptrs_dirty || seq_.allocated_kv_pages == 0u) return;
         std::string ignore_err;
-        (void) cuda_copy_h2d_async(d_idx_page_ptrs_, h_idx_page_ptrs_,
-                                   static_cast<uint64_t>(allocated_kv_pages_) * sizeof(uint8_t*), stream_, ignore_err);
-        (void) cuda_copy_h2d_async(d_kv_page_ptrs_, h_kv_page_ptrs_,
-                                   static_cast<uint64_t>(allocated_kv_pages_) * sizeof(uint8_t*), stream_, ignore_err);
+        (void) cuda_copy_h2d_async(seq_.d_idx_page_ptrs, seq_.h_idx_page_ptrs,
+                                   static_cast<uint64_t>(seq_.allocated_kv_pages) * sizeof(uint8_t*), dev_.stream, ignore_err);
+        (void) cuda_copy_h2d_async(seq_.d_kv_page_ptrs, seq_.h_kv_page_ptrs,
+                                   static_cast<uint64_t>(seq_.allocated_kv_pages) * sizeof(uint8_t*), dev_.stream, ignore_err);
         ptrs_dirty = false;
     };
     struct PtrSyncGuard {
@@ -589,58 +589,58 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens,
     } ptr_sync_guard{sync_ptrs_best_effort};
 
     KvGrowth growth{expert_floor, adaptive_kv_host_cap(needed_tokens), allow_spill_unwritten, fast_ensure};
-    while (allocated_kv_pages_ < needed_pages) {
+    while (seq_.allocated_kv_pages < needed_pages) {
         if (!grow_kv_page(growth, err)) return false;
-        ++allocated_kv_pages_;
+        ++seq_.allocated_kv_pages;
         ptrs_dirty = true;
     }
 
     ptrs_dirty = false;
-    if (!cuda_copy_h2d_async(d_idx_page_ptrs_, h_idx_page_ptrs_,
-                             static_cast<uint64_t>(allocated_kv_pages_) * sizeof(uint8_t*), stream_, err)) {
+    if (!cuda_copy_h2d_async(seq_.d_idx_page_ptrs, seq_.h_idx_page_ptrs,
+                             static_cast<uint64_t>(seq_.allocated_kv_pages) * sizeof(uint8_t*), dev_.stream, err)) {
         return false;
     }
-    if (!cuda_copy_h2d_async(d_kv_page_ptrs_, h_kv_page_ptrs_,
-                             static_cast<uint64_t>(allocated_kv_pages_) * sizeof(uint8_t*), stream_, err)) {
+    if (!cuda_copy_h2d_async(seq_.d_kv_page_ptrs, seq_.h_kv_page_ptrs,
+                             static_cast<uint64_t>(seq_.allocated_kv_pages) * sizeof(uint8_t*), dev_.stream, err)) {
         return false;
     }
-    return cuda_stream_sync(stream_, err);
+    return cuda_stream_sync(dev_.stream, err);
 }
 
 bool Qwen4Engine::release_kv_pages(std::string& err, bool reclaim_host_pool) {
-    const bool has_work = (allocated_kv_pages_ > 0u) || (nvme_spilled_pages_ > 0u) ||
+    const bool has_work = (seq_.allocated_kv_pages > 0u) || (seq_.nvme_spilled_pages > 0u) ||
                           (d_idx_scores_ != d_idx_scores_static_) ||
                           (reclaim_host_pool && (!free_host_kv_pool_.empty() || !nvme_stage_chunks_.empty()));
     if (!has_work) return true;
     if (!sync_commit_stream(err)) return false;
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
-    if (!cuda_stream_sync(stream_, err)) return false;
+    if (!cuda_stream_sync(dev_.stream, err)) return false;
     // Captured decode/verify graphs bake in d_idx_scores_ and the expert-slot residency; both are about to be reset.
-    if (d_idx_scores_ != d_idx_scores_static_ || (w_ != nullptr && active_expert_slots_ != w_->expert_cache_slots)) {
-        decode_graphs_.invalidate_graphs();
+    if (d_idx_scores_ != d_idx_scores_static_ || (shared_.w != nullptr && active_expert_slots_ != shared_.w->expert_cache_slots)) {
+        dev_.decode_graphs.invalidate_graphs();
     }
-    for (uint32_t i = 0; i < allocated_kv_pages_; ++i) {
-        if (kv_pages_[i].host_ptr) {
+    for (uint32_t i = 0; i < seq_.allocated_kv_pages; ++i) {
+        if (seq_.kv_pages[i].host_ptr) {
             if (reclaim_host_pool) {
-                cuda_free_pinned_small(kv_pages_[i].host_ptr);
+                cuda_free_pinned_small(seq_.kv_pages[i].host_ptr);
             } else {
-                free_host_kv_pool_.emplace_back(kv_pages_[i].host_ptr, kv_pages_[i].dev_ptr);
+                free_host_kv_pool_.emplace_back(seq_.kv_pages[i].host_ptr, seq_.kv_pages[i].dev_ptr);
             }
         }
-        if (kv_pages_[i].idx_host_ptr) {
-            cuda_free_pinned_small(kv_pages_[i].idx_host_ptr);
+        if (seq_.kv_pages[i].idx_host_ptr) {
+            cuda_free_pinned_small(seq_.kv_pages[i].idx_host_ptr);
         }
-        kv_pages_[i] = KvPageMeta{};
-        h_kv_page_ptrs_[i] = nullptr;
-        h_idx_page_ptrs_[i] = nullptr;
+        seq_.kv_pages[i] = KvPageMeta{};
+        seq_.h_kv_page_ptrs[i] = nullptr;
+        seq_.h_idx_page_ptrs[i] = nullptr;
     }
     free_idx_vram_pool_.clear();
     nvme_page_mask_.fill(0ull);
-    nvme_spilled_pages_ = 0;
+    seq_.nvme_spilled_pages = 0;
     nvme_next_slot_ = 0;
-    host_kv_pages_ = 0;
-    allocated_kv_pages_ = 0;
-    vram_kv_pages_ = 0;
+    seq_.host_kv_pages = 0;
+    seq_.allocated_kv_pages = 0;
+    seq_.vram_kv_pages = 0;
     close_nvme_spill_file();
     if (reclaim_host_pool) {
         trim_host_kv_pool(0u);
@@ -662,8 +662,8 @@ bool Qwen4Engine::release_kv_pages(std::string& err, bool reclaim_host_pool) {
     d_idx_scores_cap_blocks_ = d_idx_scores_static_cap_blocks_;
     d_idx_scores_borrowed_slots_ = 0u;
     idx_scores_dyn_vram_.release();
-    if (w_ != nullptr) {
-        active_expert_slots_ = w_->expert_cache_slots;
+    if (shared_.w != nullptr) {
+        active_expert_slots_ = shared_.w->expert_cache_slots;
     }
     device_expert_map_dirty_ = true;
     heap_rebuild();

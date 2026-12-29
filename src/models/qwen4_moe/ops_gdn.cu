@@ -3,7 +3,7 @@
 #include "extensa/core/memory.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/models/qwen4_moe/ops_gdn.hpp"
-#include "extensa/models/qwen4_moe/gdn_prefill_v4.cuh"
+#include "extensa/models/qwen4_moe/gdn_prefill_schur.cuh"
 
 #include <atomic>
 #include <cstdlib>

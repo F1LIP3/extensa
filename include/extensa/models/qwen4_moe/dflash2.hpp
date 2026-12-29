@@ -94,37 +94,37 @@ public:
     // branch_b_start > 0, or arbitrary tree `path_packed` when non-zero) at positions [pos0 .. pos0+count-1].
     bool commit(uint32_t count, int32_t pos0, void* stream, std::string& err,
                 uint32_t branch_b_start = 0u, uint64_t path_packed = 0ull);
-    // Track C2: Defer commit (1 <= count <= 8) so it fuses into the next draft() cudaGraphExec_t launch!
+    // Defer commit (1 <= count <= 8) so it fuses into the next draft() cudaGraphExec_t launch!
     // Automatically falls back to immediate commit() when count > 8.
     bool defer_commit(uint32_t count, int32_t pos0, void* stream, std::string& err,
                       uint32_t branch_b_start = 0u, uint64_t path_packed = 0ull);
     // Flush any deferred commit before non-draft paths (SAM-skip, checkpoint save, single-token decode).
     bool ring_matches_position(int32_t pos) const {
-        return ring_checkpoint_bytes() && (!pending_commit_.count ||
-            int64_t(pending_commit_.pos0) + pending_commit_.count == pos);
+        return ring_checkpoint_bytes() && (!seq_.pending_commit.count ||
+            int64_t(seq_.pending_commit.pos0) + seq_.pending_commit.count == pos);
     }
     bool flush_pending_commit(void* stream, std::string& err);
-    bool has_pending_commit() const { return pending_commit_.count > 0u; }
-    // Wave 5C unified spec graph (EXTENSA_UNIFIED_SPEC_GRAPH): the previous round's device-indirect
+    bool has_pending_commit() const { return seq_.pending_commit.count > 0u; }
+    // Unified spec graph (EXTENSA_UNIFIED_SPEC_GRAPH): the previous round's device-indirect
     // spec-fold accept kernel published this drafter's commit meta + anchor pos + stochastic
     // base_pos directly into the device ctrl slab (d_commit_meta_ / d_anchor_pos_ /
     // d_stoch_params_). arm_unified_reseed() makes the NEXT draft() consume them: fused_commit
-    // from the device meta (no host pending_commit_ roundtrip), no ctrl-slab upload for the
+    // from the device meta (no host pending_commit roundtrip), no ctrl-slab upload for the
     // device-filled regions, and the anchor embedding row re-seeded on-device by
     // spec_fold_df2_load_anchor_embed_dev instead of the host memcpy + H2D. One-shot: draft()
     // disarms after consumption; overflow rounds (accepted > 8) never arm and keep the unfused
     // commit()/flush_pending_commit path.
     void arm_unified_reseed(int32_t next_anchor) {
-        unified_anchor_ = next_anchor;
-        unified_reseed_armed_ = true;
+        seq_.unified_anchor = next_anchor;
+        seq_.unified_reseed_armed = true;
     }
-    void disarm_unified_reseed() { unified_reseed_armed_ = false; }
+    void disarm_unified_reseed() { seq_.unified_reseed_armed = false; }
     // Engine-managed host mapping of the BF16 embedding table (device-readable rows for the
     // anchor-embed reseed kernel). nullptr = keep the legacy host upload.
     void set_unified_embed_table(const uint16_t* embed_table_mapped_dev) {
-        unified_embed_mapped_dev_ = embed_table_mapped_dev;
+        seq_.unified_embed_mapped_dev = embed_table_mapped_dev;
     }
-    // Wave 5C: device ctrl-slab slots the spec-fold accept kernel publishes into (flags bit 0):
+    // device ctrl-slab slots the spec-fold accept kernel publishes into (flags bit 0):
     // DFlashCommitMeta / anchor pos [0]=pos [1]=anchor tok / stochastic base_pos.
     DFlashCommitMeta* unified_commit_meta_dev() const { return d_commit_meta_; }
     int32_t* unified_anchor_pos_dev() const { return d_anchor_pos_; }
@@ -188,11 +188,11 @@ public:
     void set_shadow_tokenizer(const tokenizer::TiktokenTokenizer* tok) { ext_shadow_tok_ = tok; }
     const tokenizer::TiktokenTokenizer* ensure_shadow_tokenizer(const std::string& model_dir);
 
-    // Phase 10A online speculative draft-width cost models (separate acceptance EMAs for greedy vs stochastic).
+    // Online speculative draft-width cost models (separate acceptance EMAs for greedy vs stochastic).
     SpecCostModel& cost_model(bool stochastic) { return stochastic ? cost_model_stoch_ : cost_model_greedy_; }
     const SpecCostModel& cost_model(bool stochastic) const { return stochastic ? cost_model_stoch_ : cost_model_greedy_; }
 
-    // Phase 14B adaptive SAM-skip controllers (separate EMAs for greedy vs stochastic decode).
+    // Adaptive SAM-skip controllers (separate EMAs for greedy vs stochastic decode).
     SamSkipController& sam_skip(bool stochastic) { return stochastic ? sam_skip_stoch_ : sam_skip_greedy_; }
     const SamSkipController& sam_skip(bool stochastic) const { return stochastic ? sam_skip_stoch_ : sam_skip_greedy_; }
     bool nvfp4_all_active() const { return nvfp4_all_active_; }
@@ -200,7 +200,7 @@ public:
     // Save/restore the compact ~10.3 MiB KV ring for server prefix-caching checkpoints.
     bool save_ring_checkpoint(std::vector<uint8_t>& out_bytes, void* stream, std::string& err) const;
     bool restore_ring_checkpoint(const std::vector<uint8_t>& bytes, void* stream, std::string& err);
-    uint64_t ring_checkpoint_bytes() const { return loaded_ ? ring_total_bytes_ : 0ull; }
+    uint64_t ring_checkpoint_bytes() const { return loaded_ ? seq_.ring_total_bytes : 0ull; }
 
     // 0 = full 248K vocab; otherwise prune draft lm_head to [0..limit) + dynamic 1024-token supplement (64 specials + 1024 context).
     void set_draft_vocab_limit(uint32_t limit);
@@ -208,7 +208,7 @@ public:
     void reset_supplement();
     void add_supplement_tokens(const int32_t* ids, uint32_t count);
     bool in_supplement(int32_t tok) const;
-    uint32_t supplement_count() const { return supp_count_; }
+    uint32_t supplement_count() const { return seq_.supp_count; }
     bool using_gpu_selector() const { return use_gpu_selector_; }
 
     const DFlash2Config& config() const { return cfg_; }
@@ -286,14 +286,28 @@ private:
     std::vector<uint16_t> host_pred_cb_;  // Fallback BF16 [vocab, rank]
     std::vector<uint16_t> host_succ_cb_;  // Fallback BF16 [vocab, rank]
 
-    // Contiguous BF16 or INT8+FP16-scale sliding-window KV ring (zeroed/checkpointed as one slab)
-    bool kv_ring_int8_{false};
-    uint8_t* d_ring_base_{nullptr};
-    uint64_t ring_total_bytes_{0};
-    std::vector<uint16_t*> d_ring_k_;      // uint16_t BF16 data when !kv_ring_int8_, else int8_t* cast to uint16_t*
-    std::vector<uint16_t*> d_ring_v_;
-    std::vector<uint16_t*> d_ring_k_sc_;   // per-(cell, kv_h) FP16 scale when kv_ring_int8_, else empty
-    std::vector<uint16_t*> d_ring_v_sc_;
+    // Per-sequence sliding-window KV ring, deferred commit, unified reseed, and dynamic supplement state.
+    // Stored by value (1 slot today; ready for vector<DFlash2SeqState> in v2.0 --concurrency with zero indirection).
+    struct DFlash2SeqState {
+        bool kv_ring_int8{false};
+        uint8_t* d_ring_base{nullptr};
+        uint64_t ring_total_bytes{0};
+        std::vector<uint16_t*> d_ring_k;      // uint16_t BF16 data when !kv_ring_int8, else int8_t* cast to uint16_t*
+        std::vector<uint16_t*> d_ring_v;
+        std::vector<uint16_t*> d_ring_k_sc;   // per-(cell, kv_h) FP16 scale when kv_ring_int8, else empty
+        std::vector<uint16_t*> d_ring_v_sc;
+
+        DFlashCommitMeta pending_commit{};
+        bool unified_reseed_armed{false};
+        int32_t unified_anchor{-1};
+        const uint16_t* unified_embed_mapped_dev{nullptr};
+
+        std::vector<uint8_t> supp_bitset;
+        uint32_t supp_count{0};
+        uint32_t supp_ring_cursor{kSpecialCount};
+        bool supp_dirty{true};
+    };
+    DFlash2SeqState seq_{};
 
     // Device scratch buffers
     float* d_taps_{nullptr};      // [kMaxTapBatch, num_targets * hidden]
@@ -335,11 +349,6 @@ private:
     DraftTreeConfig* h_tree_cfg_{nullptr};
     TreeSpecDesc* h_out_tree_{nullptr};
     DFlashCommitMeta* h_commit_meta_{nullptr};
-    DFlashCommitMeta pending_commit_{};
-    // Wave 5C unified spec graph reseed state (see arm_unified_reseed()).
-    bool unified_reseed_armed_{false};
-    int32_t unified_anchor_{-1};
-    const uint16_t* unified_embed_mapped_dev_{nullptr};
     int32_t* h_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
     int32_t* d_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
     int32_t* h_supp_ids_{nullptr};     // [kMaxSuppTokens]
@@ -355,19 +364,13 @@ private:
     float* d_out_conf_{nullptr};       // [16]
     float* d_out_conf_exp_{nullptr};   // [16]
 
-    // Dynamic per-sequence supplement state (specials + prompt/history tokens >= draft_vocab_limit_)
-    std::vector<uint8_t> supp_bitset_;
-    uint32_t supp_count_{0};
-    uint32_t supp_ring_cursor_{kSpecialCount};
-    bool supp_dirty_{true};
-
     // Cached CUDA Graphs for up to 8 (eff_vocab, selector_mode, pdl) configurations (instant switching, zero recapture!)
     std::vector<DraftGraphEntry> draft_graphs_;
     const void* mask_init_emb_key_{nullptr};
     uint32_t draft_vocab_limit_{kDefaultDraftVocabLimit};  // Pruned [0..40960) + dynamic 1024-token supplement
     float* d_sp_logits_{nullptr};                          // [block, kMaxSuppTokens] dynamic supplement logits scratch
 
-    // Phase 10A online cost models & Phase 14B SAM-skip controllers
+    // Online draft-width cost models & adaptive SAM-skip controllers
     SpecCostModel cost_model_greedy_{};
     SpecCostModel cost_model_stoch_{};
     SamSkipController sam_skip_greedy_{};

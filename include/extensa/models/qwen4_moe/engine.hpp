@@ -55,9 +55,9 @@ public:
     Qwen4Engine(const Qwen4Engine&) = delete;
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;
 
-    // Extra VRAM needed in Qwen4Engine when DFlash2 verification + ReplaySSM deferred commit + Phase 4 PCIe staging are enabled
+    // Extra VRAM needed in Qwen4Engine when DFlash2 verification + ReplaySSM deferred commit + PCIe staging are enabled
     static constexpr uint64_t kDFlashVerifyReserveBytes = 51ull << 20;
-    // Phase 13A: Native 1M elastic KV page table (1,024 x 1,024-token pages), zero small-job static VRAM tax (<= 128K cap),
+    // Native 1M elastic KV page table (1,024 x 1,024-token pages), zero small-job static VRAM tax (<= 128K cap),
     // and 65,536-unique GPU repetition penalty capacity (zero extra VRAM bytes).
     static constexpr uint32_t kMaxKvPages = 1024u;
     static constexpr uint32_t kStaticIdxScoresMaxCtx = 131072u;
@@ -78,7 +78,7 @@ public:
               bool vram_headroom_explicit = false,
               const RuntimeConfig* runtime_cfg = nullptr);
     void release();
-    const RuntimeConfig& runtime_config() const { return cfg_; }
+    const RuntimeConfig& runtime_config() const { return shared_.cfg; }
     bool has_drafter() const;
 
     // Reset all recurrent states (GDN states, conv histories, PLE history, KV cache position, n-gram predecessors).
@@ -202,26 +202,26 @@ public:
     int32_t live_lcp() const { return live_lcp_; }
     int32_t radix_lcp() const { return radix_lcp_; }
     uint32_t kv_spill_pages() const;
-    int32_t current_pos() const { return pos_; }
-    EngineState engine_state() const noexcept { return engine_state_; }
-    bool is_live_clean() const noexcept { return engine_state_ == EngineState::Clean; }
-    void bind_owner_thread() noexcept { gpu_owner_tid_ = std::this_thread::get_id(); }
-    uint32_t max_ctx() const { return max_ctx_; }
-    bool q4_kv() const { return q4_kv_; }
-    bool gdn_state_fp16() const { return gdn_state_fp16_; }
+    int32_t current_pos() const { return seq_.pos; }
+    EngineState engine_state() const noexcept { return seq_.engine_state; }
+    bool is_live_clean() const noexcept { return seq_.engine_state == EngineState::Clean; }
+    void bind_owner_thread() noexcept { dev_.gpu_owner_tid = std::this_thread::get_id(); }
+    uint32_t max_ctx() const { return shared_.max_ctx; }
+    bool q4_kv() const { return shared_.q4_kv; }
+    bool gdn_state_fp16() const { return shared_.gdn_state_fp16; }
     uint32_t active_expert_slots() const { return active_expert_slots_; }
-    uint32_t max_kv_pages() const { return max_kv_pages_; }
-    uint32_t allocated_kv_pages() const { return allocated_kv_pages_; }
+    uint32_t max_kv_pages() const { return seq_.max_kv_pages; }
+    uint32_t allocated_kv_pages() const { return seq_.allocated_kv_pages; }
     uint32_t kv_vram_cap_pages() const { return vram_kv_page_cap_; }
     static constexpr uint32_t kv_page_tokens() { return kernels::QsaKvView::kPageTokens; }
-    uint32_t vram_kv_pages() const { return vram_kv_pages_; }
-    uint32_t host_kv_pages() const { return host_kv_pages_; }
+    uint32_t vram_kv_pages() const { return seq_.vram_kv_pages; }
+    uint32_t host_kv_pages() const { return seq_.host_kv_pages; }
     uint32_t free_host_kv_pool_pages() const { return static_cast<uint32_t>(free_host_kv_pool_.size()); }
-    uint32_t nvme_spilled_pages() const { return nvme_spilled_pages_; }
+    uint32_t nvme_spilled_pages() const { return seq_.nvme_spilled_pages; }
     uint32_t nvme_stage_slot_count() const { return static_cast<uint32_t>(nvme_stage_slots_.size()); }
-    uint64_t runtime_vram_bytes() const { return runtime_vram_.capacity(); }
+    uint64_t runtime_vram_bytes() const { return dev_.runtime_vram.capacity(); }
     uint64_t idx_scores_cap_blocks() const { return d_idx_scores_cap_blocks_; }
-    bool has_nvme_spilled_kv() const { return nvme_spilled_pages_ > 0u; }
+    bool has_nvme_spilled_kv() const { return seq_.nvme_spilled_pages > 0u; }
     // Demand page-in of NVMe-spilled cold KV layer slices selected by QSA indexer top-k.
     // Fast-path no-op (single untaken branch) when nvme_spilled_pages_ == 0.
     // When d_cells == nullptr, stages all NVMe-spilled pages <= (max_token_pos >> 10).
@@ -239,7 +239,7 @@ public:
     bool read_live_kv_page(uint32_t page_idx, uint8_t* dst, std::string& err);
     bool write_live_kv_page(uint32_t page_idx, const uint8_t* src, std::string& err);
     kernels::QsaKvView kv_view(uint32_t qsa_layer) const {
-        return kernels::QsaKvView{d_kv_page_ptrs_, qsa_layer, d_idx_page_ptrs_, q4_kv_, /*idx_fp8=*/true};
+        return kernels::QsaKvView{seq_.d_kv_page_ptrs, qsa_layer, seq_.d_idx_page_ptrs, shared_.q4_kv, /*idx_fp8=*/true};
     }
     uint64_t kv_page_bytes() const { return kv_view(0u).page_bytes(); }
     uint64_t kv_layer_stride() const { return kv_view(0u).layer_stride(); }
@@ -304,7 +304,7 @@ private:
     };
 
     void assert_gpu_owner_thread() const noexcept {
-        EXTENSA_ASSERT_MSG(gpu_owner_tid_ == std::thread::id{} || gpu_owner_tid_ == std::this_thread::get_id(),
+        EXTENSA_ASSERT_MSG(dev_.gpu_owner_tid == std::thread::id{} || dev_.gpu_owner_tid == std::this_thread::get_id(),
                            "Qwen4Engine GPU method called from non-owner thread");
     }
 
@@ -327,6 +327,24 @@ private:
     bool resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode = false,
                                    bool pre_moe_graphed = false, bool mlp_x_f16_ready = false,
                                    PendingMoeCombine* pending_combine = nullptr);
+    bool forward_chunk_q6_proj(const ops::Q6Matrix& m, const float* x, float* y, uint32_t batch, std::string& err);
+    bool forward_chunk_layer_ple(uint32_t batch, bool verify_mode, uint32_t branch_split,
+                                 const TreeSpecDesc& tree, float eps, std::string& err);
+    bool forward_chunk_layer_gdn(uint32_t layer_idx, uint32_t gdn_idx, uint32_t batch, bool verify_mode,
+                                 uint32_t branch_split, const TreeSpecDesc& tree,
+                                 const uint16_t* attn_mixed_f16, float eps, std::string& err);
+    bool forward_chunk_layer_qsa(uint32_t layer_idx, uint32_t qsa_idx, uint32_t batch, bool verify_mode,
+                                 int32_t base_pos, uint32_t branch_split, const TreeSpecDesc& tree,
+                                 const int32_t* d_mrope_pos3d_all, const uint16_t* attn_mixed_f16,
+                                 float eps, std::string& err);
+    bool forward_chunk_combine_moe(uint32_t layer_idx, uint32_t batch, bool verify_mode, bool compute_last_logits,
+                                   float eps, const PendingMoeCombine& comb,
+                                   bool& attn_xn_ready, bool& attn_inject_ready, std::string& err);
+    struct SpecStepState;
+    bool spec_phase_draft(SpecStepState& s, std::string& err);
+    bool spec_phase_verify(SpecStepState& s, std::string& err);
+    bool spec_phase_accept(SpecStepState& s, std::string& err);
+    bool spec_phase_commit(SpecStepState& s, std::vector<int32_t>& out_tokens, std::string& err);
     bool forward_chunk(const int32_t* token_ids,
                        uint32_t batch,
                        bool compute_last_logits,
@@ -385,30 +403,158 @@ private:
     bool wait_commit_on_stream(std::string& err);
     bool sync_commit_stream(std::string& err);
 
-    Qwen4Weights* w_{nullptr};
-    DFlash2Drafter* drafter_{nullptr};
-    RuntimeConfig cfg_{};
-    Qwen4VisionEncoder vision_;
-    uint32_t max_ctx_{4096};
-    int32_t pos_{0};
-    int32_t rope_delta_{0};
-    bool has_multimodal_history_{false};
-    std::vector<ImageSpanKey> history_image_spans_;
-    int32_t prev_tok1_{-1};
-    int32_t prev_tok2_{-1};
-    EngineState engine_state_{EngineState::Uninitialized};
-    std::thread::id gpu_owner_tid_{};
-    std::vector<int32_t> history_tokens_;
+    // Ownership lifetime structs (stored by value — zero runtime indirection, ready for v2.0 --concurrency).
+    struct SharedImmutableResources {
+        Qwen4Weights* w{nullptr};
+        DFlash2Drafter* drafter{nullptr};
+        RuntimeConfig cfg{};
+        uint32_t max_ctx{4096};
+        bool q4_kv{false};
+        bool gdn_state_fp16{true};
+    };
 
-    // Zero-VRAM O(1) Online Suffix Automaton (SAM) over committed token history.
-    extensa::kit::OnlineSam online_sam_;
+    // Elastic demand-paged KV metadata + compressed FP8 pooled QSA indexer + NVMe cold-KV spill.
+    struct KvPageMeta {
+        bool in_vram{false};
+        uint32_t vram_slab{0};           // 0-based slab index from top of expert_cache_vram
+        void* host_ptr{nullptr};         // non-null when backed by GPU-mapped pinned host RAM
+        uint8_t* dev_ptr{nullptr};
+        uint8_t* idx_vram_ptr{nullptr};  // non-null compact 0.32 MiB VRAM pooled-k page when KV page spilled!
+        void* idx_host_ptr{nullptr};     // rare pinned-mapped idx fallback when VRAM idx pool is exhausted
+        int32_t nvme_slot{-1};           // >= 0 when cold KV page is spilled to unlinked NVMe temp file
+    };
+
+    // Per-sequence logical, recurrent, and paged-KV state (1 by-value slot today; vector<SequenceSlot> in v2.0).
+    struct SequenceSlot {
+        int32_t pos{0};
+        int32_t rope_delta{0};
+        bool has_multimodal_history{false};
+        std::vector<ImageSpanKey> history_image_spans;
+        int32_t prev_tok1{-1};
+        int32_t prev_tok2{-1};
+        EngineState engine_state{EngineState::Uninitialized};
+        std::vector<int32_t> history_tokens;
+        extensa::kit::OnlineSam online_sam;
+        std::vector<int32_t> suffix_req_buf;
+        int32_t suffix_req_last_pos{-1};
+        uint32_t draft_oov_rej{0};
+        uint32_t draft_oov_rounds{0};
+        std::mt19937_64 rng{42};
+
+        // Recurrent & KV state buffers (zeroed on reset())
+        // Layout: [d_gdn_state[0..29]] followed contiguously by [d_small_state_base: conv_hist, ple_hist, idx_tail].
+        uint64_t state_zero_bytes{0};
+        uint64_t gdn_state_total_bytes{0};
+        uint64_t small_state_bytes{0};
+        uint64_t gdn_conv_layer_stride_floats{0};
+        uint64_t idx_tail_total_bytes{0};
+        uint64_t idx_tail_snap_stride_bytes{0};
+        uint8_t* d_state_base{nullptr};
+        uint8_t* d_small_state_base{nullptr};
+        uint8_t* d_idx_tail_base{nullptr};
+        std::array<void*, Qwen4A3BShape::kNumGdnLayers> d_gdn_state{};
+        std::array<float*, Qwen4A3BShape::kNumGdnLayers> d_gdn_conv_hist{};
+        float* d_ple_hist{nullptr};
+        std::array<float*, Qwen4A3BShape::kNumQsaLayers> d_idx_tail{};
+        std::array<uint64_t, Qwen4A3BShape::kNumQsaLayers> idx_tail_off{};
+
+        uint32_t max_kv_pages{0};
+        uint32_t allocated_kv_pages{0};
+        uint32_t vram_kv_pages{0};
+        uint32_t host_kv_pages{0};
+        uint32_t nvme_spilled_pages{0};
+        uint8_t** d_kv_page_ptrs{nullptr};
+        uint8_t** h_kv_page_ptrs{nullptr};
+        uint8_t** d_idx_page_ptrs{nullptr};
+        uint8_t** h_idx_page_ptrs{nullptr};
+        std::vector<KvPageMeta> kv_pages;
+    };
+
+    // Zero-VRAM GPU-mapped pinned host arena for direct router+Q8 publication and zero-copy mapped FP16 CPU return.
+    struct alignas(128) DeviceJoinSlot {
+        int32_t router_ids[64];         // [8, 8] (256 B)
+        float router_weights[64];       // [8, 8] (256 B)
+        int8_t q8_even[8 * 1024];       // [8, 128, 8] (8192 B)
+        int8_t q8_odd[8 * 1024];        // [8, 128, 8] (8192 B)
+        int32_t q8_bias12[8 * 128];     // [8, 128] (4096 B)
+        float q8_scales[8 * 128];       // [8, 128] (4096 B)
+        uint16_t cpu_out_f16[8 * 2048]; // [8, 2048] FP16 CPU partial return (32768 B)
+        alignas(64) uint32_t gpu_router_seq;
+        alignas(64) uint32_t gpu_q8_done;
+    };
+    struct alignas(128) DeviceJoinArena {
+        DeviceJoinSlot slots[2];
+    };
+    struct DeviceJoinState {
+        DeviceJoinArena* h_arena{nullptr};
+        DeviceJoinArena* d_arena{nullptr};
+        uint32_t slot_seq[2]{0u, 0u};
+        uint32_t slot_q8_target[2]{0u, 0u};
+        bool init_failed{false};
+
+        void release() {
+            if (h_arena != nullptr) {
+                cuda_free_pinned_small(h_arena);
+                h_arena = nullptr;
+                d_arena = nullptr;
+            }
+            slot_seq[0] = 0u;
+            slot_seq[1] = 0u;
+            slot_q8_target[0] = 0u;
+            slot_q8_target[1] = 0u;
+            init_failed = false;
+        }
+
+        ~DeviceJoinState() { release(); }
+    };
+
+    // Device-global streams, events, compute backends, graph cache, and runtime VRAM shared across sequences.
+    struct SharedMutableDeviceState {
+        std::thread::id gpu_owner_tid{};
+        void* stream{nullptr};
+        void* copy_stream{nullptr};
+        void* commit_stream{nullptr};
+        void* ev_router{nullptr};
+        void* ev_a{nullptr};
+        void* ev_b{nullptr};
+        void* ev_gpu_done{nullptr};
+        void* ev_pre_h2d{nullptr};
+        void* ev_combine_done{nullptr};
+        void* ev_promo_wait{nullptr};
+        void* ev_promo_batch_done{nullptr};
+        void* ev_pcie_dma_done{nullptr};
+        void* ev_commit_fork{nullptr};
+        void* ev_commit_done{nullptr};
+        void* moe_aux_stream{nullptr};
+        void* ev_moe_fork{nullptr};
+        void* ev_moe_join{nullptr};
+        void* ev_ple_h2d{nullptr};
+        bool ple_h2d_recorded{false};
+        void* ev_arm_start{nullptr};
+        void* ev_arm_end{nullptr};
+        bool arm_probe_pending{false};
+        uint32_t arm_probe_hits{0u};
+        bool commit_pending{false};
+        ops::CpuNvfp4Pool cpu_pool;
+        ops::VkIgpuNvfp4 vk_igpu;
+        ops::BlasContext blas;
+        DecodeGraphManager decode_graphs;
+        VramArena runtime_vram;
+        DeviceJoinState device_join{};
+    };
+
+    SharedImmutableResources shared_{};
+    SequenceSlot seq_{};
+    SharedMutableDeviceState dev_{};
+    Qwen4VisionEncoder vision_;
+
     bool sam_query_longest_suffix(int32_t anchor_tok, int32_t& out_match_pos, uint32_t& out_match_len) const;
     bool sam_query_suffix_after(int32_t anchor_tok, int32_t next_tok, int32_t& out_match_pos, uint32_t& out_match_len) const;
     void ngram_clear();
     void ngram_index_range(size_t begin_idx, size_t end_idx);
     void ngram_rebuild();
 
-    // Phase 8/13A Elastic Demand-Paged KV + Compressed FP8 Pooled QSA Indexer + NVMe Cold-KV Spill
+    // Elastic Demand-Paged KV + Compressed FP8 Pooled QSA Indexer + NVMe Cold-KV Spill
     bool open_nvme_spill_file(std::string& err);
     void close_nvme_spill_file();
     bool write_nvme_spill_bytes(uint64_t offset, const void* src, uint64_t nbytes, std::string& err);
@@ -540,34 +686,6 @@ private:
     uint32_t last_stream_save_tokens_{0u};
     std::chrono::steady_clock::time_point last_stream_save_time_{};
 
-    void* stream_{nullptr};
-    void* copy_stream_{nullptr};
-    void* commit_stream_{nullptr};
-    void* ev_router_{nullptr};
-    void* ev_a_{nullptr};
-    void* ev_b_{nullptr};
-    void* ev_gpu_done_{nullptr};
-    void* ev_pre_h2d_{nullptr};
-    void* ev_combine_done_{nullptr};
-    void* ev_promo_wait_{nullptr};
-    void* ev_promo_batch_done_{nullptr};
-    void* ev_pcie_dma_done_{nullptr};
-    void* ev_commit_fork_{nullptr};
-    void* ev_commit_done_{nullptr};
-    // Large-Blackwell all_vram only (created iff ops::large_blackwell_decode(); 0 arena VRAM): parallel CUDA graph
-    // branch running the shared expert concurrently with router -> plan -> grouped experts (fork/join per layer).
-    void* moe_aux_stream_{nullptr};
-    void* ev_moe_fork_{nullptr};
-    void* ev_moe_join_{nullptr};
-    // Fences the pinned h_b_ple_fp8_ staging buffer: recorded on stream_ after its H2D copy, synced before the next
-    // round overwrites it. Cleared only after a sync of that event or a full stream sync in release().
-    void* ev_ple_h2d_{nullptr};
-    bool ple_h2d_recorded_{false};
-    void* ev_arm_start_{nullptr};
-    void* ev_arm_end_{nullptr};
-    bool arm_probe_pending_{false};
-    uint32_t arm_probe_hits_{0u};
-    bool commit_pending_{false};
     bool profile_{false};
     bool deterministic_promotions_{false};
     bool deterministic_prefill_{false};  // EXTENSA_DETERMINISTIC_PREFILL at init; dump-logits turns it on
@@ -579,8 +697,6 @@ private:
     bool sam_min_explicit_{false};
     bool draft_vocab_explicit_{false};
     CrossRequestSuffixCache suffix_cache_{};
-    std::vector<int32_t> suffix_req_buf_;
-    int32_t suffix_req_last_pos_{-1};
     bool vram_reclaim_{true};
     uint32_t decode_pcie_stage_slots_{0u};
     uint32_t promo_max_burst_{72u};
@@ -588,56 +704,17 @@ private:
     uint64_t round_decode_hits_{0};
     uint64_t round_decode_misses_{0};
     float decode_miss_ema_{0.25f};
-    uint32_t draft_oov_rej_{0};
-    uint32_t draft_oov_rounds_{0};
-    std::mt19937_64 rng_{42};
     EngineStats stats_{};
-    ops::CpuNvfp4Pool cpu_pool_;
-    ops::VkIgpuNvfp4 vk_igpu_;
     bool igpu_enabled_{false};
     uint32_t igpu_min_u_{8};
     float igpu_frac_{0.45f};
-    ops::BlasContext blas_;
-    DecodeGraphManager decode_graphs_;
 
-    VramArena runtime_vram_;
-
-    // Recurrent & KV state buffers (zeroed on reset())
-    // Layout: [d_gdn_state_[0..29]] followed contiguously by [d_small_state_base_: conv_hist, ple_hist, idx_tail].
-    uint64_t state_zero_bytes_{0};
-    uint64_t gdn_state_total_bytes_{0};
-    uint64_t small_state_bytes_{0};
-    uint64_t gdn_conv_layer_stride_floats_{0};
-    uint64_t idx_tail_total_bytes_{0};
-    uint64_t idx_tail_snap_stride_bytes_{0};
-    uint8_t* d_state_base_{nullptr};
-    uint8_t* d_small_state_base_{nullptr};
-    uint8_t* d_idx_tail_base_{nullptr};
-    bool gdn_state_fp16_{true};
-    std::array<void*, Qwen4A3BShape::kNumGdnLayers> d_gdn_state_{};
-    std::array<float*, Qwen4A3BShape::kNumGdnLayers> d_gdn_conv_hist_{};
-    float* d_ple_hist_{nullptr};
-    std::array<float*, Qwen4A3BShape::kNumQsaLayers> d_idx_tail_{};
-    std::array<uint64_t, Qwen4A3BShape::kNumQsaLayers> idx_tail_off_{};
-    // Phase 8/13A Elastic Demand-Paged KV + Stage 6B VRAM-Resident Pooled QSA Indexer + NVMe Cold-KV Spill
-    struct KvPageMeta {
-        bool in_vram{false};
-        uint32_t vram_slab{0};           // 0-based slab index from top of expert_cache_vram
-        void* host_ptr{nullptr};         // non-null when backed by GPU-mapped pinned host RAM
-        uint8_t* dev_ptr{nullptr};
-        uint8_t* idx_vram_ptr{nullptr};  // non-null compact 0.32 MiB VRAM pooled-k page when KV page spilled!
-        void* idx_host_ptr{nullptr};     // rare pinned-mapped idx fallback when VRAM idx pool is exhausted
-        int32_t nvme_slot{-1};           // >= 0 when cold KV page is spilled to unlinked NVMe temp file
-    };
     struct NvmeStageChunk {
         void* host_ptr{nullptr};         // (kNumQsaLayers - 1 + kNvmeStageChunkSlots) * layer_stride, pinned+mapped
         uint8_t* dev_ptr{nullptr};
         uint64_t layer_stride{0};
     };
     using NvmeStageSlot = qwen4_moe::NvmeStageSlot;
-    uint32_t max_kv_pages_{0};
-    uint32_t allocated_kv_pages_{0};
-    uint32_t vram_kv_pages_{0};
     uint32_t vram_kv_page_cap_{32};
     bool nvme_spill_enabled_{true};
     uint32_t host_kv_page_cap_{UINT32_MAX};  // UINT32_MAX = auto (>= 4 GiB MemAvailable headroom)
@@ -647,8 +724,6 @@ private:
                                 uint64_t bytes,
                                 std::string& err,
                                 bool* out_oom = nullptr);
-    uint32_t host_kv_pages_{0};
-    uint32_t nvme_spilled_pages_{0};
     uint32_t nvme_next_slot_{0};
     std::array<uint64_t, 16> nvme_page_mask_{};
 #ifdef _WIN32
@@ -668,16 +743,10 @@ private:
     std::string nvme_spill_dir_;
     std::vector<int32_t> h_nvme_cells_buf_;
     std::vector<uint8_t> h_nvme_spill_bounce_;
-    bool q4_kv_{false};
     uint32_t active_expert_slots_{0};
     // >4K chunked prefill low-water mark: while restore is deferred between 4K chunks, slots
     // [deferred_active_slots_ .. active_expert_slots_-1] hold scratch; 0xFFFFFFFF = clean.
     uint32_t deferred_active_slots_{0xFFFFFFFFu};
-    uint8_t** d_kv_page_ptrs_{nullptr};
-    uint8_t** h_kv_page_ptrs_{nullptr};
-    uint8_t** d_idx_page_ptrs_{nullptr};
-    uint8_t** h_idx_page_ptrs_{nullptr};
-    std::vector<KvPageMeta> kv_pages_;
     std::vector<std::pair<void*, uint8_t*>> free_host_kv_pool_;
     std::vector<uint8_t*> free_idx_vram_pool_;
     float* d_idx_scores_static_{nullptr};
@@ -696,7 +765,7 @@ private:
     float* d_mixed_{nullptr};
     float* d_block_out_{nullptr};
 
-    // Wave 5C unified spec graph (EXTENSA_UNIFIED_SPEC_GRAPH, default OFF): device-indirect
+    // Unified spec graph (EXTENSA_UNIFIED_SPEC_GRAPH, default OFF): device-indirect
     // accept + state-commit tail. Allocated ONLY when the switch is on at init (zero VRAM delta
     // when off). Per round: ONE H2D of the pinned h_w5c_params_ into d_w5c_params_, ONE graph
     // replay of the accept -> GDN/PLE/QSA commit -> DFlash2 reseed tail, ONE D2H of the result
@@ -766,7 +835,7 @@ private:
     size_t logits_alloc_bytes_{0};
     int32_t* d_argmax_id_{nullptr};
 
-    // DFlash2 + Stage 6A SAM verify rollback buffers (Stage 4 R4 immutable GDN state/conv/PLE -> V=16 fits cleanly!)
+    // DFlash2 + SAM verify rollback buffers (immutable GDN state/conv/PLE -> V=16 fits cleanly)
     static constexpr uint32_t kMaxVerifyWindow = 16;
     static constexpr uint32_t kMaxLogitsRows = 8;  // SAM V=9..16 uses fused argmax (never touches d_logits_!)
     static constexpr uint32_t kMaxDraftRows = 16;  // >= DFlash2 block_size-1 upper bound (dflash2.cpp:69)
@@ -785,14 +854,14 @@ private:
     int32_t* d_pen_ids_{nullptr};
     uint32_t* d_pen_counts_{nullptr};
 
-    // Grouped GPU MoE scratch (Stage 4 R2+R5: kMaxPrefillBatch 32->16, d_w_bf16_scratch_ borrowed during GPU prefill!)
+    // Grouped GPU MoE scratch (kMaxPrefillBatch=16; d_w_bf16_scratch_ borrowed during GPU prefill)
     float* d_b_moe_inter_{nullptr};         // [16 * 8, 512]
     const uint8_t** d_g_unique_slots_{nullptr};
     uint32_t* d_g_unique_off_{nullptr};
     uint32_t* d_g_unique_cnt_{nullptr};
     uint32_t* d_g_pair_tok_{nullptr};
     float* d_g_pair_w_{nullptr};
-    // Phase 4: Selective decode PCIe miss-splitting staging slots + dedicated 6 KB grouped metadata
+    // Selective decode PCIe miss-splitting staging slots + dedicated 6 KB grouped metadata
     static constexpr uint32_t kDecodePcieStageSlots = 4u;
     static constexpr uint32_t kMaxDecodePciePerLayer = 8u;
     uint8_t* d_decode_pcie_stage_{nullptr};
@@ -801,7 +870,7 @@ private:
     uint32_t* d_p_unique_cnt_{nullptr};
     uint32_t* d_p_pair_tok_{nullptr};
     float* d_p_pair_w_{nullptr};
-    // Stage 5B: Device-side MoE route planner mirror (40 KB, synced only at round boundaries!)
+    // Device-side MoE route planner mirror (40 KB, synced only at round boundaries!)
     int32_t* d_expert_to_slot_{nullptr};
     uint32_t* d_num_unique_hits_{nullptr};
     bool device_expert_map_dirty_{true};
@@ -809,7 +878,7 @@ private:
     // Batched chunk/verify scratch (allocated inside runtime_vram_, up to kMaxPrefillBatch=16 tokens)
     static constexpr uint32_t kMaxPrefillBatch = 16;
     // Non-verify chunked prefill/decode width (forward_chunk callers in engine_prefill*.cpp only).
-    // Wave 3C audit (8 -> 16): every forward_chunk buffer is sized by kMaxPrefillBatch (d_b_*, d_b_moe_inter_,
+    // Every forward_chunk buffer is sized by kMaxPrefillBatch (d_b_*, d_b_moe_inter_,
     // h_b_* pinned slices, resolve_and_run_moe_batch hit/miss tables) or kMaxVerifyWindow (d_idx_cells_), both 16.
     // Kernels with a hard B <= 8 limit (Q6 TC GEMV tiles, hc_read_fused_q6_fp8_batch, QSA radix/GVR selects,
     // moe_router_top8_gate_q8_plan_batch, decode graphs) are either tiled in 8-row slices by forward_chunk or
@@ -840,7 +909,7 @@ private:
     float* d_b_router_weights_{nullptr};   // 32 x 8
     const uint8_t** d_b_slot_ptrs_{nullptr}; // 32 x 8
     float* d_b_hit_weights_{nullptr};        // 32 x 8
-    uint8_t* d_b_q8_pkt_{nullptr};           // B7: 16 x (128 * 24B) contiguous GPU-quantized Q8_16 D2H packet (48 KB)
+    uint8_t* d_b_q8_pkt_{nullptr};           // 16 x (128 * 24B) contiguous GPU-quantized Q8_16 D2H packet (48 KB)
 
     // Persistent pinned host batch buffers (for safe async H2D/D2H during forward_batch)
     int32_t* h_b_ids_{nullptr};            // 32 x 8
@@ -862,8 +931,8 @@ private:
     int32_t* h_verify_draft_ids_{nullptr};
     float* h_b_mixed_{nullptr};            // 32 x 2048 (256 KB)
     float* h_b_cpu_out_{nullptr};          // 32 x 2048 (256 KB)
-    uint8_t* h_b_q8_pkt_{nullptr};         // B7: 16 x 3072B contiguous pinned Q8_16 activation packet (48 KB)
-    uint16_t* h_b_cpu_out_f16_{nullptr};   // B7: 16 x 2048 FP16 CPU partial output return (64 KB)
+    uint8_t* h_b_q8_pkt_{nullptr};         // 16 x 3072B contiguous pinned Q8_16 activation packet (48 KB)
+    uint16_t* h_b_cpu_out_f16_{nullptr};   // 16 x 2048 FP16 CPU partial output return (64 KB)
     uint16_t* h_b_emb_{nullptr};           // 32 x 2048 (128 KB)
     uint8_t* h_b_ple_fp8_{nullptr};        // 32 x 2048 (64 KB)
 
@@ -900,9 +969,9 @@ private:
     std::vector<int32_t> expert_to_slot_;
     std::vector<int32_t> slot_to_expert_;
     std::vector<uint8_t> miss_seen_bit_;   // 2-hit admission filter once cache is full
-    std::vector<float> expert_lrfu_;       // Stage 4 C3/C4: unique-round exposed-criticality LRFU score
+    std::vector<float> expert_lrfu_;       // Unique-round exposed-criticality LRFU score
     std::vector<double> expert_session_hits_;  // Cumulative session hits for warm-profile learning
-    double lrfu_inv_decay_{1.0};           // Stage 4 C1: O(1) lazy global decay multiplier
+    double lrfu_inv_decay_{1.0};           // O(1) lazy global decay multiplier
     uint64_t lrfu_step_counter_{0};
     uint32_t free_slot_cursor_{0};
     uint32_t rounds_since_prefill_{0};
@@ -918,7 +987,7 @@ private:
     float heap_min_score() const { return lrfu_policy_.min_score(slot_to_expert_, expert_lrfu_); }
     void maybe_rescale_lrfu();
 
-    // Stage 4 C5 + B7: Idle-DDR5 inter-round promotion burst + off-critical-path bookkeeping + 256-entry backlog
+    // Idle-DDR5 inter-round promotion burst + off-critical-path bookkeeping + 256-entry backlog
     struct PendingPromo {
         uint32_t vram_slot{0};
         uint32_t expert_gid{0};
@@ -978,50 +1047,10 @@ private:
     // Reusable host logits buffer (only used when temperature > 0)
     std::vector<float> h_logits_;
 
-    // Wave 3B q4x-join: Zero-VRAM GPU-mapped pinned host arena for direct router+Q8 publication
-    // and zero-copy mapped FP16 CPU partial return (eliminates 40x cross-stream Q8 syncs,
-    // 80x D2H DMAs, 40x ev_router_ syncs, and 40x CPU->GPU H2D DMAs while preserving pcie_split!).
-    struct alignas(128) DeviceJoinSlot {
-        int32_t router_ids[64];         // [8, 8] (256 B)
-        float router_weights[64];       // [8, 8] (256 B)
-        int8_t q8_even[8 * 1024];       // [8, 128, 8] (8192 B)
-        int8_t q8_odd[8 * 1024];        // [8, 128, 8] (8192 B)
-        int32_t q8_bias12[8 * 128];     // [8, 128] (4096 B)
-        float q8_scales[8 * 128];       // [8, 128] (4096 B)
-        uint16_t cpu_out_f16[8 * 2048]; // [8, 2048] FP16 CPU partial return (32768 B)
-        alignas(64) uint32_t gpu_router_seq;
-        alignas(64) uint32_t gpu_q8_done;
-    };
-    struct alignas(128) DeviceJoinArena {
-        DeviceJoinSlot slots[2];
-    };
-    struct DeviceJoinState {
-        DeviceJoinArena* h_arena{nullptr};
-        DeviceJoinArena* d_arena{nullptr};
-        uint32_t slot_seq[2]{0u, 0u};
-        uint32_t slot_q8_target[2]{0u, 0u};
-        bool init_failed{false};
-
-        void release() {
-            if (h_arena != nullptr) {
-                cuda_free_pinned_small(h_arena);
-                h_arena = nullptr;
-                d_arena = nullptr;
-            }
-            slot_seq[0] = 0u;
-            slot_seq[1] = 0u;
-            slot_q8_target[0] = 0u;
-            slot_q8_target[1] = 0u;
-            init_failed = false;
-        }
-
-        ~DeviceJoinState() { release(); }
-    };
-    DeviceJoinState device_join_{};
     bool ensure_device_join_arena(std::string& err);
 };
 
-// Wave 3B q4x-join device publication & zero-copy mapped combine kernels (implemented in src/models/qwen4_moe/ops_hc_ple.cu).
+// q4x-join device publication & zero-copy mapped combine kernels (implemented in src/models/qwen4_moe/ops_hc_ple.cu).
 namespace kernels {
 
 bool device_join_gpu_supported();
@@ -1093,7 +1122,7 @@ uint64_t resolve_vram_headroom_mib(uint64_t cli_headroom_mib,
 
 }  // namespace extensa::models::qwen4_moe
 
-// Wave 2 Blackwell prefill accelerator entrypoints (implemented in src/ops/gemm_blackwell.cu).
+// Blackwell prefill accelerator entrypoints (implemented in src/ops/gemm_blackwell.cu).
 namespace extensa::ops {
 
 inline uint64_t nvfp4_opt_act_scratch_bytes(uint32_t n_rows, uint32_t cols) {

@@ -268,14 +268,14 @@ struct Qwen4Engine::PrefillChunk {
     void pf_add(Clock::time_point t0, double& acc) {
         if (engine.profile_) {
             std::string te;
-            (void) cuda_stream_sync(engine.stream_, te);
+            (void) cuda_stream_sync(engine.dev_.stream, te);
             acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
     }
     void qsa_sub_add(Clock::time_point t0, double& acc) {
         if (qsa_subprofile) {
             std::string te;
-            (void) cuda_stream_sync(engine.stream_, te);
+            (void) cuda_stream_sync(engine.dev_.stream, te);
             acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
     }
@@ -294,9 +294,9 @@ struct Qwen4Engine::PrefillChunk {
             return ops::gemm_fp8_qmma_sf_dense(w, ws_scales, x, xs, y, bf16, m, n, k, alpha, stream, error);
         }
         if constexpr (bf16) {
-            return engine.blas_.gemm_fp8_raw_to_bf16(w, ws_scales, x, xs, y, m, n, k, alpha, stream, error);
+            return engine.dev_.blas.gemm_fp8_raw_to_bf16(w, ws_scales, x, xs, y, m, n, k, alpha, stream, error);
         } else {
-            return engine.blas_.gemm_fp8_raw(w, ws_scales, x, xs, y, m, n, k, alpha, stream, error);
+            return engine.dev_.blas.gemm_fp8_raw(w, ws_scales, x, xs, y, m, n, k, alpha, stream, error);
         }
     }
 };
