@@ -1476,10 +1476,11 @@ bool smart_resize(uint32_t height,
 
 RgbImage resize_rgb_bicubic(const RgbImage& src, uint32_t dst_w, uint32_t dst_h) {
     if (src.width == dst_w && src.height == dst_h) return src;
+    if (dst_w == 0 || dst_h == 0 || src.width == 0 || src.height == 0) return {};
     RgbImage dst;
     dst.width = dst_w;
     dst.height = dst_h;
-    dst.pixels.resize(static_cast<size_t>(dst_w) * dst_h * 3u);
+    dst.pixels = std::vector<uint8_t>(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 3u, uint8_t{0});
 
     // Separable horizontal pass -> float intermediate [src.height, dst_w, 3]
     std::vector<float> tmp(static_cast<size_t>(src.height) * dst_w * 3u, 0.0f);

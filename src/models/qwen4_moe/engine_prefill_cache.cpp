@@ -865,7 +865,8 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
         }
     }
     if (sys_prefix_hint >= 8 && start_off < sys_prefix_hint) {
-        if (!forward_batch(out_expanded_ids.data() + start_off, sys_prefix_hint - start_off, false,
+        if (!forward_batch(out_expanded_ids.data() + start_off,
+                           static_cast<uint32_t>(sys_prefix_hint - start_off), false,
                            err, cancel, out_cancelled)) return false;
         if (!save_checkpoint_entry(err, false, nullptr, RadixPrefixCache::Role::System)) return false;
         start_off = sys_prefix_hint;
