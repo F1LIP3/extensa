@@ -775,7 +775,7 @@ EXTENSA_FORCEINLINE void store_f32_to_f16_slice(const float* EXTENSA_RESTRICT sr
     uint32_t i = 0u;
     for (; i + 7u < n; i += 8u) {
         const __m256 v = _mm256_min_ps(kHi, _mm256_max_ps(kLo, _mm256_loadu_ps(src + i)));
-        const __m128i h = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m128i h = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), h);
     }
     for (; i < n; ++i) dst[i] = f32_to_f16_scalar_rn(src[i]);

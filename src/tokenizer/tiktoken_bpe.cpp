@@ -745,46 +745,48 @@ void TiktokenTokenizer::bpe_encode_piece_chunk(std::string_view piece, std::vect
 
     std::vector<MergeCand> heap_storage;
     heap_storage.reserve(static_cast<size_t>(n) * 2u);
-    std::priority_queue<MergeCand, std::vector<MergeCand>, std::greater<MergeCand>> pq(
-        std::greater<MergeCand>{}, std::move(heap_storage));
-
     for (int i = 0; i + 1 < n; ++i) {
         const int32_t r = lookup_pair(i, i + 1);
         if (r != std::numeric_limits<int32_t>::max()) {
-            pq.push(MergeCand{r, static_cast<uint32_t>(i), i, i + 1, 0u, 0u});
+            heap_storage.push_back(MergeCand{r, static_cast<uint32_t>(i), i, i + 1, 0u, 0u});
         }
     }
 
-    while (!pq.empty()) {
-        const MergeCand c = pq.top();
-        pq.pop();
-        Node& nl = nodes[static_cast<size_t>(c.left)];
-        Node& nr = nodes[static_cast<size_t>(c.right)];
-        if (!nl.alive || !nr.alive || nl.next != c.right ||
-            nl.ver != c.left_ver || nr.ver != c.right_ver) {
-            continue;
-        }
-        nl.end = nr.end;
-        ++nl.ver;
-        nr.alive = 0u;
-        ++nr.ver;
-        const int32_t after = nr.next;
-        nl.next = after;
-        if (after != -1) {
-            nodes[static_cast<size_t>(after)].prev = c.left;
-        }
-        if (nl.prev != -1) {
-            const int32_t r_prev = lookup_pair(nl.prev, c.left);
-            if (r_prev != std::numeric_limits<int32_t>::max()) {
-                pq.push(MergeCand{r_prev, nodes[static_cast<size_t>(nl.prev)].start, nl.prev, c.left,
-                                  nodes[static_cast<size_t>(nl.prev)].ver, nl.ver});
+    if (!heap_storage.empty()) {
+        std::priority_queue<MergeCand, std::vector<MergeCand>, std::greater<MergeCand>> pq(
+            std::greater<MergeCand>{}, std::move(heap_storage));
+
+        while (!pq.empty()) {
+            const MergeCand c = pq.top();
+            pq.pop();
+            Node& nl = nodes[static_cast<size_t>(c.left)];
+            Node& nr = nodes[static_cast<size_t>(c.right)];
+            if (!nl.alive || !nr.alive || nl.next != c.right ||
+                nl.ver != c.left_ver || nr.ver != c.right_ver) {
+                continue;
             }
-        }
-        if (after != -1) {
-            const int32_t r_next = lookup_pair(c.left, after);
-            if (r_next != std::numeric_limits<int32_t>::max()) {
-                pq.push(MergeCand{r_next, nl.start, c.left, after, nl.ver,
-                                  nodes[static_cast<size_t>(after)].ver});
+            nl.end = nr.end;
+            ++nl.ver;
+            nr.alive = 0u;
+            ++nr.ver;
+            const int32_t after = nr.next;
+            nl.next = after;
+            if (after != -1) {
+                nodes[static_cast<size_t>(after)].prev = c.left;
+            }
+            if (nl.prev != -1) {
+                const int32_t r_prev = lookup_pair(nl.prev, c.left);
+                if (r_prev != std::numeric_limits<int32_t>::max()) {
+                    pq.push(MergeCand{r_prev, nodes[static_cast<size_t>(nl.prev)].start, nl.prev, c.left,
+                                      nodes[static_cast<size_t>(nl.prev)].ver, nl.ver});
+                }
+            }
+            if (after != -1) {
+                const int32_t r_next = lookup_pair(c.left, after);
+                if (r_next != std::numeric_limits<int32_t>::max()) {
+                    pq.push(MergeCand{r_next, nl.start, c.left, after, nl.ver,
+                                      nodes[static_cast<size_t>(after)].ver});
+                }
             }
         }
     }
