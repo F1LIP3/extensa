@@ -1,7 +1,5 @@
-#pragma once
-
-#include "support/device_buffer.hpp"
-#include "support/quant_helpers.hpp"
+#include "../support/device_buffer.hpp"
+#include "../support/quant_helpers.hpp"
 #include "extensa/core/assert.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
@@ -37,9 +35,9 @@ namespace extensa::tests {
     } while (0)
 #endif
 
-namespace w2_detail {
+namespace fixture {
 
-inline float time_ms_events(cudaStream_t st, int warmup, int iters, auto&& fn) {
+float time_ms_events(cudaStream_t st, int warmup, int iters, auto&& fn) {
     for (int i = 0; i < warmup; ++i) fn();
     cudaEvent_t e0{}, e1{};
     EXTENSA_CHECK(cudaEventCreate(&e0) == cudaSuccess, "event create 0");
@@ -58,7 +56,7 @@ inline float time_ms_events(cudaStream_t st, int warmup, int iters, auto&& fn) {
 // -----------------------------------------------------------------------------
 // Test 3: Low-Register Sister-Op Fusions (Router+Gate+Q8+Plan & PostRes+RMSNorm+Inject)
 // -----------------------------------------------------------------------------
-inline void test_w2_router_hc_fusions(cudaStream_t st) {
+void test_router_hc_fusions(cudaStream_t st) {
     using namespace extensa::models::qwen4_moe::kernels;
     std::string err;
     constexpr uint32_t B = 8u;
@@ -249,12 +247,12 @@ inline void test_w2_router_hc_fusions(cudaStream_t st) {
 
 }
 
-}  // namespace w2_detail
+}  // namespace fixture
 
-inline void run_w2_lmhead_tests_and_microbench() {
+void test_qwen4_router_hc_fusions() {
     cudaStream_t st{};
     EXTENSA_CHECK(cudaStreamCreate(&st) == cudaSuccess, "w2 stream create");
-    w2_detail::test_w2_router_hc_fusions(st);
+    fixture::test_router_hc_fusions(st);
     (void) cudaStreamDestroy(st);
     std::printf("ALL WAVE 2 ROUTER/HC FUSION TESTS PASSED!\n");
 }

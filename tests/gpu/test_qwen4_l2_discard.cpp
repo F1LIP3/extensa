@@ -1,5 +1,3 @@
-#pragma once
-
 #include "extensa/core/assert.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
@@ -25,7 +23,7 @@ namespace extensa::test_prefill_moe {
 // -----------------------------------------------------------------------------
 // Test 1: l2.cuh + discard_l2_buffer safety (exact 128B interior boundary check)
 // -----------------------------------------------------------------------------
-inline void test_l2_discard_safety(void* stream) {
+void test_l2_discard_safety(void* stream) {
     std::string err;
     constexpr size_t kTotalBytes = 4096u;
     VramArena arena;
@@ -55,7 +53,7 @@ inline void test_l2_discard_safety(void* stream) {
                 ops::prefill_l2_discard_enabled() ? 1 : 0);
 }
 
-inline void run_all_prefill_moe_tests() {
+void run_all_prefill_moe_tests() {
     std::string err;
     void* stream = nullptr;
     EXTENSA_ASSERT_MSG(cuda_stream_create(stream, err), err.c_str());

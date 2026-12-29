@@ -1,6 +1,57 @@
-#include "support/scoped_env.hpp"
-#include "test_common.hpp"
+#include "../support/scoped_env.hpp"
+#include "extensa/core/win_compat.hpp"
+#include "../support/quant_helpers.hpp"
+#include "extensa/core/assert.hpp"
+#include "extensa/core/auto_config.hpp"
+#include "extensa/core/expert_store.hpp"
+#include "extensa/core/io_uring_store.hpp"
+#include "extensa/core/json.hpp"
+#include "extensa/core/memory.hpp"
+#include "extensa/core/radix_prefix_cache.hpp"
+#include "extensa/server/anthropic_protocol.hpp"
+#include "extensa/server/http_server.hpp"
+#include "extensa/server/json_grammar.hpp"
+#include "extensa/server/stop_filter.hpp"
+#include "extensa/server/tool_calling.hpp"
+#include "extensa/server/tool_choice.hpp"
+#include "extensa/core/safetensors.hpp"
+#include "extensa/ops/cpu_nvfp4.hpp"
+#include "extensa/ops/vk_igpu_nvfp4.hpp"
+#include "extensa/ops/fp8_pack.hpp"
+#include "extensa/ops/gemm.hpp"
+#include "extensa/ops/gemv.hpp"
+#include "extensa/ops/philox.hpp"
+#include "extensa/tokenizer/tiktoken_bpe.hpp"
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "extensa/models/qwen4_moe/config.hpp"
+#include "extensa/models/qwen4_moe/dflash2.hpp"
+#include "extensa/models/qwen4_moe/engine.hpp"
+#include "extensa/models/qwen4_moe/lora.hpp"
+#include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
+#include "extensa/models/qwen4_moe/vision.hpp"
+#include "extensa/models/qwen4_moe/vision_npu.hpp"
+#include "extensa/models/qwen4_moe/weights.hpp"
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <string>
 #include <thread>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
+
 #include <type_traits>
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -10,7 +61,6 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/ops/detail/fp16_scalar.hpp"
-#include "test_w2_sc6.hpp"
 #include <limits>
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
@@ -58,7 +108,7 @@ static void test_large_blackwell_hc_router() {
     for (size_t i = 0; i < weights.size(); ++i) {
         const int q = i % 32 == 0 ? 31 : int(random() % 63u) - 31;
         weights[i] = q / 1024.f;
-        bf[i] = f32_to_bf16(weights[i]);
+        bf[i] = extensa::tests::f32_to_bf16_trunc(weights[i]);
     }
     auto* dbf = upload(bf);
     auto pack = [&](uint32_t cols) {
@@ -207,12 +257,16 @@ inline Cmp compare(const float* ref, const float* got, size_t n) {
 }
 }  // namespace w4b1
 
+namespace extensa::ops {
+void set_moe_stream8_override(int mode);
+}
+
 // nvfp4_b1_down_kernel (via nvfp4_experts_batch_grouped batch == 1) vs exact CPU reference and vs the
 // stream8 down kernel (batch == 2 with a duplicated token): raw E4M3 + SC6 scales, overwrite + accumulate,
 // direct num_unique + device num_unique (eager and CUDA-graph replay with U = 8 / 5 / 0), PDL v2 on/off,
 // permuted unique_off.
 // I = 512 is the Qwen4 shape (single K chunk); I = 1024 exercises the multi-chunk k0 != 0 __syncthreads() path.
-static void run_w4_b1_moe_down_parity(uint32_t I) {
+static void check_single_token_moe_down_parity(uint32_t I) {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     ops::cache_decode_grid_hint();
@@ -403,7 +457,7 @@ static void run_w4_b1_moe_down_parity(uint32_t I) {
         // Rows past batch 1 must never be touched.
         for (uint32_t r = H; r < 2u * H; ++r) EXTENSA_ASSERT_MSG(got[r] == seed[r], tag);
         if (!(c.max_abs <= 1e-2 && c.cos >= 0.9999)) {
-            std::printf("  w4_b1_moe_down %s: max_abs=%.3e cos=%.7f\n", tag, c.max_abs, c.cos);
+            std::printf("  moe_down_batch1 %s: max_abs=%.3e cos=%.7f\n", tag, c.max_abs, c.cos);
             EXTENSA_ASSERT_MSG(false, "nvfp4_b1_down parity vs FP32 reference failed");
         }
         worst.max_abs = std::max(worst.max_abs, c.max_abs);
@@ -459,32 +513,32 @@ static void run_w4_b1_moe_down_parity(uint32_t I) {
     }
     ops::pdl_v2_set_override(-1);
     cuda_stream_destroy(st);
-    std::printf("[PASS] w4_b1_moe_down I=%u (%s path, %u checks: raw/SC6 x zero/acc x direct/device/graph "
+    std::printf("[PASS] moe_down_batch1 I=%u (%s path, %u checks: raw/SC6 x zero/acc x direct/device/graph "
                 "U=8,5,0,12(clamp) x PDL0/1, permuted off) max_abs=%.3e cos=%.7f | vs stream8 max_abs=%.3e\n",
                 I, ops::large_blackwell_decode() ? "nvfp4_b1_down" : "stream8", n_checks, worst.max_abs, worst.cos,
                 worst_s8);
 }
 
-static void test_w4_b1_moe_down_parity() {
+static void test_single_token_moe_down_parity() {
     if (!extensa::ops::moe_stream8_enabled()) {
-        std::printf("[SKIP] w4_b1_moe_down (stream8 decode unavailable on this GPU)\n");
+        std::printf("[SKIP] moe_down_batch1 (stream8 decode unavailable on this GPU)\n");
         return;
     }
-    run_w4_b1_moe_down_parity(512u);
-    run_w4_b1_moe_down_parity(1024u);
+    check_single_token_moe_down_parity(512u);
+    check_single_token_moe_down_parity(1024u);
 }
 
 // shared_expert_fused_mxfp8_batch: batch == 1 (vector + PDL path on large Blackwell) and batch == 8
 // (m16n8k16 TC + PDL path) vs exact CPU reference, PDL0 vs PDL1 bit-exactness, B=1 vs B=8 row-0 agreement,
 // x_f16_ready=true reuse, and a PDL CUDA-graph replay.
-static void test_w4_shared_expert_mxfp8_b1_b8() {
+static void test_shared_expert_mxfp8_b1_b8() {
     using namespace extensa;
     ops::cache_decode_grid_hint();
     std::string err;
     DeviceInfo dev{};
     EXTENSA_ASSERT_MSG(query_device_info(0, dev, err), err.c_str());
     if (dev.cc_major * 10 + dev.cc_minor < 75) {
-        std::printf("[SKIP] w4_shared_expert_mxfp8 (needs sm_75+ TC path)\n");
+        std::printf("[SKIP] shared_expert_mxfp8 (needs sm_75+ TC path)\n");
         return;
     }
     struct OverrideGuard {
@@ -584,7 +638,7 @@ static void test_w4_shared_expert_mxfp8_b1_b8() {
         double gerr = 0.0;
         for (uint32_t b = 0; b < batch; ++b) gerr = std::max(gerr, static_cast<double>(std::fabs(gsc[b] - ref_gs[b])));
         if (!(c.max_abs <= 1e-2 && c.cos >= 0.99999 && gerr <= 1e-4)) {
-            std::printf("  w4_shared_mxfp8 %s: max_abs=%.3e cos=%.7f gate_err=%.3e\n", tag, c.max_abs, c.cos, gerr);
+            std::printf("  shared_expert_mxfp8 %s: max_abs=%.3e cos=%.7f gate_err=%.3e\n", tag, c.max_abs, c.cos, gerr);
             EXTENSA_ASSERT_MSG(false, "shared_expert_fused_mxfp8_batch parity vs FP32 reference failed");
         }
         return c;
@@ -620,7 +674,7 @@ static void test_w4_shared_expert_mxfp8_b1_b8() {
         const w4b1::Cmp cb = w4b1::compare(ref_out.data() + Hd, o1b.data(), Hd);
         const double gerr_b = std::fabs(static_cast<double>(g1b[0]) - ref_gs[1]);
         if (!(cb.max_abs <= 1e-2 && cb.cos >= 0.99999 && gerr_b <= 1e-4)) {
-            std::printf("  w4_shared_mxfp8 B=1 x2: max_abs=%.3e cos=%.7f gate_err=%.3e\n", cb.max_abs, cb.cos, gerr_b);
+            std::printf("  shared_expert_mxfp8 B=1 x2: max_abs=%.3e cos=%.7f gate_err=%.3e\n", cb.max_abs, cb.cos, gerr_b);
             EXTENSA_ASSERT_MSG(false, "shared_expert_fused_mxfp8_batch second-input parity failed");
         }
     }
@@ -672,12 +726,12 @@ static void test_w4_shared_expert_mxfp8_b1_b8() {
     }
     ops::pdl_v2_set_override(-1);
     cuda_stream_destroy(st);
-    std::printf("[PASS] w4_shared_expert_mxfp8 (B=1 %s, B=8 tc; PDL0==PDL1 bit-exact, graph replay) "
+    std::printf("[PASS] shared_expert_mxfp8 (B=1 %s, B=8 tc; PDL0==PDL1 bit-exact, graph replay) "
                 "B1 max_abs=%.3e cos=%.7f | B8 max_abs=%.3e cos=%.7f | B1 vs B8 row0=%.3e\n",
                 ops::large_blackwell_decode() ? "vector b1" : "tc", c1.max_abs, c1.cos, c8.max_abs, c8.cos, cross);
 }
 
-void test_phase5_kernel_floor_and_pdl() {
+void test_kernel_floor_and_pdl() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     std::string err;
@@ -699,8 +753,8 @@ void test_phase5_kernel_floor_and_pdl() {
     EXTENSA_ASSERT(pdl_enabled() == expect_hw_pdl);
     pdl_set_override(-1);
     test_large_blackwell_hc_router();
-    test_w4_b1_moe_down_parity();
-    test_w4_shared_expert_mxfp8_b1_b8();
+    test_single_token_moe_down_parity();
+    test_shared_expert_mxfp8_b1_b8();
 
     // 3. Verify fused DFlash2 kernels (bf16_to_f32_rmsnorm, dyn_conv2_add_rmsnorm, interleaved qk_rope_ring_write,
     //    6-split sliding_window_gqa) match unfused references AND verify PDL=1 vs PDL=0 parity inside CUDA Graph!
@@ -716,7 +770,7 @@ void test_phase5_kernel_floor_and_pdl() {
 
     std::vector<uint16_t> h_emb(B * H);
     std::vector<float> h_w(H), h_xconv(B * H), h_dyn(B * ld_dyn), h_base(4u * H), h_res(B * H);
-    for (auto& v : h_emb) v = f32_to_bf16(nd(rng));
+    for (auto& v : h_emb) v = extensa::tests::f32_to_bf16_trunc(nd(rng));
     for (auto& v : h_w) v = 1.0f + 0.1f * nd(rng);
     for (auto& v : h_xconv) v = nd(rng);
     for (auto& v : h_dyn) v = 0.2f * nd(rng);
@@ -803,8 +857,8 @@ void test_phase5_kernel_floor_and_pdl() {
     for (auto& v : h_kn) v = 1.0f + 0.1f * nd(rng);
 
     std::vector<uint16_t> h_rk(ring_cap * KV), h_rv(ring_cap * KV);
-    for (auto& v : h_rk) v = f32_to_bf16(nd(rng));
-    for (auto& v : h_rv) v = f32_to_bf16(nd(rng));
+    for (auto& v : h_rk) v = extensa::tests::f32_to_bf16_trunc(nd(rng));
+    for (auto& v : h_rv) v = extensa::tests::f32_to_bf16_trunc(nd(rng));
 
     auto* d_q = static_cast<float*>(arena.alloc(h_q.size() * 4ull, 256));
     auto* d_k = static_cast<float*>(arena.alloc(h_k.size() * 4ull, 256));
@@ -891,7 +945,7 @@ void test_phase5_kernel_floor_and_pdl() {
     for (size_t i = 0; i < ao_p0.size(); ++i) pdl_diff = std::max(pdl_diff, std::fabs(ao_p0[i] - ao_p1[i]));
     EXTENSA_ASSERT(pdl_diff < 1e-6f);
 
-    std::printf("[PASS] phase5_kernel_floor_and_pdl (cc=%d.%d, pdl_hw=%d, bf_norm=%.2e, conv0=%.2e, conv1=%.2e, swa6=%.2e, pdl_graph_diff=%.2e)\n",
+    std::printf("[PASS] kernel_floor_and_pdl (cc=%d.%d, pdl_hw=%d, bf_norm=%.2e, conv0=%.2e, conv1=%.2e, swa6=%.2e, pdl_graph_diff=%.2e)\n",
                 dev.cc_major, dev.cc_minor, expect_hw_pdl ? 1 : 0, bf_diff, conv_diff0, conv_diff1, swa6_diff, pdl_diff);
 }
 
@@ -1027,7 +1081,7 @@ static void test_q6_bitplane_lifecycle_reload_and_parity() {
         for (uint32_t r = 0u; r < R; ++r) {
             const float gain = (r == hot_row) ? 0.5f : -0.1f;
             for (uint32_t c = 0u; c < C; ++c) {
-                h_bf16[static_cast<size_t>(r) * C + c] = f32_to_bf16(gain * h_x[c]);
+                h_bf16[static_cast<size_t>(r) * C + c] = extensa::tests::f32_to_bf16_trunc(gain * h_x[c]);
             }
         }
         return h_bf16;
@@ -1126,7 +1180,7 @@ static void test_q6_bitplane_lifecycle_reload_and_parity() {
     cuda_stream_destroy(stream);
     std::printf("[PASS] q6_bitplane_lifecycle_reload_and_parity (reused_addr=%d)\n", reused_addr ? 1 : 0);
 }
-static void test_phase9a_screened_lmhead_exact_and_bench() {
+static void test_lmhead_screened() {
     using namespace extensa;
     using namespace extensa::ops;
     std::string err;
@@ -1150,7 +1204,7 @@ static void test_phase9a_screened_lmhead_exact_and_bench() {
             const float row_gain = (r < 64u) ? (1.25f + 0.04f * static_cast<float>(64u - r))
                                              : ((r % 37u == 0u) ? 0.05f : 1.0f);
             for (uint32_t c = 0u; c < C; ++c) {
-                h_bf16[static_cast<size_t>(r) * C + c] = f32_to_bf16(wdist(rng) * row_gain);
+                h_bf16[static_cast<size_t>(r) * C + c] = extensa::tests::f32_to_bf16_trunc(wdist(rng) * row_gain);
             }
         }
         // Inject exact duplicate rows to verify strict lowest-index tie-breaking!
@@ -1171,7 +1225,7 @@ static void test_phase9a_screened_lmhead_exact_and_bench() {
             const uint32_t hot_r = 5u + b * 5u;
             for (uint32_t c = 0u; c < C; ++c) {
                 const float v = 0.09f * h_x[static_cast<size_t>(b) * C + c] + 0.03f * wdist(rng);
-                h_bf16[static_cast<size_t>(hot_r) * C + c] = f32_to_bf16(v);
+                h_bf16[static_cast<size_t>(hot_r) * C + c] = extensa::tests::f32_to_bf16_trunc(v);
             }
             // Exact tie on winner for batch 0 (row 5 == row 6005, lower index 5 MUST win!)
             if (b == 0u) {
@@ -1437,14 +1491,14 @@ static void test_phase9a_screened_lmhead_exact_and_bench() {
         std::uniform_real_distribution<float> wdist(-0.08f, 0.08f);
         std::uniform_real_distribution<float> xdist(-0.7f, 0.7f);
         std::vector<uint16_t> h_tile_bf16(static_cast<size_t>(kTileR) * C);
-        for (auto& v : h_tile_bf16) v = f32_to_bf16(wdist(rng));
+        for (auto& v : h_tile_bf16) v = extensa::tests::f32_to_bf16_trunc(wdist(rng));
         std::vector<float> h_x(static_cast<size_t>(kB) * C);
         for (auto& v : h_x) v = xdist(rng);
         // Make 8 distinct rows in the 1024-row tile align cleanly with x[0..7] (realistic peaked LM logits!)
         for (uint32_t b = 0u; b < kB; ++b) {
             const uint32_t r = 13u + b * 17u;
             for (uint32_t c = 0u; c < C; ++c) {
-                h_tile_bf16[static_cast<size_t>(r) * C + c] = f32_to_bf16(0.11f * h_x[static_cast<size_t>(b) * C + c]);
+                h_tile_bf16[static_cast<size_t>(r) * C + c] = extensa::tests::f32_to_bf16_trunc(0.11f * h_x[static_cast<size_t>(b) * C + c]);
             }
         }
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tile_bf16, h_tile_bf16.data(), tile_bf16_bytes, err), err.c_str());
@@ -1572,7 +1626,7 @@ static void test_phase9a_screened_lmhead_exact_and_bench() {
     cuda_stream_destroy(stream);
 }
 
-static void test_phase13b_radix_and_rope() {
+static void test_radix_and_rope() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     std::string err;
@@ -1902,7 +1956,7 @@ static void test_phase13b_radix_and_rope() {
     cuda_stream_destroy(stream);
 }
 
-static void test_phase14b_spec_decode_fuse() {
+static void test_spec_decode_fusions() {
     using namespace extensa;
     using namespace extensa::ops;
     using namespace extensa::models::qwen4_moe;
@@ -2013,8 +2067,8 @@ static void test_phase14b_spec_decode_fuse() {
         }
         std::vector<uint16_t> hrk(kCap * kNKV * kHD), hrv(kCap * kNKV * kHD);
         for (size_t i = 0; i < hrk.size(); ++i) {
-            hrk[i] = f32_to_bf16(std::cos(static_cast<float>(i) * 0.0131f) * 0.6f);
-            hrv[i] = f32_to_bf16(std::sin(static_cast<float>(i) * 0.0097f) * 0.8f);
+            hrk[i] = extensa::tests::f32_to_bf16_trunc(std::cos(static_cast<float>(i) * 0.0131f) * 0.6f);
+            hrv[i] = extensa::tests::f32_to_bf16_trunc(std::sin(static_cast<float>(i) * 0.0097f) * 0.8f);
         }
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_q, hq.data(), hq.size() * 4ull, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_rk, hrk.data(), hrk.size() * 2ull, err), err.c_str());
@@ -2280,7 +2334,7 @@ static void test_phase14b_spec_decode_fuse() {
     cuda_stream_destroy(stream);
 }
 
-static void test_phase10_cost_model_and_reanchor() {
+static void test_speculative_cost_model_and_reanchor() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
@@ -2365,8 +2419,8 @@ static void test_phase10_cost_model_and_reanchor() {
         auto* hp = static_cast<uint16_t*>(h_pred_p);
         auto* hs = static_cast<uint16_t*>(h_succ_p);
         for (uint64_t i = 0; i < static_cast<uint64_t>(kVocab) * kRank; ++i) {
-            hp[i] = f32_to_bf16(wdist(rng));
-            hs[i] = f32_to_bf16(wdist(rng));
+            hp[i] = extensa::tests::f32_to_bf16_trunc(wdist(rng));
+            hs[i] = extensa::tests::f32_to_bf16_trunc(wdist(rng));
         }
 
         std::vector<int32_t> h_cids(kB * kTopK);
@@ -2452,7 +2506,7 @@ static void test_phase10_cost_model_and_reanchor() {
     }
 }
 
-void test_phase3_decode_spec_promo_and_partial_pin() {
+void test_decode_spec_promotion_and_partial_pin() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
@@ -2592,16 +2646,16 @@ void test_phase3_decode_spec_promo_and_partial_pin() {
     // 5. Phase 9A bit-exact screened lm_head + Phase 10A/10B online cost model & Markov Branch-B re-anchoring
     test_q6_bitplane_registry_lifecycle();
     test_q6_bitplane_lifecycle_reload_and_parity();
-    test_phase9a_screened_lmhead_exact_and_bench();
-    test_phase10_cost_model_and_reanchor();
-    test_phase13b_radix_and_rope();
-    test_phase14b_spec_decode_fuse();
+    test_lmhead_screened();
+    test_speculative_cost_model_and_reanchor();
+    test_radix_and_rope();
+    test_spec_decode_fusions();
 }
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
-void test_phase4_decode_pcie_split_and_inplace_promo() {
+void test_decode_pcie_split_and_inplace_promotion() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     using S = Qwen4A3BShape;
@@ -2945,7 +2999,7 @@ void test_phase4_decode_pcie_split_and_inplace_promo() {
     cuda_stream_destroy(st_copy);
     cuda_stream_destroy(st_comp);
     cpu.shutdown();
-    std::printf("[PASS] phase4_decode_pcie_split_and_inplace_promo (hyb_rel=%.4f, pcie_gpu_rel=%.4f, pcie_cpu_rel=%.4f, 2 inplace slots exact)\n",
+    std::printf("[PASS] decode_pcie_split_and_inplace_promotion (hyb_rel=%.4f, pcie_gpu_rel=%.4f, pcie_cpu_rel=%.4f, 2 inplace slots exact)\n",
                 r_hyb, r_pcie_gpu, r_pcie_cpu);
 }
 

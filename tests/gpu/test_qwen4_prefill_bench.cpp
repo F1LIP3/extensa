@@ -1,8 +1,7 @@
-#pragma once
-
-#include "support/quant_helpers.hpp"
-#include "support/scoped_env.hpp"
-#include "support/temp_dir.hpp"
+#include "../support/nvfp4_slot_fixture.hpp"
+#include "../support/quant_helpers.hpp"
+#include "../support/scoped_env.hpp"
+#include "../support/temp_dir.hpp"
 #include "extensa/core/assert.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
@@ -28,91 +27,11 @@
 
 namespace extensa::tests {
 
-namespace w2_detail {
-
-inline float ue4m3_to_f32_host(uint8_t b) {
-    const uint32_t s = (b >> 7) & 1u;
-    const uint32_t e = (b >> 3) & 0xFu;
-    const uint32_t m = b & 0x7u;
-    if (e == 15u && m == 7u) return 0.0f;
-    float val = (e == 0u) ? (static_cast<float>(m) * (1.0f / 512.0f))
-                          : (std::ldexp(1.0f + static_cast<float>(m) / 8.0f, static_cast<int>(e) - 7));
-    return s ? -val : val;
-}
-
-inline float e2m1_to_f32_host(uint8_t nib) {
-    static constexpr float kLut[16] = {
-        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-    };
-    return kLut[nib & 0xFu];
-}
-
-struct W2ExpertLayout {
-    uint32_t H{2048u};
-    uint32_t I{512u};
-    uint64_t gate_data_off{0};
-    uint64_t gate_scale_off{0};
-    uint64_t up_data_off{0};
-    uint64_t up_scale_off{0};
-    uint64_t down_data_off{0};
-    uint64_t down_scale_off{0};
-    uint64_t meta_off{0};
-    uint64_t slot_bytes{0};
-
-    static W2ExpertLayout make(uint32_t hidden, uint32_t inter) {
-        W2ExpertLayout l{};
-        l.H = hidden;
-        l.I = inter;
-        const uint64_t gu_d = static_cast<uint64_t>(inter) * (hidden >> 1);
-        const uint64_t gu_s = static_cast<uint64_t>(inter) * (hidden >> 4);
-        const uint64_t dn_d = static_cast<uint64_t>(hidden) * (inter >> 1);
-        const uint64_t dn_s = static_cast<uint64_t>(hidden) * (inter >> 4);
-        uint64_t off = 0;
-        l.gate_data_off = off; off = extensa::align_up(off + gu_d, 256);
-        l.gate_scale_off = off; off = extensa::align_up(off + gu_s, 256);
-        l.up_data_off = off; off = extensa::align_up(off + gu_d, 256);
-        l.up_scale_off = off; off = extensa::align_up(off + gu_s, 256);
-        l.down_data_off = off; off = extensa::align_up(off + dn_d, 256);
-        l.down_scale_off = off; off = extensa::align_up(off + dn_s, 256);
-        l.meta_off = off;
-        l.slot_bytes = extensa::align_up(off + 256ull, 256);
-        return l;
-    }
-};
-
-inline void fill_synth_nvfp4_slot(uint8_t* slot, const W2ExpertLayout& L, std::mt19937& rng) {
-    std::memset(slot, 0, static_cast<size_t>(L.slot_bytes));
-    std::uniform_int_distribution<int> byte_d(0, 255);
-    std::uniform_int_distribution<int> sc_d(0x30, 0x48);
-    const uint64_t gu_d = static_cast<uint64_t>(L.I) * (L.H >> 1);
-    const uint64_t gu_s = static_cast<uint64_t>(L.I) * (L.H >> 4);
-    const uint64_t dn_d = static_cast<uint64_t>(L.H) * (L.I >> 1);
-    const uint64_t dn_s = static_cast<uint64_t>(L.H) * (L.I >> 4);
-    for (uint64_t i = 0; i < gu_d; ++i) {
-        slot[L.gate_data_off + i] = static_cast<uint8_t>(byte_d(rng));
-        slot[L.up_data_off + i] = static_cast<uint8_t>(byte_d(rng));
-    }
-    for (uint64_t i = 0; i < gu_s; ++i) {
-        slot[L.gate_scale_off + i] = static_cast<uint8_t>(sc_d(rng));
-        slot[L.up_scale_off + i] = static_cast<uint8_t>(sc_d(rng));
-    }
-    for (uint64_t i = 0; i < dn_d; ++i) {
-        slot[L.down_data_off + i] = static_cast<uint8_t>(byte_d(rng));
-    }
-    for (uint64_t i = 0; i < dn_s; ++i) {
-        slot[L.down_scale_off + i] = static_cast<uint8_t>(sc_d(rng));
-    }
-    float meta[6] = {1.0f, 0.008f, 1.0f, 0.008f, 1.0f, 0.008f};
-    std::memcpy(slot + L.meta_off, meta, sizeof(meta));
-}
-
-}  // namespace w2_detail
 
 // -----------------------------------------------------------------------------
 // Test 1: Bit-Exact 992 KB Prefix-Cache Raw Logit Save/Restore (RAM + Disk + GPU H2D)
 // -----------------------------------------------------------------------------
-inline void test_w2_prefix_logit_cache_bit_exact() {
+void test_prefix_logit_cache_bit_exact() {
     using namespace extensa::models::qwen4_moe;
     constexpr size_t kVocab = Qwen4A3BShape::kVocabSize;  // 248,320 * 4 B = 993,280 B (~992 KB)
     EXTENSA_ASSERT(kVocab * sizeof(float) == 993280u);
@@ -200,40 +119,9 @@ inline void test_w2_prefix_logit_cache_bit_exact() {
 }
 
 // -----------------------------------------------------------------------------
-// Test 2: Cold Multi-Turn Boundary Compaction (10-turn prompt -> <= 2 chunks!)
-// -----------------------------------------------------------------------------
-inline void test_w2_multiturn_boundary_compaction() {
-    using namespace extensa::models::qwen4_moe;
-
-    // 10-turn conversation: sys_prefix_hint=120, plus 10 assistant turn boundaries every 400 tokens, prompt_len=4500.
-    const uint32_t sys_hint = 120u;
-    const uint32_t prompt_len = 4500u;
-    std::vector<uint32_t> bounds = {120u, 520u, 920u, 1320u, 1720u, 2120u, 2520u, 2920u, 3320u, 3720u, 4120u};
-
-    // Wave 2 no-oversplit compacts to AT MOST 1 intermediate split (pre-last-user-message = 4120) -> 2 chunks total!
-    const auto compacted = compact_prefill_ckpt_bounds(0u, prompt_len, sys_hint, bounds, /*no_oversplit=*/true);
-    EXTENSA_ASSERT(compacted.size() == 1u);
-    EXTENSA_ASSERT(compacted[0] == 4120u);  // Pre-last-message checkpoint preserved!
-
-    // Warm continuation from turn 8 (start_off = 3320) -> still <= 1 split (4120) -> <= 2 chunks!
-    const auto warm = compact_prefill_ckpt_bounds(3320u, prompt_len, sys_hint, bounds, /*no_oversplit=*/true);
-    EXTENSA_ASSERT(warm.size() == 1u && warm[0] == 4120u);
-
-    // Single-turn prompt with no turn boundaries -> 0 splits -> 1 contiguous chunk!
-    const auto single = compact_prefill_ckpt_bounds(0u, 9357u, 0u, {}, /*no_oversplit=*/true);
-    EXTENSA_ASSERT(single.empty());
-
-    // System-only prompt -> 1 split at sys_hint -> 2 chunks!
-    const auto sys_only = compact_prefill_ckpt_bounds(0u, 1024u, 200u, {200u}, /*no_oversplit=*/true);
-    EXTENSA_ASSERT(sys_only.size() == 1u && sys_only[0] == 200u);
-
-    std::printf("[PASS] compacted prefill boundary at %u\n", compacted[0]);
-}
-
-// -----------------------------------------------------------------------------
 // Test 4: Prefill MoE (1-Term mxf4nvf4 Opt) & Dense GEMMs Parity + Micro-Bench
 // -----------------------------------------------------------------------------
-inline void test_w2_moe_and_dense_prefill_bench() {
+void test_moe_and_dense_prefill_bench() {
     using namespace extensa;
     using namespace extensa::ops;
 
@@ -370,7 +258,7 @@ inline void test_w2_moe_and_dense_prefill_bench() {
         constexpr uint32_t kI = 512u;
         constexpr uint32_t kBatch = 2048u;
         constexpr uint32_t kU = 32u;
-        const auto L = w2_detail::W2ExpertLayout::make(kH, kI);
+        const auto L = fixture::PrefillExpertLayout::make(kH, kI);
 
         // Realistic Zipf routing across 32 experts: heavy experts (cnt=420..200) + medium + small tail (cnt=3, 5, 7)
         std::vector<uint32_t> h_ucnt(kU);
@@ -421,7 +309,7 @@ inline void test_w2_moe_and_dense_prefill_bench() {
         std::vector<uint8_t> h_blob(static_cast<size_t>(kU) * L.slot_bytes);
         std::vector<const uint8_t*> h_ptrs(kU);
         for (uint32_t u = 0; u < kU; ++u) {
-            w2_detail::fill_synth_nvfp4_slot(h_blob.data() + static_cast<size_t>(u) * L.slot_bytes, L, rng);
+            fixture::fill_synth_nvfp4_slot(h_blob.data() + static_cast<size_t>(u) * L.slot_bytes, L, rng);
             h_ptrs[u] = d_slots_blob + static_cast<size_t>(u) * L.slot_bytes;
         }
         std::normal_distribution<float> xnd(0.0f, 0.8f);
@@ -580,106 +468,6 @@ inline void test_w2_moe_and_dense_prefill_bench() {
     cuda_event_destroy(ev1);
     blas.release();
     cuda_stream_destroy(stream);
-}
-
-// -----------------------------------------------------------------------------
-// Test 5: Stage 57 Prefill CPU-Share Closed-Loop Pacing Controller Convergence
-// -----------------------------------------------------------------------------
-inline void test_w2_s57_pacing_convergence() {
-    using namespace extensa::models::qwen4_moe;
-
-    // 5a. Simulate a slow CPU plant where initial split causes CPU = 1.80x GPU -> pacer must back off to ~0.92!
-    PrefillS57Pacer pacer;
-    EXTENSA_ASSERT(pacer.pace_scale == 1.0f);
-    double cpu_load_ratio = 1.80;  // CPU time at pace_scale = 1.0 relative to GPU time = 10.0 ms
-    for (int layer = 0; layer < 16; ++layer) {
-        const double t_gpu = 10.0;
-        const double t_cpu = t_gpu * cpu_load_ratio * static_cast<double>(pacer.pace_scale);
-        pacer.observe(t_cpu, t_gpu);
-    }
-    const double final_ratio_slow = cpu_load_ratio * static_cast<double>(pacer.pace_scale);
-    EXTENSA_ASSERT(final_ratio_slow >= 0.85 && final_ratio_slow <= 0.98);
-
-    // 5b. Simulate a fast CPU plant where initial split causes CPU = 0.40x GPU -> pacer must ramp up to ~0.92!
-    pacer.reset();
-    cpu_load_ratio = 0.40;
-    for (int layer = 0; layer < 20; ++layer) {
-        const double t_gpu = 10.0;
-        const double t_cpu = t_gpu * cpu_load_ratio * static_cast<double>(pacer.pace_scale);
-        pacer.observe(t_cpu, t_gpu);
-    }
-    const double final_ratio_fast = cpu_load_ratio * static_cast<double>(pacer.pace_scale);
-    EXTENSA_ASSERT(final_ratio_fast >= 0.85 && final_ratio_fast <= 0.98);
-
-    // 5c. Monotonicity check on plan_prefill_moe_split with s57_cpu_pace
-    std::vector<uint32_t> miss_cnts(128u);
-    for (uint32_t i = 0; i < 128u; ++i) miss_cnts[i] = 4u + i / 2u;
-    const auto sp_low = plan_prefill_moe_split(miss_cnts.data(), 128u, 2048u, 4096u, -1.0f, false, false, 0.40f);
-    const auto sp_mid = plan_prefill_moe_split(miss_cnts.data(), 128u, 2048u, 4096u, -1.0f, false, false, 1.00f);
-    const auto sp_hi  = plan_prefill_moe_split(miss_cnts.data(), 128u, 2048u, 4096u, -1.0f, false, false, 1.80f);
-    const auto sp_default = plan_prefill_moe_split(miss_cnts.data(), 128u, 2048u, 4096u, -1.0f, false, false);
-    EXTENSA_ASSERT(sp_default.cpu_experts == sp_mid.cpu_experts);
-    EXTENSA_ASSERT(sp_low.cpu_experts <= sp_mid.cpu_experts);
-    EXTENSA_ASSERT(sp_mid.cpu_experts <= sp_hi.cpu_experts);
-    EXTENSA_ASSERT(sp_low.cpu_experts < sp_hi.cpu_experts);
-
-    std::printf("[w2-test] s57-pacer PASS: slow_cpu->ratio=%.3f fast_cpu->ratio=%.3f split_cpu=%u/%u/%u\n",
-                final_ratio_slow, final_ratio_fast, sp_low.cpu_experts, sp_mid.cpu_experts, sp_hi.cpu_experts);
-}
-
-// -----------------------------------------------------------------------------
-// Test 6 (CPU-only): Wave 3C short-prefill hybrid CPU+GPU MoE threshold (96-255 token agent turns)
-// -----------------------------------------------------------------------------
-inline void test_w3c_short_prefill_hybrid_threshold() {
-    using namespace extensa::models::qwen4_moe;
-
-    // Auto (< 0) and explicit (> 0) CPU shares share one threshold, equal to the default gpu_prefill_min (96),
-    // so forward_prefill_gpu enables hybrid overlap whenever the megabatch planner assumed it.
-    EXTENSA_ASSERT(kPrefillHybridMinBatch == 96u);
-    EXTENSA_ASSERT(prefill_hybrid_min_batch(-1.0f) == 96u);
-    EXTENSA_ASSERT(prefill_hybrid_min_batch(0.40f) == 96u);
-    static_assert(prefill_hybrid_min_batch(-1.0f) == kPrefillHybridMinBatch, "constexpr threshold");
-    EXTENSA_ASSERT(95u < prefill_hybrid_min_batch(-1.0f));
-
-    uint32_t cpu_min = 0xFFFFFFFFu, cpu_max = 0u;
-    for (uint32_t batch = 96u; batch <= 255u; ++batch) {
-        EXTENSA_ASSERT(batch >= prefill_hybrid_min_batch(-1.0f));
-        // Short-turn top-8 routing: ~batch*8 pairs over 256 experts; roughly half miss with low multiplicity.
-        const uint32_t n_miss = 64u + (batch - 96u) / 4u;
-        std::vector<uint32_t> cnts(n_miss);
-        uint32_t total = 0u;
-        for (uint32_t i = 0; i < n_miss; ++i) {
-            cnts[i] = 1u + (i * batch) / (n_miss * 24u);  // ascending, 1..~11
-            total += cnts[i];
-        }
-        const uint32_t resident_pairs = batch * 8u - total;
-        for (const bool fp4_tc : {false, true}) {
-            for (const bool pinned : {false, true}) {
-                const auto sp = plan_prefill_moe_split(cnts.data(), n_miss, batch, resident_pairs, -1.0f, fp4_tc, pinned);
-                EXTENSA_ASSERT(sp.cpu_experts + sp.gpu_experts == n_miss);
-                EXTENSA_ASSERT(sp.cpu_pairs + sp.gpu_pairs == total);
-                // Auto mode must actually overlap CPU work at short batches (the >= 1024 pinned FP4 TC opt-out
-                // must not apply), and must stay within the <= 50% low-multiplicity cap.
-                EXTENSA_ASSERT(sp.cpu_experts > 0u);
-                EXTENSA_ASSERT(sp.cpu_experts <= (n_miss + 1u) / 2u);
-                cpu_min = std::min(cpu_min, sp.cpu_experts);
-                cpu_max = std::max(cpu_max, sp.cpu_experts);
-            }
-        }
-        // Disabled share keeps everything on GPU.
-        const auto off = plan_prefill_moe_split(cnts.data(), n_miss, batch, resident_pairs, 0.0f, true, true);
-        EXTENSA_ASSERT(off.cpu_experts == 0u && off.gpu_experts == n_miss && off.gpu_pairs == total);
-    }
-    std::printf("[w3c-test] short-prefill hybrid threshold PASS: min_batch=%u cpu_experts[96..255]=%u..%u\n",
-                prefill_hybrid_min_batch(-1.0f), cpu_min, cpu_max);
-}
-
-inline void run_w2_prefill_tests_and_microbench() {
-    test_w2_prefix_logit_cache_bit_exact();
-    test_w2_multiturn_boundary_compaction();
-    test_w2_moe_and_dense_prefill_bench();
-    test_w2_s57_pacing_convergence();
-    std::printf("ALL WAVE 2 PREFILL & PREFIX-CACHE TESTS PASSED!\n");
 }
 
 }  // namespace extensa::tests

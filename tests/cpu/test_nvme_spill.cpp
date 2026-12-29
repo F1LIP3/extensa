@@ -1,10 +1,8 @@
-#pragma once
-
 // Phase 1 NVMe Cold-KV Spill CPU-only unit tests (HorizonKV A/B + cross-layer stage pool fix).
 // Directly exercises the production helpers in include/extensa/models/qwen4_moe/nvme_spill.hpp
 // and src/models/qwen4_moe/engine_init.cpp with zero GPU/CUDA dependency.
 
-#include "support/temp_dir.hpp"
+#include "../support/temp_dir.hpp"
 #include "extensa/core/assert.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/nvme_spill.hpp"
@@ -26,7 +24,7 @@ namespace extensa::tests {
 
 using namespace extensa::models::qwen4_moe;
 
-inline void test_nvme_spill_page_cache_alignment_and_lag_cpu() {
+void test_nvme_spill_page_cache_alignment_and_lag_cpu() {
     using KV = kernels::QsaKvView;
 
     // 1. Covering 4 KiB range helper: handles zero-length, aligned, 512 B-unaligned INT4/INT8 slices, and overflow.
@@ -125,7 +123,7 @@ inline void test_nvme_spill_page_cache_alignment_and_lag_cpu() {
     }
 }
 
-inline void test_nvme_stage_pool_sizing_and_multilayer_cpu() {
+void test_nvme_stage_pool_sizing_and_multilayer_cpu() {
     using S = Qwen4A3BShape;
     using KV = kernels::QsaKvView;
     const uint64_t kQ4Stride = KV::kQ4LayerStride;
@@ -238,7 +236,7 @@ inline void test_nvme_stage_pool_sizing_and_multilayer_cpu() {
     EXTENSA_ASSERT(new_m0 == 240u && new_m1 == 0u && new_m2 == 0u);
 }
 
-inline void test_nvme_spill_phase_b_error_rollback_cpu() {
+void test_nvme_spill_phase_b_error_rollback_cpu() {
     using S = Qwen4A3BShape;
     constexpr uint32_t kNumPages = 16u;
     constexpr uint32_t kLayers = S::kNumQsaLayers;
@@ -332,7 +330,7 @@ inline void test_nvme_spill_phase_b_error_rollback_cpu() {
 }
 
 #ifdef __linux__
-inline void test_nvme_spill_linux_iouring_and_fallback_cpu() {
+void test_nvme_spill_linux_iouring_and_fallback_cpu() {
     const TempDir temp("extensa-nvme-uring-test");
     const auto path = temp.path() / "spill.tmp";
     const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -524,7 +522,7 @@ inline void test_nvme_spill_linux_iouring_and_fallback_cpu() {
 }
 #endif
 
-inline void test_nvme_spill_cpu() {
+void test_nvme_spill_cpu() {
     test_nvme_spill_page_cache_alignment_and_lag_cpu();
     test_nvme_stage_pool_sizing_and_multilayer_cpu();
     test_nvme_spill_phase_b_error_rollback_cpu();

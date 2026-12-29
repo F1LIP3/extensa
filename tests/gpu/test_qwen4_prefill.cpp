@@ -1,6 +1,57 @@
-#include "support/scoped_env.hpp"
-#include "test_common.hpp"
+#include "../support/scoped_env.hpp"
+#include "extensa/core/win_compat.hpp"
+#include "../support/quant_helpers.hpp"
+#include "extensa/core/assert.hpp"
+#include "extensa/core/auto_config.hpp"
+#include "extensa/core/expert_store.hpp"
+#include "extensa/core/io_uring_store.hpp"
+#include "extensa/core/json.hpp"
+#include "extensa/core/memory.hpp"
+#include "extensa/core/radix_prefix_cache.hpp"
+#include "extensa/server/anthropic_protocol.hpp"
+#include "extensa/server/http_server.hpp"
+#include "extensa/server/json_grammar.hpp"
+#include "extensa/server/stop_filter.hpp"
+#include "extensa/server/tool_calling.hpp"
+#include "extensa/server/tool_choice.hpp"
+#include "extensa/core/safetensors.hpp"
+#include "extensa/ops/cpu_nvfp4.hpp"
+#include "extensa/ops/vk_igpu_nvfp4.hpp"
+#include "extensa/ops/fp8_pack.hpp"
+#include "extensa/ops/gemm.hpp"
+#include "extensa/ops/gemv.hpp"
+#include "extensa/ops/philox.hpp"
+#include "extensa/tokenizer/tiktoken_bpe.hpp"
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "extensa/models/qwen4_moe/config.hpp"
+#include "extensa/models/qwen4_moe/dflash2.hpp"
+#include "extensa/models/qwen4_moe/engine.hpp"
+#include "extensa/models/qwen4_moe/lora.hpp"
+#include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
+#include "extensa/models/qwen4_moe/vision.hpp"
+#include "extensa/models/qwen4_moe/vision_npu.hpp"
+#include "extensa/models/qwen4_moe/weights.hpp"
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <string>
 #include <thread>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
+
 #include <type_traits>
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -14,7 +65,7 @@
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
-void test_prefill_phase1_megabatch_hybrid_and_ple() {
+void test_prefill_megabatch_hybrid_and_ple() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     using S = Qwen4A3BShape;
@@ -318,7 +369,7 @@ void test_prefill_phase1_megabatch_hybrid_and_ple() {
                 sq_e16 += d * d;
             }
             const double rel_l2_16 = std::sqrt(sq_e16 / std::max(sum_sq_ref, 1e-12));
-            std::printf("[PASS] prefill_phase1_megabatch_hybrid_and_ple (B=96 f32_rel=%.4f bf16_f16_rel=%.4f max_abs=%.2e)\n",
+            std::printf("[PASS] prefill_megabatch_hybrid_and_ple (B=96 f32_rel=%.4f bf16_f16_rel=%.4f max_abs=%.2e)\n",
                         rel_l2, rel_l2_16, max_abs);
             EXTENSA_ASSERT_MSG(rel_l2_16 < 1.5e-2, "BF16/FP16 hybrid CPU+GPU prefill MoE diverged from 100%-GPU reference");
         }
@@ -329,7 +380,7 @@ void test_prefill_phase1_megabatch_hybrid_and_ple() {
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
-void test_prefill_phase2_fp4_tc_hc_and_qsa() {
+void test_prefill_fp4_tc_hc_and_qsa() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     using S = Qwen4A3BShape;
@@ -1002,13 +1053,13 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
                            "qsa_prefill_sparse_i4_tc_2q accuracy vs scalar degraded relative to 1-split FP8-TC");
     }
 
-    std::printf("[PASS] prefill_phase2_fp4_tc_hc_and_qsa (fp4_tc mixed=%.4f pure=%.4f exact_x=%.4f, hc_bf16=%.4e res_max=%.2e, "
+    std::printf("[PASS] prefill_fp4_tc_hc_and_qsa (fp4_tc mixed=%.4f pure=%.4f exact_x=%.4f, hc_bf16=%.4e res_max=%.2e, "
                 "qsa_dense2q_tc=%.4e/sc=%.4e qsa_sparse_tc=%.4e/sc=%.4e)\n",
                 fp4_mixed_rel, fp4_pure_rel, fp4_exactx_rel, hc_rel, res_max_abs,
                 qsa_dense_tc_rel, qsa_dense_sc_rel, qsa_sparse_tc_rel, qsa_sparse_sc_rel);
 }
 
-void test_prefill_phase7a_fp8_dense_gemm() {
+void test_fp8_dense_gemm() {
     using namespace extensa;
     std::string err;
 
@@ -1048,7 +1099,7 @@ void test_prefill_phase7a_fp8_dense_gemm() {
         constexpr uint32_t M = 512u, N = 256u, K = 2048u;
         std::vector<uint16_t> h_w_bf16(static_cast<size_t>(M) * K);
         std::vector<float> h_x(static_cast<size_t>(N) * K);
-        for (auto& v : h_w_bf16) v = f32_to_bf16(nd(rng) * 0.25f);
+        for (auto& v : h_w_bf16) v = extensa::tests::f32_to_bf16_trunc(nd(rng) * 0.25f);
         for (auto& v : h_x) v = nd(rng);
         // Row 0 = all zeros, Row 1 = tiny subnormal (tests subnormal/zero guards!)
         for (uint32_t k = 0; k < K; ++k) {
@@ -1106,7 +1157,7 @@ void test_prefill_phase7a_fp8_dense_gemm() {
         constexpr float kMul = 0.25f;
         std::vector<uint16_t> h_w_bf16(static_cast<size_t>(M) * K);
         std::vector<float> h_x(static_cast<size_t>(N) * K);
-        for (auto& v : h_w_bf16) v = f32_to_bf16(nd(rng) * 0.3f);
+        for (auto& v : h_w_bf16) v = extensa::tests::f32_to_bf16_trunc(nd(rng) * 0.3f);
         for (auto& v : h_x) v = nd(rng) * 2.0f;
 
         auto* d_w_bf16_in = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(M) * K * 2ull, 256));
@@ -1162,7 +1213,7 @@ void test_prefill_phase7a_fp8_dense_gemm() {
         constexpr uint32_t M = 512u, N = 256u, K = 2048u;
         std::vector<uint16_t> h_w_bf16(static_cast<size_t>(M) * K);
         std::vector<float> h_x(static_cast<size_t>(N) * K);
-        for (auto& v : h_w_bf16) v = f32_to_bf16(nd(rng) * 0.25f);
+        for (auto& v : h_w_bf16) v = extensa::tests::f32_to_bf16_trunc(nd(rng) * 0.25f);
         for (auto& v : h_x) v = nd(rng);
 
         auto* d_w_bf16_in = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(M) * K * 2ull, 256));
@@ -1207,7 +1258,7 @@ void test_prefill_phase7a_fp8_dense_gemm() {
         constexpr uint32_t M = 256u, N = 17u, K = 1024u;
         std::vector<uint16_t> h_w_bf16(static_cast<size_t>(M) * K);
         std::vector<float> h_x(static_cast<size_t>(N) * K);
-        for (auto& v : h_w_bf16) v = f32_to_bf16(nd(rng) * 0.25f);
+        for (auto& v : h_w_bf16) v = extensa::tests::f32_to_bf16_trunc(nd(rng) * 0.25f);
         for (auto& v : h_x) v = nd(rng);
 
         auto* d_w_bf16_in = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(M) * K * 2ull, 256));
@@ -1259,11 +1310,11 @@ void test_prefill_phase7a_fp8_dense_gemm() {
     blas.release();
     cuda_stream_destroy(stream);
 
-    std::printf("[PASS] prefill_phase7a_fp8_dense_gemm (q6_fp8=%.4e fp8_direct_bf16out=%.4e mxfp8_fp8=%.4e odd17=%.4e)\n",
+    std::printf("[PASS] fp8_dense_gemm (q6_fp8=%.4e fp8_direct_bf16out=%.4e mxfp8_fp8=%.4e odd17=%.4e)\n",
                 q6_rel, fp8_direct_rel, mxfp8_rel, odd_rel);
 }
 
-void test_prefill_phase7c_dense_floor_kernels() {
+void test_prefill_dense_floor_kernels() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
@@ -1322,8 +1373,8 @@ void test_prefill_phase7c_dense_floor_kernels() {
         for (auto& v : h_bo) v = nd(rng) * 0.5f;
         for (auto& v : h_prev_inj) v = nd(rng);
         for (auto& v : h_gamma) v = 1.0f + 0.1f * nd(rng);
-        for (auto& v : h_inj_w) v = f32_to_bf16(nd(rng) * 0.05f);
-        for (auto& v : h_gate) v = f32_to_bf16(nd(rng));
+        for (auto& v : h_inj_w) v = extensa::tests::f32_to_bf16_trunc(nd(rng) * 0.05f);
+        for (auto& v : h_gate) v = extensa::tests::f32_to_bf16_trunc(nd(rng));
         // Token 0 all-zero R & block_out to test zero-row FP8 guard!
         std::fill(h_R_init.begin(), h_R_init.begin() + HD, 0.0f);
         std::fill(h_bo.begin(), h_bo.begin() + H, 0.0f);
@@ -2472,7 +2523,7 @@ void test_prefill_phase7c_dense_floor_kernels() {
     blas.release();
     cuda_stream_destroy(stream);
 
-    std::printf("[PASS] prefill_phase7c_dense_floor_kernels (hc_fp8=%.3e hc_inj=%.3e hc_mix=%.3e gdn_fp8=%.3e "
+    std::printf("[PASS] prefill_dense_floor_kernels (hc_fp8=%.3e hc_inj=%.3e hc_mix=%.3e gdn_fp8=%.3e "
                 "qsa_2q=dense:%.2e/same:%.2e/cross:%.2e/sparse:%.2e "
                 "p8a=idx:%.2e/d4q:%.2e/chk:%.2e/sp2k:%.2e)\n",
                 hc_fp8_rel, hc_inj_rel, hc_mix_rel, gdn_fp8_rel,

@@ -1,15 +1,68 @@
-#include "test_common.hpp"
-#include "support/scoped_env.hpp"
-#include "support/temp_dir.hpp"
+#include "extensa/core/win_compat.hpp"
+#include "../support/nvfp4_slot_fixture.hpp"
+#include "../support/quant_helpers.hpp"
+#include "extensa/core/assert.hpp"
+#include "extensa/core/auto_config.hpp"
+#include "extensa/core/expert_store.hpp"
+#include "extensa/core/io_uring_store.hpp"
+#include "extensa/core/json.hpp"
+#include "extensa/core/memory.hpp"
+#include "extensa/core/radix_prefix_cache.hpp"
+#include "extensa/server/anthropic_protocol.hpp"
+#include "extensa/server/http_server.hpp"
+#include "extensa/server/json_grammar.hpp"
+#include "extensa/server/stop_filter.hpp"
+#include "extensa/server/tool_calling.hpp"
+#include "extensa/server/tool_choice.hpp"
+#include "extensa/core/safetensors.hpp"
+#include "extensa/ops/cpu_nvfp4.hpp"
+#include "extensa/ops/vk_igpu_nvfp4.hpp"
+#include "extensa/ops/fp8_pack.hpp"
+#include "extensa/ops/gemm.hpp"
+#include "extensa/ops/gemv.hpp"
+#include "extensa/ops/philox.hpp"
+#include "extensa/tokenizer/tiktoken_bpe.hpp"
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "extensa/models/qwen4_moe/config.hpp"
+#include "extensa/models/qwen4_moe/dflash2.hpp"
+#include "extensa/models/qwen4_moe/engine.hpp"
+#include "extensa/models/qwen4_moe/lora.hpp"
+#include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
+#include "extensa/models/qwen4_moe/vision.hpp"
+#include "extensa/models/qwen4_moe/vision_npu.hpp"
+#include "extensa/models/qwen4_moe/weights.hpp"
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
+
+#include "../support/scoped_env.hpp"
+#include "../support/temp_dir.hpp"
 #include "extensa/models/qwen4_moe/ops_gdn.hpp"
 #include "extensa/ops/detail/fp16_scalar.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
-#include "test_prefill_moe.hpp"
-#include "test_w2_prefill.hpp"
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/spec_tree.hpp"
 #include <limits>
 #endif
+
+namespace extensa::test_prefill_moe { void run_all_prefill_moe_tests(); }
 
 namespace extensa::ops {
 void set_moe_stream8_override(int mode);
@@ -23,12 +76,12 @@ bool moe_router_top8_fast(const float* logits_dev,
 }  // namespace extensa::ops
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
-static void test_phase14a_dense_nvfp4_kernels();
+static void test_dense_nvfp4_kernels();
 
 static void test_all_vram_prefill_routing() {
     using namespace extensa;
     using namespace extensa::ops;
-    using namespace extensa::tests::w2_detail;
+    using namespace extensa::tests::fixture;
     constexpr uint32_t E = 256, B = 129, K = 8, P = B * K, H = 128, I = 128;
     std::string err;
     void* stream = nullptr;
@@ -118,7 +171,7 @@ static void test_all_vram_prefill_routing() {
     }
 
     if (prefill_fp4_tc_enabled()) {
-        const auto layout = W2ExpertLayout::make(H, I);
+        const auto layout = PrefillExpertLayout::make(H, I);
         std::mt19937 rng(991);
         std::vector<uint8_t> blob(6 * layout.slot_bytes);
         auto* slots_blob = alloc(blob.size());
@@ -157,7 +210,7 @@ static void test_all_vram_prefill_routing() {
     cuda_stream_destroy(stream);
 }
 
-static void test_w2_long_prefill_dense_bench() {
+static void test_long_prefill_dense_bench() {
     using namespace extensa;
     using namespace extensa::ops;
     using extensa::tests::bf16_to_f32;
@@ -266,7 +319,7 @@ static void test_w2_long_prefill_dense_bench() {
     cuda_stream_destroy(stream);
 }
 
-void test_top3_branching_tree_verify() {
+void test_branching_tree_verify() {
     using namespace extensa;
     namespace K = models::qwen4_moe::kernels;
     std::string err;
@@ -513,18 +566,18 @@ void test_top3_branching_tree_verify() {
         EXTENSA_ASSERT(max_qsa < 1e-5f);
     }
 
-    std::printf("[PASS] top3_branching_tree_verify (PLE=0.00e+00, GDN_4CTA<1e-5, QSA_split2+compact=exact)\n");
-    test_phase14a_dense_nvfp4_kernels();
+    std::printf("[PASS] branching_tree_verify (PLE=0.00e+00, GDN_4CTA<1e-5, QSA_split2+compact=exact)\n");
+    test_dense_nvfp4_kernels();
     test_all_vram_prefill_routing();
-    test_w2_long_prefill_dense_bench();
+    test_long_prefill_dense_bench();
 }
 
-static void test_phase14a_dense_nvfp4_kernels() {
+static void test_dense_nvfp4_kernels() {
     using namespace extensa;
     std::string err;
     DeviceInfo dev{};
     if (!query_device_info(0, dev, err)) {
-        std::printf("[SKIP] phase14a_dense_nvfp4_kernels (no CUDA device)\n");
+        std::printf("[SKIP] dense_nvfp4_kernels (no CUDA device)\n");
         return;
     }
 
@@ -540,7 +593,7 @@ static void test_phase14a_dense_nvfp4_kernels() {
     };
     auto to_bf16_vec = [](const std::vector<float>& src) {
         std::vector<uint16_t> dst(src.size());
-        for (size_t i = 0; i < src.size(); ++i) dst[i] = f32_to_bf16(src[i]);
+        for (size_t i = 0; i < src.size(); ++i) dst[i] = extensa::tests::f32_to_bf16_trunc(src[i]);
         return dst;
     };
     auto rel_l2 = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
@@ -984,7 +1037,7 @@ static void test_phase14a_dense_nvfp4_kernels() {
     }
 }
 
-void test_v08_b3_b7_vram_cache_parity() {
+void test_vram_expert_cache_parity() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     std::string err;
@@ -1398,7 +1451,7 @@ void test_v08_b3_b7_vram_cache_parity() {
         constexpr uint32_t kRR = 256u, kRC = 2048u, kB = 8u;
         std::vector<uint16_t> h_rw(kRR * kRC);
         std::vector<float> h_rx(kB * kRC);
-        for (auto& v : h_rw) v = f32_to_bf16(nd(rng) * 0.25f);
+        for (auto& v : h_rw) v = extensa::tests::f32_to_bf16_trunc(nd(rng) * 0.25f);
         for (auto& v : h_rx) v = nd(rng);
         auto* d_rw_bf16 = static_cast<uint16_t*>(arena.alloc(h_rw.size() * 2ull, 256));
         auto* d_rx = static_cast<float*>(arena.alloc(h_rx.size() * 4ull, 256));
@@ -1430,7 +1483,7 @@ void test_v08_b3_b7_vram_cache_parity() {
         constexpr uint32_t kHR = 8192u, kHC = 256u;
         std::vector<uint16_t> h_hw(kHR * kHC);
         std::vector<float> h_hx(kHC);
-        for (auto& v : h_hw) v = f32_to_bf16(nd(rng) * 0.25f);
+        for (auto& v : h_hw) v = extensa::tests::f32_to_bf16_trunc(nd(rng) * 0.25f);
         for (auto& v : h_hx) v = nd(rng);
         auto* d_hw_bf16 = static_cast<uint16_t*>(arena.alloc(h_hw.size() * 2ull, 256));
         auto* d_hx = static_cast<float*>(arena.alloc(h_hx.size() * 4ull, 256));
@@ -1749,7 +1802,7 @@ static void test_large_decode_grids(void* stream) {
     std::printf("[PASS] large Blackwell GDN grid bit parity and INT4/INT8 split-KV parity\n");
 }
 
-void test_blackwell_graph_d3_d5_parity() {
+void test_blackwell_graph_parity() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     std::string err;
@@ -1766,7 +1819,7 @@ void test_blackwell_graph_d3_d5_parity() {
     };
     auto to_bf16_vec = [](const std::vector<float>& f) {
         std::vector<uint16_t> out(f.size());
-        for (size_t i = 0; i < f.size(); ++i) out[i] = f32_to_bf16(f[i]);
+        for (size_t i = 0; i < f.size(); ++i) out[i] = extensa::tests::f32_to_bf16_trunc(f[i]);
         return out;
     };
 

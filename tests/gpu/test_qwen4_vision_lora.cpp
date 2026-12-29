@@ -1,7 +1,58 @@
-#include "test_common.hpp"
-#include "support/scoped_env.hpp"
-#include "support/temp_dir.hpp"
+#include "extensa/core/win_compat.hpp"
+#include "../support/quant_helpers.hpp"
+#include "extensa/core/assert.hpp"
+#include "extensa/core/auto_config.hpp"
+#include "extensa/core/expert_store.hpp"
+#include "extensa/core/io_uring_store.hpp"
+#include "extensa/core/json.hpp"
+#include "extensa/core/memory.hpp"
+#include "extensa/core/radix_prefix_cache.hpp"
+#include "extensa/server/anthropic_protocol.hpp"
+#include "extensa/server/http_server.hpp"
+#include "extensa/server/json_grammar.hpp"
+#include "extensa/server/stop_filter.hpp"
+#include "extensa/server/tool_calling.hpp"
+#include "extensa/server/tool_choice.hpp"
+#include "extensa/core/safetensors.hpp"
+#include "extensa/ops/cpu_nvfp4.hpp"
+#include "extensa/ops/vk_igpu_nvfp4.hpp"
+#include "extensa/ops/fp8_pack.hpp"
+#include "extensa/ops/gemm.hpp"
+#include "extensa/ops/gemv.hpp"
+#include "extensa/ops/philox.hpp"
+#include "extensa/tokenizer/tiktoken_bpe.hpp"
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "extensa/models/qwen4_moe/config.hpp"
+#include "extensa/models/qwen4_moe/dflash2.hpp"
+#include "extensa/models/qwen4_moe/engine.hpp"
+#include "extensa/models/qwen4_moe/lora.hpp"
+#include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
+#include "extensa/models/qwen4_moe/vision.hpp"
+#include "extensa/models/qwen4_moe/vision_npu.hpp"
+#include "extensa/models/qwen4_moe/weights.hpp"
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <string>
 #include <thread>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
+
+#include "../support/scoped_env.hpp"
+#include "../support/temp_dir.hpp"
 #include <type_traits>
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -11,7 +62,6 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/ops/detail/fp16_scalar.hpp"
-#include "test_w2_sc6.hpp"
 #include <limits>
 void test_qwen4_vision_and_multimodal() {
     using namespace extensa;
@@ -1912,8 +1962,8 @@ void test_gdn_wy_prefill_parity_and_bench() {
     auto* d_sc_got_io = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kMaxT) * 4u, 256));
     {
         std::vector<uint16_t> h_qkv_b16(h_qkv_in.size()), h_z_b16(h_z.size());
-        for (size_t i = 0; i < h_qkv_in.size(); ++i) h_qkv_b16[i] = f32_to_bf16(h_qkv_in[i]);
-        for (size_t i = 0; i < h_z.size(); ++i) h_z_b16[i] = f32_to_bf16(h_z[i]);
+        for (size_t i = 0; i < h_qkv_in.size(); ++i) h_qkv_b16[i] = extensa::tests::f32_to_bf16_trunc(h_qkv_in[i]);
+        for (size_t i = 0; i < h_z.size(); ++i) h_z_b16[i] = extensa::tests::f32_to_bf16_trunc(h_z[i]);
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qkv_bf16_io, h_qkv_b16.data(), h_qkv_b16.size() * 2u, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_z_bf16_io, h_z_b16.data(), h_z_b16.size() * 2u, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_ref, h_hist_init.data(), h_hist_init.size() * 4u, err), err.c_str());
@@ -2276,7 +2326,7 @@ static void check_qsa_prefill_window(uint32_t base, uint32_t batch, bool q4, boo
         q[i] = (bits & 0x80u ? -1.0f : 1.0f) * (8 + mantissa) / 16.0f;
         const uint32_t gate = (2 * (i / D) + 1) * D + i % D;
         gates[gate] = (int((bits >> 8) & 31u) - 16) / 16.0f;
-        bf16[gate] = f32_to_bf16(gates[gate]);
+        bf16[gate] = extensa::tests::f32_to_bf16_trunc(gates[gate]);
     }
 
     constexpr uint32_t score_stride = 768;

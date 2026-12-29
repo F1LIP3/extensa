@@ -3,10 +3,13 @@
 #include "extensa/core/win_net.hpp"
 #include "extensa/core/assert.hpp"
 
+#include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace extensa::tests {
 
@@ -14,16 +17,30 @@ class LoopbackHttpClient {
 public:
     explicit LoopbackHttpClient(uint16_t port, uint32_t timeout_ms = 10000) {
         EXTENSA_ASSERT(compat::ensure_sockets_initialized());
-        fd_ = static_cast<compat::socket_t>(::socket(AF_INET, SOCK_STREAM, 0));
-        EXTENSA_ASSERT(fd_ != compat::kInvalidSocket);
-        compat::set_socket_timeout_ms(fd_, SO_RCVTIMEO, timeout_ms);
-        compat::set_socket_timeout_ms(fd_, SO_SNDTIMEO, timeout_ms);
-
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(port);
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        EXTENSA_ASSERT(::connect(fd_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+
+        // A loaded loopback listener can briefly refuse or interrupt connect(). The socket's state after a
+        // failed connect() is unspecified, so every attempt uses a fresh socket.
+        constexpr int kMaxAttempts = 20;
+        for (int attempt = 1;; ++attempt) {
+            fd_ = static_cast<compat::socket_t>(::socket(AF_INET, SOCK_STREAM, 0));
+            EXTENSA_ASSERT(fd_ != compat::kInvalidSocket);
+            compat::set_socket_timeout_ms(fd_, SO_RCVTIMEO, timeout_ms);
+            compat::set_socket_timeout_ms(fd_, SO_SNDTIMEO, timeout_ms);
+            if (::connect(fd_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) return;
+
+            const int err = compat::socket_last_error();
+            compat::close_socket(fd_);
+            fd_ = compat::kInvalidSocket;
+            EXTENSA_ASSERT_MSG(attempt < kMaxAttempts && connect_error_is_transient(err),
+                               "loopback connect() failed");
+            if (!compat::socket_err_is_eintr(err)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
     }
 
     ~LoopbackHttpClient() { compat::close_socket(fd_); }
@@ -62,6 +79,15 @@ public:
     }
 
 private:
+    static bool connect_error_is_transient(int err) {
+        if (compat::socket_err_is_eintr(err) || compat::socket_err_is_wouldblock(err)) return true;
+#ifdef _WIN32
+        return err == WSAECONNREFUSED;
+#else
+        return err == ECONNREFUSED;
+#endif
+    }
+
     compat::socket_t fd_ = compat::kInvalidSocket;
 };
 

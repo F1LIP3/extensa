@@ -1,6 +1,5 @@
-#pragma once
-#include "support/quant_helpers.hpp"
-#include "support/scoped_env.hpp"
+#include "../support/quant_helpers.hpp"
+#include "../support/scoped_env.hpp"
 #include <memory>
 
 #include "extensa/core/assert.hpp"
@@ -10,7 +9,6 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/shape.hpp"
 #include "extensa/ops/cpu_nvfp4.hpp"
-#include "test_fp16_scalar.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -147,36 +145,12 @@ inline float fp16_to_f32_ref(uint16_t h) {
     return out;
 }
 
-inline void run_w1_cpu_tests_and_microbench() {
-    EXTENSA_ASSERT(test_fp16_scalar_rounding());
+namespace {
+
+void run_qwen4_cpu_nvfp4(bool microbench) {
     using namespace extensa;
     using namespace extensa::ops;
     using namespace extensa::models::qwen4_moe;
-
-    std::printf("\n=== Wave 1 (`w1-cpu-silicon`) Verification & Microbenchmarks ===\n");
-
-    // 1. PCIe sysfs link gen/width detection + toggle
-    {
-        DeviceInfo dev{};
-        std::string err;
-        EXTENSA_ASSERT_MSG(query_device_info(0, dev, err), err.c_str());
-        const uint32_t burst = calibrate_pcie_base_burst(dev.pcie_gen, dev.pcie_width);
-        std::printf("[CHECK] PCIe detected: GPU='%s' Gen%d x%d -> calibrate_pcie_base_burst=%u\n",
-                    dev.name.c_str(), dev.pcie_gen, dev.pcie_width, burst);
-#ifndef _WIN32
-        EXTENSA_ASSERT_MSG(dev.pcie_gen >= 1 && dev.pcie_width >= 1,
-                           "Expected non-zero PCIe gen/width from Linux sysfs");
-#endif
-        {
-            ScopedEnv g("EXTENSA_PCIE_SYSFS", "0");
-            DeviceInfo dev_off{};
-            EXTENSA_ASSERT_MSG(query_device_info(0, dev_off, err), err.c_str());
-            EXTENSA_ASSERT(dev_off.pcie_gen == 0 && dev_off.pcie_width == 0);
-            EXTENSA_ASSERT(calibrate_pcie_base_burst(dev_off.pcie_gen, dev_off.pcie_width) == 18u);
-        }
-        std::printf("[PASS] w1_pcie_sysfs_detection (Gen%d x%d -> %u/r, toggle off -> 18/r)\n",
-                    dev.pcie_gen, dev.pcie_width, burst);
-    }
 
     // 2. Hybrid topology, 6P+4E default, LP-E exclusion, spin mode hybrid + EXTENSA_PCORE_SPIN_US
     {
@@ -544,8 +518,9 @@ inline void run_w1_cpu_tests_and_microbench() {
                         static_cast<double>(p_no_reclaim.workspace_vram_bytes - p_v2.workspace_vram_bytes) / (1024.0 * 1024.0));
         }
 
-        // 6. Microbenchmarks (cold DDR5 streaming across 64 distinct Qwen4-sized experts = ~113 MB > 24 MB L3!)
-        {
+        // 6. Microbenchmarks (cold DDR5 streaming across 64 distinct Qwen4-sized experts = ~113 MB > 24 MB L3!).
+        // They only time kernels, so the --cpu-only run skips them.
+        if (microbench) {
             constexpr uint32_t kPoolExp = 64u;
             std::vector<uint8_t> big_arena(static_cast<size_t>(kPoolExp) * L.slot_bytes, 0u);
             for (uint32_t e = 0; e < kPoolExp; ++e) {
@@ -640,14 +615,18 @@ inline void run_w1_cpu_tests_and_microbench() {
             };
             const double ms_pf_v2 = bench_prefill(30);
 
-            std::printf("\n--- Wave 1 CPU Microbenchmark Summary (cold DDR5 streaming, H=2048, I=512) ---\n");
+            std::printf("\n--- CPU NVFP4 Microbenchmark Summary (cold DDR5 streaming, H=2048, I=512) ---\n");
             std::printf("  [6 exp x cnt=3] 10T=%.3f ms | 14T=%.3f ms\n", ms_cnt3_full, ms_cnt3_14t);
             std::printf("  [10T] K=7 %.3f ms | single expert %.3f ms | prefill S57 %.3f ms\n",
                         ms_k7_1pass, ms_nu1_new, ms_pf_v2);
         }
     }
 
-    std::printf("=== ALL Wave 1 (`w1-cpu-silicon`) CHECKS PASSED! ===\n");
 }
+
+}  // namespace
+
+void test_qwen4_cpu_nvfp4() { run_qwen4_cpu_nvfp4(false); }
+void test_qwen4_cpu_nvfp4_microbench() { run_qwen4_cpu_nvfp4(true); }
 
 }  // namespace extensa::tests

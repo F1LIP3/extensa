@@ -1,7 +1,59 @@
-#include "test_common.hpp"
+#include "extensa/core/win_compat.hpp"
+#include "../support/quant_helpers.hpp"
+#include "extensa/core/assert.hpp"
+#include "extensa/core/auto_config.hpp"
+#include "extensa/core/expert_store.hpp"
+#include "extensa/core/io_uring_store.hpp"
+#include "extensa/core/json.hpp"
+#include "extensa/core/memory.hpp"
+#include "extensa/core/radix_prefix_cache.hpp"
+#include "extensa/server/anthropic_protocol.hpp"
+#include "extensa/server/http_server.hpp"
+#include "extensa/server/json_grammar.hpp"
+#include "extensa/server/stop_filter.hpp"
+#include "extensa/server/tool_calling.hpp"
+#include "extensa/server/tool_choice.hpp"
+#include "extensa/core/safetensors.hpp"
+#include "extensa/ops/cpu_nvfp4.hpp"
+#include "extensa/ops/vk_igpu_nvfp4.hpp"
+#include "extensa/ops/fp8_pack.hpp"
+#include "extensa/ops/gemm.hpp"
+#include "extensa/ops/gemv.hpp"
+#include "extensa/ops/philox.hpp"
+#include "extensa/tokenizer/tiktoken_bpe.hpp"
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "extensa/models/qwen4_moe/config.hpp"
+#include "extensa/models/qwen4_moe/dflash2.hpp"
+#include "extensa/models/qwen4_moe/engine.hpp"
+#include "extensa/models/qwen4_moe/lora.hpp"
+#include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
+#include "extensa/models/qwen4_moe/vision.hpp"
+#include "extensa/models/qwen4_moe/vision_npu.hpp"
+#include "extensa/models/qwen4_moe/weights.hpp"
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
+
 #include "extensa/core/detail/cache_paths.hpp"
-#include "support/scoped_env.hpp"
-#include "support/temp_dir.hpp"
+#include "../support/scoped_env.hpp"
+#include "../support/temp_dir.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -24,190 +76,6 @@ void test_json() {
     EXTENSA_ASSERT(r.value.get("c")->as_array()[3].as_string() == "hi\nA");
     EXTENSA_ASSERT(r.value.get("d")->get("k")->as_string() == "v");
     std::printf("[PASS] json\n");
-}
-
-
-void test_fp8_quant_gpu() {
-    using namespace extensa;
-    constexpr uint32_t R = 64, C = 256;
-    std::vector<uint16_t> h_bf16(R * C);
-    for (uint32_t r = 0; r < R; ++r) {
-        for (uint32_t c = 0; c < C; ++c) {
-            const float val = std::sin(static_cast<float>(r * 13 + c * 7) * 0.1f) * (1.0f + 0.05f * r);
-            uint32_t bits = 0;
-            std::memcpy(&bits, &val, sizeof(bits));
-            h_bf16[r * C + c] = static_cast<uint16_t>(bits >> 16);
-        }
-    }
-
-    VramArena vram;
-    std::string err;
-    EXTENSA_ASSERT_MSG(vram.init(1ull << 20, err), err.c_str());
-    void* d_src = vram.alloc(R * C * 2, 256);
-    auto* d_dst = static_cast<uint8_t*>(vram.alloc(R * C, 256));
-    auto* d_sc = static_cast<float*>(vram.alloc(R * sizeof(float), 256));
-
-    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_src, h_bf16.data(), R * C * 2, err), err.c_str());
-    EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_fp8_rowwise(d_src, d_dst, d_sc, R, C, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
-
-    std::vector<float> h_sc(R);
-    EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_sc.data(), d_sc, R * sizeof(float), err), err.c_str());
-    for (uint32_t r = 0; r < R; ++r) {
-        EXTENSA_ASSERT(h_sc[r] > 0.0f && std::isfinite(h_sc[r]));
-    }
-    std::printf("[PASS] fp8_quant_gpu\n");
-}
-
-
-void test_expert_store_file_backed_arena() {
-#ifdef _WIN32
-    using namespace extensa;
-    ExpertStoreMode mode = ExpertStoreMode::Ram;
-    EXTENSA_ASSERT(parse_expert_store_mode("mmap", mode) && mode == ExpertStoreMode::Mmap);
-    EXTENSA_ASSERT(parse_expert_store_mode("ram", mode) && mode == ExpertStoreMode::Ram);
-    EXTENSA_ASSERT(!parse_expert_store_mode("auto", mode));
-    ExpertStoreOptions opts;
-    std::string err;
-    EXTENSA_ASSERT(resolve_expert_store_options("ram", "", opts, err) && opts.mode == ExpertStoreMode::Ram);
-    EXTENSA_ASSERT(!resolve_expert_store_options("mmap", "", opts, err) && !err.empty());
-    PinnedArena empty_pa;
-    empty_pa.advise_willneed(0, 4096);
-    empty_pa.advise_willneed(UINT64_MAX, UINT64_MAX);
-    std::printf("[PASS] expert_store_file_backed_arena (Windows option guard verified; mmap is Linux-only)\n");
-#else
-    using namespace extensa;
-    namespace fs = std::filesystem;
-    std::string err;
-
-    const TempDir temp("extensa-expert-store-test");
-    const auto& dir = temp.path();
-
-    // Two "shards" of pseudo-random bytes; each slot gathers unaligned ranges from both and keeps a zero tail.
-    const uint64_t shard_bytes[2] = {3ull << 20, 2ull << 20};
-    std::vector<std::vector<uint8_t>> shard_data(2);
-    ExpertStoreSpec spec;
-    uint64_t rng = 0x243F6A8885A308D3ull;
-    auto next = [&rng]() {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        return rng;
-    };
-    for (int s = 0; s < 2; ++s) {
-        shard_data[s].resize(shard_bytes[s]);
-        for (auto& b : shard_data[s]) b = static_cast<uint8_t>(next());
-        const fs::path p = dir / ("model-0000" + std::to_string(s + 1) + "-of-00002.safetensors");
-        FILE* f = std::fopen(p.string().c_str(), "wb");
-        EXTENSA_ASSERT(f != nullptr);
-        EXTENSA_ASSERT(std::fwrite(shard_data[s].data(), 1, shard_data[s].size(), f) == shard_data[s].size());
-        std::fclose(f);
-        spec.shard_paths.push_back(p.string());
-    }
-    spec.slot_bytes = 3u * 4096u;
-    spec.num_slots = 40;  // > one 32-slot build group, last group partial
-    spec.layout_version = 1;
-    std::vector<uint8_t> ref(spec.payload_bytes(), 0);
-    for (uint64_t slot = 0; slot < spec.num_slots; ++slot) {
-        const uint64_t base = slot * spec.slot_bytes;
-        const ExpertStoreCopyOp slot_ops[3] = {
-            {0u, 4096u, ((next() % (shard_bytes[0] - 8192u)) & ~63ull) | 8u, base},
-            {1u, 5000u, (next() % (shard_bytes[1] - 8192u)) | 16u, base + 4096u},
-            {static_cast<uint32_t>(slot & 1u), 4u, next() % 4096u, base + 9096u},
-        };
-        for (const auto& op : slot_ops) {
-            spec.ops.push_back(op);
-            std::memcpy(ref.data() + op.dst_off, shard_data[op.shard].data() + op.src_off, op.nbytes);
-        }
-    }
-
-    uint64_t fp = 0;
-    EXTENSA_ASSERT_MSG(expert_store_fingerprint(spec, fp, err), err.c_str());
-    const std::string store = (dir / ".extensa-expert-store.bin").string();
-    EXTENSA_ASSERT(expert_store_default_path(dir.string(), fp) == store);
-    std::string why;
-    EXTENSA_ASSERT(!expert_store_is_valid(store, spec, fp, why));
-
-    // A partial file left by a dead build process is cleaned up; a valid store appears only after rename().
-    const std::string stale = store + ".tmp.999999999";
-    { FILE* f = std::fopen(stale.c_str(), "wb"); EXTENSA_ASSERT(f != nullptr); std::fclose(f); }
-    EXTENSA_ASSERT_MSG(expert_store_build(store, spec, fp, 3, err), err.c_str());
-    EXTENSA_ASSERT(!fs::exists(stale));
-    for (const auto& ent : fs::directory_iterator(dir)) {
-        EXTENSA_ASSERT(ent.path().filename().string().find(".tmp.") == std::string::npos);
-    }
-    EXTENSA_ASSERT(fs::file_size(store) == kExpertStoreHeaderBytes + spec.payload_bytes());
-    EXTENSA_ASSERT_MSG(expert_store_is_valid(store, spec, fp, why), why.c_str());
-
-    // Mapped view is byte-identical to the in-RAM packing (copy ops + zero tail) and usable as an H2D source.
-    {
-        // Uninitialized & RAM-backed arenas: advise_willneed must be a safe no-op for any offset/length.
-        PinnedArena empty_pa;
-        empty_pa.advise_willneed(0, 4096);
-        empty_pa.advise_willneed(UINT64_MAX, UINT64_MAX);
-        PinnedArena ram_pa;
-        EXTENSA_ASSERT_MSG(ram_pa.init(spec.slot_bytes, /*gpu_mapped=*/false, err), err.c_str());
-        EXTENSA_ASSERT(!ram_pa.is_file_backed());
-        ram_pa.advise_willneed(0, spec.slot_bytes);
-        ram_pa.advise_willneed(spec.slot_bytes, UINT64_MAX);
-        ram_pa.release();
-
-        PinnedArena pa;
-        EXTENSA_ASSERT_MSG(pa.init_file_backed(store, kExpertStoreHeaderBytes, spec.payload_bytes(), MapAdvice::Random, err),
-                           err.c_str());
-        EXTENSA_ASSERT(pa.is_file_backed() && !pa.is_pinned() && pa.dev_base() == nullptr);
-        // Bounds, alignment, and clamping safety for advise_willneed (including decode-style scattered slot prefetches).
-        pa.advise_willneed(0, 0);
-        pa.advise_willneed(spec.payload_bytes(), 4096);
-        pa.advise_willneed(UINT64_MAX, 4096);
-        pa.advise_willneed(137, spec.slot_bytes);
-        pa.advise_willneed(spec.payload_bytes() - 1024, UINT64_MAX);
-        pa.advise_willneed((spec.num_slots - 1) * spec.slot_bytes, spec.slot_bytes * 2);
-        for (uint64_t s = 0; s < spec.num_slots; s += 3) {
-            pa.advise_willneed(s * spec.slot_bytes, spec.slot_bytes);
-        }
-        EXTENSA_ASSERT(std::memcmp(pa.host_base(), ref.data(), ref.size()) == 0);
-        VramArena va;
-        EXTENSA_ASSERT_MSG(va.init(spec.slot_bytes, err), err.c_str());
-        const uint8_t* last = pa.host_base() + (spec.num_slots - 1) * spec.slot_bytes;
-        EXTENSA_ASSERT_MSG(cuda_copy_h2d(va.base(), last, spec.slot_bytes, err), err.c_str());
-        std::vector<uint8_t> back(spec.slot_bytes);
-        EXTENSA_ASSERT_MSG(cuda_copy_d2h(back.data(), va.base(), spec.slot_bytes, err), err.c_str());
-        EXTENSA_ASSERT(std::memcmp(back.data(), ref.data() + (spec.num_slots - 1) * spec.slot_bytes, back.size()) == 0);
-        pa.release();
-        EXTENSA_ASSERT(!pa.is_file_backed() && pa.host_base() == nullptr);
-        pa.advise_willneed(0, spec.slot_bytes);
-    }
-
-    // Changed model files (mtime) invalidate the store; corrupted content fails the spot-check.
-    {
-        uint64_t fp2 = 0;
-        fs::last_write_time(spec.shard_paths[0], fs::last_write_time(spec.shard_paths[0]) + std::chrono::hours(1));
-        EXTENSA_ASSERT_MSG(expert_store_fingerprint(spec, fp2, err), err.c_str());
-        EXTENSA_ASSERT(fp2 != fp && !expert_store_is_valid(store, spec, fp2, why));
-        FILE* f = std::fopen(store.c_str(), "r+b");
-        EXTENSA_ASSERT(f != nullptr);
-        std::fseek(f, static_cast<long>(kExpertStoreHeaderBytes + spec.ops[0].dst_off), SEEK_SET);
-        const uint8_t flipped = static_cast<uint8_t>(~ref[spec.ops[0].dst_off]);
-        std::fwrite(&flipped, 1, 1, f);
-        std::fclose(f);
-        EXTENSA_ASSERT(!expert_store_is_valid(store, spec, fp, why));
-        ExpertStoreSpec empty_spec;
-        EXTENSA_ASSERT(!expert_store_is_valid(store, empty_spec, fp, why));
-    }
-
-    ExpertStoreMode mode = ExpertStoreMode::Ram;
-    EXTENSA_ASSERT(parse_expert_store_mode("mmap", mode) && mode == ExpertStoreMode::Mmap);
-    EXTENSA_ASSERT(parse_expert_store_mode("ram", mode) && mode == ExpertStoreMode::Ram);
-    EXTENSA_ASSERT(!parse_expert_store_mode("auto", mode));
-    ExpertStoreOptions opts;
-    EXTENSA_ASSERT(resolve_expert_store_options("mmap", "/tmp/x.bin", opts, err));
-    EXTENSA_ASSERT(opts.mode == ExpertStoreMode::Mmap && opts.path == "/tmp/x.bin");
-    EXTENSA_ASSERT(!resolve_expert_store_options("bogus", "", opts, err));
-
-    std::printf("[PASS] expert_store_file_backed_arena (%llu slots, build/validate/map/H2D parity)\n",
-                static_cast<unsigned long long>(spec.num_slots));
-#endif
 }
 
 
@@ -301,63 +169,7 @@ void test_stop_sequence_filter_and_host_mem() {
 }
 
 
-void test_stage1_fixes() {
-    using namespace extensa;
-    std::string err;
-
-    // 1. F1 tiny-row overflow guard: BF16 1e-38 row + zeros must never produce NaN/Inf in FP8, NVFP4 4/6, or Q6_32!
-    constexpr uint32_t R = 4u, C = 1024u;
-    std::vector<uint16_t> h_bf16(R * C, 0u);
-    const uint16_t tiny_bf16 = f32_to_bf16(1.5e-38f);
-    const uint16_t norm_bf16 = f32_to_bf16(0.5f);
-    h_bf16[0 * C + 0] = tiny_bf16;      // tiny positive normal + 1023 zeros
-    h_bf16[1 * C + 17] = 0x0001u;       // smallest positive BF16 subnormal (~9.18e-41) + zeros
-    // row 2: all zeros
-    h_bf16[3 * C + 3] = norm_bf16;      // normal row
-
-    VramArena arena;
-    EXTENSA_ASSERT_MSG(arena.init(16ull << 20, err), err.c_str());
-    auto* d_bf16 = static_cast<uint16_t*>(arena.alloc(R * C * sizeof(uint16_t), 256));
-    auto* d_fp8 = static_cast<uint8_t*>(arena.alloc(R * C, 256));
-    auto* d_fp8_sc = static_cast<float*>(arena.alloc(R * sizeof(float), 256));
-    auto* d_fp4_data = static_cast<uint8_t*>(arena.alloc(R * (C >> 1), 256));
-    auto* d_fp4_gs = static_cast<uint8_t*>(arena.alloc(R * (C >> 4), 256));
-    auto* d_fp4_rs = static_cast<float*>(arena.alloc(R * sizeof(float), 256));
-    auto* d_q6_blks = static_cast<uint8_t*>(arena.alloc(R * (C >> 10) * 800ull, 256));
-    auto* d_q6_rs = static_cast<float*>(arena.alloc(R * sizeof(float), 256));
-
-    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_bf16, h_bf16.data(), h_bf16.size() * sizeof(uint16_t), err), err.c_str());
-    EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_fp8_rowwise(d_bf16, d_fp8, d_fp8_sc, R, C, err), err.c_str());
-    EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_nvfp4_46(d_bf16, d_fp4_data, d_fp4_gs, d_fp4_rs, R, C, err), err.c_str());
-    EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_q6_32(d_bf16, d_q6_blks, d_q6_rs, R, C, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
-
-    std::vector<uint8_t> h_fp8(R * C);
-    std::vector<float> h_fp8_sc(R), h_fp4_rs(R), h_q6_rs(R);
-    std::vector<uint8_t> h_fp4_gs(R * (C >> 4));
-    EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fp8.data(), d_fp8, h_fp8.size(), err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fp8_sc.data(), d_fp8_sc, R * sizeof(float), err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fp4_rs.data(), d_fp4_rs, R * sizeof(float), err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fp4_gs.data(), d_fp4_gs, h_fp4_gs.size(), err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_q6_rs.data(), d_q6_rs, R * sizeof(float), err), err.c_str());
-
-    for (uint32_t r = 0; r < R; ++r) {
-        EXTENSA_ASSERT(std::isfinite(h_fp8_sc[r]) && h_fp8_sc[r] > 0.0f);
-        EXTENSA_ASSERT(std::isfinite(h_fp4_rs[r]) && h_fp4_rs[r] > 0.0f);
-        EXTENSA_ASSERT(std::isfinite(h_q6_rs[r]) && h_q6_rs[r] > 0.0f);
-    }
-    // FP8 E4M3 NaN is 0x7F or 0xFF — ensure zero NaNs produced on tiny/subnormal rows!
-    for (uint8_t b : h_fp8) {
-        EXTENSA_ASSERT((b & 0x7Fu) != 0x7Fu);
-    }
-    for (uint8_t b : h_fp4_gs) {
-        EXTENSA_ASSERT((b & 0x7Fu) != 0x7Fu);
-    }
-    std::printf("[PASS] stage1_f1_tiny_row_quant_guards (FP8, NVFP4-4/6, Q6_32 zero NaN/Inf on 1e-38/subnormal)\n");
-}
-
-
-void test_top3_radix_prefix_cache() {
+void test_radix_prefix_cache() {
     using namespace extensa;
     RadixPrefixCache cache;
 
@@ -569,12 +381,12 @@ void test_top3_radix_prefix_cache() {
         EXTENSA_ASSERT(image_spans_match_prefix({}, {img1}, 100u));                   // pure-text prefix right before img1
     }
 
-    std::printf("[PASS] top3_radix_prefix_cache (6 branches, %u->%u unique KV pages dedup, leaf-LRU + multimodal spans OK)\n",
+    std::printf("[PASS] radix_prefix_cache (6 branches, %u->%u unique KV pages dedup, leaf-LRU + multimodal spans OK)\n",
                 st.logical_kv_pages, st.unique_kv_pages);
 }
 
 
-void test_phase6_disk_prefix_cache() {
+void test_disk_prefix_cache() {
     using namespace extensa;
     namespace fs = std::filesystem;
     std::string err;
@@ -1942,7 +1754,7 @@ void test_phase6_disk_prefix_cache() {
         }
     }
 
-    std::printf("[PASS] phase6_disk_prefix_cache (v3 dedup, lazy write-back, leaf flush, orphan GC, v1/v2 auto-purge, corrupt .kvpg recovery OK)\n");
+    std::printf("[PASS] disk_prefix_cache (v3 dedup, lazy write-back, leaf flush, orphan GC, v1/v2 auto-purge, corrupt .kvpg recovery OK)\n");
 }
 
 
@@ -2041,7 +1853,7 @@ void test_adaptive_pin_budget_and_elastic_eviction_cpu() {
 }
 #endif
 
-void test_phase11_auto_config() {
+void test_auto_config() {
     using namespace extensa;
     namespace fs = std::filesystem;
 
@@ -2124,7 +1936,7 @@ void test_phase11_auto_config() {
         EXTENSA_ASSERT(query_free_disk_bytes_for_path(nested.string(), avail_nested) && avail_nested > 0);
     }
 
-    std::printf("[PASS] phase11_auto_config (KV mode <=10GiB/>=32K auto-int4, serve >=16GiB auto-disk-cache, explicit overrides)\n");
+    std::printf("[PASS] auto_config (KV mode <=10GiB/>=32K auto-int4, serve >=16GiB auto-disk-cache, explicit overrides)\n");
 
     // Phase 13A: Native 1M Elastic Memory, Zero Small-Job VRAM Tax, Full Reclamation, NVMe Cold-KV Spill & Streaming Disk Cache
     {
@@ -2425,241 +2237,11 @@ void test_phase11_auto_config() {
                         big_ids.size(), encode_ms);
         }
 
-#ifdef EXTENSA_MODEL_QWEN4_MOE
-        // 2. Native 1M elastic KV page table, 0 VRAM slot delta (128K vs 512K vs 1M), NVMe cold-KV spill parity & full reclamation
-        {
-            using namespace extensa::models::qwen4_moe;
-            using S = Qwen4A3BShape;
-            using KV = kernels::QsaKvView;
-
-            // 2a. Policy unit checks for should_spill_kv_page_to_nvme (2.5 GiB headroom matching PinnedArena)
-            constexpr uint64_t kQ4Page = KV::kQ4PageBytes;
-            EXTENSA_ASSERT(!should_spill_kv_page_to_nvme(433u, UINT32_MAX, 3500ull << 20, kQ4Page, true));  // 512K INT4 on 30GB: NO spill
-            EXTENSA_ASSERT(should_spill_kv_page_to_nvme(700u, UINT32_MAX, 2048ull << 20, kQ4Page, true));   // < 2.5GiB avail: SPILL
-            EXTENSA_ASSERT(!should_spill_kv_page_to_nvme(700u, UINT32_MAX, 2048ull << 20, kQ4Page, false)); // disabled toggle: NO spill
-            EXTENSA_ASSERT(!should_spill_kv_page_to_nvme(3u, 4u, 20ull << 30, kQ4Page, true));
-            EXTENSA_ASSERT(should_spill_kv_page_to_nvme(4u, 4u, 20ull << 30, kQ4Page, true));
-            EXTENSA_ASSERT(should_spill_kv_page_to_nvme(0u, 0u, 20ull << 30, kQ4Page, true));
-
-            // 2b. Zero static VRAM slot delta: 128K vs 512K vs 1M (exact same runtime_vram_bytes & active_expert_slots!)
-            Qwen4Weights synth_w;
-            constexpr uint32_t kTestSlots = 96u;
-            EXTENSA_ASSERT_MSG(synth_w.expert_cache_vram.init(static_cast<uint64_t>(kTestSlots) * S::kExpertSlotBytes, err),
-                               err.c_str());
-            synth_w.expert_cache_slots = kTestSlots;
-            synth_w.q4_kv = true;
-
-            uint64_t vram_128k = 0, vram_512k = 0, vram_1m = 0;
-            uint32_t slots_128k = 0, slots_512k = 0, slots_1m = 0;
-            uint64_t cap_128k = 0, cap_1m = 0;
-            {
-                Qwen4Engine eng;
-                EXTENSA_ASSERT_MSG(eng.init(&synth_w, 131072u, err, nullptr, 64, 1, /*q4_kv=*/true), err.c_str());
-                vram_128k = eng.runtime_vram_bytes();
-                slots_128k = eng.active_expert_slots();
-                cap_128k = eng.idx_scores_cap_blocks();
-                EXTENSA_ASSERT(eng.max_kv_pages() == 128u);
-            }
-            {
-                Qwen4Engine eng;
-                EXTENSA_ASSERT_MSG(eng.init(&synth_w, 524288u, err, nullptr, 64, 1, /*q4_kv=*/true), err.c_str());
-                vram_512k = eng.runtime_vram_bytes();
-                slots_512k = eng.active_expert_slots();
-                EXTENSA_ASSERT(eng.max_kv_pages() == 512u);
-            }
-            {
-                Qwen4Engine eng;
-                EXTENSA_ASSERT_MSG(eng.init(&synth_w, 1048576u, err, nullptr, 64, 1, /*q4_kv=*/true), err.c_str());
-                vram_1m = eng.runtime_vram_bytes();
-                slots_1m = eng.active_expert_slots();
-                cap_1m = eng.idx_scores_cap_blocks();
-                EXTENSA_ASSERT(eng.max_kv_pages() == 1024u);
-                // > 1M must fail cleanly
-                Qwen4Engine eng_over;
-                std::string over_err;
-                EXTENSA_ASSERT(!eng_over.init(&synth_w, 1048577u, over_err, nullptr, 64, 1, /*q4_kv=*/true));
-            }
-            EXTENSA_ASSERT(vram_128k == vram_512k && vram_128k == vram_1m);
-            EXTENSA_ASSERT(slots_128k == slots_512k && slots_128k == slots_1m && slots_1m == kTestSlots);
-            EXTENSA_ASSERT(cap_128k == cap_1m);
-
-            // 2c. NVMe cold-KV spill + demand single-layer LRU page-in bit-exactness + lazy d_idx_scores_ growth + 100% reset reclamation
-            const TempDir temp("extensa-p13a-nvme-spill");
-            const auto& spill_dir = temp.path();
-            const ScopedEnv spill_path("EXTENSA_KV_SPILL_DIR", spill_dir.string().c_str());
-            const ScopedEnv vram_pages("EXTENSA_VRAM_KV_PAGES", "4");
-            const ScopedEnv host_cap("EXTENSA_KV_HOST_CAP_PAGES", "2");
-            const ScopedEnv nvme_spill("EXTENSA_KV_NVME_SPILL", "1");
-
-            {
-                Qwen4Engine eng;
-                EXTENSA_ASSERT_MSG(eng.init(&synth_w, 1048576u, err, nullptr, 64, 1, /*q4_kv=*/true), err.c_str());
-                const uint64_t page_bytes = eng.kv_page_bytes();
-                const uint64_t layer_stride = eng.kv_layer_stride();
-                EXTENSA_ASSERT(page_bytes == KV::kQ4PageBytes && layer_stride == KV::kQ4LayerStride);
-
-                // Grow pages 0..9 one by one; write deterministic pattern into each newly allocated VRAM page before it spills!
-                constexpr uint32_t kPagesToWrite = 10u;
-                std::vector<uint8_t> page_pat(static_cast<size_t>(page_bytes));
-                auto fill_pattern = [&](uint32_t pid, uint32_t ql, std::vector<uint8_t>& out, size_t len) {
-                    out.resize(len);
-                    for (size_t i = 0; i < len; ++i) {
-                        out[i] = static_cast<uint8_t>(((pid * 73u + ql * 29u) ^ (i * 131u + (i >> 8))) & 0xFFu);
-                    }
-                };
-                for (uint32_t p = 0; p < kPagesToWrite; ++p) {
-                    EXTENSA_ASSERT_MSG(eng.ensure_kv_pages((p + 1u) * KV::kPageTokens, err, /*allow_spill_unwritten=*/true), err.c_str());
-                    uint8_t* dev_p = nullptr;
-                    const auto kv = eng.kv_view(0u);
-                    EXTENSA_ASSERT_MSG(cuda_copy_d2h(&dev_p, kv.pages + p, sizeof(uint8_t*), err), err.c_str());
-                    EXTENSA_ASSERT(dev_p != nullptr);
-                    std::vector<uint8_t> layer_buf;
-                    for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
-                        fill_pattern(p, ql, layer_buf, static_cast<size_t>(layer_stride));
-                        std::memcpy(page_pat.data() + static_cast<size_t>(ql) * layer_stride,
-                                    layer_buf.data(), static_cast<size_t>(layer_stride));
-                    }
-                    EXTENSA_ASSERT_MSG(cuda_copy_h2d(dev_p, page_pat.data(), page_bytes, err), err.c_str());
-                }
-                EXTENSA_ASSERT(eng.allocated_kv_pages() == kPagesToWrite);
-                EXTENSA_ASSERT(eng.vram_kv_pages() == 4u);
-                EXTENSA_ASSERT(eng.host_kv_pages() == 2u);
-                EXTENSA_ASSERT(eng.nvme_spilled_pages() == 4u);  // pages 2,3,4,5 spilled to NVMe!
-                EXTENSA_ASSERT(eng.has_nvme_spilled_kv());
-                EXTENSA_ASSERT(eng.idx_scores_cap_blocks() == cap_1m);  // still <= 128K -> static cap!
-
-                // Demand stage all NVMe-spilled pages across all 10 QSA layers via GPU d_cells (including sentinel -1 & out-of-range!)
-                VramArena cell_arena;
-                EXTENSA_ASSERT_MSG(cell_arena.init(4096u, err), err.c_str());
-                auto* d_cells = static_cast<int32_t*>(cell_arena.alloc(64u * sizeof(int32_t), 256));
-                const int32_t h_cells[10] = {
-                    -1,
-                    2 * 1024 + 12,
-                    3 * 1024 + 512,
-                    4 * 1024 + 4,
-                    5 * 1024 + 1020,
-                    999999,  // out-of-range > max_token_pos must be ignored safely
-                    0 * 1024 + 8,
-                    9 * 1024 + 4,
-                    -7,
-                    3 * 1024 + 20,
-                };
-                EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_cells, h_cells, sizeof(h_cells), err), err.c_str());
-
-                std::vector<uint8_t> got_layer(static_cast<size_t>(layer_stride));
-                std::vector<uint8_t> ref_layer;
-                for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
-                    const bool compact = (ql & 1u) != 0u;
-                    EXTENSA_ASSERT_MSG(
-                        eng.stage_nvme_kv_pages(ql, d_cells, 10u, compact, kPagesToWrite * KV::kPageTokens - 1u, err),
-                        err.c_str());
-                    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
-                    const auto kv = eng.kv_view(ql);
-                    for (uint32_t pid = 2u; pid <= 5u; ++pid) {
-                        uint8_t* page_ptr = nullptr;
-                        EXTENSA_ASSERT_MSG(cuda_copy_d2h(&page_ptr, kv.pages + pid, sizeof(uint8_t*), err), err.c_str());
-                        EXTENSA_ASSERT(page_ptr != nullptr);
-                        const uint8_t* layer_dev_ptr = page_ptr + static_cast<size_t>(ql) * layer_stride;
-                        EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_layer.data(), layer_dev_ptr, layer_stride, err), err.c_str());
-                        fill_pattern(pid, ql, ref_layer, static_cast<size_t>(layer_stride));
-                        EXTENSA_ASSERT(got_layer == ref_layer);
-                    }
-                }
-                EXTENSA_ASSERT(eng.nvme_stage_slot_count() >= Qwen4Engine::kNvmeStageChunkSlots);
-                EXTENSA_ASSERT(eng.stats().nvme_kv_page_spills == 4u);
-                EXTENSA_ASSERT(eng.stats().nvme_kv_page_reads == 4u * S::kNumQsaLayers);
-
-                // Cross 128K (129 pages) -> d_idx_scores_ grows dynamically to full 1M capacity!
-                EXTENSA_ASSERT_MSG(eng.ensure_kv_pages(132096u, err, /*allow_spill_unwritten=*/true), err.c_str());
-                EXTENSA_ASSERT(eng.allocated_kv_pages() == 129u);
-                EXTENSA_ASSERT(eng.idx_scores_cap_blocks() > cap_1m);
-                EXTENSA_ASSERT(eng.host_kv_pages() == 2u);
-                EXTENSA_ASSERT(eng.nvme_spilled_pages() == 123u);  // 4 VRAM + 2 host + 123 NVMe = 129!
-
-                // Strict post-long-job reclamation on reset(): 0 leaked pinned RAM, 0 leaked NVMe/staging, 0 leaked VRAM slots!
-                EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
-                EXTENSA_ASSERT(eng.allocated_kv_pages() == 0u);
-                EXTENSA_ASSERT(eng.vram_kv_pages() == 0u);
-                EXTENSA_ASSERT(eng.host_kv_pages() == 0u);
-                EXTENSA_ASSERT(eng.free_host_kv_pool_pages() == 0u);
-                EXTENSA_ASSERT(eng.nvme_spilled_pages() == 0u);
-
-                // Full-restore fast path (for_full_restore=true): allocate all 10 pages up front (4 VRAM + 2 host + 4 NVMe),
-                // overwrite every page via write_live_kv_page, and verify bit-exact readback across all tiers & QSA layers.
-                EXTENSA_ASSERT_MSG(eng.ensure_kv_pages(kPagesToWrite * KV::kPageTokens, err,
-                                                       /*allow_spill_unwritten=*/true, /*for_full_restore=*/true),
-                                   err.c_str());
-                EXTENSA_ASSERT(eng.allocated_kv_pages() == kPagesToWrite);
-                EXTENSA_ASSERT(eng.vram_kv_pages() == 4u);
-                EXTENSA_ASSERT(eng.host_kv_pages() == 2u);
-                EXTENSA_ASSERT(eng.nvme_spilled_pages() == 4u);
-                for (uint32_t p = 0u; p < kPagesToWrite; ++p) {
-                    std::vector<uint8_t> layer_buf;
-                    for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
-                        fill_pattern(p + 100u, ql, layer_buf, static_cast<size_t>(layer_stride));
-                        std::memcpy(page_pat.data() + static_cast<size_t>(ql) * layer_stride,
-                                    layer_buf.data(), static_cast<size_t>(layer_stride));
-                    }
-                    EXTENSA_ASSERT_MSG(eng.write_live_kv_page(p, page_pat.data(), err), err.c_str());
-                }
-                std::vector<uint8_t> read_back(static_cast<size_t>(page_bytes));
-                for (uint32_t p = 0u; p < kPagesToWrite; ++p) {
-                    EXTENSA_ASSERT_MSG(eng.read_live_kv_page(p, read_back.data(), err), err.c_str());
-                    std::vector<uint8_t> layer_buf;
-                    for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
-                        fill_pattern(p + 100u, ql, layer_buf, static_cast<size_t>(layer_stride));
-                        std::memcpy(page_pat.data() + static_cast<size_t>(ql) * layer_stride,
-                                    layer_buf.data(), static_cast<size_t>(layer_stride));
-                    }
-                    EXTENSA_ASSERT(read_back == page_pat);
-                }
-                EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
-                EXTENSA_ASSERT(eng.nvme_stage_slot_count() == 0u);
-                EXTENSA_ASSERT(eng.idx_scores_cap_blocks() == cap_1m);
-                EXTENSA_ASSERT(eng.active_expert_slots() == kTestSlots);
-            }
-
-            // 2d. Also verify direct VRAM -> NVMe spill when EXTENSA_KV_HOST_CAP_PAGES=0 (restore/written mode)
-            host_cap.set("0");
-            {
-                Qwen4Engine eng;
-                EXTENSA_ASSERT_MSG(eng.init(&synth_w, 1048576u, err, nullptr, 64, 1, /*q4_kv=*/true), err.c_str());
-                EXTENSA_ASSERT_MSG(eng.ensure_kv_pages(7u * KV::kPageTokens, err, /*allow_spill_unwritten=*/true), err.c_str());
-                EXTENSA_ASSERT(eng.vram_kv_pages() == 4u && eng.host_kv_pages() == 0u && eng.nvme_spilled_pages() == 3u);
-                EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
-                EXTENSA_ASSERT(eng.nvme_spilled_pages() == 0u && eng.free_host_kv_pool_pages() == 0u &&
-                               eng.active_expert_slots() == kTestSlots);
-            }
-
-            // 2e. Defense-in-depth write-page guard: live prefill/decode (allow_spill_unwritten=false, pos_=0)
-            // MUST NEVER spill any page >= pos_/1024 to NVMe or leave d_kv_page_ptrs_[p] == nullptr, even with cap=0 or 2!
-            for (const char* cap_str : {"2", "0"}) {
-                host_cap.set(cap_str);
-                Qwen4Engine eng;
-                EXTENSA_ASSERT_MSG(eng.init(&synth_w, 1048576u, err, nullptr, 64, 1, /*q4_kv=*/true), err.c_str());
-                constexpr uint32_t kChunkPages = 16u;
-                EXTENSA_ASSERT_MSG(eng.ensure_kv_pages(kChunkPages * KV::kPageTokens, err), err.c_str());
-                EXTENSA_ASSERT(eng.allocated_kv_pages() == kChunkPages);
-                EXTENSA_ASSERT(eng.nvme_spilled_pages() == 0u);
-                EXTENSA_ASSERT(!eng.has_nvme_spilled_kv());
-                std::vector<uint8_t*> dev_ptrs(kChunkPages, nullptr);
-                const auto kv = eng.kv_view(0u);
-                EXTENSA_ASSERT_MSG(cuda_copy_d2h(dev_ptrs.data(), kv.pages, kChunkPages * sizeof(uint8_t*), err), err.c_str());
-                for (uint32_t p = 0u; p < kChunkPages; ++p) {
-                    EXTENSA_ASSERT(dev_ptrs[p] != nullptr);
-                }
-                EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
-                EXTENSA_ASSERT(eng.free_host_kv_pool_pages() == 0u && eng.active_expert_slots() == kTestSlots);
-            }
-
-            std::printf("[PASS] phase13a_elastic_1m_memory (1024-page table, 0 VRAM slot delta 128K vs 1M, NVMe spill/reload bit-exact, 100%% reset reclaim)\n");
-        }
-#endif
     }
 }
 
 
-void test_top3_json_schema_grammar() {
+void test_json_schema_grammar() {
     using namespace extensa;
     using namespace extensa::server;
 
@@ -2779,6 +2361,14 @@ void test_top3_json_schema_grammar() {
         }
         EXTENSA_ASSERT(decoded == "{\"name\":\"");
     }
-    std::printf("[PASS] top3_json_schema_grammar (object+schema+enum+forced_literal, tok_forced=%zu)\n", tok_forced);
+    std::printf("[PASS] json_schema_grammar (object+schema+enum+forced_literal, tok_forced=%zu)\n", tok_forced);
 }
 
+void test_safetensors_fp8_dtypes() {
+    for (const auto& [name, dt] : {std::pair{"F8_E8M0", extensa::DType::F8_E8M0},
+                                  std::pair{"F8_E5M2", extensa::DType::F8_E5M2}}) {
+        EXTENSA_ASSERT(extensa::parse_dtype(name) == dt);
+        EXTENSA_ASSERT(extensa::dtype_bytes(dt) == 1);
+        EXTENSA_ASSERT(std::string_view(extensa::dtype_name(dt)) == name);
+    }
+}

@@ -1,7 +1,3 @@
-#pragma once
-
-// Wave 5A parity tests: device-indirect spec-fold kernels vs their unfused references.
-// Header-only; registered in tests/test_qwen4_kernels.cpp during Wave 5B.
 //
 // Every test drives the fused *_dev kernel and the existing unfused kernel (or the engine's host
 // reference logic) over identical inputs and asserts bit-exact agreement on the fields the
@@ -34,27 +30,27 @@ namespace {
 
 // Deterministic reproducible fill (splitmix64-style) so host references and device kernels see the
 // exact same bits.
-inline uint32_t w5_hash32(uint64_t x) {
+uint32_t fixture_hash32(uint64_t x) {
     x += 0x9E3779B97F4A7C15ull;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
     return static_cast<uint32_t>(x ^ (x >> 31));
 }
-inline float w5_f32(uint64_t i) {
+float fixture_float(uint64_t i) {
     // Deterministic float in ~[-2, 2].
-    return (static_cast<float>(w5_hash32(i)) / 4294967296.0f) * 4.0f - 2.0f;
+    return (static_cast<float>(fixture_hash32(i)) / 4294967296.0f) * 4.0f - 2.0f;
 }
-inline int32_t w5_tok(uint64_t i, int32_t lo, int32_t hi) {
+int32_t fixture_token(uint64_t i, int32_t lo, int32_t hi) {
     const uint32_t span = static_cast<uint32_t>(hi - lo + 1);
-    return lo + static_cast<int32_t>(w5_hash32(i) % span);
+    return lo + static_cast<int32_t>(fixture_hash32(i) % span);
 }
 
-inline void w5_fill_f32(std::vector<float>& v, uint64_t seed_off) {
-    for (size_t i = 0; i < v.size(); ++i) v[i] = w5_f32(seed_off + i);
+void fill_fixture_floats(std::vector<float>& v, uint64_t seed_off) {
+    for (size_t i = 0; i < v.size(); ++i) v[i] = fixture_float(seed_off + i);
 }
 
 // Compare two VerifyAcceptResult structs on the accept-relevant fields (bit-exact).
-inline void w5_assert_res_eq(const kernels::VerifyAcceptResult& a,
+void assert_accept_result_equal(const kernels::VerifyAcceptResult& a,
                              const kernels::VerifyAcceptResult& b,
                              const char* what) {
     EXTENSA_ASSERT_MSG(a.matched_drafts == b.matched_drafts, what);
@@ -70,7 +66,7 @@ inline void w5_assert_res_eq(const kernels::VerifyAcceptResult& a,
 }
 
 // Engine host post-processing (engine_decode_spec.cpp L1301-1323) applied to an unfused result.
-inline kernels::VerifyAcceptResult w5_host_postprocess(kernels::VerifyAcceptResult r,
+kernels::VerifyAcceptResult host_postprocess_accept(kernels::VerifyAcceptResult r,
                                                        const kernels::VerifyAcceptParams& p,
                                                        const std::vector<int32_t>& draft_ids) {
     const int32_t eos = p.eos_id, eot = p.eot_id, tclose = p.stop_tool_close_id;
@@ -103,7 +99,7 @@ inline kernels::VerifyAcceptResult w5_host_postprocess(kernels::VerifyAcceptResu
 // ---------------------------------------------------------------------------
 // Greedy accept: dev kernel vs engine host reference (engine_decode_spec.cpp L1026-1050 + L1301-1318).
 // ---------------------------------------------------------------------------
-inline void test_w5_spec_fold_greedy_accept_parity() {
+void test_spec_fold_greedy_accept_parity() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     using namespace extensa::models::qwen4_moe::kernels;
@@ -250,7 +246,7 @@ inline void test_w5_spec_fold_greedy_accept_parity() {
         EXTENSA_ASSERT_MSG(anchor[0] == p.base_pos + static_cast<int32_t>(exp.accepted), name);
         EXTENSA_ASSERT_MSG(anchor[1] == exp_anchor1, name);
         EXTENSA_ASSERT_MSG(sp.base_pos == p.base_pos + static_cast<int32_t>(exp.accepted), name);
-        std::printf("[PASS] w5_greedy_accept %s (V=%u matched=%u accepted=%u wb=%u)\n", name, V,
+        std::printf("[PASS] spec_fold_greedy_accept %s (V=%u matched=%u accepted=%u wb=%u)\n", name, V,
                     got.matched_drafts, got.accepted, got.win_branch);
     };
 
@@ -326,7 +322,7 @@ inline void test_w5_spec_fold_greedy_accept_parity() {
 // ---------------------------------------------------------------------------
 // Stochastic accept: dev kernel vs unfused verify_accept_stochastic_batch_ex + host postprocess.
 // ---------------------------------------------------------------------------
-inline void test_w5_spec_fold_stochastic_accept_parity() {
+void test_spec_fold_stochastic_accept_parity() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     using namespace extensa::models::qwen4_moe::kernels;
@@ -384,13 +380,13 @@ inline void test_w5_spec_fold_stochastic_accept_parity() {
                 h_ids[r * eff_k + 0] = (*force_top1)[r];
                 h_vals[r * eff_k + 0] = 1000.0f;
                 for (uint32_t i = 1u; i < eff_k; ++i) {
-                    h_ids[r * eff_k + i] = w5_tok(seed + r * 131u + i, 10, 60);
+                    h_ids[r * eff_k + i] = fixture_token(seed + r * 131u + i, 10, 60);
                     h_vals[r * eff_k + i] = -1000.0f + static_cast<float>(i);
                 }
             } else {
                 for (uint32_t i = 0; i < eff_k; ++i) {
-                    h_ids[r * eff_k + i] = w5_tok(seed + r * 131u + i, 10, 60);
-                    h_vals[r * eff_k + i] = w5_f32(seed + r * 131u + i) + static_cast<float>(eff_k - i);
+                    h_ids[r * eff_k + i] = fixture_token(seed + r * 131u + i, 10, 60);
+                    h_vals[r * eff_k + i] = fixture_float(seed + r * 131u + i) + static_cast<float>(eff_k - i);
                 }
             }
             // Sort descending by value (top-k order).
@@ -439,8 +435,8 @@ inline void test_w5_spec_fold_stochastic_accept_parity() {
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(&unfused, d_res_u, sizeof(unfused), err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(&fused, d_res_f, sizeof(fused), err), err.c_str());
 
-        const kernels::VerifyAcceptResult expected = w5_host_postprocess(unfused, p, draft_ids);
-        w5_assert_res_eq(fused, expected, name);
+        const kernels::VerifyAcceptResult expected = host_postprocess_accept(unfused, p, draft_ids);
+        assert_accept_result_equal(fused, expected, name);
         // Wave 5B spill-fix coverage: the ov_grid telemetry is computed by warps 1..7 from the
         // per-warp s_qp shared slot and the beta select chain -- both changed in the spill fix.
         // The dev compute_ov mirrors the unfused reference formula exactly, so these must be
@@ -459,7 +455,7 @@ inline void test_w5_spec_fold_stochastic_accept_parity() {
             EXTENSA_ASSERT_MSG(meta.count == ((fused.accepted <= 8u) ? fused.accepted : 0u), name);
             EXTENSA_ASSERT_MSG(meta.pad[0] == ((fused.accepted > 8u) ? 1u : 0u), name);
         }
-        std::printf("[PASS] w5_stochastic_accept %s (V=%u matched=%u accepted=%u wb=%u path=%llu)\n", name,
+        std::printf("[PASS] spec_fold_stochastic_accept %s (V=%u matched=%u accepted=%u wb=%u path=%llu)\n", name,
                     V, fused.matched_drafts, fused.accepted, fused.win_branch,
                     static_cast<unsigned long long>(fused.win_path_packed));
     };
@@ -551,7 +547,7 @@ inline void test_w5_spec_fold_stochastic_accept_parity() {
 // DECOY distributions in the copied slots and must still match the reference, while
 // the unfused run with the decoys must differ whenever Branch-B is actually visited.
 // ---------------------------------------------------------------------------
-inline void test_w5_spec_fold_branch_b_dist_src_parity() {
+void test_spec_fold_branch_b_dist_src_parity() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     using namespace extensa::models::qwen4_moe::kernels;
@@ -642,7 +638,7 @@ inline void test_w5_spec_fold_branch_b_dist_src_parity() {
         h_ids[r * eff_k + 0] = force_top1[r];
         h_vals[r * eff_k + 0] = 1000.0f;
         for (uint32_t i = 1u; i < eff_k; ++i) {
-            h_ids[r * eff_k + i] = w5_tok(seed + r * 131u + i, 10, 60);
+            h_ids[r * eff_k + i] = fixture_token(seed + r * 131u + i, 10, 60);
             h_vals[r * eff_k + i] = -1000.0f + static_cast<float>(i);
         }
     }
@@ -672,8 +668,8 @@ inline void test_w5_spec_fold_branch_b_dist_src_parity() {
     VerifyAcceptResult ref{}, fused{};
     EXTENSA_ASSERT_MSG(cuda_copy_d2h(&ref, d_res_ref, sizeof(ref), err), err.c_str());
     EXTENSA_ASSERT_MSG(cuda_copy_d2h(&fused, d_res_f, sizeof(fused), err), err.c_str());
-    const kernels::VerifyAcceptResult expected = w5_host_postprocess(ref, p, drafts);
-    w5_assert_res_eq(fused, expected, "branch_b_dist_src");
+    const kernels::VerifyAcceptResult expected = host_postprocess_accept(ref, p, drafts);
+    assert_accept_result_equal(fused, expected, "branch_b_dist_src");
 
     // Sanity (Wave 5B review B4, unconditional): row 0 forces the B head, so the reference
     // MUST visit Branch-B (win_branch==1, accepted>=3: B head + node 7 + bonus), and the
@@ -694,14 +690,14 @@ inline void test_w5_spec_fold_branch_b_dist_src_parity() {
                        "branch_b_dist_src: Branch-B not visited (expected win_branch==1, accepted>=3)");
     EXTENSA_ASSERT_MSG(dec.win_branch != ref.win_branch || dec.accepted != ref.accepted,
                        "branch_b_dist_src: decoy slots did not change the unfused result");
-    std::printf("[PASS] w5_spec_fold_branch_b_dist_src (SRC=%u, B visited: ref wb=%u acc=%u, decoy wb=%u acc=%u)\n",
+    std::printf("[PASS] spec_fold_spec_fold_branch_b_dist_src (SRC=%u, B visited: ref wb=%u acc=%u, decoy wb=%u acc=%u)\n",
                 SRC, ref.win_branch, ref.accepted, dec.win_branch, dec.accepted);
 }
 
 // ---------------------------------------------------------------------------
 // GDN FP16 / FP16-inline / conv-hist + PLE commit: dev kernel vs unfused kernel (bit-exact).
 // ---------------------------------------------------------------------------
-inline void test_w5_spec_fold_gdn_ple_commit_parity() {
+void test_spec_fold_gdn_ple_commit_parity() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     using namespace extensa::models::qwen4_moe::kernels;
@@ -737,23 +733,23 @@ inline void test_w5_spec_fold_gdn_ple_commit_parity() {
 
     // Deterministic inputs.
     std::vector<uint16_t> h_state(num_layers * state_stride_halves);
-    for (size_t i = 0; i < h_state.size(); ++i) h_state[i] = static_cast<uint16_t>(w5_hash32(i * 3u + 11u));
+    for (size_t i = 0; i < h_state.size(); ++i) h_state[i] = static_cast<uint16_t>(fixture_hash32(i * 3u + 11u));
     std::vector<float> h_qkv(num_layers * max_window * qkv_stride);
-    w5_fill_f32(h_qkv, 0x1111);
+    fill_fixture_floats(h_qkv, 0x1111);
     std::vector<float> h_gate(num_layers * max_window * h_v);
-    w5_fill_f32(h_gate, 0x2222);
+    fill_fixture_floats(h_gate, 0x2222);
     std::vector<float> h_beta(num_layers * max_window * h_v);
-    w5_fill_f32(h_beta, 0x3333);
+    fill_fixture_floats(h_beta, 0x3333);
     std::vector<float> h_conv_in(num_layers * max_window * qkv_stride);
-    w5_fill_f32(h_conv_in, 0x4444);
+    fill_fixture_floats(h_conv_in, 0x4444);
     std::vector<float> h_conv_hist(num_layers * channels * 3u);
-    w5_fill_f32(h_conv_hist, 0x5555);
+    fill_fixture_floats(h_conv_hist, 0x5555);
     std::vector<float> h_conv_w(num_layers * channels * 4u);
-    w5_fill_f32(h_conv_w, 0x6666);
+    fill_fixture_floats(h_conv_w, 0x6666);
     std::vector<float> h_ple_hist(8192u * 9u);
-    w5_fill_f32(h_ple_hist, 0x7777);
+    fill_fixture_floats(h_ple_hist, 0x7777);
     std::vector<float> h_ple_norm(max_window * 8192u);
-    w5_fill_f32(h_ple_norm, 0x8888);
+    fill_fixture_floats(h_ple_norm, 0x8888);
 
     EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qkv, h_qkv.data(), h_qkv.size() * 4u, err), err.c_str());
     EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_gate, h_gate.data(), h_gate.size() * 4u, err), err.c_str());
@@ -878,7 +874,7 @@ inline void test_w5_spec_fold_gdn_ple_commit_parity() {
             EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
             compare_f32(sh.name, d_ple_c_ref, d_ple_c_fus, 8192u * 9u);
         }
-        std::printf("[PASS] w5_gdn_ple_commit %s (accepted=%u wb=%u path=%llu)\n", sh.name, sh.accepted,
+        std::printf("[PASS] spec_fold_gdn_ple_commit %s (accepted=%u wb=%u path=%llu)\n", sh.name, sh.accepted,
                     sh.wb, static_cast<unsigned long long>(sh.path));
     }
 }
@@ -886,7 +882,7 @@ inline void test_w5_spec_fold_gdn_ple_commit_parity() {
 // ---------------------------------------------------------------------------
 // QSA indexer tail restore + compact/append replay parity.
 // ---------------------------------------------------------------------------
-inline void test_w5_spec_fold_qsa_parity() {
+void test_spec_fold_qsa_parity() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     using namespace extensa::models::qwen4_moe::kernels;
@@ -905,7 +901,7 @@ inline void test_w5_spec_fold_qsa_parity() {
             for (uint64_t b = 0; b < total_bytes; ++b) {
                 // Non-overlapping per-snapshot fill so the correct snapshot is distinguishable.
                 h_snap[s * snap_stride + b] =
-                    static_cast<uint8_t>(w5_hash32((static_cast<uint64_t>(s) << 32) | b) & 0xFFu);
+                    static_cast<uint8_t>(fixture_hash32((static_cast<uint64_t>(s) << 32) | b) & 0xFFu);
             }
         }
         auto* d_snaps = static_cast<uint8_t*>(arena.alloc(n_snaps * snap_stride, 256));
@@ -953,7 +949,7 @@ inline void test_w5_spec_fold_qsa_parity() {
             } else {
                 for (uint64_t b = 0; b < total_bytes; ++b) EXTENSA_ASSERT_MSG(got[b] == ref_host[b], c.name);
             }
-            std::printf("[PASS] w5_qsa_restore %s\n", c.name);
+            std::printf("[PASS] spec_fold_qsa_restore %s\n", c.name);
         }
 
         // Minimal 16-byte restore: single-uint4 grid path (n_u4=1) on 16B-aligned endpoints.
@@ -976,7 +972,7 @@ inline void test_w5_spec_fold_qsa_parity() {
             for (uint32_t b = 0; b < 16u; ++b) {
                 EXTENSA_ASSERT_MSG(got16[b] == h_snap[2u * snap_stride + b], "qsa_restore_min_16B");
             }
-            std::printf("[PASS] w5_qsa_restore min_16B\n");
+            std::printf("[PASS] spec_fold_qsa_restore min_16B\n");
         }
 
         // Zero-byte restore: the launcher must return success without launching (a zero grid
@@ -985,7 +981,7 @@ inline void test_w5_spec_fold_qsa_parity() {
             EXTENSA_ASSERT_MSG(spec_fold_qsa_restore_idx_tail_dev(d_tail, d_snaps, snap_stride, 0ull,
                                                                   d_res, d_params, nullptr, err),
                                err.c_str());
-            std::printf("[PASS] w5_qsa_restore zero_bytes_noop\n");
+            std::printf("[PASS] spec_fold_qsa_restore zero_bytes_noop\n");
         }
     }
 
@@ -1008,7 +1004,7 @@ inline void test_w5_spec_fold_qsa_parity() {
         auto* d_kv_page = static_cast<uint8_t*>(arena.alloc(QsaKvView::kLayerStride, 256));
         auto* d_idx_page = static_cast<uint8_t*>(arena.alloc(QsaKvView::kIdxFp8LayerStride, 256));
         std::vector<uint8_t> h_kv_page(QsaKvView::kLayerStride);
-        for (size_t i = 0; i < h_kv_page.size(); ++i) h_kv_page[i] = static_cast<uint8_t>(w5_hash32(i) & 0xFFu);
+        for (size_t i = 0; i < h_kv_page.size(); ++i) h_kv_page[i] = static_cast<uint8_t>(fixture_hash32(i) & 0xFFu);
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_kv_page, h_kv_page.data(), h_kv_page.size(), err), err.c_str());
         std::vector<uint8_t> h_idx_page(QsaKvView::kIdxFp8LayerStride, 0);
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_idx_page, h_idx_page.data(), h_idx_page.size(), err), err.c_str());
@@ -1035,9 +1031,9 @@ inline void test_w5_spec_fold_qsa_parity() {
         auto* d_saved = static_cast<float*>(arena.alloc(n_rows * idx_dim * 4u, 256));
         auto* d_kln = static_cast<float*>(arena.alloc(idx_dim * 4u, 256));
         std::vector<float> h_tail(3u * idx_dim);
-        w5_fill_f32(h_tail, 0x9999);
+        fill_fixture_floats(h_tail, 0x9999);
         std::vector<float> h_saved(n_rows * idx_dim);
-        w5_fill_f32(h_saved, 0xAAAA);
+        fill_fixture_floats(h_saved, 0xAAAA);
         std::vector<float> h_kln(idx_dim);
         for (auto& x : h_kln) x = 1.0f;
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tail, h_tail.data(), h_tail.size() * 4u, err), err.c_str());
@@ -1139,14 +1135,14 @@ inline void test_w5_spec_fold_qsa_parity() {
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(gk.data(), d_kv_page, gk.size(), err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(rk.data(), d_kv_ref, rk.size(), err), err.c_str());
         for (size_t i = 0; i < gk.size(); ++i) EXTENSA_ASSERT_MSG(gk[i] == rk[i], "qsa_compact_append kv");
-        std::printf("[PASS] w5_qsa_compact_append (tree accepted=%u n_move=%u)\n", accepted, n_move);
+        std::printf("[PASS] spec_fold_qsa_compact_append (tree accepted=%u n_move=%u)\n", accepted, n_move);
     }
 }
 
 // ---------------------------------------------------------------------------
 // DFlash2 anchor embed re-seed parity (host memcpy vs dev kernel).
 // ---------------------------------------------------------------------------
-inline void test_w5_spec_fold_df2_anchor_embed_parity() {
+void test_spec_fold_df2_anchor_embed_parity() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     using namespace extensa::models::qwen4_moe::kernels;
@@ -1161,7 +1157,7 @@ inline void test_w5_spec_fold_df2_anchor_embed_parity() {
     auto* d_out = static_cast<uint16_t*>(arena.alloc(hidden * 2u, 256));
     std::vector<uint16_t> h_table(vocab * hidden);
     for (size_t i = 0; i < h_table.size(); ++i) {
-        h_table[i] = static_cast<uint16_t>(w5_hash32(i * 7u + 13u));
+        h_table[i] = static_cast<uint16_t>(fixture_hash32(i * 7u + 13u));
     }
     EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_table, h_table.data(), h_table.size() * 2u, err), err.c_str());
 
@@ -1187,18 +1183,18 @@ inline void test_w5_spec_fold_df2_anchor_embed_parity() {
         for (uint32_t i = 0; i < hidden; ++i) {
             EXTENSA_ASSERT_MSG(got[i] == h_table[static_cast<size_t>(clamped) * hidden + i], c.name);
         }
-        std::printf("[PASS] w5_df2_anchor_embed %s (tok=%d -> %d)\n", c.name, c.tok, clamped);
+        std::printf("[PASS] spec_fold_df2_anchor_embed %s (tok=%d -> %d)\n", c.name, c.tok, clamped);
     }
 }
 
-inline void test_w5_spec_fold() {
-    test_w5_spec_fold_greedy_accept_parity();
-    test_w5_spec_fold_stochastic_accept_parity();
-    test_w5_spec_fold_branch_b_dist_src_parity();
-    test_w5_spec_fold_gdn_ple_commit_parity();
-    test_w5_spec_fold_qsa_parity();
-    test_w5_spec_fold_df2_anchor_embed_parity();
-    std::printf("[PASS] w5_spec_fold: all device-indirect accept & state-fold parity checks passed\n");
+void test_spec_fold() {
+    test_spec_fold_greedy_accept_parity();
+    test_spec_fold_stochastic_accept_parity();
+    test_spec_fold_branch_b_dist_src_parity();
+    test_spec_fold_gdn_ple_commit_parity();
+    test_spec_fold_qsa_parity();
+    test_spec_fold_df2_anchor_embed_parity();
+    std::printf("[PASS] spec_fold: all device-indirect accept & state-fold parity checks passed\n");
 }
 
 }  // namespace extensa::tests

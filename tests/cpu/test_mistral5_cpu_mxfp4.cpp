@@ -95,7 +95,7 @@ ExpertSet make_experts(uint32_t latent, uint32_t inter, uint32_t count, uint32_t
     return set;
 }
 
-void set_w1_all_positive(ExpertSet& set) {
+void set_all_positive(ExpertSet& set) {
     for (auto& slot : set.storage) {
         const size_t w1_bytes = static_cast<size_t>(set.inter) * (set.latent / 2u);
         std::fill(slot.begin(), slot.begin() + static_cast<std::ptrdiff_t>(w1_bytes), pack_nibbles(1u, 1u));
@@ -261,7 +261,7 @@ void test_scale_and_activation_edges() {
     }
 
     auto set = make_experts(64u, 128u, 1u, 5u, true);
-    set_w1_all_positive(set);
+    set_all_positive(set);
     auto negative_input = make_inputs(64u, 1u, 1u, true);
     std::vector<float> output(64u);
     CpuMxfp4Pool pool(CpuMxfp4Isa::Scalar);
@@ -341,7 +341,7 @@ void test_batch_bf16_and_pool() {
 // (nibble=9, -0.5) E2M1 weights; with positive inputs, negative rows produce
 // negative pre-activations that Clamped ReLU^2 zeroes exactly, giving precise
 // group-level sparsity control.
-void test_sparse_w2_benchmark() {
+void test_sparse_mxfp4_benchmark() {
     constexpr uint32_t kLatent = 768u;
     constexpr uint32_t kInter = 4096u;
     constexpr uint32_t kGroups = kInter / 32u;  // 128 groups
@@ -430,7 +430,7 @@ void test_mistral5_cpu_mxfp4() {
     run_case(1536u, 7168u, 10u, 1u);
     run_case(64u, 128u, 10u, 4u);
     test_batch_bf16_and_pool();
-    test_sparse_w2_benchmark();
+    test_sparse_mxfp4_benchmark();
     std::cout << "[PASS] All CPU MXFP4 tests passed\n";
 }
 

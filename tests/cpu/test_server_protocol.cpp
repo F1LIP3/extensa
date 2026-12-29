@@ -1,13 +1,63 @@
-#include "test_common.hpp"
+#define EXTENSA_WIN_COMPAT_NET
+#include "extensa/core/win_compat.hpp"
+#include "../support/quant_helpers.hpp"
+#include "extensa/core/assert.hpp"
+#include "extensa/core/auto_config.hpp"
+#include "extensa/core/expert_store.hpp"
+#include "extensa/core/io_uring_store.hpp"
+#include "extensa/core/json.hpp"
+#include "extensa/core/memory.hpp"
+#include "extensa/core/radix_prefix_cache.hpp"
+#include "extensa/server/anthropic_protocol.hpp"
+#include "extensa/server/http_server.hpp"
+#include "extensa/server/json_grammar.hpp"
+#include "extensa/server/stop_filter.hpp"
+#include "extensa/server/tool_calling.hpp"
+#include "extensa/server/tool_choice.hpp"
+#include "extensa/core/safetensors.hpp"
+#include "extensa/ops/cpu_nvfp4.hpp"
+#include "extensa/ops/vk_igpu_nvfp4.hpp"
+#include "extensa/ops/fp8_pack.hpp"
+#include "extensa/ops/gemm.hpp"
+#include "extensa/ops/gemv.hpp"
+#include "extensa/ops/philox.hpp"
+#include "extensa/tokenizer/tiktoken_bpe.hpp"
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "extensa/models/qwen4_moe/config.hpp"
+#include "extensa/models/qwen4_moe/dflash2.hpp"
+#include "extensa/models/qwen4_moe/engine.hpp"
+#include "extensa/models/qwen4_moe/lora.hpp"
+#include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
+#include "extensa/models/qwen4_moe/vision.hpp"
+#include "extensa/models/qwen4_moe/vision_npu.hpp"
+#include "extensa/models/qwen4_moe/weights.hpp"
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
+
 #include "extensa/core/runtime_config.hpp"
 #include "extensa/server/gemini_protocol.hpp"
-#ifdef EXTENSA_MODEL_QWEN4_MOE
-#include "test_w2_sc6.hpp"
-#endif
 #include "extensa/ops/detail/cpu_nvfp4_internal.hpp"
-#include "support/http_test_client.hpp"
-#include "support/scoped_env.hpp"
-#include "support/temp_dir.hpp"
+#include "../support/http_test_client.hpp"
+#include "../support/scoped_env.hpp"
+#include "../support/temp_dir.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -1646,7 +1696,7 @@ void test_http_transport_helpers() {
 }
 
 
-void test_p1_cpu_topology_physical_cores() {
+void test_cpu_topology_physical_cores() {
     using namespace extensa::ops;
 
     // 1. CPU list string parsing
@@ -2123,12 +2173,12 @@ void test_p1_cpu_topology_physical_cores() {
                     has_vnni ? 1 : 0, EXTENSA_HAS_AVXVNNI_INTRIN, EXTENSA_AVXVNNI_RUNTIME_DISPATCH);
     }
 
-    std::printf("[PASS] p1_cpu_topology_physical_cores (SMT sibling dedup, hybrid P+E, spin modes, waitpkg=%d, moe_v2 parity)\n",
+    std::printf("[PASS] cpu_topology_physical_cores (SMT sibling dedup, hybrid P+E, spin modes, waitpkg=%d, moe_v2 parity)\n",
                 cpu_supports_waitpkg() ? 1 : 0);
 }
 
 
-void test_p1_iouring_timeout_and_pread_fallback() {
+void test_iouring_timeout_and_pread_fallback() {
     using namespace extensa;
 
     const TempDir temp("extensa-test-iouring-fallback");
@@ -2417,7 +2467,7 @@ void test_p1_iouring_timeout_and_pread_fallback() {
     }
 #endif
 
-    std::printf("[PASS] p1_iouring_timeout_and_pread_fallback (happy path, 0ms fallback buffered+direct, 50ms stalled pipe, 2048-req multi-ring parity + MtPool cancel-and-drain)\n");
+    std::printf("[PASS] iouring_timeout_and_pread_fallback (happy path, 0ms fallback buffered+direct, 50ms stalled pipe, 2048-req multi-ring parity + MtPool cancel-and-drain)\n");
 }
 
 namespace {
@@ -2427,7 +2477,7 @@ void test_cuda_reset_hook_cb() {
 }
 }  // namespace
 
-void test_wave0_p0_safety_cpu() {
+void test_cuda_reset_and_runtime_policy_cpu() {
     using namespace extensa;
 
     // 1. CUDA context epoch monotonicity, reset hook registration/deduplication,
@@ -2491,7 +2541,7 @@ void test_wave0_p0_safety_cpu() {
     }
 #endif
 
-    std::printf("[PASS] wave0_p0_safety_cpu (cuda_context_epoch + hooks + fatal err reset, --vram-headroom CLI>env, qsa_qmma_sf cache/override)\n");
+    std::printf("[PASS] cuda_reset_and_runtime_policy_cpu (cuda_context_epoch + hooks + fatal err reset, --vram-headroom CLI>env, qsa_qmma_sf cache/override)\n");
 }
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -2545,7 +2595,7 @@ static void test_ple_cache_layout_cases() {
         EXTENSA_ASSERT(def.index(gid) == legacy);
     }
 
-    std::printf("[PASS] p1_ple_cache_layout (power-of-2 rounding 1..256 MiB, full-width hash shift & mask)\n");
+    std::printf("[PASS] ple_cache_layout (power-of-2 rounding 1..256 MiB, full-width hash shift & mask)\n");
 }
 
 static void test_host_released_prefill_plan() {
@@ -2786,10 +2836,9 @@ static void test_ple_ram_resident_store() {
 }
 
 // Register independent CPU memory cases under the existing test_main entry.
-void test_p1_ple_cache_layout() {
+void test_ple_cache_layout() {
     constexpr void (*cases[])() = {
         test_ple_cache_layout_cases,
-        extensa::test_w2_sc6::test_release_memory_plans,
         test_host_released_prefill_plan,
         test_ple_ram_policy_and_graph_key,
         test_ple_ram_resident_store,

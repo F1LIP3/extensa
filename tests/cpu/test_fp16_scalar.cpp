@@ -1,5 +1,3 @@
-#pragma once
-
 #include "extensa/ops/detail/fp16_scalar.hpp"
 
 #include <cmath>
@@ -8,7 +6,7 @@
 
 namespace extensa::tests {
 
-inline bool test_fp16_scalar_rounding() {
+bool test_fp16_scalar_rounding() {
     size_t passed = 0;
 
     auto check = [&](float x, uint16_t expected) {

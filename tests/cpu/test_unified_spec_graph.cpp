@@ -1,10 +1,3 @@
-#pragma once
-
-// Wave 5C CPU-only tests: unified spec graph (EXTENSA_UNIFIED_SPEC_GRAPH) eligibility decision
-// + VerifyAcceptParams fill. Both are pure host logic added by Wave 5C; the GPU-gated end-to-end
-// parity run is performed by the supervisor. Registered in tests/test_main.cpp next to the other
-// w5 tests (runs under --cpu-only).
-
 #include "extensa/core/assert.hpp"
 #include "extensa/models/qwen4_moe/w5_fusions.hpp"
 
@@ -17,7 +10,7 @@ using namespace extensa::models::qwen4_moe;
 namespace {
 
 // Baseline: every eligibility condition satisfied -> eligible.
-UnifiedSpecGraphInputs w5c_base_inputs() {
+UnifiedSpecGraphInputs baseline_graph_inputs() {
     UnifiedSpecGraphInputs in{};
     in.all_vram_large_blackwell = true;
     in.drafter_active = true;
@@ -34,59 +27,59 @@ UnifiedSpecGraphInputs w5c_base_inputs() {
 
 }  // namespace
 
-inline void test_w5c_unified_spec_cpu() {
+void test_unified_spec_graph_eligibility() {
     // Baseline eligibility.
-    EXTENSA_ASSERT(unified_spec_graph_eligible(w5c_base_inputs()));
+    EXTENSA_ASSERT(unified_spec_graph_eligible(baseline_graph_inputs()));
 
     // One flip per eligibility condition -> ineligible (mirrors the per-condition comments in
     // unified_spec_graph_eligible()).
     {
-        auto in = w5c_base_inputs();
+        auto in = baseline_graph_inputs();
         in.all_vram_large_blackwell = false;
         EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
     }
     {
-        auto in = w5c_base_inputs();
+        auto in = baseline_graph_inputs();
         in.drafter_active = false;
         EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
     }
     {
-        auto in = w5c_base_inputs();
+        auto in = baseline_graph_inputs();
         in.constrained = true;
         EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
     }
     {
-        auto in = w5c_base_inputs();
+        auto in = baseline_graph_inputs();
         in.host_rep_pen = true;
         EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
     }
     {
-        auto in = w5c_base_inputs();
+        auto in = baseline_graph_inputs();
         in.greedy_relaxed = true;
         EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
     }
     {
-        auto in = w5c_base_inputs();
+        auto in = baseline_graph_inputs();
         in.gpu_accept_ready = false;
         EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
     }
     {
-        auto in = w5c_base_inputs();
+        auto in = baseline_graph_inputs();
         in.stoch_dists_ready = false;
         EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
     }
     {
-        auto in = w5c_base_inputs();
+        auto in = baseline_graph_inputs();
         in.gdn_fp16_state = false;
         EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
     }
     {
-        auto in = w5c_base_inputs();
+        auto in = baseline_graph_inputs();
         in.dynamic_rope = true;
         EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
     }
     {
-        auto in = w5c_base_inputs();
+        auto in = baseline_graph_inputs();
         in.eff_k = 0u;
         EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
     }
@@ -94,28 +87,28 @@ inline void test_w5c_unified_spec_cpu() {
     EXTENSA_ASSERT(unified_spec_qsa_theta_scale(16.0, 4u) == 0.25f);
     // eff_k <= 64 boundary.
     {
-        auto in = w5c_base_inputs();
+        auto in = baseline_graph_inputs();
         in.eff_k = 64u;
         EXTENSA_ASSERT(unified_spec_graph_eligible(in));
     }
     {
-        auto in = w5c_base_inputs();
+        auto in = baseline_graph_inputs();
         in.eff_k = 65u;
         EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
     }
     // V <= 16 boundary (VerifyAcceptParams.verify_ids holds exactly 16 rows).
     {
-        auto in = w5c_base_inputs();
+        auto in = baseline_graph_inputs();
         in.V = 16u;
         EXTENSA_ASSERT(unified_spec_graph_eligible(in));
     }
     {
-        auto in = w5c_base_inputs();
+        auto in = baseline_graph_inputs();
         in.V = 17u;
         EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
     }
     {
-        auto in = w5c_base_inputs();
+        auto in = baseline_graph_inputs();
         in.V = 0u;
         EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
     }
@@ -162,7 +155,7 @@ inline void test_w5c_unified_spec_cpu() {
     EXTENSA_ASSERT(!p.tree.has_branch());
     EXTENSA_ASSERT(p.flags == 1u);
 
-    std::printf("test_w5c_unified_spec_cpu: OK\n");
+    std::printf("test_unified_spec_graph_eligibility: OK\n");
 }
 
 }  // namespace extensa::tests
