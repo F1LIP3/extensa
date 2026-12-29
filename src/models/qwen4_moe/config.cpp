@@ -92,17 +92,11 @@ DenseNvfp4Policy resolve_dense_nvfp4_policy(const DeviceInfo& dev, bool dense_bf
     if (dense_bf16) return pol;
     // Keep sm_61 Pascal (and unknown cc_major == 0 synthetic plans without explicit Blackwell) safe on Q6/MXFP8/FP8.
     if (dev.cc_major > 0 && dev.cc_major < 7) return pol;
-    auto read_toggle = [](const char* env_name, bool def_val) -> bool {
-        if (const char* v = std::getenv(env_name); v != nullptr && v[0] != '\0') {
-            return std::atoi(v) != 0;
-        }
-        return def_val;
-    };
     // Keep dense weights at >= 6-8 bits (Q6_32 / MXFP8 / FP8) by default so INT8 KV passes
     // the v1.0.0 KLD <= 0.025 gate across dense and sparse positions (and INT4 KV passes the
     // 3,321-row full-corpus mean). Opt-in NVFP4 dense packings remain available via env toggles.
-    pol.shared_nvfp4 = read_toggle("EXTENSA_SHARED_NVFP4", false);
-    pol.hc_up_nvfp4 = read_toggle("EXTENSA_HC_UP_NVFP4", false);
+    pol.shared_nvfp4 = extensa::env::parse_env_bool("EXTENSA_SHARED_NVFP4", false);
+    pol.hc_up_nvfp4 = extensa::env::parse_env_bool("EXTENSA_HC_UP_NVFP4", false);
     return pol;
 }
 

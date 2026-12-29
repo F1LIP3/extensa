@@ -1,5 +1,6 @@
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 
+#include "extensa/core/runtime_config.hpp"
 #include "extensa/core/assert.hpp"
 
 #include <algorithm>
@@ -13,8 +14,10 @@ namespace {
 std::atomic<int> g_decode_graph_override{-1};
 
 int decode_graph_env_mode() {
-    const char* env = std::getenv("EXTENSA_DECODE_GRAPH");
-    return env && env[0] != '\0' ? int(std::atoi(env) != 0) : -1;
+    if (const auto ov = extensa::env::parse_env_opt_bool("EXTENSA_DECODE_GRAPH"); ov.has_value()) {
+        return *ov ? 1 : 0;
+    }
+    return -1;
 }
 
 bool resolve_graph_mode(int env_mode, bool all_vram) {

@@ -1,6 +1,7 @@
 #include "extensa/core/memory.hpp"
 
 #include "extensa/core/assert.hpp"
+#include "extensa/core/runtime_config.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/ops/cpu_nvfp4.hpp"
 
@@ -51,14 +52,8 @@ bool is_fatal_cuda_error(cudaError_t st) {
 }
 
 uint64_t cuda_wait_timeout_ms() {
-    static const uint64_t kTimeoutMs = []() -> uint64_t {
-        if (const char* env = std::getenv("EXTENSA_CUDA_SYNC_TIMEOUT_MS"); env && env[0] != '\0') {
-            char* end = nullptr;
-            const unsigned long long v = std::strtoull(env, &end, 10);
-            if (end != env && *end == '\0') return static_cast<uint64_t>(v);
-        }
-        return 120000ull;  // 120s default WaitPkg GPU-hang guard (0 disables)
-    }();
+    static const uint64_t kTimeoutMs = env::parse_env_u64(
+        "EXTENSA_CUDA_SYNC_TIMEOUT_MS", 120000ull, 0ull, UINT64_MAX, /*clamp=*/false);
     return kTimeoutMs;
 }
 
@@ -74,7 +69,7 @@ bool check_cuda(cudaError_t st, const char* op, std::string& err) {
 #ifdef _WIN32
 PcieLinkSample query_pcie_link_nvml_win32(int device_id) {
     PcieLinkSample sample{};
-    if (const char* env = std::getenv("EXTENSA_PCIE_SYSFS"); env != nullptr && env[0] == '0' && env[1] == '\0') {
+    if (!env::parse_env_bool("EXTENSA_PCIE_SYSFS", true)) {
         return sample;
     }
     char bus_id[64]{};
@@ -189,7 +184,7 @@ std::string read_sysfs_line(const std::filesystem::path& path) {
 
 PcieLinkSample query_pcie_link_sysfs(int device_id) {
     PcieLinkSample sample{};
-    if (const char* env = std::getenv("EXTENSA_PCIE_SYSFS"); env != nullptr && env[0] == '0' && env[1] == '\0') {
+    if (!env::parse_env_bool("EXTENSA_PCIE_SYSFS", true)) {
         return sample;
     }
     char bus_id[32]{};
@@ -711,23 +706,10 @@ bool PinnedArena::init(uint64_t capacity_bytes,
     release();
     capacity_bytes = align_up(capacity_bytes, 4096);
 
-    uint64_t eff_headroom = ram_headroom_bytes;
-    uint64_t eff_max_pin = max_pin_bytes;
-    uint64_t eff_slab = slab_bytes;
-    if (max_pin_bytes == UINT64_MAX) {
-        if (const char* env_hm = std::getenv("EXTENSA_PIN_HEADROOM_MIB")) {
-            const long v = std::atol(env_hm);
-            if (v >= 256l && v <= 16384l) eff_headroom = static_cast<uint64_t>(v) << 20;
-        }
-        if (const char* env_sl = std::getenv("EXTENSA_PIN_SLAB_MIB")) {
-            const long v = std::atol(env_sl);
-            if (v >= 2l && v <= 4096l) eff_slab = static_cast<uint64_t>(v) << 20;
-        }
-        if (const char* env_mp = std::getenv("EXTENSA_PIN_MAX_MIB")) {
-            const long v = std::atol(env_mp);
-            if (v >= 0l) eff_max_pin = std::min(eff_max_pin, static_cast<uint64_t>(v) << 20);
-        }
-    }
+    const auto pin_cfg = env::read_pinned_arena_env(ram_headroom_bytes, slab_bytes, max_pin_bytes);
+    const uint64_t eff_headroom = pin_cfg.headroom_bytes;
+    uint64_t eff_max_pin = pin_cfg.max_pin_bytes;
+    const uint64_t eff_slab = pin_cfg.slab_bytes;
 
     const uint64_t mem_avail = pin_mem_available(eff_max_pin);
     const PartialPinPlan plan = compute_partial_pin_plan(capacity_bytes, mem_avail, eff_headroom, eff_slab, eff_max_pin);
@@ -736,8 +718,7 @@ bool PinnedArena::init(uint64_t capacity_bytes,
     // On large host arenas (>= 4 MiB), allocate ONE contiguous 2 MiB THP-backed buffer and register either
     // the entire arena (when it fits) or as many contiguous 2 MiB-aligned slabs (default 512 MiB) as safely
     // fit leaving ~2.5 GiB OS headroom!
-    const bool disable_thp_pin = (std::getenv("EXTENSA_DISABLE_THP_PIN") != nullptr &&
-                                  std::atoi(std::getenv("EXTENSA_DISABLE_THP_PIN")) != 0);
+    const bool disable_thp_pin = pin_cfg.disable_thp_pin;
     const bool want_thp = cpu_thp_enabled();
     if (!disable_thp_pin && capacity_bytes >= (4ull << 20)) {
         const uint64_t aligned_cap = plan.total_bytes;
@@ -943,29 +924,14 @@ bool PinnedArena::finalize_thp_pin(bool gpu_mapped,
     if (host_base_ == nullptr || capacity_ == 0 || file_backed_ || registered_ || pinned_) {
         return true;
     }
-    const bool disable_thp_pin = (std::getenv("EXTENSA_DISABLE_THP_PIN") != nullptr &&
-                                  std::atoi(std::getenv("EXTENSA_DISABLE_THP_PIN")) != 0);
-    if (disable_thp_pin || capacity_ < (4ull << 20)) {
+    const auto pin_cfg = env::read_pinned_arena_env(ram_headroom_bytes, slab_bytes, max_pin_bytes);
+    if (pin_cfg.disable_thp_pin || capacity_ < (4ull << 20)) {
         return true;
     }
 
-    uint64_t eff_headroom = ram_headroom_bytes;
-    uint64_t eff_max_pin = max_pin_bytes;
-    uint64_t eff_slab = slab_bytes;
-    if (max_pin_bytes == UINT64_MAX) {
-        if (const char* env_hm = std::getenv("EXTENSA_PIN_HEADROOM_MIB")) {
-            const long v = std::atol(env_hm);
-            if (v >= 256l && v <= 16384l) eff_headroom = static_cast<uint64_t>(v) << 20;
-        }
-        if (const char* env_sl = std::getenv("EXTENSA_PIN_SLAB_MIB")) {
-            const long v = std::atol(env_sl);
-            if (v >= 2l && v <= 4096l) eff_slab = static_cast<uint64_t>(v) << 20;
-        }
-        if (const char* env_mp = std::getenv("EXTENSA_PIN_MAX_MIB")) {
-            const long v = std::atol(env_mp);
-            if (v >= 0l) eff_max_pin = std::min(eff_max_pin, static_cast<uint64_t>(v) << 20);
-        }
-    }
+    const uint64_t eff_headroom = pin_cfg.headroom_bytes;
+    uint64_t eff_max_pin = pin_cfg.max_pin_bytes;
+    const uint64_t eff_slab = pin_cfg.slab_bytes;
 
     const uint64_t post_avail = pin_mem_available(eff_max_pin);
     uint64_t eff_avail = post_avail;
@@ -1833,12 +1799,7 @@ bool pdl_enabled() {
     const int ov = g_pdl_override.load(std::memory_order_relaxed);
     if (ov == 0) return false;
     if (ov > 0) return true;
-    static const bool env_enabled = []() {
-        if (const char* env = std::getenv("EXTENSA_PDL")) {
-            return std::atoi(env) != 0;
-        }
-        return true;  // Default ON on cc >= 9.0 (Hopper / Blackwell sm_120a)
-    }();
+    static const bool env_enabled = env::parse_env_bool("EXTENSA_PDL", true);
     return env_enabled;
 }
 
@@ -1854,10 +1815,7 @@ bool cpu_thp_enabled() {
     const int ov = g_cpu_thp_override.load(std::memory_order_relaxed);
     if (ov == 0) return false;
     if (ov > 0) return true;
-    if (const char* env = std::getenv("EXTENSA_CPU_THP"); env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return true;  // Default ON (2 MiB Transparent Hugepages on CPU MoE expert arena)
+    return env::parse_env_bool("EXTENSA_CPU_THP", true);  // Default ON (2 MiB Transparent Hugepages on CPU MoE expert arena)
 }
 
 void cpu_thp_set_override(int mode) {

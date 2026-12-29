@@ -32,20 +32,6 @@
 
 namespace extensa::models::qwen4_moe {
 
-namespace {
-
-uint32_t read_prefill_max_batch_env() {
-    if (const char* env_mb = std::getenv("EXTENSA_MAX_PREFILL_BATCH"); env_mb && env_mb[0] != '\0') {
-        const int v = std::atoi(env_mb);
-        if (v >= 256) {
-            return std::min<uint32_t>(static_cast<uint32_t>(v), PrefillMegaBatchPlan::kHardMaxBatch);
-        }
-    }
-    return PrefillMegaBatchPlan::kHardMaxBatch;
-}
-
-}  // namespace
-
 bool Qwen4Engine::forward_batch(const int32_t* token_ids,
                                 uint32_t count,
                                 bool compute_last_logits,
@@ -73,9 +59,8 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         for (uint32_t i = 0; i < count; ++i) {
             if (token_ids[i] >= 81920 && token_ids[i] < 248044) ++high_toks;
         }
-        if (const char* env_v = std::getenv("EXTENSA_DRAFT_VOCAB")) {
-            const int v = std::atoi(env_v);
-            if (v >= 0 && v <= 248320) drafter_->set_draft_vocab_limit(static_cast<uint32_t>(v));
+        if (cfg_.draft_vocab_explicit && cfg_.draft_vocab_override >= 0) {
+            drafter_->set_draft_vocab_limit(static_cast<uint32_t>(cfg_.draft_vocab_override));
         } else if (high_toks >= 48u && high_toks * 10u >= count) {
             drafter_->set_draft_vocab_limit(0u);  // full 248K for genuinely non-ASCII / multilingual prompts
         } else if (pos_ == 0) {
@@ -93,8 +78,8 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
     if (count >= gpu_prefill_min && (w_->pinned_experts.host_base() != nullptr || all_vram_prefill_ok) && active_expert_slots_ >= 320u) {
         // Phase 13B: Allocate KV pages per chunk inside forward_prefill_gpu() / forward_chunk() rather than
         // upfront for all `count` tokens so 512K-1M prefills never trigger NVMe spill on empty future pages!
-        const uint32_t max_mega_cap = read_prefill_max_batch_env();
-        const float env_cpu_share = read_prefill_cpu_share_env();
+        const uint32_t max_mega_cap = std::min<uint32_t>(cfg_.max_prefill_batch, PrefillMegaBatchPlan::kHardMaxBatch);
+        const float env_cpu_share = cfg_.prefill_cpu_share;
         const bool pinned_fp4_tc = !blas_.is_sm61() && w_->pinned_experts.is_pinned() && ops::prefill_fp4_tc_enabled();
         const uint32_t nt = drafter_ ? static_cast<uint32_t>(drafter_->config().target_layer_ids.size()) : 0u;
         const uint32_t dwin = drafter_ ? drafter_->config().sliding_window : 0u;
@@ -190,7 +175,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
     begin_prefix_lookup(prompt_ids, sys_prefix_hint);
     using Role = RadixPrefixCache::Role;
     auto save_prompt = [&]() { return save_checkpoint_entry(err, false, nullptr, Role::Prompt); };
-    const bool use_logit_cache = prefix_logit_cache_enabled();
+    const bool use_logit_cache = cfg_.prefix_logit_cache;
 
     // Build sorted unique intermediate checkpoint boundaries (system prompt + multi-turn boundaries)
     std::vector<uint32_t> ckpt_bounds;
@@ -588,8 +573,8 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
          free_slot_cursor_ >= Qwen4A3BShape::kTotalExperts);
     if (count >= gpu_prefill_min && (w_->pinned_experts.host_base() != nullptr || all_vram_prefill_ok) && active_expert_slots_ >= 320u) {
         // Phase 13B: Allocate KV pages per chunk inside forward_prefill_gpu() / forward_chunk()!
-        const uint32_t max_mega_cap = read_prefill_max_batch_env();
-        const float env_cpu_share = read_prefill_cpu_share_env();
+        const uint32_t max_mega_cap = std::min<uint32_t>(cfg_.max_prefill_batch, PrefillMegaBatchPlan::kHardMaxBatch);
+        const float env_cpu_share = cfg_.prefill_cpu_share;
         const bool pinned_fp4_tc = !blas_.is_sm61() && w_->pinned_experts.is_pinned() && ops::prefill_fp4_tc_enabled();
         const uint32_t nt = drafter_ ? static_cast<uint32_t>(drafter_->config().target_layer_ids.size()) : 0u;
         const uint32_t dwin = drafter_ ? drafter_->config().sliding_window : 0u;
@@ -696,12 +681,7 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
         return false;
     }
 
-    bool mm_cache_on = true;
-    if (const char* env_mm = std::getenv("EXTENSA_MULTIMODAL_CACHE")) {
-        if (std::string(env_mm) == "0" || std::string(env_mm) == "false" || std::string(env_mm) == "off") {
-            mm_cache_on = false;
-        }
-    }
+    const bool mm_cache_on = cfg_.multimodal_cache;
 
     // Compute a deterministic, conversation-length-invariant per-image max_pixels cap.
     // Using initial expert_cache_slots and NOT dividing by images.size() ensures earlier images

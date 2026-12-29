@@ -5,6 +5,7 @@
 // Targets: x86-64 hybrid & homogeneous CPUs (AVX2/F16C/AVX-VNNI with portable fallback).
 
 #include "cpu_nvfp4_internal.hpp"
+#include "extensa/core/runtime_config.hpp"
 #include "extensa/core/assert.hpp"
 
 namespace extensa::ops {
@@ -53,10 +54,7 @@ void CpuNvfp4Pool::init(uint32_t num_threads) {
                                 std::memory_order_relaxed);
     g_hybrid_cuda_wait.store(use_hybrid_spin_ ? 1 : 0, std::memory_order_relaxed);
     g_pcore_spin_us.store(pcore_spin_us_, std::memory_order_relaxed);
-    bool hybrid_auto_env = true;
-    if (const char* env_ha = std::getenv("EXTENSA_CPU_HYBRID_AUTO"); env_ha != nullptr && env_ha[0] != '\0') {
-        hybrid_auto_env = (std::atoi(env_ha) != 0);
-    }
+    const bool hybrid_auto_env = extensa::env::parse_env_bool("EXTENSA_CPU_HYBRID_AUTO", true);
     hybrid_auto_eligible_ = !explicit_threads_ && hybrid_auto_env &&
                             (num_pcores_ > 0u) &&
                             (topo.hybrid_default_active > num_pcores_) &&

@@ -2,6 +2,7 @@
 
 #include "extensa/core/memory.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
+#include "extensa/core/runtime_config.hpp"
 #include "extensa/core/sampling.hpp"
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
@@ -532,8 +533,10 @@ public:
               uint32_t ple_cache_mb = 0,
               bool q4_kv = false,
               bool direct_ple_explicit = false,
-              bool vram_headroom_explicit = false);
+              bool vram_headroom_explicit = false,
+              const RuntimeConfig* runtime_cfg = nullptr);
     void release();
+    const RuntimeConfig& runtime_config() const { return cfg_; }
     bool has_drafter() const { return drafter_ != nullptr && drafter_->is_loaded(); }
 
     // Reset all recurrent states (GDN states, conv histories, PLE history, KV cache position, n-gram predecessors).
@@ -813,6 +816,7 @@ private:
 
     Qwen4Weights* w_{nullptr};
     DFlash2Drafter* drafter_{nullptr};
+    RuntimeConfig cfg_{};
     Qwen4VisionEncoder vision_;
     uint32_t max_ctx_{4096};
     int32_t pos_{0};

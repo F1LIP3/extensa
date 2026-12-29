@@ -7,6 +7,7 @@
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/core/sampling.hpp"
+#include "extensa/core/runtime_config.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/server/engine_iface.hpp"
 #include "extensa/server/http_server.hpp"
@@ -360,10 +361,7 @@ bool load_api_key_file(const std::string& path, std::vector<std::string>& out_ke
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 bool sleep_retain_env_enabled() {
-    if (const char* env = std::getenv("EXTENSA_SLEEP_RETAIN_RAM")) {
-        return std::atoi(env) != 0;
-    }
-    return true;
+    return extensa::env::parse_env_bool("EXTENSA_SLEEP_RETAIN_RAM", true);
 }
 
 struct AsyncGpuWake {
@@ -764,8 +762,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
         eng.set_spec_relaxed(spec_relaxed_tau, spec_relaxed_entropy);
     }
     if (prefix_cache_opts.enabled()) {
-        const char* bf16_env = std::getenv("EXTENSA_DENSE_BF16");
-        const bool dense_bf16 = (bf16_env != nullptr && std::atoi(bf16_env) != 0);
+        const bool dense_bf16 = extensa::env::parse_env_bool("EXTENSA_DENSE_BF16", false);
         const uint32_t dense_pol_bits = dense_packing_fingerprint_bits(dev, dense_bf16);
         const uint64_t model_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
                                                             drafter ? dflash_dir : "", dense_bf16, dense_pol_bits);
@@ -1084,7 +1081,7 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
     }
     eng.set_deterministic_promotions(true);
     // Repeatable fidelity gates: exact routed-MoE sums unless EXTENSA_DETERMINISTIC_PREFILL=0.
-    if (const char* e = std::getenv("EXTENSA_DETERMINISTIC_PREFILL"); !e || e[0] == '\0' || std::atoi(e) != 0) {
+    if (extensa::env::parse_env_bool("EXTENSA_DETERMINISTIC_PREFILL", true)) {
         eng.set_deterministic_prefill(true);
     }
     std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
@@ -1223,8 +1220,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
     std::unique_ptr<Qwen4Engine> engine;
     server::ServeEngine facade;
 
-    const char* bf16_env = std::getenv("EXTENSA_DENSE_BF16");
-    const bool dense_bf16 = (bf16_env != nullptr && std::atoi(bf16_env) != 0);
+    const bool dense_bf16 = extensa::env::parse_env_bool("EXTENSA_DENSE_BF16", false);
     SleepingWeights sleeping;
     uint64_t model_fp = 0;
     const bool retain_ram = idle_sleep_sec && sleep_retain_env_enabled() &&
@@ -2199,7 +2195,7 @@ int main(int argc, char** argv) {
         if (!ple_mode_explicit && cmd != "inspect" && cmd != "dump-logits" &&
             extensa::models::qwen4_moe::high_ram_ple_host(expert_store.mode == extensa::ExpertStoreMode::Mmap)) {
             direct_ple = false;
-            const bool auto_cache = (ple_cache_mb == 0u) && (std::getenv("EXTENSA_PLE_CACHE_MB") == nullptr);
+            const bool auto_cache = (ple_cache_mb == 0u) && (extensa::env::get_nonempty_env("EXTENSA_PLE_CACHE_MB") == nullptr);
 #ifndef _WIN32
             std::fprintf(stderr, "[extensa] PLE: buffered page-cache reads%s (>= 48 GiB RAM auto policy; "
                                  "--direct-ple forces O_DIRECT)\n", auto_cache ? " + 256 MiB row cache" : "");

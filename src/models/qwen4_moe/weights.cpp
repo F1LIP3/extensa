@@ -349,8 +349,7 @@ inline float bf16_bits_to_f32(uint16_t b) {
 enum class F32Transform { Identity, AddOne, NegExp };
 
 bool load_profile_enabled() {
-    const char* env = std::getenv("EXTENSA_LOAD_PROFILE");
-    return env != nullptr && std::atoi(env) != 0;
+    return extensa::env::parse_env_bool("EXTENSA_LOAD_PROFILE", false);
 }
 
 struct ExpertCopyOp {
@@ -1547,8 +1546,7 @@ bool Qwen4Weights::load(const std::string& dir,
     }
     SafeTensorsArchive& ar = pre ? pre->ar : local_ar;
 
-    const bool dense_bf16 =
-        (std::getenv("EXTENSA_DENSE_BF16") != nullptr && std::atoi(std::getenv("EXTENSA_DENSE_BF16")) != 0);
+    const bool dense_bf16 = extensa::env::parse_env_bool("EXTENSA_DENSE_BF16", false);
     const MemoryPlan plan = compute_memory_plan(config, dev, ctx_tokens, /*fp8_dense=*/!dense_bf16, /*q4_kv=*/q4_kv);
     const bool use_sc6 = (expert_store.mode != ExpertStoreMode::Mmap) && plan.sc6_scales;
     // A changed device plan invalidates the slot format even on the same model.
@@ -2127,7 +2125,7 @@ bool Qwen4Weights::map_expert_store(const std::string& dir, const SafeTensorsArc
     // One-shot bulk reads (warm-cache hydration) ask for readahead explicitly via advise_willneed().
     MapAdvice advice = MapAdvice::Random;
     const char* advice_name = "random";
-    if (const char* env = std::getenv("EXTENSA_EXPERT_STORE_MADV")) {
+    if (const char* env = extensa::env::get_nonempty_env("EXTENSA_EXPERT_STORE_MADV")) {
         const std::string v = env;
         if (v == "normal") {
             advice = MapAdvice::Normal;
@@ -2169,9 +2167,11 @@ bool Qwen4Weights::allocate_expert_cache(uint32_t ctx_tokens,
     const uint64_t max_pool_slots =
         S::kTotalExperts + max_kv_pages * slots_per_kv_page + all_vram_prefill_reserve_slots();
     uint32_t target_slots = static_cast<uint32_t>(std::min<uint64_t>(cache_pool / slot_bytes, max_pool_slots));
-    if (const char* env_max = std::getenv("EXTENSA_MAX_VRAM_SLOTS")) {
-        const int v = std::atoi(env_max);
-        if (v >= 0) target_slots = std::min<uint32_t>(target_slots, static_cast<uint32_t>(v));
+    if (const char* env_max = extensa::env::get_nonempty_env("EXTENSA_MAX_VRAM_SLOTS")) {
+        const auto v = extensa::env::parse_i64_value(env_max);
+        if (v.has_value() && *v >= 0) {
+            target_slots = static_cast<uint32_t>(std::min<int64_t>(target_slots, *v));
+        }
     }
     // Retry with small step-down (-4 slots) if fragmented cudaMalloc declines the exact boundary
     while (target_slots > 0u) {

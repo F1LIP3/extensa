@@ -1,6 +1,7 @@
 #include "extensa/models/qwen4_moe/vision_npu.hpp"
 #include "vision_npu_probe.hpp"
 
+#include "extensa/core/runtime_config.hpp"
 #include "extensa/core/win_compat.hpp"
 
 #include <algorithm>
@@ -820,12 +821,8 @@ NpuVisionPrecision npu_vision_env_precision() {
 }
 
 uint32_t npu_vision_env_max_patches() {
-    const char* v = std::getenv("EXTENSA_NPU_VISION_MAX_PATCHES");
-    if (v == nullptr || v[0] == '\0') return 2048u;
-    const long parsed = std::strtol(v, nullptr, 10);
-    if (parsed < 256l) return 256u;
-    if (parsed > 3200l) return 3200u;
-    return static_cast<uint32_t>(parsed);
+    return static_cast<uint32_t>(
+        extensa::env::parse_env_i64("EXTENSA_NPU_VISION_MAX_PATCHES", 2048, 256, 3200, /*clamp=*/true));
 }
 
 std::string default_npu_vision_cache_dir() {

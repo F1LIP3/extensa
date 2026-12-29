@@ -1,6 +1,7 @@
 #include "extensa/core/io_uring_store.hpp"
 
 #include "extensa/core/assert.hpp"
+#include "extensa/core/runtime_config.hpp"
 
 bool extensa::IoUringStore::needs_bounce(const IoReadReq& r) {
     if (r.file_offset % kBlockAlign == 0 && r.nbytes % kBlockAlign == 0 &&
@@ -75,14 +76,7 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
     // Allow full V<=16 decode PLE batches (up to 256 misses) to stay single-shot async without mid-batch sync.
     if (queue_depth >= 128u && queue_depth < 256u) queue_depth = 256u;
 
-    timeout_ms_ = kDefaultTimeoutMs;
-    if (const char* env_to = std::getenv("EXTENSA_IOURING_TIMEOUT_MS"); env_to && env_to[0] != '\0') {
-        char* end = nullptr;
-        const unsigned long v = std::strtoul(env_to, &end, 10);
-        if (end != env_to && *end == '\0') {
-            timeout_ms_ = static_cast<uint32_t>(std::min<unsigned long>(v, 600000ul));
-        }
-    }
+    timeout_ms_ = env::read_iouring_timeout_ms_env(kDefaultTimeoutMs);
 
     HANDLE iocp = ::CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
     if (iocp == nullptr) {
@@ -437,14 +431,9 @@ namespace extensa {
 namespace {
 
 uint32_t desired_io_workers() {
-    if (const char* env = std::getenv("EXTENSA_IOURING_WORKERS"); env && env[0] != '\0') {
-        const int v = std::atoi(env);
-        if (v <= 1) return 1u;
-        return static_cast<uint32_t>(std::min(v, 16));
-    }
     const unsigned hw = std::thread::hardware_concurrency();
-    if (hw <= 2u) return 1u;
-    return std::clamp<uint32_t>(hw / 2u, 2u, 8u);
+    const uint32_t auto_workers = (hw <= 2u) ? 1u : std::clamp<uint32_t>(hw / 2u, 2u, 8u);
+    return env::read_iouring_workers_env(auto_workers);
 }
 
 }  // namespace
@@ -843,14 +832,7 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
     // Allow full V<=16 decode PLE batches (up to 256 misses) to stay single-shot async without mid-batch sync.
     if (queue_depth >= 128u && queue_depth < 256u) queue_depth = 256u;
 
-    timeout_ms_ = kDefaultTimeoutMs;
-    if (const char* env_to = std::getenv("EXTENSA_IOURING_TIMEOUT_MS"); env_to && env_to[0] != '\0') {
-        char* end = nullptr;
-        const unsigned long v = std::strtoul(env_to, &end, 10);
-        if (end != env_to && *end == '\0') {
-            timeout_ms_ = static_cast<uint32_t>(std::min<unsigned long>(v, 600000ul));
-        }
-    }
+    timeout_ms_ = env::read_iouring_timeout_ms_env(kDefaultTimeoutMs);
 
     int flags = O_RDONLY | O_CLOEXEC | (use_direct_io ? O_DIRECT : 0);
     fds_.reserve(paths.size());
@@ -920,11 +902,8 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
     // btrfs/dm-crypt workers spend most of their time blocked on extent/NVMe I/O wait, so scaling up to
     // logical core count (clamped [8, 24]) doubles NVMe queue fill without starving AVX-VNNI MoE threads.
     {
-        uint32_t nw = std::clamp<uint32_t>(std::max<uint32_t>(1u, std::thread::hardware_concurrency()), 8u, 24u);
-        if (const char* env = std::getenv("EXTENSA_IOURING_WORKERS"); env && env[0] != '\0') {
-            const int v = std::atoi(env);
-            if (v >= 1) nw = static_cast<uint32_t>(std::clamp(v, 1, 32));
-        }
+        const uint32_t auto_nw = std::clamp<uint32_t>(std::max<uint32_t>(1u, std::thread::hardware_concurrency()), 8u, 24u);
+        const uint32_t nw = env::read_iouring_workers_env(auto_nw);
         unsigned iowq_vals[2] = {nw, 0u};
         (void) io_uring_register_iowq_max_workers(ring_, iowq_vals);
     }

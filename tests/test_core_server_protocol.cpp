@@ -1,4 +1,5 @@
 #include "test_common.hpp"
+#include "extensa/core/runtime_config.hpp"
 #include "extensa/server/gemini_protocol.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "test_w2_sc6.hpp"
@@ -3021,4 +3022,118 @@ void test_gemini_protocol() {
                    usage.get("cachedContentTokenCount")->as_i64() == 2 && usage.get("thoughtsTokenCount")->as_i64() == 1);
     EXTENSA_ASSERT(format_gemini_sse(json) == "data: " + json + "\n\n");
     std::printf("[PASS] gemini_protocol (history, tools, images, config, errors, JSON and SSE)\n");
+}
+
+void test_runtime_config_env() {
+    using namespace extensa;
+    using namespace extensa::env;
+
+    // Pure parser dialect & edge-case checks.
+    EXTENSA_ASSERT(!parse_bool_value("").has_value());
+    EXTENSA_ASSERT(!parse_bool_value("   ").has_value());
+    EXTENSA_ASSERT(!parse_bool_value("bogus").has_value());
+    for (const char* t : {"1", "true", "TRUE", "on", "Yes", " 2 "}) {
+        const auto v = parse_bool_value(t);
+        EXTENSA_ASSERT(v.has_value() && *v);
+    }
+    for (const char* f : {"0", "false", "FALSE", "off", "No", " 0 "}) {
+        const auto v = parse_bool_value(f);
+        EXTENSA_ASSERT(v.has_value() && !*v);
+    }
+    EXTENSA_ASSERT(!parse_i64_value("").has_value());
+    EXTENSA_ASSERT(!parse_i64_value("12x").has_value());
+    EXTENSA_ASSERT(parse_i64_value("-42").value_or(0) == -42);
+    EXTENSA_ASSERT(!parse_u64_value("-1").has_value());
+    EXTENSA_ASSERT(parse_u64_value("120000").value_or(0) == 120000ull);
+    EXTENSA_ASSERT(!parse_f32_value("nan").has_value());
+    EXTENSA_ASSERT(!parse_f32_value("inf").has_value());
+    EXTENSA_ASSERT(parse_f32_value("0.5").value_or(0.0f) == 0.5f);
+
+    struct ScopedEnvVar {
+        std::string key;
+        bool had{false};
+        std::string prev;
+        ScopedEnvVar(const char* k, const char* v) : key(k) {
+            if (const char* old = std::getenv(k)) {
+                had = true;
+                prev = old;
+            }
+            if (v) compat::set_env(k, v);
+            else compat::unset_env(k);
+        }
+        ~ScopedEnvVar() {
+            if (had) compat::set_env(key.c_str(), prev.c_str());
+            else compat::unset_env(key.c_str());
+        }
+    };
+
+    // Empty-string ("") must keep defaults (never clamp to 0 or turn default-ON features OFF).
+    {
+        ScopedEnvVar g1("EXTENSA_PDL", "");
+        ScopedEnvVar g2("EXTENSA_SLEEP_RETAIN_RAM", "");
+        ScopedEnvVar g3("EXTENSA_VRAM_KV_PAGES", "");
+        ScopedEnvVar g4("EXTENSA_MAX_VRAM_SLOTS", "");
+        ScopedEnvVar g5("EXTENSA_PIN_MAX_MIB", "");
+        ScopedEnvVar g6("EXTENSA_DRAFT_VOCAB", "");
+        ScopedEnvVar g7("EXTENSA_PLE_CACHE_MB", "");
+        ScopedEnvVar g8("EXTENSA_DENSE_BF16", "");
+        ScopedEnvVar g9("EXTENSA_KV_NVME_SPILL", "");
+        const RuntimeConfig cfg = RuntimeConfig::from_env();
+        EXTENSA_ASSERT(cfg.pdl_enabled);
+        EXTENSA_ASSERT(cfg.sleep_retain_ram);
+        EXTENSA_ASSERT(cfg.vram_kv_pages_override == -1);
+        EXTENSA_ASSERT(cfg.max_vram_slots_override == -1);
+        EXTENSA_ASSERT(cfg.pin_max_bytes == UINT64_MAX);
+        EXTENSA_ASSERT(!cfg.draft_vocab_explicit && cfg.draft_vocab_override == -1);
+        EXTENSA_ASSERT(!cfg.ple_cache_mb_explicit && cfg.ple_cache_mb_override == 0u);
+        EXTENSA_ASSERT(!cfg.dense_bf16);
+        EXTENSA_ASSERT(cfg.kv_nvme_spill);
+    }
+
+    // Unified multi-site parsers: EXTENSA_PCORE_SPIN_US ([0, 500]) & EXTENSA_IOURING_WORKERS ([1, 32]).
+    {
+        ScopedEnvVar g1("EXTENSA_PCORE_SPIN_US", "9999");
+        EXTENSA_ASSERT(read_pcore_spin_us_env() == 500u);
+    }
+    {
+        ScopedEnvVar g1("EXTENSA_PCORE_SPIN_US", "-10");
+        EXTENSA_ASSERT(read_pcore_spin_us_env() == 0u);
+    }
+    {
+        ScopedEnvVar g1("EXTENSA_PCORE_SPIN_US", "garbage");
+        EXTENSA_ASSERT(read_pcore_spin_us_env() == 35u);
+    }
+    {
+        ScopedEnvVar g1("EXTENSA_IOURING_WORKERS", "0");
+        EXTENSA_ASSERT(read_iouring_workers_env(6u) == 6u);
+    }
+    {
+        ScopedEnvVar g1("EXTENSA_IOURING_WORKERS", "abc");
+        EXTENSA_ASSERT(read_iouring_workers_env(6u) == 6u);
+    }
+    {
+        ScopedEnvVar g1("EXTENSA_IOURING_WORKERS", "64");
+        EXTENSA_ASSERT(read_iouring_workers_env(6u) == 32u);
+    }
+
+    // Valid overrides & uniform boolean parsing ("off"/"false"/"true"/"on").
+    {
+        ScopedEnvVar g1("EXTENSA_PDL", "off");
+        ScopedEnvVar g2("EXTENSA_KV_NVME_SPILL", "false");
+        ScopedEnvVar g3("EXTENSA_QSA_SUBPROFILE", "true");
+        ScopedEnvVar g4("EXTENSA_MOE_SUBPROFILE", "false");
+        ScopedEnvVar g5("EXTENSA_DRAFT_VOCAB", "32768");
+        ScopedEnvVar g6("EXTENSA_MAX_PREFILL_BATCH", "4096");
+        ScopedEnvVar g7("EXTENSA_PIN_MAX_MIB", "1024");
+        const RuntimeConfig cfg = RuntimeConfig::from_env();
+        EXTENSA_ASSERT(!cfg.pdl_enabled);
+        EXTENSA_ASSERT(!cfg.kv_nvme_spill);
+        EXTENSA_ASSERT(cfg.qsa_subprofile);
+        EXTENSA_ASSERT(!cfg.moe_subprofile);
+        EXTENSA_ASSERT(cfg.draft_vocab_explicit && cfg.draft_vocab_override == 32768);
+        EXTENSA_ASSERT(cfg.max_prefill_batch == 4096u);
+        EXTENSA_ASSERT(cfg.pin_max_bytes == (1024ull << 20));
+    }
+
+    std::printf("[PASS] runtime_config_env (empty-string defaults, bool dialects, unified bounds)\n");
 }

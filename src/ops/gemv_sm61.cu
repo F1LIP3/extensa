@@ -1,4 +1,5 @@
 #include "gemv_common.cuh"
+#include "extensa/core/runtime_config.hpp"
 
 #include <cstdlib>
 #include <mutex>
@@ -871,8 +872,7 @@ nvfp4_grouped_down_tiled_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ 
 
 static bool sm61_moe_tiled_enabled() {
     // Read per call (cheap next to a kernel launch) so tests can A/B in-process.
-    const char* env = std::getenv("EXTENSA_SM61_MOE_TILED");
-    return !(env != nullptr && std::atoi(env) == 0);
+    return extensa::env::parse_env_bool("EXTENSA_SM61_MOE_TILED", true);
 }
 
 // sm_61 conflict-free shared-memory FP32-staged grouped NVFP4 Gate + Up + SwiGLU kernel (FP16 input fallback).

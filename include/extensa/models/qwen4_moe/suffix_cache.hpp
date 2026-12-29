@@ -1,5 +1,7 @@
 #pragma once
 
+#include "extensa/core/runtime_config.hpp"
+
 // Cross-request 4-way set-associative suffix ring cache (ported from qwengine 2.0
 // src/text/prompt_lookup.cpp, Apache 2.0). Bounded fixed memory (~2.25 MiB lazily
 // allocated on first recorded output), O(1) 4-way LRU lookup over windows 8 and 4,
@@ -46,11 +48,7 @@ public:
     };
 
     static bool env_enabled() {
-        const char* env = std::getenv("EXTENSA_SUFFIX_CACHE");
-        if (env != nullptr && env[0] != '\0') {
-            return std::atoi(env) != 0;
-        }
-        return true;
+        return extensa::env::parse_env_bool("EXTENSA_SUFFIX_CACHE", true);
     }
 
     void cache_env_setting() {

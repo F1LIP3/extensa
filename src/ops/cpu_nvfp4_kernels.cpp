@@ -5,6 +5,7 @@
 // Targets: Linux/Windows x86-64 (optional WAITPKG/TPAUSE with portable pause fallback).
 
 #include "cpu_nvfp4_internal.hpp"
+#include "extensa/core/runtime_config.hpp"
 
 namespace extensa::ops {
 namespace cpu_nvfp4_detail {
@@ -17,11 +18,7 @@ std::atomic<int> g_hybrid_cuda_wait{-1};
 std::atomic<uint32_t> g_pcore_spin_us{35u};
 
 uint32_t read_pcore_spin_us_env() {
-    if (const char* env_ps = std::getenv("EXTENSA_PCORE_SPIN_US"); env_ps && env_ps[0] != '\0') {
-        const int v = std::atoi(env_ps);
-        if (v >= 0 && v <= 20000) return static_cast<uint32_t>(v);
-    }
-    return 35u;
+    return extensa::env::read_pcore_spin_us_env();
 }
 
 }  // namespace cpu_nvfp4_detail

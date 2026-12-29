@@ -695,7 +695,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
 
     // Pre-plan against the slot count left after this batch's KV pages are carved, BEFORE allocating them, so an
     // oversized batch splits immediately without paying full-batch KV allocation.
-    const float env_cpu_share_pre = read_prefill_cpu_share_env();
+    const float env_cpu_share_pre = cfg_.prefill_cpu_share;
     const bool hybrid_candidate = (env_cpu_share_pre != 0.0f) && (cpu_pool_.num_threads() > 0u) &&
                                   !host_released && (batch >= prefill_hybrid_min_batch(env_cpu_share_pre));
     {
@@ -716,7 +716,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
         deferred_active_slots_ = active_expert_slots_;
     }
 
-    const float env_cpu_share = read_prefill_cpu_share_env();
+    const float env_cpu_share = cfg_.prefill_cpu_share;
     const bool experts_pinned = w_->pinned_experts.is_pinned() || w_->pinned_experts.is_partially_pinned();
     const bool auto_disable_hybrid_pinned_fp4 =
         (env_cpu_share < 0.0f) && !pf_f32 && (batch >= 1024u) &&
@@ -1498,10 +1498,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     bool s57_probe_pending = false;
     double s57_pending_cpu_ms = 0.0;
 
-    static const bool moe_subprofile = []() {
-        const char* env = std::getenv("EXTENSA_MOE_SUBPROFILE");
-        return (env != nullptr && env[0] != '\0' && env[0] != '0');
-    }();
+    const bool moe_subprofile = cfg_.moe_subprofile;
 
     int cur_cuda_dev = 0;
     {
@@ -1581,10 +1578,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     uint32_t sub_unpinned_bounce_layers = 0u;
     uint32_t sub_cross_layer_bufs = 0u;
 
-    const bool qsa_subprofile = []() -> bool {
-        if (const char* e = std::getenv("EXTENSA_QSA_SUBPROFILE"); e && e[0] == '1' && e[1] == '\0') return true;
-        return false;
-    }();
+    const bool qsa_subprofile = cfg_.qsa_subprofile;
     double qsa_sub_deq_ms = 0.0, qsa_sub_proj_ms = 0.0, qsa_sub_kv_ms = 0.0;
     double qsa_sub_idx_score_ms = 0.0, qsa_sub_idx_topk_ms = 0.0;
     double qsa_sub_attn_dense_ms = 0.0, qsa_sub_attn_sparse_ms = 0.0, qsa_sub_out_ms = 0.0;

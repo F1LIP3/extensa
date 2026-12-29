@@ -1,6 +1,7 @@
 #pragma once
 
 #include "extensa/core/memory.hpp"
+#include "extensa/core/runtime_config.hpp"
 #include "extensa/models/qwen4_moe/shape.hpp"
 
 #include <cstdint>
@@ -47,19 +48,13 @@ struct DenseNvfp4Policy {
 };
 
 inline bool vram_reclaim_enabled() {
-    if (const char* v = std::getenv("EXTENSA_VRAM_RECLAIM"); v != nullptr && v[0] != '\0') {
-        return std::atoi(v) != 0;
-    }
-    return true;
+    return extensa::env::parse_env_bool("EXTENSA_VRAM_RECLAIM", true);
 }
 
 // Opt-in dense weight compression (router_gate BF16->Q6_32, hc.up FP8->Q6_256).
 // Kept OFF by default to preserve zero-KLD exact routing and native FP8-TC 1-launch decode HC.
 inline bool vram_reclaim_weights_enabled() {
-    if (const char* v = std::getenv("EXTENSA_VRAM_RECLAIM_WEIGHTS"); v != nullptr && v[0] != '\0') {
-        return std::atoi(v) != 0;
-    }
-    return false;
+    return extensa::env::parse_env_bool("EXTENSA_VRAM_RECLAIM_WEIGHTS", false);
 }
 
 inline bool df2_kv_int8_enabled() {
@@ -71,8 +66,8 @@ inline bool df2_kv_int8_enabled() {
 // Auto enables SC6 on VRAM-constrained GPUs (saves 48 KiB/expert: -480 MiB host RAM, +92..95 slots on 8 GB GPUs)
 // and disables SC6 when all 10,240 legacy 8-bit experts + >= 1,024 KV surplus slots already fit in VRAM (24+ GB GPUs).
 inline int sc6_scales_env_override() {
-    if (const char* v = std::getenv("EXTENSA_SC6_SCALES"); v != nullptr && v[0] != '\0') {
-        return std::atoi(v) != 0 ? 1 : 0;
+    if (const auto ov = extensa::env::parse_env_opt_bool("EXTENSA_SC6_SCALES"); ov.has_value()) {
+        return *ov ? 1 : 0;
     }
     return -1;
 }

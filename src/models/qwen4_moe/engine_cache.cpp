@@ -22,10 +22,7 @@
 namespace extensa::models::qwen4_moe {
 
 bool prefix_logit_cache_enabled() {
-    if (const char* env = std::getenv("EXTENSA_PREFIX_LOGIT_CACHE"); env && env[0] != '\0') {
-        return !(env[0] == '0' && env[1] == '\0');
-    }
-    return true;
+    return extensa::env::parse_env_bool("EXTENSA_PREFIX_LOGIT_CACHE", true);
 }
 
 std::vector<uint32_t> compact_prefill_ckpt_bounds(uint32_t start_off,
@@ -310,7 +307,7 @@ bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushe
                                                /*prune_superseded_ancestors=*/true);
     flushed += leaf_flushed;
     // Also persist raw 992 KB boundary logit sidecars for cached leaf checkpoints on disk!
-    if (prefix_logit_cache_enabled() && !disk_cache_dir_.empty()) {
+    if (cfg_.prefix_logit_cache && !disk_cache_dir_.empty()) {
         for (const auto& le : prefix_logit_cache_.entries()) {
             if (le.tokens.size() >= disk_cache_.min_persist_tokens() && !le.logits.empty()) {
                 std::string lerr;

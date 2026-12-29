@@ -1,6 +1,7 @@
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 
 #include "extensa/core/json.hpp"
+#include "extensa/core/runtime_config.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/models/qwen4_moe/config.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
@@ -531,25 +532,16 @@ void SpecCostModel::observe_round(uint32_t W_verified,
 }
 
 bool SamSkipController::env_enabled() {
-    const char* env = std::getenv("EXTENSA_SAM_SKIP_DRAFT");
-    if (env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return true;
+    return extensa::env::parse_env_bool("EXTENSA_SAM_SKIP_DRAFT", true);
 }
 
 uint32_t SamSkipController::env_min_match() {
-    const char* env = std::getenv("EXTENSA_SAM_SKIP_MIN_MATCH");
-    if (env != nullptr && env[0] != '\0') {
-        const int v = std::atoi(env);
-        return static_cast<uint32_t>(std::clamp(v, 3, 64));
-    }
-    return 5u;
+    return static_cast<uint32_t>(
+        extensa::env::parse_env_i64("EXTENSA_SAM_SKIP_MIN_MATCH", 5, 3, 64, /*clamp=*/true));
 }
 
 bool SamSkipController::env_min_match_explicit() {
-    const char* env = std::getenv("EXTENSA_SAM_SKIP_MIN_MATCH");
-    return (env != nullptr && env[0] != '\0');
+    return extensa::env::get_nonempty_env("EXTENSA_SAM_SKIP_MIN_MATCH") != nullptr;
 }
 
 bool SamSkipController::should_skip(uint32_t match_len,

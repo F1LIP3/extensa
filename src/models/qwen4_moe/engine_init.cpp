@@ -43,9 +43,7 @@ namespace extensa::models::qwen4_moe {
 // Qwen4Engine::init); the token loop only reads the cached struct. unset/empty = off, "0" = off.
 namespace {
 bool read_w5_env(const char* name) {
-    const char* v = std::getenv(name);
-    if (v == nullptr || v[0] == '\0') return false;
-    return std::atoi(v) != 0;
+    return extensa::env::parse_env_bool(name, false);
 }
 }  // namespace
 
@@ -607,9 +605,11 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
                        uint32_t ple_cache_mb,
                        bool q4_kv,
                        bool direct_ple_explicit,
-                       bool vram_headroom_explicit) {
+                       bool vram_headroom_explicit,
+                       const RuntimeConfig* runtime_cfg) {
     using S = Qwen4A3BShape;
     release();
+    cfg_ = (runtime_cfg != nullptr) ? *runtime_cfg : RuntimeConfig::from_env();
     w_ = weights;
     drafter_ = (drafter && drafter->is_loaded()) ? drafter : nullptr;
     max_ctx_ = max_ctx;
@@ -628,10 +628,9 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     sam_min_match_ = SamSkipController::env_min_match();
     sam_min_explicit_ = SamSkipController::env_min_match_explicit();
     if (!spec_relaxed_override_) spec_relaxed_ = spec_relaxed_from_env();
-    // Even an empty override disables automatic vocabulary expansion.
-    draft_vocab_explicit_ = std::getenv("EXTENSA_DRAFT_VOCAB") != nullptr;
-    if (const char* e = std::getenv("EXTENSA_DETERMINISTIC_PREFILL"); e && e[0] != '\0') {
-        deterministic_prefill_ = std::atoi(e) != 0;
+    draft_vocab_explicit_ = cfg_.draft_vocab_explicit;
+    if (cfg_.deterministic_prefill_explicit) {
+        deterministic_prefill_ = cfg_.deterministic_prefill;
     }
 
     if (!cuda_stream_create(stream_, err)) return false;
@@ -674,15 +673,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         if (!cuda_event_create(ps.ev_done, err)) return false;
         ps.active = false;
     }
-    const uint32_t hw_threads = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
-    uint32_t cpu_threads = 0u;  // 0 = auto physical-core default via discover_cpu_topology()
-    if (const char* env_t = std::getenv("EXTENSA_CPU_THREADS")) {
-        const int v = std::atoi(env_t);
-        if (v >= 1) {
-            cpu_threads = std::clamp(static_cast<uint32_t>(v), 1u, hw_threads);
-        }
-    }
-    cpu_pool_.init(cpu_threads);
+    cpu_pool_.init(cfg_.cpu_threads);
     const uint64_t slot_bytes = (w_ != nullptr) ? w_->expert_layout.slot_bytes : S::kExpertSlotBytes;
     // Deliverable 3: Best-effort 2 MiB Transparent Hugepages (EXTENSA_CPU_THP=1 default) on RAM expert arena.
     if (w_ != nullptr && w_->pinned_experts.host_base() != nullptr && !w_->pinned_experts.is_file_backed()) {
@@ -863,7 +854,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     // 2. Stage 4 R1: Allocate Unified VRAM Expert Cache AFTER runtime_vram_ and blas_ are allocated!
     if (w_->expert_cache_vram.base() == nullptr && w_->pinned_experts.host_base() != nullptr) {
         const uint64_t hm_mib = resolve_vram_headroom_mib(
-            vram_headroom_mib, vram_headroom_explicit, std::getenv("EXTENSA_VRAM_HEADROOM_MIB"));
+            vram_headroom_mib, vram_headroom_explicit, extensa::env::get_nonempty_env("EXTENSA_VRAM_HEADROOM_MIB"));
         if (!w_->allocate_expert_cache(max_ctx_, hm_mib << 20, err, q4_kv_)) return false;
     }
 
@@ -887,22 +878,14 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         const uint32_t borrow_cap_pages = std::max<uint32_t>(
             4u, (std::min<uint32_t>(w_->expert_cache_slots, S::kTotalExperts) / 10u) / slots_pp);
         vram_kv_page_cap_ = std::min<uint32_t>(max_kv_pages_, surplus_pages + borrow_cap_pages);
-        if (const char* env_vp = std::getenv("EXTENSA_VRAM_KV_PAGES")) {
-            const int v = std::atoi(env_vp);
-            if (v >= 0) vram_kv_page_cap_ = std::min<uint32_t>(max_kv_pages_, static_cast<uint32_t>(v));
+        if (cfg_.vram_kv_pages_override >= 0) {
+            vram_kv_page_cap_ = std::min<uint32_t>(max_kv_pages_, static_cast<uint32_t>(cfg_.vram_kv_pages_override));
         }
-        nvme_spill_enabled_ = true;
-        if (const char* env_ns = std::getenv("EXTENSA_KV_NVME_SPILL")) {
-            if (env_ns[0] == '0' && env_ns[1] == '\0') nvme_spill_enabled_ = false;
-        }
+        nvme_spill_enabled_ = cfg_.kv_nvme_spill;
         expert_pin_initial_cap_bytes_ = (w_->pinned_experts.host_base() != nullptr)
                                             ? w_->pinned_experts.pinned_bytes()
                                             : 0ull;
-        host_kv_page_cap_ = UINT32_MAX;  // auto: spill only when MemAvailable < 4 GiB headroom
-        if (const char* env_hc = std::getenv("EXTENSA_KV_HOST_CAP_PAGES"); env_hc && env_hc[0] != '\0') {
-            const int v = std::atoi(env_hc);
-            if (v >= 0) host_kv_page_cap_ = static_cast<uint32_t>(v);
-        }
+        host_kv_page_cap_ = cfg_.kv_host_cap_pages;  // UINT32_MAX = auto: spill only when MemAvailable < 4 GiB headroom
         host_kv_pages_ = 0;
         nvme_spilled_pages_ = 0;
         nvme_next_slot_ = 0;
@@ -1335,18 +1318,9 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     igpu_frac_ = 0.45f;
 #ifdef ENABLE_EXPERIMENTAL_VK_IGPU
     {
-        bool want_igpu = false;
-        if (const char* env_ig = std::getenv("EXTENSA_IGPU")) {
-            want_igpu = (std::atoi(env_ig) != 0);
-        }
-        if (const char* env_mu = std::getenv("EXTENSA_IGPU_MIN_U")) {
-            const int v = std::atoi(env_mu);
-            if (v >= 2 && v <= 64) igpu_min_u_ = static_cast<uint32_t>(v);
-        }
-        if (const char* env_fr = std::getenv("EXTENSA_IGPU_FRAC")) {
-            const float f = static_cast<float>(std::atof(env_fr));
-            if (f > 0.05f && f <= 1.0f) igpu_frac_ = f;
-        }
+        bool want_igpu = cfg_.igpu_enabled;
+        igpu_min_u_ = cfg_.igpu_min_u;
+        igpu_frac_ = cfg_.igpu_frac;
         // VK_EXT_external_memory_host imports anonymous host RAM; a file-backed expert store cannot be imported.
         if (want_igpu && w_->pinned_experts.is_file_backed()) {
             std::fprintf(stderr, "[extensa] iGPU MoE co-processor disabled: not supported with --expert-store mmap\n");
@@ -1372,12 +1346,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         req_ple_mb = (!direct_ple_explicit && high_ram_ple_host(w_->expert_store.mode == ExpertStoreMode::Mmap))
                          ? PleCacheLayout::kMaxMb
                          : default_ple_cache_mb_for_host_ram(mem_tot);
-        if (const char* env_ple = std::getenv("EXTENSA_PLE_CACHE_MB"); env_ple && env_ple[0] != '\0') {
-            char* end = nullptr;
-            const unsigned long v = std::strtoul(env_ple, &end, 10);
-            if (end != env_ple && *end == '\0' && v >= 1ul) {
-                req_ple_mb = static_cast<uint32_t>(std::min<unsigned long>(v, PleCacheLayout::kMaxMb));
-            }
+        if (cfg_.ple_cache_mb_explicit && cfg_.ple_cache_mb_override >= 1u) {
+            req_ple_mb = std::min<uint32_t>(cfg_.ple_cache_mb_override, PleCacheLayout::kMaxMb);
         }
     }
     ple_cache_layout_ = compute_ple_cache_layout(req_ple_mb);
@@ -1445,8 +1415,8 @@ bool Qwen4Engine::open_nvme_spill_file(std::string& err) {
     if (nvme_spill_fd_ >= 0) return true;
 #endif
     std::string dir;
-    if (const char* env_dir = std::getenv("EXTENSA_KV_SPILL_DIR"); env_dir && env_dir[0] != '\0') {
-        dir = env_dir;
+    if (!cfg_.kv_spill_dir.empty()) {
+        dir = cfg_.kv_spill_dir;
     } else if (disk_cache_.enabled() && !disk_cache_.cache_dir().empty()) {
         dir = disk_cache_.cache_dir();
     } else {

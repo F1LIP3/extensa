@@ -1,4 +1,5 @@
 #define EXTENSA_WIN_COMPAT_NET
+#include "extensa/core/runtime_config.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/server/http_server.hpp"
 #include "extensa/server/anthropic_protocol.hpp"
@@ -1205,10 +1206,7 @@ struct GenerationCallbacks {
 };
 
 bool idle_think_compact_enabled() {
-    if (const char* env = std::getenv("EXTENSA_IDLE_THINK_COMPACT"); env && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return true;
+    return extensa::env::parse_env_bool("EXTENSA_IDLE_THINK_COMPACT", true);
 }
 
 struct PendingThinkCompact {
