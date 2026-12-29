@@ -173,7 +173,7 @@ inline void test_w5_gdn_conv_silu_recurrent_parity() {
         EXTENSA_ASSERT_MSG(extensa::cuda_copy_d2d_async(hist_f, hist0, 3 * STRIDE * sizeof(float), stream, err), err.c_str());
 
         // Unfused: preprocess (conv+SiLU+L2norm -> qkv/gate/beta/hist) then recurrent FP16 delta rule.
-        EXTENSA_ASSERT_MSG(dflash2_kernels::gdn_conv_silu_preprocess_window(
+        EXTENSA_ASSERT_MSG(extensa::models::qwen4_moe::kernels::gdn_conv_silu_preprocess_window(
                                hist_ref, conv_in, conv_w, qkv_ref, alpha, beta_in, dt_bias, a_negexp,
                                gate_ref, beta_ref, B, STRIDE, KD, HK, HV, 128u, EPS, stream, err,
                                /*write_hist=*/c.write_state, c.split, c.tree),

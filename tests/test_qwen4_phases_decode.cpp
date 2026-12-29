@@ -2169,7 +2169,7 @@ static void test_phase14b_spec_decode_fuse() {
                                                              nullptr, 0, 0, stream, err, gc.wh, gc.bsplit), err.c_str());
             EXTENSA_ASSERT_MSG(kernels::gdn_preprocess_window(d_qo0, d_a0, d_b0, d_dt, d_an, go0, bo0,
                                                               gc.B, kQkv, kKey, kHk, kHv, kHd, 1e-6f, stream, err), err.c_str());
-            EXTENSA_ASSERT_MSG(dflash2_kernels::gdn_conv_silu_preprocess_window(
+            EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_preprocess_window(
                                    d_h1, d_qin, d_cw, d_qo1, d_a1, d_b1, d_dt, d_an, go1, bo1,
                                    gc.B, kQkv, kKey, kHk, kHv, kHd, 1e-6f, stream, err, gc.wh, gc.bsplit), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
@@ -2222,7 +2222,7 @@ static void test_phase14b_spec_decode_fuse() {
             EXTENSA_ASSERT_MSG(kernels::moe_router_top8(d_rlog, d_id0, d_w0, stream, err, B), err.c_str());
             EXTENSA_ASSERT_MSG(kernels::moe_plan_route_batch(d_id0, d_w0, d_e2s, fake_base, 1024u, B,
                                                              d_us0, d_uo0, d_uc0, d_pt0, d_pw0, d_nu0, stream, err), err.c_str());
-            EXTENSA_ASSERT_MSG(dflash2_kernels::moe_router_top8_and_plan_batch(
+            EXTENSA_ASSERT_MSG(kernels::moe_router_top8_and_plan_batch(
                                    d_rlog, d_id1, d_w1, d_e2s, fake_base, 1024u, B,
                                    d_us1, d_uo1, d_uc1, d_pt1, d_pw1, d_nu1, stream, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
@@ -2293,7 +2293,7 @@ static void test_phase14b_spec_decode_fuse() {
             } else {
                 EXTENSA_ASSERT_MSG(kernels::gr_post_residual(d_R0, d_rt0, d_inj, kH, kHc, stream, err, cc.B), err.c_str());
             }
-            EXTENSA_ASSERT_MSG(dflash2_kernels::moe_combine_post_residual_rmsnorm(
+            EXTENSA_ASSERT_MSG(kernels::moe_combine_post_residual_rmsnorm(
                                    d_R1, d_rt1, d_sh, d_sg, cc.cm ? d_cp : nullptr, cc.gm, cc.cm,
                                    d_inj, cc.with_norm ? d_gam : nullptr, cc.with_norm ? d_xn1 : nullptr,
                                    kH, kHc, 1e-6f, cc.B, stream, err), err.c_str());

@@ -100,6 +100,25 @@ class ArchitectureTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "--asan and --tsan"):
             configure.generate_linux_ninja(_linux_args(asan=True, tsan=True), ["qwen4_moe"], [], [], [])
 
+    @patch("configure.git_revision", return_value="testrev")
+    def test_sm61_stub_on_non_pascal(self, _rev):
+        lines_89, _ = configure.generate_linux_ninja(
+            _linux_args(cuda_arch="89"), ["qwen4_moe"], [], ["src/ops/gemv_sm61.cu"], []
+        )
+        app_link = [l for l in lines_89 if l.startswith("build build/extensa:")][0]
+        test_link = [l for l in lines_89 if l.startswith("build build/extensa-test:")][0]
+        self.assertIn("gemv_sm61_stub.cpp.o", app_link)
+        self.assertNotIn("gemv_sm61.cu.o", app_link)
+        self.assertIn("gemv_sm61.cu.o", test_link)
+        self.assertNotIn("gemv_sm61_stub.cpp.o", test_link)
+
+        lines_61, _ = configure.generate_linux_ninja(
+            _linux_args(cuda_arch="61"), ["qwen4_moe"], [], ["src/ops/gemv_sm61.cu"], []
+        )
+        app_link_61 = [l for l in lines_61 if l.startswith("build build/extensa:")][0]
+        self.assertIn("gemv_sm61.cu.o", app_link_61)
+        self.assertNotIn("gemv_sm61_stub.cpp.o", app_link_61)
+
 
 if __name__ == "__main__":
     unittest.main()

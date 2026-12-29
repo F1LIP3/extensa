@@ -380,7 +380,7 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
                 if (!ops::gemv_bf16(lw.router_gate, d_mixed_, d_router_logits_, S::kNumExperts, S::kHiddenSize, stream_, err))
                     return false;
             }
-            if (!dflash2_kernels::moe_router_top8_and_plan_batch(
+            if (!kernels::moe_router_top8_and_plan_batch(
                     d_router_logits_, d_router_ids_, d_router_weights_,
                     d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
                     w_->expert_cache_vram.base(), el.slot_bytes, 1u,
@@ -1127,7 +1127,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                     return false;
             }
             if (batch <= 16u) {
-                if (!dflash2_kernels::moe_router_top8_and_plan_batch(
+                if (!kernels::moe_router_top8_and_plan_batch(
                         d_b_small_a_, d_b_router_ids_, d_b_router_weights_,
                         d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
                         cache_base, el.slot_bytes, batch,
@@ -1311,7 +1311,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 return false;
             }
         } else if (fused_router_plan) {
-            if (!dflash2_kernels::moe_router_top8_and_plan_batch(
+            if (!kernels::moe_router_top8_and_plan_batch(
                     d_b_small_a_, d_b_router_ids_, d_b_router_weights_,
                     d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
                     cache_base, el.slot_bytes, batch,
@@ -2458,7 +2458,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                     return false;
                 }
             } else {
-                if (!dflash2_kernels::gdn_conv_silu_preprocess_window(
+                if (!kernels::gdn_conv_silu_preprocess_window(
                         d_gdn_conv_hist_[gi], gdn_conv_in, lw.gdn_conv1d, qkv_base,
                         d_b_small_a_, d_b_small_b_, lw.gdn_dt_bias, lw.gdn_a_negexp, gate_base, beta_base,
                         batch, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim,
@@ -2706,7 +2706,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, stream_, rerr))
                     return false;
             }
-            if (!dflash2_kernels::moe_router_top8_and_plan_batch(
+            if (!kernels::moe_router_top8_and_plan_batch(
                     d_b_small_a_, d_b_router_ids_, d_b_router_weights_,
                     d_expert_to_slot_ + static_cast<size_t>(l) * S::kNumExperts,
                     cache_base_g, w_->expert_layout.slot_bytes, batch,
@@ -2830,7 +2830,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         if (mode == 2u) {
             if (b1_screen_g) {
                 return ops::gemv_q6_lmhead_screened_argmax_batch(lmh, d_mixed_, 1u, d_logits_, d_argmax_id_,
-                                                                 stream_, rerr);
+                                                                 stream_, rerr, nullptr, w5_fusion_switches().f6);
             }
             EXTENSA_ASSERT(b1_argmax_ok_g);
             return ops::gemv_q6_lmhead_argmax_batch(lmh, d_mixed_, 1u, d_logits_, d_argmax_id_, stream_, rerr);
@@ -2913,7 +2913,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 } else if (l + 1u == S::kNumLayers) {
                     next_gamma = w_->final_hc_mixer.hc_norm;
                 }
-                if (!dflash2_kernels::moe_combine_post_residual_rmsnorm(
+                if (!kernels::moe_combine_post_residual_rmsnorm(
                         d_b_R_, d_b_block_out_, d_b_tmp2048_, d_b_small_b_,
                         nullptr, full_mask, 0u, d_b_hc_inject_,
                         next_gamma, next_gamma ? d_b_xn_ : nullptr,
@@ -2992,7 +2992,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 }
             } else if (can_screen) {
                 if (!ops::gemv_q6_lmhead_screened_argmax_batch(w_->lm_head, d_b_mixed_, batch,
-                                                               d_logits_, verify_argmax_out_dev, stream_, err)) {
+                                                               d_logits_, verify_argmax_out_dev, stream_, err,
+                                                               nullptr, w5_fusion_switches().f6)) {
                     return false;
                 }
             } else {
@@ -3147,7 +3148,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 ? (d_verify_gdn_beta_ + static_cast<size_t>(gdn_idx) * kMaxVerifyWindow * S::kGdnValHeads)
                 : d_b_small_b_; // overwritten in-place after beta_in read
 
-            if (!dflash2_kernels::gdn_conv_silu_preprocess_window(
+            if (!kernels::gdn_conv_silu_preprocess_window(
                     d_gdn_conv_hist_[gdn_idx], gdn_conv_in, lw.gdn_conv1d, qkv_base,
                     d_b_small_a_, d_b_small_b_, lw.gdn_dt_bias, lw.gdn_a_negexp, gate_base, beta_base,
                     batch, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim,
@@ -3406,7 +3407,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                     return false;
                 }
                 attn_inject_ready = fuse_next_inj;
-            } else if (!dflash2_kernels::moe_combine_post_residual_rmsnorm(
+            } else if (!kernels::moe_combine_post_residual_rmsnorm(
                            d_b_R_, d_b_block_out_, d_b_tmp2048_, d_b_small_b_,
                            comb.has_cpu_mask ? static_cast<const void*>(d_b_tmp8192_) : nullptr,
                            comb.has_gpu_mask, comb.has_cpu_mask, d_b_hc_inject_,

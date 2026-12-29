@@ -1,4 +1,5 @@
 #include "ops_common.cuh"
+#include "extensa/models/qwen4_moe/dflash2_types.hpp"
 #include "../../ops/gemv_common.cuh"
 
 #include <cooperative_groups.h>
@@ -3648,6 +3649,285 @@ bool hc_cluster4_supported() {
 #endif
 }
 
+
+__device__ __forceinline__ uint64_t router_f32_id_order_key(float v, uint32_t id) {
+    if (v == 0.0f) v = 0.0f;
+    const uint32_t bits = __float_as_uint(v);
+    const uint32_t ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    return (static_cast<uint64_t>(ordered) << 32) | static_cast<uint64_t>(0xFFFFFFFFu - id);
+}
+
+__device__ __forceinline__ float router_order_key_to_f32(uint64_t key) {
+    const uint32_t ordered = static_cast<uint32_t>(key >> 32);
+    const uint32_t bits = (ordered & 0x80000000u) ? (ordered ^ 0x80000000u) : ~ordered;
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ int32_t router_order_key_to_id(uint64_t key) {
+    return static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(key & 0xFFFFFFFFull));
+}
+
+// Phase 14B Decode Fusion #2: Fused MoE Router Top-8 + Device Route Plan in ONE 1-CTA x 256-thread PDL launch!
+__global__ void __launch_bounds__(256)
+moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
+                                      int32_t* __restrict__ ids,
+                                      float* __restrict__ weights,
+                                      const int32_t* __restrict__ layer_expert_to_slot,
+                                      const uint8_t* cache_base,
+                                      uint64_t slot_bytes,
+                                      uint32_t batch,
+                                      const uint8_t** __restrict__ out_unique_slots,
+                                      uint32_t* __restrict__ out_unique_off,
+                                      uint32_t* __restrict__ out_unique_cnt,
+                                      uint32_t* __restrict__ out_pair_tok,
+                                      float* __restrict__ out_pair_w,
+                                      uint32_t* __restrict__ out_num_unique_hits,
+                                      bool pack_weights_after_ids) {
+    __shared__ int32_t s_ids[128];
+    __shared__ float s_w[128];
+    __shared__ uint32_t s_num_u;
+    __shared__ uint32_t s_tot_p;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;   // 0..7
+    const uint32_t lane = tid & 31u;  // 0..31
+
+    // W5A P3: layer_expert_to_slot is immutable — preload it before pdl_wait() so the
+    // load overlaps the predecessor grid; logits are read only after the wait.
+    const int32_t slot = layer_expert_to_slot[tid];
+    ::extensa::pdl_wait();
+    ::extensa::pdl_trigger();
+    if (tid == 0u) {
+        s_num_u = 0u;
+        s_tot_p = 0u;
+    }
+
+    // Phase 1: Exact warp-per-token top-8 softmax + renormalize (bit-exact with moe_router_top8_kernel!)
+    for (uint32_t b = warp; b < batch; b += 8u) {
+        const float* lr = logits + static_cast<size_t>(b) * 256u;
+        int32_t* id_out = ids + static_cast<size_t>(b) * 8u;
+        float* w_out = weights + static_cast<size_t>(b) * 8u;
+        uint64_t keys[8];
+        uint64_t lane_best = 0ull;
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            float v = lr[lane + i * 32u];
+            if (isnan(v)) v = -FLT_MAX;
+            keys[i] = router_f32_id_order_key(v, lane + i * 32u);
+            if (keys[i] > lane_best) lane_best = keys[i];
+        }
+
+        float sel_logit = -FLT_MAX;
+        for (uint32_t rank = 0u; rank < 8u; ++rank) {
+            uint64_t best_k = lane_best;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const uint64_t ok = __shfl_xor_sync(0xffffffffu, best_k, off, 32);
+                if (ok > best_k) best_k = ok;
+            }
+            const int32_t best_id = router_order_key_to_id(best_k);
+            const float best_v = router_order_key_to_f32(best_k);
+            if ((best_id & 31) == static_cast<int32_t>(lane)) {
+                const uint32_t best_slot = static_cast<uint32_t>(best_id >> 5);
+                lane_best = 0ull;
+#pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    if (i == best_slot) keys[i] = 0ull;
+                    if (keys[i] > lane_best) lane_best = keys[i];
+                }
+                id_out[rank] = best_id;
+                s_ids[b * 8u + rank] = best_id;
+            }
+            if (rank == lane) sel_logit = best_v;
+        }
+        // Top-8-before-softmax (256 -> 8 expf() calls per token, exact expert IDs).
+        const float max_l = __shfl_sync(0xffffffffu, sel_logit, 0, 32);
+        float sel_w = (lane < 8u) ? expf(sel_logit - max_l) : 0.0f;
+        float sel_sum = sel_w;
+        sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 4, 32);
+        sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 2, 32);
+        sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 1, 32);
+        sel_sum = fmaxf(sel_sum, 6.103515625e-5f);
+        if (lane < 8u) {
+            const float wn = sel_w / sel_sum;
+            w_out[lane] = wn;
+            if (pack_weights_after_ids && batch <= 8u) {
+                reinterpret_cast<float*>(ids + static_cast<size_t>(batch) * 8u)[b * 8u + lane] = wn;
+            }
+            s_w[b * 8u + lane] = wn;
+        }
+    }
+    __syncthreads();
+
+    // Phase 2: Exact device route planner directly over s_ids/s_w in SMEM (zero global reload!)
+    const uint32_t total_pairs = batch * 8u;
+    if (slot >= 0) {
+        uint32_t cnt = 0u;
+        for (uint32_t i = 0u; i < total_pairs; ++i) {
+            if (s_ids[i] == static_cast<int32_t>(tid)) ++cnt;
+        }
+        if (cnt > 0u) {
+            const uint32_t u = atomicAdd(&s_num_u, 1u);
+            uint32_t base = atomicAdd(&s_tot_p, cnt);
+            out_unique_slots[u] = cache_base + static_cast<uint64_t>(slot) * slot_bytes;
+            out_unique_off[u] = base;
+            out_unique_cnt[u] = cnt;
+            for (uint32_t i = 0u; i < total_pairs; ++i) {
+                if (s_ids[i] == static_cast<int32_t>(tid)) {
+                    out_pair_tok[base] = i >> 3;
+                    out_pair_w[base] = s_w[i];
+                    ++base;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        *out_num_unique_hits = s_num_u;
+    }
+}
+
+// Phase 14B Decode Fusion #3: Fused MoE Combine (GPU hits + optional CPU misses [FP32 or FP16] + gated shared expert)
+// + HC Post-Residual + Optional Next Per-Stream RMSNorm (eliminates 40 launches & d_b_block_out_ R/W!).
+template <bool CpuF16>
+__global__ void __launch_bounds__(256)
+moe_combine_post_residual_rmsnorm_kernel(float* __restrict__ R,
+                                         const float* __restrict__ routed_out,
+                                         const float* __restrict__ shared_out,
+                                         const float* __restrict__ shared_gate_scalars,
+                                         const void* __restrict__ cpu_out_raw,
+                                         uint32_t has_gpu_mask,
+                                         uint32_t has_cpu_mask,
+                                         const float* __restrict__ inject,
+                                         const float* __restrict__ next_gamma,
+                                         float* __restrict__ xn_out,
+                                         uint32_t hidden,
+                                         uint32_t hc,
+                                         float eps) {
+    const uint32_t c = blockIdx.x;
+    const uint32_t b = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const size_t r_base = (static_cast<size_t>(b) * hc + c) * hidden;
+    const size_t bo_base = static_cast<size_t>(b) * hidden;
+    const size_t gamma_base = static_cast<size_t>(c) * hidden;
+    const bool has_gpu = (has_gpu_mask == 0xFFFFFFFFu) || (b < 32u && ((has_gpu_mask >> b) & 1u));
+    const bool has_cpu = (cpu_out_raw != nullptr) &&
+                         ((has_cpu_mask == 0xFFFFFFFFu) || (b < 32u && ((has_cpu_mask >> b) & 1u)));
+    const bool do_norm = (next_gamma != nullptr && xn_out != nullptr);
+
+    // W5A P2: strictly preload immutable R (r0/r1), inject (gate w), and next_gamma
+    // (g0/g1) BEFORE pdl_wait(). routed_out/shared_out/shared_gate_scalars are written
+    // by the immediate predecessor and are NEVER preloaded.
+    const float w = 2.0f * sigmoidf(inject[static_cast<size_t>(b) * hc + c] / static_cast<float>(hc));
+    float4 r0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 r1 = r0;
+    float4 g0 = r0;
+    float4 g1 = r0;
+    if (hidden == 2048u) {
+        const uint32_t d0p = tid * 4u;
+        r0 = *reinterpret_cast<const float4*>(R + r_base + d0p);
+        r1 = *reinterpret_cast<const float4*>(R + r_base + d0p + 1024u);
+        if (do_norm) {
+            g0 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d0p);
+            g1 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d0p + 1024u);
+        }
+    }
+
+    ::extensa::pdl_wait();
+    ::extensa::pdl_trigger();
+    const float sg = sigmoidf(shared_gate_scalars[b]);
+
+    if (hidden == 2048u) {
+        const uint32_t d0 = tid * 4u;
+        const uint32_t d1 = d0 + 1024u;
+
+        float4 v0 = has_gpu ? *reinterpret_cast<const float4*>(routed_out + bo_base + d0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 v1 = has_gpu ? *reinterpret_cast<const float4*>(routed_out + bo_base + d1) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (has_cpu) {
+            if constexpr (CpuF16) {
+                const auto* cpu_h = static_cast<const __half*>(cpu_out_raw);
+                const uint2 u0 = *reinterpret_cast<const uint2*>(cpu_h + bo_base + d0);
+                const uint2 u1 = *reinterpret_cast<const uint2*>(cpu_h + bo_base + d1);
+                const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&u0.x));
+                const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&u0.y));
+                const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&u1.x));
+                const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&u1.y));
+                v0.x += a0.x; v0.y += a0.y; v0.z += b0.x; v0.w += b0.y;
+                v1.x += a1.x; v1.y += a1.y; v1.z += b1.x; v1.w += b1.y;
+            } else {
+                const auto* cpu_f = static_cast<const float*>(cpu_out_raw);
+                const float4 c0 = *reinterpret_cast<const float4*>(cpu_f + bo_base + d0);
+                const float4 c1 = *reinterpret_cast<const float4*>(cpu_f + bo_base + d1);
+                v0.x += c0.x; v0.y += c0.y; v0.z += c0.z; v0.w += c0.w;
+                v1.x += c1.x; v1.y += c1.y; v1.z += c1.z; v1.w += c1.w;
+            }
+        }
+        const float4 s0 = *reinterpret_cast<const float4*>(shared_out + bo_base + d0);
+        const float4 s1 = *reinterpret_cast<const float4*>(shared_out + bo_base + d1);
+        const float4 bo0 = make_float4(fmaf(s0.x, sg, v0.x), fmaf(s0.y, sg, v0.y), fmaf(s0.z, sg, v0.z), fmaf(s0.w, sg, v0.w));
+        const float4 bo1 = make_float4(fmaf(s1.x, sg, v1.x), fmaf(s1.y, sg, v1.y), fmaf(s1.z, sg, v1.z), fmaf(s1.w, sg, v1.w));
+
+        // r0/r1 were preloaded before pdl_wait() (immutable residual).
+        const float4 rv0 = make_float4(fmaf(bo0.x, w, r0.x), fmaf(bo0.y, w, r0.y), fmaf(bo0.z, w, r0.z), fmaf(bo0.w, w, r0.w));
+        const float4 rv1 = make_float4(fmaf(bo1.x, w, r1.x), fmaf(bo1.y, w, r1.y), fmaf(bo1.z, w, r1.z), fmaf(bo1.w, w, r1.w));
+        *reinterpret_cast<float4*>(R + r_base + d0) = rv0;
+        *reinterpret_cast<float4*>(R + r_base + d1) = rv1;
+
+        if (do_norm) {
+            float sum_sq = rv0.x * rv0.x + rv0.y * rv0.y + rv0.z * rv0.z + rv0.w * rv0.w +
+                           rv1.x * rv1.x + rv1.y * rv1.y + rv1.z * rv1.z + rv1.w * rv1.w;
+            __shared__ float smem[8];
+            sum_sq = warp_sum(sum_sq);
+            if ((tid & 31u) == 0u) smem[tid >> 5] = sum_sq;
+            __syncthreads();
+            float total = (tid < 8u) ? smem[tid] : 0.0f;
+            total = warp_sum(total);
+            __shared__ float inv_rms;
+            if (tid == 0u) inv_rms = rsqrtf(total * (1.0f / 2048.0f) + eps);
+            __syncthreads();
+            const float sc = inv_rms;
+            // g0/g1 were preloaded before pdl_wait() (immutable next_gamma).
+            *reinterpret_cast<float4*>(xn_out + r_base + d0) =
+                make_float4(rv0.x * sc * g0.x, rv0.y * sc * g0.y, rv0.z * sc * g0.z, rv0.w * sc * g0.w);
+            *reinterpret_cast<float4*>(xn_out + r_base + d1) =
+                make_float4(rv1.x * sc * g1.x, rv1.y * sc * g1.y, rv1.z * sc * g1.z, rv1.w * sc * g1.w);
+        }
+        return;
+    }
+
+    float sum_sq = 0.0f;
+    for (uint32_t d = tid; d < hidden; d += 256u) {
+        float v = has_gpu ? routed_out[bo_base + d] : 0.0f;
+        if (has_cpu) {
+            if constexpr (CpuF16) {
+                v += __half2float(static_cast<const __half*>(cpu_out_raw)[bo_base + d]);
+            } else {
+                v += static_cast<const float*>(cpu_out_raw)[bo_base + d];
+            }
+        }
+        const float bo = fmaf(shared_out[bo_base + d], sg, v);
+        const float rv = fmaf(bo, w, R[r_base + d]);
+        R[r_base + d] = rv;
+        sum_sq = fmaf(rv, rv, sum_sq);
+    }
+    if (do_norm) {
+        __shared__ float smem[8];
+        sum_sq = warp_sum(sum_sq);
+        if ((tid & 31u) == 0u) smem[tid >> 5] = sum_sq;
+        __syncthreads();
+        float total = (tid < 8u) ? smem[tid] : 0.0f;
+        total = warp_sum(total);
+        __shared__ float inv_rms;
+        if (tid == 0u) inv_rms = rsqrtf(total / static_cast<float>(hidden) + eps);
+        __syncthreads();
+        const float sc = inv_rms;
+        for (uint32_t d = tid; d < hidden; d += 256u) {
+            xn_out[r_base + d] = R[r_base + d] * sc * next_gamma[gamma_base + d];
+        }
+    }
+}
+
+
 }  // namespace
 
 bool fuse_router_hc_enabled() {
@@ -4478,5 +4758,70 @@ bool add_gated_shared_batch_f16_cpu_mapped(float* routed_out_dev,
         has_gpu_mask, has_cpu_mask, hidden);
     return check_launch("add_gated_shared_batch_f16_cpu_mapped", err);
 }
+
+
+bool moe_router_top8_and_plan_batch(const float* logits_dev,
+                                    int32_t* ids_dev,
+                                    float* weights_dev,
+                                    const int32_t* layer_expert_to_slot_dev,
+                                    const uint8_t* cache_base,
+                                    uint64_t slot_bytes,
+                                    uint32_t batch,
+                                    const uint8_t** out_unique_slots_dev,
+                                    uint32_t* out_unique_off_dev,
+                                    uint32_t* out_unique_cnt_dev,
+                                    uint32_t* out_pair_tok_dev,
+                                    float* out_pair_w_dev,
+                                    uint32_t* out_num_unique_hits_dev,
+                                    void* stream,
+                                    std::string& err,
+                                    bool pack_weights_after_ids) {
+    if (batch == 0u || batch > 16u) {
+        err = "moe_router_top8_and_plan_batch requires 1 <= batch <= 16";
+        return false;
+    }
+    return ::extensa::pdl_launch("moe_router_top8_and_plan_batch", err, moe_router_top8_and_plan_batch_kernel,
+                                 dim3(1u), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                                 logits_dev, ids_dev, weights_dev, layer_expert_to_slot_dev,
+                                 cache_base, slot_bytes, batch,
+                                 out_unique_slots_dev, out_unique_off_dev, out_unique_cnt_dev,
+                                 out_pair_tok_dev, out_pair_w_dev, out_num_unique_hits_dev,
+                                 pack_weights_after_ids);
+}
+
+bool moe_combine_post_residual_rmsnorm(float* R_dev,
+                                       const float* routed_out_dev,
+                                       const float* shared_out_dev,
+                                       const float* shared_gate_scalars_dev,
+                                       const void* cpu_out_dev,
+                                       uint32_t has_gpu_mask,
+                                       uint32_t has_cpu_mask,
+                                       const float* inject_dev,
+                                       const float* next_gamma_dev,
+                                       float* xn_out_dev,
+                                       uint32_t hidden,
+                                       uint32_t hc,
+                                       float eps,
+                                       uint32_t batch,
+                                       void* stream,
+                                       std::string& err,
+                                       bool cpu_out_f16) {
+    if (batch == 0u) return true;
+    if (cpu_out_f16) {
+        return ::extensa::pdl_launch("moe_combine_post_residual_rmsnorm_f16", err,
+                                     moe_combine_post_residual_rmsnorm_kernel<true>,
+                                     dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                                     R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev, cpu_out_dev,
+                                     has_gpu_mask, has_cpu_mask, inject_dev, next_gamma_dev, xn_out_dev,
+                                     hidden, hc, eps);
+    }
+    return ::extensa::pdl_launch("moe_combine_post_residual_rmsnorm", err,
+                                 moe_combine_post_residual_rmsnorm_kernel<false>,
+                                 dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                                 R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev, cpu_out_dev,
+                                 has_gpu_mask, has_cpu_mask, inject_dev, next_gamma_dev, xn_out_dev,
+                                 hidden, hc, eps);
+}
+
 
 }  // namespace extensa::models::qwen4_moe::kernels

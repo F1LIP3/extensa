@@ -176,11 +176,11 @@ inline void test_w2_router_packed_d2h_and_zero_spill() {
     EXTENSA_ASSERT(cuda_copy_h2d(d_logits, h_logits.data(), h_logits.size() * sizeof(float), err));
     EXTENSA_ASSERT(cuda_copy_h2d(d_map, h_map.data(), h_map.size() * sizeof(int32_t), err));
 
-    EXTENSA_ASSERT_MSG(D::moe_router_top8_and_plan_batch(
+    EXTENSA_ASSERT_MSG(extensa::models::qwen4_moe::kernels::moe_router_top8_and_plan_batch(
                            d_logits, d_ids_a, d_w_a, d_map, d_fake_cache, 256ull, kB,
                            d_us, d_uo, d_uc, d_pt, d_pw, d_nu, nullptr, err, /*pack_weights_after_ids=*/false),
                        err.c_str());
-    EXTENSA_ASSERT_MSG(D::moe_router_top8_and_plan_batch(
+    EXTENSA_ASSERT_MSG(extensa::models::qwen4_moe::kernels::moe_router_top8_and_plan_batch(
                            d_logits, d_ids_b, d_w_b, d_map, d_fake_cache, 256ull, kB,
                            d_us, d_uo, d_uc, d_pt, d_pw, d_nu, nullptr, err, /*pack_weights_after_ids=*/true),
                        err.c_str());

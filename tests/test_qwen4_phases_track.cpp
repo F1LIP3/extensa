@@ -1202,7 +1202,7 @@ void test_track_bc_stoch_tree_gpu_parity() {
         EXTENSA_ASSERT(cuda_copy_h2d(d_dt, h_dt.data(), h_dt.size() * 4u, err));
         EXTENSA_ASSERT(cuda_copy_h2d(d_aneg, h_aneg.data(), h_aneg.size() * 4u, err));
 
-        EXTENSA_ASSERT_MSG(D::gdn_conv_silu_preprocess_window(
+        EXTENSA_ASSERT_MSG(extensa::models::qwen4_moe::kernels::gdn_conv_silu_preprocess_window(
                                d_ch_t, d_cin, d_cw, d_qkv_t, d_alpha, d_bin, d_dt, d_aneg, d_gate_t, d_beta_t,
                                kV, kQKV, kKD, kHK, kHV, kS, 1e-6f, nullptr, err, /*write_hist=*/false, 0u, t3),
                            err.c_str());
@@ -1235,7 +1235,7 @@ void test_track_bc_stoch_tree_gpu_parity() {
             EXTENSA_ASSERT(cuda_copy_h2d(d_cin_p, pcin.data(), pcin.size() * 4u, err));
             EXTENSA_ASSERT(cuda_copy_h2d(d_alpha_p, pa.data(), pa.size() * 4u, err));
             EXTENSA_ASSERT(cuda_copy_h2d(d_bin_p, pb.data(), pb.size() * 4u, err));
-            EXTENSA_ASSERT(D::gdn_conv_silu_preprocess_window(
+            EXTENSA_ASSERT(extensa::models::qwen4_moe::kernels::gdn_conv_silu_preprocess_window(
                 d_ch_r, d_cin_p, d_cw, d_qkv_r, d_alpha_p, d_bin_p, d_dt, d_aneg, d_gate_r, d_beta_r,
                 plen, kQKV, kKD, kHK, kHV, kS, 1e-6f, nullptr, err, true, 0u));
             EXTENSA_ASSERT(K::gdn_recurrent_window(d_st_r, d_qkv_r, d_gate_r, d_beta_r, d_out_r,

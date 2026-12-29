@@ -1357,11 +1357,11 @@ void test_v08_b3_b7_vram_cache_parity() {
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_cf32, h_cpu_f32.data(), h_cpu_f32.size() * 4ull, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_cf16, h_cpu_f16.data(), h_cpu_f16.size() * 2ull, err), err.c_str());
 
-        EXTENSA_ASSERT_MSG(dflash2_kernels::moe_combine_post_residual_rmsnorm(
+        EXTENSA_ASSERT_MSG(kernels::moe_combine_post_residual_rmsnorm(
                                d_R1, d_ro, d_sh, d_sg, d_cf32, 0xFFu, 0xFFu, d_inj, d_gam, d_xn1,
                                kH, kHc, 1e-6f, kB, nullptr, err, /*cpu_out_f16=*/false),
                            err.c_str());
-        EXTENSA_ASSERT_MSG(dflash2_kernels::moe_combine_post_residual_rmsnorm(
+        EXTENSA_ASSERT_MSG(kernels::moe_combine_post_residual_rmsnorm(
                                d_R2, d_ro, d_sh, d_sg, d_cf16, 0xFFu, 0xFFu, d_inj, d_gam, d_xn2,
                                kH, kHc, 1e-6f, kB, nullptr, err, /*cpu_out_f16=*/true),
                            err.c_str());
@@ -1724,12 +1724,12 @@ static void test_large_decode_grids(void* stream) {
             EXTENSA_ASSERT_MSG(cuda_copy_d2d_async(hist_ref, z, hist_bytes, stream, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_d2d_async(inplace, qkv, qkv_bytes, stream, err), err.c_str());
             for (uint32_t t = 0; t < b; ++t) {
-                EXTENSA_ASSERT_MSG(dflash2_kernels::gdn_conv_silu_preprocess_window(
+                EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_preprocess_window(
                     hist_ref, qkv + t * stride, weights, sequential + t * stride,
                     gate + t * HV, beta + t * HV, dt, neg, raw_ref + t * HV, out_ref + t * HV,
                     1u, stride, KD, HK, HV, 128u, 1e-6f, stream, err, true, 0u), err.c_str());
             }
-            EXTENSA_ASSERT_MSG(dflash2_kernels::gdn_conv_silu_preprocess_window(
+            EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_preprocess_window(
                 hist, inplace, weights, inplace, gate, beta, dt, neg, raw, out,
                 b, stride, KD, HK, HV, 128u, 1e-6f, stream, err, true, 0u), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());

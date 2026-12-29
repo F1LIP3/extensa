@@ -307,7 +307,8 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
                                           int32_t* out_ids_dev,
                                           void* stream,
                                           std::string& err,
-                                          uint32_t* out_survivors_dev = nullptr);
+                                          uint32_t* out_survivors_dev = nullptr,
+                                          bool fused_chain = false);
 
 // Bit-exact p0-screened Q6_32 lm_head top-K (any batch >= 1, chunked in <=8 slices, 1 <= top_k <= 64):
 // Pass 1 reads ONLY Plane 0 (hi4 + gs = 68% of bytes, skipping 100% of Plane 1) to compute provable

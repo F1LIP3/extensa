@@ -436,7 +436,8 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, exper
         "  description = CXX $out",
         "",
         "rule cu",
-        '  command = "$nvcc" $nvccflags -c "$in" -o "$out"',
+        "  deps = msvc",
+        '  command = "$nvcc" $nvccflags -Xcompiler /showIncludes -c "$in" -o "$out"',
         "  description = NVCC $out",
         "",
         "rule link",
@@ -445,15 +446,24 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, exper
         "",
     ]
 
-    lib_objs = []
+    app_lib_objs = []
+    test_lib_objs = []
+    sm61_stub_needed = (args.cuda_arch != "61") and ("src/ops/gemv_sm61.cu" in cu_sources)
     for src in cxx_sources:
         obj = f"build/obj/{src}.obj"
-        lib_objs.append(obj)
+        app_lib_objs.append(obj)
+        test_lib_objs.append(obj)
         lines.append(f"build {obj}: cxx {src}")
     for src in cu_sources:
         obj = f"build/obj/{src}.obj"
-        lib_objs.append(obj)
         lines.append(f"build {obj}: cu {src}")
+        test_lib_objs.append(obj)
+        if src == "src/ops/gemv_sm61.cu" and sm61_stub_needed:
+            stub_obj = "build/obj/src/ops/gemv_sm61_stub.cpp.obj"
+            lines.append(f"build {stub_obj}: cxx src/ops/gemv_sm61_stub.cpp")
+            app_lib_objs.append(stub_obj)
+        else:
+            app_lib_objs.append(obj)
 
     main_obj = "build/obj/src/main.cpp.obj"
     lines.append(f"build {main_obj}: cxx src/main.cpp")
@@ -469,8 +479,8 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, exper
             test_objs.append(obj)
             lines.append(f"build {obj}: cu {src}")
     lines.append("")
-    lines.append(f"build build/extensa.exe: link {main_obj} {' '.join(lib_objs)}")
-    lines.append(f"build build/extensa-test.exe: link {' '.join(test_objs)} {' '.join(lib_objs)}")
+    lines.append(f"build build/extensa.exe: link {main_obj} {' '.join(app_lib_objs)}")
+    lines.append(f"build build/extensa-test.exe: link {' '.join(test_objs)} {' '.join(test_lib_objs)}")
     lines.append("")
     lines.append("default build/extensa.exe build/extensa-test.exe")
     lines.append("")
@@ -574,15 +584,24 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
         "",
     ]
 
-    lib_objs = []
+    app_lib_objs = []
+    test_lib_objs = []
+    sm61_stub_needed = (args.cuda_arch != "61") and ("src/ops/gemv_sm61.cu" in cu_sources)
     for src in cxx_sources:
         obj = f"build/obj/{src}.o"
-        lib_objs.append(obj)
+        app_lib_objs.append(obj)
+        test_lib_objs.append(obj)
         lines.append(f"build {obj}: cxx {src}")
     for src in cu_sources:
         obj = f"build/obj/{src}.o"
-        lib_objs.append(obj)
         lines.append(f"build {obj}: cu {src}")
+        test_lib_objs.append(obj)
+        if src == "src/ops/gemv_sm61.cu" and sm61_stub_needed:
+            stub_obj = "build/obj/src/ops/gemv_sm61_stub.cpp.o"
+            lines.append(f"build {stub_obj}: cxx src/ops/gemv_sm61_stub.cpp")
+            app_lib_objs.append(stub_obj)
+        else:
+            app_lib_objs.append(obj)
 
     main_obj = "build/obj/src/main.cpp.o"
     lines.append(f"build {main_obj}: cxx src/main.cpp")
@@ -598,8 +617,8 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
             test_objs.append(obj)
             lines.append(f"build {obj}: cu {src}")
     lines.append("")
-    lines.append(f"build build/extensa: link {main_obj} {' '.join(lib_objs)}")
-    lines.append(f"build build/extensa-test: link {' '.join(test_objs)} {' '.join(lib_objs)}")
+    lines.append(f"build build/extensa: link {main_obj} {' '.join(app_lib_objs)}")
+    lines.append(f"build build/extensa-test: link {' '.join(test_objs)} {' '.join(test_lib_objs)}")
     lines.append("")
     lines.append("default build/extensa build/extensa-test")
     lines.append("")

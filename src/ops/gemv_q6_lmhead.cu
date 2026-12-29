@@ -7,11 +7,6 @@
 
 #include "gemv_q6_internal.cuh"
 #include "extensa/ops/l2.cuh"
-// Wave 5B review B3: EXTENSA_W5_F6 selects the W5A fused screened lm_head chain; the legacy
-// 77dec51 chain runs otherwise.
-#ifdef EXTENSA_MODEL_QWEN4_MOE
-#include "extensa/models/qwen4_moe/w5_fusions.hpp"
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -3781,7 +3776,8 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
                                           int32_t* out_ids_dev,
                                           void* stream,
                                           std::string& err,
-                                          uint32_t* out_survivors_dev) {
+                                          uint32_t* out_survivors_dev,
+                                          bool fused_chain) {
     if (batch == 0u || w.rows == 0u) return true;
     if ((w.cols & 1023u) != 0u || !scratch_dev || !out_ids_dev) {
         err = "gemv_q6_lmhead_screened_argmax_batch invalid args";
@@ -3810,15 +3806,9 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
     const auto* p1_base = reinterpret_cast<const Q6Lo2Block1024Pod*>(
         w.blocks + static_cast<size_t>(total_rows) * nblk * sizeof(Q6ScreenBlock1024Pod));
     const uint32_t compact_ctas = std::min((w.rows + 255u) / 256u, large_blackwell_decode() ? 680u : 520u);
-    // Wave 5B review B3: on Qwen4 (cols <= 2048), EXTENSA_W5_F6 selects the W5A fused
-    // screened chain vs the legacy 77dec51 chain. In Mistral 5 (cols > 2048 or mistral5-only
-    // builds without Qwen4), enable the F6 PDL-v2 fused chain whenever pdl_v2_enabled().
-#ifdef EXTENSA_MODEL_QWEN4_MOE
-    const bool f6_chain = extensa::models::qwen4_moe::w5_fusion_switches().f6 ||
-                          (w.cols > 2048u && pdl_v2_enabled());
-#else
-    const bool f6_chain = pdl_v2_enabled();
-#endif
+    // Wave 5B review B3: caller passes fused_chain (e.g. Qwen4 EXTENSA_W5_F6); on wider
+    // models (Mistral 5, cols > 2048) enable the PDL-v2 fused chain whenever pdl_v2_enabled().
+    const bool f6_chain = fused_chain || (w.cols > 2048u && pdl_v2_enabled());
 
     for (uint32_t off = 0u; off < batch; off += 8u) {
         const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);

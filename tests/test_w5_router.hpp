@@ -2,7 +2,7 @@
 
 // Wave 5A router parity tests: ops::moe_router_bf16_top8_plan_batch (fused BF16 router
 // GEMV + top-8 + device route plan, src/ops/gemv_fp8_bf16.cu) vs the unfused pair
-// ops::gemv_bf16_batch + dflash2_kernels::moe_router_top8_and_plan_batch.
+// ops::gemv_bf16_batch + kernels::moe_router_top8_and_plan_batch.
 // Registered from tests/test_qwen4_kernels.cpp (test_w5_router_top8_plan_parity).
 // Coverage: B = 1..8 x {random+duplicate-row ties, all-zero x, +/-R boundary tie,
 // NaN weight rows}, an unsynced back-to-back launch loop (done_cnt self-reset across
@@ -231,7 +231,7 @@ inline void w5_run_reference(W5RouterState& st, uint32_t B, std::string& err) {
     EXTENSA_ASSERT_MSG(ops::gemv_bf16_batch(st.d_w, st.d_x, st.d_logits_ref, B, kW5Experts, kW5Hidden,
                                             nullptr, err),
                        err.c_str());
-    EXTENSA_ASSERT_MSG(D::moe_router_top8_and_plan_batch(
+    EXTENSA_ASSERT_MSG(extensa::models::qwen4_moe::kernels::moe_router_top8_and_plan_batch(
                            st.d_logits_ref, st.a.ids, st.a.wts, st.d_map, st.d_cache, kW5SlotBytes, B,
                            st.a.us, st.a.uo, st.a.uc, st.a.pt, st.a.pw, st.a.nu, nullptr, err,
                            /*pack_weights_after_ids=*/false),

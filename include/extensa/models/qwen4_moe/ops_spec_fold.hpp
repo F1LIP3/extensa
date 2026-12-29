@@ -24,7 +24,7 @@
 // first / ::extensa::pdl_trigger() last so producers/consumers stay ordered under programmatic
 // stream serialization on CC>=9.
 
-#include "extensa/models/qwen4_moe/dflash2.hpp"
+#include "extensa/models/qwen4_moe/dflash2_types.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/spec_tree.hpp"
 
