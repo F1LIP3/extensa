@@ -32,7 +32,12 @@ import subprocess
 import tempfile
 from unittest.mock import patch
 
-from bench_ab import RE_DECODE, RE_PREFILL
+if __package__:
+    from .bench_ab import RE_DECODE, RE_PREFILL
+    from .snapshot_profile import PROFILE_MAGIC, snapshot_profile
+else:
+    from bench_ab import RE_DECODE, RE_PREFILL
+    from snapshot_profile import PROFILE_MAGIC, snapshot_profile
 
 CHAT = [
     "Write a short story in which a lighthouse keeper receives a letter from tomorrow.",
@@ -45,7 +50,7 @@ CHAT = [
 NAMES = ["creative-1", "creative-2", "technical-1", "technical-2", "coding-1", "coding-2", "long"]
 LONG = "".join(f"Record {i}: station reports normal pressure and clear skies.\n" for i in range(700))
 LONG += "Summarize these observations and propose a validation algorithm for missing records."
-# Mirrors cli_flag_takes_value() in src/main.cpp; --spec-relaxed takes an optional value.
+# Mirrors cli_flag_takes_value() in src/cli_args.cpp; --spec-relaxed takes an optional value.
 VALUE_FLAGS = frozenset((
     "--ctx", "--prompt", "--prompt-file", "--prompt-ids-file", "--image", "--out", "--lora", "--lora-scale",
     "--dflash", "--spec-window", "--expert-profile", "--effort", "--max-tokens", "--temp", "--top-p", "--top-k",
@@ -54,7 +59,6 @@ VALUE_FLAGS = frozenset((
     "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema",
     "--sse-keepalive-ms", "--rows-from", "--prefill-stride"))
 BOOL_FLAGS = frozenset(("--buffered-ple", "--direct-ple", "--json-object", "--profile", "--raw"))
-PROFILE_MAGIC = b"EXWP0001"  # + u32 experts + u64 samples + experts x f32 (engine_cache.cpp)
 
 
 def parse_flags(tokens):
@@ -78,21 +82,6 @@ def parse_flags(tokens):
         else:
             raise ValueError(f"unknown engine option {opt!r} in flags")
     return out
-
-
-def snapshot_profile(src, dest_dir):
-    """Read and validate an expert profile once; return (snapshot path, sha256, header facts)."""
-    data = Path(src).read_bytes()
-    if len(data) < 20 or data[:8] != PROFILE_MAGIC:
-        raise ValueError(f"--frozen-profile {src}: no {PROFILE_MAGIC.decode()} header (empty or not a profile)")
-    experts, samples = int.from_bytes(data[8:12], "little"), int.from_bytes(data[12:20], "little")
-    if not experts or len(data) != 20 + 4 * experts:
-        raise ValueError(f"--frozen-profile {src}: {len(data)} bytes does not match {experts} experts (truncated?)")
-    if not samples:
-        raise ValueError(f"--frozen-profile {src}: zero routing samples (a cold profile)")
-    snap = Path(dest_dir) / "frozen-profile.bin"
-    snap.write_bytes(data)
-    return snap, hashlib.sha256(data).hexdigest(), dict(experts=experts, samples=samples, bytes=len(data))
 
 
 def engine(binary, model, version, quant, flags, gpu, clocks, seed, ctx, frozen_profile=None):

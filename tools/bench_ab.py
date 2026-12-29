@@ -15,14 +15,19 @@ import json
 import os
 import re
 import shlex
-import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+
+if __package__:
+    from .snapshot_profile import PROFILE_MAGIC, snapshot_profile
+else:
+    from snapshot_profile import PROFILE_MAGIC, snapshot_profile
 
 
 DEFAULT_MODEL = os.path.expanduser("~/.local/share/extensa/base")
@@ -470,21 +475,6 @@ def parse_env_overrides(items: List[str]) -> Dict[str, str]:
     return out
 
 
-def prepare_frozen_profile_copy(src_path: str) -> str:
-    """Copy a frozen expert profile to a fresh temp file for one isolated process run."""
-    fd, tmp_path = tempfile.mkstemp(prefix="extensa-frozen-profile-", suffix=".bin")
-    os.close(fd)
-    try:
-        shutil.copyfile(src_path, tmp_path)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    return tmp_path
-
-
 def resolve_sides(args: argparse.Namespace) -> Dict[str, Tuple[str, str]]:
     """Per-side (drafter dir, extra CLI args): --dflash-a/-b override --dflash, --extra-args-a/-b
     append to --extra-args. In --aa mode B is A, so B-side options are rejected."""
@@ -565,10 +555,12 @@ def run_once(
             env["LD_LIBRARY_PATH"] = f"{args.cuda_lib_dir}:{cur_ld}" if cur_ld else args.cuda_lib_dir
     env.update(env_extra)
 
-    frozen_copy: Optional[str] = None
-    try:
+    with ExitStack() as cleanup:
+        frozen_copy = None
         if getattr(args, "frozen_profile", ""):
-            frozen_copy = prepare_frozen_profile_copy(args.frozen_profile)
+            run_dir = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="extensa-frozen-profile-"))
+            snap, _, _ = snapshot_profile(args.frozen_profile, run_dir)
+            frozen_copy = str(snap)
         sides = getattr(args, "sides", None)
         cmd = build_command(bin_path, args, frozen_profile_copy=frozen_copy, side=sides[label] if sides else None)
         t0 = time.monotonic()
@@ -581,12 +573,6 @@ def run_once(
             env=env,
         )
         wall = time.monotonic() - t0
-    finally:
-        if frozen_copy and os.path.exists(frozen_copy):
-            try:
-                os.unlink(frozen_copy)
-            except OSError:
-                pass
 
     telemetry_post = query_gpu_telemetry() if not args.no_gpu_wait else None
 
@@ -1022,8 +1008,9 @@ def run_self_test() -> int:
     # 4. --no-profile & --frozen-profile command building and temp-copy isolation
     with tempfile.TemporaryDirectory() as td:
         orig_prof = os.path.join(td, "frozen.bin")
+        profile = PROFILE_MAGIC + (1).to_bytes(4, "little") + (2).to_bytes(8, "little") + bytes(4)
         with open(orig_prof, "wb") as f:
-            f.write(b"FROZEN_PROFILE_BYTES_12345")
+            f.write(profile)
 
         ns_prof = argparse.Namespace(
             model="M",
@@ -1048,19 +1035,20 @@ def run_self_test() -> int:
         ns_unprof = argparse.Namespace(**vars(ns_prof))
         ns_unprof.no_profile = True
         ns_unprof.frozen_profile = orig_prof
-        tmp_copy = prepare_frozen_profile_copy(orig_prof)
-        assert tmp_copy != orig_prof and os.path.exists(tmp_copy)
-        cmd_unprof = build_command("./extensa", ns_unprof, frozen_profile_copy=tmp_copy)
-        assert "--profile" not in cmd_unprof
-        idx_ep = cmd_unprof.index("--expert-profile")
-        assert cmd_unprof[idx_ep + 1] == tmp_copy
-        idx_pc = cmd_unprof.index("--prefix-cache-disk-mib")
-        assert cmd_unprof[idx_pc + 1] == "0"
-        with open(tmp_copy, "wb") as f:
-            f.write(b"MUTATED_BY_CHILD_PROCESS")
-        with open(orig_prof, "rb") as f:
-            assert f.read() == b"FROZEN_PROFILE_BYTES_12345"
-        os.unlink(tmp_copy)
+        with tempfile.TemporaryDirectory(dir=td) as run_dir:
+            snap, _, _ = snapshot_profile(orig_prof, run_dir)
+            tmp_copy = str(snap)
+            assert tmp_copy != orig_prof and os.path.exists(tmp_copy)
+            cmd_unprof = build_command("./extensa", ns_unprof, frozen_profile_copy=tmp_copy)
+            assert "--profile" not in cmd_unprof
+            idx_ep = cmd_unprof.index("--expert-profile")
+            assert cmd_unprof[idx_ep + 1] == tmp_copy
+            idx_pc = cmd_unprof.index("--prefix-cache-disk-mib")
+            assert cmd_unprof[idx_pc + 1] == "0"
+            with open(tmp_copy, "wb") as f:
+                f.write(b"MUTATED_BY_CHILD_PROCESS")
+            with open(orig_prof, "rb") as f:
+                assert f.read() == profile
 
         # Also test run_once cleans up its temp copy on a fake python binary
         fake_bin = os.path.join(td, "fake_extensa.py")
@@ -1076,6 +1064,7 @@ def run_self_test() -> int:
                 "assert pc == '0'\n"
                 f"open({seen_path_file!r}, 'w').write(ep)\n"
                 "open(ep, 'wb').write(b'CHILD_OVERWRITE')\n"
+                "open(ep + '.tmp', 'wb').write(b'UNFINISHED_WRITE')\n"
                 "sys.stderr.write('[extensa] decode: 10 tok in 0.100s (100.0 tok/s) | dflash2=2.00 tok/round (accept 50.0%, 10 rounds)\\n')\n"
             )
         os.chmod(fake_bin, 0o755)
@@ -1086,9 +1075,19 @@ def run_self_test() -> int:
         with open(seen_path_file, "r", encoding="utf-8") as f:
             used_tmp = f.read().strip()
         assert used_tmp != orig_prof
-        assert not os.path.exists(used_tmp), "temp frozen profile copy was not cleaned up"
+        assert not os.path.exists(os.path.dirname(used_tmp)), "temp profile directory leaked"
         with open(orig_prof, "rb") as f:
-            assert f.read() == b"FROZEN_PROFILE_BYTES_12345"
+            assert f.read() == profile
+        os.unlink(seen_path_file)
+        with open(orig_prof, "wb") as f:
+            f.write(profile[:-1])
+        try:
+            run_once("A", 0, fake_bin, ns_unprof, {})
+        except ValueError as exc:
+            assert "does not match 1 experts" in str(exc)
+        else:
+            raise AssertionError("truncated frozen profile accepted")
+        assert not os.path.exists(seen_path_file), "engine launched with an invalid profile"
 
     # 4b. Per-side drafter / extra args: recorded explicitly instead of hidden in wrapper scripts
     ns_side = argparse.Namespace(**vars(ns_prof))
