@@ -24,8 +24,8 @@ namespace {
 // Sensitive projections that HybridQ6MxFp8 keeps in checkpoint-native format
 // (BF16 for indexer.wk and down_proj; checkpoint-QAT MXFP8 for indexer.wq_b)
 // instead of downgrading to Q6 or lossy MXFP8.
-// routed_expert_up_proj is intentionally excluded: keeping up_proj BF16 flips
-// row 6 on the 26-tok cold gate (same near-tie as DEAD_ENDS_M5.md).
+// routed_expert_up_proj is intentionally excluded: keeping up_proj in BF16 flips
+// a near-tie on row 6 of the 26-token cold-start accuracy gate.
 bool is_hybrid_keep_native_tensor(std::string_view name) {
     return name.ends_with(".attention.indexer.wk.weight") || name.ends_with(".attention.indexer.wq_b.weight") ||
            name.ends_with(".routed_expert_down_proj.weight");

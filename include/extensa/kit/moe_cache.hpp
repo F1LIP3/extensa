@@ -464,7 +464,7 @@ struct WarmProfileV2 {
                                  std::string& err);
 };
 
-// Reusable bulk-prefill unpinned-prefix slot lender (extracted from Mistral 5 lend_slots/reclaim_slots).
+// Reusable bulk-prefill unpinned-prefix slot lender.
 // Moves experts out of the first `count` cache slots without disturbing LRU order, parking displaced
 // experts in host RAM when the host store holds only cold copies, and restores them verbatim on reclaim().
 class SlotLender {
@@ -650,7 +650,7 @@ private:
     Policy policy_{};
 };
 
-// Reusable closed-loop CPU/GPU prefill pacer (extracted from Qwen4 PrefillS57Pacer):
+// Reusable closed-loop CPU/GPU prefill pacer:
 // Dynamically adjusts the CPU vs GPU expert split multiplier from previous layers' measured
 // (cpu_ms, gpu_ms) so CPU misses finish ~8% ahead of GPU waves (zero tail stall).
 struct PrefillHybridPacer {

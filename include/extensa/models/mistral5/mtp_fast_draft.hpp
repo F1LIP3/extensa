@@ -1,6 +1,6 @@
 #pragma once
 
-// Lossless draft-vocab pruning + adaptive MTP depth controller for Mistral 5 native MTP (Wave 3).
+// Lossless draft-vocab pruning + adaptive MTP depth controller for Mistral 5 native MTP.
 //
 // WHY THIS IS LOSSLESS: the target model's verify() still scores the full 262,144-row vocab, so the
 // draft LM head only PROPOSES candidates. Pruning the draft head to a contiguous token-ID prefix
@@ -16,11 +16,10 @@
 // A contiguous prefix [0 .. V_draft) with V_draft >= 2048 (1024-aligned, above the byte block)
 // therefore covers ALL special tokens + ALL 256 byte tokens + the top (V_draft - 1256) BPE merges.
 //
-// vs Basalt v0.11.0 (data/draft-vocab/mistral5-mtp.txt): Basalt uses 32,768 SCATTERED ids picked by
-// empirical frequency in 417 logged conversations (38,818 distinct tokens observed) — that needs a
-// gather indirection in the GEMV. This policy uses the contiguous rank-ordered prefix instead:
-// zero copy, zero repacking, zero extra VRAM, and the existing bit-plane registry already accepts
-// row-prefix views (lookup_q6_bitplane checks w.rows <= total_rows).
+// Compared with scattered empirical-frequency vocab lists (which require gather indirection in the
+// GEMV), this policy uses the contiguous rank-ordered prefix instead: zero copy, zero repacking,
+// zero extra VRAM, and the existing bit-plane registry already accepts row-prefix views
+// (lookup_q6_bitplane checks w.rows <= total_rows).
 //
 // INTEGRATION in src/models/mistral5/engine_decode.cpp draft_token() — 3 lines:
 //   1. auto draft_head = MtpDraftVocabPolicy::prefix_view(head_.q6, draft_vocab_rows_);
@@ -31,7 +30,7 @@
 //      drafter_.set_max_depth(adaptive_.optimal_max_depth()); per draft step call
 //      adaptive_.should_continue_drafting(depth, prob, margin) to early-stop the round.
 //
-// Expected effect (Wave 2 measured ~0.40-0.58 ms per draft step scoring all 262,144 rows / 630 MB):
+// Expected effect (measured ~0.40-0.58 ms per draft step scoring all 262,144 rows / 630 MB):
 // V_draft = 32,768 reads 78.8 MB (1/8) -> ~0.055 ms per draft step, saving ~1.0 ms per K=3 round.
 
 #include "extensa/ops/fp8_pack.hpp"

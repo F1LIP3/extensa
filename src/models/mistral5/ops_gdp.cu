@@ -603,7 +603,7 @@ __global__ void gdp_mamba2_gated_rmsnorm_kernel(const float* __restrict__ o_in,
 }
 
 // ============================================================================
-// 4. 2-Pass Chunkwise Block-WY Prefill over 3*T Sub-Steps (DEAD_ENDS #3 compliant!)
+// 4. 2-Pass Chunkwise Block-WY Prefill over 3*T Sub-Steps
 //
 // Pass 1 (`gdp_wy_prep_kernel`, Grid: (n_chunks, h_v), Block: 256):
 //   Chunk = 16 real tokens = 48 sub-steps.
@@ -2142,7 +2142,7 @@ inline void gdp_wy_v2_configure_carveout() {
 }
 
 // ============================================================================
-// 5. Wave 4 MTP Zero-Snapshot Replay Commit Kernel (Single- or Multi-Layer)
+// 5. MTP Zero-Snapshot Replay Commit Kernel (Single- or Multi-Layer)
 //
 // Grid: (h_v, num_gdp_layers), Block: 256.
 // Replays `accepted_tokens` raw pre-conv tokens along `path_packed` (4 bits/step

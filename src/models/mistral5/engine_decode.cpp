@@ -43,7 +43,7 @@ bool Mistral5Engine::linear(const Matrix& w, const float* x, float* y, uint32_t 
             if (w.mx.data && !(w.rows <= 512 && w.cols >= 2048))
                 return gpu::gemv_mxfp8_batch(w.mx, x, y, n, s, err);
         } else if (n <= kMaxWindow) {
-            // Wave 3 (`b32-fast-verify`): single-pass B=9..32 Tensor-Core verify GEMM (4x less DRAM at B=32).
+            // Single-pass B=9..32 Tensor-Core verify GEMM (4x less DRAM traffic at B=32).
             if (w.bf)
                 return gpu::gemv_bf16_verify_tc_b32(w.bf, x, y, n, w.rows, w.cols, s, err);
             if (w.q6.blocks)

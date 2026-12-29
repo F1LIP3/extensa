@@ -289,7 +289,7 @@ TreeVerifyHostResult verify_tree_spectr_gbv_host(const TreeSpecDesc& tree,
 }
 
 // ============================================================================
-// Wave 2: Shadow-View Suffix Automaton (JSON-escaped, Unified Diff, Poly-Prog)
+// Shadow-View Suffix Automaton (JSON-escaped, Unified Diff, Poly-Prog)
 // ============================================================================
 
 std::string json_unescape_view(std::string_view src) {

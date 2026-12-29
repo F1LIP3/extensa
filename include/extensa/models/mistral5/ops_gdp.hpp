@@ -297,7 +297,7 @@ bool gdp_wy_prefill(float* state_dev,
                     uint32_t max_chunks_per_stripe = 64u,
                     float* raw_out_scratch_dev = nullptr);
 
-// Wave 4 MTP Verify / Rollback & Zero-Snapshot Replay Hooks:
+// MTP Verify / Rollback & Zero-Snapshot Replay Hooks:
 // Replays `accepted` raw pre-conv tokens (selected by optional `path_packed`: 4 bits per step
 // when non-zero, else contiguous 0..accepted-1) through conv1d+SiLU+L2+gates+Rank-3 WY recurrence
 // to commit both state_dev and conv_state_dev in place without storing T-fold state snapshots.
