@@ -1259,26 +1259,12 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
         return true;  // All 10,240 experts already resident in VRAM (24-128 GB GPU fast path!)
     }
 
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs.is_open()) return true;  // No saved profile yet -> cold start gracefully
-
-    char magic[8]{};
-    uint32_t n_exp = 0;
-    uint64_t total_samples = 0;
-    ifs.read(magic, 8);
-    ifs.read(reinterpret_cast<char*>(&n_exp), sizeof(n_exp));
-    ifs.read(reinterpret_cast<char*>(&total_samples), sizeof(total_samples));
-    if (!ifs || std::memcmp(magic, "EXWP0001", 8) != 0 || n_exp != S::kTotalExperts) {
-        return true;  // Ignore corrupted/stale profile gracefully
+    kit::WarmProfileV2::Loaded loaded;
+    if (!kit::WarmProfileV2::load(path, S::kTotalExperts, loaded) ||
+        loaded.scores.size() != S::kTotalExperts) {
+        return true;  // Missing or incompatible/corrupted profile -> cold start gracefully
     }
-    std::vector<float> scores(S::kTotalExperts, 0.0f);
-    ifs.read(reinterpret_cast<char*>(scores.data()), static_cast<std::streamsize>(scores.size() * sizeof(float)));
-    if (!ifs) return true;
-
-    // Guard untrusted profile scores against NaN/Inf/negative before sorting (P1 #12).
-    for (float& s : scores) {
-        if (!std::isfinite(s) || s < 0.0f) s = 0.0f;
-    }
+    const auto& scores = loaded.scores;
 
     // Sort all 10,240 experts by descending historical frequency (skipping rare SC6 CPU-only outliers!)
     std::vector<uint32_t> order;
@@ -1372,127 +1358,6 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     return true;
 }
 
-// -----------------------------------------------------------------------------
-// Stage 4 C1 + C5: L1-Resident Indexed Binary Min-Heap & Idle-DDR5 Round Burst
-// -----------------------------------------------------------------------------
-void Qwen4Engine::heap_clear() {
-    heap_slot_.clear();
-    std::fill(slot_heap_pos_.begin(), slot_heap_pos_.end(), -1);
-}
-
-void Qwen4Engine::heap_sift_up(size_t pos) {
-    while (pos > 0u) {
-        const size_t parent = (pos - 1u) >> 1;
-        const uint32_t s_cur = heap_slot_[pos];
-        const uint32_t s_par = heap_slot_[parent];
-        const int32_t g_cur = slot_to_expert_[s_cur];
-        const int32_t g_par = slot_to_expert_[s_par];
-        const float k_cur = (g_cur >= 0) ? expert_lrfu_[g_cur] : -1.0f;
-        const float k_par = (g_par >= 0) ? expert_lrfu_[g_par] : -1.0f;
-        if (k_cur >= k_par) break;
-        heap_slot_[pos] = s_par;
-        heap_slot_[parent] = s_cur;
-        slot_heap_pos_[s_par] = static_cast<int32_t>(pos);
-        slot_heap_pos_[s_cur] = static_cast<int32_t>(parent);
-        pos = parent;
-    }
-}
-
-void Qwen4Engine::heap_sift_down(size_t pos) {
-    const size_t n = heap_slot_.size();
-    while (true) {
-        const size_t left = (pos << 1) + 1u;
-        if (left >= n) break;
-        size_t best = left;
-        const size_t right = left + 1u;
-        const int32_t gl = slot_to_expert_[heap_slot_[left]];
-        float kl = (gl >= 0) ? expert_lrfu_[gl] : -1.0f;
-        if (right < n) {
-            const int32_t gr = slot_to_expert_[heap_slot_[right]];
-            const float kr = (gr >= 0) ? expert_lrfu_[gr] : -1.0f;
-            if (kr < kl) {
-                best = right;
-                kl = kr;
-            }
-        }
-        const uint32_t s_cur = heap_slot_[pos];
-        const int32_t g_cur = slot_to_expert_[s_cur];
-        const float k_cur = (g_cur >= 0) ? expert_lrfu_[g_cur] : -1.0f;
-        if (k_cur <= kl) break;
-        const uint32_t s_best = heap_slot_[best];
-        heap_slot_[pos] = s_best;
-        heap_slot_[best] = s_cur;
-        slot_heap_pos_[s_best] = static_cast<int32_t>(pos);
-        slot_heap_pos_[s_cur] = static_cast<int32_t>(best);
-        pos = best;
-    }
-}
-
-void Qwen4Engine::heap_push(uint32_t slot) {
-    if (slot >= slot_heap_pos_.size()) return;
-    if (slot_heap_pos_[slot] >= 0) {
-        heap_update(slot);
-        return;
-    }
-    const size_t pos = heap_slot_.size();
-    heap_slot_.push_back(slot);
-    slot_heap_pos_[slot] = static_cast<int32_t>(pos);
-    heap_sift_up(pos);
-}
-
-void Qwen4Engine::heap_remove(uint32_t slot) {
-    if (slot >= slot_heap_pos_.size()) return;
-    const int32_t ipos = slot_heap_pos_[slot];
-    if (ipos < 0) return;
-    const size_t pos = static_cast<size_t>(ipos);
-    const size_t last = heap_slot_.size() - 1u;
-    slot_heap_pos_[slot] = -1;
-    if (pos == last) {
-        heap_slot_.pop_back();
-        return;
-    }
-    const uint32_t moved = heap_slot_[last];
-    heap_slot_[pos] = moved;
-    slot_heap_pos_[moved] = static_cast<int32_t>(pos);
-    heap_slot_.pop_back();
-    heap_sift_up(pos);
-    heap_sift_down(static_cast<size_t>(slot_heap_pos_[moved]));
-}
-
-void Qwen4Engine::heap_update(uint32_t slot) {
-    if (slot >= slot_heap_pos_.size()) return;
-    const int32_t ipos = slot_heap_pos_[slot];
-    if (ipos < 0) return;
-    heap_sift_up(static_cast<size_t>(ipos));
-    heap_sift_down(static_cast<size_t>(slot_heap_pos_[slot]));
-}
-
-int32_t Qwen4Engine::heap_pop_min() {
-    if (heap_slot_.empty()) return -1;
-    const uint32_t s = heap_slot_[0];
-    heap_remove(s);
-    return static_cast<int32_t>(s);
-}
-
-float Qwen4Engine::heap_min_score() const {
-    if (heap_slot_.empty()) return 1e30f;
-    const int32_t g = slot_to_expert_[heap_slot_[0]];
-    return (g >= 0) ? expert_lrfu_[g] : -1.0f;
-}
-
-void Qwen4Engine::heap_rebuild() {
-    heap_clear();
-    for (uint32_t s = 0; s < active_expert_slots_; ++s) {
-        if (slot_to_expert_[s] >= 0) {
-            slot_heap_pos_[s] = static_cast<int32_t>(heap_slot_.size());
-            heap_slot_.push_back(s);
-        }
-    }
-    for (size_t i = heap_slot_.size() / 2u; i > 0u; --i) {
-        heap_sift_down(i - 1u);
-    }
-}
-
 void Qwen4Engine::maybe_rescale_lrfu() {
     if (lrfu_inv_decay_ > 1e12) {
         const float inv = static_cast<float>(1.0 / lrfu_inv_decay_);
@@ -1506,44 +1371,9 @@ int32_t Qwen4Engine::try_claim_inplace_victim(uint32_t layer_idx, float proj_sco
     if (free_slot_cursor_ < active_expert_slots_) {
         return static_cast<int32_t>(free_slot_cursor_++);
     }
-    if (heap_slot_.empty() || layer_idx == 0u) return -1;
-    if (proj_score < heap_min_score() * hyst) return -1;
-
-    // Scan up to 32 lowest-LRFU resident slots for a slot holding an expert from an earlier layer
-    // (old_layer < layer_idx): guaranteed finished on stream_ before ev_router_ and never read again
-    // by layers [layer_idx..39] in this round even with a frozen GPU expert_to_slot_ map!
-    constexpr size_t kMaxScan = 32u;
-    uint32_t skipped[kMaxScan];
-    size_t n_skipped = 0u;
-    int32_t victim = -1;
-    while (!heap_slot_.empty() && n_skipped < kMaxScan) {
-        const int32_t cand = heap_pop_min();
-        if (cand < 0) break;
-        const int32_t old_gid = slot_to_expert_[cand];
-        if (old_gid < 0) {
-            victim = cand;
-            break;
-        }
-        const float old_sc = expert_lrfu_[old_gid];
-        if (proj_score < old_sc * hyst) {
-            skipped[n_skipped++] = static_cast<uint32_t>(cand);
-            break;  // Heap is min-ordered: remaining resident slots have score >= old_sc.
-        }
-        if (static_cast<size_t>(cand) < slot_last_hit_round_.size() &&
-            is_victim_slot_locked(slot_last_hit_round_[cand], round_bookkeep_counter_, 4u)) {
-            skipped[n_skipped++] = static_cast<uint32_t>(cand);
-            continue;
-        }
-        const uint32_t old_layer = static_cast<uint32_t>(old_gid) / S::kNumExperts;
-        if (old_layer < layer_idx) {
-            victim = cand;
-            break;
-        }
-        skipped[n_skipped++] = static_cast<uint32_t>(cand);
-    }
-    for (size_t i = 0u; i < n_skipped; ++i) {
-        heap_push(skipped[i]);
-    }
+    const int32_t victim = lrfu_policy_.pop_victim_earlier_layer(
+        layer_idx, S::kNumExperts, proj_score, round_bookkeep_counter_, hyst,
+        slot_to_expert_, expert_lrfu_, /*max_scan=*/32u);
     if (victim >= 0) {
         const int32_t old_gid = slot_to_expert_[victim];
         if (old_gid >= 0) expert_to_slot_[old_gid] = -1;
@@ -1565,8 +1395,8 @@ void Qwen4Engine::apply_deferred_round_bookkeeping() {
     if (!round_log_has_pending_) return;
 
     ++round_bookkeep_counter_;
-    if (slot_last_hit_round_.size() < slot_to_expert_.size()) {
-        slot_last_hit_round_.resize(slot_to_expert_.size(), 0u);
+    if (lrfu_policy_.slot_last_hit_round.size() < slot_to_expert_.size()) {
+        lrfu_policy_.slot_last_hit_round.resize(slot_to_expert_.size(), 0u);
     }
     if (expert_last_miss_step_.size() != S::kTotalExperts) {
         expert_last_miss_step_.assign(S::kTotalExperts, 0u);
@@ -1593,9 +1423,7 @@ void Qwen4Engine::apply_deferred_round_bookkeeping() {
                 static_cast<float>(static_cast<double>(lrfu_sublinear_weight(log.hit_cnt[i])) * scale);
             const int32_t slot = expert_to_slot_[gid];
             if (slot >= 0) {
-                if (static_cast<size_t>(slot) < slot_last_hit_round_.size()) {
-                    slot_last_hit_round_[slot] = round_bookkeep_counter_;
-                }
+                lrfu_policy_.touch_slot_round(static_cast<uint32_t>(slot), round_bookkeep_counter_);
                 heap_update(static_cast<uint32_t>(slot));
             }
         }
@@ -1718,9 +1546,7 @@ void Qwen4Engine::publish_in_place_promos() {
         if (pp.vram_slot < active_expert_slots_) {
             slot_to_expert_[pp.vram_slot] = static_cast<int32_t>(pp.expert_gid);
             expert_to_slot_[pp.expert_gid] = static_cast<int32_t>(pp.vram_slot);
-            if (pp.vram_slot < slot_last_hit_round_.size()) {
-                slot_last_hit_round_[pp.vram_slot] = round_bookkeep_counter_;
-            }
+            lrfu_policy_.touch_slot_round(pp.vram_slot, round_bookkeep_counter_);
             heap_push(pp.vram_slot);
             device_expert_map_dirty_ = true;
             if (file_backed) {
@@ -1755,9 +1581,7 @@ bool Qwen4Engine::drain_round_promotions(bool blocking, std::string& err) {
         if (pp.vram_slot < active_expert_slots_) {
             slot_to_expert_[pp.vram_slot] = static_cast<int32_t>(pp.expert_gid);
             expert_to_slot_[pp.expert_gid] = static_cast<int32_t>(pp.vram_slot);
-            if (pp.vram_slot < slot_last_hit_round_.size()) {
-                slot_last_hit_round_[pp.vram_slot] = round_bookkeep_counter_;
-            }
+            lrfu_policy_.touch_slot_round(pp.vram_slot, round_bookkeep_counter_);
             heap_push(pp.vram_slot);
             device_expert_map_dirty_ = true;
             if (file_backed) {
@@ -1907,35 +1731,10 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         int32_t victim = -1;
         if (free_slot_cursor_ < active_expert_slots_) {
             victim = static_cast<int32_t>(free_slot_cursor_++);
-        } else if (!heap_slot_.empty()) {
-            // B7 anti-thrashing victim lock: scan up to 64 coldest slots, never evicting a slot hit in the last 4 rounds.
-            constexpr size_t kMaxVictimScan = 64u;
-            uint32_t skipped[kMaxVictimScan];
-            size_t n_skipped = 0u;
-            const float cand_sc = expert_lrfu_[gid];
-            while (!heap_slot_.empty() && n_skipped < kMaxVictimScan) {
-                const int32_t cand = heap_pop_min();
-                if (cand < 0) break;
-                const int32_t old_g = slot_to_expert_[cand];
-                if (old_g < 0) {
-                    victim = cand;
-                    break;
-                }
-                if (cand_sc < expert_lrfu_[old_g] * hyst) {
-                    skipped[n_skipped++] = static_cast<uint32_t>(cand);
-                    break;
-                }
-                if (static_cast<size_t>(cand) < slot_last_hit_round_.size() &&
-                    is_victim_slot_locked(slot_last_hit_round_[cand], round_bookkeep_counter_, 4u)) {
-                    skipped[n_skipped++] = static_cast<uint32_t>(cand);
-                    continue;
-                }
-                victim = cand;
-                break;
-            }
-            for (size_t si = 0u; si < n_skipped; ++si) {
-                heap_push(skipped[si]);
-            }
+        } else if (!lrfu_policy_.empty()) {
+            victim = lrfu_policy_.pop_victim_with_lock(
+                expert_lrfu_[gid], round_bookkeep_counter_, hyst,
+                slot_to_expert_, expert_lrfu_, /*max_scan=*/64u);
             if (victim >= 0) {
                 const int32_t old_exp = slot_to_expert_[victim];
                 if (old_exp >= 0) expert_to_slot_[old_exp] = -1;
@@ -1992,72 +1791,9 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
 bool Qwen4Engine::save_warm_profile(const std::string& path, std::string& err) const {
     using S = Qwen4A3BShape;
     if (path.empty() || expert_session_hits_.size() != S::kTotalExperts) return true;
-
-    double session_sum = 0.0;
-    for (double h : expert_session_hits_) session_sum += h;
-    if (session_sum < 100.0) return true;  // Too few samples to bother writing
-
-    std::vector<float> scores(S::kTotalExperts, 0.0f);
-    uint64_t total_samples = 0;
-    {
-        std::ifstream ifs(path, std::ios::binary);
-        char magic[8]{};
-        uint32_t n_exp = 0;
-        if (ifs.is_open()) {
-            ifs.read(magic, 8);
-            ifs.read(reinterpret_cast<char*>(&n_exp), sizeof(n_exp));
-            ifs.read(reinterpret_cast<char*>(&total_samples), sizeof(total_samples));
-            if (ifs && std::memcmp(magic, "EXWP0001", 8) == 0 && n_exp == S::kTotalExperts) {
-                ifs.read(reinterpret_cast<char*>(scores.data()),
-                         static_cast<std::streamsize>(scores.size() * sizeof(float)));
-            }
-            // A torn or foreign file must not poison the merged history.
-            const bool valid = ifs && std::memcmp(magic, "EXWP0001", 8) == 0 && n_exp == S::kTotalExperts &&
-                               std::all_of(scores.begin(), scores.end(),
-                                           [](float v) { return std::isfinite(v) && v >= 0.0f; });
-            if (!valid) {
-                total_samples = 0;
-                std::fill(scores.begin(), scores.end(), 0.0f);
-            }
-        }
-    }
-
-    // Exponentially decay old history slightly (0.90x) so long-term hot profile stays fresh across workloads
-    const float decay = (total_samples > 0) ? 0.90f : 0.0f;
-    for (uint32_t gid = 0; gid < S::kTotalExperts; ++gid) {
-        scores[gid] = scores[gid] * decay + static_cast<float>(expert_session_hits_[gid]);
-    }
-    total_samples += static_cast<uint64_t>(session_sum);
-
-    // Callers ignore the result, so report failures here. A per-process sibling temp keeps two services
-    // that sleep or stop together from interleaving writes; rename then replaces the profile atomically.
-    const auto fail = [&](const std::string& msg) {
-        err = msg;
-        std::fprintf(stderr, "[extensa] warm profile save warning: %s\n", msg.c_str());
+    if (!kit::WarmProfileV2::save_atomic_exwp0001(path, S::kTotalExperts, expert_session_hits_, 0.90f, 100.0, err)) {
+        std::fprintf(stderr, "[extensa] warm profile save warning: %s\n", err.c_str());
         return false;
-    };
-    const std::string tmp_path = path + ".tmp." + std::to_string(compat::current_pid());
-    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) return fail("failed to open warm profile for write: " + tmp_path);
-    const char magic[8] = {'E', 'X', 'W', 'P', '0', '0', '0', '1'};
-    const uint32_t n_exp = S::kTotalExperts;
-    ofs.write(magic, 8);
-    ofs.write(reinterpret_cast<const char*>(&n_exp), sizeof(n_exp));
-    ofs.write(reinterpret_cast<const char*>(&total_samples), sizeof(total_samples));
-    ofs.write(reinterpret_cast<const char*>(scores.data()),
-              static_cast<std::streamsize>(scores.size() * sizeof(float)));
-    ofs.close();
-    std::error_code ec;
-    if (!ofs) {
-        std::filesystem::remove(tmp_path, ec);
-        return fail("failed to write warm profile: " + tmp_path);
-    }
-    // Unlike CRT rename on Windows, std::filesystem::rename replaces an existing profile on every platform.
-    std::filesystem::rename(tmp_path, path, ec);
-    if (ec) {
-        std::error_code rec;
-        std::filesystem::remove(tmp_path, rec);
-        return fail("failed to replace warm profile " + path + ": " + ec.message());
     }
     return true;
 }

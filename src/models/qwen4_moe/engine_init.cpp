@@ -1246,10 +1246,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     round_decode_misses_ = 0;
     decode_miss_ema_ = 0.25f;
     promo_max_burst_ = 72u;
-    slot_heap_pos_.assign(w_->expert_cache_slots, -1);
-    slot_last_hit_round_.assign(w_->expert_cache_slots, 0u);
-    heap_slot_.clear();
-    heap_slot_.reserve(w_->expert_cache_slots);
+    lrfu_policy_.reset(S::kTotalExperts, w_->expert_cache_slots);
     promo_queue_.clear();
     promo_queue_.reserve(160);
     promo_backlog_.clear();

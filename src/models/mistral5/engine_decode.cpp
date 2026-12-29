@@ -3,7 +3,6 @@
 #include "extensa/ops/gemv.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/tool_choice.hpp"
-#include <immintrin.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -15,23 +14,7 @@
 namespace extensa::models::mistral5 {
 using namespace kernels;
 namespace gpu = extensa::ops;
-
-namespace {
-// Runs its action on every early return while armed.
-template <class F> struct RouteGuard {
-    F action;
-    bool armed = true;
-    bool finish(bool ok) {
-        armed = !ok;
-        return ok;
-    }
-    ~RouteGuard() {
-        if (armed)
-            action();
-    }
-};
-template <class F> RouteGuard(F) -> RouteGuard<F>;
-} // namespace
+using extensa::kit::RouteGuard;
 
 bool Mistral5Engine::linear(const Matrix& w, const float* x, float* y, uint32_t n, std::string& err,
                             void* stream, const gpu::Q8_1Vec* x_q8) {
@@ -273,22 +256,16 @@ bool Mistral5Engine::stage_slots(uint32_t count, void* stream, std::string& err)
 // Move a resident (or self-linked new) expert to the most recently used end.
 // Pinned experts are permanently VRAM-resident and never enter the LRU list.
 void Mistral5Engine::lru_touch(uint32_t id) {
-    if (id < pinned_slot_.size() && pinned_slot_[id])
-        return;
-    const uint32_t end = lru_next_.size() - 1;
-    lru_next_[lru_prev_[id]] = lru_next_[id];
-    lru_prev_[lru_next_[id]] = lru_prev_[id];
-    lru_prev_[id] = lru_prev_[end];
-    lru_next_[id] = end;
-    lru_next_[lru_prev_[end]] = id;
-    lru_prev_[end] = id;
+    lru_policy_.touch(id);
 }
 
 // Make a missing expert resident and queue its copies. Callers first touch every expert this layer uses, so
 // the victim is never read by the pending kernel; route() already waited for all earlier layers.
 void Mistral5Engine::plan_swap(uint32_t id) {
     const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
-    const uint32_t victim = lru_next_[lru_next_.size() - 1];
+    const int32_t vic = lru_policy_.evict_lru();
+    EXTENSA_ASSERT(vic >= 0);
+    const uint32_t victim = static_cast<uint32_t>(vic);
     auto& spare = spare_vram_[spare_cursor_];
     auto* evicted = const_cast<uint8_t*>(slots_[victim]);
     Swap swap{host_.host_base() + (cold_index_.empty() ? id : cold_index_[id]) * stride, spare, nullptr, nullptr};
@@ -307,10 +284,7 @@ void Mistral5Engine::plan_swap(uint32_t id) {
     slots_[victim] = nullptr;
     spare = evicted;
     spare_cursor_ = (spare_cursor_ + 1) % spare_vram_.size();
-    lru_next_[lru_prev_[victim]] = lru_next_[victim];
-    lru_prev_[lru_next_[victim]] = lru_prev_[victim];
-    lru_next_[id] = lru_prev_[id] = id;
-    lru_touch(id);
+    lru_policy_.insert_mru(id);
     swaps_.push_back(swap);
 }
 
@@ -381,12 +355,10 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
     if (!capturing_) {
         if (!resident_layer) {
             // The mailbox holds one route: serve this layer's previous one before posting the next.
-            auto open = std::find_if(routes_queued_.begin() + routes_served_, routes_queued_.end(),
-                                     [&](const Route& r) { return r.layer == layer; });
             // A verify window launches several times more kernels per layer.
             const size_t limit = (n <= kVerifyGraphMaxBatch ? kMaxQueuedRoutes : kMaxQueuedRoutes / 2) - 1;
-            size_t keep = open == routes_queued_.end() ? limit : routes_queued_.end() - open - 1;
-            if (!serve_routes(std::min(keep, limit), true, err))
+            const size_t keep = mailbox_.keep_budget_for_layer(layer, limit);
+            if (!serve_routes(keep, true, err))
                 return false;
         }
         if (!upload_slots(err))
@@ -404,8 +376,8 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
                                   m.routed_scale, s, err) ||
         !linear(b.down, x, latent_, n, err, s, rq_ptr))
         return false;
-    uint32_t* mailbox_ptr = resident_layer ? dev_dummy_mail_ : (mail_dev_ + ops::kRouteMailboxWords * (1 + layer));
-    uint32_t* control_ptr = resident_layer ? dev_dummy_ctrl_ : mail_dev_;
+    uint32_t* mailbox_ptr = resident_layer ? dev_dummy_mail_ : mailbox_.dev_slot(layer);
+    uint32_t* control_ptr = resident_layer ? dev_dummy_ctrl_ : mailbox_.dev_control();
     if (n == 1) {
         if (!ops::moe_resolve_slots_m5(routes_, dev_slots_ + cfg_.expert_slot_id(layer, 0), slot_table_,
                                        mailbox_ptr, control_ptr, stage_, m.num_experts, k, s, err))
@@ -415,7 +387,7 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
                 stats_.expert_cache_hits += k;
                 stats_.decode_expert_hits += k;
             } else {
-                routes_queued_.push_back({layer, n});
+                mailbox_.push_route(layer, n);
             }
         }
         if (!gpu::mxfp4_experts_decode_tc(slot_table_, route_w_, latent_, experts_, gpu_, k, layout_,
@@ -431,7 +403,7 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
                 stats_.expert_cache_hits += n * k;
                 stats_.decode_expert_hits += n * k;
             } else {
-                routes_queued_.push_back({layer, n});
+                mailbox_.push_route(layer, n);
             }
         }
         const uint32_t max_unique = std::min(m.num_experts, n * k);
@@ -448,35 +420,23 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
 // Replay posted routes in launch order until at most `keep` remain. Without `block`, stop at the first layer
 // the GPU has not reached yet.
 bool Mistral5Engine::serve_routes(size_t keep, bool block, std::string& err) {
-    using Clock = std::chrono::steady_clock;
-    while (routes_queued_.size() - routes_served_ > keep) {
-        const auto [layer, rows] = routes_queued_[routes_served_];
-        const uint32_t k = rows * cfg_.moe.top_k;
-        auto* mail = mail_ + ops::kRouteMailboxWords * (1 + layer);
-        std::atomic_ref<uint32_t> posted(*mail);
-        if (!posted.load(std::memory_order_acquire)) {
-            if (!block)
-                return true;
-            auto start = Clock::now();
-            for (uint32_t spins = 1; !posted.load(std::memory_order_acquire); ++spins) {
-                _mm_pause();
-                // A dead GPU never posts. Do not hang on it.
-                if (!(spins & 0xfffff) && Clock::now() - start > std::chrono::seconds(10)) {
-                    err = "timed out waiting for a routed expert layer";
-                    return false;
-                }
-            }
-        }
-        posted.store(0, std::memory_order_relaxed);
-        ++routes_served_;
-        const uint32_t base = cfg_.expert_slot_id(layer, 0);
+    while (mailbox_.pending_count() > keep) {
+        extensa::kit::GpuRouteMailbox::QueuedRoute r{};
+        const uint32_t* payload = nullptr;
+        const int st = mailbox_.poll_next(block, r, payload, err);
+        if (st < 0)
+            return false;
+        if (st == 0)
+            return true;
+        const uint32_t k = r.rows * cfg_.moe.top_k;
+        const uint32_t base = cfg_.expert_slot_id(r.layer, 0);
         uint32_t miss = 0;
         for (uint32_t j = 0; j < k; ++j) {
-            if (mail[1 + j] >= cfg_.moe.num_experts) {
+            if (payload[j] >= cfg_.moe.num_experts) {
                 err = "invalid router index";
                 return false;
             }
-            const uint32_t id = base + mail[1 + j];
+            const uint32_t id = base + payload[j];
             if (!slots_[id]) {
                 if (std::find(cold_.begin(), cold_.begin() + miss, id) == cold_.begin() + miss)
                     cold_[miss++] = id;
@@ -504,10 +464,7 @@ bool Mistral5Engine::serve_routes(size_t keep, bool block, std::string& err) {
             if (!cuda_copy_h2d_async(dev_slots_ + cold_[j], &slots_[cold_[j]], sizeof(none), copy_stream_, err))
                 return false;
     }
-    if (routes_served_ == routes_queued_.size()) {
-        routes_queued_.clear();
-        routes_served_ = 0;
-    }
+    mailbox_.maybe_compact_queue();
     return true;
 }
 
@@ -515,7 +472,7 @@ bool Mistral5Engine::serve_routes(size_t keep, bool block, std::string& err) {
 bool Mistral5Engine::finish_sync(std::string& err) {
     if (!cuda_stream_sync(stream_, err))
         return false;
-    if (!gpu_route_ || !std::atomic_ref<uint32_t>(mail_[1]).load(std::memory_order_acquire))
+    if (!gpu_route_ || !mailbox_.gpu_timed_out())
         return true;
     abort_routes();
     logits_valid_ = false;
@@ -527,13 +484,7 @@ bool Mistral5Engine::finish_sync(std::string& err) {
 void Mistral5Engine::abort_routes() {
     if (!gpu_route_)
         return;
-    std::atomic_ref<uint32_t>(*mail_).store(1, std::memory_order_release);
-    std::string ignored;
-    for (auto s : {moe_aux_stream_, stream_, copy_stream_})
-        cuda_stream_sync(s, ignored);
-    std::fill_n(mail_, size_t(ops::kRouteMailboxWords) * (cfg_.num_moe_layers + 1 + unsigned(plan_.mtp_enabled)), 0u);
-    routes_queued_.clear();
-    routes_served_ = 0;
+    mailbox_.abort_and_sync({moe_aux_stream_, stream_, copy_stream_});
     slots_dirty_ = true;
 }
 
@@ -781,7 +732,7 @@ bool Mistral5Engine::run_graph(size_t begin, size_t end, uint32_t n, std::string
                     stats_.expert_cache_hits += n * cfg_.moe.top_k;
                     stats_.decode_expert_hits += n * cfg_.moe.top_k;
                 } else {
-                    routes_queued_.push_back({ml, n});
+                    mailbox_.push_route(ml, n);
                 }
             }
     }

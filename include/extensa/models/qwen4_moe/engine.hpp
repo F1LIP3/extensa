@@ -924,18 +924,15 @@ private:
     uint32_t free_slot_cursor_{0};
     uint32_t rounds_since_prefill_{0};
 
-    // Stage 4 C1: O(log N) L1-resident indexed binary min-heap over resident VRAM slots
-    std::vector<uint32_t> heap_slot_;
-    std::vector<int32_t> slot_heap_pos_;
-    void heap_clear();
-    void heap_rebuild();
-    void heap_sift_up(size_t pos);
-    void heap_sift_down(size_t pos);
-    void heap_push(uint32_t slot);
-    void heap_remove(uint32_t slot);
-    void heap_update(uint32_t slot);
-    int32_t heap_pop_min();
-    float heap_min_score() const;
+    // O(log N) L1-resident indexed binary min-heap over resident VRAM slots (delegated to kit::LrfuMinHeapPolicy).
+    extensa::kit::LrfuMinHeapPolicy lrfu_policy_;
+    void heap_clear() { lrfu_policy_.clear_heap(); }
+    void heap_rebuild() { lrfu_policy_.rebuild_with(slot_to_expert_, active_expert_slots_, expert_lrfu_); }
+    void heap_push(uint32_t slot) { lrfu_policy_.push(slot, slot_to_expert_, expert_lrfu_); }
+    void heap_remove(uint32_t slot) { lrfu_policy_.remove(slot, slot_to_expert_, expert_lrfu_); }
+    void heap_update(uint32_t slot) { lrfu_policy_.update(slot, slot_to_expert_, expert_lrfu_); }
+    int32_t heap_pop_min() { return lrfu_policy_.pop_min(slot_to_expert_, expert_lrfu_); }
+    float heap_min_score() const { return lrfu_policy_.min_score(slot_to_expert_, expert_lrfu_); }
     void maybe_rescale_lrfu();
 
     // Stage 4 C5 + B7: Idle-DDR5 inter-round promotion burst + off-critical-path bookkeeping + 256-entry backlog
@@ -962,7 +959,6 @@ private:
     uint32_t pcie_base_burst_{18u};
     double gpu_base_ms_{0.025};
     double gpu_per_hit_ms_{0.0065};
-    std::vector<uint32_t> slot_last_hit_round_;
     std::vector<uint32_t> promo_queue_;
     std::vector<uint32_t> promo_backlog_;
     std::vector<uint8_t> promo_queued_bit_;

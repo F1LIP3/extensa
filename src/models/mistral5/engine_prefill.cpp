@@ -85,56 +85,15 @@ uint32_t Mistral5Engine::bulk_slots(uint32_t n) {
 // Move the experts out of the first `count` cache slots. The LRU order is untouched, so reclaim_slots() restores
 // the exact previous state.
 bool Mistral5Engine::lend_slots(uint32_t count, std::string& err) {
-    if (!cuda_stream_sync(copy_stream_, err) || !cuda_stream_sync(evict_stream_, err))
-        return false;
-    lent_base_ = cache_.base();
-    lent_.assign(count, UINT32_MAX);
     const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
-    const uint32_t first = lent_host_.empty() ? 0 : spare_host_base_ + spare_vram_.size();
-    for (uint32_t id = 0; id < slots_.size(); ++id) {
-        if (slots_[id] < lent_base_ || slots_[id] >= lent_base_ + count * layout_.slot_bytes)
-            continue;
-        const uint32_t j = (slots_[id] - lent_base_) / layout_.slot_bytes;
-        lent_[j] = id;
-        if (lent_host_.empty())
-            continue;
-        // An expert that stayed put since the last pass still has its copy.
-        if (lent_host_[j] != id &&
-            !cuda_copy_d2h_async(host_.host_base() + (first + j) * stride, slots_[id], layout_.slot_bytes,
-                                 evict_stream_, err))
-            return false;
-        lent_host_[j] = id;
-    }
-    if (!cuda_stream_sync(evict_stream_, err)) {
-        std::fill(lent_host_.begin(), lent_host_.end(), UINT32_MAX);
-        return false;
-    }
-    for (uint32_t j = 0; j < count; ++j)
-        if (lent_[j] != UINT32_MAX) {
-            slots_[lent_[j]] = nullptr;
-            if (!lent_host_.empty())
-                cold_index_[lent_[j]] = first + j;
-        }
-    return true;
+    const uint32_t first = lender_.has_host_parking() ? (spare_host_base_ + uint32_t(spare_vram_.size())) : 0u;
+    return lender_.lend_prefix(cache_.base(), count, layout_.slot_bytes, stride, first, host_.host_base(),
+                               slots_, cold_index_, copy_stream_, evict_stream_, err);
 }
 
 bool Mistral5Engine::reclaim_slots(std::string& err) {
     const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
-    bool ok = true;
-    for (uint32_t j = 0; j < lent_.size(); ++j) {
-        const uint32_t id = lent_[j];
-        if (id == UINT32_MAX)
-            continue;
-        auto* dst = lent_base_ + j * layout_.slot_bytes;
-        ok = ok && cuda_copy_h2d_async(dst, host_.host_base() + (cold_index_.empty() ? id : cold_index_[id]) * stride,
-                                       layout_.slot_bytes, copy_stream_, err);
-        slots_[id] = dst;
-    }
-    lent_.clear();
-    std::string sync_err;
-    if (!cuda_stream_sync(copy_stream_, ok ? err : sync_err))
-        ok = false;
-    return ok;
+    return lender_.reclaim_prefix(layout_.slot_bytes, stride, host_.host_base(), slots_, cold_index_, copy_stream_, err);
 }
 
 // Run one layer's experts for a whole pass on the auxiliary stream. Resident experts start at once while the cold
@@ -573,7 +532,7 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
     if (!cuda_stream_sync(stream_, err) || !cuda_stream_sync(moe_aux_stream_, err) || !lend_slots(bulk_slots(n), err))
         return false;
     bulk_n_ = n;
-    workspace(lent_base_);
+    workspace(lender_.lent_base());
     bool blas_ws_bound = false;
     auto pass = [&] {
         if (blas_ws_ && !blas_.set_workspace(blas_ws_, kBulkBlasWsBytes, err))

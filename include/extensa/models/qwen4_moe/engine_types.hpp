@@ -2,6 +2,7 @@
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/memory.hpp"
+#include "extensa/kit/moe_cache.hpp"
 #include "extensa/models/qwen4_moe/shape.hpp"
 #include "extensa/ops/cpu_nvfp4.hpp"
 
@@ -159,12 +160,11 @@ inline bool should_admit_expert_swap_v2(float cand_score,
     return cand_score >= victim_score * hyst;
 }
 
-// B7: Anti-thrashing victim lock — never evict a VRAM slot hit in the last `lock_rounds` (default 4) rounds.
+// Anti-thrashing victim lock — delegates to extensa::kit::is_slot_victim_locked.
 inline bool is_victim_slot_locked(uint32_t slot_last_hit_round,
                                   uint32_t current_round,
                                   uint32_t lock_rounds = 4u) {
-    return slot_last_hit_round > 0u && current_round >= slot_last_hit_round &&
-           (current_round - slot_last_hit_round) <= lock_rounds;
+    return ::extensa::kit::is_slot_victim_locked(slot_last_hit_round, current_round, lock_rounds);
 }
 
 // B7: Calibrate steady-state idle-DDR5 promotion burst from PCIe link gen & width.
@@ -398,43 +398,8 @@ std::vector<uint32_t> compact_prefill_ckpt_bounds(uint32_t start_off,
                                                   const std::vector<uint32_t>& sorted_unique_bounds,
                                                   bool no_oversplit = true);
 
-// Stage 57 Prefill CPU-Share Closed-Loop Pacing Controller:
-// Dynamically adjusts the CPU vs GPU expert split multiplier from previous layers' measured
-// (t_cpu_ms, t_gpu_ms) so CPU misses complete ~8% ahead of GPU waves (zero tail stall!).
-struct PrefillS57Pacer {
-    static constexpr float kTargetRatio = 0.92f;
-    static constexpr float kMinScale = 0.20f;
-    static constexpr float kMaxScale = 2.50f;
-
-    float pace_scale{1.0f};
-    double ema_cpu_ms{0.0};
-    double ema_gpu_ms{0.0};
-    uint32_t samples{0u};
-
-    void reset() {
-        pace_scale = 1.0f;
-        ema_cpu_ms = 0.0;
-        ema_gpu_ms = 0.0;
-        samples = 0u;
-    }
-
-    float observe(double cpu_ms, double gpu_ms) {
-        if (!(cpu_ms > 0.005 && gpu_ms > 0.05)) return pace_scale;
-        if (samples == 0u) {
-            ema_cpu_ms = cpu_ms;
-            ema_gpu_ms = gpu_ms;
-        } else {
-            ema_cpu_ms = 0.65 * ema_cpu_ms + 0.35 * cpu_ms;
-            ema_gpu_ms = 0.65 * ema_gpu_ms + 0.35 * gpu_ms;
-        }
-        ++samples;
-        const double ratio = std::clamp(cpu_ms / gpu_ms, 0.15, 4.0);
-        const double gain = (ratio > static_cast<double>(kTargetRatio)) ? 0.55 : 0.30;
-        const double mult = std::pow(static_cast<double>(kTargetRatio) / ratio, gain);
-        pace_scale = std::clamp(static_cast<float>(static_cast<double>(pace_scale) * mult), kMinScale, kMaxScale);
-        return pace_scale;
-    }
-};
+// Closed-loop prefill CPU/GPU expert split pacer (shared via extensa::kit::PrefillHybridPacer).
+using PrefillS57Pacer = ::extensa::kit::PrefillHybridPacer;
 
 // Host-RAM (+ optional NVMe disk sidecar) exact-retry raw FP32 boundary logit cache (0 B VRAM!).
 // Stores 248,320 * 4 B = 993,280 B (~992 KB) bit-exact FP32 logits keyed by exact token sequence,

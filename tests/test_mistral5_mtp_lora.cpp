@@ -5,6 +5,8 @@
 #include "extensa/core/win_compat.hpp"
 #include "extensa/kit/cuda_graph_manager.hpp"
 #include "extensa/kit/model_runner.hpp"
+#include "extensa/kit/moe_cache.hpp"
+#include "extensa/kit/moe_mailbox.hpp"
 #include "extensa/kit/workspace_binder.hpp"
 #include "extensa/models/mistral5/lora.hpp"
 #include "extensa/ops/tensor_views.hpp"
@@ -719,11 +721,218 @@ void test_kit_workspace_graph_runner() {
     }
 }
 
+void test_kit_moe_cache_and_mailbox() {
+    using namespace extensa::kit;
+
+    // 1. LruListPolicy: O(1) touch/evict/dump order + pinned immunity + MoeCache<LruListPolicy>.
+    {
+        LruListPolicy lru;
+        lru.reset(/*total_experts=*/16u, /*active_slots=*/8u);
+        std::vector<uint8_t> pin_mask(16u, 0u);
+        pin_mask[14] = 1u;
+        pin_mask[15] = 1u;
+        lru.set_pinned_mask(pin_mask);
+        lru.insert_mru(2u);
+        lru.insert_mru(5u);
+        lru.insert_mru(7u);
+        lru.insert_mru(14u);  // pinned -> ignored
+        CHECK(lru.peek_lru() == 2);
+        lru.touch(2u);        // order now: 5, 7, 2
+        lru.touch(14u);       // pinned -> no-op
+        std::vector<uint32_t> order;
+        lru.dump_lru_order(order);
+        CHECK((order == std::vector<uint32_t>{5u, 7u, 2u}));
+        CHECK(lru.evict_lru() == 5);
+        CHECK(lru.peek_lru() == 7);
+        lru.insert_mru(9u);
+        lru.dump_lru_order(order);
+        CHECK((order == std::vector<uint32_t>{7u, 2u, 9u}));
+
+        MoeCache<LruListPolicy> cache;
+        MoeCacheGeometry geom{4u, 4u, 2u, 4096ull, 4096ull};
+        uint8_t dummy_base[8 * 4096]{};
+        cache.init_metadata(geom, 8u, dummy_base);
+        cache.pin_layer(3u);  // experts 12..15 permanently pinned
+        CHECK(cache.is_layer_pinned(3u) && !cache.is_layer_pinned(0u));
+        CHECK(cache.is_expert_pinned(12u) && cache.is_expert_pinned(15u) && !cache.is_expert_pinned(11u));
+        CHECK(cache.unpinned_slots() == 4u);
+        cache.bind_slot(0u, 1u);
+        cache.bind_slot(1u, 3u);
+        cache.bind_slot(4u, 12u);  // pinned layer expert
+        CHECK(cache.slot_of(1u) == 0 && cache.expert_at(0u) == 1);
+        CHECK(cache.vram_ptr(1u) == dummy_base + 4096u);
+        cache.record_hit(1u);
+        CHECK(cache.policy().peek_lru() == 3);
+    }
+
+    // 2. LrfuMinHeapPolicy: indexed min-heap ordering, 4-round victim lock, earlier-layer filter, decay rescale.
+    {
+        LrfuMinHeapPolicy hp;
+        hp.reset(/*total_experts=*/16u, /*active_slots=*/4u);
+        std::vector<int32_t> slot_to_exp = {1, 5, 9, 13};  // layers 0, 1, 2, 3 (E=4)
+        hp.expert_lrfu[1] = 2.0f;
+        hp.expert_lrfu[5] = 1.0f;
+        hp.expert_lrfu[9] = 3.0f;
+        hp.expert_lrfu[13] = 0.5f;
+        hp.rebuild_with(slot_to_exp, 4u, hp.expert_lrfu);
+        CHECK(hp.size() == 4u && hp.top_slot() == 3u);
+        check_near(hp.min_score(slot_to_exp, hp.expert_lrfu), 0.5, 1e-6, "lrfu min");
+
+        // Lock slot 3 (layer 3) and slot 1 (layer 1) at round 10 -> locked through round 14.
+        hp.touch_slot_round(3u, 10u);
+        hp.touch_slot_round(1u, 10u);
+        // At round 12: slots 3 (0.5) and 1 (1.0) are locked -> next unlocked is slot 0 (2.0).
+        const int32_t v_locked = hp.pop_victim_with_lock(2.5f, /*round=*/12u, 1.15f, slot_to_exp, hp.expert_lrfu);
+        CHECK(v_locked == 0);
+        // Re-push slot 0 and verify earlier-layer filter at layer 2 rejects layer 3 (slot 3) & picks layer 1 (slot 1) once unlocked.
+        hp.push(0u, slot_to_exp, hp.expert_lrfu);
+        const int32_t v_early = hp.pop_victim_earlier_layer(
+            /*cur_layer=*/2u, /*E=*/4u, /*cand_score=*/2.0f, /*round=*/20u, /*hyst=*/1.15f, slot_to_exp, hp.expert_lrfu);
+        CHECK(v_early == 1);  // slot 3 (score 0.5) is layer 3 >= 2, so skipped; slot 1 (layer 1, score 1.0) wins!
+        CHECK(hp.size() == 3u && hp.top_slot() == 3u);  // skipped slot 3 was restored to heap!
+
+        // Rescale lazy decay multiplier when > 1e12.
+        hp.inv_decay = 2e12;
+        hp.expert_lrfu[9] = 4e12f;
+        hp.maybe_rescale_decay();
+        CHECK(hp.inv_decay == 1.0);
+        check_near(hp.expert_lrfu[9], 2.0, 1e-4, "lrfu rescale");
+
+        // Exercise MoeCache<LrfuMinHeapPolicy> concept path.
+        MoeCache<LrfuMinHeapPolicy> lrfu_cache;
+        lrfu_cache.init_metadata(MoeCacheGeometry{2u, 4u, 2u, 4096ull, 4096ull}, 3u);
+        lrfu_cache.policy().expert_lrfu[0] = 5.0f;
+        lrfu_cache.policy().expert_lrfu[1] = 1.0f;
+        lrfu_cache.policy().expert_lrfu[2] = 3.0f;
+        lrfu_cache.bind_slot(0u, 0u, /*round=*/1u);
+        lrfu_cache.bind_slot(1u, 1u, /*round=*/1u);
+        lrfu_cache.bind_slot(2u, 2u, /*round=*/1u);
+        CHECK(lrfu_cache.policy().select_victim(/*cand_score=*/2.0f, /*round=*/10u) == 1);
+    }
+
+    // 3. WarmProfileV2: EXWP0002, legacy EXWP0001, legacy M5LW round-trips + decay + corruption guard.
+    {
+        TempDir dir;
+        std::string err;
+
+        // EXWP0002 round-trip + history decay merge.
+        const auto p_v2 = (dir.path / "warm_v2.bin").string();
+        const std::vector<double> hits1 = {10.0, 20.0, 0.0, 5.0};
+        const std::vector<uint32_t> lru1 = {3u, 0u, 1u};
+        CHECK(WarmProfileV2::save_atomic_v2(p_v2, 4u, hits1, lru1, 0.9f, err));
+        WarmProfileV2::Loaded ld;
+        CHECK(WarmProfileV2::load(p_v2, 4u, ld));
+        CHECK(ld.format == WarmProfileV2::Format::Exwp0002 && ld.total_samples == 35ull);
+        check_near(ld.scores[1], 20.0, 1e-5, "v2 score[1]");
+        CHECK(ld.lru_order == lru1);
+
+        const std::vector<double> hits2 = {0.0, 4.0, 8.0, 0.0};
+        const std::vector<uint32_t> lru2 = {0u, 2u, 1u};
+        CHECK(WarmProfileV2::save_atomic_v2(p_v2, 4u, hits2, lru2, 0.5f, err));
+        CHECK(WarmProfileV2::load(p_v2, 4u, ld));
+        check_near(ld.scores[0], 5.0, 1e-5, "v2 decayed[0]");
+        check_near(ld.scores[1], 14.0, 1e-5, "v2 decayed[1]");
+        check_near(ld.scores[2], 8.0, 1e-5, "v2 decayed[2]");
+        CHECK(ld.lru_order == lru2);
+
+        // Legacy EXWP0001 round-trip + min_session_sum threshold.
+        const auto p_v1 = (dir.path / "warm_v1.bin").string();
+        const std::vector<double> small_hits = {1.0, 2.0, 0.0, 0.0};
+        CHECK(WarmProfileV2::save_atomic_exwp0001(p_v1, 4u, small_hits, 0.9f, 100.0, err));
+        CHECK(!std::filesystem::exists(p_v1));
+        const std::vector<double> big_hits = {60.0, 50.0, 10.0, 0.0};
+        CHECK(WarmProfileV2::save_atomic_exwp0001(p_v1, 4u, big_hits, 0.9f, 100.0, err));
+        CHECK(WarmProfileV2::load(p_v1, 4u, ld));
+        CHECK(ld.format == WarmProfileV2::Format::Exwp0001 && ld.total_samples == 120ull);
+        check_near(ld.scores[0], 60.0, 1e-5, "v1 score[0]");
+
+        // Legacy M5LW round-trip (exact 4*(2+N) size) + cross-format load.
+        const auto p_m5 = (dir.path / "warm_m5.bin").string();
+        const std::vector<uint32_t> m5_lru = {2u, 0u, 3u};
+        CHECK(WarmProfileV2::save_atomic_m5lw(p_m5, m5_lru, err));
+        CHECK(std::filesystem::file_size(p_m5) == 4u * (2u + m5_lru.size()));
+        CHECK(WarmProfileV2::load(p_m5, 4u, ld));
+        CHECK(ld.format == WarmProfileV2::Format::M5Lw && ld.lru_order == m5_lru);
+        CHECK(ld.scores[3] > ld.scores[0] && ld.scores[0] > ld.scores[2]);
+
+        // Damaged profile rejected cleanly.
+        const auto p_bad = (dir.path / "damaged.bin").string();
+        {
+            std::ofstream ofs(p_bad, std::ios::binary);
+            ofs << "damaged";
+        }
+        CHECK(!WarmProfileV2::load(p_bad, 4u, ld));
+    }
+
+    // 4. SlotLender CPU planning: captures unpinned prefix slots only, ignores pinned tail slots.
+    {
+        SlotLender lender;
+        lender.init_host_parking(3u);
+        CHECK(lender.has_host_parking() && lender.host_parking_capacity() == 3u && !lender.is_lending());
+        uint8_t base[6 * 64]{};
+        std::vector<const uint8_t*> slots(8u, nullptr);
+        slots[2] = base + 0 * 64;   // inside prefix [0, 3) -> j=0
+        slots[5] = base + 2 * 64;   // inside prefix [0, 3) -> j=2
+        slots[7] = base + 4 * 64;   // pinned tail >= 3 -> untouched
+        lender.plan_lend(base, /*count=*/3u, /*slot_bytes=*/64ull, slots);
+        CHECK(lender.is_lending() && lender.lent_count() == 3u && lender.lent_base() == base);
+        const auto lg = lender.lent_gids();
+        CHECK(lg[0] == 2u && lg[1] == SlotLender::kEmptySlot && lg[2] == 5u);
+        lender.reset();
+        CHECK(!lender.is_lending() && !lender.has_host_parking());
+    }
+
+    // 5. RouteGuard RAII + GpuRouteMailbox CPU-only queue bookkeeping (zero CUDA calls when uninitialized).
+    {
+        int aborts = 0;
+        {
+            RouteGuard g{[&] { ++aborts; }};
+            CHECK(g.finish(true));
+        }
+        CHECK(aborts == 0);
+        {
+            RouteGuard g{[&] { ++aborts; }};
+            CHECK(!g.finish(false));
+        }
+        CHECK(aborts == 1);
+        {
+            RouteGuard g{[&] { ++aborts; }};
+            (void) g;
+        }
+        CHECK(aborts == 2);
+
+        GpuRouteMailbox mb;
+        CHECK(!mb.is_initialized() && !mb.has_pending() && !mb.gpu_timed_out());
+        mb.push_route(0u, 1u);
+        mb.push_route(1u, 1u);
+        mb.push_route(2u, 1u);
+        CHECK(mb.pending_count() == 3u);
+        CHECK(mb.keep_budget_for_layer(0u, 10u) == 2u);
+        CHECK(mb.keep_budget_for_layer(1u, 10u) == 1u);
+        CHECK(mb.keep_budget_for_layer(7u, 10u) == 10u);
+        mb.release();
+        CHECK(!mb.has_pending());
+    }
+
+    // 6. PrefillHybridPacer closed-loop pacing.
+    {
+        PrefillHybridPacer pacer;
+        CHECK(pacer.pace_scale == 1.0f && pacer.samples == 0u);
+        const float slower = pacer.observe(/*cpu_ms=*/2.0, /*gpu_ms=*/1.0);
+        CHECK(slower < 1.0f && pacer.samples == 1u);
+        pacer.reset();
+        CHECK(pacer.pace_scale == 1.0f && pacer.samples == 0u);
+        const float faster = pacer.observe(/*cpu_ms=*/0.4, /*gpu_ms=*/1.0);
+        CHECK(faster > 1.0f && pacer.samples == 1u);
+    }
+}
+
 int run_tests() {
     test_mtp_math_and_cache();
     test_suffix_drafter();
     test_lora_mapping_merge_and_scales();
     test_kit_workspace_graph_runner();
+    test_kit_moe_cache_and_mailbox();
     if (g_failures == 0) {
         std::printf("Mistral 5 MTP/LoRA tests passed\n");
         return 0;

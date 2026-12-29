@@ -548,9 +548,9 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
             int32_t victim = -1;
             if (free_slot_cursor_ < n_slots) {
                 victim = static_cast<int32_t>(free_slot_cursor_++);
-            } else if (!heap_slot_.empty()) {
-                // Stage 4 C1: Exact O(log N) global minimum victim from indexed binary min-heap!
-                const uint32_t cand = heap_slot_[0];
+            } else if (!lrfu_policy_.empty()) {
+                // Exact O(log N) global minimum victim from kit::LrfuMinHeapPolicy.
+                const uint32_t cand = lrfu_policy_.top_slot();
                 if (!is_used_slot(static_cast<int32_t>(cand)) && expert_lrfu_[gid] >= heap_min_score() * 1.05f) {
                     victim = heap_pop_min();
                 }
@@ -1982,14 +1982,14 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 int32_t victim = -1;
                 if (free_slot_cursor_ < n_slots) {
                     victim = static_cast<int32_t>(free_slot_cursor_++);
-                } else if (!heap_slot_.empty()) {
+                } else if (!lrfu_policy_.empty()) {
                     const float min_sc = heap_min_score();
                     if (expert_lrfu_[gid] >= min_sc * 1.05f) {
                         // Fixed stack scratch: at most kMaxHeapSkip slots are popped before giving up.
                         constexpr uint32_t kMaxHeapSkip = 16u;
                         std::array<uint32_t, kMaxHeapSkip> skipped{};
                         uint32_t n_skipped = 0u;
-                        while (!heap_slot_.empty()) {
+                        while (!lrfu_policy_.empty()) {
                             const int32_t cand = heap_pop_min();
                             if (cand < 0) break;
                             if (!is_used(cand)) {

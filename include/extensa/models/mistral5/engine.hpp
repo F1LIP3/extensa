@@ -3,6 +3,8 @@
 #include <memory>
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/kit/cuda_graph_manager.hpp"
+#include "extensa/kit/moe_cache.hpp"
+#include "extensa/kit/moe_mailbox.hpp"
 #include "extensa/kit/spec_lookup.hpp"
 #include "extensa/kit/workspace_binder.hpp"
 #include "extensa/models/mistral5/weights.hpp"
@@ -216,14 +218,9 @@ class Mistral5Engine {
     static constexpr size_t kMaxQueuedRoutes = 12; // keeps queued launches far below the driver's queue depth
     bool gpu_route_{}, slots_dirty_{true}, capturing_{};
     const uint8_t** dev_slots_{};
-    uint32_t *mail_{}, *mail_dev_{};       // block 0 = abort and timeout flags, block 1 + layer = mailbox
     uint32_t *dev_dummy_mail_{}, *dev_dummy_ctrl_{}; // VRAM-only sink for fully-resident pinned layers
     std::vector<uint8_t> fully_resident_, pinned_slot_; // per-layer and per-expert permanent VRAM pins
-    struct Route {
-        uint32_t layer, rows;
-    };
-    std::vector<Route> routes_queued_;     // MoE layers in launch order
-    size_t routes_served_{};
+    extensa::kit::GpuRouteMailbox mailbox_;
     // CUDA graphs over consecutive blocks (including dynamic-pos dense DSA), managed by kit::CudaGraphManager.
     static constexpr uint32_t kVerifyGraphMaxBatch = 6;
     static constexpr uint32_t kMaxGraphSegments = 64;
@@ -264,12 +261,12 @@ class Mistral5Engine {
         void* wy{};
     } gdp_rows_[2];
     PinnedArena bulk_host_;
-    std::vector<uint32_t> lent_, lent_host_;  // expert per borrowed slot, expert whose copy each host slot holds
-    uint8_t* lent_base_{};
+    extensa::kit::SlotLender lender_;
     std::string warm_profile_out_;
     uint32_t spare_cursor_{};
     std::vector<uint8_t*> spare_vram_;
-    std::vector<uint32_t> spare_host_, victims_, lru_next_, lru_prev_;
+    std::vector<uint32_t> spare_host_, victims_;
+    extensa::kit::LruListPolicy lru_policy_;
     std::vector<Swap> swaps_;
     // Decode attention is split along the KV rows once there are enough of them to share out.
     static constexpr uint32_t kDsaSplits = 16, kDsaSplitMinPos = 256;

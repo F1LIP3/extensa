@@ -57,7 +57,7 @@ Mistral5Engine::~Mistral5Engine() {
         if (s)
             cuda_stream_sync(s, ignored);
     graphs_.release();
-    cuda_free_pinned_small(mail_);
+    mailbox_.release();
     if (head_.q6.blocks)
         gpu::q6_unregister_bitplane(head_.q6.blocks);
     blas_.release();
@@ -778,9 +778,6 @@ static bool store_spec(const SafeTensorsArchive& ar, const Mistral5Config& c, bo
     return true;
 }
 
-// Warm profile file: magic, expert count, then expert IDs from least to most recently used.
-constexpr uint32_t kWarmProfileMagic = 0x574c354d;  // "M5LW"
-
 std::vector<uint32_t> Mistral5Engine::initial_hot_set(uint32_t num_slots, uint32_t layers,
                                                       const std::string& profile) const {
     uint32_t pinned = 0;
@@ -795,15 +792,10 @@ std::vector<uint32_t> Mistral5Engine::initial_hot_set(uint32_t num_slots, uint32
     const uint32_t target = active > pinned ? active - pinned : 0u;
     std::vector<uint32_t> warm, hot;
     hot.reserve(target);
-    if (std::ifstream f(profile, std::ios::binary); !profile.empty() && f) {
-        std::array<uint32_t, 2> head{};
-        f.read(reinterpret_cast<char*>(head.data()), sizeof(head));
-        if (f && head[0] == kWarmProfileMagic && head[1] <= cfg_.total_routed_slots(true)) {
-            warm.resize(head[1]);
-            f.read(reinterpret_cast<char*>(warm.data()), std::streamsize(warm.size() * sizeof(uint32_t)));
-        }
-        if (!f)
-            warm.clear();
+    extensa::kit::WarmProfileV2::Loaded loaded;
+    if (!profile.empty() &&
+        extensa::kit::WarmProfileV2::load(profile, cfg_.total_routed_slots(true), loaded)) {
+        warm = std::move(loaded.lru_order);
     }
     // Keep the most recent valid unpinned IDs. A damaged profile can only cost speed.
     for (size_t j = warm.size(); j-- && hot.size() < target;)
@@ -824,23 +816,10 @@ std::vector<uint32_t> Mistral5Engine::initial_hot_set(uint32_t num_slots, uint32
 void Mistral5Engine::save_warm_profile() const {
     if (!lru_ || warm_profile_out_.empty())
         return;
-    const uint32_t end = lru_next_.size() - 1;
-    std::vector<uint32_t> data{kWarmProfileMagic, 0};
-    for (uint32_t id = lru_next_[end]; id != end; id = lru_next_[id])
-        data.push_back(id);
-    data[1] = data.size() - 2;
-    // Rename a complete file into place so that concurrent runs never read a partial profile.
-    namespace fs = std::filesystem;
-    const auto tmp =
-        warm_profile_out_ + ".tmp." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    std::ofstream f(tmp, std::ios::binary);
-    f.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size() * sizeof(uint32_t)));
-    f.close();
-    std::error_code ec;
-    if (f)
-        fs::rename(tmp, warm_profile_out_, ec);
-    if (!f || ec) {
-        fs::remove(tmp, ec);
+    std::vector<uint32_t> order;
+    lru_policy_.dump_lru_order(order);
+    std::string werr;
+    if (!extensa::kit::WarmProfileV2::save_atomic_m5lw(warm_profile_out_, order, werr)) {
         std::fprintf(stderr, "[m5] could not save warm expert profile: %s\n", warm_profile_out_.c_str());
     }
 }
@@ -1020,7 +999,7 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
             if (host_.is_pinned() && !(reinterpret_cast<uintptr_t>(host_.host_base()) & 4095)) {
                 cold_index_.resize(s.num_slots);
                 if (bulk)
-                    lent_host_.assign(lend, UINT32_MAX);
+                    lender_.init_host_parking(lend);
                 if (!load(false))
                     return false;
                 io_.close();
@@ -1051,19 +1030,15 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         }
         swaps_.reserve(cfg_.moe.num_experts);
         victims_.reserve(cfg_.moe.num_experts);
-        // Circular list with a sentinel at num_slots: next = least recent, prev = most recent.
-        // Pinned experts are never inserted into the LRU list, so plan_swap() can never evict them.
-        const uint32_t end = s.num_slots;
-        lru_next_.assign(end + 1, end);
-        lru_prev_.assign(end + 1, end);
-        for (auto id : hot) {
-            lru_next_[id] = lru_prev_[id] = id;
-            lru_touch(id);
-        }
+        // Intrusive O(1) circular LRU managed by kit::LruListPolicy (pinned experts excluded).
+        lru_policy_.reset(s.num_slots, active);
+        lru_policy_.set_pinned_mask(pinned_slot_);
+        for (auto id : hot)
+            lru_policy_.insert_mru(id);
         warm_profile_out_ = opts.warm_profile_out;
         const uint32_t tokens = std::min(kBulkTokens, max_ctx()), pairs = tokens * k;
-        const uint32_t max_lend =
-            std::min<uint32_t>(unpinned_active, cold_index_.empty() ? active / 4 : uint32_t(lent_host_.size()));
+        const uint32_t max_lend = std::min<uint32_t>(
+            unpinned_active, cold_index_.empty() ? active / 4 : lender_.host_parking_capacity());
         if (bulk_wanted && tokens >= kBulkMinTokens && bulk_slots(tokens) <= max_lend) {
             const uint64_t entries = cfg_.moe.num_experts;
             if (!bulk_host_.init(16ull * pairs + 16ull * entries, false, err))
@@ -1077,14 +1052,8 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
     }
     gpu_route_ = (lru_ || active == s.num_slots) && route < ops::kRouteMailboxWords;
     if (gpu_route_) {
-        const uint64_t bytes = 4ull * ops::kRouteMailboxWords * (layers + 1);
-        void *host = nullptr, *mapped = nullptr;
-        if (!cuda_alloc_pinned_mapped(host, mapped, bytes, err))
+        if (!mailbox_.init(layers, ops::kRouteMailboxWords, kMaxQueuedRoutes + layers, err))
             return false;
-        mail_ = static_cast<uint32_t*>(host);
-        mail_dev_ = static_cast<uint32_t*>(mapped);
-        std::fill_n(mail_, bytes / 4, 0u);
-        routes_queued_.reserve(kMaxQueuedRoutes + layers);
         // Replay needs the host-free routing above. Small GPUs always stay eager: graphs regressed there.
         const char* env = std::getenv("EXTENSA_DECODE_GRAPH");
         const bool wanted = env && *env ? std::atoi(env) != 0 : vram_total >= (23ull << 30);
