@@ -19,14 +19,6 @@ bool replicate_embed_bf16_to_hc(const uint16_t* emb_bf16_dev,
                                 std::string& err,
                                 uint32_t batch = 1);
 
-// Wave 5B F6 (w5a-tail-ple-fuse): graphed Embed + L0 Norm in ONE PDL-v2 launch -- replicates
-// the BF16 embedding into the hc streams of R AND emits the Layer-0 attn_hc RMSNorm into
-// xn_out (replaces replicate_embed_bf16_to_hc + rmsnorm_per_stream). gamma_l0_dev is [hc, hidden].
-// Declared here (Wave 5B) so engine code and tests share ONE declaration (was test-local).
-bool replicate_embed_and_rmsnorm_l0(const uint16_t* emb_bf16_dev, float* R_dev, float* xn_out_dev,
-                                    const float* gamma_l0_dev, uint32_t hidden, uint32_t hc, float eps,
-                                    void* stream, std::string& err, uint32_t batch = 1);
-
 using ::extensa::ops::rmsnorm_per_stream;
 
 // Hyper-connection post-down SiLU: lo[i] = silu(lo[i] / hc).
@@ -178,20 +170,6 @@ bool ple_norm_gate_conv_norm(const float* key_raw_dev,
                              void* stream,
                              std::string& err,
                              uint32_t batch = 1);
-
-// Wave 5B F6 PLE-2 (w5a-tail-ple-fuse): ple_norm_gate_conv_norm + ple_dilated_conv_residual_gated_window
-// + rmsnorm_per_stream fused into ONE launch (3 -> 1). The fused path only runs for plain decode:
-// hidden == 2048, write_hist == true, 16 B-aligned buffers, no speculation tree and verify == false;
-// every other shape (verify/spec, write_hist=false, tree branch) falls back to the exact 3-kernel
-// sequence and requires caller-provided norm_scratch_dev [batch * hc * hidden floats].
-// Declared here (Wave 5B) so engine code and tests share ONE declaration (was test-local).
-bool ple_norm_gate_conv_res_rmsnorm(const float* key_raw_dev, float* R_dev, const float* val_dev,
-                                    const float* norm_key_dev, const float* norm_query_dev,
-                                    const float* norm_conv_dev, float* hist_dev, const float* conv_w_dev,
-                                    const float* gamma_l1_dev, float* xn_out_dev, float* gate_scalars_dev,
-                                    uint32_t hidden, uint32_t hc, float eps, void* stream, std::string& err,
-                                    uint32_t batch = 1, bool write_hist = true, float* norm_scratch_dev = nullptr,
-                                    TreeSpecDesc tree = {}, bool verify = false);
 
 // Phase 8C: Batched PLE dilated conv1d + gated val residual (eliminates 275 MB materialized `gated` buffer!).
 bool ple_dilated_conv_residual_gated_window(float* hist_dev,

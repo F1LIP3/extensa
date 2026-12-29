@@ -3,40 +3,15 @@
 #include "extensa/models/qwen4_moe/ops_gdn.hpp"
 #include "extensa/ops/detail/fp16_scalar.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
-#include "test_w5_gdn_qsa.hpp"
-#include "test_w5_q6_fusions.hpp"
-#include "test_w5_router.hpp"
 #include "test_w5_spec_fold.hpp"
-#include "test_w5_tail_ple.hpp"
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/spec_tree.hpp"
 #include <limits>
 #endif
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
-// Wave 5A router parity suite (tests/test_w5_router.hpp): fused BF16 router GEMV +
-// top-8 + device route plan vs the unfused pair, incl. B=1..8, NaN rows, unsynced
-// back-to-back launches and CUDA graph replay.
-void test_w5_router_top8_plan_parity() {
-    extensa::tests::run_w5_router_tests();
-}
-
-// Wave 5B: register the remaining four Wave 5A GPU parity suites (GPU section only,
-// never run under --cpu-only; dispatched from tests/test_main.cpp after the cpu-only gate).
-void test_w5_q6_fusion_parity() {
-    extensa::tests::run_w5_q6_fusion_tests();
-}
-
-void test_w5_gdn_qsa_parity() {
-    extensa::tests::run_w5_gdn_qsa_tests();
-}
-
 void test_w5_spec_fold_parity() {
     extensa::tests::test_w5_spec_fold();
-}
-
-void test_w5_tail_ple_parity() {
-    extensa::test_w5_tail_ple::run_w5_tail_ple_parity_tests();
 }
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 

@@ -128,32 +128,6 @@ bool gemv_bf16_pair_batch(const uint16_t* w_a_bf16_dev,
                           void* stream,
                           std::string& err);
 
-// fused BF16 router GEMV + top-8 softmax + device route plan
-// (replaces gemv_bf16_batch + moe_router_top8_and_plan_batch for the BF16 lw.router_gate path).
-// BF16 fused router is supported ONLY for 1 <= batch <= 8; the Q6 router (router_gate_q6) and
-// wider batches stay on the legacy gemv path. Writes ids/weights in the standard separate layout
-// (pack_weights_after_ids == false semantics -- callers needing the packed ids||weights layout
-// keep the legacy kernel). done_cnt_dev is a persistent 4-byte zero-initialized device counter
-// that the last CTA self-resets to 0 (100% CUDA-graph-replay safe, zero per-replay memset).
-bool moe_router_bf16_top8_plan_batch(const uint16_t* router_gate_bf16_dev,
-                                     const float* x_dev,
-                                     float* logits_out_dev,
-                                     int32_t* ids_dev,
-                                     float* weights_dev,
-                                     const int32_t* layer_expert_to_slot_dev,
-                                     const uint8_t* cache_base,
-                                     uint64_t slot_bytes,
-                                     uint32_t batch,
-                                     uint32_t* done_cnt_dev,
-                                     const uint8_t** out_unique_slots_dev,
-                                     uint32_t* out_unique_off_dev,
-                                     uint32_t* out_unique_cnt_dev,
-                                     uint32_t* out_pair_tok_dev,
-                                     float* out_pair_w_dev,
-                                     uint32_t* out_num_unique_hits_dev,
-                                     void* stream,
-                                     std::string& err);
-
 // Fused Shared Expert for 1 <= batch <= 8: replaces 5 separate kernels (shared_gate, shared_up, swiglu,
 // shared_down, shared_expert_gate) with 1 x->FP16 pre-convert (reusable by MoE!) + 2 zero-barrier TC kernels!
 // Writes x_f16_dev [batch, hidden_size] (FP16), out_dev [batch, hidden_size], gate_scalar_dev [batch].

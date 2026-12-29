@@ -165,40 +165,6 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
                               uint32_t branch_split = 0u,
                               TreeSpecDesc tree = {});
 
-// Wave 5B F4 (w5a-gdn-qsa-fusions): inline gdn_conv_silu_preprocess INSIDE the recurrent window
-// (conv1d + SiLU + 128-ch L2 norm computed in-CTA from raw conv_in), replacing the
-// gdn_conv_silu_preprocess_window + gdn_recurrent_window_f16 pair. When write_state, the launcher
-// also fires the gdn_conv_hist_qk_update_kernel follow-up (stream-ordered, zero races) so the Q/K
-// conv-history taps commit after the fused kernel. Optional z_dev/gamma_dev apply the output
-// norm+gate exactly like gdn_recurrent_window_f16 (raw_out_scratch_dev required when out == z).
-// NOTE: the HasBranch instantiation is REG ~172; engine wiring keeps branching verify/spec on the
-// unfused pair unless parity + register budgets justify the fused branch path.
-bool gdn_conv_silu_recurrent_window_f16(uint16_t* state_f16_dev,
-                                        float* conv_hist_dev,
-                                        const float* conv_in_dev,
-                                        const float* conv_w_dev,
-                                        const float* alpha_dev,
-                                        const float* beta_in_dev,
-                                        const float* dt_bias_dev,
-                                        const float* a_negexp_dev,
-                                        float* gate_out_dev,
-                                        float* beta_out_dev,
-                                        float* out_dev,
-                                        uint32_t batch,
-                                        uint32_t qkv_stride,
-                                        uint32_t key_dim,
-                                        uint32_t h_k,
-                                        uint32_t h_v,
-                                        void* stream,
-                                        std::string& err,
-                                        float eps = 1e-6f,
-                                        bool write_state = true,
-                                        float* raw_out_scratch_dev = nullptr,
-                                        uint32_t branch_split = 0u,
-                                        TreeSpecDesc tree = {},
-                                        const float* z_dev = nullptr,
-                                        const float* gamma_dev = nullptr);
-
 // Single-launch 4-CTA/head ReplaySSM deferred commit across ALL `num_gdn_layers` contiguous FP32 GDN states!
 // Grid: (4 * h_v, num_gdn_layers) = 3,840 blocks of (32, 4) threads -> 100% coalesced 128B warp loads/stores,
 // zero 26-SM wave tail, replaces 30 separate rollback launches + eliminates the 60 MiB verify GDN snapshot!

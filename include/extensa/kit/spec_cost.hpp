@@ -13,8 +13,6 @@ namespace extensa::kit {
 struct SpecCostModel {
     static constexpr uint32_t kMaxSlots = 15u;
     static constexpr uint32_t kTcTileN = 8u;
-    static constexpr float kGpuSlopePriorMs = 0.42f;
-    static constexpr float kVerifyFixedFloorMs = 0.5f;
 
     float sigma[kMaxSlots]{};
     float draft_p_ema[kMaxSlots]{};
@@ -23,10 +21,6 @@ struct SpecCostModel {
     float draft_overhead_ms{1.2f};
     float verify_fixed_ms{11.5f};
     float verify_var_unit_ms{0.85f};
-    float gpu_var_unit_ms{0.0f};
-    uint32_t gpu_slope_obs{0u};
-    bool all_vram_{false};
-    int adaptive_mode_{0};
     uint32_t cost_obs{0u};
     float dflash2_acc_ema{0.0f};
     uint32_t dflash2_acc_obs{0u};
@@ -36,9 +30,6 @@ struct SpecCostModel {
     void reset_all();
 
     static bool enabled();
-    static int adaptive_v_mode();
-    void set_all_vram(bool resident, int mode = adaptive_v_mode());
-    bool all_vram() const { return all_vram_; }
 
     float predict_step_ms(uint32_t W) const;
     float calibrated_slot_prob(uint32_t j, float raw_p) const;

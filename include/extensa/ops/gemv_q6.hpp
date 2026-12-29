@@ -236,8 +236,7 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
                                           int32_t* out_ids_dev,
                                           void* stream,
                                           std::string& err,
-                                          uint32_t* out_survivors_dev = nullptr,
-                                          bool fused_chain = false);
+                                          uint32_t* out_survivors_dev = nullptr);
 
 // Bit-exact p0-screened Q6_32 lm_head top-K (any batch >= 1, chunked in <=8 slices, 1 <= top_k <= 64):
 // Pass 1 reads ONLY Plane 0 (hi4 + gs = 68% of bytes, skipping 100% of Plane 1) to compute provable
@@ -271,60 +270,5 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                                 const uint16_t* block_inject_bf16 = nullptr,
                                 float* inject_out_dev = nullptr,
                                 uint16_t* mixed_f16_dev = nullptr);
-
-// Q6 hc.down Split-K GEMV fused with the residual + per-stream
-// RMSNorm prologue (gr_post_residual_rmsnorm) and the block_inject gate over the NEW residual.
-// ResMode 1 = PostAttn (block_out_dev), ResMode 2 = MoeCombine (routed_dev + sigmoid(moe_gate_dev) *
-// shared_dev, has_cpu_mask == 0 guaranteed by the caller). R_in_dev is read-only and R_out_dev is
-// write-only and must NOT alias R_in (designated writer CTAs publish R_new while other CTAs still
-// stream R_in); engine wiring uses a ping-pong R scratch allocated once at init. Partial R overlap
-// (aliasing R_in with any input the kernel streams) is UNSUPPORTED. batch 1..8, Q6 down[256,8192]
-// + FP8 up[8192,256], not sm_61.
-bool hc_read_fused_q6_fp8_batch_with_residual(const Q6Matrix& down,
-                                              const Fp8Matrix& up,
-                                              const float* R_in_dev,
-                                              float* R_out_dev,
-                                              const float* block_out_dev,
-                                              const float* inject_in_dev,
-                                              const float* gamma_dev,
-                                              float eps,
-                                              float* xn_dev,
-                                              float* partial_dev,
-                                              float* mixed_dev,
-                                              uint32_t batch,
-                                              void* stream,
-                                              std::string& err,
-                                              const uint16_t* block_inject_bf16 = nullptr,
-                                              float* inject_out_dev = nullptr,
-                                              uint16_t* mixed_f16_dev = nullptr,
-                                              int res_mode = 1,
-                                              const float* routed_dev = nullptr,
-                                              const float* shared_dev = nullptr,
-                                              const float* moe_gate_dev = nullptr);
-
-// forward-fused GDN output RMSNorm * sigmoid(z) + gdn_out Q6 GEMV
-// for B == 1 (1 launch instead of gdn_out_norm_gate_v2 + gemv_q6). attn_dev and z_dev must not
-// alias (the kernel preloads z[blk=0] before pdl_wait()); attn/z/gamma/y must be 16 B aligned and
-// head_dim == 128 (cols % 1024 == 0); otherwise fall back to the legacy pair.
-bool gemv_q6_gdn_out_norm_gate_b1(const Q6Matrix& w,
-                                  const float* attn_dev,
-                                  const float* z_dev,
-                                  const float* gamma_dev,
-                                  float* y_dev,
-                                  float eps,
-                                  void* stream,
-                                  std::string& err);
-
-// fused ple_dequant_fp8 (in-SMEM 2 KB raw FP8 dequant) +
-// ple_key_proj [8192,2048] + ple_val_proj [2048,2048] Q6 GEMVs in ONE heterogeneous PDL-v2
-// launch (3 -> 1). cols must be 2048 and rows % 4 == 0 for both projections.
-bool gemv_q6_ple_key_val_fused(const Q6Matrix& key_w,
-                               const Q6Matrix& val_w,
-                               const uint8_t* ple_fp8_dev,
-                               float weight_scale,
-                               float* key_out_dev,
-                               float* val_out_dev,
-                               void* stream,
-                               std::string& err);
 
 }  // namespace extensa::ops

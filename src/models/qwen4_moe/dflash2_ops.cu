@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -2899,19 +2900,21 @@ bool sliding_window_gqa(const float* q_dev,
         return false;
     }
     const bool use_i8 = (ring_k_sc != nullptr && ring_v_sc != nullptr);
-    static int s_swa_cc_major = -1;
-    if (s_swa_cc_major < 0) {
+    static std::atomic<int> s_swa_cc_major{-1};
+    int cc_major = s_swa_cc_major.load(std::memory_order_acquire);
+    if (cc_major < 0) {
         int dev = 0, maj = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
-            s_swa_cc_major = maj;
+            cc_major = maj;
         } else {
-            s_swa_cc_major = 0;
+            cc_major = 0;
         }
+        s_swa_cc_major.store(cc_major, std::memory_order_release);
     }
     const uint32_t gqa_ratio = (n_kv > 0u) ? (n_q / n_kv) : 0u;
     auto cs = static_cast<cudaStream_t>(stream);
-    if (s_swa_cc_major >= 8 && gqa_ratio == 8u && n_q == n_kv * 8u && T >= 1u && T <= 8u &&
+    if (cc_major >= 8 && gqa_ratio == 8u && n_q == n_kv * 8u && T >= 1u && T <= 8u &&
         split_scratch_dev != nullptr && window >= 512u && split_scratch_floats > 0u) {
         const uint64_t per_sp_floats = static_cast<uint64_t>(T) * n_q * 130ull;
         const uint32_t max_fit = (per_sp_floats > 0ull)
@@ -4563,17 +4566,19 @@ df2_lmhead_topk_lse_finalize_kernel(const float* __restrict__ scratch,
 }  // namespace
 
 bool df2_fast_tc_supported() {
-    static int s_cc_major = -1;
-    if (s_cc_major < 0) {
+    static std::atomic<int> s_cc_major{-1};
+    int cc_major = s_cc_major.load(std::memory_order_acquire);
+    if (cc_major < 0) {
         int dev = 0, maj = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
-            s_cc_major = maj;
+            cc_major = maj;
         } else {
-            s_cc_major = 0;
+            cc_major = 0;
         }
+        s_cc_major.store(cc_major, std::memory_order_release);
     }
-    return s_cc_major >= 8;
+    return cc_major >= 8;
 }
 
 bool df2_nvfp4_gemv_f16in(const ops::Nvfp4Matrix& w,

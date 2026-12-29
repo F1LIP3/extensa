@@ -118,27 +118,6 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev,
                                  TreeSpecDesc tree = {},
                                  const int32_t* base_pos_dev = nullptr);
 
-// Wave 5B F5 (w5a-gdn-qsa-fusions): heterogeneous (n_prep_heads x (batch+1)) fusion of
-// qsa_prep_qkv_rope_i8_window + qsa_indexer_append_k_window in ONE PDL-v2 launch (the final grid
-// row runs the MQA indexer append in its head-0 block, sharing the factored
-// qsa_indexer_append_k_window device body in ops_qsa_common.cuh). Supports linear + tree
-// (TreeSpecDesc), base_pos_dev, INT8 and INT4 KV identically to the unfused pair. Valid only when
-// idx_dim <= 128 and head_dim covers it (launcher asserts).
-bool qsa_prep_qkv_rope_and_indexer_append_i8_window(
-    const float* q_full_dev, const float* k_in_dev, const float* v_in_dev,
-    const float* q_norm_dev, const float* k_norm_dev, float* q_out_dev,
-    int8_t* k_cache_i8_dev, uint16_t* k_scales_f16_dev, int8_t* v_cache_i8_dev, uint16_t* v_scales_f16_dev,
-    int32_t base_pos, uint32_t batch, uint32_t h_q, uint32_t h_kv, uint32_t head_dim, uint32_t n_rot,
-    float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv = {}, uint32_t branch_split = 0u,
-    int32_t rope_delta = 0, const int32_t* mrope_pos_3d_all_dev = nullptr, TreeSpecDesc tree = {},
-    const int32_t* base_pos_dev = nullptr,
-    const float* idx_qk_dev = nullptr, uint32_t idx_qk_stride = 0, uint32_t idx_k_off = 0,
-    const float* idx_k_ln_dev = nullptr,
-    float* idx_tail_3x128_dev = nullptr, float* idx_pooled_k_dev = nullptr, uint32_t idx_dim = 0,
-    uint8_t* snap_base_dev = nullptr,
-    uint64_t snap_stride_bytes = 0, uint64_t idx_tail_small_off_bytes = 0, float* save_k_raw_dev = nullptr,
-    uint64_t path_packed = 0ull);
-
 // Phase 8A: Prefill QSA prep reading compact BF16 q_full [batch, h_q, 2, head_dim], emitting pre-quantized
 // FP8-E4M3 Q [batch, h_q, head_dim] + per-head FP32 scales [batch, h_q] and writing INT4/INT8 K/V cache!
 bool qsa_prep_qkv_rope_bf16q_fp8_window(const uint16_t* q_full_bf16_dev,

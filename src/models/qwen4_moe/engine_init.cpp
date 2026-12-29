@@ -35,27 +35,6 @@
 
 namespace extensa::models::qwen4_moe {
 
-// Wave 5B: EXTENSA_W5_F1..F6 switches -- parsed EXACTLY ONCE by w5_fusions_init() (called from
-// Qwen4Engine::init); the token loop only reads the cached struct. unset/empty = off, "0" = off.
-namespace {
-bool read_w5_env(const char* name) {
-    return extensa::env::parse_env_bool(name, false);
-}
-}  // namespace
-
-const W5FusionSwitches& w5_fusion_switches() {
-    static const W5FusionSwitches switches{
-        read_w5_env("EXTENSA_W5_F1"), read_w5_env("EXTENSA_W5_F2"),
-        read_w5_env("EXTENSA_W5_F3"), read_w5_env("EXTENSA_W5_F4"),
-        read_w5_env("EXTENSA_W5_F5"), read_w5_env("EXTENSA_W5_F6"),
-    };
-    return switches;
-}
-
-void w5_fusions_init() {
-    (void) w5_fusion_switches();
-}
-
 bool Qwen4Engine::alloc_kv_pinned_mapped(void*& out_host,
                                          void*& out_dev,
                                          uint64_t bytes,
@@ -93,7 +72,7 @@ bool Qwen4Engine::alloc_kv_pinned_mapped(void*& out_host,
 }
 
 bool unified_spec_graph_enabled() {
-    static const bool enabled = read_w5_env("EXTENSA_UNIFIED_SPEC_GRAPH");
+    static const bool enabled = extensa::env::parse_env_bool("EXTENSA_UNIFIED_SPEC_GRAPH", false);
     return enabled;
 }
 
@@ -494,9 +473,6 @@ void Qwen4Engine::release() {
     d_hc_inject_ = nullptr;
     d_mixed_ = nullptr;
     d_block_out_ = nullptr;
-    d_w5_f1_r_ = nullptr;
-    d_w5_f1_inj_ = nullptr;
-    d_w5_router_done_ = nullptr;
     d_ple_raw_fp8_ = nullptr;
     d_ple_emb_ = nullptr;
     d_ple_key_raw_ = nullptr;
@@ -564,8 +540,6 @@ void Qwen4Engine::release() {
     d_b_hc_lo_ = nullptr;
     d_b_hc_gate_ = nullptr;
     d_b_hc_inject_ = nullptr;
-    d_b_w5_f1_r_ = nullptr;
-    d_b_w5_f1_inj_ = nullptr;
     d_b_mixed_ = nullptr;
     d_b_block_out_ = nullptr;
     d_b_tmp8192_ = nullptr;
@@ -637,16 +611,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     drafter_ = (drafter && drafter->is_loaded()) ? drafter : nullptr;
     max_ctx_ = max_ctx;
     q4_kv_ = q4_kv || (w_ != nullptr && w_->q4_kv);
-    // Wave 5B: read EXTENSA_W5_F1..F6 once here (before any W5 scratch allocation); never in the loop.
-    w5_fusions_init();
-    // Wave 5C: read EXTENSA_UNIFIED_SPEC_GRAPH once here (same discipline); never in the loop.
+    // Read EXTENSA_UNIFIED_SPEC_GRAPH once here (before scratch allocation); never in the loop.
     unified_spec_graph_init();
 
     // Prime the shared draft settings before either cost model runs.
-    adaptive_v_mode_ = SpecCostModel::adaptive_v_mode();
-    draft_scale_ = draft_shaping_scale();
-    draft_top_p_ = draft_shaping_top_p();
-    trim_override_ = all_vram_trim_override();
     sam_skip_on_ = SamSkipController::env_enabled();
     sam_min_match_ = SamSkipController::env_min_match();
     sam_min_explicit_ = SamSkipController::env_min_match_explicit();
@@ -807,27 +775,11 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         verify_misc_bytes) : logits_bytes;
     // Stage 4 R2+R3+R5 + Reclaim V2: Exact scratch sizing (~4.68 MiB non-verify scratch used -> 4.875 MiB cap with >=240 KiB margin).
     const uint64_t base_scratch_bytes = vram_reclaim_ ? (4992ull << 10) : (6656ull << 10);
-    // Wave 5B Gate-1 B1: budget the W5 scratch buffers that section 3 allocates from runtime_vram_
-    // ONLY when their switch is on (F1 ping-pong R/inject pair at kHcStreamDim/kHcCount, F2 router
-    // retirement counter). Each goes through runtime_vram_.alloc(..., 256) / alloc_f32, so budget
-    // every buffer with align_up(..., 256). All switches off -> 0 B delta (byte-identical budget).
-    // F3..F6 reuse existing decode scratch buffers and need no dedicated allocation (see
-    // w5_fusions.hpp); the F6 screened lm_head chain fits the already-sized d_logits_ screen scratch.
-    const auto& w5sw = w5_fusion_switches();
-    const bool budget_f1 = w5sw.f1 && ops::large_blackwell_decode();
-    const bool budget_f2 = w5sw.f2 && ops::large_blackwell_decode();
     // The expert cache is sized after the runtime arena. Budget from the same
     // estimate as the flat path, then require actual capacity before allocating.
     const bool budget_w5c = unified_spec_graph_enabled() && drafter_ && will_all_vram &&
                             gdn_state_fp16_ && !w_->sc6_outlier_count && ops::large_blackwell_decode();
     const uint64_t w5_scratch_bytes =
-        (budget_f1
-             ? (align_up(static_cast<uint64_t>(S::kHcStreamDim) * sizeof(float), 256) +
-                align_up(static_cast<uint64_t>(S::kHcCount) * sizeof(float), 256) +
-                align_up(8ull * S::kHcStreamDim * sizeof(float), 256) +
-                align_up(8ull * S::kHcCount * sizeof(float), 256))
-             : 0ull) +
-        (budget_f2 ? align_up(static_cast<uint64_t>(4), 256) : 0ull) +
         // Wave 5C: persistent VerifyAcceptParams slot + per-QSA-layer commit descriptors, allocated
         // ONLY when EXTENSA_UNIFIED_SPEC_GRAPH is on (zero VRAM delta when off).
         (budget_w5c
@@ -1077,22 +1029,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_b_hc_lo_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcLowRank);
     d_b_hc_gate_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim);
     d_b_hc_inject_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcCount);
-    // Wave 5B W5 scratch: allocated ONLY when the matching switch is on (zero VRAM delta when all off).
     {
-        if (budget_f1) {
-            d_w5_f1_r_ = alloc_f32(S::kHcStreamDim);
-            d_w5_f1_inj_ = alloc_f32(S::kHcCount);
-            d_b_w5_f1_r_ = alloc_f32(8ull * S::kHcStreamDim);
-            d_b_w5_f1_inj_ = alloc_f32(8ull * S::kHcCount);
-        }
-        if (budget_f2) {
-            // Fused BF16 router retirement counter: the last CTA self-resets it to 0 (graph-replay
-            // safe), so it only needs to start at 0. Zero it once at alloc.
-            d_w5_router_done_ = static_cast<uint32_t*>(runtime_vram_.alloc(4, 256));
-            const uint32_t zero = 0;
-            if (!cuda_copy_h2d_async(d_w5_router_done_, &zero, sizeof(uint32_t), stream_, err)) return false;
-            if (!cuda_stream_sync(stream_, err)) return false;
-        }
         if (budget_w5c && active_expert_slots_ >= S::kTotalExperts) {
             // Wave 5C unified spec graph: persistent device params slot (ONE H2D per round) +
             // per-QSA-layer commit descriptors for spec_fold_qsa_compact_and_append_all_layers_dev.

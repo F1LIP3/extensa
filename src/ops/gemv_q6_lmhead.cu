@@ -1567,241 +1567,6 @@ __global__ void q6_screen_prep_x_kernel(const float* __restrict__ x,
 }
 
 // -----------------------------------------------------------------------------
-// For B=1 and cols <= 2048 (selected on the host), prep_x fused INTO pass1 — one
-// PDL-v2 launch replaces two. Each CTA stages the whole clamped-FP16 x slice +
-// per-32-group sum/abs bounds in SMEM ONCE before the row-step loop (single
-// barrier; Opus review item 8), so the global x_f16/x_gsum/x_gabs round trip
-// disappears for B=1. CTA 0 additionally emits x_f16 to global (once) so the
-// downstream seed-eval and rescore launches keep reading the exact same FP16
-// values. CTA 0 also zeroes n_union and the rescore retirement counter
-// (first-launch init; the rescore kernel's last CTA self-resets the counter for
-// every subsequent replay).
-// Grid: num_ctas, Block: 128. Bit-exact with prep_x + pass1 (same FP order).
-// -----------------------------------------------------------------------------
-__global__ void __launch_bounds__(128, 8)
-q6_screen_pass1_argmax_b1_fused_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_base,
-                                       const float* __restrict__ r_scales,
-                                       const float* __restrict__ x,
-                                       uint16_t* __restrict__ x_f16,
-                                       uint16_t* __restrict__ ub_f16,
-                                       uint64_t* __restrict__ cta_best_c,
-                                       uint64_t* __restrict__ cta_best_lb,
-                                       uint32_t* __restrict__ n_union_dev,
-                                       uint32_t* __restrict__ done_ctr_dev,
-                                       uint32_t rows,
-                                       uint32_t cols) {
-    const uint32_t tid = threadIdx.x;
-    const uint32_t warp = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    const uint32_t g = lane >> 2;
-    const uint32_t c = lane & 3u;
-    const uint32_t col0 = 2u * c;
-    const uint32_t col1 = 2u * c + 1u;
-    const uint32_t nblk = cols >> 10;
-    const uint32_t row_stride = gridDim.x * 16u;
-    const bool is_cta0 = (blockIdx.x == 0u);
-
-    // Opus review item 8: the host selects this fused path only when w.cols <= 2048,
-    // so the full x slice fits in one SMEM buffer and is staged ONCE before the row-step
-    // loop (single barrier; CTA0 emits x_f16 once) instead of re-staging per row step.
-    __shared__ __align__(16) uint16_t s_xf16[2048];
-    __shared__ float s_gsum[64];
-    __shared__ float s_gabs[64];
-    __shared__ float s_red_c[4][16][8];
-    __shared__ float s_red_m[4][16][8];
-
-    // PDL-v2: x was produced by the preceding grid (HC read / gated mix).
-    ::extensa::pdl_wait();
-    if (is_cta0 && tid == 0u) {
-        *n_union_dev = 0u;
-        *done_ctr_dev = 0u;
-    }
-
-    uint64_t best_c0 = 0ull;
-    uint64_t best_lb0 = 0ull;
-
-    // Phase A (once): stage the whole x slice + per-32-group bounds into SMEM.
-    {
-        const uint32_t ngrp_total = cols >> 5;  // <= 64 for cols <= 2048
-#pragma unroll 4
-        for (uint32_t gi = warp; gi < ngrp_total; gi += 4u) {
-            const uint32_t k = gi * 32u + lane;
-            const float val = x[k];
-            const float vc = fminf(fmaxf(val, -65504.0f), 65504.0f);
-            const __half h = __float2half_rn(vc);
-            const uint16_t hb = *reinterpret_cast<const uint16_t*>(&h);
-            s_xf16[k] = hb;
-            if (is_cta0) x_f16[k] = hb;
-            const float vh = __half2float(h);
-            const float gs = warp_sum(vh);
-            const float ga = warp_sum(fabsf(vh));
-            if (lane == 0u) {
-                s_gsum[gi] = 1.5f * gs;
-                // 1.5625 = 1.5 (exact 2-bit residual half-width) + 0.0625 (provable bound on FP16 unpack + FP32 accum error)
-                s_gabs[gi] = 1.5625f * ga;
-            }
-        }
-    }
-    __syncthreads();
-
-    const uint32_t start_row = blockIdx.x * 16u;
-    const uint32_t my_steps = (start_row < rows) ? ((rows - start_row + row_stride - 1u) / row_stride) : 0u;
-
-    for (uint32_t step = 0u; step < my_steps; ++step) {
-        const uint32_t row0 = start_row + step * row_stride;
-        const uint32_t r0 = row0 + g;
-        const uint32_t r1 = row0 + g + 8u;
-        const bool r0_ok = (r0 < rows);
-        const bool r1_ok = (r1 < rows);
-        const uint32_t r0_s = r0_ok ? r0 : (rows - 1u);
-        const uint32_t r1_s = r1_ok ? r1 : (rows - 1u);
-
-        const Q6ScreenBlock1024Pod* p0_r0 = p0_base + static_cast<size_t>(r0_s) * nblk;
-        const Q6ScreenBlock1024Pod* p0_r1 = p0_base + static_cast<size_t>(r1_s) * nblk;
-
-        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-        for (uint32_t blk = 0u; blk < nblk; ++blk) {
-            const Q6ScreenBlock1024Pod* bp0 = p0_r0 + blk;
-            const Q6ScreenBlock1024Pod* bp1 = p0_r1 + blk;
-            const uint2 gs0_lane = reinterpret_cast<const uint2*>(bp0->gs)[c];
-            const uint2 gs1_lane = reinterpret_cast<const uint2*>(bp1->gs)[c];
-
-            // Phase B: identical MMA + bias order as q6_screen_pass1_argmax_kernel, reading
-            // the once-staged SMEM (Opus review item 8: no per-row-step restaging, no
-            // double buffer, no extra barriers).
-            for (uint32_t p = warp; p < 8u; p += 4u) {
-                const uint32_t src_lane = (g << 2) | (p >> 1);
-                const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
-                const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
-                const uint2 hi0_a = bp0->hi4[p * 8u + c];
-                const uint2 hi1_a = bp1->hi4[p * 8u + c];
-                const uint2 hi0_b = bp0->hi4[p * 8u + 4u + c];
-                const uint2 hi1_b = bp1->hi4[p * 8u + 4u + c];
-
-                {
-                    uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
-                    if (g < 1u) {
-                        xv0 = *reinterpret_cast<const uint4*>(&s_xf16[blk * 1024u + p * 128u + c * 16u]);
-                        xv1 = *reinterpret_cast<const uint4*>(&s_xf16[blk * 1024u + p * 128u + c * 16u + 8u]);
-                    }
-                    const uint32_t sh = (c >> 1) * 8u;
-                    const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
-                    const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
-                    mma_q6_hi4_chunk16(d, hi0_a, sc0, hi1_a, sc1, xv0, xv1);
-                }
-                {
-                    uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
-                    if (g < 1u) {
-                        xv0 = *reinterpret_cast<const uint4*>(&s_xf16[blk * 1024u + p * 128u + 64u + c * 16u]);
-                        xv1 = *reinterpret_cast<const uint4*>(&s_xf16[blk * 1024u + p * 128u + 64u + c * 16u + 8u]);
-                    }
-                    const uint32_t sh = (2u + (c >> 1)) * 8u;
-                    const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
-                    const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
-                    mma_q6_hi4_chunk16(d, hi0_b, sc0, hi1_b, sc1, xv0, xv1);
-                }
-
-                // Accumulate exact 4-group bias into d[0..3] and margin into m[0..3] (SMEM bounds).
-                // Astra review: the fp8 group-scale conversions live INSIDE the column branches
-                // so their live ranges do not span both branches.
-                const float* gs_p = s_gsum + blk * 32u + p * 4u;
-                const float* ga_p = s_gabs + blk * 32u + p * 4u;
-
-                if (col0 < 1u) {
-                    const float g0_0 = fp8_e4m3_to_f32(static_cast<uint8_t>(gs0_p & 0xFFu));
-                    const float g0_1 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs0_p >> 8) & 0xFFu));
-                    const float g0_2 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs0_p >> 16) & 0xFFu));
-                    const float g0_3 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs0_p >> 24) & 0xFFu));
-                    const float g1_0 = fp8_e4m3_to_f32(static_cast<uint8_t>(gs1_p & 0xFFu));
-                    const float g1_1 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs1_p >> 8) & 0xFFu));
-                    const float g1_2 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs1_p >> 16) & 0xFFu));
-                    const float g1_3 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs1_p >> 24) & 0xFFu));
-                    const float s0 = gs_p[0], s1 = gs_p[1], s2 = gs_p[2], s3 = gs_p[3];
-                    const float a0 = ga_p[0], a1 = ga_p[1], a2 = ga_p[2], a3 = ga_p[3];
-                    d[0] = fmaf(g0_0, s0, fmaf(g0_1, s1, fmaf(g0_2, s2, fmaf(g0_3, s3, d[0]))));
-                    d[2] = fmaf(g1_0, s0, fmaf(g1_1, s1, fmaf(g1_2, s2, fmaf(g1_3, s3, d[2]))));
-                    m[0] = fmaf(fabsf(g0_0), a0, fmaf(fabsf(g0_1), a1, fmaf(fabsf(g0_2), a2, fmaf(fabsf(g0_3), a3, m[0]))));
-                    m[2] = fmaf(fabsf(g1_0), a0, fmaf(fabsf(g1_1), a1, fmaf(fabsf(g1_2), a2, fmaf(fabsf(g1_3), a3, m[2]))));
-                }
-                if (col1 < 1u) {
-                    const float g0_0 = fp8_e4m3_to_f32(static_cast<uint8_t>(gs0_p & 0xFFu));
-                    const float g0_1 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs0_p >> 8) & 0xFFu));
-                    const float g0_2 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs0_p >> 16) & 0xFFu));
-                    const float g0_3 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs0_p >> 24) & 0xFFu));
-                    const float g1_0 = fp8_e4m3_to_f32(static_cast<uint8_t>(gs1_p & 0xFFu));
-                    const float g1_1 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs1_p >> 8) & 0xFFu));
-                    const float g1_2 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs1_p >> 16) & 0xFFu));
-                    const float g1_3 = fp8_e4m3_to_f32(static_cast<uint8_t>((gs1_p >> 24) & 0xFFu));
-                    const float s0 = gs_p[0], s1 = gs_p[1], s2 = gs_p[2], s3 = gs_p[3];
-                    const float a0 = ga_p[0], a1 = ga_p[1], a2 = ga_p[2], a3 = ga_p[3];
-                    d[1] = fmaf(g0_0, s0, fmaf(g0_1, s1, fmaf(g0_2, s2, fmaf(g0_3, s3, d[1]))));
-                    d[3] = fmaf(g1_0, s0, fmaf(g1_1, s1, fmaf(g1_2, s2, fmaf(g1_3, s3, d[3]))));
-                    m[1] = fmaf(fabsf(g0_0), a0, fmaf(fabsf(g0_1), a1, fmaf(fabsf(g0_2), a2, fmaf(fabsf(g0_3), a3, m[1]))));
-                    m[3] = fmaf(fabsf(g1_0), a0, fmaf(fabsf(g1_1), a1, fmaf(fabsf(g1_2), a2, fmaf(fabsf(g1_3), a3, m[3]))));
-                }
-            }
-        }
-
-        s_red_c[warp][g][col0] = d[0];
-        s_red_c[warp][g][col1] = d[1];
-        s_red_c[warp][g + 8u][col0] = d[2];
-        s_red_c[warp][g + 8u][col1] = d[3];
-        s_red_m[warp][g][col0] = m[0];
-        s_red_m[warp][g][col1] = m[1];
-        s_red_m[warp][g + 8u][col0] = m[2];
-        s_red_m[warp][g + 8u][col1] = m[3];
-        __syncthreads();
-
-        if (warp == 0u) {
-            if (r0_ok) {
-                const float sc0 = r_scales[r0];
-                const float asc0 = fabsf(sc0);
-                if (col0 < 1u) {
-                    const float cv = (s_red_c[0][g][col0] + s_red_c[1][g][col0] + s_red_c[2][g][col0] + s_red_c[3][g][col0]) * sc0;
-                    const float mv = (s_red_m[0][g][col0] + s_red_m[1][g][col0] + s_red_m[2][g][col0] + s_red_m[3][g][col0]) * asc0 + 1e-4f + 1e-5f * fabsf(cv);
-                    ub_f16[r0] = f32_to_f16_round_up_safe(cv + mv);
-                    const uint64_t kc = q6_lmhead_order_key(cv, r0);
-                    const uint64_t kl = q6_lmhead_order_key(cv - mv, r0);
-                    if (kc > best_c0) best_c0 = kc;
-                    if (kl > best_lb0) best_lb0 = kl;
-                }
-            }
-            if (r1_ok) {
-                const float sc1 = r_scales[r1];
-                const float asc1 = fabsf(sc1);
-                if (col0 < 1u) {
-                    const float cv = (s_red_c[0][g + 8u][col0] + s_red_c[1][g + 8u][col0] + s_red_c[2][g + 8u][col0] + s_red_c[3][g + 8u][col0]) * sc1;
-                    const float mv = (s_red_m[0][g + 8u][col0] + s_red_m[1][g + 8u][col0] + s_red_m[2][g + 8u][col0] + s_red_m[3][g + 8u][col0]) * asc1 + 1e-4f + 1e-5f * fabsf(cv);
-                    ub_f16[r1] = f32_to_f16_round_up_safe(cv + mv);
-                    const uint64_t kc = q6_lmhead_order_key(cv, r1);
-                    const uint64_t kl = q6_lmhead_order_key(cv - mv, r1);
-                    if (kc > best_c0) best_c0 = kc;
-                    if (kl > best_lb0) best_lb0 = kl;
-                }
-            }
-        }
-        if (step + 1u < my_steps) __syncthreads();
-    }
-
-    if (warp == 0u) {
-#pragma unroll
-        for (int off = 16; off >= 4; off >>= 1) {
-            const uint64_t oc0 = __shfl_xor_sync(0xffffffffu, best_c0, off, 32);
-            const uint64_t ol0 = __shfl_xor_sync(0xffffffffu, best_lb0, off, 32);
-            if (oc0 > best_c0) best_c0 = oc0;
-            if (ol0 > best_lb0) best_lb0 = ol0;
-        }
-        if (g == 0u && c == 0u) {
-            cta_best_c[blockIdx.x] = best_c0;
-            cta_best_lb[blockIdx.x] = best_lb0;
-        }
-    }
-    ::extensa::pdl_trigger();
-}
-
-// -----------------------------------------------------------------------------
 // Stage 1A: Pass 1 Screened Greedy Argmax (reads ONLY Plane 0: hi4 + gs = 68% of bytes!)
 // Writes sector-coalesced ub_f16[b, r] (rounded UP) and tracks per-CTA best centre & best lower bound.
 // -----------------------------------------------------------------------------
@@ -2220,15 +1985,9 @@ q6_screen_compact_survivors_kernel(const uint16_t* __restrict__ ub_f16,
 
 // -----------------------------------------------------------------------------
 // Stage 4A: Exact Pass 2 Survivor Rescore for Argmax (identical FP16-TC FP32 order!)
-// fused with the argmax finalize via a last-CTA retirement counter — the
-// last CTA to retire reduces cta_best across all CTAs for every batch element and
-// writes out_ids (what gemv_q6_lmhead_argmax_finalize_kernel did as a separate
-// launch). The counter self-resets to 0 in the last CTA, so CUDA-graph replay is
-// 100% safe with no host-side re-initialization.
-// -----------------------------------------------------------------------------
-// The unfused screened chain launches seed merge, seed evaluation and rescore
-// separately. Each uses pdl_wait() to order reads after its producer when
-// launched with PDL on sm_90+. The wait is a no-op on sm_89.
+// Screened lm_head chain kernels (seed_merge + eval_seeds + rescore).
+// Used for Qwen4 (cols <= 2048); wide models (e.g. Mistral 5 cols > 2048) with PDL v2
+// use the fused seed_merge_eval + rescore_finalize chain below.
 // -----------------------------------------------------------------------------
 __global__ void __launch_bounds__(256)
 q6_screen_argmax_seed_merge_kernel(const uint64_t* __restrict__ cta_best_c,
@@ -2236,7 +1995,6 @@ q6_screen_argmax_seed_merge_kernel(const uint64_t* __restrict__ cta_best_c,
                                    uint32_t num_ctas,
                                    int32_t* __restrict__ seed_ids,
                                    float* __restrict__ thr_f32) {
-    // Wait for the producer grid before reading its output.
     ::extensa::pdl_wait();
     const uint32_t b = blockIdx.x;
     const uint32_t tid = threadIdx.x;
@@ -3748,8 +3506,7 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
                                           int32_t* out_ids_dev,
                                           void* stream,
                                           std::string& err,
-                                          uint32_t* out_survivors_dev,
-                                          bool fused_chain) {
+                                          uint32_t* out_survivors_dev) {
     if (batch == 0u || w.rows == 0u) return true;
     if ((w.cols & 1023u) != 0u || !scratch_dev || !out_ids_dev) {
         err = "gemv_q6_lmhead_screened_argmax_batch invalid args";
@@ -3778,9 +3535,8 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
     const auto* p1_base = reinterpret_cast<const Q6Lo2Block1024Pod*>(
         w.blocks + static_cast<size_t>(total_rows) * nblk * sizeof(Q6ScreenBlock1024Pod));
     const uint32_t compact_ctas = std::min((w.rows + 255u) / 256u, large_blackwell_decode() ? 680u : 520u);
-    // The caller can request the fused chain (Qwen4 uses EXTENSA_W5_F6).
-    // For wider models such as Mistral 5 (cols > 2048), use it whenever PDL v2 is enabled.
-    const bool f6_chain = fused_chain || (w.cols > 2048u && pdl_v2_enabled());
+    // On wider models (Mistral 5, cols > 2048) enable the PDL-v2 fused screened chain whenever pdl_v2_enabled().
+    const bool fused_wide = (w.cols > 2048u && pdl_v2_enabled());
 
     for (uint32_t off = 0u; off < batch; off += 8u) {
         const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
@@ -3813,28 +3569,16 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
         pos += ub_buf_bytes;
         auto* union_surv_ids = reinterpret_cast<int32_t*>(base + pos);
 
-        if (f6_chain) {
-            // PDL-v2 screened argmax. B=1 with cols <= 2048 fuses prep_x into pass1
-            // (4 launches total); larger cols or B>1 keeps prep_x as its own pdl_launch (5
-            // launches). ::extensa::pdl_launch falls back to a plain <<<>>> launch on sm_89
-            // portable / pre-sm_90 (0-op PDL).
-            if (b == 1u && w.cols <= 2048u) {
-                if (!::extensa::pdl_launch("q6_screen_pass1_b1_fused", err, q6_screen_pass1_argmax_b1_fused_kernel,
-                                           dim3(num_ctas), dim3(128u), 0, cs,
-                                           p0_base, w.row_scales, xb, x_f16, ub_f16, cta_cand, cta_lb,
-                                           n_union, done_ctr, w.rows, w.cols))
-                    return false;
-            } else {
-                if (!::extensa::pdl_launch("q6_screen_prep_x", err, q6_screen_prep_x_kernel,
-                                           dim3(b), dim3(128u), 0, cs,
-                                           xb, x_f16, x_gsum, x_gabs, n_union, done_ctr, w.cols))
-                    return false;
-                if (!::extensa::pdl_launch("q6_screen_pass1", err, q6_screen_pass1_argmax_kernel,
-                                           dim3(num_ctas), dim3(128u), 0, cs,
-                                           p0_base, w.row_scales, x_f16, x_gsum, x_gabs, ub_f16, cta_cand, cta_lb,
-                                           b, w.rows, w.cols))
-                    return false;
-            }
+        if (fused_wide) {
+            if (!::extensa::pdl_launch("q6_screen_prep_x", err, q6_screen_prep_x_kernel,
+                                       dim3(b), dim3(128u), 0, cs,
+                                       xb, x_f16, x_gsum, x_gabs, n_union, done_ctr, w.cols))
+                return false;
+            if (!::extensa::pdl_launch("q6_screen_pass1", err, q6_screen_pass1_argmax_kernel,
+                                       dim3(num_ctas), dim3(128u), 0, cs,
+                                       p0_base, w.row_scales, x_f16, x_gsum, x_gabs, ub_f16, cta_cand, cta_lb,
+                                       b, w.rows, w.cols))
+                return false;
             if (!::extensa::pdl_launch("q6_screen_seed_merge_eval", err, q6_screen_seed_merge_eval_kernel,
                                        dim3(b), dim3(128u), 0, cs,
                                        p0_base, p1_base, w.row_scales, x_f16, cta_cand, cta_lb, num_ctas,

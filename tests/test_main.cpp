@@ -1770,7 +1770,6 @@ void test_mistral5_engine();
     test_npu_probe_cpu();
     test_adaptive_pin_budget_and_elastic_eviction_cpu();
     test_dflash2_bounds_cpu();
-    extensa::tests::test_w5a_adaptive_v();
     extensa::tests::test_w5c_unified_spec_cpu();
     extensa::tests::test_nvme_spill_cpu();
 #endif
@@ -1811,11 +1810,7 @@ void test_mistral5_engine();
     extensa::tests::run_w2_spec_tests();
     extensa::tests::run_w2_lmhead_tests_and_microbench();
     extensa::tests::run_w2_prefill_tests_and_microbench();
-    test_w5_router_top8_plan_parity();
-    test_w5_q6_fusion_parity();
-    test_w5_gdn_qsa_parity();
     test_w5_spec_fold_parity();
-    test_w5_tail_ple_parity();
     test_stage6_sam_v16_and_vram_idx_pool();
 #ifdef ENABLE_EXPERIMENTAL_VK_IGPU
     test_top3_vk_igpu_nvfp4_parity();

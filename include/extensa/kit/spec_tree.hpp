@@ -83,11 +83,7 @@ struct alignas(16) VerifyAcceptResult {
 };
 static_assert(sizeof(VerifyAcceptResult) <= 256u, "VerifyAcceptResult must fit in 256-byte pinned slot");
 
-// Live draft-shaping knobs (env-backed) and the causal-trim default tau.
-float draft_shaping_scale();
-float draft_shaping_top_p();
-float draft_shaping_fixed_mult(bool use_stoch, bool all_vram, float scale = draft_shaping_scale());
-float draft_shaping_eff_top_p(float params_top_p, bool use_stoch, bool all_vram, float top_p = draft_shaping_top_p());
+// Default causal-trim survival threshold.
 float causal_trim_tau(bool greedy);
 
 // Zero-extra-V budget-matched causal decision for lossless T>0 2nd-candidate Branch B (V_A + V_B == V_chosen).
@@ -143,10 +139,6 @@ uint32_t compute_causal_trim_window(const float* conf,
                                     bool greedy,
                                     float tau_override = -1.0f,
                                     uint32_t kmin_override = 0u);
-
-uint32_t quantize_all_vram_verify_width(uint32_t V, uint32_t max_V);
-float all_vram_trim_override();
-float all_vram_trim_tau(bool greedy, float override_tau = all_vram_trim_override());
 
 // Opt-in FLy entropy-gated relaxed speculation (EXTENSA_SPEC_RELAXED=0 / --spec-relaxed, STRICTLY OFF by default).
 struct SpecRelaxedConfig {
