@@ -53,6 +53,8 @@ class Mistral5Engine {
     uint32_t active_expert_slots() const { return plan_.expert_cache_slots; }
     // Suffix/lookup drafts stay available when MTP is disabled or gated off.
     bool has_drafter() const { return plan_.mtp_enabled || suffix_enabled_; }
+    void set_deterministic_prefill(bool enabled) { deterministic_prefill_ = enabled; }
+    bool deterministic_prefill() const { return deterministic_prefill_; }
     extensa::kit::LookupDrafterAdapter& lookup_drafter() { return lookup_drafter_; }
     const extensa::kit::LookupDrafterAdapter& lookup_drafter() const { return lookup_drafter_; }
     uint64_t graph_replays() const { return graphs_.total_replays(); }
@@ -187,7 +189,7 @@ class Mistral5Engine {
     extensa::ops::CpuMxfp4Pool cpu_;
     extensa::ops::BlasContext blas_;
     void *stream_{}, *moe_aux_stream_{}, *copy_stream_{}, *evict_stream_{}, *ready_{}, *done_{}, *copied_{}, *evicted_{};
-    bool serial_{}, dma_{}, cpu_pending_{}, logits_valid_{};
+    bool serial_{}, dma_{}, cpu_pending_{}, logits_valid_{}, deterministic_prefill_{};
     // Opt-in hybrid cold-miss execution (EXTENSA_M5_DMA_CPU_MISS): DMA mode keeps its pinned host
     // store and VRAM expert cache, but cold misses are computed on the CPU pool next to GPU hits.
     bool dma_cpu_miss_{};
@@ -302,6 +304,7 @@ class Mistral5Engine {
     uint8_t* fp8_{};
     int32_t *selected_{}, *routes_{};
     float *router_{}, *route_w_{}, *latent_{}, *gpu_{}, *cpu_out_{}, *normalized_{};
+    uint64_t* det_acc_{};
     const uint8_t **slot_table_{}, **unique_{};
     uint32_t *off_{}, *count_{}, *pair_tok_{}, *pair_pos_{}, *num_unique_{};
     float* pair_w_{};

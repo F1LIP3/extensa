@@ -61,10 +61,12 @@ bool Mistral5Engine::grouped_experts(uint32_t base, uint32_t n, std::string& err
         if (!gpu::mxfp4_experts_batch_grouped(unique_ + begin, off_ + begin, count_ + begin, end - begin, pair_tok_,
                                               pair_w_, latent_, experts_, gpu_, n, pairs, layout_,
                                               cfg_.squared_relu_tanh_clamp_scale, stream_, err,
-                                              gpu::MxFp4Path::PortableW4A16, begin == 0))
+                                              gpu::MxFp4Path::PortableW4A16, begin == 0, nullptr, false, det_acc_))
             return false;
         begin = end;
     }
+    if (det_acc_ && !gpu::mxfp4_det_acc_finalize_f32(det_acc_, gpu_, uint64_t(n) * m.expert_latent_dim, stream_, err))
+        return false;
     return true;
 }
 
@@ -191,10 +193,12 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
         if (!gpu::mxfp4_experts_batch_grouped(unique_ + w.entry, off_ + w.entry, count_ + w.entry, w.entries,
                                               pair_tok_ + w.pair, pair_w_ + w.pair, latent_, experts_, gpu_, n,
                                               w.pairs, layout_, cfg_.squared_relu_tanh_clamp_scale, s, err,
-                                              bulk_path_, j == 0, nullptr, j > 0) ||
+                                              bulk_path_, j == 0, nullptr, j > 0, det_acc_) ||
             (w.colds && !cuda_event_record(bulk_done_[buf], s, err)))
             return false;
     }
+    if (det_acc_ && !gpu::mxfp4_det_acc_finalize_f32(det_acc_, gpu_, uint64_t(n) * m.expert_latent_dim, s, err))
+        return false;
     bulk_wave_ += waves.size();
     return cuda_event_record(done_, s, err);
 }

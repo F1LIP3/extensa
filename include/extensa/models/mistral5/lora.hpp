@@ -74,9 +74,12 @@ public:
     void close() { merger_.close(); }
 
     bool is_loaded() const noexcept { return merger_.is_loaded(); }
+    const std::string& dir() const noexcept { return merger_.dir(); }
     const Mistral5LoraConfig& config() const noexcept { return merger_.config(); }
     size_t pair_count() const noexcept { return merger_.pair_count(); }
+    size_t applied_count() const noexcept { return merger_.applied_count(); }
     size_t skipped_tensor_count() const noexcept { return merger_.skipped_expert_tensors(); }
+    double merge_sec() const noexcept { return merger_.merge_sec(); }
 
     const Mistral5LoraPair* find(std::string_view target_weight_name) const {
         return merger_.find(map_mistral5_lora_target(target_weight_name));

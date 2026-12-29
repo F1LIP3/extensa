@@ -1222,6 +1222,10 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
         return 2;
     }
     m5::Mistral5Engine engine;
+    if (dump) {
+        const auto dp = env::parse_env_opt_bool("EXTENSA_DETERMINISTIC_PREFILL");
+        if (!dp.has_value() || *dp) engine.set_deterministic_prefill(true);
+    }
     auto init_start = std::chrono::steady_clock::now();
     if (!engine.init(dir, opt, err)) return 1;
     if (profile)

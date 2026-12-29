@@ -2,6 +2,7 @@
 #include "extensa/models/mistral5/lookup_drafter.hpp"
 #include "extensa/models/mistral5/ops_moe_m5.hpp"
 #include "extensa/ops/gemv.hpp"
+#include "extensa/core/runtime_config.hpp"
 #include "extensa/core/win_compat.hpp"
 #include <algorithm>
 #include <array>
@@ -144,6 +145,10 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     reserve(route_w_, route_cap);
     reserve(latent_, all * l);
     reserve(gpu_, all * l);
+    if (deterministic_prefill_)
+        reserve(det_acc_, all * l);
+    else
+        det_acc_ = nullptr;
     reserve(cpu_out_, l);
     reserve(normalized_, b * l);
     reserve(slot_table_, std::max(e, uint64_t(m.top_k) * window_rows()));
@@ -265,6 +270,8 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     auto enabled = [](const char* v) { return v && std::atoi(v) != 0; };
     serial_ = enabled(std::getenv("EXTENSA_M5_SERIAL_MOE"));
     dma_ = enabled(std::getenv("EXTENSA_CPU_OFF_ON_FAST_LINK"));
+    if (const auto dp = extensa::env::parse_env_opt_bool("EXTENSA_DETERMINISTIC_PREFILL"); dp.has_value())
+        deterministic_prefill_ = *dp;
     min_p_ = opts.min_p;
     if (opts.bf16_kv)
         c.dsa.fp8_kv_cache = false;
@@ -434,6 +441,12 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     if (!load_weights(ar, refs, adapter, err) || !adapter.verify_all_applied(err) || !cuda_sync(err) ||
         !kernels::dsa_gvr_init_scratch(err) || !init_store(ar, dir, opts, err))
         return false;
+    if (adapter.is_loaded()) {
+        std::fprintf(stderr, "[m5] lora=%s r=%u alpha=%g scale=%g merged=%zu/%zu skipped_experts=%zu merge=%.3fs\n",
+                     adapter.dir().c_str(), adapter.config().r, double(adapter.config().lora_alpha),
+                     double(opts.lora_scale), adapter.applied_count(), adapter.pair_count(),
+                     adapter.skipped_tensor_count(), adapter.merge_sec());
+    }
     if (workspace(ws_base_) != ws) {
         err = "workspace size drifted after initialization";
         return false;

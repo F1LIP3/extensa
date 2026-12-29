@@ -897,10 +897,40 @@ void test_batched_grouped_prefill() {
             }
         };
 
+        uint64_t* d_det_acc = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_det_acc, B * L * sizeof(uint64_t)));
+
+        auto run_det_check = [&](const char* pname, MxFp4Path p) {
+            std::vector<float> det0(B * L), det1(B * L);
+            for (int r = 0; r < 2; ++r) {
+                REQUIRE(mxfp4_experts_batch_grouped(d_u_slots, d_u_off, d_u_cnt, h_num_u,
+                                                    d_pair_tok, d_pair_w, d_x, d_moe_scratch, d_out,
+                                                    B, total_pairs, layout, 16.0f, nullptr, err, p, true, d_num_u,
+                                                    false, d_det_acc),
+                        err.c_str());
+                REQUIRE(mxfp4_det_acc_finalize_f32(d_det_acc, d_out, static_cast<size_t>(B) * L, nullptr, err),
+                        err.c_str());
+                CUDA_CHECK(cudaDeviceSynchronize());
+                auto& dst = (r == 0) ? det0 : det1;
+                CUDA_CHECK(cudaMemcpy(dst.data(), d_out, B * L * sizeof(float), cudaMemcpyDeviceToHost));
+            }
+            REQUIRE(std::memcmp(det0.data(), det1.data(), B * L * sizeof(float)) == 0,
+                    "Deterministic MXFP4 grouped prefill was not bit-identical across repeat runs!");
+            const ErrorStats st = compare_f32_vs_f64(
+                det0.data(), (p == MxFp4Path::PortableW4A16) ? gold_out.data() : gold_w4a8_out.data(), B * L);
+            const double limit = (p == MxFp4Path::PortableW4A16) ? 1e-5 : 5e-3;
+            REQUIRE(st.rel_l2 < limit, "Deterministic MXFP4 grouped prefill accuracy drift!");
+            std::printf("  B=%2u (U=%3u) %-14s DET bit-exact (rel_l2=%.3e)\n", B, h_num_u, pname, st.rel_l2);
+        };
+
         run_grouped_path("PortableW4A16", MxFp4Path::PortableW4A16);
+        run_det_check("PortableW4A16", MxFp4Path::PortableW4A16);
         if (mxfp4_w4a8_supported()) {
             run_grouped_path("BlackwellW4A8", MxFp4Path::BlackwellW4A8);
+            run_det_check("BlackwellW4A8", MxFp4Path::BlackwellW4A8);
         }
+
+        CUDA_CHECK(cudaFree(d_det_acc));
 
         CUDA_CHECK(cudaFree(d_x));
         CUDA_CHECK(cudaFree(d_ids));

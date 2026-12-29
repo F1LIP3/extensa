@@ -128,7 +128,15 @@ bool mxfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  MxFp4Path path = MxFp4Path::Auto,
                                  bool zero_out = true,
                                  const uint32_t* num_unique_dev = nullptr,
-                                 bool x_mxfp8_ready = false);
+                                 bool x_mxfp8_ready = false,
+                                 uint64_t* det_acc_dev = nullptr);
+
+// Add exact 64-bit fixed-point routed-MoE accumulator (scale 2^-26) into out_dev[0..n).
+bool mxfp4_det_acc_finalize_f32(const uint64_t* det_acc_dev,
+                                float* out_dev,
+                                size_t n,
+                                void* stream,
+                                std::string& err);
 
 // Pre-quantized MXFP8 entry point for grouped batched W4A8 MXFP4 routed experts:
 // takes x_fp8_dev [batch, latent_dim] + x_ue8m0_dev [batch, latent_dim / 32] produced once per MoE layer
@@ -151,6 +159,7 @@ bool mxfp4_experts_batch_grouped_mxfp8(const uint8_t* const* unique_slots_dev,
                                        void* stream,
                                        std::string& err,
                                        bool zero_out = true,
-                                       const uint32_t* num_unique_dev = nullptr);
+                                       const uint32_t* num_unique_dev = nullptr,
+                                       uint64_t* det_acc_dev = nullptr);
 
 }  // namespace extensa::ops

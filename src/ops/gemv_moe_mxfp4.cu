@@ -428,6 +428,29 @@ mxfp4_grouped_w1_act_portable_kernel(const uint8_t* const* __restrict__ unique_s
     }
 }
 
+// Exact 64-bit signed fixed-point (scale 2^26) accumulation when det_acc != nullptr so grouped
+// MoE prefill produces bit-identical results across runs regardless of CTA scheduling order.
+// Non-finite or oversized (|v| >= 2^20) values fall back to float atomicAdd on out so NaN/Inf propagate.
+__device__ __forceinline__ void mxfp4_out_add_f32(float* out, uint64_t* det_acc, size_t idx, float v) {
+    if (det_acc != nullptr && fabsf(v) < 0x1p20f) {
+        const long long q = __float2ll_rn(v * 0x1p26f);
+        atomicAdd(reinterpret_cast<unsigned long long*>(det_acc + idx),
+                  static_cast<unsigned long long>(q));
+        return;
+    }
+    atomicAdd(out + idx, v);
+}
+
+__global__ void mxfp4_det_acc_finalize_f32_kernel(const uint64_t* __restrict__ det_acc,
+                                                  float* __restrict__ out,
+                                                  size_t n) {
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const int64_t q = static_cast<int64_t>(det_acc[i]);
+        out[i] += static_cast<float>(static_cast<double>(q) * 0x1p-26);
+    }
+}
+
 // Grouped batched portable W4A16 W2 + weighted accumulate into out[tok, row]:
 // Grid (ceil(L / 8), num_unique), Block (32, 8) = 256 threads.
 __global__ void __launch_bounds__(256)
@@ -442,7 +465,8 @@ mxfp4_grouped_w2_accum_portable_kernel(const uint8_t* const* __restrict__ unique
                                        uint32_t expert_hidden_dim,
                                        uint64_t w2_data_off,
                                        uint64_t w2_scale_off,
-                                       const uint32_t* __restrict__ num_unique_dev) {
+                                       const uint32_t* __restrict__ num_unique_dev,
+                                       uint64_t* __restrict__ det_acc) {
     const uint32_t u_idx = blockIdx.y;
     if (num_unique_dev && u_idx >= *num_unique_dev) return;
     const uint32_t cnt = unique_cnt[u_idx];
@@ -495,7 +519,7 @@ mxfp4_grouped_w2_accum_portable_kernel(const uint8_t* const* __restrict__ unique
                 if (ti >= tc) break;
                 const float v = mxfp4_warp_sum(acc[ti]);
                 if (lane == 0u) {
-                    atomicAdd(out + static_cast<size_t>(s_tok[ti]) * latent_dim + row, v * s_w[ti]);
+                    mxfp4_out_add_f32(out, det_acc, static_cast<size_t>(s_tok[ti]) * latent_dim + row, v * s_w[ti]);
                 }
             }
         }
@@ -559,6 +583,15 @@ __device__ __forceinline__ void mxfp4_cp_async_wait() {
 __device__ __forceinline__ void mxfp4_atomic_add_f32x2(float* dst, float v0, float v1) {
     asm volatile("red.relaxed.gpu.global.add.v2.f32 [%0], {%1, %2};\n"
                  :: "l"(dst), "f"(v0), "f"(v1) : "memory");
+}
+
+__device__ __forceinline__ void mxfp4_out_add_f32x2(float* out, uint64_t* det_acc, size_t idx, float v0, float v1) {
+    if (det_acc != nullptr) {
+        mxfp4_out_add_f32(out, det_acc, idx, v0);
+        mxfp4_out_add_f32(out, det_acc, idx + 1u, v1);
+        return;
+    }
+    mxfp4_atomic_add_f32x2(out + idx, v0, v1);
 }
 
 // Fused Clamped ReLU^2 + bit-exact block-32 OCP MXFP8 quantization across one warp's 32M rows.
@@ -986,7 +1019,8 @@ mxfp4_grouped_w2_accum_w4a8_n8_kernel(const uint8_t* const* __restrict__ unique_
                                       uint32_t expert_hidden_dim,
                                       uint64_t w2_data_off,
                                       uint64_t w2_scale_off,
-                                      const uint32_t* __restrict__ num_unique_dev) {
+                                      const uint32_t* __restrict__ num_unique_dev,
+                                      uint64_t* __restrict__ det_acc) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     const uint32_t u_idx = blockIdx.y;
     if (num_unique_dev && u_idx >= *num_unique_dev) return;
@@ -1085,19 +1119,19 @@ mxfp4_grouped_w2_accum_w4a8_n8_kernel(const uint8_t* const* __restrict__ unique_
             const uint32_t col0 = static_cast<uint32_t>(2 * t);
             const uint32_t col1 = col0 + 1u;
             if (r0 < latent_dim) {
-                if (col0 < tc) atomicAdd(out + static_cast<size_t>(s_tok[col0]) * latent_dim + r0, s[0] * s_w[col0]);
-                if (col1 < tc) atomicAdd(out + static_cast<size_t>(s_tok[col1]) * latent_dim + r0, s[1] * s_w[col1]);
+                if (col0 < tc) mxfp4_out_add_f32(out, det_acc, static_cast<size_t>(s_tok[col0]) * latent_dim + r0, s[0] * s_w[col0]);
+                if (col1 < tc) mxfp4_out_add_f32(out, det_acc, static_cast<size_t>(s_tok[col1]) * latent_dim + r0, s[1] * s_w[col1]);
             }
             if (r1 < latent_dim) {
-                if (col0 < tc) atomicAdd(out + static_cast<size_t>(s_tok[col0]) * latent_dim + r1, s[2] * s_w[col0]);
-                if (col1 < tc) atomicAdd(out + static_cast<size_t>(s_tok[col1]) * latent_dim + r1, s[3] * s_w[col1]);
+                if (col0 < tc) mxfp4_out_add_f32(out, det_acc, static_cast<size_t>(s_tok[col0]) * latent_dim + r1, s[2] * s_w[col0]);
+                if (col1 < tc) mxfp4_out_add_f32(out, det_acc, static_cast<size_t>(s_tok[col1]) * latent_dim + r1, s[3] * s_w[col1]);
             }
         }
         if (t0 + 8u < cnt) __syncthreads();
     }
 #else
     (void) unique_slots; (void) unique_off; (void) unique_cnt; (void) pair_tok; (void) pair_w;
-    (void) inter_fp8; (void) inter_ue8m0; (void) out;
+    (void) inter_fp8; (void) inter_ue8m0; (void) out; (void) det_acc;
     (void) latent_dim; (void) expert_hidden_dim;
     (void) w2_data_off; (void) w2_scale_off; (void) num_unique_dev;
     __trap();
@@ -1252,7 +1286,8 @@ mxfp4_grouped_w2_accum_w4a8_n32_kernel(const uint8_t* const* __restrict__ unique
                                        uint32_t expert_hidden_dim,
                                        uint64_t w2_data_off,
                                        uint64_t w2_scale_off,
-                                       const uint32_t* __restrict__ num_unique_dev) {
+                                       const uint32_t* __restrict__ num_unique_dev,
+                                       uint64_t* __restrict__ det_acc) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     const uint32_t u_idx = blockIdx.y;
     if (num_unique_dev && u_idx >= *num_unique_dev) return;
@@ -1345,19 +1380,19 @@ mxfp4_grouped_w2_accum_w4a8_n32_kernel(const uint8_t* const* __restrict__ unique
             const uint32_t col0 = s * 8u + static_cast<uint32_t>(2 * t);
             const uint32_t col1 = col0 + 1u;
             if (r0 < latent_dim) {
-                if (col0 < tc) atomicAdd(out + static_cast<size_t>(s_tok[col0]) * latent_dim + r0, d[s][0] * s_w[col0]);
-                if (col1 < tc) atomicAdd(out + static_cast<size_t>(s_tok[col1]) * latent_dim + r0, d[s][1] * s_w[col1]);
+                if (col0 < tc) mxfp4_out_add_f32(out, det_acc, static_cast<size_t>(s_tok[col0]) * latent_dim + r0, d[s][0] * s_w[col0]);
+                if (col1 < tc) mxfp4_out_add_f32(out, det_acc, static_cast<size_t>(s_tok[col1]) * latent_dim + r0, d[s][1] * s_w[col1]);
             }
             if (r1 < latent_dim) {
-                if (col0 < tc) atomicAdd(out + static_cast<size_t>(s_tok[col0]) * latent_dim + r1, d[s][2] * s_w[col0]);
-                if (col1 < tc) atomicAdd(out + static_cast<size_t>(s_tok[col1]) * latent_dim + r1, d[s][3] * s_w[col1]);
+                if (col0 < tc) mxfp4_out_add_f32(out, det_acc, static_cast<size_t>(s_tok[col0]) * latent_dim + r1, d[s][2] * s_w[col0]);
+                if (col1 < tc) mxfp4_out_add_f32(out, det_acc, static_cast<size_t>(s_tok[col1]) * latent_dim + r1, d[s][3] * s_w[col1]);
             }
         }
         if (t0 + 32u < cnt) __syncthreads();
     }
 #else
     (void) unique_slots; (void) unique_off; (void) unique_cnt; (void) pair_tok; (void) pair_w;
-    (void) inter_fp8; (void) inter_ue8m0; (void) out;
+    (void) inter_fp8; (void) inter_ue8m0; (void) out; (void) det_acc;
     (void) latent_dim; (void) expert_hidden_dim;
     (void) w2_data_off; (void) w2_scale_off; (void) num_unique_dev;
     __trap();
@@ -1644,7 +1679,8 @@ mxfp4_grouped_w2_accum_w4a8_n128_kernel(const uint8_t* const* __restrict__ uniqu
                                         uint32_t expert_hidden_dim,
                                         uint64_t w2_data_off,
                                         uint64_t w2_scale_off,
-                                        const uint32_t* __restrict__ num_unique_dev) {
+                                        const uint32_t* __restrict__ num_unique_dev,
+                                        uint64_t* __restrict__ det_acc) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     const uint32_t u_idx = blockIdx.z;
     if (num_unique_dev && u_idx >= *num_unique_dev) return;
@@ -1849,7 +1885,7 @@ mxfp4_grouped_w2_accum_w4a8_n128_kernel(const uint8_t* const* __restrict__ uniqu
                 for (uint32_t lt = (tid >> 5); lt < h_tc; lt += 8u) {
                     const uint32_t tok = s_tok[h_off + lt];
                     const float2 v = *reinterpret_cast<const float2*>(&smem.out_tile[lt][r2_off]);
-                    mxfp4_atomic_add_f32x2(out + static_cast<size_t>(tok) * latent_dim + row_out, v.x, v.y);
+                    mxfp4_out_add_f32x2(out, det_acc, static_cast<size_t>(tok) * latent_dim + row_out, v.x, v.y);
                 }
             }
             if ((h_off + 64u < tc) || (t0 + n_step < cnt)) {
@@ -1859,7 +1895,7 @@ mxfp4_grouped_w2_accum_w4a8_n128_kernel(const uint8_t* const* __restrict__ uniqu
     }
 #else
     (void) unique_slots; (void) unique_off; (void) unique_cnt; (void) pair_tok; (void) pair_w;
-    (void) inter_fp8; (void) inter_ue8m0; (void) out;
+    (void) inter_fp8; (void) inter_ue8m0; (void) out; (void) det_acc;
     (void) latent_dim; (void) expert_hidden_dim;
     (void) w2_data_off; (void) w2_scale_off; (void) num_unique_dev;
     __trap();
@@ -2145,7 +2181,8 @@ mxfp4_grouped_w2_accum_w4a8_n64_kernel(const uint8_t* const* __restrict__ unique
                                        uint32_t expert_hidden_dim,
                                        uint64_t w2_data_off,
                                        uint64_t w2_scale_off,
-                                       const uint32_t* __restrict__ num_unique_dev) {
+                                       const uint32_t* __restrict__ num_unique_dev,
+                                       uint64_t* __restrict__ det_acc) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     const uint32_t u_idx = blockIdx.z;
     if (num_unique_dev && u_idx >= *num_unique_dev) return;
@@ -2360,7 +2397,7 @@ mxfp4_grouped_w2_accum_w4a8_n64_kernel(const uint8_t* const* __restrict__ unique
                 for (uint32_t lt = t_lane; lt < h_tc; lt += 4u) {
                     const uint32_t tok = s_tok[h_off + lt];
                     const float2 v = *reinterpret_cast<const float2*>(&smem.out_tile[lt][r2_off]);
-                    mxfp4_atomic_add_f32x2(out + static_cast<size_t>(tok) * latent_dim + row_out, v.x, v.y);
+                    mxfp4_out_add_f32x2(out, det_acc, static_cast<size_t>(tok) * latent_dim + row_out, v.x, v.y);
                 }
             }
             if ((h_off + 32u < tc) || (t0 + n_step < cnt)) {
@@ -2370,7 +2407,7 @@ mxfp4_grouped_w2_accum_w4a8_n64_kernel(const uint8_t* const* __restrict__ unique
     }
 #else
     (void) unique_slots; (void) unique_off; (void) unique_cnt; (void) pair_tok; (void) pair_w;
-    (void) inter_fp8; (void) inter_ue8m0; (void) out;
+    (void) inter_fp8; (void) inter_ue8m0; (void) out; (void) det_acc;
     (void) latent_dim; (void) expert_hidden_dim;
     (void) w2_data_off; (void) w2_scale_off; (void) num_unique_dev;
     __trap();
@@ -2615,7 +2652,8 @@ mxfp4_grouped_w2_accum_w4a8_n16_kernel(const uint8_t* const* __restrict__ unique
                                        uint32_t expert_hidden_dim,
                                        uint64_t w2_data_off,
                                        uint64_t w2_scale_off,
-                                       const uint32_t* __restrict__ num_unique_dev) {
+                                       const uint32_t* __restrict__ num_unique_dev,
+                                       uint64_t* __restrict__ det_acc) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     const uint32_t u_idx = blockIdx.y;
     if (num_unique_dev && u_idx >= *num_unique_dev) return;
@@ -2790,14 +2828,14 @@ mxfp4_grouped_w2_accum_w4a8_n16_kernel(const uint8_t* const* __restrict__ unique
             for (uint32_t lt = w_m; lt < tc; lt += 2u) {
                 const uint32_t tok = s_tok[lt];
                 const float2 v = *reinterpret_cast<const float2*>(&smem.out_tile[lt][r2_off]);
-                mxfp4_atomic_add_f32x2(out + static_cast<size_t>(tok) * latent_dim + row_out, v.x, v.y);
+                mxfp4_out_add_f32x2(out, det_acc, static_cast<size_t>(tok) * latent_dim + row_out, v.x, v.y);
             }
         }
         if (t0 + 16u < cnt) __syncthreads();
     }
 #else
     (void) unique_slots; (void) unique_off; (void) unique_cnt; (void) pair_tok; (void) pair_w;
-    (void) inter_fp8; (void) inter_ue8m0; (void) out;
+    (void) inter_fp8; (void) inter_ue8m0; (void) out; (void) det_acc;
     (void) latent_dim; (void) expert_hidden_dim;
     (void) w2_data_off; (void) w2_scale_off; (void) num_unique_dev;
     __trap();
@@ -2829,7 +2867,8 @@ inline bool launch_grouped_w4a8_v2(const uint8_t* const* unique_slots_dev,
                                    float clamp_scale,
                                    cudaStream_t cs,
                                    std::string& err,
-                                   const uint32_t* num_unique_dev) {
+                                   const uint32_t* num_unique_dev,
+                                   uint64_t* det_acc_dev) {
     const float inv_clamp = 1.0f / clamp_scale;
     const uint32_t avg_cnt = (total_pairs + num_unique - 1u) / num_unique;
     const uint32_t est_peak = (num_unique >= 4u)
@@ -2853,7 +2892,7 @@ inline bool launch_grouped_w4a8_v2(const uint8_t* const* unique_slots_dev,
             unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
             inter_fp8, inter_sc, out_dev,
             layout.latent_dim, layout.expert_hidden_dim,
-            layout.w2_data_off, layout.w2_scale_off, num_unique_dev);
+            layout.w2_data_off, layout.w2_scale_off, num_unique_dev, det_acc_dev);
         return check_cuda("mxfp4_grouped_w2_accum_w4a8_n128_kernel", err);
     }
 
@@ -2874,7 +2913,7 @@ inline bool launch_grouped_w4a8_v2(const uint8_t* const* unique_slots_dev,
             unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
             inter_fp8, inter_sc, out_dev,
             layout.latent_dim, layout.expert_hidden_dim,
-            layout.w2_data_off, layout.w2_scale_off, num_unique_dev);
+            layout.w2_data_off, layout.w2_scale_off, num_unique_dev, det_acc_dev);
         return check_cuda("mxfp4_grouped_w2_accum_w4a8_n64_kernel", err);
     }
 
@@ -2892,7 +2931,7 @@ inline bool launch_grouped_w4a8_v2(const uint8_t* const* unique_slots_dev,
         unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
         inter_fp8, inter_sc, out_dev,
         layout.latent_dim, layout.expert_hidden_dim,
-        layout.w2_data_off, layout.w2_scale_off, num_unique_dev);
+        layout.w2_data_off, layout.w2_scale_off, num_unique_dev, det_acc_dev);
     return check_cuda("mxfp4_grouped_w2_accum_w4a8_n16_kernel", err);
 }
 
@@ -2915,7 +2954,8 @@ inline bool launch_grouped_w4a8_v1(const uint8_t* const* unique_slots_dev,
                                    void* stream,
                                    cudaStream_t cs,
                                    std::string& err,
-                                   const uint32_t* num_unique_dev) {
+                                   const uint32_t* num_unique_dev,
+                                   uint64_t* det_acc_dev) {
     const float inv_clamp = 1.0f / clamp_scale;
     const bool use_wide = (batch > 8u);
     if (use_wide) {
@@ -2938,7 +2978,7 @@ inline bool launch_grouped_w4a8_v1(const uint8_t* const* unique_slots_dev,
             unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
             inter_fp8, inter_sc, out_dev,
             layout.latent_dim, layout.expert_hidden_dim,
-            layout.w2_data_off, layout.w2_scale_off, num_unique_dev);
+            layout.w2_data_off, layout.w2_scale_off, num_unique_dev, det_acc_dev);
         return check_cuda("mxfp4_grouped_w2_accum_w4a8_n32_kernel", err);
     }
 
@@ -2961,7 +3001,7 @@ inline bool launch_grouped_w4a8_v1(const uint8_t* const* unique_slots_dev,
         unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
         inter_fp8, inter_sc, out_dev,
         layout.latent_dim, layout.expert_hidden_dim,
-        layout.w2_data_off, layout.w2_scale_off, num_unique_dev);
+        layout.w2_data_off, layout.w2_scale_off, num_unique_dev, det_acc_dev);
     return check_cuda("mxfp4_grouped_w2_accum_w4a8_n8_kernel", err);
 }
 
@@ -3171,6 +3211,18 @@ bool mxfp4_experts_topk_decode(const uint8_t* const* slot_ptrs_dev,
     return check_cuda("mxfp4_reduce_topk_partials_kernel", err);
 }
 
+bool mxfp4_det_acc_finalize_f32(const uint64_t* det_acc_dev,
+                                float* out_dev,
+                                size_t n,
+                                void* stream,
+                                std::string& err) {
+    if (n == 0u || det_acc_dev == nullptr) return true;
+    const uint32_t blocks = static_cast<uint32_t>(std::min<size_t>((n + 255u) / 256u, 4096u));
+    mxfp4_det_acc_finalize_f32_kernel<<<blocks, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        det_acc_dev, out_dev, n);
+    return check_cuda("mxfp4_det_acc_finalize_f32_kernel", err);
+}
+
 bool mxfp4_experts_batch_grouped_mxfp8(const uint8_t* const* unique_slots_dev,
                                        const uint32_t* unique_off_dev,
                                        const uint32_t* unique_cnt_dev,
@@ -3188,7 +3240,8 @@ bool mxfp4_experts_batch_grouped_mxfp8(const uint8_t* const* unique_slots_dev,
                                        void* stream,
                                        std::string& err,
                                        bool zero_out,
-                                       const uint32_t* num_unique_dev) {
+                                       const uint32_t* num_unique_dev,
+                                       uint64_t* det_acc_dev) {
     auto cs = static_cast<cudaStream_t>(stream);
     if (zero_out && batch > 0u && layout.latent_dim > 0u) {
         const cudaError_t e = cudaMemsetAsync(
@@ -3196,6 +3249,14 @@ bool mxfp4_experts_batch_grouped_mxfp8(const uint8_t* const* unique_slots_dev,
         if (e != cudaSuccess) {
             err = std::string("mxfp4_experts_batch_grouped_mxfp8 memset: ") + cudaGetErrorString(e);
             return false;
+        }
+        if (det_acc_dev != nullptr) {
+            const cudaError_t de = cudaMemsetAsync(
+                det_acc_dev, 0, static_cast<size_t>(batch) * layout.latent_dim * sizeof(uint64_t), cs);
+            if (de != cudaSuccess) {
+                err = std::string("mxfp4_experts_batch_grouped_mxfp8 det_acc memset: ") + cudaGetErrorString(de);
+                return false;
+            }
         }
     }
     if (batch == 0u || num_unique == 0u || total_pairs == 0u) return true;
@@ -3223,14 +3284,14 @@ bool mxfp4_experts_batch_grouped_mxfp8(const uint8_t* const* unique_slots_dev,
         return launch_grouped_w4a8_v2(unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique,
                                       pair_tok_dev, pair_w_dev, x_fp8_dev, x_ue8m0_dev,
                                       inter_fp8, inter_sc, out_dev, total_pairs, layout,
-                                      clamp_scale, cs, err, num_unique_dev);
+                                      clamp_scale, cs, err, num_unique_dev, det_acc_dev);
     }
 
     auto* inter_f32 = reinterpret_cast<float*>(inter_sc + inter_sc_b);
     return launch_grouped_w4a8_v1(unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique,
                                   pair_tok_dev, pair_w_dev, x_fp8_dev, x_ue8m0_dev,
                                   inter_fp8, inter_sc, inter_f32, out_dev, batch, total_pairs, layout,
-                                  clamp_scale, stream, cs, err, num_unique_dev);
+                                  clamp_scale, stream, cs, err, num_unique_dev, det_acc_dev);
 }
 
 bool mxfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
@@ -3251,7 +3312,8 @@ bool mxfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  MxFp4Path path,
                                  bool zero_out,
                                  const uint32_t* num_unique_dev,
-                                 bool x_mxfp8_ready) {
+                                 bool x_mxfp8_ready,
+                                 uint64_t* det_acc_dev) {
     auto cs = static_cast<cudaStream_t>(stream);
     if (zero_out && batch > 0u && layout.latent_dim > 0u) {
         const cudaError_t e = cudaMemsetAsync(
@@ -3259,6 +3321,14 @@ bool mxfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
         if (e != cudaSuccess) {
             err = std::string("mxfp4_experts_batch_grouped memset: ") + cudaGetErrorString(e);
             return false;
+        }
+        if (det_acc_dev != nullptr) {
+            const cudaError_t de = cudaMemsetAsync(
+                det_acc_dev, 0, static_cast<size_t>(batch) * layout.latent_dim * sizeof(uint64_t), cs);
+            if (de != cudaSuccess) {
+                err = std::string("mxfp4_experts_batch_grouped det_acc memset: ") + cudaGetErrorString(de);
+                return false;
+            }
         }
     }
     if (batch == 0u || num_unique == 0u || total_pairs == 0u) return true;
@@ -3301,14 +3371,14 @@ bool mxfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
             return launch_grouped_w4a8_v2(unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique,
                                           pair_tok_dev, pair_w_dev, x_fp8, x_sc,
                                           inter_fp8, inter_sc, out_dev, total_pairs, layout,
-                                          clamp_scale, cs, err, num_unique_dev);
+                                          clamp_scale, cs, err, num_unique_dev, det_acc_dev);
         }
 
         auto* inter_f32 = reinterpret_cast<float*>(inter_sc + inter_sc_b);
         return launch_grouped_w4a8_v1(unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique,
                                       pair_tok_dev, pair_w_dev, x_fp8, x_sc,
                                       inter_fp8, inter_sc, inter_f32, out_dev, batch, total_pairs, layout,
-                                      clamp_scale, stream, cs, err, num_unique_dev);
+                                      clamp_scale, stream, cs, err, num_unique_dev, det_acc_dev);
     }
 
     auto* inter_f32 = reinterpret_cast<float*>(base);
@@ -3327,7 +3397,7 @@ bool mxfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
         unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
         inter_f32, out_dev,
         layout.latent_dim, layout.expert_hidden_dim,
-        layout.w2_data_off, layout.w2_scale_off, num_unique_dev);
+        layout.w2_data_off, layout.w2_scale_off, num_unique_dev, det_acc_dev);
     return check_cuda("mxfp4_grouped_w2_accum_portable_kernel", err);
 }
 
