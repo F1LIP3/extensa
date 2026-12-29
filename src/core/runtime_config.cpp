@@ -293,7 +293,7 @@ RuntimeConfig RuntimeConfig::from_env() {
     cfg.ops.prefill_fp4_tc = env::parse_env_bool("EXTENSA_PREFILL_FP4_TC", true);
     cfg.ops.prefill_fp8_tc = env::parse_env_bool("EXTENSA_PREFILL_FP8_TC", true);
     cfg.ops.prefill_fp8_fast_accum = env::parse_env_bool("EXTENSA_PREFILL_FP8_FAST_ACCUM", true);
-    cfg.ops.q6_dp4a = env::parse_env_bool("EXTENSA_Q6_DP4A", true);
+    cfg.ops.q6_dp4a = env::parse_env_bool("EXTENSA_Q6_DP4A", false);
 
     return cfg;
 }

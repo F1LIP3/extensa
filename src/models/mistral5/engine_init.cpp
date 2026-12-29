@@ -4,6 +4,7 @@
 #include "extensa/ops/gemv.hpp"
 #include "extensa/core/runtime_config.hpp"
 #include "extensa/core/win_compat.hpp"
+#include "extensa/tokenizer/tiktoken_bpe.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -49,6 +50,7 @@ bool hybrid_keep_bf16_enabled(DenseQuantMode mode) {
 }  // namespace
 
 Mistral5Engine::~Mistral5Engine() {
+    flush_suffix_cache();
     save_warm_profile();
     if (cpu_pending_)
         cpu_.wait();
@@ -140,7 +142,7 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
         reserve(device_logits_, uint64_t(cfg_.vocab_size) * window_rows());
     }
     reserve(router_, b * e);
-    const uint64_t route_cap = std::max<uint64_t>(pairs, kDraftTopK);
+    const uint64_t route_cap = std::max<uint64_t>({pairs, kDraftTopK, uint64_t(window_rows()) * kSampleTopK});
     reserve(routes_, route_cap);
     reserve(route_w_, route_cap);
     reserve(latent_, all * l);
@@ -189,9 +191,14 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     ws_x_elements_ = b * std::max({dim, i, l, uint64_t(cfg_.hidden_dim), uint64_t(qdim), uint64_t(g_.z_dim())});
     reserve(ws_x_, ws_x_elements_);
     reserve(ws_x_sc_, b);
-    if (!bulk_n_ && plan_.dense_mode == DenseQuantMode::HybridQ6MxFp8 && dim % 1024 == 0)
-        scratch(screen_, gpu::gemv_q6_lmhead_screen_scratch_bytes(
-                             cfg_.vocab_size, dim, window_rows()));
+    if (!bulk_n_ && plan_.dense_mode == DenseQuantMode::HybridQ6MxFp8 && dim % 1024 == 0) {
+        const uint32_t topk_batch = std::min<uint32_t>(window_rows(), 8u);
+        const uint64_t screen_bytes =
+            gpu::gemv_q6_lmhead_screen_scratch_bytes(cfg_.vocab_size, dim, window_rows());
+        const uint64_t topk_bytes =
+            gpu::gemv_q6_lmhead_topk_scratch_bytes(dim, topk_batch, kSampleTopK);
+        scratch(screen_, std::max(screen_bytes, topk_bytes));
+    }
     if (!bulk_n_ && plan_.mtp_enabled && plan_.dense_mode == DenseQuantMode::HybridQ6MxFp8 && dim % 1024 == 0)
         scratch(draft_topk_, gpu::gemv_q6_lmhead_topk_scratch_bytes(dim, 1, kDraftTopK));
     if (!bulk_n_ && gpu::m5_q2_lmhead_enabled() && dim % 32 == 0) {
@@ -403,6 +410,14 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         std::string codec_err;
         (void)extensa::kit::attach_tekken_vocab_codec(lookup_drafter_, dir, codec_err);
     }
+    suffix_cache_.cache_env_setting();
+    {
+        const std::string env_path = extensa::kit::CrossRequestSuffixCache::env_cache_path();
+        if (!env_path.empty() && suffix_cache_path_.empty()) {
+            suffix_cache_path_ = env_path;
+            suffix_cache_save_interval_ = extensa::kit::CrossRequestSuffixCache::env_save_interval();
+        }
+    }
     p.expert_cache_slots = std::min<uint64_t>(
         {opts.cache_slots, p.total_expert_slots, (dev.vram_free_bytes - p.fixed_vram_bytes()) / p.expert_slot_bytes});
     p.expert_cache_vram_bytes = p.expert_cache_slots * p.expert_slot_bytes;
@@ -430,6 +445,8 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     miss_weights_.resize(m.top_k);
     cold_.resize(size_t(m.top_k) * window_rows());
     requests_.resize(m.top_k);
+    topk_ids_.resize(size_t(window_rows()) * kSampleTopK);
+    topk_vals_.resize(size_t(window_rows()) * kSampleTopK);
     if (gpu::q6_dp4a_enabled()) {
         const uint32_t q8_b = std::min<uint32_t>(window_rows(), 8u);
         const uint32_t max_q6_cols = std::max(
@@ -1100,6 +1117,11 @@ bool Mistral5Engine::reset(std::string& err) {
     if (!cuda_stream_sync(copy_stream_, err) || !cuda_stream_sync(moe_aux_stream_, err) ||
         !cuda_stream_sync(evict_stream_, err))
         return false;
+    if (!suffix_req_buf_.empty()) {
+        suffix_cache_.record_output(suffix_req_buf_);
+        suffix_req_buf_.clear();
+        note_suffix_cache_request_completed();
+    }
     history_.clear();
     lookup_drafter_.clear();
     adaptive_.reset();
@@ -1114,5 +1136,58 @@ bool Mistral5Engine::reset(std::string& err) {
          !cuda_memset_zero_async(gdp_rings_base_, cfg_.num_gdp_layers * gdp_ring_stride_ * 4ull, stream_, err)))
         return false;
     return true;
+}
+
+void Mistral5Engine::configure_suffix_cache_persistence(const std::string& path, uint64_t model_fingerprint) {
+    suffix_cache_path_ = path;
+    suffix_cache_save_interval_ = extensa::kit::CrossRequestSuffixCache::env_save_interval();
+    suffix_cache_.set_model_fingerprint(model_fingerprint);
+    if (path.empty())
+        return;
+    std::string err;
+    if (suffix_cache_.load_from_file(path, err)) {
+        std::fprintf(stderr, "[m5] suffix-cache: loaded %s (recorded=%llu proposals=%llu)\n",
+                     path.c_str(),
+                     static_cast<unsigned long long>(suffix_cache_.total_recorded()),
+                     static_cast<unsigned long long>(suffix_cache_.total_proposals()));
+    } else if (!err.empty() && err.find("does not exist") == std::string::npos) {
+        std::fprintf(stderr, "[m5] suffix-cache: %s\n", err.c_str());
+    }
+}
+
+void Mistral5Engine::flush_suffix_cache() {
+    if (!suffix_req_buf_.empty()) {
+        suffix_cache_.record_output(suffix_req_buf_);
+        suffix_req_buf_.clear();
+    }
+    if (suffix_cache_path_.empty() || !suffix_cache_.is_dirty())
+        return;
+    std::string err;
+    if (!suffix_cache_.save_to_file(suffix_cache_path_, err)) {
+        std::fprintf(stderr, "[m5] suffix-cache: save warning: %s\n", err.c_str());
+    }
+}
+
+int64_t Mistral5Engine::seed_suffix_cache_from_dir(const std::string& dir,
+                                                   const extensa::tokenizer::TiktokenTokenizer& tokenizer) {
+    std::string err;
+    const int64_t n = extensa::kit::seed_suffix_cache_from_directory(suffix_cache_, tokenizer, dir, err);
+    if (n < 0) {
+        std::fprintf(stderr, "[m5] suffix-cache: seed warning: %s\n", err.c_str());
+        return n;
+    }
+    if (n > 0) {
+        std::fprintf(stderr, "[m5] suffix-cache: seeded %lld files from %s\n",
+                     static_cast<long long>(n), dir.c_str());
+    }
+    return n;
+}
+
+void Mistral5Engine::note_suffix_cache_request_completed() {
+    if (suffix_cache_path_.empty())
+        return;
+    if (suffix_cache_.note_request_completed(suffix_cache_save_interval_)) {
+        flush_suffix_cache();
+    }
 }
 } // namespace extensa::models::mistral5

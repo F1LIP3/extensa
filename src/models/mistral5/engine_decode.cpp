@@ -1,5 +1,6 @@
 #include "extensa/models/mistral5/engine.hpp"
 #include "extensa/models/mistral5/ops_moe_m5.hpp"
+#include "extensa/core/spec_rej_log.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/tool_choice.hpp"
@@ -30,8 +31,8 @@ bool Mistral5Engine::linear(const Matrix& w, const float* x, float* y, uint32_t 
     }
     // A verify window must use the same FP32 activations and reductions as decode.
     if (verifying_) {
-        if (n <= 8u) {
-            // Small verify window (B in [2..8]): exact decode-parity batch kernels.
+        if (n <= 4u) {
+            // Small verify window (B in [2..4]): exact decode-parity batch kernels.
             if (w.bf)
                 return gpu::gemv_bf16_batch_exact(w.bf, x, y, n, w.rows, w.cols, s, err);
             if (w.q6.blocks) {
@@ -43,11 +44,15 @@ bool Mistral5Engine::linear(const Matrix& w, const float* x, float* y, uint32_t 
             if (w.mx.data && !(w.rows <= 512 && w.cols >= 2048))
                 return gpu::gemv_mxfp8_batch(w.mx, x, y, n, s, err);
         } else if (n <= kMaxWindow) {
-            // Single-pass B=9..32 Tensor-Core verify GEMM (4x less DRAM traffic at B=32).
+            // Single-pass B=5..32 Tensor-Core verify GEMM with paired 2xFP16/2xBF16 activations
+            // (matches FP32 decode parity and covers B=8 DFlash2 + B=32 lookup in 1x weight read).
             if (w.bf)
                 return gpu::gemv_bf16_verify_tc_b32(w.bf, x, y, n, w.rows, w.cols, s, err);
-            if (w.q6.blocks)
+            if (w.q6.blocks) {
+                if (n <= 8u && x_q8 && x_q8->q && !gpu::q6_is_bitplane(w.q6) && gpu::q6_dp4a_enabled())
+                    return gpu::gemv_q6_dp4a_prequant(w.q6, *x_q8, y, n, s, err);
                 return gpu::gemv_q6_verify_tc_b32(w.q6, x, y, n, s, err);
+            }
             if (w.mx.data && !(w.rows <= 512 && w.cols >= 2048))
                 return gpu::gemv_mxfp8_batch(w.mx, x, y, n, s, err);
         } else {
@@ -910,6 +915,103 @@ bool Mistral5Engine::can_screen(const SamplingParams& p) const {
            p.repetition_penalty == 1;
 }
 
+bool Mistral5Engine::can_gpu_topk_sample(const SamplingParams& p) const {
+    if (!screen_ || !head_.q6.blocks || head_.q6.bf16_ref != nullptr || (head_.cols & 1023u) != 0u)
+        return false;
+    if (p.temperature <= 0.0f || p.repetition_penalty != 1.0f)
+        return false;
+    if (p.top_k > 0)
+        return static_cast<uint32_t>(p.top_k) <= kSampleTopK;
+    return p.top_k == 0 && min_p_ > 0.0f;
+}
+
+bool Mistral5Engine::lmhead_topk_unscreened(const float* x, uint32_t batch, uint32_t top_k, int32_t* out_ids,
+                                            float* out_vals, std::string& err) {
+    for (uint32_t off = 0u; off < batch; off += 8u) {
+        const uint32_t n = std::min<uint32_t>(8u, batch - off);
+        if (!gpu::gemv_q6_lmhead_topk_batch(head_.q6, x + size_t(off) * head_.cols, n, top_k, screen_,
+                                            out_ids + size_t(off) * top_k, out_vals + size_t(off) * top_k,
+                                            stream_, err))
+            return false;
+    }
+    return true;
+}
+
+bool Mistral5Engine::sample_topk_candidates(const int32_t* ids,
+                                            const float* vals,
+                                            uint32_t k,
+                                            uint32_t vocab_size,
+                                            const SamplingParams& p,
+                                            float min_p,
+                                            uint64_t seed,
+                                            int32_t& out_token) {
+    if (!ids || !vals || k == 0u || k > kSampleTopK || p.temperature <= 0.0f)
+        return false;
+    for (uint32_t j = 0u; j < k; ++j) {
+        if (!std::isfinite(vals[j]) || uint32_t(ids[j]) >= vocab_size)
+            return false;
+    }
+    const float peak = vals[0];
+    // Exact mathematical tail certificate when top_k == 0 && min_p > 0:
+    // Because vals[0..k-1] are the exact top-k logits in descending order, every remaining
+    // token in the vocabulary has logit <= vals[k-1]. If exp((vals[k-1] - vals[0]) / T) < min_p,
+    // token k-1 (and every lower-logit token) is strictly pruned by min_p, so the surviving
+    // distribution is bit-identical to full-vocabulary sampling.
+    if (p.top_k == 0 && k < vocab_size) {
+        if (min_p <= 0.0f)
+            return false;
+        const float tail_prob = std::exp((vals[k - 1u] - peak) / p.temperature);
+        if (!(tail_prob < min_p))
+            return false;
+    }
+    uint32_t eff_k = (p.top_k > 0) ? std::min<uint32_t>(k, static_cast<uint32_t>(p.top_k)) : k;
+    std::array<float, kSampleTopK> probs{};
+    double sum = 0.0;
+    for (uint32_t j = 0u; j < eff_k; ++j) {
+        const float v = std::exp((vals[j] - peak) / p.temperature);
+        if (min_p > 0.0f && v < min_p && j > 0u) {
+            eff_k = j;
+            break;
+        }
+        probs[j] = v;
+        sum += v;
+    }
+    double mass = 0.0;
+    uint32_t keep = 0u;
+    do {
+        mass += probs[keep++];
+    } while (keep < eff_k && mass < p.top_p * sum);
+    std::mt19937_64 rng(seed);
+    double draw = std::generate_canonical<double, 53>(rng) * mass;
+    out_token = ids[0];
+    for (uint32_t j = 0u; j < keep; ++j) {
+        out_token = ids[j];
+        draw -= probs[j];
+        if (draw <= 0.0)
+            break;
+    }
+    return true;
+}
+
+void Mistral5Engine::record_suffix_tokens(int32_t anchor, std::span<const int32_t> emitted) {
+    if (!suffix_cache_.is_enabled())
+        return;
+    if (suffix_req_buf_.empty() && anchor >= 0)
+        suffix_req_buf_.push_back(anchor);
+    bool hit_eos = false;
+    for (int32_t t : emitted) {
+        if (t >= 0)
+            suffix_req_buf_.push_back(t);
+        if (t == extensa::kit::kTekkenStopTokenId)
+            hit_eos = true;
+    }
+    if (hit_eos && !suffix_req_buf_.empty()) {
+        suffix_cache_.record_output(suffix_req_buf_);
+        suffix_req_buf_.clear();
+        note_suffix_cache_request_completed();
+    }
+}
+
 bool Mistral5Engine::forward_token_and_sample(int32_t id, const SamplingParams& p, const std::vector<int32_t>& recent,
                                               int32_t& result, std::string& err,
                                               const server::JsonGrammarRunner* grammar, server::ToolChoiceRunner* tc) {
@@ -921,9 +1023,38 @@ bool Mistral5Engine::forward_token_and_sample(int32_t id, const SamplingParams& 
                             ? q2_lmhead_topk(x_, 1, 1, routes_, route_w_, err)
                             : gpu::gemv_q6_lmhead_screened_argmax_batch(head_.q6, x_, 1, screen_, routes_, stream_,
                                                                         err);
-        return ok && cuda_copy_d2h_async(&result, routes_, 4, stream_, err) && finish_sync(err);
+        if (!ok || !cuda_copy_d2h_async(&result, routes_, 4, stream_, err) || !finish_sync(err))
+            return false;
+        record_suffix_tokens(id, {&result, 1});
+        return true;
     }
-    return forward_token(id, true, err) && sample_next(p, recent, result, err, grammar, tc);
+    if (can_gpu_topk_sample(p) && !grammar && !tc) {
+        if (!forward_token(id, false, err) ||
+            !wide_res_read_rmsnorm(h_, readout_, final_norm_, nullptr, x_, cfg_.dim, 1, cfg_.norm_eps, stream_, err))
+            return false;
+        const uint32_t topk_k =
+            std::min<uint32_t>(p.top_k > 0 ? static_cast<uint32_t>(p.top_k) : kSampleTopK, cfg_.vocab_size);
+        if (!lmhead_topk_unscreened(x_, 1u, topk_k, routes_, route_w_, err) ||
+            !cuda_copy_d2h_async(topk_ids_.data(), routes_, sizeof(int32_t) * topk_k, stream_, err) ||
+            !cuda_copy_d2h_async(topk_vals_.data(), route_w_, sizeof(float) * topk_k, stream_, err) ||
+            !finish_sync(err))
+            return false;
+        if (!sample_topk_candidates(topk_ids_.data(), topk_vals_.data(), topk_k, cfg_.vocab_size, p, min_p_,
+                                    p.seed + history_.size(), result)) {
+            // Rare flat-entropy tail-certificate fallback: score full vocabulary for this row only.
+            if (!linear(head_, x_, device_logits_, 1u, err) ||
+                !cuda_copy_d2h_async(logits_.data(), device_logits_, 4ull * cfg_.vocab_size, stream_, err) ||
+                !finish_sync(err) ||
+                !sample_row(p, recent, p.seed + history_.size(), result, err))
+                return false;
+        }
+        record_suffix_tokens(id, {&result, 1});
+        return true;
+    }
+    if (!forward_token(id, true, err) || !sample_next(p, recent, result, err, grammar, tc))
+        return false;
+    record_suffix_tokens(id, {&result, 1});
+    return true;
 }
 
 bool Mistral5Engine::sample_next(const SamplingParams& p, const std::vector<int32_t>& recent, int32_t& result,
@@ -1118,10 +1249,22 @@ bool Mistral5Engine::catchup(std::span<const int32_t> tokens, std::string& err, 
 
 bool Mistral5Engine::verify(std::span<const int32_t> window, const SamplingParams& p,
                             const std::vector<int32_t>& recent, std::vector<int32_t>& out, std::string& err,
-                            bool drafted) {
+                            bool drafted, bool used_suffix) {
     const bool argmax = can_screen(p);
+    const bool gpu_topk = !argmax && can_gpu_topk_sample(p);
+    const uint32_t topk_k =
+        gpu_topk ? std::min<uint32_t>(p.top_k > 0 ? static_cast<uint32_t>(p.top_k) : kSampleTopK, cfg_.vocab_size)
+                 : 0u;
+    const bool need_full_logits = !(argmax || gpu_topk);
     verifying_ = true;
-    bool ok = run(window, !argmax, err) && (!argmax || greedy(trunk_, window.size(), err));
+    bool ok = run(window, need_full_logits, err);
+    if (ok && argmax)
+        ok = greedy(trunk_, window.size(), err);
+    else if (ok && gpu_topk)
+        ok = lmhead_topk_unscreened(trunk_, window.size(), topk_k, routes_, route_w_, err) &&
+             cuda_copy_d2h_async(topk_ids_.data(), routes_, sizeof(int32_t) * window.size() * topk_k, stream_, err) &&
+             cuda_copy_d2h_async(topk_vals_.data(), route_w_, sizeof(float) * window.size() * topk_k, stream_, err) &&
+             finish_sync(err);
     verifying_ = false;
     if (!ok)
         return false;
@@ -1132,11 +1275,22 @@ bool Mistral5Engine::verify(std::span<const int32_t> window, const SamplingParam
     // Reusing the ordinary per-position seed also preserves stochastic replay.
     for (size_t j = 0; j < window.size(); ++j) {
         int32_t token = argmax ? ids_[j] : 0;
-        if (!argmax &&
-            (!cuda_copy_d2h_async(logits_.data(), device_logits_ + j * cfg_.vocab_size, 4ull * cfg_.vocab_size,
-                                  stream_, err) ||
-             !finish_sync(err) || !sample_row(p, recent_, p.seed + history_.size() + j + 1, token, err)))
-            return false;
+        if (gpu_topk) {
+            const uint64_t row_seed = p.seed + history_.size() + j + 1;
+            if (!sample_topk_candidates(topk_ids_.data() + j * topk_k, topk_vals_.data() + j * topk_k, topk_k,
+                                        cfg_.vocab_size, p, min_p_, row_seed, token)) {
+                // Rare flat-entropy tail-certificate fallback: score full vocabulary for this row only.
+                if (!linear(head_, trunk_ + size_t(j) * cfg_.dim, device_logits_, 1u, err) ||
+                    !cuda_copy_d2h_async(logits_.data(), device_logits_, 4ull * cfg_.vocab_size, stream_, err) ||
+                    !finish_sync(err) || !sample_row(p, recent_, row_seed, token, err))
+                    return false;
+            }
+        } else if (!argmax) {
+            if (!cuda_copy_d2h_async(logits_.data(), device_logits_ + j * cfg_.vocab_size, 4ull * cfg_.vocab_size,
+                                     stream_, err) ||
+                !finish_sync(err) || !sample_row(p, recent_, p.seed + history_.size() + j + 1, token, err))
+                return false;
+        }
         out.push_back(token);
         if (j + 1 == window.size() || token != window[j + 1])
             break;
@@ -1153,12 +1307,28 @@ bool Mistral5Engine::verify(std::span<const int32_t> window, const SamplingParam
     }
     if (mtp_active() && !catchup(window.first(count), err, drafted, true))
         return false;
-    if (!argmax && count > 1 &&
+    if (need_full_logits && count > 1 &&
         !cuda_copy_d2d_async(device_logits_, device_logits_ + size_t(count - 1) * cfg_.vocab_size,
                              4ull * cfg_.vocab_size, stream_, err))
         return false;
+    // Opt-in rejection-trace logging (EXTENSA_SPEC_LOG_PATH) before advancing history_.
+    if (extensa::core::SpecRejLog::enabled()) {
+        const uint32_t draft_len = static_cast<uint32_t>(window.size() - 1);
+        if (draft_len >= 1u) {
+            const uint32_t matched = count - 1u;
+            bool ended_on_eos = false;
+            for (int32_t t : out) {
+                if (t == extensa::kit::kTekkenStopTokenId) {
+                    ended_on_eos = true;
+                    break;
+                }
+            }
+            extensa::core::SpecRejLog::record_round(static_cast<int64_t>(history_.size()), window[0], matched,
+                                                    draft_len, used_suffix ? 1u : 0u, ended_on_eos);
+        }
+    }
     history_.insert(history_.end(), window.begin(), window.begin() + count);
-    logits_valid_ = !argmax;
+    logits_valid_ = need_full_logits;
     stats_.tokens_processed += count;
     ++stats_.spec_rounds;
     stats_.spec_drafted += window.size() - 1;
@@ -1230,10 +1400,36 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
     if (draft && suffix_enabled_ && gpu_route_) {
         const auto slots = std::span(window).subspan(1, std::min(room, window_rows() - 1));
         if (const uint32_t copied = lookup_drafter_.draft(history_, anchor, slots)) {
-            if (!verify(std::span(window).first(copied + 1), p, recent, out, err))
+            if (!verify(std::span(window).first(copied + 1), p, recent, out, err, false, /*used_suffix=*/true))
                 return false;
             lookup_drafter_.report(copied, out.size() - 1);
+            record_suffix_tokens(anchor, out);
             return true;
+        }
+        // Cross-request persistent/repo-seeded suffix cache fallthrough (windows 8 & 4, lossless at T=0 and T>0).
+        if (suffix_cache_.is_enabled() && !slots.empty()) {
+            const size_t n_hist = history_.size();
+            const size_t tail_hist = std::min<size_t>(n_hist, 127u);
+            if (tail_hist + 1u >= extensa::kit::CrossRequestSuffixCache::kWindows.back()) {
+                std::array<int32_t, 128> suffix_ctx{};
+                for (size_t i = 0u; i < tail_hist; ++i)
+                    suffix_ctx[i] = history_[n_hist - tail_hist + i];
+                suffix_ctx[tail_hist] = anchor;
+                const auto prop = suffix_cache_.propose(
+                    suffix_ctx.data(), tail_hist + 1u, slots.data(), static_cast<uint32_t>(slots.size()),
+                    extensa::kit::kTekkenStopTokenId, extensa::kit::kTekkenStopTokenId);
+                const bool take_prop = mtp_active()
+                                           ? (prop.count >= 2u && (prop.match_len >= 8u || prop.expected_accepted >= 1.5f))
+                                           : (prop.count >= 1u);
+                if (take_prop) {
+                    if (!verify(std::span(window).first(prop.count + 1u), p, recent, out, err, false,
+                                /*used_suffix=*/true))
+                        return false;
+                    suffix_cache_.observe(out.data(), static_cast<uint32_t>(out.size()));
+                    record_suffix_tokens(anchor, out);
+                    return true;
+                }
+            }
         }
     }
     if (!draft || !mtp_active() || (automatic_ && adaptive_.consume_cooldown_step())) {
@@ -1276,8 +1472,9 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
             return false;
         clear_cached.armed = false;
     } else {
-        if (!verify(std::span(window).first(n + 1), p, recent, out, err, true))
+        if (!verify(std::span(window).first(n + 1), p, recent, out, err, true, /*used_suffix=*/false))
             return false;
+        record_suffix_tokens(anchor, out);
         if (automatic_) {
             const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
             adaptive_.report_round(n, static_cast<uint32_t>(out.size() - 1), elapsed);

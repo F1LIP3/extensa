@@ -6,17 +6,20 @@
 //
 // Design summary:
 //   - Q6_32 (gemv_q6_verify_tc_b32_kernel<N_TILES, WARPS_M>):
-//     * Tile BM = WARPS_M * 16 output rows (16/32/64) x BN = N_TILES * 8 batch tokens (8/16/24/32)
-//       x BK = 64 K-elements (2 exact 32-element Q6 groups per SMEM stage, double-buffered).
-//     * SMEM: s_x[2][BN][32] uint32_t = 2..8 KiB (<= 8 KiB at B=32!), XOR-swizzled for 0% bank conflicts.
+//     * Tile BM = WARPS_M * 16 output rows (16/32/64) x BN = N_TILES * 8 paired columns
+//       (= N_TILES * 4 tokens, each split into 2xFP16 (hi, lo * 1024) for ~21-bit IEEE precision,
+//       matching pure-FP32 SIMT decode parity!) x BK = 64 K-elements (2 exact 32-element Q6 groups
+//       per SMEM stage, double-buffered).
+//     * SMEM: s_x[2][BN][32] uint32_t = 2..16 KiB (<= 16 KiB at B=32!), XOR-swizzled for 0% bank conflicts.
 //     * Weight loads: 100% coalesced 32-byte GDDR7 sectors via l2::ld_stream_u2<Evict::first>
 //       (gs: 1 sector/1024w, hi_pair: 8 sectors/1024w, lo: 16 sectors/1024w = exact 800 B/blk read ONCE!).
 //     * Within each 64-weight sub-tile, 16-weight chunks are broadcast across the 4 c-lanes of row g
 //       so every mma.m16n8k16 operates purely within ONE 32-element Q6 group; exact FP32 group scale
 //       `gs` is applied outside MMA (`d[nt] = fmaf(t, gs, d[nt])`) with zero precision loss.
 //   - BF16 (gemv_bf16_verify_tc_b32_kernel<N_TILES, WARPS_M>):
-//     * Tile BM = WARPS_M * 16 output rows x BN = N_TILES * 8 batch tokens x BK = 64 BF16 elements.
-//     * SMEM: s_x[2][BN][8] uint4 = 2..8 KiB (<= 8 KiB at B=32!), XOR-swizzled for 0% bank conflicts
+//     * Tile BM = WARPS_M * 16 output rows x BN = N_TILES * 8 paired columns (= N_TILES * 4 tokens,
+//       each split into 2xBF16 (hi, lo * 256) for ~16-bit precision) x BK = 64 BF16 elements.
+//     * SMEM: s_x[2][BN][8] uint4 = 2..16 KiB (<= 16 KiB at B=32!), XOR-swizzled for 0% bank conflicts
 //       on both STS.128 and LDS.128.
 //     * Weight loads: coalesced 128-bit LDG.E.128 via l2::ld_stream<Evict::first> read ONCE across B<=32,
 //       fed directly to mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 (zero weight conversion).
@@ -97,8 +100,12 @@ __device__ __forceinline__ void q6_unpack_chunk16_a(uint2 lo0, uint32_t hi0,
     a3 = q6_h2_unpack_raw(lo1.y >> sh_lo, hi1_hi);
 }
 
-// Cooperatively load X[0..BN-1][k_base .. k_base+63] (FP32 -> clamped FP16) into XOR-swizzled SMEM.
-// Layout: s_x_stage[b][k_u32 ^ ((b & 7) << 2)] stores half2(x[b, 2*k_u32], x[b, 2*k_u32 + 1]).
+// Cooperatively load X[0..kTok-1][k_base .. k_base+63] as paired 2xFP16 (hi, lo * 1024) into
+// XOR-swizzled SMEM:
+//   row 2*t + 0: hi = f16(x)
+//   row 2*t + 1: lo = f16((x - f32(hi)) * 1024)
+// Preserves ~21-bit IEEE precision (matching FP32 SIMT decode parity) while fitting hi & lo into
+// adjacent columns (2*c, 2*c+1) of the SAME mma.m16n8k16 instruction (0 extra global reads).
 // Swizzle guarantees 0% bank conflicts on both uint2 cooperative stores and MMA uint32 loads.
 template <int N_TILES, int THREADS>
 __device__ __forceinline__ void load_x_q6_stage(const float* __restrict__ x,
@@ -107,27 +114,39 @@ __device__ __forceinline__ void load_x_q6_stage(const float* __restrict__ x,
                                                 uint32_t k_base,
                                                 uint32_t (&s_x_stage)[N_TILES * 8][32],
                                                 uint32_t tid) {
-    constexpr uint32_t kBN = static_cast<uint32_t>(N_TILES * 8);
-    constexpr uint32_t kTotalV4 = kBN * 16u;  // 16 float4s = 64 floats per token row
+    constexpr uint32_t kTok = static_cast<uint32_t>(N_TILES * 4);
+    constexpr uint32_t kTotalV4 = kTok * 16u;  // 16 float4s = 64 floats per token row
 #pragma unroll 1
     for (uint32_t idx = tid; idx < kTotalV4; idx += static_cast<uint32_t>(THREADS)) {
-        const uint32_t b = idx >> 4;
+        const uint32_t t = idx >> 4;
         const uint32_t k4 = idx & 15u;
-        const uint32_t col_swiz = (k4 << 1) ^ ((b & 7u) << 2);
-        uint2 packed = make_uint2(0u, 0u);
-        if (b < batch) {
+        const uint32_t b_hi = t << 1;
+        const uint32_t b_lo = b_hi | 1u;
+        const uint32_t col_swiz_hi = (k4 << 1) ^ ((b_hi & 7u) << 2);
+        const uint32_t col_swiz_lo = (k4 << 1) ^ ((b_lo & 7u) << 2);
+        uint2 packed_hi = make_uint2(0u, 0u);
+        uint2 packed_lo = make_uint2(0u, 0u);
+        if (t < batch) {
             const float4 fv = *reinterpret_cast<const float4*>(
-                x + static_cast<size_t>(b) * cols + k_base + (k4 << 2));
-            const float x0 = fminf(fmaxf(fv.x, -65504.0f), 65504.0f);
-            const float x1 = fminf(fmaxf(fv.y, -65504.0f), 65504.0f);
-            const float x2 = fminf(fmaxf(fv.z, -65504.0f), 65504.0f);
-            const float x3 = fminf(fmaxf(fv.w, -65504.0f), 65504.0f);
+                x + static_cast<size_t>(t) * cols + k_base + (k4 << 2));
+            auto cl = [](float f) -> float { return fminf(fmaxf(f, -65504.0f), 65504.0f); };
+            const float x0 = cl(fv.x);
+            const float x1 = cl(fv.y);
+            const float x2 = cl(fv.z);
+            const float x3 = cl(fv.w);
             const __half2 h0 = __floats2half2_rn(x0, x1);
             const __half2 h1 = __floats2half2_rn(x2, x3);
-            packed = make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
-                                *reinterpret_cast<const uint32_t*>(&h1));
+            const float2 hf0 = __half22float2(h0);
+            const float2 hf1 = __half22float2(h1);
+            const __half2 l0 = __floats2half2_rn(cl((x0 - hf0.x) * 1024.0f), cl((x1 - hf0.y) * 1024.0f));
+            const __half2 l1 = __floats2half2_rn(cl((x2 - hf1.x) * 1024.0f), cl((x3 - hf1.y) * 1024.0f));
+            packed_hi = make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
+                                   *reinterpret_cast<const uint32_t*>(&h1));
+            packed_lo = make_uint2(*reinterpret_cast<const uint32_t*>(&l0),
+                                   *reinterpret_cast<const uint32_t*>(&l1));
         }
-        *reinterpret_cast<uint2*>(&s_x_stage[b][col_swiz]) = packed;
+        *reinterpret_cast<uint2*>(&s_x_stage[b_hi][col_swiz_hi]) = packed_hi;
+        *reinterpret_cast<uint2*>(&s_x_stage[b_lo][col_swiz_lo]) = packed_lo;
     }
 }
 
@@ -203,29 +222,46 @@ __device__ __forceinline__ void load_x_bf16_stage(const float* __restrict__ x,
                                                   uint32_t k_base,
                                                   uint4 (&s_x_stage)[N_TILES * 8][8],
                                                   uint32_t tid) {
-    constexpr uint32_t kBN = static_cast<uint32_t>(N_TILES * 8);
-    constexpr uint32_t kTotalU4 = kBN * 8u;  // 8 uint4s = 64 BF16s per token row
+    constexpr uint32_t kTok = static_cast<uint32_t>(N_TILES * 4);
+    constexpr uint32_t kTotalU4 = kTok * 8u;  // 8 uint4s = 64 floats per token row
 #pragma unroll 1
     for (uint32_t idx = tid; idx < kTotalU4; idx += static_cast<uint32_t>(THREADS)) {
-        const uint32_t b = idx >> 3;
+        const uint32_t t = idx >> 3;
         const uint32_t ku = idx & 7u;
-        const uint32_t col_u4 = ku ^ bf16_smem_swiz_u4(b);
+        const uint32_t b_hi = t << 1;
+        const uint32_t b_lo = b_hi | 1u;
+        const uint32_t col_u4_hi = ku ^ bf16_smem_swiz_u4(b_hi);
+        const uint32_t col_u4_lo = ku ^ bf16_smem_swiz_u4(b_lo);
         const uint32_t col_elem = k_base + (ku << 3);
-        uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        if (b < batch && col_elem < cols) {
-            const float* xp = x + static_cast<size_t>(b) * cols + col_elem;
+        uint4 v_hi = make_uint4(0u, 0u, 0u, 0u);
+        uint4 v_lo = make_uint4(0u, 0u, 0u, 0u);
+        if (t < batch && col_elem < cols) {
+            const float* xp = x + static_cast<size_t>(t) * cols + col_elem;
             const float4 f0 = *reinterpret_cast<const float4*>(xp);
             const float4 f1 = *reinterpret_cast<const float4*>(xp + 4u);
             const __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x, f0.y);
             const __nv_bfloat162 b1 = __floats2bfloat162_rn(f0.z, f0.w);
             const __nv_bfloat162 b2 = __floats2bfloat162_rn(f1.x, f1.y);
             const __nv_bfloat162 b3 = __floats2bfloat162_rn(f1.z, f1.w);
-            v = make_uint4(*reinterpret_cast<const uint32_t*>(&b0),
-                           *reinterpret_cast<const uint32_t*>(&b1),
-                           *reinterpret_cast<const uint32_t*>(&b2),
-                           *reinterpret_cast<const uint32_t*>(&b3));
+            const float2 bf0 = __bfloat1622float2(b0);
+            const float2 bf1 = __bfloat1622float2(b1);
+            const float2 bf2 = __bfloat1622float2(b2);
+            const float2 bf3 = __bfloat1622float2(b3);
+            const __nv_bfloat162 l0 = __floats2bfloat162_rn((f0.x - bf0.x) * 256.0f, (f0.y - bf0.y) * 256.0f);
+            const __nv_bfloat162 l1 = __floats2bfloat162_rn((f0.z - bf1.x) * 256.0f, (f0.w - bf1.y) * 256.0f);
+            const __nv_bfloat162 l2 = __floats2bfloat162_rn((f1.x - bf2.x) * 256.0f, (f1.y - bf2.y) * 256.0f);
+            const __nv_bfloat162 l3 = __floats2bfloat162_rn((f1.z - bf3.x) * 256.0f, (f1.w - bf3.y) * 256.0f);
+            v_hi = make_uint4(*reinterpret_cast<const uint32_t*>(&b0),
+                              *reinterpret_cast<const uint32_t*>(&b1),
+                              *reinterpret_cast<const uint32_t*>(&b2),
+                              *reinterpret_cast<const uint32_t*>(&b3));
+            v_lo = make_uint4(*reinterpret_cast<const uint32_t*>(&l0),
+                              *reinterpret_cast<const uint32_t*>(&l1),
+                              *reinterpret_cast<const uint32_t*>(&l2),
+                              *reinterpret_cast<const uint32_t*>(&l3));
         }
-        s_x_stage[b][col_u4] = v;
+        s_x_stage[b_hi][col_u4_hi] = v_hi;
+        s_x_stage[b_lo][col_u4_lo] = v_lo;
     }
 }
 
@@ -236,7 +272,8 @@ __device__ __forceinline__ void load_x_bf16_stage(const float* __restrict__ x,
 // =============================================================================
 
 template <int N_TILES, int WARPS_M>
-__global__ void __launch_bounds__(WARPS_M * 32, (WARPS_M == 4) ? 4 : ((WARPS_M == 2) ? 6 : 8))
+__global__ void __launch_bounds__(WARPS_M * 32,
+                                  (WARPS_M == 4) ? ((N_TILES >= 8) ? 3 : 4) : ((WARPS_M == 2) ? 6 : 8))
 gemv_q6_verify_tc_b32_kernel(const uint8_t* __restrict__ blocks,
                              const float* __restrict__ r_scales,
                              const float* __restrict__ x,
@@ -337,7 +374,8 @@ gemv_q6_verify_tc_b32_kernel(const uint8_t* __restrict__ blocks,
         }
     }
 
-    // Epilogue: apply per-row FP32 scale and store y[b * rows + r].
+    // Epilogue: recombine paired (hi, lo * 1024) accumulators, apply per-row FP32 scale, and store y[tok * rows + r].
+    constexpr float kInv1024 = 1.0f / 1024.0f;
     const uint32_t r0 = row_base + g;
     const uint32_t r1 = row_base + g + 8u;
     const bool r0_ok = (r0 < rows);
@@ -346,15 +384,10 @@ gemv_q6_verify_tc_b32_kernel(const uint8_t* __restrict__ blocks,
     const float rsc1 = r1_ok ? r_scales[r1] : 0.0f;
 #pragma unroll
     for (int nt = 0; nt < N_TILES; ++nt) {
-        const uint32_t col0 = static_cast<uint32_t>(nt) * 8u + 2u * c;
-        const uint32_t col1 = col0 + 1u;
-        if (r0_ok) {
-            if (col0 < batch) y[static_cast<size_t>(col0) * rows + r0] = d[nt][0] * rsc0;
-            if (col1 < batch) y[static_cast<size_t>(col1) * rows + r0] = d[nt][1] * rsc0;
-        }
-        if (r1_ok) {
-            if (col0 < batch) y[static_cast<size_t>(col0) * rows + r1] = d[nt][2] * rsc1;
-            if (col1 < batch) y[static_cast<size_t>(col1) * rows + r1] = d[nt][3] * rsc1;
+        const uint32_t tok = static_cast<uint32_t>(nt) * 4u + c;
+        if (tok < batch) {
+            if (r0_ok) y[static_cast<size_t>(tok) * rows + r0] = fmaf(d[nt][1], kInv1024, d[nt][0]) * rsc0;
+            if (r1_ok) y[static_cast<size_t>(tok) * rows + r1] = fmaf(d[nt][3], kInv1024, d[nt][2]) * rsc1;
         }
     }
 #else
@@ -466,17 +499,13 @@ gemv_bf16_verify_tc_b32_kernel(const uint16_t* __restrict__ w_bf16,
         }
     }
 
+    constexpr float kInv256 = 1.0f / 256.0f;
 #pragma unroll
     for (int nt = 0; nt < N_TILES; ++nt) {
-        const uint32_t col0 = static_cast<uint32_t>(nt) * 8u + 2u * c;
-        const uint32_t col1 = col0 + 1u;
-        if (r0_ok) {
-            if (col0 < batch) y[static_cast<size_t>(col0) * rows + r0] = d[nt][0];
-            if (col1 < batch) y[static_cast<size_t>(col1) * rows + r0] = d[nt][1];
-        }
-        if (r1_ok) {
-            if (col0 < batch) y[static_cast<size_t>(col0) * rows + r1] = d[nt][2];
-            if (col1 < batch) y[static_cast<size_t>(col1) * rows + r1] = d[nt][3];
+        const uint32_t tok = static_cast<uint32_t>(nt) * 4u + c;
+        if (tok < batch) {
+            if (r0_ok) y[static_cast<size_t>(tok) * rows + r0] = fmaf(d[nt][1], kInv256, d[nt][0]);
+            if (r1_ok) y[static_cast<size_t>(tok) * rows + r1] = fmaf(d[nt][3], kInv256, d[nt][2]);
         }
     }
 #else
@@ -589,13 +618,19 @@ bool gemv_bf16_verify_tc_b32(const uint16_t* w_bf16_dev,
         if (chunk == 1u) {
             if (!gemv_bf16(w_bf16_dev, xb, yb, rows, cols, stream, err)) return false;
         } else {
-            const uint32_t n_tiles = (chunk + 7u) >> 3;  // 1..4
+            // Each N_TILE holds 4 tokens as paired (hi, lo) columns:
+            //   chunk <= 4 -> 1 tile, <= 8 -> 2 tiles, <= 16 -> 4 tiles, <= 24 -> 6 tiles, <= 32 -> 8 tiles.
             bool ok = false;
-            switch (n_tiles) {
-                case 1u: ok = launch_bf16_verify_b32<1>(w_bf16_dev, xb, yb, chunk, rows, cols, cs, err); break;
-                case 2u: ok = launch_bf16_verify_b32<2>(w_bf16_dev, xb, yb, chunk, rows, cols, cs, err); break;
-                case 3u: ok = launch_bf16_verify_b32<3>(w_bf16_dev, xb, yb, chunk, rows, cols, cs, err); break;
-                default: ok = launch_bf16_verify_b32<4>(w_bf16_dev, xb, yb, chunk, rows, cols, cs, err); break;
+            if (chunk <= 4u) {
+                ok = launch_bf16_verify_b32<1>(w_bf16_dev, xb, yb, chunk, rows, cols, cs, err);
+            } else if (chunk <= 8u) {
+                ok = launch_bf16_verify_b32<2>(w_bf16_dev, xb, yb, chunk, rows, cols, cs, err);
+            } else if (chunk <= 16u) {
+                ok = launch_bf16_verify_b32<4>(w_bf16_dev, xb, yb, chunk, rows, cols, cs, err);
+            } else if (chunk <= 24u) {
+                ok = launch_bf16_verify_b32<6>(w_bf16_dev, xb, yb, chunk, rows, cols, cs, err);
+            } else {
+                ok = launch_bf16_verify_b32<8>(w_bf16_dev, xb, yb, chunk, rows, cols, cs, err);
             }
             if (!ok) return false;
         }
@@ -642,13 +677,19 @@ bool gemv_q6_verify_tc_b32(const Q6Matrix& w,
         if (chunk == 1u) {
             if (!gemv_q6(w, xb, yb, stream, err)) return false;
         } else {
-            const uint32_t n_tiles = (chunk + 7u) >> 3;  // 1..4
+            // Each N_TILE holds 4 tokens as paired 2xFP16 (hi, lo*1024) columns:
+            //   chunk <= 4 -> 1 tile, <= 8 -> 2 tiles, <= 16 -> 4 tiles, <= 24 -> 6 tiles, <= 32 -> 8 tiles.
             bool ok = false;
-            switch (n_tiles) {
-                case 1u: ok = launch_q6_verify_b32<1>(w, xb, yb, chunk, cs, err); break;
-                case 2u: ok = launch_q6_verify_b32<2>(w, xb, yb, chunk, cs, err); break;
-                case 3u: ok = launch_q6_verify_b32<3>(w, xb, yb, chunk, cs, err); break;
-                default: ok = launch_q6_verify_b32<4>(w, xb, yb, chunk, cs, err); break;
+            if (chunk <= 4u) {
+                ok = launch_q6_verify_b32<1>(w, xb, yb, chunk, cs, err);
+            } else if (chunk <= 8u) {
+                ok = launch_q6_verify_b32<2>(w, xb, yb, chunk, cs, err);
+            } else if (chunk <= 16u) {
+                ok = launch_q6_verify_b32<4>(w, xb, yb, chunk, cs, err);
+            } else if (chunk <= 24u) {
+                ok = launch_q6_verify_b32<6>(w, xb, yb, chunk, cs, err);
+            } else {
+                ok = launch_q6_verify_b32<8>(w, xb, yb, chunk, cs, err);
             }
             if (!ok) return false;
         }

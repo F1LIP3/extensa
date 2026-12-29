@@ -1224,8 +1224,38 @@ int inspect_mistral5(const std::string& dir, const m5::EngineOptions& opt, std::
     return 0;
 }
 
+void configure_m5_suffix_cache(m5::Mistral5Engine& engine,
+                               const std::string& dir,
+                               const m5::EngineOptions& opt,
+                               const extensa::tokenizer::TiktokenTokenizer* tok,
+                               const std::string& suffix_cache_path,
+                               const std::string& suffix_seed_dir) {
+    using extensa::kit::CrossRequestSuffixCache;
+    const std::string sc_path = !suffix_cache_path.empty()
+                                    ? suffix_cache_path
+                                    : CrossRequestSuffixCache::env_cache_path();
+    const std::string sc_seed = !suffix_seed_dir.empty()
+                                    ? suffix_seed_dir
+                                    : CrossRequestSuffixCache::env_seed_dir();
+    if (sc_path.empty() && sc_seed.empty())
+        return;
+    const bool dense_native = opt.dense_mode == m5::DenseQuantMode::CheckpointNative;
+    const uint64_t sc_model_fp =
+        extensa::compute_model_fingerprint("mistral5", dir, opt.lora_dir, opt.lora_scale, "", dense_native);
+    if (!sc_path.empty()) {
+        engine.configure_suffix_cache_persistence(sc_path, sc_model_fp);
+    } else {
+        engine.suffix_cache().set_model_fingerprint(sc_model_fp);
+    }
+    if (!sc_seed.empty() && tok != nullptr) {
+        engine.seed_suffix_cache_from_dir(sc_seed, *tok);
+    }
+}
+
 int serve_mistral5(const std::string& dir, const m5::EngineOptions& opt, extensa::server::ServerConfig& sc,
-                   const std::string& api_key_file, bool lazy, std::string& err) {
+                   const std::string& api_key_file, bool lazy,
+                   const std::string& suffix_cache_path, const std::string& suffix_seed_dir,
+                   std::string& err) {
     using namespace extensa;
     tokenizer::TiktokenTokenizer tok;
     if (!tok.load(dir, err)) return 1;
@@ -1240,6 +1270,7 @@ int serve_mistral5(const std::string& dir, const m5::EngineOptions& opt, extensa
                 error = "tokenizer vocabulary mismatch";
                 return nullptr;
             }
+            configure_m5_suffix_cache(*next, dir, opt, &tok, suffix_cache_path, suffix_seed_dir);
             engine = std::move(next);
             facade = server::bind_serve_engine(engine.get());
             facade.spec_label = "mtp";
@@ -1249,17 +1280,22 @@ int serve_mistral5(const std::string& dir, const m5::EngineOptions& opt, extensa
     hooks.is_awake = [&]() { return engine != nullptr; };
     hooks.peek_engine = [&]() { return engine ? &facade : nullptr; };
     hooks.sleep_now = [&]() {
+        if (engine) engine->flush_suffix_cache();
         facade = {};
         engine.reset();
         return cuda_device_reset();
     };
-    return kit::run_serve_harness(hooks, tok, sc, api_key_file, lazy, err);
+    const int rc = kit::run_serve_harness(hooks, tok, sc, api_key_file, lazy, err);
+    if (engine) engine->flush_suffix_cache();
+    return rc;
 }
 
 int run_mistral5(const std::string& cmd, const std::string& dir, const m5::EngineOptions& opt,
                  const std::string& prompt, std::vector<int32_t> ids, bool raw, const std::string& effort,
                  const std::string& path, uint64_t from, uint32_t stride, uint32_t limit,
-                 const extensa::SamplingParams& sampling, bool profile, std::string& err) {
+                 const extensa::SamplingParams& sampling, bool profile,
+                 const std::string& suffix_cache_path, const std::string& suffix_seed_dir,
+                 std::string& err) {
     using namespace extensa;
     if (cmd == "inspect") return inspect_mistral5(dir, opt, err);
     tokenizer::TiktokenTokenizer tok;
@@ -1296,6 +1332,9 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
                      engine.active_expert_slots(), (unsigned long long)engine.plan().total_expert_slots,
                      int(engine.has_drafter()), int(engine.plan().host_tier == m5::HostExpertTier::TwoTierRamPinned));
     if (need_tok && tok.vocab_size() != engine.config().vocab_size) { err = "tokenizer vocabulary mismatch"; return 1; }
+    if (cmd == "generate") {
+        configure_m5_suffix_cache(engine, dir, opt, &tok, suffix_cache_path, suffix_seed_dir);
+    }
     if (cmd == "load-test") {
         DeviceInfo dev;
         if (!query_device_info(0, dev, err)) return 1;
@@ -1328,6 +1367,7 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
                                 generated, tg, err)) {
         return 1;
     }
+    engine.flush_suffix_cache();
     if (profile) {
         const auto& stats = engine.stats();
         std::fprintf(stderr, "\n[m5] decode hits=%llu misses=%llu accepted=%llu/%llu graphs=%llu\n",
@@ -1473,11 +1513,13 @@ int main(int argc, char** argv) {
             sc.idle_sleep_sec = opts.idle_sleep_sec;
             sc.sse_keepalive_ms = opts.sse_keepalive_ms;
             sc.cors_origin = opts.cors_origin;
-            rc = serve_mistral5(opts.model_dir, opt, sc, opts.api_key_file, opts.lazy_start, err);
+            rc = serve_mistral5(opts.model_dir, opt, sc, opts.api_key_file, opts.lazy_start,
+                                opts.suffix_cache_path, opts.suffix_seed_dir, err);
         } else {
             rc = run_mistral5(opts.cmd, opts.model_dir, opt, opts.prompt, std::move(pretokenized_ids), opts.raw_prompt, opts.effort,
                               opts.out_path, opts.rows_from, opts.prefill_stride, opts.max_tokens,
-                              {opts.temperature, opts.top_p, opts.top_k, opts.rep_penalty, opts.seed}, opts.profile, err);
+                              {opts.temperature, opts.top_p, opts.top_k, opts.rep_penalty, opts.seed}, opts.profile,
+                              opts.suffix_cache_path, opts.suffix_seed_dir, err);
         }
         if (rc) std::fprintf(stderr, "Mistral 5 error: %s\n", err.c_str());
         return rc;

@@ -57,6 +57,23 @@ class Mistral5Engine {
     bool deterministic_prefill() const { return deterministic_prefill_; }
     extensa::kit::LookupDrafterAdapter& lookup_drafter() { return lookup_drafter_; }
     const extensa::kit::LookupDrafterAdapter& lookup_drafter() const { return lookup_drafter_; }
+    extensa::kit::CrossRequestSuffixCache& suffix_cache() { return suffix_cache_; }
+    const extensa::kit::CrossRequestSuffixCache& suffix_cache() const { return suffix_cache_; }
+    void configure_suffix_cache_persistence(const std::string& path, uint64_t model_fingerprint);
+    void flush_suffix_cache();
+    int64_t seed_suffix_cache_from_dir(const std::string& dir,
+                                       const extensa::tokenizer::TiktokenTokenizer& tokenizer);
+    void note_suffix_cache_request_completed();
+    // Exact T>0 top-K sampler over descending (id, logit) candidates with exact min_p tail certificate
+    // when top_k == 0 && min_p > 0. Returns false when caller must fall back to full-vocab logits.
+    static bool sample_topk_candidates(const int32_t* ids,
+                                       const float* vals,
+                                       uint32_t k,
+                                       uint32_t vocab_size,
+                                       const SamplingParams& p,
+                                       float min_p,
+                                       uint64_t seed,
+                                       int32_t& out_token);
     uint64_t graph_replays() const { return graphs_.total_replays(); }
     const server::ServeEngineStats& stats() const { return stats_; }
     RadixCacheStats radix_cache_stats() const { return {}; }
@@ -126,9 +143,12 @@ class Mistral5Engine {
     bool q2_lmhead_active() const { return head_.q2.codes != nullptr && q2_ws_ != nullptr; }
     bool q2_lmhead_topk(const float*, uint32_t, uint32_t, int32_t*, float*, std::string&);
     bool can_screen(const SamplingParams&) const;
+    bool can_gpu_topk_sample(const SamplingParams&) const;
+    bool lmhead_topk_unscreened(const float*, uint32_t, uint32_t, int32_t*, float*, std::string&);
+    void record_suffix_tokens(int32_t anchor, std::span<const int32_t> emitted);
     bool draft_token(int32_t&, float&, std::string&);
     bool verify(std::span<const int32_t>, const SamplingParams&, const std::vector<int32_t>&, std::vector<int32_t>&,
-                std::string&, bool drafted = false);
+                std::string&, bool drafted = false, bool used_suffix = false);
     bool sample_row(const SamplingParams&, std::span<const int32_t>, uint64_t, int32_t&, std::string&,
                     const server::JsonGrammarRunner* = nullptr, server::ToolChoiceRunner* = nullptr);
     bool shared_ffn(const Block&, uint32_t, std::string&);
@@ -224,7 +244,7 @@ class Mistral5Engine {
     std::vector<uint8_t> fully_resident_, pinned_slot_; // per-layer and per-expert permanent VRAM pins
     extensa::kit::GpuRouteMailbox mailbox_;
     // CUDA graphs over consecutive blocks (including dynamic-pos dense DSA), managed by kit::CudaGraphManager.
-    static constexpr uint32_t kVerifyGraphMaxBatch = 6;
+    static constexpr uint32_t kVerifyGraphMaxBatch = 8;
     static constexpr uint32_t kMaxGraphSegments = 64;
     static constexpr size_t kMaxGraphBuckets = 32;
     struct GraphKey {
@@ -280,9 +300,15 @@ class Mistral5Engine {
     Block mtp_;
     Mistral5MtpDrafter drafter_;
     MtpAdaptiveDepth adaptive_;
-    static constexpr uint32_t kDraftTopK = 16, kMaxWindow = 32, kGateRounds = 16;
+    static constexpr uint32_t kDraftTopK = 16, kSampleTopK = 64, kMaxWindow = 32, kGateRounds = 16;
     static constexpr uint32_t kQ2LmheadMaxBatch = 8, kQ2LmheadMaxCand = 512;
     extensa::kit::LookupDrafterAdapter lookup_drafter_;
+    extensa::kit::CrossRequestSuffixCache suffix_cache_{};
+    std::string suffix_cache_path_;
+    uint32_t suffix_cache_save_interval_{64u};
+    std::vector<int32_t> suffix_req_buf_;
+    std::vector<int32_t> topk_ids_;
+    std::vector<float> topk_vals_;
     void* draft_topk_{};
     bool verifying_{}, gated_{}, automatic_{}, expand_up_{}, suffix_enabled_{}, mtp_anchor_cached_{};
     uint32_t verify_layer_{}, timed_rounds_{}, draft_vocab_rows_{};

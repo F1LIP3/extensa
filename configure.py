@@ -148,6 +148,7 @@ TEST_CXX = [
 
 TEST_CXX_BY_MODEL = {
     "mistral5": [
+        "tests/cpu/test_m5_suffix_cache.cpp",
         "tests/cpu/test_mistral5_config_weights.cpp",
         "tests/cpu/test_mistral5_cpu_mxfp4.cpp",
         "tests/cpu/test_mistral5_lookup_drafter.cpp",

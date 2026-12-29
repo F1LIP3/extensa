@@ -56,7 +56,7 @@ struct OpsFlags {
     bool prefill_fp4_tc{true};
     bool prefill_fp8_tc{true};
     bool prefill_fp8_fast_accum{true};
-    bool q6_dp4a{true};
+    bool q6_dp4a{false};
 };
 
 // Startup-parsed immutable runtime configuration.
