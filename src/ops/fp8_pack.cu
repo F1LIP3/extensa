@@ -420,8 +420,8 @@ __global__ void bf16_to_q6_32_kernel(const __nv_bfloat16* __restrict__ src,
     __syncthreads();
 
     const float rmax = warp_max[0];
-    const float rscale = (rmax > 0.0f) ? fmaxf(rmax / (31.0f * 256.0f), 1e-30f) : 1.0f;
-    const float inv_rscale = (rmax > 0.0f) ? (1.0f / rscale) : 0.0f;
+    const float rscale = (rmax > 0.0f) ? fmaxf(__fdiv_rn(rmax, 31.0f * 256.0f), 1e-30f) : 1.0f;
+    const float inv_rscale = (rmax > 0.0f) ? __fdiv_rn(1.0f, rscale) : 0.0f;
     if (tid == 0) dst_rscales[row] = rscale;
 
     __shared__ uint32_t s_hi[64];
@@ -441,12 +441,12 @@ __global__ void bf16_to_q6_32_kernel(const __nv_bfloat16* __restrict__ src,
                     const float gs_raw = fminf(__fdiv_rn(gamax, 31.0f), kFp8E4M3Max);
                     gs_fp8 = float_to_e4m3_ceil(gs_raw);
                 } else {
-                    const float gs_raw = fminf(gamax / 31.0f, 448.0f);
+                    const float gs_raw = fminf(__fdiv_rn(gamax, 31.0f), 448.0f);
                     gs_fp8 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(gs_raw, __NV_SATFINITE, __NV_E4M3));
                 }
                 const float gs_exact = __half2float(fp8_e4m3_to_halfraw(gs_fp8));
                 if (gs_exact > 0.0f) {
-                    const int qi = max(-31, min(31, __float2int_rn(val / gs_exact)));
+                    const int qi = max(-31, min(31, __float2int_rn(__fdiv_rn(val, gs_exact))));
                     u = static_cast<uint32_t>(qi + 32);
                 }
             }
@@ -530,8 +530,8 @@ __global__ void bf16_to_q6_256_kernel(const __nv_bfloat16* __restrict__ src,
     __syncthreads();
 
     const float rmax = warp_max[0];
-    const float rscale = (rmax > 0.0f) ? fmaxf(rmax / (31.0f * 256.0f), 1e-30f) : 1.0f;
-    const float inv_rscale = (rmax > 0.0f) ? (1.0f / rscale) : 0.0f;
+    const float rscale = (rmax > 0.0f) ? fmaxf(__fdiv_rn(rmax, 31.0f * 256.0f), 1e-30f) : 1.0f;
+    const float inv_rscale = (rmax > 0.0f) ? __fdiv_rn(1.0f, rscale) : 0.0f;
     if (tid == 0u) dst_rscales[row] = rscale;
 
     __shared__ uint8_t s_q[256];
@@ -544,11 +544,11 @@ __global__ void bf16_to_q6_256_kernel(const __nv_bfloat16* __restrict__ src,
         uint8_t gs_fp8 = 0u;
         uint32_t u = 32u;
         if (gamax > 0.0f) {
-            const float gs_raw = fminf(gamax / 31.0f, 448.0f);
+            const float gs_raw = fminf(__fdiv_rn(gamax, 31.0f), 448.0f);
             gs_fp8 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(gs_raw, __NV_SATFINITE, __NV_E4M3));
             const float gs_exact = __half2float(fp8_e4m3_to_halfraw(gs_fp8));
             if (gs_exact > 0.0f) {
-                const int qi = max(-31, min(31, __float2int_rn(val / gs_exact)));
+                const int qi = max(-31, min(31, __float2int_rn(__fdiv_rn(val, gs_exact))));
                 u = static_cast<uint32_t>(qi + 32);
             }
         }

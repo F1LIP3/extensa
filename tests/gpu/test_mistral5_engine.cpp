@@ -354,12 +354,18 @@ void lora_test(const fs::path& dir) {
     double cos = xy / std::sqrt(xx * yy);
     std::printf("M5 LoRA cos=%.10f max_abs=%.9g top=%td/%td change=%.9g\n", cos, diff, top(actual), top(gold), change);
     EXTENSA_ASSERT(cos > 0.9999 && top(actual) == top(gold) && change > 0.001f);
-    // Compare the FP32 host packer with the existing GPU packer on BF16-exact inputs.
+    // Compare the FP32 host packer with the existing GPU packer on arbitrary non-dyadic BF16 inputs
+    // (catches --use_fast_math div.approx drift vs CPU IEEE division in pack_merged_q6_host).
     std::vector<float> fp(4096);
     std::vector<uint16_t> bf(fp.size());
     for (size_t j = 0; j < fp.size(); ++j) {
-        fp[j] = float(int((j * 97) % 63) - 31) * std::ldexp(1.f, -int(j / 32 % 5));
-        bf[j] = std::bit_cast<uint32_t>(fp[j]) >> 16;
+        const float raw = (j < 2048)
+                              ? float(int((j * 97) % 63) - 31) * std::ldexp(1.f, -int(j / 32 % 5))
+                              : std::sin(float(j) * 0.137f) * (0.07f + 0.003f * float((j * 53) % 97));
+        bf[j] = static_cast<uint16_t>((std::bit_cast<uint32_t>(raw) + 0x7FFFu +
+                                       ((std::bit_cast<uint32_t>(raw) >> 16) & 1u)) >>
+                                      16);
+        fp[j] = std::bit_cast<float>(static_cast<uint32_t>(bf[j]) << 16);
     }
     VramArena arena;
     EXTENSA_ASSERT(arena.init(16384, err));
