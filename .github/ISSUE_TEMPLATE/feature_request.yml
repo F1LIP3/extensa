@@ -1,0 +1,25 @@
+name: Feature or hardware request
+description: Suggest a new capability, model, API improvement, or hardware target
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem or use case does this address?
+      description: Describe what you are trying to do and why it is currently hard or unsupported.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would you expect this to work (CLI flag, `EXTENSA_*` env var, API route, backend, etc.)?
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Target hardware / client context (optional)
+      description: GPU, OS, or coding agent / API client if relevant.

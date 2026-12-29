@@ -1,0 +1,67 @@
+name: Bug report
+description: Report a crash, wrong output, build failure, or server/API bug
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security issues, please use [GitHub Security Advisories](https://github.com/dialectmaterial/extensa/security/advisories/new) instead of a public issue.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug and what you expected instead.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: build_source
+    attributes:
+      label: How did you install or build Extensa?
+      options:
+        - Prebuilt Linux release tarball (sm_120a / RTX 50)
+        - Prebuilt Linux release tarball (sm_89 / RTX 40)
+        - Built from source (Linux CUDA)
+        - Built from source (Windows MSVC CUDA)
+        - Built from source (experimental --vulkan / --enable-vk-igpu / --enable-npu-vision)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Extensa version or commit SHA
+      description: Output of `extensa --version` (or `git rev-parse --short HEAD` if built from source).
+      placeholder: "e.g. v0.9.0 or a1b2c3d"
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware & OS
+      description: GPU/driver/CUDA and OS details are usually essential for reproducing inference bugs.
+      value: |
+        - GPU & VRAM:
+        - NVIDIA driver & CUDA version:
+        - CPU & system RAM:
+        - OS & glibc/MSVC version:
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Model, command & environment variables
+      description: Model weights (plus any DFlash/LoRA), exact command line, and any `EXTENSA_*` env vars set.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or error output
+      description: Paste full error output or stack trace (strip any API keys or private prompts).
+      render: text

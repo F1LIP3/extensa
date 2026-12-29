@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions, setups & benchmarks (GitHub Discussions)
+    url: https://github.com/dialectmaterial/extensa/discussions
+    about: Ask usage questions, share hardware benchmarks, or discuss ideas.
+  - name: Report a security vulnerability privately
+    url: https://github.com/dialectmaterial/extensa/security/advisories/new
+    about: Please do not report security issues in public issues or PRs (see SECURITY.md).

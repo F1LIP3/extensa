@@ -140,6 +140,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       # actions/download-artifact v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
@@ -164,3 +166,9 @@ jobs:
             --title "Extensa $GITHUB_REF_NAME" "${prerelease[@]}" \
             --notes 'Linux x86_64 builds (Ubuntu 24.04, glibc 2.39 or newer). Both require an x86_64 CPU with AVX2/FMA/F16C, liburing, PCRE2 and a dynamically linked CUDA runtime plus cuBLAS. sm_89: NVIDIA RTX 40 / Ada only (CUDA 12.8 runtime and cuBLAS, driver 570+). sm_120a: NVIDIA RTX 50 / consumer Blackwell only (CUDA 13.1 runtime and cuBLAS, driver 580+). Neither runs on RTX 30 or older. Verify with sha256sum -c and see README-RELEASE.txt inside each archive, which also downloads the DFlash2 drafter.' \
             "${files[@]}"
+
+      # actions/attest-build-provenance v4.2.2
+      - name: Attest build provenance for release archives
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: 'extensa-linux-x86_64-sm_*.tar.gz'
