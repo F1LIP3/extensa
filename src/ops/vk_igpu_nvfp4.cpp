@@ -1014,26 +1014,28 @@ bool VkIgpuNvfp4::submit_grouped_misses(const uint8_t* const* expert_host_ptrs,
 }
 
 bool VkIgpuNvfp4::wait_and_accum(float* dst_y, uint32_t batch, uint32_t hidden, bool overwrite) {
-    if (!in_flight_ || !impl_ || !dst_y || hidden != Shape::kHiddenSize ||
+    if (!in_flight_ || !impl_ || !dst_y || batch == 0u || batch > kMaxBatch || hidden != Shape::kHiddenSize ||
         batch != static_cast<const MetaPod*>(impl_->buf_meta.mapped)->batch) return false;
     const VkResult rc = impl_->vkWaitForFences(impl_->dev, 1, &impl_->fence, 1, ~0ull);
     in_flight_ = false;
     if (rc != 0) return false;
     const float* src = static_cast<const float*>(impl_->buf_y.mapped);
-    const size_t n = static_cast<size_t>(batch) * hidden;
+    static_assert(kMaxBatch <= UINT32_MAX / Shape::kHiddenSize);
+    static_assert(Shape::kHiddenSize % 8u == 0u);
+    const uint32_t n = batch * Shape::kHiddenSize;
     if (overwrite) {
-        std::memcpy(dst_y, src, n * sizeof(float));
+        std::memcpy(dst_y, src, static_cast<size_t>(n) * sizeof(float));
         return true;
     }
-    size_t i = 0;
 #ifdef __AVX2__
-    for (; i + 8u <= n; i += 8u) {
+    for (uint32_t i = 0u; i < n; i += 8u) {
         __m256 a = _mm256_loadu_ps(dst_y + i);
         __m256 b = _mm256_loadu_ps(src + i);
         _mm256_storeu_ps(dst_y + i, _mm256_add_ps(a, b));
     }
+#else
+    for (uint32_t i = 0u; i < n; ++i) dst_y[i] += src[i];
 #endif
-    for (; i < n; ++i) dst_y[i] += src[i];
     return true;
 }
 
