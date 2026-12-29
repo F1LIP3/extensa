@@ -4,6 +4,7 @@
 // QSA prep+indexer-append fusion (+ spill/PDL fixes). Header-only; registered from
 // tests/test_qwen4_kernels.cpp in Wave 5B (after the --cpu-only gate, like the other wave suites).
 
+#include "support/quant_helpers.hpp"
 #include "extensa/core/assert.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/core/win_compat.hpp"
@@ -71,7 +72,7 @@ inline uint32_t max_ulp_diff_f16(const uint16_t* a, const uint16_t* b, size_t n)
 inline void fill_det(std::vector<float>& v, uint32_t seed, float scale) {
     uint32_t s = seed;
     for (size_t i = 0; i < v.size(); ++i) {
-        s = s * 1664525u + 1013904223u;
+        extensa::tests::lcg_next(s);
         const float u = static_cast<float>((s >> 8) & 0xFFFFu) / 32768.0f - 1.0f;
         v[i] = u * scale;
     }

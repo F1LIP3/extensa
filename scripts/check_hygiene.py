@@ -141,9 +141,6 @@ LEGACY_ALLOWLIST = {
     "includes": {
         ("tests/test_core_server_cache.cpp", "../src/core/cache_paths.hpp"),
         ("tests/test_core_server_protocol.cpp", "../src/ops/cpu_nvfp4_internal.hpp"),
-        ("tests/test_main.cpp", "../src/core/cache_paths.hpp"),
-        ("tests/test_main.cpp", "../src/core/setup/setup_internal.hpp"),
-        ("tests/test_main.cpp", "../src/models/qwen4_moe/vision_npu_probe.hpp"),
     },
 }
 

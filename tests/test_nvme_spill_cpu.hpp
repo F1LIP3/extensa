@@ -4,6 +4,7 @@
 // Directly exercises the production helpers in include/extensa/models/qwen4_moe/nvme_spill.hpp
 // and src/models/qwen4_moe/engine_init.cpp with zero GPU/CUDA dependency.
 
+#include "support/temp_dir.hpp"
 #include "extensa/core/assert.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/nvme_spill.hpp"
@@ -332,9 +333,8 @@ inline void test_nvme_spill_phase_b_error_rollback_cpu() {
 
 #ifdef __linux__
 inline void test_nvme_spill_linux_iouring_and_fallback_cpu() {
-    namespace fs = std::filesystem;
-    const auto path = fs::temp_directory_path() /
-                      ("extensa_nvme_uring_test_" + std::to_string(compat::current_pid()) + ".tmp");
+    const TempDir temp("extensa-nvme-uring-test");
+    const auto path = temp.path() / "spill.tmp";
     const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     EXTENSA_ASSERT(fd >= 0);
     (void) ::unlink(path.c_str());  // Unlinked fd: exact same lifecycle as production spill file!

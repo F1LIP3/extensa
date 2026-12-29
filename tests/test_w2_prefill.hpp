@@ -1,5 +1,8 @@
 #pragma once
 
+#include "support/quant_helpers.hpp"
+#include "support/scoped_env.hpp"
+#include "support/temp_dir.hpp"
 #include "extensa/core/assert.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
@@ -26,39 +29,6 @@
 namespace extensa::tests {
 
 namespace w2_detail {
-
-struct ScopedEnv {
-    std::string key;
-    std::string prev;
-    bool had_prev{false};
-
-    ScopedEnv(const char* k, const char* val) : key(k) {
-        if (const char* p = std::getenv(k)) {
-            had_prev = true;
-            prev = p;
-        }
-        if (val) extensa::compat::set_env(k, val);
-        else extensa::compat::unset_env(k);
-    }
-    ~ScopedEnv() {
-        if (had_prev) extensa::compat::set_env(key.c_str(), prev.c_str());
-        else extensa::compat::unset_env(key.c_str());
-    }
-};
-
-inline uint16_t f32_to_bf16_host(float v) {
-    uint32_t u = 0;
-    std::memcpy(&u, &v, 4);
-    const uint32_t round_bias = 0x7FFFu + ((u >> 16) & 1u);
-    return static_cast<uint16_t>((u + round_bias) >> 16);
-}
-
-inline float bf16_to_f32_host(uint16_t b) {
-    uint32_t u = static_cast<uint32_t>(b) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
 
 inline float ue4m3_to_f32_host(uint8_t b) {
     const uint32_t s = (b >> 7) & 1u;
@@ -202,11 +172,8 @@ inline void test_w2_prefix_logit_cache_bit_exact() {
     EXTENSA_ASSERT(h2d_ms < 2.0);  // Well under 1 ms on PCIe Gen4/5!
 
     // 1c. Disk sidecar save/load + fingerprint mismatch rejection
-    const std::string tmp_dir =
-        (std::filesystem::temp_directory_path() /
-         ("extensa-w2-logit-cache-test-" + std::to_string(extensa::compat::current_pid())))
-            .string();
-    std::filesystem::create_directories(tmp_dir);
+    const TempDir temp("extensa-w2-logit-cache-test");
+    const auto tmp_dir = temp.path().string();
     constexpr uint64_t kFp = 0xDEADBEEFCAFE1234ull;
     EXTENSA_ASSERT(cache.save_to_disk(tmp_dir, kFp, prompt_a, ref_logits.data(), kVocab, err));
     std::vector<float> disk_loaded;
@@ -216,15 +183,14 @@ inline void test_w2_prefix_logit_cache_bit_exact() {
     // Wrong fingerprint or wrong prompt must be rejected
     EXTENSA_ASSERT(!cache.load_from_disk(tmp_dir, kFp ^ 1ull, prompt_a, kVocab, disk_loaded));
     EXTENSA_ASSERT(!cache.load_from_disk(tmp_dir, kFp, prompt_b, kVocab, disk_loaded));
-    std::filesystem::remove_all(tmp_dir);
 
     // 1d. Env toggle test
     {
-        w2_detail::ScopedEnv g("EXTENSA_PREFIX_LOGIT_CACHE", "0");
+        ScopedEnv g("EXTENSA_PREFIX_LOGIT_CACHE", "0");
         EXTENSA_ASSERT(!prefix_logit_cache_enabled());
     }
     {
-        w2_detail::ScopedEnv g("EXTENSA_PREFIX_LOGIT_CACHE", "1");
+        ScopedEnv g("EXTENSA_PREFIX_LOGIT_CACHE", "1");
         EXTENSA_ASSERT(prefix_logit_cache_enabled());
     }
 
@@ -352,8 +318,8 @@ inline void test_w2_moe_and_dense_prefill_bench() {
                 EXTENSA_ASSERT(cuda_copy_d2h_async(ob.data(), d_y_opt, n * 2, stream, err));
                 EXTENSA_ASSERT(cuda_stream_sync(stream, err));
                 for (size_t i = 0; i < n; ++i) {
-                    const double a = w2_detail::bf16_to_f32_host(ra[i]);
-                    const double b = w2_detail::bf16_to_f32_host(ob[i]);
+                    const double a = extensa::tests::bf16_to_f32(ra[i]);
+                    const double b = extensa::tests::bf16_to_f32(ob[i]);
                     num += (a - b) * (a - b);
                     den += a * a;
                 }

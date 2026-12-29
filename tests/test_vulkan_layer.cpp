@@ -1,4 +1,5 @@
 // Complete Qwen4 decoder layers against an independent FP64 CPU reference.
+#include "support/temp_dir.hpp"
 #include "extensa/models/qwen4_moe/shape.hpp"
 #include "extensa/models/qwen4_moe/vk_layers.hpp"
 #include "extensa/ops/detail/fp16_scalar.hpp"
@@ -861,18 +862,9 @@ bool check_cache(Vulkan& gpu) {
         }
     }
     header += "}";
-    namespace fs = std::filesystem;
-    struct TempDir {
-        fs::path path = fs::temp_directory_path() / ("extensa-vk-cache-" + std::to_string(std::random_device{}()));
-        ~TempDir() {
-            std::error_code ec;
-            fs::remove_all(path, ec);
-        }
-    } dir;
-    std::error_code ec;
-    fs::create_directories(dir.path, ec);
+    const extensa::tests::TempDir dir("extensa-vk-cache");
     {
-        std::ofstream f(dir.path / "model.safetensors", std::ios::binary);
+        std::ofstream f(dir.path() / "model.safetensors", std::ios::binary);
         const uint64_t n = header.size();
         f.write(reinterpret_cast<const char*>(&n), sizeof(n));
         f.write(header.data(), std::streamsize(n));
@@ -880,7 +872,7 @@ bool check_cache(Vulkan& gpu) {
         if (!f) return fail("Writing the temporary safetensors file failed");
     }
     extensa::SafeTensorsArchive archive;  // closed before the directory is removed
-    if (!archive.open(dir.path.string(), err)) return fail("Opening the temporary archive failed");
+    if (!archive.open(dir.path().string(), err)) return fail("Opening the temporary archive failed");
 
     const Inputs in(windows * T, 5151);
     std::vector<float> want = in.residual;

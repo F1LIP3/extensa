@@ -1,4 +1,5 @@
 #include "test_common.hpp"
+#include "support/temp_dir.hpp"
 #include <thread>
 #include <type_traits>
 
@@ -1773,7 +1774,6 @@ void test_track_bc_stoch_tree_gpu_parity() {
 
 void test_dflash2_bounds_cpu() {
     using namespace extensa::models::qwen4_moe;
-    namespace fs = std::filesystem;
 
     // 1. Checked dynamic pinned staging layout: 256-byte aligned, non-overlapping, contiguous slabs, bounded.
     struct Case { uint32_t B, H, rank; };
@@ -1811,11 +1811,8 @@ void test_dflash2_bounds_cpu() {
     }
 
     // 2. Reject selector_top_k > DraftPosDist::kMaxK (64) at config load time.
-    const fs::path tmp_dir =
-        fs::temp_directory_path() / ("extensa_dflash2_topk_guard_test_" + std::to_string(extensa::compat::current_pid()));
-    std::error_code ec;
-    fs::remove_all(tmp_dir, ec);
-    EXTENSA_ASSERT(fs::create_directories(tmp_dir, ec));
+    const extensa::tests::TempDir temp("extensa-dflash2-topk-guard-test");
+    const auto& tmp_dir = temp.path();
     {
         std::ofstream ofs(tmp_dir / "config.json");
         ofs << R"({
@@ -1837,7 +1834,6 @@ void test_dflash2_bounds_cpu() {
     DFlash2Drafter drafter;
     std::string err;
     const bool ok = drafter.load(tmp_dir.string(), err);
-    fs::remove_all(tmp_dir, ec);
     EXTENSA_ASSERT(!ok);
     EXTENSA_ASSERT(err.find("unsupported drafter config parameters") != std::string::npos);
 

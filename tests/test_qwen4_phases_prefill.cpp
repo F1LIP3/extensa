@@ -1,3 +1,4 @@
+#include "support/scoped_env.hpp"
 #include "test_common.hpp"
 #include <thread>
 #include <type_traits>
@@ -585,7 +586,7 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
             std::vector<uint8_t> h_exp_slots(static_cast<size_t>(kBM_E) * kSlotB, 0);
             uint32_t lcg = 0x9E3779B9u;
             auto next_u32 = [&]() -> uint32_t {
-                lcg = lcg * 1664525u + 1013904223u;
+                extensa::tests::lcg_next(lcg);
                 return lcg;
             };
             // Populate expert 0 with random bytes + valid UE4M3 scales, then stamp across 32 experts with distinct meta scales
@@ -1036,12 +1037,6 @@ void test_prefill_phase7a_fp8_dense_gemm() {
         return (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
     };
 
-    auto bf16_to_f32_host = [](uint16_t b) -> float {
-        const uint32_t u = static_cast<uint32_t>(b) << 16;
-        float f = 0.0f;
-        std::memcpy(&f, &u, sizeof(f));
-        return f;
-    };
 
     std::mt19937 rng(70701u);
     std::normal_distribution<float> nd(0.0f, 0.5f);
@@ -1141,7 +1136,7 @@ void test_prefill_phase7a_fp8_dense_gemm() {
         std::vector<uint16_t> h_y_bf16(static_cast<size_t>(N) * M);
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_y_bf16.data(), d_y_bf16, h_y_bf16.size() * 2ull, err), err.c_str());
         std::vector<float> h_got(static_cast<size_t>(N) * M), h_ref(static_cast<size_t>(N) * M, 0.0f);
-        for (size_t i = 0; i < h_got.size(); ++i) h_got[i] = bf16_to_f32_host(h_y_bf16[i]);
+        for (size_t i = 0; i < h_got.size(); ++i) h_got[i] = extensa::tests::bf16_to_f32(h_y_bf16[i]);
 
         std::vector<float> h_x_act(static_cast<size_t>(N) * K);
         for (size_t i = 0; i < h_x_act.size(); ++i) {
@@ -1152,7 +1147,7 @@ void test_prefill_phase7a_fp8_dense_gemm() {
             for (uint32_t r = 0; r < M; ++r) {
                 double acc = 0.0;
                 for (uint32_t k = 0; k < K; ++k) {
-                    acc += static_cast<double>(h_x_act[t * K + k]) * bf16_to_f32_host(h_w_bf16[r * K + k]);
+                    acc += static_cast<double>(h_x_act[t * K + k]) * extensa::tests::bf16_to_f32(h_w_bf16[r * K + k]);
                 }
                 h_ref[t * M + r] = static_cast<float>(acc);
             }
@@ -1244,7 +1239,7 @@ void test_prefill_phase7a_fp8_dense_gemm() {
             for (uint32_t r = 0; r < M; ++r) {
                 double acc = 0.0;
                 for (uint32_t k = 0; k < K; ++k) {
-                    acc += static_cast<double>(h_x[t * K + k]) * bf16_to_f32_host(h_w_bf16[r * K + k]);
+                    acc += static_cast<double>(h_x[t * K + k]) * extensa::tests::bf16_to_f32(h_w_bf16[r * K + k]);
                 }
                 h_ref[t * M + r] = static_cast<float>(acc);
             }
@@ -1256,21 +1251,8 @@ void test_prefill_phase7a_fp8_dense_gemm() {
 
     // 5. Verify EXTENSA_PREFILL_FP8_TC=0 runtime disable toggle
     {
-        const char* prev = std::getenv("EXTENSA_PREFILL_FP8_TC");
-        std::string saved = prev ? std::string(prev) : std::string();
-        const bool had_prev = (prev != nullptr);
-#ifdef _WIN32
-        _putenv_s("EXTENSA_PREFILL_FP8_TC", "0");
-#else
-        setenv("EXTENSA_PREFILL_FP8_TC", "0", 1);
-#endif
+        extensa::tests::ScopedEnv fp8_tc("EXTENSA_PREFILL_FP8_TC", "0");
         EXTENSA_ASSERT_MSG(!ops::prefill_fp8_tc_enabled(), "EXTENSA_PREFILL_FP8_TC=0 must disable FP8 TC");
-#ifdef _WIN32
-        _putenv_s("EXTENSA_PREFILL_FP8_TC", had_prev ? saved.c_str() : "");
-#else
-        if (had_prev) setenv("EXTENSA_PREFILL_FP8_TC", saved.c_str(), 1);
-        else unsetenv("EXTENSA_PREFILL_FP8_TC");
-#endif
     }
 
     EXTENSA_ASSERT_MSG(blas.set_workspace(nullptr, 0, err), err.c_str());
@@ -1299,12 +1281,6 @@ void test_prefill_phase7c_dense_floor_kernels() {
         EXTENSA_ASSERT_MSG(blas.set_workspace(d_blas_ws, 32ull << 20, err), err.c_str());
     }
 
-    auto bf16_to_f32_host = [](uint16_t bits) -> float {
-        uint32_t u = static_cast<uint32_t>(bits) << 16;
-        float f = 0.0f;
-        std::memcpy(&f, &u, sizeof(f));
-        return f;
-    };
     auto fp8_e4m3_to_f32_host = [](uint8_t b) -> float {
         const float sign = (b & 0x80u) ? -1.0f : 1.0f;
         const int exp = (b >> 3) & 0xFu;
@@ -1419,8 +1395,8 @@ void test_prefill_phase7c_dense_floor_kernels() {
                 EXTENSA_ASSERT(rel_l2(hRr, hRg) < 1e-6);
                 std::vector<float> fXbRef(B * HD), fXbGot(B * HD), fFp8Ref(B * HD), fFp8Got(B * HD);
                 for (size_t i = 0; i < B * HD; ++i) {
-                    fXbRef[i] = bf16_to_f32_host(hXbRef[i]);
-                    fXbGot[i] = bf16_to_f32_host(hXbGot[i]);
+                    fXbRef[i] = extensa::tests::bf16_to_f32(hXbRef[i]);
+                    fXbGot[i] = extensa::tests::bf16_to_f32(hXbGot[i]);
                     const uint32_t row = static_cast<uint32_t>(i / HD);
                     fFp8Ref[i] = fp8_e4m3_to_f32_host(hFr[i]) * hSr[row];
                     fFp8Got[i] = fp8_e4m3_to_f32_host(hFg[i]) * hSg[row];
@@ -1439,7 +1415,7 @@ void test_prefill_phase7c_dense_floor_kernels() {
                             double acc = 0.0;
                             for (uint32_t d = 0; d < HD; ++d) {
                                 acc += static_cast<double>(hXnRef[static_cast<size_t>(b) * HD + d]) *
-                                       static_cast<double>(bf16_to_f32_host(h_inj_w[static_cast<size_t>(j) * HD + d]));
+                                       static_cast<double>(extensa::tests::bf16_to_f32(h_inj_w[static_cast<size_t>(j) * HD + d]));
                             }
                             hInjRef[static_cast<size_t>(b) * HC + j] = static_cast<float>(acc);
                         }
@@ -2149,12 +2125,6 @@ void test_prefill_phase7c_dense_floor_kernels() {
     //    BF16-Q/FP8-Q prep, 4Q/CTA chunk-independent dense TC, and pipelined 2Q/CTA sparse v2 with 64-block SMEM refills!)
     double p8a_dense_rel = 0.0, p8a_chunk_diff = 0.0, p8a_sparse2k_rel = 0.0, p8a_idx_score_rel = 0.0;
     if (!blas.is_sm61()) {
-        auto f32_to_bf16_host = [](float f) -> uint16_t {
-            uint32_t u = 0;
-            std::memcpy(&u, &f, sizeof(u));
-            const uint32_t rounding_bias = 0x7FFFu + ((u >> 16) & 1u);
-            return static_cast<uint16_t>((u + rounding_bias) >> 16);
-        };
         using KV = kernels::QsaKvView;
         constexpr uint32_t kTotalToks = 2176u;  // > 2048 sparse threshold (3 KV pages, 544 pooled blocks!)
         constexpr int32_t kBudget = 2048;
@@ -2232,7 +2202,7 @@ void test_prefill_phase7c_dense_floor_kernels() {
             for (size_t i = 0; i < static_cast<size_t>(tc) * h_q * 2u * head_dim; ++i) {
                 const float v = nd(rng) * 0.5f;
                 h_qf_chunk[i] = v;
-                h_qf_bf16_chunk[i] = f32_to_bf16_host(v);
+                h_qf_bf16_chunk[i] = extensa::tests::f32_to_bf16_rn(v);
             }
             for (size_t i = 0; i < static_cast<size_t>(tc) * h_kv * head_dim; ++i) {
                 h_ki_chunk[i] = nd(rng) * 0.5f;
@@ -2350,8 +2320,8 @@ void test_prefill_phase7c_dense_floor_kernels() {
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_o2.data(), d_out_bf16_b, h_o2.size() * 2ull, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_or.data(), d_out_ref, h_or.size() * 4ull, err), err.c_str());
             for (size_t i = 0; i < h_o1.size(); ++i) {
-                h_o1_f[i] = bf16_to_f32_host(h_o1[i]);
-                h_o2_f[i] = bf16_to_f32_host(h_o2[i]);
+                h_o1_f[i] = extensa::tests::bf16_to_f32(h_o1[i]);
+                h_o2_f[i] = extensa::tests::bf16_to_f32(h_o2[i]);
             }
             p8a_dense_rel = rel_l2(h_or, h_o1_f);
             p8a_chunk_diff = rel_l2(h_o1_f, h_o2_f);
@@ -2364,7 +2334,7 @@ void test_prefill_phase7c_dense_floor_kernels() {
             EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
             // Verify BF16-rounded q_full -> 1-split TC vs BF16-Q/FP8-Q 4Q<true,true> (isolates prep+4Q exactness!)
             std::vector<float> h_qf_dense_bf16_f32(h_qf_dense_bf16.size());
-            for (size_t i = 0; i < h_qf_dense_bf16.size(); ++i) h_qf_dense_bf16_f32[i] = bf16_to_f32_host(h_qf_dense_bf16[i]);
+            for (size_t i = 0; i < h_qf_dense_bf16.size(); ++i) h_qf_dense_bf16_f32[i] = extensa::tests::bf16_to_f32(h_qf_dense_bf16[i]);
             EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qf_f32, h_qf_dense_bf16_f32.data(), h_qf_dense_bf16_f32.size() * 4ull, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
             EXTENSA_ASSERT_MSG(kernels::qsa_prep_qkv_rope_i8_window(
@@ -2490,7 +2460,7 @@ void test_prefill_phase7c_dense_floor_kernels() {
             std::vector<float> h_sp_out_f(kSpW * h_q * head_dim), h_sp_ref(kSpW * h_q * head_dim);
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_sp_out.data(), d_out_bf16, h_sp_out.size() * 2ull, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_sp_ref.data(), d_out_ref, h_sp_ref.size() * 4ull, err), err.c_str());
-            for (size_t i = 0; i < h_sp_out.size(); ++i) h_sp_out_f[i] = bf16_to_f32_host(h_sp_out[i]);
+            for (size_t i = 0; i < h_sp_out.size(); ++i) h_sp_out_f[i] = extensa::tests::bf16_to_f32(h_sp_out[i]);
             p8a_sparse2k_rel = rel_l2(h_sp_ref, h_sp_out_f);
             EXTENSA_ASSERT(p8a_sparse2k_rel < 5e-2);  // matches scalar INT4 reference within FP8-TC noise!
         }
@@ -2515,49 +2485,30 @@ void test_qwen4_npu_vision() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
-    struct ScopedEnv {
-        const char* name;
-        bool had{false};
-        std::string old_val;
-        explicit ScopedEnv(const char* k) : name(k) {
-            if (const char* v = std::getenv(k)) {
-                had = true;
-                old_val = v;
-            }
-        }
-        ~ScopedEnv() {
-            if (had) compat::set_env(name, old_val.c_str());
-            else compat::unset_env(name);
-        }
-    };
-
     // 1. Env toggle defaults & parsing
     {
-        ScopedEnv g_en("EXTENSA_NPU_VISION");
-        ScopedEnv g_pr("EXTENSA_NPU_VISION_PREC");
-        ScopedEnv g_mp("EXTENSA_NPU_VISION_MAX_PATCHES");
+        extensa::tests::ScopedEnv g_en("EXTENSA_NPU_VISION", nullptr);
+        extensa::tests::ScopedEnv g_pr("EXTENSA_NPU_VISION_PREC", nullptr);
+        extensa::tests::ScopedEnv g_mp("EXTENSA_NPU_VISION_MAX_PATCHES", nullptr);
 
-        compat::unset_env("EXTENSA_NPU_VISION");
         EXTENSA_ASSERT(!npu_vision_env_enabled());
-        compat::set_env("EXTENSA_NPU_VISION", "0");
+        g_en.set("0");
         EXTENSA_ASSERT(!npu_vision_env_enabled());
-        compat::set_env("EXTENSA_NPU_VISION", "1");
+        g_en.set("1");
         EXTENSA_ASSERT(npu_vision_env_enabled());
-        compat::set_env("EXTENSA_NPU_VISION", "true");
+        g_en.set("true");
         EXTENSA_ASSERT(npu_vision_env_enabled());
 
-        compat::unset_env("EXTENSA_NPU_VISION_PREC");
         EXTENSA_ASSERT(npu_vision_env_precision() == NpuVisionPrecision::W8A16);
-        compat::set_env("EXTENSA_NPU_VISION_PREC", "fp16");
+        g_pr.set("fp16");
         EXTENSA_ASSERT(npu_vision_env_precision() == NpuVisionPrecision::FP16);
-        compat::set_env("EXTENSA_NPU_VISION_PREC", "w8a16");
+        g_pr.set("w8a16");
         EXTENSA_ASSERT(npu_vision_env_precision() == NpuVisionPrecision::W8A16);
 
-        compat::unset_env("EXTENSA_NPU_VISION_MAX_PATCHES");
         EXTENSA_ASSERT(npu_vision_env_max_patches() == 2048u);
-        compat::set_env("EXTENSA_NPU_VISION_MAX_PATCHES", "100");
+        g_mp.set("100");
         EXTENSA_ASSERT(npu_vision_env_max_patches() == 256u);
-        compat::set_env("EXTENSA_NPU_VISION_MAX_PATCHES", "9999");
+        g_mp.set("9999");
         EXTENSA_ASSERT(npu_vision_env_max_patches() == 3200u);
     }
 
@@ -2686,19 +2637,13 @@ void test_qwen4_npu_vision() {
             EXTENSA_ASSERT_MSG(enc.encode_images_npu({pp_exact}, npu_exact_mem, &st_mem, err), err.c_str());
             EXTENSA_ASSERT(st_mem.cache_hit_mem);
 
-            auto bf16_to_f32 = [](uint16_t b) {
-                const uint32_t u = static_cast<uint32_t>(b) << 16;
-                float f = 0.0f;
-                std::memcpy(&f, &u, sizeof(f));
-                return f;
-            };
             auto check_cos = [&](const VisionEmbeddingBatch& g, const VisionEmbeddingBatch& n) -> double {
                 EXTENSA_ASSERT(g.total_tokens == n.total_tokens);
                 EXTENSA_ASSERT(g.embeddings_bf16.size() == n.embeddings_bf16.size());
                 double dot = 0.0, ng = 0.0, nn = 0.0;
                 for (size_t i = 0; i < g.embeddings_bf16.size(); ++i) {
-                    const float fg = bf16_to_f32(g.embeddings_bf16[i]);
-                    const float fn = bf16_to_f32(n.embeddings_bf16[i]);
+                    const float fg = extensa::tests::bf16_to_f32(g.embeddings_bf16[i]);
+                    const float fn = extensa::tests::bf16_to_f32(n.embeddings_bf16[i]);
                     EXTENSA_ASSERT(std::isfinite(fn));
                     dot += static_cast<double>(fg) * fn;
                     ng += static_cast<double>(fg) * fg;

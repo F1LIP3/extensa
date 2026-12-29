@@ -1,4 +1,6 @@
 #include "test_common.hpp"
+#include "support/scoped_env.hpp"
+#include "support/temp_dir.hpp"
 #include "extensa/models/qwen4_moe/ops_gdn.hpp"
 #include "extensa/ops/detail/fp16_scalar.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -158,7 +160,7 @@ static void test_all_vram_prefill_routing() {
 static void test_w2_long_prefill_dense_bench() {
     using namespace extensa;
     using namespace extensa::ops;
-    using extensa::tests::w2_detail::bf16_to_f32_host;
+    using extensa::tests::bf16_to_f32;
     std::string err;
     void* stream = nullptr;
     EXTENSA_ASSERT(cuda_stream_create(stream, err));
@@ -227,7 +229,7 @@ static void test_w2_long_prefill_dense_bench() {
             if (s.bf16) {
                 uint16_t ar, br;
                 std::memcpy(&ar, a.data() + i * 2, 2); std::memcpy(&br, b.data() + i * 2, 2);
-                av = bf16_to_f32_host(ar); bv = bf16_to_f32_host(br);
+                av = bf16_to_f32(ar); bv = bf16_to_f32(br);
             } else {
                 std::memcpy(&av, a.data() + i * 4, 4); std::memcpy(&bv, b.data() + i * 4, 4);
             }
@@ -527,19 +529,12 @@ static void test_phase14a_dense_nvfp4_kernels() {
     }
 
     auto fill_det = [](std::vector<float>& v, uint32_t seed, float scale) {
-        uint64_t st = 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(seed) * 0xBF58476D1CE4E5B9ull;
+        extensa::tests::Xorshift64 rng(0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(seed) * 0xBF58476D1CE4E5B9ull);
         for (float& x : v) {
-            st ^= st >> 12;
-            st ^= st << 25;
-            st ^= st >> 27;
-            const uint32_t r0 = static_cast<uint32_t>((st * 0x2545F4914F6CDD1Dull) >> 32);
-            st ^= st >> 12;
-            st ^= st << 25;
-            st ^= st >> 27;
-            const uint32_t r1 = static_cast<uint32_t>((st * 0x2545F4914F6CDD1Dull) >> 32);
-            // Approximate Gaussian via sum of 2 uniforms - 1
-            const float u0 = static_cast<float>(r0 & 0xFFFFu) / 32768.0f - 1.0f;
-            const float u1 = static_cast<float>(r1 & 0xFFFFu) / 32768.0f - 1.0f;
+            const uint32_t first = rng.next_u32();
+            const uint32_t second = rng.next_u32();
+            const float u0 = static_cast<float>(first & 0xFFFFu) / 32768.0f - 1.0f;
+            const float u1 = static_cast<float>(second & 0xFFFFu) / 32768.0f - 1.0f;
             x = (u0 + u1) * 0.5f * scale;
         }
     };
@@ -938,33 +933,16 @@ static void test_phase14a_dense_nvfp4_kernels() {
 
     // 5. MemoryPlan exact VRAM & extra hot VRAM expert slot accounting across toggles & architectures
     {
-        auto set_env_var = [](const char* k, const char* v) {
-#ifdef _WIN32
-            _putenv_s(k, v ? v : "");
-#else
-            if (v) setenv(k, v, 1);
-            else unsetenv(k);
-#endif
-        };
-        auto save_env = [](const char* k) -> std::pair<bool, std::string> {
-            const char* v = std::getenv(k);
-            return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string());
-        };
-        const auto prev_sh = save_env("EXTENSA_SHARED_NVFP4");
-        const auto prev_hcup = save_env("EXTENSA_HC_UP_NVFP4");
-        const auto prev_vr = save_env("EXTENSA_VRAM_RECLAIM");
-        const auto prev_vrw = save_env("EXTENSA_VRAM_RECLAIM_WEIGHTS");
-
         models::qwen4_moe::Qwen4Config cfg{};
         DeviceInfo d120 = dev; d120.cc_major = 12; d120.cc_minor = 0;
         d120.vram_total_bytes = 8ull << 30; d120.vram_free_bytes = 7800ull << 20;
         DeviceInfo d89 = d120; d89.cc_major = 8; d89.cc_minor = 9;
         DeviceInfo d61 = d120; d61.cc_major = 6; d61.cc_minor = 1;
 
-        set_env_var("EXTENSA_VRAM_RECLAIM", nullptr);
-        set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", nullptr);
-        set_env_var("EXTENSA_SHARED_NVFP4", nullptr);
-        set_env_var("EXTENSA_HC_UP_NVFP4", nullptr);
+        extensa::tests::ScopedEnv reclaim("EXTENSA_VRAM_RECLAIM", nullptr);
+        extensa::tests::ScopedEnv reclaim_weights("EXTENSA_VRAM_RECLAIM_WEIGHTS", nullptr);
+        extensa::tests::ScopedEnv shared_nvfp4("EXTENSA_SHARED_NVFP4", nullptr);
+        extensa::tests::ScopedEnv hc_up_nvfp4("EXTENSA_HC_UP_NVFP4", nullptr);
 
         // Default dense policy keeps dense weights at >= 6-8 bits (no NVFP4 dense packings) for KLD <= 0.025.
         const auto p_def_120 = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, true, true);
@@ -980,7 +958,7 @@ static void test_phase14a_dense_nvfp4_kernels() {
         EXTENSA_ASSERT(bits_def != bits_bf16);
 
         // Opt-in EXTENSA_SHARED_NVFP4=1 adds >= 32 slots on sm_120a and stays ignored on sm_61 / dense_bf16.
-        set_env_var("EXTENSA_SHARED_NVFP4", "1");
+        shared_nvfp4.set("1");
         const auto p_sh_120 = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, true, true);
         const auto p_sh_61 = models::qwen4_moe::compute_memory_plan(cfg, d61, 131072u, true, true);
         const auto p_sh_bf16 = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, false, true);
@@ -991,16 +969,11 @@ static void test_phase14a_dense_nvfp4_kernels() {
         EXTENSA_ASSERT(bits_sh != bits_def);
 
         // Opt-in EXTENSA_HC_UP_NVFP4=1 adds >= 40 more slots and changes fingerprint bits.
-        set_env_var("EXTENSA_HC_UP_NVFP4", "1");
+        hc_up_nvfp4.set("1");
         const auto p_both_120 = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, true, true);
         EXTENSA_ASSERT(p_both_120.nvfp4_policy.shared_nvfp4 && p_both_120.nvfp4_policy.hc_up_nvfp4);
         const uint32_t bits_both = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
         EXTENSA_ASSERT(bits_both != bits_sh && bits_both != bits_def);
-
-        set_env_var("EXTENSA_SHARED_NVFP4", prev_sh.first ? prev_sh.second.c_str() : nullptr);
-        set_env_var("EXTENSA_HC_UP_NVFP4", prev_hcup.first ? prev_hcup.second.c_str() : nullptr);
-        set_env_var("EXTENSA_VRAM_RECLAIM", prev_vr.first ? prev_vr.second.c_str() : nullptr);
-        set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", prev_vrw.first ? prev_vrw.second.c_str() : nullptr);
 
         EXTENSA_ASSERT(p_sh_120.expert_cache_slots >= p_def_120.expert_cache_slots + 32u);
         EXTENSA_ASSERT(p_both_120.expert_cache_slots >= p_sh_120.expert_cache_slots + 40u);
@@ -1014,7 +987,6 @@ static void test_phase14a_dense_nvfp4_kernels() {
 void test_v08_b3_b7_vram_cache_parity() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
-    namespace fs = std::filesystem;
     std::string err;
 
     // 1. Pure-CPU B7 cache policy v2 unit tests (sublinear LRFU, tightened reuse filter, 4-round lock,
@@ -1064,34 +1036,18 @@ void test_v08_b3_b7_vram_cache_parity() {
         EXTENSA_ASSERT(std::find(p_bad.begin(), p_bad.end(), 5000u) == p_bad.end());
 
         // B6 MemoryPlan VRAM reclamation check (+50+ slots on 8 GB RTX 5060)
-        auto set_env_var = [](const char* k, const char* v) {
-#ifdef _WIN32
-            _putenv_s(k, v ? v : "");
-#else
-            if (v) setenv(k, v, 1);
-            else unsetenv(k);
-#endif
-        };
-        auto save_env = [](const char* k) -> std::pair<bool, std::string> {
-            const char* v = std::getenv(k);
-            return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string());
-        };
-        const auto prev_vr = save_env("EXTENSA_VRAM_RECLAIM");
         DeviceInfo d5060{};
         d5060.cc_major = 12;
         d5060.cc_minor = 0;
         d5060.vram_total_bytes = 8ull << 30;
         d5060.vram_free_bytes = 7800ull << 20;
         Qwen4Config cfg{};
-        set_env_var("EXTENSA_VRAM_RECLAIM", "0");
+        extensa::tests::ScopedEnv reclaim("EXTENSA_VRAM_RECLAIM", "0");
         const auto plan_off = compute_memory_plan(cfg, d5060, 131072u, true, true);
-        set_env_var("EXTENSA_VRAM_RECLAIM", "1");
+        reclaim.set("1");
         const auto plan_on = compute_memory_plan(cfg, d5060, 131072u, true, true);
-        const auto prev_vrw = save_env("EXTENSA_VRAM_RECLAIM_WEIGHTS");
-        set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", "1");
+        extensa::tests::ScopedEnv reclaim_weights("EXTENSA_VRAM_RECLAIM_WEIGHTS", "1");
         const auto plan_on_w = compute_memory_plan(cfg, d5060, 131072u, true, true);
-        set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", prev_vrw.first ? prev_vrw.second.c_str() : nullptr);
-        set_env_var("EXTENSA_VRAM_RECLAIM", prev_vr.first ? prev_vr.second.c_str() : nullptr);
         EXTENSA_ASSERT(plan_on.expert_cache_slots >= plan_off.expert_cache_slots + 14u);
         EXTENSA_ASSERT(plan_on_w.expert_cache_slots >= plan_off.expert_cache_slots + 48u);
         std::printf("[PASS] v08_b6_b7_policy_and_reclaim_plan (reclaim_gain=+%u slots [weights=+%u], ema_ph=%.4f ms)\n",
@@ -1101,8 +1057,8 @@ void test_v08_b3_b7_vram_cache_parity() {
 
     // 2. B5 file-backed PinnedArena mincore + advise_willneed_if_cold + advise_dontneed test
     {
-        const fs::path tmp_path =
-            fs::temp_directory_path() / ("extensa-b5-mmap-test-" + std::to_string(compat::current_pid()) + ".bin");
+        const extensa::tests::TempDir temp("extensa-b5-mmap-test");
+        const auto tmp_path = temp.path() / "data.bin";
         {
             std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
             EXTENSA_ASSERT(ofs.is_open());
@@ -1116,8 +1072,6 @@ void test_v08_b3_b7_vram_cache_parity() {
         EXTENSA_ASSERT(!arena.is_file_backed());
         err.clear();
         arena.release();
-        std::error_code ec;
-        fs::remove(tmp_path, ec);
         std::printf("[PASS] v08_b5_mmap_unsupported_windows\n");
 #else
         EXTENSA_ASSERT_MSG(arena.init_file_backed(tmp_path.string(), 0ull, 65536ull, MapAdvice::Random, err), err.c_str());
@@ -1128,8 +1082,6 @@ void test_v08_b3_b7_vram_cache_parity() {
         EXTENSA_ASSERT(arena.is_range_resident(0ull, 65536ull));
         arena.advise_dontneed(0ull, 65536ull);
         arena.release();
-        std::error_code ec;
-        fs::remove(tmp_path, ec);
         std::printf("[PASS] v08_b5_mmap_mincore_dontneed\n");
 #endif
     }
@@ -1807,7 +1759,7 @@ void test_blackwell_graph_d3_d5_parity() {
     auto fill_det = [](std::vector<float>& v, uint32_t seed, float scale) {
         uint32_t s = seed;
         for (size_t i = 0; i < v.size(); ++i) {
-            s = s * 1664525u + 1013904223u;
+            extensa::tests::lcg_next(s);
             const float u = static_cast<float>((s >> 8) & 0xFFFFu) / 32768.0f - 1.0f;
             v[i] = u * scale;
         }
@@ -2458,7 +2410,7 @@ void test_blackwell_graph_d3_d5_parity() {
             std::memset(h_slot.data(), 0, h_slot.size());
             uint32_t st = 0x51A70001u ^ (e * 0x9E3779B9u);
             auto next_u32 = [&]() -> uint32_t {
-                st = st * 1664525u + 1013904223u;
+                extensa::tests::lcg_next(st);
                 return st;
             };
             auto fill_fp4_data = [&](uint64_t off, uint64_t bytes) {
@@ -2837,17 +2789,11 @@ void test_blackwell_graph_d3_d5_parity() {
             }
         } restore_overrides;
 
-        auto f32_to_bf16 = [](float f) -> uint16_t {
-            uint32_t u = 0u;
-            std::memcpy(&u, &f, 4);
-            u += 0x7FFFu + ((u >> 16) & 1u);
-            return static_cast<uint16_t>(u >> 16);
-        };
         auto fill_bf16 = [&](std::vector<uint16_t>& v, uint32_t seed, float sc) {
             for (size_t i = 0; i < v.size(); ++i) {
                 const uint32_t h = static_cast<uint32_t>(i * 2654435761u) ^ seed;
                 const float x = (static_cast<float>(h & 0xFFFFu) / 32768.0f - 1.0f) * sc;
-                v[i] = f32_to_bf16(x);
+                v[i] = extensa::tests::f32_to_bf16_rn(x);
             }
         };
         auto fill_f32 = [](std::vector<float>& v, uint32_t seed, float sc) {
@@ -3718,11 +3664,10 @@ void test_real_qwen4_idle_think_compact() {
     {
         Qwen4Engine eng;
         EXTENSA_ASSERT_MSG(eng.init(&w, 4096u, err, nullptr, 64, 16, /*q4_kv=*/false), err.c_str());
-        // Preload all VRAM expert cache slots via a PID-unique temporary warm profile so borrowed tail slots
+        // Preload all VRAM expert cache slots via a temporary warm profile so borrowed tail slots
         // [active_slots..n_slots) are occupied (slot_to_expert_[s] >= 0) and restore_borrowed_slots dispatches H2D restores.
-        const auto prof_fs_path =
-            std::filesystem::temp_directory_path() /
-            ("extensa_real_compact_warm_" + std::to_string(compat::current_pid()) + ".bin");
+        const extensa::tests::TempDir temp("extensa-real-compact-warm");
+        const auto prof_fs_path = temp.path() / "profile.bin";
         const std::string prof_path = prof_fs_path.string();
         {
             std::ofstream ofs(prof_fs_path, std::ios::binary | std::ios::trunc);
@@ -3740,8 +3685,6 @@ void test_real_qwen4_idle_think_compact() {
         }
         uint32_t warm_loaded = 0;
         const bool warm_ok = eng.load_warm_profile(prof_path, err, &warm_loaded);
-        std::error_code rm_ec;
-        std::filesystem::remove(prof_fs_path, rm_ec);
         EXTENSA_ASSERT_MSG(warm_ok, err.c_str());
         EXTENSA_ASSERT(warm_loaded > 512u);
 

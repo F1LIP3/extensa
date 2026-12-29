@@ -1,3 +1,4 @@
+#include "support/scoped_env.hpp"
 #include "test_common.hpp"
 #include <thread>
 #include <type_traits>
@@ -178,15 +179,7 @@ bool moe_stream8_enabled();  // defined in gemv_moe_nvfp4_decode.cu (internal; t
 }
 
 namespace w4b1 {
-inline float f16_to_f32(uint16_t h) {
-    const uint32_t sign = (h >> 15) & 1u, exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;
-    float v;
-    if (exp == 0u) v = std::ldexp(static_cast<float>(man), -24);
-    else if (exp == 31u) v = man ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
-    else v = std::ldexp(1.0f + static_cast<float>(man) / 1024.0f, static_cast<int>(exp) - 15);
-    return sign ? -v : v;
-}
-inline float round_f16(float v) { return f16_to_f32(extensa::ops::detail::f32_to_f16_scalar_rn(v)); }
+inline float round_f16(float v) { return extensa::tests::f16_to_f32(extensa::ops::detail::f32_to_f16_scalar_rn(v)); }
 inline float e4m3_to_f32(uint8_t b) {
     const float sign = (b & 0x80u) ? -1.0f : 1.0f;
     const uint32_t exp = (b >> 3) & 0xFu, man = b & 0x7u;
@@ -194,18 +187,6 @@ inline float e4m3_to_f32(uint8_t b) {
     return sign * std::ldexp(1.0f + static_cast<float>(man) / 8.0f, static_cast<int>(exp) - 7);
 }
 inline float ue8m0_to_f32(uint8_t e) { return e == 0u ? 0.0f : std::ldexp(1.0f, static_cast<int>(e) - 127); }
-inline uint16_t f32_to_bf16_rn(float f) {
-    uint32_t bits = 0;
-    std::memcpy(&bits, &f, 4);
-    bits += 0x7FFFu + ((bits >> 16) & 1u);
-    return static_cast<uint16_t>(bits >> 16);
-}
-inline float bf16_to_f32(uint16_t b) {
-    const uint32_t bits = static_cast<uint32_t>(b) << 16;
-    float f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
 constexpr float kFp4Lut[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
                                -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
 struct Cmp {
@@ -525,7 +506,7 @@ static void test_w4_shared_expert_mxfp8_b1_b8() {
     for (auto& b : ds) b = static_cast<uint8_t>(121u + rng() % 3u);
     std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
     std::vector<uint16_t> eg(Hd);
-    for (auto& v : eg) v = w4b1::f32_to_bf16_rn(0.05f * ud(rng));
+    for (auto& v : eg) v = extensa::tests::f32_to_bf16_rn(0.05f * ud(rng));
     std::vector<float> h_x(Bmax * Hd);
     for (float& v : h_x) v = ud(rng);
 
@@ -536,7 +517,7 @@ static void test_w4_shared_expert_mxfp8_b1_b8() {
         double gsum = 0.0;
         for (uint32_t k = 0; k < Hd; ++k) {
             xh[k] = w4b1::round_f16(h_x[b * Hd + k]);
-            gsum += static_cast<double>(w4b1::bf16_to_f32(eg[k])) * h_x[b * Hd + k];
+            gsum += static_cast<double>(extensa::tests::bf16_to_f32(eg[k])) * h_x[b * Hd + k];
         }
         ref_gs[b] = static_cast<float>(gsum);
         for (uint32_t r = 0; r < Ii; ++r) {
@@ -1926,41 +1907,23 @@ static void test_phase14b_spec_decode_fuse() {
     using namespace extensa::ops;
     using namespace extensa::models::qwen4_moe;
 
-    struct ScopedEnv14B {
-        const char* name;
-        bool had{false};
-        std::string old_val;
-        explicit ScopedEnv14B(const char* k) : name(k) {
-            if (const char* v = std::getenv(k)) {
-                had = true;
-                old_val = v;
-            }
-        }
-        ~ScopedEnv14B() {
-            if (had) compat::set_env(name, old_val.c_str());
-            else compat::unset_env(name);
-        }
-    };
-
     // 1. SAM-Skip DFlash2 adaptive controller, env toggles, backoff (<50%), V=16 credit, and cooldown recovery
     {
-        ScopedEnv14B g_en("EXTENSA_SAM_SKIP_DRAFT");
-        ScopedEnv14B g_mm("EXTENSA_SAM_SKIP_MIN_MATCH");
+        extensa::tests::ScopedEnv g_en("EXTENSA_SAM_SKIP_DRAFT", nullptr);
+        extensa::tests::ScopedEnv g_mm("EXTENSA_SAM_SKIP_MIN_MATCH", nullptr);
 
-        compat::unset_env("EXTENSA_SAM_SKIP_DRAFT");
-        compat::unset_env("EXTENSA_SAM_SKIP_MIN_MATCH");
         EXTENSA_ASSERT(SamSkipController::env_enabled());
         EXTENSA_ASSERT(SamSkipController::env_min_match() == 5u);
         EXTENSA_ASSERT(!SamSkipController::env_min_match_explicit());
-        compat::set_env("EXTENSA_SAM_SKIP_DRAFT", "0");
-        compat::set_env("EXTENSA_SAM_SKIP_MIN_MATCH", "7");
+        g_en.set("0");
+        g_mm.set("7");
         EXTENSA_ASSERT(!SamSkipController::env_enabled());
         EXTENSA_ASSERT(SamSkipController::env_min_match() == 7u);
         EXTENSA_ASSERT(SamSkipController::env_min_match_explicit());
 
-        compat::set_env("EXTENSA_SAM_SKIP_MIN_MATCH", "1");
+        g_mm.set("1");
         EXTENSA_ASSERT(SamSkipController::env_min_match() == 3u);
-        compat::set_env("EXTENSA_SAM_SKIP_MIN_MATCH", "999");
+        g_mm.set("999");
         EXTENSA_ASSERT(SamSkipController::env_min_match() == 64u);
 
         SamSkipController ctrl;
@@ -2461,12 +2424,6 @@ static void test_phase10_cost_model_and_reanchor() {
         EXTENSA_ASSERT(tok2[kB] != tok2[0]);
 
         // Independent CPU bilinear Markov walk for Branch B continuation (pos 1 and pos 2 from tok2[kB])
-        auto bf16_to_f32 = [](uint16_t u) {
-            uint32_t bits = static_cast<uint32_t>(u) << 16;
-            float f = 0.0f;
-            std::memcpy(&f, &bits, sizeof(f));
-            return f;
-        };
         int32_t cpu_prev = tok2[kB];
         for (uint32_t s = 0u; s < 2u; ++s) {
             const uint32_t p = 1u + s;
@@ -2476,8 +2433,8 @@ static void test_phase10_cost_model_and_reanchor() {
                 const int32_t cid = h_cids[p * kTopK + c];
                 float dot = 0.0f;
                 for (uint32_t r = 0u; r < kRank; ++r) {
-                    const float ph = bf16_to_f32(hp[static_cast<size_t>(cpu_prev) * kRank + r]) * h_selh[p * kRank + r];
-                    dot += ph * bf16_to_f32(hs[static_cast<size_t>(cid) * kRank + r]);
+                    const float ph = extensa::tests::bf16_to_f32(hp[static_cast<size_t>(cpu_prev) * kRank + r]) * h_selh[p * kRank + r];
+                    dot += ph * extensa::tests::bf16_to_f32(hs[static_cast<size_t>(cid) * kRank + r]);
                 }
                 const float sc = h_clp[p * kTopK + c] + dot;
                 if (sc > best_sc) {

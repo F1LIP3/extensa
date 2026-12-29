@@ -36,6 +36,13 @@ jobs:
           python3 -B scripts/check_env_docs.py --self-test
           python3 -B scripts/check_env_docs.py
 
+      - name: Check CLI parity and test hygiene
+        run: |
+          python3 scripts/check_cli_parity.py
+          python3 scripts/check_cli_parity.py --self-test
+          python3 scripts/check_hygiene.py
+          python3 scripts/check_hygiene.py --self-test
+
   build-linux:
     runs-on: ubuntu-24.04
     strategy:
@@ -54,6 +61,18 @@ jobs:
             cuda_arch: "89"
             extra_flags: "--asan --ubsan"
             env_asan: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
+          - name: gcc-tsan
+            cxx: g++
+            cuda: '12.8.0'
+            cuda_arch: "89"
+            extra_flags: "--tsan"
+            env_asan: ""
+          - name: clang-npu
+            cxx: clang++
+            cuda: '12.8.0'
+            cuda_arch: "89"
+            extra_flags: "--enable-npu-vision"
+            env_asan: ""
           - name: gcc-cuda13-sm120a
             cxx: g++
             cuda: '13.1.0'
@@ -75,6 +94,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build liburing-dev libpcre2-dev
+
+      - name: Install Clang if needed
+        if: matrix.name == 'clang-npu'
+        run: |
+          if ! command -v clang++ >/dev/null; then
+            sudo apt-get install -y clang
+          fi
 
       - name: Install CUDA Toolkit (${{ matrix.cuda }})
         # Jimver/cuda-toolkit v0.2.36, pinned by commit.

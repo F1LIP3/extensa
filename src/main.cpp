@@ -1,4 +1,5 @@
 #include "extensa/cli_args.hpp"
+#include "extensa/version.hpp"
 #include "extensa/core/agent_setup.hpp"
 #include "extensa/core/auto_config.hpp"
 #include "extensa/core/expert_store.hpp"
@@ -15,7 +16,7 @@
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
-#include "core/cache_paths.hpp"
+#include "extensa/core/detail/cache_paths.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "extensa/models/qwen4_moe/config.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"

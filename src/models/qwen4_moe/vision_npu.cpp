@@ -1,5 +1,5 @@
 #include "extensa/models/qwen4_moe/vision_npu.hpp"
-#include "vision_npu_probe.hpp"
+#include "extensa/models/qwen4_moe/detail/vision_npu_probe.hpp"
 
 #include "extensa/core/runtime_config.hpp"
 #include "extensa/core/win_compat.hpp"

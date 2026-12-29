@@ -1,3 +1,4 @@
+#include "support/scoped_env.hpp"
 #include "test_common.hpp"
 #include "extensa/models/qwen4_moe/ops_gdn.hpp"
 #include "extensa/ops/detail/fp16_scalar.hpp"
@@ -229,17 +230,6 @@ void test_phase2_kernels_parity() {
     VramArena vram;
     EXTENSA_ASSERT_MSG(vram.init(32ull << 20, err), err.c_str());
 
-    auto f32_to_bf16 = [](float v) -> uint16_t {
-        uint32_t b = 0;
-        std::memcpy(&b, &v, 4);
-        return static_cast<uint16_t>((b + 0x7FFFu + ((b >> 16) & 1u)) >> 16);
-    };
-    auto bf16_to_f32 = [](uint16_t h) -> float {
-        uint32_t b = static_cast<uint32_t>(h) << 16;
-        float v = 0.0f;
-        std::memcpy(&v, &b, 4);
-        return v;
-    };
 
     // 1. BF16 GEMV & FP8 GEMV parity
     {
@@ -251,8 +241,8 @@ void test_phase2_kernels_parity() {
             double acc = 0.0;
             for (uint32_t c = 0; c < C; ++c) {
                 const float wv = std::sin(static_cast<float>(r * 17 + c * 5) * 0.07f);
-                h_w[r * C + c] = f32_to_bf16(wv);
-                acc += static_cast<double>(bf16_to_f32(h_w[r * C + c])) * static_cast<double>(h_x[c]);
+                h_w[r * C + c] = extensa::tests::f32_to_bf16_rn(wv);
+                acc += static_cast<double>(extensa::tests::bf16_to_f32(h_w[r * C + c])) * static_cast<double>(h_x[c]);
             }
             ref_y[r] = static_cast<float>(acc);
         }
@@ -913,19 +903,8 @@ static void test_sm61_moe_tiled_impl(const uint32_t* counts, uint32_t n_experts,
     auto* d_isc = static_cast<float*>(vram.alloc(static_cast<size_t>(total_pairs) * (inter >> 4) * 4u, 256));
     auto* d_out_t = static_cast<float*>(vram.alloc(static_cast<size_t>(batch) * hidden * 4u, 256));
     auto* d_out_r = static_cast<float*>(vram.alloc(static_cast<size_t>(batch) * hidden * 4u, 256));
-    auto set_env_var = [](const char* k, const char* v) {
-#ifdef _WIN32
-        _putenv_s(k, v ? v : "");
-#else
-        if (v) setenv(k, v, 1);
-        else unsetenv(k);
-#endif
-    };
-    const char* prev_raw = std::getenv("EXTENSA_SM61_MOE_TILED");
-    const bool had_prev = (prev_raw != nullptr);
-    const std::string prev_val = had_prev ? std::string(prev_raw) : std::string();
     auto run = [&](bool tiled, float* out) {
-        set_env_var("EXTENSA_SM61_MOE_TILED", tiled ? "1" : "0");
+        extensa::tests::ScopedEnv moe_tiled("EXTENSA_SM61_MOE_TILED", tiled ? "1" : "0");
         EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped_q8(
                                d_ptr, d_uoff, d_ucnt, n_experts, d_ptok, d_pw,
                                d_x, d_xq8, d_xsc, d_iq8, d_isc, out,
@@ -935,7 +914,6 @@ static void test_sm61_moe_tiled_impl(const uint32_t* counts, uint32_t n_experts,
                                /*zero_out=*/true, /*x_q8_ready=*/false, /*num_unique_dev=*/nullptr,
                                gate_softcap, up_softcap, tiled ? max_cnt : 0u),
                            err.c_str());
-        set_env_var("EXTENSA_SM61_MOE_TILED", had_prev ? prev_val.c_str() : nullptr);
     };
     run(true, d_out_t);
     run(false, d_out_r);
@@ -1019,13 +997,8 @@ void test_phase6_kernels() {
         constexpr uint32_t B = 6, H = 2048, HC = 4, SD = H * HC, LR = 256;
         std::vector<uint16_t> h_down_bf16(LR * SD), h_up_bf16(SD * LR);
         std::vector<float> h_xn(B * SD);
-        auto to_bf16 = [](float v) {
-            uint32_t bits;
-            std::memcpy(&bits, &v, 4);
-            return static_cast<uint16_t>(bits >> 16);
-        };
-        for (size_t i = 0; i < h_down_bf16.size(); ++i) h_down_bf16[i] = to_bf16(std::sin(static_cast<float>(i) * 0.0073f) * 0.25f);
-        for (size_t i = 0; i < h_up_bf16.size(); ++i) h_up_bf16[i] = to_bf16(std::cos(static_cast<float>(i) * 0.0097f) * 0.25f);
+        for (size_t i = 0; i < h_down_bf16.size(); ++i) h_down_bf16[i] = extensa::tests::f32_to_bf16_trunc(std::sin(static_cast<float>(i) * 0.0073f) * 0.25f);
+        for (size_t i = 0; i < h_up_bf16.size(); ++i) h_up_bf16[i] = extensa::tests::f32_to_bf16_trunc(std::cos(static_cast<float>(i) * 0.0097f) * 0.25f);
         for (size_t i = 0; i < h_xn.size(); ++i) h_xn[i] = std::sin(static_cast<float>(i) * 0.0113f);
 
         auto* d_tmp_bf16 = static_cast<uint16_t*>(arena.alloc(SD * LR * 2));
@@ -1120,19 +1093,13 @@ void test_phase6_kernels() {
         std::vector<uint16_t> h_f16(B * H);
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_f16.data(), d_mix_f16, B * H * 2, err), err.c_str());
         // Exact CPU BF16 reference (h_ref above used quantized Q6 m_down_q6 + FP8 m_up).
-        auto bf16_to_f32 = [](uint16_t bits) {
-            uint32_t u = static_cast<uint32_t>(bits) << 16;
-            float v = 0.0f;
-            std::memcpy(&v, &u, sizeof(v));
-            return v;
-        };
         std::vector<float> h_bf16_ref(B * H, 0.0f);
         std::vector<float> lo_cpu(LR), gate_cpu(SD);
         for (uint32_t b = 0; b < B; ++b) {
             for (uint32_t r = 0; r < LR; ++r) {
                 double acc = 0.0;
                 for (uint32_t c = 0; c < SD; ++c) {
-                    acc += static_cast<double>(bf16_to_f32(h_down_bf16[static_cast<size_t>(r) * SD + c])) *
+                    acc += static_cast<double>(extensa::tests::bf16_to_f32(h_down_bf16[static_cast<size_t>(r) * SD + c])) *
                            static_cast<double>(h_xn[static_cast<size_t>(b) * SD + c]);
                 }
                 const float x = static_cast<float>(acc) / static_cast<float>(HC);
@@ -1141,7 +1108,7 @@ void test_phase6_kernels() {
             for (uint32_t d = 0; d < SD; ++d) {
                 double acc = 0.0;
                 for (uint32_t r = 0; r < LR; ++r) {
-                    acc += static_cast<double>(bf16_to_f32(h_up_bf16[static_cast<size_t>(d) * LR + r])) *
+                    acc += static_cast<double>(extensa::tests::bf16_to_f32(h_up_bf16[static_cast<size_t>(d) * LR + r])) *
                            static_cast<double>(lo_cpu[r]);
                 }
                 gate_cpu[d] = static_cast<float>(acc);
@@ -1170,13 +1137,10 @@ void test_phase6_kernels() {
         constexpr uint32_t B = 6, H = 2048, INTER = 512;
         std::vector<uint16_t> h_g(INTER * H), h_u(INTER * H), h_d(H * INTER), h_eg(H);
         std::vector<float> h_x(B * H);
-        auto to_bf16 = [](float v) {
-            uint32_t bits; std::memcpy(&bits, &v, 4); return static_cast<uint16_t>(bits >> 16);
-        };
-        for (size_t i = 0; i < h_g.size(); ++i) h_g[i] = to_bf16(std::sin(static_cast<float>(i) * 0.0053f) * 0.25f);
-        for (size_t i = 0; i < h_u.size(); ++i) h_u[i] = to_bf16(std::cos(static_cast<float>(i) * 0.0071f) * 0.25f);
-        for (size_t i = 0; i < h_d.size(); ++i) h_d[i] = to_bf16(std::sin(static_cast<float>(i) * 0.0093f) * 0.25f);
-        for (size_t i = 0; i < h_eg.size(); ++i) h_eg[i] = to_bf16(std::cos(static_cast<float>(i) * 0.013f) * 0.5f);
+        for (size_t i = 0; i < h_g.size(); ++i) h_g[i] = extensa::tests::f32_to_bf16_trunc(std::sin(static_cast<float>(i) * 0.0053f) * 0.25f);
+        for (size_t i = 0; i < h_u.size(); ++i) h_u[i] = extensa::tests::f32_to_bf16_trunc(std::cos(static_cast<float>(i) * 0.0071f) * 0.25f);
+        for (size_t i = 0; i < h_d.size(); ++i) h_d[i] = extensa::tests::f32_to_bf16_trunc(std::sin(static_cast<float>(i) * 0.0093f) * 0.25f);
+        for (size_t i = 0; i < h_eg.size(); ++i) h_eg[i] = extensa::tests::f32_to_bf16_trunc(std::cos(static_cast<float>(i) * 0.013f) * 0.5f);
         for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = std::sin(static_cast<float>(i) * 0.017f);
 
         auto* d_tmp = static_cast<uint16_t*>(arena.alloc(H * INTER * 2));
@@ -1367,25 +1331,14 @@ void test_phase6_kernels() {
     // 6. Q6_32 quantizer + Blackwell TC gemv_q6 / gemv_q6_batch (small & large) + cuBLAS gemm_q6_batch vs BF16 & FP8!
     {
         arena.reset();
-        auto to_bf16 = [](float v) {
-            uint32_t bits;
-            std::memcpy(&bits, &v, 4);
-            return static_cast<uint16_t>(bits >> 16);
-        };
-        auto from_bf16 = [](uint16_t b) {
-            uint32_t bits = static_cast<uint32_t>(b) << 16;
-            float f;
-            std::memcpy(&f, &bits, 4);
-            return f;
-        };
         constexpr uint32_t R = 2048, C = 1024, B = 6;
         std::vector<uint16_t> h_w_bf16(R * C);
         std::vector<float> h_w(R * C), h_x(B * C);
         for (size_t i = 0; i < h_w.size(); ++i) {
             const float v = std::sin(static_cast<float>(i) * 0.0137f) * 0.4f +
                             std::cos(static_cast<float>(i) * 0.0311f) * 0.15f;
-            h_w_bf16[i] = to_bf16(v);
-            h_w[i] = from_bf16(h_w_bf16[i]);
+            h_w_bf16[i] = extensa::tests::f32_to_bf16_trunc(v);
+            h_w[i] = extensa::tests::bf16_to_f32(h_w_bf16[i]);
         }
         for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = std::sin(static_cast<float>(i) * 0.0193f);
 

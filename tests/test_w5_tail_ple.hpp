@@ -12,6 +12,7 @@
 //      replicate_embed_bf16_to_hc + rmsnorm_per_stream with max_abs < 1e-4 (R / xn).
 #pragma once
 
+#include "support/quant_helpers.hpp"
 #include "extensa/core/assert.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
@@ -37,34 +38,21 @@ using namespace extensa::models::qwen4_moe;  // makes `kernels::` visible
 
 namespace {
 
-// Deterministic splitmix-style fill (same generator family as the phase-14A tests).
+// Deterministic fill using the same two-uniform distribution as the phase-14A tests.
 inline void fill_det(std::vector<float>& v, uint32_t seed, float scale) {
-    uint64_t st = 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(seed) * 0xBF58476D1CE4E5B9ull;
+    extensa::tests::Xorshift64 rng(0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(seed) * 0xBF58476D1CE4E5B9ull);
     for (float& x : v) {
-        st ^= st >> 12;
-        st ^= st << 25;
-        st ^= st >> 27;
-        const uint32_t r0 = static_cast<uint32_t>((st * 0x2545F4914F6CDD1Dull) >> 32);
-        st ^= st >> 12;
-        st ^= st << 25;
-        st ^= st >> 27;
-        const uint32_t r1 = static_cast<uint32_t>((st * 0x2545F4914F6CDD1Dull) >> 32);
-        const float u0 = static_cast<float>(r0 & 0xFFFFu) / 32768.0f - 1.0f;
-        const float u1 = static_cast<float>(r1 & 0xFFFFu) / 32768.0f - 1.0f;
+        const uint32_t first = rng.next_u32();
+        const uint32_t second = rng.next_u32();
+        const float u0 = static_cast<float>(first & 0xFFFFu) / 32768.0f - 1.0f;
+        const float u1 = static_cast<float>(second & 0xFFFFu) / 32768.0f - 1.0f;
         x = (u0 + u1) * 0.5f * scale;
     }
 }
 
-inline uint16_t f32_to_bf16_rn(float v) {
-    uint32_t u = 0;
-    std::memcpy(&u, &v, sizeof(u));
-    u += 0x7FFFu + ((u >> 16) & 1u);
-    return static_cast<uint16_t>(u >> 16);
-}
-
 inline std::vector<uint16_t> to_bf16_vec(const std::vector<float>& src) {
     std::vector<uint16_t> dst(src.size());
-    for (size_t i = 0; i < src.size(); ++i) dst[i] = f32_to_bf16_rn(src[i]);
+    for (size_t i = 0; i < src.size(); ++i) dst[i] = extensa::tests::f32_to_bf16_rn(src[i]);
     return dst;
 }
 

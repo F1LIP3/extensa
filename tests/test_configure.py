@@ -95,6 +95,15 @@ class ArchitectureTest(unittest.TestCase):
         lines_w, _ = configure.generate_linux_ninja(_linux_args(werror=True), ["qwen4_moe"], [], [], [])
         cxxflags_w = [line for line in lines_w if line.startswith("cxxflags = ")][0]
         self.assertIn("-Werror", cxxflags_w)
+        self.assertNotIn("-Wno-error=tsan", cxxflags_w)
+
+        with patch("configure.subprocess.check_output", return_value="15\n"):
+            lines_tsan, _ = configure.generate_linux_ninja(
+                _linux_args(werror=True, tsan=True), ["qwen4_moe"], [], [], []
+            )
+        cxxflags_tsan = next(line for line in lines_tsan if line.startswith("cxxflags = "))
+        for flag in ("-fsanitize=thread", "-Werror", "-Wno-error=tsan", "-Wno-error=null-dereference"):
+            self.assertIn(flag, cxxflags_tsan.split())
 
     def test_linux_asan_tsan_conflict(self):
         with self.assertRaisesRegex(SystemExit, "--asan and --tsan"):

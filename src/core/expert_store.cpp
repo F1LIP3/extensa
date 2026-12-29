@@ -1,5 +1,5 @@
 #include "extensa/core/expert_store.hpp"
-#include "cache_paths.hpp"
+#include "extensa/core/detail/cache_paths.hpp"
 
 #include <algorithm>
 #include <atomic>

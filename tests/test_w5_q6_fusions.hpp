@@ -7,6 +7,8 @@
 // extensa::ops) and forward-declared here; Wave 5B promotes them to
 // include/extensa/ops/gemv.hpp and wires engine_decode.cpp.
 
+#include "support/device_buffer.hpp"
+#include "support/quant_helpers.hpp"
 #include "extensa/core/assert.hpp"
 #include "extensa/ops/fp8_pack.hpp"
 #include "extensa/ops/gemv.hpp"
@@ -32,38 +34,16 @@ namespace extensa::ops {
 namespace extensa::tests {
 namespace w5_q6_detail {
 
-inline uint16_t w5_f32_to_bf16(float v) {
-    uint32_t bits = 0;
-    std::memcpy(&bits, &v, 4);
-    return static_cast<uint16_t>(bits >> 16);
-}
-
-inline uint32_t w5_lcg(uint32_t& s) {
-    s = s * 1664525u + 1013904223u;
-    return s;
-}
-
 // Deterministic uniform in [-0.5, 0.5).
 inline float w5_uniform(uint32_t& s) {
-    return static_cast<float>(w5_lcg(s) >> 8) * (1.0f / 16777216.0f) - 0.5f;
+    return static_cast<float>(extensa::tests::lcg_next(s) >> 8) * (1.0f / 16777216.0f) - 0.5f;
 }
 
 // Tracked device allocations, freed at scope exit.
 struct W5Alloc {
-    std::vector<void*> bufs;
-    W5Alloc() = default;
-    void* alloc(size_t bytes) {
-        void* p = nullptr;
-        const cudaError_t e = cudaMalloc(&p, bytes);
-        EXTENSA_ASSERT_MSG(e == cudaSuccess && p != nullptr, "w5 cudaMalloc failed");
-        bufs.push_back(p);
-        return p;
-    }
-    ~W5Alloc() {
-        for (void* p : bufs) cudaFree(p);
-    }
-    W5Alloc(const W5Alloc&) = delete;
-    W5Alloc& operator=(const W5Alloc&) = delete;
+    std::vector<DeviceBuffer<uint8_t>> buffers;
+
+    void* alloc(size_t bytes) { return buffers.emplace_back(bytes).get(); }
 };
 
 inline void w5_h2d(void* dst, const void* src, size_t bytes) {
@@ -105,9 +85,9 @@ inline void test_w5_f1_hc_residual_parity() {
     // hc_norm gamma [4, 2048].
     uint32_t s0 = 0x5A5A5A5Au;
     std::vector<uint16_t> h_down(LR * SD), h_up(SD * LR), h_inj(HC * SD);
-    for (auto& v : h_down) v = w5_f32_to_bf16(w5_uniform(s0) * 0.25f);
-    for (auto& v : h_up) v = w5_f32_to_bf16(w5_uniform(s0) * 0.25f);
-    for (auto& v : h_inj) v = w5_f32_to_bf16(w5_uniform(s0) * 0.25f);
+    for (auto& v : h_down) v = extensa::tests::f32_to_bf16_trunc(w5_uniform(s0) * 0.25f);
+    for (auto& v : h_up) v = extensa::tests::f32_to_bf16_trunc(w5_uniform(s0) * 0.25f);
+    for (auto& v : h_inj) v = extensa::tests::f32_to_bf16_trunc(w5_uniform(s0) * 0.25f);
     std::vector<float> h_gamma(HC * H);
     for (auto& v : h_gamma) v = 0.5f + w5_uniform(s0);
 
@@ -253,7 +233,7 @@ inline void test_w5_f1_hc_residual_parity() {
         for (auto& v : h_in2) v = w5_uniform(s2) * 2.0f;
         for (size_t i = 0; i < h_gam2.size(); ++i) h_gam2[i] = 0.5f + w5_uniform(s2) * 0.5f;
         std::vector<uint16_t> h_inj2(HC * SD);
-        for (size_t i = 0; i < h_inj2.size(); ++i) h_inj2[i] = w5_f32_to_bf16(w5_uniform(s2) * 0.25f);
+        for (size_t i = 0; i < h_inj2.size(); ++i) h_inj2[i] = extensa::tests::f32_to_bf16_trunc(w5_uniform(s2) * 0.25f);
 
         void* d_R2 = al.alloc(B * HC * H * 4);
         w5_h2d(d_R2, h_R2.data(), B * HC * H * 4);
@@ -372,7 +352,7 @@ inline void test_w5_f3_gdn_out_b1_parity() {
 
     uint32_t s0 = 0xCAFEBABEu;
     std::vector<uint16_t> h_w(ROWS * COLS);
-    for (auto& v : h_w) v = w5_f32_to_bf16(w5_uniform(s0) * 0.125f);
+    for (auto& v : h_w) v = extensa::tests::f32_to_bf16_trunc(w5_uniform(s0) * 0.125f);
     std::vector<float> h_attn(COLS), h_z(COLS), h_gamma(HD);
     for (size_t i = 0; i < COLS; ++i) h_attn[i] = std::sin(static_cast<float>(i) * 0.0107f);
     for (size_t i = 0; i < COLS; ++i) h_z[i] = w5_uniform(s0) * 2.0f;
@@ -447,8 +427,8 @@ inline void test_w5_f6_ple_key_val_parity() {
 
     uint32_t s0 = 0xF00DBEEFu;
     std::vector<uint16_t> h_k(KROWS * COLS), h_v(VROWS * COLS);
-    for (auto& v : h_k) v = w5_f32_to_bf16(w5_uniform(s0) * 0.125f);
-    for (auto& v : h_v) v = w5_f32_to_bf16(w5_uniform(s0) * 0.125f);
+    for (auto& v : h_k) v = extensa::tests::f32_to_bf16_trunc(w5_uniform(s0) * 0.125f);
+    for (auto& v : h_v) v = extensa::tests::f32_to_bf16_trunc(w5_uniform(s0) * 0.125f);
 
     void* d_k_bf16 = al.alloc(KROWS * COLS * 2);
     w5_h2d(d_k_bf16, h_k.data(), KROWS * COLS * 2);
@@ -475,7 +455,7 @@ inline void test_w5_f6_ple_key_val_parity() {
     // Wave 5B review 6b/9d: full 0..255 byte range, skipping the two FP8 NaN encodings
     // (0x7F, 0xFF); values >= 128 carry the sign bit, so negative FP8 weights are covered.
     for (size_t i = 0; i < COLS; ++i) {
-        uint32_t cand = w5_lcg(s0) % 254u;  // 0..253
+        uint32_t cand = extensa::tests::lcg_next(s0) % 254u;  // 0..253
         if (cand >= 127u) ++cand;           // -> {0..126} u {128..254}, skipping 127 and 255
         h_fp8[i] = static_cast<uint8_t>(cand);
     }

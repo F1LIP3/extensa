@@ -67,7 +67,7 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/models/mistral5/config.cpp`, `weights.cpp`, `lora.cpp` | Mistral 5 config parsing, safetensors/MXFP4/MXFP8/Q6 weight loading & packing, LoRA |
 | `src/server/` | OpenAI/Anthropic/Gemini-compatible HTTP server (`http_server.cpp`), Anthropic/Gemini/Mistral protocols, tool calling, JSON grammar |
 | `src/tokenizer/` | tiktoken-style BPE + Mistral Tekken tokenizer (`tiktoken_bpe.cpp`, PCRE2, chat templates & tool syntax for Qwen4 and Tekken) |
-| `src/core/cache_paths.hpp` | Shared `extensa_cache_root()` & XDG warm-profile path builder (optional LoRA key, legacy fallback) |
+| `include/extensa/core/detail/cache_paths.hpp` | Shared `extensa_cache_root()` & XDG warm-profile path builder (optional LoRA key, legacy fallback) |
 | `tests/` | `extensa-test` sources: `test_main.cpp` (CLI/agent_setup/warm-path tests + registry), `test_core_server_{cache,protocol,serve}.cpp` (CPU-only), `test_qwen4_*` + `test_prefill_qsa.cu` (`qwen4_moe`), `test_mistral5_*.cpp` (`mistral5`); standalone Vulkan suite: `vulkan_test.hpp`, `test_vulkan_*.cpp` (`extensa-vulkan-test`); `test_configure.py` (unittest) |
 | `tools/` | Dev-only Python verification harnesses: `bench_ab.py` (A/B/B/A judge), `bench_suite.py` (chat + long-context suite, `suites/`), `eval_kld.py` (deterministic KLD + `p95`/`max` over `dump-logits`), `lora_eval_gate.py` (LoRA release gate), `mistral5_gold_oracle.py` |
 | `.github/workflows/` | `ci-linux.yml` (CUDA 12.8/13.1, `--vulkan` + shader validation, tool/env/header/kernel-resource self-tests), `ci-windows.yml` (3 CUDA MSVC configs + `--vulkan`), `release.yml` (tag-triggered draft Linux tarballs) |

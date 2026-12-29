@@ -1,20 +1,18 @@
-#include "../src/core/cache_paths.hpp"
-#include "../src/core/setup/setup_internal.hpp"
+#include "test_common.hpp"
+#include "support/scoped_env.hpp"
+#include "support/temp_dir.hpp"
+#include "extensa/version.hpp"
+#include "extensa/core/detail/cache_paths.hpp"
+#include "extensa/core/detail/setup_internal.hpp"
 #include "extensa/cli_args.hpp"
 #ifdef EXTENSA_MODEL_MISTRAL5
 #include "extensa/models/mistral5/config.hpp"
 #endif
-#include "test_common.hpp"
 #include "extensa/core/agent_setup.hpp"
 #include "extensa/core/json.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 #include <filesystem>
 #include <fstream>
-#ifdef _WIN32
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
 #include "test_fp16_scalar.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "extensa/models/qwen4_moe/lora.hpp"
@@ -25,17 +23,16 @@
 #include "test_w2_prefill.hpp"
 #include "test_w5c_unified_spec.hpp"
 #include "test_nvme_spill_cpu.hpp"
-#include "../src/models/qwen4_moe/vision_npu_probe.hpp"
+#include "extensa/models/qwen4_moe/detail/vision_npu_probe.hpp"
 #endif
 
 #include <cstring>
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 static void test_lora_partial_cpu() {
-    namespace fs = std::filesystem;
     using namespace extensa::models::qwen4_moe;
-    const auto dir = fs::temp_directory_path() / ("extensa_partial_" + std::to_string(extensa::compat::current_pid()));
-    fs::create_directories(dir);
+    const extensa::tests::TempDir temp("extensa-partial-lora");
+    const auto& dir = temp.path();
     std::ofstream(dir / "adapter_config.json") << R"({"peft_type":"LORA","r":1,"lora_alpha":1})";
     const std::string header = R"({
         "model.layers.0.mlp.experts.base_layer.lora_A.weight":{"dtype":"F32","shape":[2,1],"data_offsets":[0,8]},
@@ -62,7 +59,6 @@ static void test_lora_partial_cpu() {
     EXTENSA_ASSERT(adapter.maybe_merge_cpu(&weight, "model.layers.0.mlp.shared_expert.up_proj.weight", 1, 1, err));
     EXTENSA_ASSERT(weight == 0x3f80 && adapter.verify_all_applied(err));
     adapter.close();
-    fs::remove_all(dir);
     std::printf("[PASS] strict and partial routed-expert LoRA loading and shared-expert CPU merge\n");
 }
 
@@ -206,13 +202,8 @@ static void test_warm_cache_paths() {
     namespace fs = std::filesystem;
     using extensa::warm_cache_path;
     using enum extensa::WarmAccess;
-#ifdef _WIN32
-    const int pid = _getpid();
-#else
-    const int pid = static_cast<int>(getpid());
-#endif
-    const auto tmp = fs::absolute(fs::temp_directory_path()) / ("extensa_warm_" + std::to_string(pid));
-    EXTENSA_ASSERT(fs::create_directory(tmp));
+    const extensa::tests::TempDir temp("extensa-warm");
+    const auto& tmp = temp.path();
     const auto model = tmp / "a" / "same model";
     const auto other = tmp / "b" / "same model";
     fs::create_directories(model);
@@ -244,7 +235,6 @@ static void test_warm_cache_paths() {
     for (auto access : {Read, Write}) {
         EXTENSA_ASSERT(resolve(model, access, xdg.c_str(), "custom.bin") == "custom.bin");
     }
-    fs::remove_all(tmp);
     std::puts("Warm cache path tests passed");
 }
 
@@ -279,15 +269,8 @@ static void test_agent_setup() {
     const auto agents = list_agents();
     EXTENSA_ASSERT(agents.size() == 5u);
 
-#ifdef _WIN32
-    const int pid = _getpid();
-#else
-    const int pid = static_cast<int>(getpid());
-#endif
-    const fs::path tmp_dir = fs::temp_directory_path() / ("extensa_setup_test_" + std::to_string(pid));
-    std::error_code ec;
-    fs::remove_all(tmp_dir, ec);
-    fs::create_directories(tmp_dir, ec);
+    const extensa::tests::TempDir temp("extensa-setup-test");
+    const auto& tmp_dir = temp.path();
 
     // 1. JSON agents (pi, omp, claude-code, opencode): dry-run, apply preserving keys, redaction, check, uninstall.
     for (const char* ag : {"pi", "omp", "claude-code", "opencode"}) {
@@ -1406,12 +1389,13 @@ static void test_agent_setup() {
         const fs::path real = tmp_dir / "dotfiles" / "settings.json";
         const fs::path link = tmp_dir / "linked-settings.json";
         const fs::path sentinel = tmp_dir / "sentinel.txt";
+        std::error_code ec;
         fs::create_directories(real.parent_path(), ec);
         std::ofstream(real) << "{\"keep_me\": 7}\n";
         std::ofstream(sentinel) << "untouched";
         fs::create_symlink(real, link, ec);
         EXTENSA_ASSERT(!ec);
-        const fs::path stale = real.string() + ".extensa-tmp." + std::to_string(pid);
+        const fs::path stale = real.string() + ".extensa-tmp." + std::to_string(extensa::compat::current_pid());
         fs::create_symlink(sentinel, stale, ec);
         EXTENSA_ASSERT(!ec);
         SetupOptions o;
@@ -1451,6 +1435,7 @@ static void test_agent_setup() {
     // 4. Pre-rename failure (unwritable directory) leaves the old config byte-identical and no temp.
     if (::geteuid() != 0) {
         const fs::path ro = tmp_dir / "ro";
+        std::error_code ec;
         fs::create_directories(ro, ec);
         const fs::path cfg = ro / "settings.json";
         const std::string before = "{\"keep_me\": 1}\n";
@@ -1472,7 +1457,6 @@ static void test_agent_setup() {
     }
 #endif
 
-    fs::remove_all(tmp_dir, ec);
     std::printf("[PASS] agent_setup (pi, omp, claude-code, codex, opencode: dry-run/redaction/apply/check/uninstall, "
                 "symlinked target, stale temp, pre-rename failure)\n");
 }
@@ -1481,8 +1465,8 @@ static void test_cli_flag_parsing() {
     using namespace extensa;
     namespace fs = std::filesystem;
     using CliArgv = std::vector<std::string>;
-    const auto temp = fs::temp_directory_path() / ("extensa-cli-test-" + std::to_string(compat::current_pid()));
-    EXTENSA_ASSERT(fs::create_directory(temp));
+    const tests::TempDir temp_dir("extensa-cli-test");
+    const auto& temp = temp_dir.path();
     const std::string missing_model = (temp / "missing-model").string();
 
     // Exercise the same parser and CPU-only preflight used by the executable. Successful
@@ -1628,7 +1612,7 @@ static void test_cli_flag_parsing() {
     expect(srv, {"--sse-keepalive-ms"}, 2, "missing value for --sse-keepalive-ms", "unknown flag");
     expect(gen, {"--sse-keepalive-ms", "100"}, 2, "--sse-keepalive-ms is only valid for serve", nullptr);
     // --version / --help: version string and the warm-profile location line.
-    expect({"--version"}, {}, 0, "extensa 0.9.0", nullptr);
+    expect({"--version"}, {}, 0, (std::string("extensa ") + kExtensaVersion).c_str(), nullptr);
     expect({"--help"}, {}, 0, "extensa/warm-cache/<model>-<hash>.bin", nullptr);
     expect({"--help"}, {}, 0, "[--sse-keepalive-ms N]", nullptr);
     expect({"--help"}, {}, 0, "[--config-path PATH]", nullptr);
@@ -1651,7 +1635,6 @@ static void test_cli_flag_parsing() {
     {
         const fs::path setup_tmp = temp / "setup";
         std::error_code ec;
-        fs::remove_all(setup_tmp, ec);
         fs::create_directories(setup_tmp, ec);
         const fs::path pi_cfg = setup_tmp / "pi.json";
         expect({"setup", "pi", "--apply", "--config-path", pi_cfg.string()}, {}, 0, "Configured pi", nullptr);
@@ -1672,13 +1655,8 @@ static void test_cli_flag_parsing() {
             << "{\"providers\":{\"extensa\":{\"baseUrl\":\"http://127.0.0.1:8087/v1\",\"api\":\"openai-completions\","
                "\"models\":[{\"id\":\"qwen4-35b-a3b\"}]}}}\n";
         auto run_with_home = [&](const fs::path& h, const CliArgv& args) {
-            const char* home = std::getenv("HOME");
-            const std::optional<std::string> previous = home ? std::optional<std::string>(home) : std::nullopt;
-            compat::set_env("HOME", h.string().c_str());
-            const int rc = run_case(args, {}).exit_code;
-            if (previous) compat::set_env("HOME", previous->c_str());
-            else compat::unset_env("HOME");
-            return rc;
+            const tests::ScopedEnv home("HOME", h.string().c_str());
+            return run_case(args, {}).exit_code;
         };
         EXTENSA_ASSERT(run_with_home(fake_home, {"setup", "omp", "--check"}) == 1);  // ignores stale models.json!
         EXTENSA_ASSERT(run_with_home(fake_home, {"setup", "omp", "--apply"}) == 0);
@@ -1693,8 +1671,6 @@ static void test_cli_flag_parsing() {
         EXTENSA_ASSERT(run_with_home(legacy_home, {"setup", "omp", "--apply"}) == 0);
         EXTENSA_ASSERT(!fs::exists(legacy_home / ".omp" / "agent" / "models.yml"));
         EXTENSA_ASSERT(run_with_home(legacy_home, {"setup", "omp", "--check"}) == 0);
-
-        fs::remove_all(setup_tmp, ec);
     }
     // --host: localhost maps to IPv4 loopback; IPv6 and malformed addresses fail before model load.
     expect(srv, {"--host", "localhost"}, 1, nullptr, "WARNING: binding");
@@ -1707,14 +1683,13 @@ static void test_cli_flag_parsing() {
     // Unauthenticated non-loopback bind warns; an API key file suppresses the warning.
     expect(srv, {"--host", "0.0.0.0"}, 1, "WARNING: binding 0.0.0.0:8087 without authentication", nullptr);
     expect(srv, {"--host", "0.0.0.0", "--api-key-file", "/nonexistent-key"}, 1, nullptr, "WARNING: binding");
-    // Optional encoded-prompt check against the real tokenizer (CPU only): EXTENSA_TEST_QWEN4_DIR.
-    if (const char* qw = std::getenv("EXTENSA_TEST_QWEN4_DIR"); qw && *qw) {
+    // Optional encoded-prompt check against the real tokenizer (CPU only): EXTENSA_TEST_MODEL_DIR.
+    if (const char* qw = std::getenv("EXTENSA_TEST_MODEL_DIR"); qw && *qw) {
         const CliArgv t = {"tokenize", qw, "--prompt", "hi", "--effort"};
         expect(t, {"medium"}, 0, "' high'", "' medium'");
         expect(t, {"minimal"}, 0, "' low'", "' minimal'");
         std::printf("[PASS] qwen4 encoded effort (medium -> high, minimal -> low)\n");
     }
-    fs::remove_all(temp);
     std::printf("[PASS] cli flag parsing (--effort table, tokenize dispatch, missing values, --spec-relaxed, "
                 "--deterministic-promotions, --rows-from, --prefill-stride, --sse-keepalive-ms, --version/--help, --host, auth warning)\n");
 }

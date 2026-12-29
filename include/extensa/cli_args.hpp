@@ -1,13 +1,13 @@
 #pragma once
 
+#include "extensa/version.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace extensa {
-
-inline constexpr char kExtensaVersion[] = "0.9.0";
 
 enum class CliAction { Dispatch, Help, Version, Doctor, Setup, Error };
 enum class ModelArch : uint8_t { Unknown, Qwen4Moe, Mistral5 };

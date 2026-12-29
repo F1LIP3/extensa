@@ -1,4 +1,6 @@
 #pragma once
+#include "support/quant_helpers.hpp"
+#include "support/scoped_env.hpp"
 #include <memory>
 
 #include "extensa/core/assert.hpp"
@@ -24,31 +26,6 @@
 #include <vector>
 
 namespace extensa::tests {
-
-struct ScopedEnvGuard {
-    std::string key;
-    std::string prev;
-    bool had_prev{false};
-
-    ScopedEnvGuard(const char* k, const char* val) : key(k) {
-        if (const char* p = std::getenv(k)) {
-            had_prev = true;
-            prev = p;
-        }
-        if (val) {
-            extensa::compat::set_env(k, val);
-        } else {
-            extensa::compat::unset_env(k);
-        }
-    }
-    ~ScopedEnvGuard() {
-        if (had_prev) {
-            extensa::compat::set_env(key.c_str(), prev.c_str());
-        } else {
-            extensa::compat::unset_env(key.c_str());
-        }
-    }
-};
 
 struct SynthSlotLayout {
     uint32_t H;
@@ -170,12 +147,6 @@ inline float fp16_to_f32_ref(uint16_t h) {
     return out;
 }
 
-inline uint16_t f32_to_bf16_ref(float v) {
-    uint32_t u = 0;
-    std::memcpy(&u, &v, sizeof(u));
-    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-}
-
 inline void run_w1_cpu_tests_and_microbench() {
     EXTENSA_ASSERT(test_fp16_scalar_rounding());
     using namespace extensa;
@@ -197,7 +168,7 @@ inline void run_w1_cpu_tests_and_microbench() {
                            "Expected non-zero PCIe gen/width from Linux sysfs");
 #endif
         {
-            ScopedEnvGuard g("EXTENSA_PCIE_SYSFS", "0");
+            ScopedEnv g("EXTENSA_PCIE_SYSFS", "0");
             DeviceInfo dev_off{};
             EXTENSA_ASSERT_MSG(query_device_info(0, dev_off, err), err.c_str());
             EXTENSA_ASSERT(dev_off.pcie_gen == 0 && dev_off.pcie_width == 0);
@@ -233,9 +204,9 @@ inline void run_w1_cpu_tests_and_microbench() {
 
         // Live pool toggles
         {
-            ScopedEnvGuard g_ha("EXTENSA_CPU_HYBRID_AUTO", "1");
-            ScopedEnvGuard g_sm("EXTENSA_CPU_SPIN_MODE", "hybrid");
-            ScopedEnvGuard g_ps("EXTENSA_PCORE_SPIN_US", "45");
+            ScopedEnv g_ha("EXTENSA_CPU_HYBRID_AUTO", "1");
+            ScopedEnv g_sm("EXTENSA_CPU_SPIN_MODE", "hybrid");
+            ScopedEnv g_ps("EXTENSA_PCORE_SPIN_US", "45");
             auto pool_storage = std::make_unique<CpuNvfp4Pool>();
             auto& pool = *pool_storage;
             pool.init(0);
@@ -246,7 +217,7 @@ inline void run_w1_cpu_tests_and_microbench() {
             pool.shutdown();
         }
         {
-            ScopedEnvGuard g_ha("EXTENSA_CPU_HYBRID_AUTO", "0");
+            ScopedEnv g_ha("EXTENSA_CPU_HYBRID_AUTO", "0");
             auto pool_storage = std::make_unique<CpuNvfp4Pool>();
             auto& pool = *pool_storage;
             pool.init(0);
@@ -255,7 +226,7 @@ inline void run_w1_cpu_tests_and_microbench() {
             pool.shutdown();
         }
         {
-            ScopedEnvGuard g_ha("EXTENSA_CPU_HYBRID_AUTO", "1");
+            ScopedEnv g_ha("EXTENSA_CPU_HYBRID_AUTO", "1");
             auto pool_storage = std::make_unique<CpuNvfp4Pool>();
             auto& pool = *pool_storage;
             pool.init(8);
@@ -426,7 +397,7 @@ inline void run_w1_cpu_tests_and_microbench() {
             std::vector<uint16_t> pf_x_bf16(static_cast<size_t>(kPfBatch) * L.H);
             for (size_t i = 0; i < pf_x.size(); ++i) {
                 pf_x[i] = fdist(rng);
-                pf_x_bf16[i] = f32_to_bf16_ref(pf_x[i]);
+                pf_x_bf16[i] = extensa::tests::f32_to_bf16_rn(pf_x[i]);
             }
             const uint32_t pf_cnts[] = {1u, 2u, 3u, 4u, 6u, 12u, 3u, 8u};
             uint32_t pf_off[kNumExp], pf_cnt[kNumExp];
@@ -529,7 +500,7 @@ inline void run_w1_cpu_tests_and_microbench() {
 
         // 4f. Exercise online hybrid auto-probe end-to-end (warmup + 16 interleaved L/H probes -> decision!)
         {
-            ScopedEnvGuard g_ha("EXTENSA_CPU_HYBRID_AUTO", "1");
+            ScopedEnv g_ha("EXTENSA_CPU_HYBRID_AUTO", "1");
             auto pool_storage = std::make_unique<CpuNvfp4Pool>();
             auto& pool = *pool_storage;
             pool.init(0);
@@ -558,11 +529,11 @@ inline void run_w1_cpu_tests_and_microbench() {
             Qwen4Config cfg{};
             MemoryPlan p_no_reclaim{}, p_v2{};
             {
-                ScopedEnvGuard g1("EXTENSA_VRAM_RECLAIM", "0");
+                ScopedEnv g1("EXTENSA_VRAM_RECLAIM", "0");
                 p_no_reclaim = compute_memory_plan(cfg, d5060, 131072u, true, true);
             }
             {
-                ScopedEnvGuard g1("EXTENSA_VRAM_RECLAIM", "1");
+                ScopedEnv g1("EXTENSA_VRAM_RECLAIM", "1");
                 p_v2 = compute_memory_plan(cfg, d5060, 131072u, true, true);
             }
             EXTENSA_ASSERT(p_v2.expert_cache_slots >= p_no_reclaim.expert_cache_slots + 3u);
@@ -590,7 +561,7 @@ inline void run_w1_cpu_tests_and_microbench() {
 
             auto bench_grouped = [&](uint32_t n_threads,
                                      uint32_t nu, uint32_t cnt_per_exp, int iters) -> double {
-                ScopedEnvGuard g_ha("EXTENSA_CPU_HYBRID_AUTO", "0");
+                ScopedEnv g_ha("EXTENSA_CPU_HYBRID_AUTO", "0");
                 auto pool_storage = std::make_unique<CpuNvfp4Pool>();
                 auto& pool = *pool_storage;
                 pool.init(n_threads);

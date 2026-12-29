@@ -6,6 +6,8 @@
 // Header-only (zero edits to configure.py or tests/test_*.cpp). Include from a CUDA (.cu)
 // translation unit and call extensa::tests::run_prefill_qsa_gdn_v4_suite().
 
+#include "support/device_buffer.hpp"
+#include "support/quant_helpers.hpp"
 #include "extensa/core/assert.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/models/qwen4_moe/gdn_prefill_v4.cuh"
@@ -27,49 +29,6 @@
 namespace extensa::tests {
 
 namespace prefill_qsa_detail {
-
-struct Rng {
-    uint64_t s{0x9e3779b97f4a7c15ull};
-    explicit Rng(uint64_t seed) : s(seed) {}
-    uint32_t next_u32() {
-        uint64_t x = s;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        s = x;
-        return static_cast<uint32_t>((x * 2685821657736338717ull) >> 32);
-    }
-    float uniform(float lo, float hi) {
-        const float u = static_cast<float>(next_u32() >> 8) * (1.0f / 16777216.0f);
-        return lo + (hi - lo) * u;
-    }
-};
-
-inline uint16_t f32_to_bf16_host(float v) {
-    uint32_t u = 0;
-    std::memcpy(&u, &v, 4);
-    const uint32_t lsb = (u >> 16) & 1u;
-    u += 0x7FFFu + lsb;
-    return static_cast<uint16_t>(u >> 16);
-}
-
-inline float bf16_to_f32_host(uint16_t b) {
-    uint32_t u = static_cast<uint32_t>(b) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-inline uint16_t f32_to_f16_host(float v) {
-    const __half_raw hr = static_cast<__half_raw>(__float2half(v));
-    return hr.x;
-}
-
-inline float f16_to_f32_host(uint16_t b) {
-    __half_raw hr{};
-    hr.x = b;
-    return __half2float(__half(hr));
-}
 
 struct ErrStats {
     double max_abs{0.0};
@@ -99,15 +58,6 @@ inline ErrStats compare_f32(const std::vector<float>& ref, const std::vector<flo
     st.rel_l2 = (den_r > 0.0) ? std::sqrt(num / den_r) : 0.0;
     st.cosine = (den_r > 0.0 && den_g > 0.0) ? (dot / std::sqrt(den_r * den_g)) : 1.0;
     return st;
-}
-
-inline void set_env_val(const char* name, const char* val) {
-#if defined(_WIN32)
-    _putenv_s(name, val ? val : "");
-#else
-    if (val) setenv(name, val, 1);
-    else unsetenv(name);
-#endif
 }
 
 template <typename Fn>
@@ -142,7 +92,7 @@ inline void test_fused_radix12_indexer(cudaStream_t stream) {
     const uint32_t kStride = 2115u;      // intentionally NOT a multiple of 4 to stress alignment!
 
     std::vector<float> h_scores(static_cast<size_t>(kBatch) * kStride, 0.0f);
-    Rng rng(0x123456789abcdef0ull);
+    extensa::tests::Xorshift64 rng(0x123456789abcdef0ull);
     for (uint32_t t = 0; t < kBatch; ++t) {
         const uint32_t seq_len = static_cast<uint32_t>(kBasePos + static_cast<int32_t>(t) + 1);
         const uint32_t nb = seq_len >> 2;
@@ -162,14 +112,14 @@ inline void test_fused_radix12_indexer(cudaStream_t stream) {
         }
     }
 
-    float* d_scores = nullptr;
-    int32_t* d_out_v1 = nullptr;
-    int32_t* d_out_v2 = nullptr;
     const size_t sc_bytes = h_scores.size() * sizeof(float);
     const size_t full_bytes = static_cast<size_t>(kBatch) * kBudget * sizeof(int32_t);
-    EXTENSA_ASSERT(cudaMalloc(&d_scores, sc_bytes) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_out_v1, full_bytes) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_out_v2, full_bytes) == cudaSuccess);
+    const extensa::tests::DeviceBuffer<float> d_scores_buffer(sc_bytes / sizeof(float));
+    auto* const d_scores = d_scores_buffer.get();
+    const extensa::tests::DeviceBuffer<int32_t> d_out_v1_buffer(full_bytes / sizeof(int32_t));
+    auto* const d_out_v1 = d_out_v1_buffer.get();
+    const extensa::tests::DeviceBuffer<int32_t> d_out_v2_buffer(full_bytes / sizeof(int32_t));
+    auto* const d_out_v2 = d_out_v2_buffer.get();
     EXTENSA_ASSERT(cudaMemcpy(d_scores, h_scores.data(), sc_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
 
     for (int compact = 0; compact < 2; ++compact) {
@@ -239,9 +189,6 @@ inline void test_fused_radix12_indexer(cudaStream_t stream) {
                 "10L 8.4K: %.2f ms -> %.2f ms [%.2fx])\n",
                 t_old_ms, t_new_ms, t_old_ms / std::max(1e-4f, t_new_ms));
 
-    (void) cudaFree(d_scores);
-    (void) cudaFree(d_out_v1);
-    (void) cudaFree(d_out_v2);
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -269,27 +216,29 @@ inline void test_qsa_merge16_and_4q_bn64(cudaStream_t stream) {
     kv.layer_idx = 0u;
     const size_t page_bytes = kv.layer_stride();
 
-    std::vector<uint8_t*> h_pages(kPages, nullptr);
+    std::vector<DeviceBuffer<uint8_t>> page_buffers;
+    page_buffers.reserve(kPages);
+    std::vector<uint8_t*> h_pages(kPages);
     for (uint32_t p = 0; p < kPages; ++p) {
-        EXTENSA_ASSERT(cudaMalloc(&h_pages[p], page_bytes) == cudaSuccess);
+        h_pages[p] = page_buffers.emplace_back(page_bytes).get();
         EXTENSA_ASSERT(cudaMemset(h_pages[p], 0, page_bytes) == cudaSuccess);
     }
-    uint8_t** d_pages = nullptr;
-    EXTENSA_ASSERT(cudaMalloc(&d_pages, kPages * sizeof(uint8_t*)) == cudaSuccess);
+    const extensa::tests::DeviceBuffer<uint8_t*> d_pages_buffer(kPages);
+    auto* const d_pages = d_pages_buffer.get();
     EXTENSA_ASSERT(cudaMemcpy(d_pages, h_pages.data(), kPages * sizeof(uint8_t*), cudaMemcpyHostToDevice) == cudaSuccess);
     kv.pages = d_pages;
 
     // Populate KV cache (all 8400 tokens) + Q/gate for last 512 tokens via qsa_prep_qkv_rope_bf16q_fp8_window.
-    Rng rng(0x55aa33cc11ee7799ull);
+    extensa::tests::Xorshift64 rng(0x55aa33cc11ee7799ull);
     std::vector<float> h_qn(kDim, 1.0f), h_kn(kDim, 1.0f);
     for (uint32_t d = 0; d < kDim; ++d) {
         h_qn[d] = rng.uniform(0.7f, 1.3f);
         h_kn[d] = rng.uniform(0.7f, 1.3f);
     }
-    float* d_qn = nullptr;
-    float* d_kn = nullptr;
-    EXTENSA_ASSERT(cudaMalloc(&d_qn, kDim * sizeof(float)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_kn, kDim * sizeof(float)) == cudaSuccess);
+    const extensa::tests::DeviceBuffer<float> d_qn_buffer(kDim);
+    auto* const d_qn = d_qn_buffer.get();
+    const extensa::tests::DeviceBuffer<float> d_kn_buffer(kDim);
+    auto* const d_kn = d_kn_buffer.get();
     EXTENSA_ASSERT(cudaMemcpy(d_qn, h_qn.data(), kDim * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
     EXTENSA_ASSERT(cudaMemcpy(d_kn, h_kn.data(), kDim * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
 
@@ -297,21 +246,21 @@ inline void test_qsa_merge16_and_4q_bn64(cudaStream_t stream) {
     std::vector<uint16_t> h_qf_bf16(static_cast<size_t>(kFillChunk) * kHq * 2u * kDim);
     std::vector<float> h_k_in(static_cast<size_t>(kFillChunk) * kHkv * kDim);
     std::vector<float> h_v_in(static_cast<size_t>(kFillChunk) * kHkv * kDim);
-    uint16_t* d_qf_bf16 = nullptr;
-    float* d_k_in = nullptr;
-    float* d_v_in = nullptr;
-    uint8_t* d_q_fp8 = nullptr;
-    float* d_q_sc = nullptr;
-    EXTENSA_ASSERT(cudaMalloc(&d_qf_bf16, h_qf_bf16.size() * sizeof(uint16_t)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_k_in, h_k_in.size() * sizeof(float)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_v_in, h_v_in.size() * sizeof(float)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_q_fp8, static_cast<size_t>(kBatch) * kHq * kDim) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_q_sc, static_cast<size_t>(kBatch) * kHq * sizeof(float)) == cudaSuccess);
+    const extensa::tests::DeviceBuffer<uint16_t> d_qf_bf16_buffer(h_qf_bf16.size());
+    auto* const d_qf_bf16 = d_qf_bf16_buffer.get();
+    const extensa::tests::DeviceBuffer<float> d_k_in_buffer(h_k_in.size());
+    auto* const d_k_in = d_k_in_buffer.get();
+    const extensa::tests::DeviceBuffer<float> d_v_in_buffer(h_v_in.size());
+    auto* const d_v_in = d_v_in_buffer.get();
+    const extensa::tests::DeviceBuffer<uint8_t> d_q_fp8_buffer(static_cast<size_t>(kBatch) * kHq * kDim);
+    auto* const d_q_fp8 = d_q_fp8_buffer.get();
+    const extensa::tests::DeviceBuffer<float> d_q_sc_buffer(static_cast<size_t>(kBatch) * kHq);
+    auto* const d_q_sc = d_q_sc_buffer.get();
 
     for (uint32_t pos = 0; pos < kSeq; pos += kFillChunk) {
         const uint32_t c = std::min<uint32_t>(kFillChunk, kSeq - pos);
         for (size_t i = 0; i < static_cast<size_t>(c) * kHq * 2u * kDim; ++i) {
-            h_qf_bf16[i] = f32_to_bf16_host(rng.uniform(-1.5f, 1.5f));
+            h_qf_bf16[i] = extensa::tests::f32_to_bf16_rn(rng.uniform(-1.5f, 1.5f));
         }
         for (uint32_t t = 0; t < c; ++t) {
             const uint32_t gpos = pos + t;
@@ -347,8 +296,8 @@ inline void test_qsa_merge16_and_4q_bn64(cudaStream_t stream) {
                 const size_t q_idx = (static_cast<size_t>(t) * kHq + h) * 2u * kDim + d;
                 const size_t g_idx = q_idx + kDim;
                 const float qv = rng.uniform(-1.0f, 1.0f) + ((d & 1u) ? 1.5f : -1.5f);
-                h_qf_bf16[q_idx] = f32_to_bf16_host(qv);
-                h_qf_bf16[g_idx] = f32_to_bf16_host(rng.uniform(-1.0f, 1.0f));
+                h_qf_bf16[q_idx] = extensa::tests::f32_to_bf16_rn(qv);
+                h_qf_bf16[g_idx] = extensa::tests::f32_to_bf16_rn(rng.uniform(-1.0f, 1.0f));
             }
         }
     }
@@ -393,13 +342,13 @@ inline void test_qsa_merge16_and_4q_bn64(cudaStream_t stream) {
         }
     }
 
-    int32_t* d_blks = nullptr;
-    uint16_t* d_out_m1 = nullptr;
-    uint16_t* d_out_v2 = nullptr;
     const size_t out_elems = static_cast<size_t>(kBatch) * kHq * kDim;
-    EXTENSA_ASSERT(cudaMalloc(&d_blks, h_blks.size() * sizeof(int32_t)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_out_m1, out_elems * sizeof(uint16_t)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_out_v2, out_elems * sizeof(uint16_t)) == cudaSuccess);
+    const extensa::tests::DeviceBuffer<int32_t> d_blks_buffer(h_blks.size());
+    auto* const d_blks = d_blks_buffer.get();
+    const extensa::tests::DeviceBuffer<uint16_t> d_out_m1_buffer(out_elems);
+    auto* const d_out_m1 = d_out_m1_buffer.get();
+    const extensa::tests::DeviceBuffer<uint16_t> d_out_v2_buffer(out_elems);
+    auto* const d_out_v2 = d_out_v2_buffer.get();
     EXTENSA_ASSERT(cudaMemcpy(d_blks, h_blks.data(), h_blks.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
 
     // Compare the architecture-selected sparse kernel against its expanded cell-list path.
@@ -407,8 +356,8 @@ inline void test_qsa_merge16_and_4q_bn64(cudaStream_t stream) {
     for (size_t i = 0; i < h_blks.size(); ++i) {
         for (int32_t j = 0; j < 4; ++j) cells[4u * i + j] = h_blks[i] + j;
     }
-    int32_t* d_cells = nullptr;
-    EXTENSA_ASSERT(cudaMalloc(&d_cells, cells.size() * sizeof(int32_t)) == cudaSuccess);
+    const extensa::tests::DeviceBuffer<int32_t> d_cells_buffer(cells.size());
+    auto* const d_cells = d_cells_buffer.get();
     EXTENSA_ASSERT(cudaMemcpy(d_cells, cells.data(), cells.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
     EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
                            d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qf_bf16, d_out_m1,
@@ -427,8 +376,8 @@ inline void test_qsa_merge16_and_4q_bn64(cudaStream_t stream) {
 
     std::vector<float> fm1(out_elems), fv2(out_elems);
     for (size_t i = 0; i < out_elems; ++i) {
-        fm1[i] = bf16_to_f32_host(hm1[i]);
-        fv2[i] = bf16_to_f32_host(hv2[i]);
+        fm1[i] = extensa::tests::bf16_to_f32(hm1[i]);
+        fv2[i] = extensa::tests::bf16_to_f32(hv2[i]);
     }
     const ErrStats st_v2 = compare_f32(fm1, fv2);
 
@@ -449,8 +398,8 @@ inline void test_qsa_merge16_and_4q_bn64(cudaStream_t stream) {
     EXTENSA_ASSERT(cudaMemcpy(hv2.data(), d_out_v2, odd_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
     std::vector<float> fm1_odd(odd_elems), fv2_odd(odd_elems);
     for (size_t i = 0; i < odd_elems; ++i) {
-        fm1_odd[i] = bf16_to_f32_host(hm1[i]);
-        fv2_odd[i] = bf16_to_f32_host(hv2[i]);
+        fm1_odd[i] = extensa::tests::bf16_to_f32(hm1[i]);
+        fv2_odd[i] = extensa::tests::bf16_to_f32(hv2[i]);
     }
     const ErrStats st_odd = compare_f32(fm1_odd, fv2_odd);
 
@@ -471,19 +420,6 @@ inline void test_qsa_merge16_and_4q_bn64(cudaStream_t stream) {
     EXTENSA_ASSERT(st_odd.cosine >= 0.9999);
     EXTENSA_ASSERT(st_v2.max_abs < 2e-3 || st_v2.rel_l2 < 1.5e-2);
 
-    (void) cudaFree(d_blks);
-    (void) cudaFree(d_cells);
-    (void) cudaFree(d_out_m1);
-    (void) cudaFree(d_out_v2);
-    (void) cudaFree(d_qf_bf16);
-    (void) cudaFree(d_k_in);
-    (void) cudaFree(d_v_in);
-    (void) cudaFree(d_q_fp8);
-    (void) cudaFree(d_q_sc);
-    (void) cudaFree(d_qn);
-    (void) cudaFree(d_kn);
-    (void) cudaFree(d_pages);
-    for (auto* p : h_pages) (void) cudaFree(p);
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -507,7 +443,7 @@ inline void test_gdn_wy_v4_prefill(cudaStream_t stream) {
     const uint64_t v3_scratch_bytes = K::gdn_wy_prefill_scratch_bytes(kBatch, kHv);
     EXTENSA_ASSERT(v4_scratch_bytes <= (5ull << 20));
 
-    Rng rng(0xabcdef0123456789ull);
+    extensa::tests::Xorshift64 rng(0xabcdef0123456789ull);
     std::vector<uint16_t> h_qkv_f16(static_cast<size_t>(kBatch) * kQkvDim);
     std::vector<float> h_qkv_f32(static_cast<size_t>(kBatch) * kQkvDim);
     std::vector<float> h_alpha(static_cast<size_t>(kBatch) * kHv);
@@ -516,8 +452,8 @@ inline void test_gdn_wy_v4_prefill(cudaStream_t stream) {
     std::vector<float> h_a_negexp(kHv);
     for (size_t i = 0; i < h_qkv_f32.size(); ++i) {
         const float v = rng.uniform(-1.0f, 1.0f);
-        h_qkv_f16[i] = f32_to_f16_host(v);
-        h_qkv_f32[i] = f16_to_f32_host(h_qkv_f16[i]);
+        h_qkv_f16[i] = extensa::tests::f32_to_f16_scalar_rn(v);
+        h_qkv_f32[i] = extensa::tests::f16_to_f32(h_qkv_f16[i]);
     }
     for (uint32_t h = 0; h < kHv; ++h) {
         h_dt_bias[h] = rng.uniform(-2.0f, 0.5f);
@@ -531,32 +467,32 @@ inline void test_gdn_wy_v4_prefill(cudaStream_t stream) {
     // Initial state (non-zero!) in FP16 transposed [h_v, 128, 128]
     const size_t state_elems = static_cast<size_t>(kHv) * kDim * kDim;
     std::vector<uint16_t> h_state0_f16(state_elems);
-    for (size_t i = 0; i < state_elems; ++i) h_state0_f16[i] = f32_to_f16_host(rng.uniform(-0.15f, 0.15f));
+    for (size_t i = 0; i < state_elems; ++i) h_state0_f16[i] = extensa::tests::f32_to_f16_scalar_rn(rng.uniform(-0.15f, 0.15f));
 
-    uint16_t* d_qkv_f16 = nullptr;
-    float* d_alpha = nullptr;
-    float* d_beta = nullptr;
-    float* d_dtb = nullptr;
-    float* d_aneg = nullptr;
-    uint16_t* d_state_v3 = nullptr;
-    uint16_t* d_state_v4 = nullptr;
-    uint16_t* d_out_v3 = nullptr;
-    uint16_t* d_out_v4 = nullptr;
-    void* d_scratch_v3 = nullptr;
-    void* d_scratch_v4 = nullptr;
     const size_t out_elems = static_cast<size_t>(kBatch) * kHv * kDim;
 
-    EXTENSA_ASSERT(cudaMalloc(&d_qkv_f16, h_qkv_f16.size() * sizeof(uint16_t)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_alpha, h_alpha.size() * sizeof(float)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_beta, h_beta.size() * sizeof(float)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_dtb, kHv * sizeof(float)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_aneg, kHv * sizeof(float)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_state_v3, state_elems * sizeof(uint16_t)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_state_v4, state_elems * sizeof(uint16_t)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_out_v3, out_elems * sizeof(uint16_t)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_out_v4, out_elems * sizeof(uint16_t)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_scratch_v3, v3_scratch_bytes) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_scratch_v4, v4_scratch_bytes) == cudaSuccess);
+    const extensa::tests::DeviceBuffer<uint16_t> d_qkv_f16_buffer(h_qkv_f16.size());
+    auto* const d_qkv_f16 = d_qkv_f16_buffer.get();
+    const extensa::tests::DeviceBuffer<float> d_alpha_buffer(h_alpha.size());
+    auto* const d_alpha = d_alpha_buffer.get();
+    const extensa::tests::DeviceBuffer<float> d_beta_buffer(h_beta.size());
+    auto* const d_beta = d_beta_buffer.get();
+    const extensa::tests::DeviceBuffer<float> d_dtb_buffer(kHv);
+    auto* const d_dtb = d_dtb_buffer.get();
+    const extensa::tests::DeviceBuffer<float> d_aneg_buffer(kHv);
+    auto* const d_aneg = d_aneg_buffer.get();
+    const extensa::tests::DeviceBuffer<uint16_t> d_state_v3_buffer(state_elems);
+    auto* const d_state_v3 = d_state_v3_buffer.get();
+    const extensa::tests::DeviceBuffer<uint16_t> d_state_v4_buffer(state_elems);
+    auto* const d_state_v4 = d_state_v4_buffer.get();
+    const extensa::tests::DeviceBuffer<uint16_t> d_out_v3_buffer(out_elems);
+    auto* const d_out_v3 = d_out_v3_buffer.get();
+    const extensa::tests::DeviceBuffer<uint16_t> d_out_v4_buffer(out_elems);
+    auto* const d_out_v4 = d_out_v4_buffer.get();
+    const extensa::tests::DeviceBuffer<uint8_t> d_scratch_v3_buffer(v3_scratch_bytes);
+    auto* const d_scratch_v3 = d_scratch_v3_buffer.get();
+    const extensa::tests::DeviceBuffer<uint8_t> d_scratch_v4_buffer(v4_scratch_bytes);
+    auto* const d_scratch_v4 = d_scratch_v4_buffer.get();
 
     EXTENSA_ASSERT(cudaMemcpy(d_qkv_f16, h_qkv_f16.data(), h_qkv_f16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
     EXTENSA_ASSERT(cudaMemcpy(d_alpha, h_alpha.data(), h_alpha.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
@@ -592,8 +528,8 @@ inline void test_gdn_wy_v4_prefill(cudaStream_t stream) {
         EXTENSA_ASSERT(cudaMemcpy(hs4.data(), d_state_v4, state_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
 
         std::vector<float> fo3(n_o), fo4(n_o), fs3(state_elems), fs4(state_elems);
-        for (size_t i = 0; i < n_o; ++i) { fo3[i] = f16_to_f32_host(ho3[i]); fo4[i] = f16_to_f32_host(ho4[i]); }
-        for (size_t i = 0; i < state_elems; ++i) { fs3[i] = f16_to_f32_host(hs3[i]); fs4[i] = f16_to_f32_host(hs4[i]); }
+        for (size_t i = 0; i < n_o; ++i) { fo3[i] = extensa::tests::f16_to_f32(ho3[i]); fo4[i] = extensa::tests::f16_to_f32(ho4[i]); }
+        for (size_t i = 0; i < state_elems; ++i) { fs3[i] = extensa::tests::f16_to_f32(hs3[i]); fs4[i] = extensa::tests::f16_to_f32(hs4[i]); }
         const ErrStats so = compare_f32(fo3, fo4);
         const ErrStats ss = compare_f32(fs3, fs4);
         std::printf("[PASS] gdn_wy_v4_parity (B=%u: out max_abs=%.4e cos=%.6f; state max_abs=%.4e cos=%.6f; "
@@ -658,17 +594,6 @@ inline void test_gdn_wy_v4_prefill(cudaStream_t stream) {
                 ms_v3_30L, ms_v4_30L, ms_v3_30L / std::max(1e-4f, ms_v4_30L),
                 v3_1024, v4_1024, v3_1024 / std::max(1e-4f, v4_1024));
 
-    (void) cudaFree(d_qkv_f16);
-    (void) cudaFree(d_alpha);
-    (void) cudaFree(d_beta);
-    (void) cudaFree(d_dtb);
-    (void) cudaFree(d_aneg);
-    (void) cudaFree(d_state_v3);
-    (void) cudaFree(d_state_v4);
-    (void) cudaFree(d_out_v3);
-    (void) cudaFree(d_out_v4);
-    (void) cudaFree(d_scratch_v3);
-    (void) cudaFree(d_scratch_v4);
 }
 
 }  // namespace prefill_qsa_detail

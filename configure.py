@@ -652,10 +652,15 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
                 gcc_major = int(ver_out.split(".")[0])
         except (OSError, subprocess.SubprocessError, ValueError):
             gcc_major = None
-    # GCC 13 has known -Wnull-dereference false positives inside libstdc++ std::vector at -O3 (PR108860).
-    gcc13_null_deref = " -Wno-error=null-dereference" if (werror and gcc_major == 13) else ""
+    # libstdc++ inlining can trigger -Wnull-dereference in GCC 13 release builds
+    # (PR108860) and in GCC 15 TSan builds.
+    gcc_null_deref = " -Wno-error=null-dereference" if (
+        gcc_major == 13 or (args.tsan and gcc_major is not None and gcc_major >= 15)
+    ) else ""
+    # GCC's TSan cannot instrument atomic_thread_fence. Keep its diagnostic visible under --werror.
+    gcc_tsan_fence = " -Wno-error=tsan" if (werror and args.tsan and gcc_major is not None) else ""
     cxx_warn = "-Wall -Wextra -Wno-unused-parameter -Wshadow -Wformat=2 -Wundef -Wnull-dereference" + (
-        f" -Werror{gcc13_null_deref}" if werror else ""
+        f" -Werror{gcc_null_deref}{gcc_tsan_fence}" if werror else ""
     )
     nvcc_warn = "-Xcompiler -Wall,-Wextra,-Wno-unused-parameter --Werror cross-execution-space-call"
 
@@ -795,7 +800,9 @@ def generate_vulkan(args, target_os):
             "include/extensa/tokenizer/tiktoken_bpe.hpp include/extensa/core/memory.hpp "
             "include/extensa/core/radix_prefix_cache.hpp include/extensa/core/disk_prefix_format.hpp "
             "include/extensa/core/disk_prefix_cache.hpp include/extensa/core/os_compat.hpp "
-            "include/extensa/core/agent_setup.hpp src/core/disk_prefix_prefetch.hpp src/core/setup/setup_internal.hpp "
+            "include/extensa/core/agent_setup.hpp include/extensa/version.hpp "
+            "include/extensa/core/detail/cache_paths.hpp include/extensa/core/detail/setup_internal.hpp "
+            "src/core/disk_prefix_prefetch.hpp src/core/setup/setup_internal.hpp "
             "include/extensa/server/anthropic_protocol.hpp "
             "include/extensa/server/gemini_protocol.hpp include/extensa/server/mistral_protocol.hpp "
             "src/server/protocol_common.hpp src/server/http_auth.hpp src/server/http_codec.hpp "

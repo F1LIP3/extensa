@@ -2,6 +2,7 @@
 
 #define EXTENSA_WIN_COMPAT_NET
 #include "extensa/core/win_compat.hpp"
+#include "support/quant_helpers.hpp"
 #include "extensa/core/assert.hpp"
 #include "extensa/core/auto_config.hpp"
 #include "extensa/core/expert_store.hpp"
@@ -52,12 +53,8 @@
 #include <sys/mman.h>
 #endif
 
-
-inline uint16_t f32_to_bf16(float f) {
-    uint32_t bits = 0;
-    std::memcpy(&bits, &f, sizeof(bits));
-    return static_cast<uint16_t>(bits >> 16);
-}
+// Compatibility for test files that still use the original truncating helper.
+inline uint16_t f32_to_bf16(float value) { return extensa::tests::f32_to_bf16_trunc(value); }
 
 void test_json();
 void test_fp8_quant_gpu();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "support/scoped_env.hpp"
 #include "extensa/core/assert.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/core/win_compat.hpp"
@@ -204,37 +205,12 @@ inline void test_w2_router_packed_d2h_and_zero_spill() {
 }
 
 // Wave 5A: all_vram adaptive verify width (EXTENSA_ALL_VRAM_ADAPTIVE_V) + shaping env knobs.
-// Saves/restores one EXTENSA_* env var across a test scope (cross-platform via win_compat).
-struct W5aEnvGuard {
-    const char* key;
-    bool had_old{false};
-    std::string old_val;
-    explicit W5aEnvGuard(const char* k, const char* v) : key(k) {
-        if (const char* p = std::getenv(k)) {
-            had_old = true;
-            old_val = p;
-        }
-        if (v != nullptr) {
-            extensa::compat::set_env(k, v);
-        } else {
-            extensa::compat::unset_env(k);
-        }
-    }
-    ~W5aEnvGuard() {
-        if (had_old) {
-            extensa::compat::set_env(key, old_val.c_str());
-        } else {
-            extensa::compat::unset_env(key);
-        }
-    }
-};
-
 inline void test_w5a_adaptive_v() {
     using namespace extensa::models::qwen4_moe;
 
     // ---- Mode 1: online GPU-MoE slope prior, update direction, and clamping ----
     {
-        const W5aEnvGuard mode("EXTENSA_ALL_VRAM_ADAPTIVE_V", "1");
+        const ScopedEnv mode("EXTENSA_ALL_VRAM_ADAPTIVE_V", "1");
         EXTENSA_ASSERT(SpecCostModel::adaptive_v_mode() == 1);
 
         SpecCostModel cm;
@@ -271,7 +247,7 @@ inline void test_w5a_adaptive_v() {
 
     // ---- Mode 1: {3, 5, 8} bucketed ladder on low / med / high entropy ----
     {
-        const W5aEnvGuard mode("EXTENSA_ALL_VRAM_ADAPTIVE_V", "1");
+        const ScopedEnv mode("EXTENSA_ALL_VRAM_ADAPTIVE_V", "1");
         const float lo[7] = {0.10f, 0.08f, 0.06f, 0.05f, 0.04f, 0.03f, 0.03f};
         const float md[7] = {0.50f, 0.40f, 0.30f, 0.25f, 0.20f, 0.15f, 0.10f};
         const float hi[7] = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f, 0.80f};
@@ -290,7 +266,7 @@ inline void test_w5a_adaptive_v() {
 
     // ---- Mode 1 hardening: fast cold round, band projection, W>8 tile fit, ladder floor ----
     {
-        const W5aEnvGuard mode("EXTENSA_ALL_VRAM_ADAPTIVE_V", "1");
+        const ScopedEnv mode("EXTENSA_ALL_VRAM_ADAPTIVE_V", "1");
 
         // A single fast cold round (W=8 at 0.15 ms) must not drive verify_fixed_ms negative or
         // invert the slope clamp band (std::clamp lo > hi is UB); repeated fast rounds stay bounded.
@@ -352,11 +328,11 @@ inline void test_w5a_adaptive_v() {
     {
         const char* bad[] = {"2x", " 1", "1 ", "01", "+1", "99999999999999999999", "-1", "3"};
         for (const char* v : bad) {
-            const W5aEnvGuard g("EXTENSA_ALL_VRAM_ADAPTIVE_V", v);
+            const ScopedEnv g("EXTENSA_ALL_VRAM_ADAPTIVE_V", v);
             EXTENSA_ASSERT(SpecCostModel::adaptive_v_mode() == 0);
         }
         {
-            const W5aEnvGuard g("EXTENSA_ALL_VRAM_ADAPTIVE_V", "2");
+            const ScopedEnv g("EXTENSA_ALL_VRAM_ADAPTIVE_V", "2");
             EXTENSA_ASSERT(SpecCostModel::adaptive_v_mode() == 2);
         }
     }
@@ -404,17 +380,17 @@ inline void test_w5a_adaptive_v() {
 
         // EXTENSA_ALL_VRAM_TRIM_TAU override + per-mode defaults.
         {
-            const W5aEnvGuard tau("EXTENSA_ALL_VRAM_TRIM_TAU", nullptr);
+            const ScopedEnv tau("EXTENSA_ALL_VRAM_TRIM_TAU", nullptr);
             EXTENSA_ASSERT(std::fabs(all_vram_trim_tau(true) - 0.22f) < 1e-5f);
             EXTENSA_ASSERT(std::fabs(all_vram_trim_tau(false) - 0.30f) < 1e-5f);
         }
         {
-            const W5aEnvGuard tau("EXTENSA_ALL_VRAM_TRIM_TAU", "0.5");
+            const ScopedEnv tau("EXTENSA_ALL_VRAM_TRIM_TAU", "0.5");
             EXTENSA_ASSERT(std::fabs(all_vram_trim_tau(true) - 0.5f) < 1e-5f);
             EXTENSA_ASSERT(std::fabs(all_vram_trim_tau(false) - 0.5f) < 1e-5f);
         }
         {
-            const W5aEnvGuard tau("EXTENSA_ALL_VRAM_TRIM_TAU", "-1.0");
+            const ScopedEnv tau("EXTENSA_ALL_VRAM_TRIM_TAU", "-1.0");
             EXTENSA_ASSERT(std::fabs(all_vram_trim_tau(true) - 0.22f) < 1e-5f);
         }
     }
@@ -422,43 +398,43 @@ inline void test_w5a_adaptive_v() {
     // ---- Shaping env overrides (EXTENSA_DRAFT_TEMP_SCALE / EXTENSA_DRAFT_TOP_P) ----
     {
         {
-            const W5aEnvGuard g("EXTENSA_DRAFT_TEMP_SCALE", "1.2");
+            const ScopedEnv g("EXTENSA_DRAFT_TEMP_SCALE", "1.2");
             EXTENSA_ASSERT(std::fabs(draft_shaping_scale() - 1.2f) < 1e-5f);
         }
         {
-            const W5aEnvGuard g("EXTENSA_DRAFT_TEMP_SCALE", "2.0");
+            const ScopedEnv g("EXTENSA_DRAFT_TEMP_SCALE", "2.0");
             EXTENSA_ASSERT(std::fabs(draft_shaping_scale() - 1.5f) < 1e-5f);  // clamped high
         }
         {
-            const W5aEnvGuard g("EXTENSA_DRAFT_TEMP_SCALE", "0.05");
+            const ScopedEnv g("EXTENSA_DRAFT_TEMP_SCALE", "0.05");
             EXTENSA_ASSERT(std::fabs(draft_shaping_scale() - 0.2f) < 1e-5f);  // clamped low
         }
         {
-            const W5aEnvGuard g("EXTENSA_DRAFT_TEMP_SCALE", nullptr);
+            const ScopedEnv g("EXTENSA_DRAFT_TEMP_SCALE", nullptr);
             EXTENSA_ASSERT(std::fabs(draft_shaping_scale() - 0.6f) < 1e-5f);  // default
         }
         {
-            const W5aEnvGuard g("EXTENSA_DRAFT_TOP_P", "0.5");
+            const ScopedEnv g("EXTENSA_DRAFT_TOP_P", "0.5");
             EXTENSA_ASSERT(std::fabs(draft_shaping_top_p() - 0.5f) < 1e-5f);
         }
         {
-            const W5aEnvGuard g("EXTENSA_DRAFT_TOP_P", "1.5");
+            const ScopedEnv g("EXTENSA_DRAFT_TOP_P", "1.5");
             EXTENSA_ASSERT(std::fabs(draft_shaping_top_p() - 1.0f) < 1e-5f);  // clamped to 1
         }
         {
-            const W5aEnvGuard g("EXTENSA_DRAFT_TOP_P", "0.0");
+            const ScopedEnv g("EXTENSA_DRAFT_TOP_P", "0.0");
             EXTENSA_ASSERT(std::fabs(draft_shaping_top_p() - 0.9f) < 1e-5f);  // <= 0 falls back
         }
         {
-            const W5aEnvGuard g("EXTENSA_DRAFT_TOP_P", nullptr);
+            const ScopedEnv g("EXTENSA_DRAFT_TOP_P", nullptr);
             EXTENSA_ASSERT(std::fabs(draft_shaping_top_p() - 0.9f) < 1e-5f);  // default
         }
     }
 
     // ---- Shaping overrides are gated on all_vram: hybrid keeps historical 0.60 / 0.90 ----
     {
-        const W5aEnvGuard ts("EXTENSA_DRAFT_TEMP_SCALE", "1.2");
-        const W5aEnvGuard tp("EXTENSA_DRAFT_TOP_P", "0.5");
+        const ScopedEnv ts("EXTENSA_DRAFT_TEMP_SCALE", "1.2");
+        const ScopedEnv tp("EXTENSA_DRAFT_TOP_P", "0.5");
         // Hybrid: env overrides ignored, historical constants preserved bit-identically.
         EXTENSA_ASSERT(std::fabs(draft_shaping_fixed_mult(true, false) - 0.60f) < 1e-5f);
         EXTENSA_ASSERT(std::fabs(draft_shaping_eff_top_p(0.95f, true, false) - 0.90f) < 1e-5f);
@@ -476,7 +452,7 @@ inline void test_w5a_adaptive_v() {
         float leg_p3 = 0.0f, leg_p8 = 0.0f, hyb_p3 = 0.0f, hyb_p8 = 0.0f;
         uint32_t leg_v = 0u, hyb_v = 0u;
         {
-            const W5aEnvGuard mode("EXTENSA_ALL_VRAM_ADAPTIVE_V", nullptr);  // legacy mode 0
+            const ScopedEnv mode("EXTENSA_ALL_VRAM_ADAPTIVE_V", nullptr);  // legacy mode 0
             SpecCostModel legacy;
             legacy.set_all_vram(false);
             for (int i = 0; i < 5; ++i) {
@@ -487,7 +463,7 @@ inline void test_w5a_adaptive_v() {
             leg_v = legacy.choose_verify_window(probs, 8u, 3u, false);
         }
         {
-            const W5aEnvGuard mode("EXTENSA_ALL_VRAM_ADAPTIVE_V", "1");  // mode 1 env, but hybrid
+            const ScopedEnv mode("EXTENSA_ALL_VRAM_ADAPTIVE_V", "1");  // mode 1 env, but hybrid
             SpecCostModel hybrid;
             hybrid.set_all_vram(false);
             for (int i = 0; i < 5; ++i) {
@@ -503,7 +479,7 @@ inline void test_w5a_adaptive_v() {
 
         // Contrast: with all_vram actually set, the adaptive slope changes the predicted cost.
         {
-            const W5aEnvGuard mode("EXTENSA_ALL_VRAM_ADAPTIVE_V", "1");
+            const ScopedEnv mode("EXTENSA_ALL_VRAM_ADAPTIVE_V", "1");
             SpecCostModel active;
             active.set_all_vram(true);
             EXTENSA_ASSERT(active.predict_step_ms(8u) != leg_p8);

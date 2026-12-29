@@ -1,5 +1,6 @@
 #pragma once
 
+#include "support/scoped_env.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/models/qwen4_moe/config.hpp"
 #include "extensa/models/qwen4_moe/shape.hpp"
@@ -25,30 +26,6 @@ void set_moe_stream8_override(int mode);
 }
 
 namespace extensa::test_w2_sc6 {
-
-inline void set_env_local(const char* k, const char* v) {
-#ifdef _WIN32
-    _putenv_s(k, v ? v : "");
-#else
-    if (v == nullptr) unsetenv(k);
-    else setenv(k, v, 1);
-#endif
-}
-
-struct EnvRestore {
-    std::string key;
-    bool had_old{false};
-    std::string old_val;
-    explicit EnvRestore(const char* k) : key(k) {
-        if (const char* p = std::getenv(k)) {
-            had_old = true;
-            old_val = p;
-        }
-    }
-    ~EnvRestore() {
-        set_env_local(key.c_str(), had_old ? old_val.c_str() : nullptr);
-    }
-};
 
 struct SynthSlotLayout {
     uint32_t H{0};
@@ -208,11 +185,11 @@ inline bool test_sc6_pack_unpack() {
 inline void test_release_memory_plans() {
     using namespace models::qwen4_moe;
     using S = Qwen4A3BShape;
-    EnvRestore sc6("EXTENSA_SC6_SCALES"), reclaim("EXTENSA_VRAM_RECLAIM"),
+    extensa::tests::ScopedEnv sc6("EXTENSA_SC6_SCALES"), reclaim("EXTENSA_VRAM_RECLAIM"),
                weights("EXTENSA_VRAM_RECLAIM_WEIGHTS"), shared("EXTENSA_SHARED_NVFP4"),
                up("EXTENSA_HC_UP_NVFP4"), max_slots("EXTENSA_MAX_VRAM_SLOTS");
     for (const auto* setting : {&sc6, &reclaim, &weights, &shared, &up, &max_slots}) {
-        set_env_local(setting->key.c_str(), nullptr);
+        setting->set(nullptr);
     }
 
     Qwen4Config cfg{};
@@ -225,19 +202,19 @@ inline void test_release_memory_plans() {
     EXTENSA_ASSERT(laptop.sc6_scales && laptop.expert_slot_bytes == S::kSc6ExpertSlotBytes);
     EXTENSA_ASSERT(laptop.expert_cache_slots == 3293u);
     EXTENSA_ASSERT(laptop.workspace_vram_bytes == (19ull << 20));
-    set_env_local(sc6.key.c_str(), "0");
+    sc6.set("0");
     const auto legacy = compute_memory_plan(cfg, dev, 16384u, true, false);
     EXTENSA_ASSERT(!legacy.sc6_scales && legacy.expert_slot_bytes == S::kExpertSlotBytes);
     EXTENSA_ASSERT(legacy.expert_cache_slots == 3201u);
     EXTENSA_ASSERT(legacy.pinned_experts_ram_bytes == laptop.pinned_experts_ram_bytes + (480ull << 20));
 
-    set_env_local(sc6.key.c_str(), nullptr);
+    sc6.set(nullptr);
     dev.vram_total_bytes = 8ull << 30;
     dev.vram_free_bytes = 7800ull << 20;
     EXTENSA_ASSERT(compute_memory_plan(cfg, dev, 131072u, true, true).expert_cache_slots == 3445u);
-    set_env_local(reclaim.key.c_str(), "0");
+    reclaim.set("0");
     EXTENSA_ASSERT(compute_memory_plan(cfg, dev, 131072u, true, true).expert_cache_slots == 3427u);
-    set_env_local(reclaim.key.c_str(), nullptr);
+    reclaim.set(nullptr);
 
     dev.sm_count = 170;
     dev.vram_total_bytes = 32607ull << 20;
@@ -259,9 +236,9 @@ inline void test_release_memory_plans() {
             dev.vram_free_bytes = fixed + slots * S::kExpertSlotBytes;
             const auto plan = compute_memory_plan(cfg, dev, 131072u, true, q4);
             EXTENSA_ASSERT(plan.sc6_scales == (slots < minimum));
-            set_env_local(sc6.key.c_str(), "0");
+            sc6.set("0");
             EXTENSA_ASSERT(compute_memory_plan(cfg, dev, 131072u, true, q4).expert_cache_slots == slots);
-            set_env_local(sc6.key.c_str(), nullptr);
+            sc6.set(nullptr);
         }
     }
     std::printf("[PASS] release_memory_plans (5060 legacy/SC6 3201/3293, reclaim off/on 3427/3445, "

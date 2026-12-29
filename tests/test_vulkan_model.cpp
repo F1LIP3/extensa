@@ -1,4 +1,5 @@
 // Whole-model check on real text: next-token loss, expert cache behaviour and speed.
+#include "support/temp_dir.hpp"
 #include "extensa/models/qwen4_moe/shape.hpp"
 #include "extensa/models/qwen4_moe/vk_model.hpp"
 #include "vulkan_test.hpp"
@@ -204,7 +205,8 @@ bool test_vulkan_model(extensa::ops::VkIgpuNvfp4& gpu, const char* model_dir, co
     // an unreadable one is skipped without any.
     {
         namespace fs = std::filesystem;
-        const fs::path path = fs::temp_directory_path() / ("extensa-vk-profile-" + std::to_string(std::random_device{}()));
+        const extensa::tests::TempDir temp("extensa-vk-profile");
+        const auto path = temp.path() / "profile.bin";
         std::string first, second;
         const bool missing = !model.load_expert_profile(path, first) && first.empty();
         const bool saved = model.save_expert_profile(path, err) && model.save_expert_profile(path, err);
@@ -212,7 +214,6 @@ bool test_vulkan_model(extensa::ops::VkIgpuNvfp4& gpu, const char* model_dir, co
         std::error_code ec;
         fs::resize_file(path, 1000, ec);
         const bool torn = !ec && !model.load_expert_profile(path, second) && second.empty();
-        fs::remove(path, ec);
         if (!missing || !saved || !valid || !torn) return fail("Expert profile file failed");
         std::printf("Expert profile file PASS\n");
     }

@@ -1,3 +1,4 @@
+#include "extensa/version.hpp"
 // Command line for the CUDA-free Vulkan build (configure.py --vulkan). It covers
 // text generation and serving, with images.
 #include "extensa/core/memory.hpp"
@@ -9,7 +10,7 @@
 #include "extensa/models/qwen4_moe/vk_model.hpp"
 #include "extensa/server/http_server.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
-#include "core/cache_paths.hpp"
+#include "extensa/core/detail/cache_paths.hpp"
 
 #ifdef _WIN32
 #include <shellapi.h>

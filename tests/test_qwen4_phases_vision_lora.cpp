@@ -1,4 +1,6 @@
 #include "test_common.hpp"
+#include "support/scoped_env.hpp"
+#include "support/temp_dir.hpp"
 #include <thread>
 #include <type_traits>
 
@@ -206,19 +208,6 @@ void test_qwen4_vision_and_multimodal() {
         VramArena arena;
         EXTENSA_ASSERT(arena.init(16ull << 20, err));
 
-        auto f32_to_bf16 = [](float f) -> uint16_t {
-            uint32_t u = 0;
-            std::memcpy(&u, &f, 4);
-            const uint32_t lsb = (u >> 16) & 1u;
-            u += 0x7FFFu + lsb;
-            return static_cast<uint16_t>(u >> 16);
-        };
-        auto bf16_to_f32 = [](uint16_t b) -> float {
-            uint32_t u = static_cast<uint32_t>(b) << 16;
-            float f = 0.0f;
-            std::memcpy(&f, &u, 4);
-            return f;
-        };
 
         constexpr uint32_t gh = 6, gw = 8, ms = 2, N = gh * gw;  // 48 patches
         constexpr uint32_t H = 1152, NH = 16, HD = 72, side = 48;
@@ -261,7 +250,7 @@ void test_qwen4_vision_and_multimodal() {
 
         // 5b. Bilinear pos_embed interpolation parity (align_corners=True)
         std::vector<uint16_t> h_pos(side * side * H);
-        for (size_t i = 0; i < h_pos.size(); ++i) h_pos[i] = f32_to_bf16(std::sin(static_cast<float>(i) * 0.0017f));
+        for (size_t i = 0; i < h_pos.size(); ++i) h_pos[i] = extensa::tests::f32_to_bf16_rn(std::sin(static_cast<float>(i) * 0.0017f));
         auto* d_pos = static_cast<uint16_t*>(arena.alloc(h_pos.size() * sizeof(uint16_t)));
         EXTENSA_ASSERT(cuda_copy_h2d(d_pos, h_pos.data(), h_pos.size() * sizeof(uint16_t), err));
         EXTENSA_ASSERT(vision_kernels::add_pos_embed_bilinear(d_out, d_pos, side, 1, gh, gw, ms, H, stream, err));
@@ -282,10 +271,10 @@ void test_qwen4_vision_and_multimodal() {
             const int w1 = std::min(w0 + 1, static_cast<int>(side - 1));
             for (uint32_t d = 0; d < H; ++d) {
                 const float ref = gpu_ln[p * H + d] +
-                    (1 - dh) * (1 - dw) * bf16_to_f32(h_pos[(h0 * side + w0) * H + d]) +
-                    (1 - dh) * dw * bf16_to_f32(h_pos[(h0 * side + w1) * H + d]) +
-                    dh * (1 - dw) * bf16_to_f32(h_pos[(h1 * side + w0) * H + d]) +
-                    dh * dw * bf16_to_f32(h_pos[(h1 * side + w1) * H + d]);
+                    (1 - dh) * (1 - dw) * extensa::tests::bf16_to_f32(h_pos[(h0 * side + w0) * H + d]) +
+                    (1 - dh) * dw * extensa::tests::bf16_to_f32(h_pos[(h0 * side + w1) * H + d]) +
+                    dh * (1 - dw) * extensa::tests::bf16_to_f32(h_pos[(h1 * side + w0) * H + d]) +
+                    dh * dw * extensa::tests::bf16_to_f32(h_pos[(h1 * side + w1) * H + d]);
                 max_pe_err = std::max(max_pe_err, std::fabs(gpu_pe[p * H + d] - ref));
             }
         }
@@ -985,25 +974,7 @@ void test_stream_aux_overlapped_gdn_commit() {
 void test_qwen4_lora_config_and_synthetic_merge() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
-    namespace fs = std::filesystem;
 
-    auto bf16_to_f32_local = [](uint16_t b) -> float {
-        const uint32_t u = static_cast<uint32_t>(b) << 16;
-        float f = 0.0f;
-        std::memcpy(&f, &u, sizeof(f));
-        return f;
-    };
-    auto f32_to_bf16_rn_local = [](float f) -> uint16_t {
-        uint32_t u = 0;
-        std::memcpy(&u, &f, sizeof(u));
-        if ((u & 0x7F800000u) == 0x7F800000u) {
-            if ((u & 0x007FFFFFu) != 0u) u |= 0x00400000u;
-            return static_cast<uint16_t>(u >> 16);
-        }
-        const uint32_t lsb = (u >> 16) & 1u;
-        u += 0x7FFFu + lsb;
-        return static_cast<uint16_t>(u >> 16);
-    };
     auto f32_to_f16_rn_local = [](float f) -> uint16_t {
         uint32_t x = 0;
         std::memcpy(&x, &f, sizeof(x));
@@ -1113,7 +1084,7 @@ void test_qwen4_lora_config_and_synthetic_merge() {
             std::vector<uint16_t> h_w(nw);
             for (size_t i = 0; i < nw; ++i) {
                 const float v = std::sin(static_cast<float>(i) * 0.013f + 0.2f) * 0.6f;
-                h_w[i] = f32_to_bf16_rn_local(v);
+                h_w[i] = extensa::tests::f32_to_bf16_rn(v);
             }
 
             std::vector<float> a_f32(na), b_f32(nb);
@@ -1125,7 +1096,7 @@ void test_qwen4_lora_config_and_synthetic_merge() {
                     std::memcpy(raw.data(), src.data(), src.size() * 4);
                 } else if (dt == DType::BF16) {
                     auto* p = reinterpret_cast<uint16_t*>(raw.data());
-                    for (size_t i = 0; i < src.size(); ++i) p[i] = f32_to_bf16_rn_local(src[i]);
+                    for (size_t i = 0; i < src.size(); ++i) p[i] = extensa::tests::f32_to_bf16_rn(src[i]);
                 } else {
                     auto* p = reinterpret_cast<uint16_t*>(raw.data());
                     for (size_t i = 0; i < src.size(); ++i) p[i] = f32_to_f16_rn_local(src[i]);
@@ -1158,8 +1129,8 @@ void test_qwen4_lora_config_and_synthetic_merge() {
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(gpu_w.data(), d_w, nw * 2, err), err.c_str());
 
             for (size_t i = 0; i < nw; ++i) {
-                const float gv = bf16_to_f32_local(gpu_w[i]);
-                const float rv = bf16_to_f32_local(ref_w[i]);
+                const float gv = extensa::tests::bf16_to_f32(gpu_w[i]);
+                const float rv = extensa::tests::bf16_to_f32(ref_w[i]);
                 EXTENSA_ASSERT(std::isfinite(gv) && std::isfinite(rv));
                 const int32_t ulp = bf16_ulp_diff(gpu_w[i], ref_w[i]);
                 if (ulp > worst_ulp) worst_ulp = ulp;
@@ -1172,10 +1143,8 @@ void test_qwen4_lora_config_and_synthetic_merge() {
     // 3. End-to-end synthetic adapter directory (rslora + rank_pattern + alpha_pattern + verify_all_applied)
     {
         std::string err;
-        const fs::path tmp_dir =
-            fs::temp_directory_path() / ("extensa-lora-unit-test-" + std::to_string(compat::current_pid()));
-        fs::remove_all(tmp_dir);
-        fs::create_directories(tmp_dir);
+        const extensa::tests::TempDir temp("extensa-lora-unit-test");
+        const auto& tmp_dir = temp.path();
 
         // Write adapter_config.json with use_rslora=true and per-target pattern overrides.
         {
@@ -1198,8 +1167,8 @@ void test_qwen4_lora_config_and_synthetic_merge() {
         // Write a tiny valid adapter_model.safetensors with 2 pairs: q_proj (r=4, F32) and k_proj (r=8, BF16).
         const std::vector<float> q_a(4u * 64u, 0.02f);
         const std::vector<float> q_b(32u * 4u, 0.03f);
-        const std::vector<uint16_t> k_a(8u * 64u, f32_to_bf16_rn_local(0.01f));
-        const std::vector<uint16_t> k_b(16u * 8u, f32_to_bf16_rn_local(0.04f));
+        const std::vector<uint16_t> k_a(8u * 64u, extensa::tests::f32_to_bf16_rn(0.01f));
+        const std::vector<uint16_t> k_b(16u * 8u, extensa::tests::f32_to_bf16_rn(0.04f));
         {
             const uint64_t o0 = 0;
             const uint64_t o1 = o0 + q_a.size() * 4;
@@ -1257,7 +1226,6 @@ void test_qwen4_lora_config_and_synthetic_merge() {
         EXTENSA_ASSERT_MSG(lora.verify_all_applied(err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
         lora.close();
-        fs::remove_all(tmp_dir);
     }
 
     std::printf("[PASS] qwen4_lora_config_and_synthetic_merge (F32/BF16/F16 <=1 ULP BF16, rslora/patterns, fail-fast checks)\n");
@@ -1660,30 +1628,6 @@ void test_gdn_wy_prefill_parity_and_bench() {
         if (r & 0x00800000u) return static_cast<uint16_t>(sign | ((static_cast<uint32_t>(exp + 1)) << 10));
         return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (r >> 13));
     };
-    auto f16_bits_to_f32 = [](uint16_t h) -> float {
-        const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-        const uint32_t exp = (h >> 10) & 0x1Fu;
-        const uint32_t mant = h & 0x03FFu;
-        uint32_t out = 0u;
-        if (exp == 0u) {
-            if (mant == 0u) {
-                out = sign;
-            } else {
-                uint32_t m = mant;
-                int e = -14;
-                while ((m & 0x0400u) == 0u) { m <<= 1; --e; }
-                m &= 0x03FFu;
-                out = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
-            }
-        } else if (exp == 31u) {
-            out = sign | 0x7F800000u | (mant << 13);
-        } else {
-            out = sign | ((exp + 112u) << 23) | (mant << 13);
-        }
-        float f = 0.0f;
-        std::memcpy(&f, &out, 4u);
-        return f;
-    };
     auto transpose_f32_to_f16_state = [&](const std::vector<float>& st_dk_dv) {
         std::vector<uint16_t> dst(st_dk_dv.size());
         for (uint32_t h = 0u; h < kHv; ++h) {
@@ -1702,7 +1646,7 @@ void test_gdn_wy_prefill_parity_and_bench() {
             for (uint32_t dv = 0u; dv < kHd; ++dv) {
                 for (uint32_t dk = 0u; dk < kHd; ++dk) {
                     const uint16_t bits = st_dv_dk[(static_cast<size_t>(h) * kHd + dv) * kHd + dk];
-                    dst[(static_cast<size_t>(h) * kHd + dk) * kHd + dv] = f16_bits_to_f32(bits);
+                    dst[(static_cast<size_t>(h) * kHd + dk) * kHd + dv] = extensa::tests::f16_to_f32(bits);
                 }
             }
         }
@@ -1892,9 +1836,8 @@ void test_gdn_wy_prefill_parity_and_bench() {
 
     // (d) Phase 9B: Radix/Disk Prefix Cache FP16 state format tag isolation (kv_mode | 0x100 vs legacy FP32)
     {
-        const std::string tmp_dir = (std::filesystem::temp_directory_path() /
-            ("extensa_test_p9b_fp16_cache_" + std::to_string(
-                std::chrono::steady_clock::now().time_since_epoch().count()))).string();
+        const extensa::tests::TempDir temp("extensa-fp16-cache");
+        const auto tmp_dir = temp.path().string();
         DiskPrefixCacheOptions opts;
         opts.dir = tmp_dir;
         opts.disk_budget_bytes = 64ull << 20;
@@ -1955,8 +1898,6 @@ void test_gdn_wy_prefill_parity_and_bench() {
         EXTENSA_ASSERT_MSG(dc_fp32.open(opts, ctx_fp32, err), err.c_str());
         EXTENSA_ASSERT(dc_fp32.find_longest_prefix_len(query, true) == 0u);
         dc_fp32.close();
-        std::error_code ec;
-        std::filesystem::remove_all(tmp_dir, ec);
         std::printf("  [gdn_f16_ram_disk_cache] RAM+NVMe v2 FP16 roundtrip byte-exact & legacy FP32 tag rejected cleanly\n");
     }
 
@@ -2027,7 +1968,7 @@ void test_gdn_wy_prefill_parity_and_bench() {
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_scr.data(), d_sc_ref_io, h_scr.size() * 4u, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_scg.data(), d_sc_got_io, h_scg.size() * 4u, err), err.c_str());
         std::vector<float> h_raw_g(h_raw_f16.size());
-        for (size_t i = 0; i < h_raw_f16.size(); ++i) h_raw_g[i] = f16_bits_to_f32(h_raw_f16[i]);
+        for (size_t i = 0; i < h_raw_f16.size(); ++i) h_raw_g[i] = extensa::tests::f16_to_f32(h_raw_f16[i]);
         auto fp8_deq = [](uint8_t b) -> float {
             const float s = (b & 0x80u) ? -1.0f : 1.0f;
             const int e = (b >> 3) & 0xFu;
@@ -2160,20 +2101,18 @@ static void test_expert_residency_boundaries() {
     std::string err;
     static_assert(all_vram_host_release_min_slots(7u) == 11271u);
     static_assert(all_vram_host_release_min_slots(4u) == 11268u);
-    using test_w2_sc6::set_env_local;
-    test_w2_sc6::EnvRestore mode("EXTENSA_DECODE_GRAPH"), cap("EXTENSA_VRAM_KV_PAGES");
-    set_env_local(cap.key.c_str(), nullptr);
-    set_env_local(mode.key.c_str(), nullptr);
+    const extensa::tests::ScopedEnv mode("EXTENSA_DECODE_GRAPH", nullptr);
+    const extensa::tests::ScopedEnv cap("EXTENSA_VRAM_KV_PAGES", nullptr);
     // With no environment setting only a forced override gives the same
     // answer for both residency classes. Restore that policy on exit.
     const int previous = decode_graph_enabled(false) ? 1 : (decode_graph_enabled(true) ? -1 : 0);
     decode_graph_set_override(-1);
     EXTENSA_ASSERT(!decode_graph_enabled(false) && decode_graph_enabled(true));
-    set_env_local(mode.key.c_str(), "0");
+    mode.set("0");
     EXTENSA_ASSERT(!decode_graph_enabled(true));
-    set_env_local(mode.key.c_str(), "1");
+    mode.set("1");
     EXTENSA_ASSERT(decode_graph_enabled(false));
-    set_env_local(mode.key.c_str(), nullptr);
+    mode.set(nullptr);
     DeviceInfo dev{};
     EXTENSA_ASSERT_MSG(query_device_info(0, dev, err), err.c_str());
     const bool graph_arch = dev.cc_major * 10 + dev.cc_minor >= 75;
@@ -2279,11 +2218,6 @@ static void check_qsa_prefill_window(uint32_t base, uint32_t batch, bool q4, boo
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(dst, data.data(), bytes, err), err.c_str());
         return dst;
     };
-    auto mix = [](uint32_t x) {
-        x = (x ^ (x >> 16)) * 0x7feb352du;
-        x = (x ^ (x >> 15)) * 0x846ca68bu;
-        return x ^ (x >> 16);
-    };
     // Exact dyadic scales, different for K/V, group and token. Store both
     // INT8 and sign-magnitude INT4 from signed samples, including negative K.
     KV kv{};
@@ -2312,7 +2246,7 @@ static void check_qsa_prefill_window(uint32_t base, uint32_t batch, bool q4, boo
                     for (uint32_t d = g * (D / groups); d < (g + 1) * (D / groups); ++d) {
                         const uint32_t i = row * D + d, j = local * D + d;
                         const int limit = q4 ? 7 : 127;
-                        const uint32_t hash = mix(i + 73u);
+                        const uint32_t hash = extensa::tests::mix_u32(i + 73u);
                         ki[i] = int8_t(int((hash & 65535u) % (2 * limit + 1)) - limit);
                         vi[i] = int8_t(int((hash >> 16) % (2 * limit + 1)) - limit);
                         k[i] = ki[i] * sk;
@@ -2336,7 +2270,7 @@ static void check_qsa_prefill_window(uint32_t base, uint32_t batch, bool q4, boo
     std::vector<uint8_t> fp8(count);
     std::vector<uint16_t> bf16(gates.size());
     for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t bits = mix(i + 991u);
+        const uint32_t bits = extensa::tests::mix_u32(i + 991u);
         const uint32_t mantissa = bits & 7u;
         fp8[i] = uint8_t(0x30u | mantissa | (bits & 0x80u)); // E4M3, exponent -1
         q[i] = (bits & 0x80u ? -1.0f : 1.0f) * (8 + mantissa) / 16.0f;

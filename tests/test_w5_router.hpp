@@ -9,6 +9,7 @@
 // consecutive grids, zero host sync between them) and a CUDA graph capture + replay
 // loop (every replay bit-exact vs the unfused reference).
 
+#include "support/quant_helpers.hpp"
 #include "extensa/core/assert.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
@@ -163,12 +164,6 @@ inline void w5_alloc_router_state(W5RouterState& st, VramArena& arena) {
     st.h_logits_fused.resize(static_cast<size_t>(kW5MaxB) * kW5Experts);
 }
 
-inline uint16_t w5_f32_to_bf16_trunc(float f) {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, sizeof(u));
-    return static_cast<uint16_t>(u >> 16);
-}
-
 // Fill host weights + activations for the scenario.
 //   0 = random + duplicated rows (5 == 40 == 200, 0 == 100 -> bit-exact logit ties)
 //   1 = all-zero x (every logit ties at exactly 0.0)
@@ -181,7 +176,7 @@ inline void w5_fill_scenario(W5RouterState& st, uint32_t scenario_id,
                              std::mt19937& rng, std::normal_distribution<float>& nd) {
     if (scenario_id == 2u) {
         std::vector<uint16_t> R(kW5Hidden);
-        for (uint32_t k = 0; k < kW5Hidden; ++k) R[k] = w5_f32_to_bf16_trunc(nd(rng));
+        for (uint32_t k = 0; k < kW5Hidden; ++k) R[k] = extensa::tests::f32_to_bf16_trunc(nd(rng));
         for (uint32_t e = 0; e < kW5Experts; ++e) {
             uint16_t* row = st.h_w.data() + static_cast<size_t>(e) * kW5Hidden;
             for (uint32_t k = 0; k < kW5Hidden; ++k) {
@@ -196,7 +191,7 @@ inline void w5_fill_scenario(W5RouterState& st, uint32_t scenario_id,
             }
         }
     } else {
-        for (auto& v : st.h_w) v = w5_f32_to_bf16_trunc(nd(rng));
+        for (auto& v : st.h_w) v = extensa::tests::f32_to_bf16_trunc(nd(rng));
         if (scenario_id == 0u) {
             std::memcpy(st.h_w.data() + static_cast<size_t>(40) * kW5Hidden,
                         st.h_w.data() + static_cast<size_t>(5) * kW5Hidden, kW5Hidden * sizeof(uint16_t));
