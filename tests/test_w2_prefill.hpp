@@ -289,7 +289,7 @@ inline void test_w2_moe_and_dense_prefill_bench() {
 
     // 4a. Dense QMMA.SF FP8 GEMM parity + bench vs cublasLt on key prefill shapes (Blackwell sm_120a only;
     // Ada sm_89 uses cublasLt in serving because raw sm_89 mma.f32.e4m3 has low-precision internal accumulation over K=8192).
-    if (prefill_moe_opt_enabled()) {
+    if (blas.cc() >= 120) {
         VramArena arena;
         EXTENSA_ASSERT(arena.init(96ull << 20, err));
         uint64_t off = 0;
@@ -476,8 +476,7 @@ inline void test_w2_moe_and_dense_prefill_bench() {
             d_x, d_inter_f16, d_out_base, kBatch, kH, kI,
             L.gate_data_off, L.gate_scale_off, L.up_data_off, L.up_scale_off,
             L.down_data_off, L.down_scale_off, L.meta_off,
-            stream, err, true, d_x_f16, false, nullptr, 0.0f, 0.0f,
-            d_x_sc, false, d_i_sc, total_pairs, /*wave_has_small_cnt=*/true, /*force_fp4_tc=*/true));
+            stream, err, true, d_x_f16, false));
         EXTENSA_ASSERT(nvfp4_experts_batch_grouped_opt(
             d_slot_ptrs, d_uoff, d_ucnt, kU, d_ptok, d_pw,
             d_x, d_out_opt, kBatch, kH, kI,
@@ -505,12 +504,11 @@ inline void test_w2_moe_and_dense_prefill_bench() {
                                              std::sqrt(d2 / std::max(na, 1e-12))};
         };
         const auto [cos_bo, rel_bo] = calc_err(hb, ho);
-        std::printf("[w2-test] moe-1term-opt vs fp4_tc: cos=%.6f rel=%.3e\n", cos_bo, rel_bo);
-        EXTENSA_ASSERT(cos_bo > 0.985);
+        std::printf("[w2-test] moe-1term-opt vs f16_n32: cos=%.6f rel=%.3e\n", cos_bo, rel_bo);
+        EXTENSA_ASSERT(cos_bo > 0.96);
 
         // Regression: with float atomics, repeat prefills disagreed (KLD 0.07 over the stride-64 gate). The fixed-point
-        // accumulator must give identical bits on every batched-prefill path, and the float sum up to rounding. The
-        // split run feeds two waves (the heavy 16 experts, then the rest, which selects N64) into one accumulator.
+        // accumulator must give identical bits on every batched-prefill path, and the float sum up to rounding.
         {
             constexpr uint32_t kSplitU = 16u;
             const uint32_t p_split = h_uoff[kSplitU];
@@ -518,8 +516,8 @@ inline void test_w2_moe_and_dense_prefill_bench() {
             for (auto& o : h_uoff2) o -= p_split;
             auto* d_uoff2 = reinterpret_cast<uint32_t*>(alloc(h_uoff2.size() * sizeof(uint32_t)));
             EXTENSA_ASSERT(cuda_copy_h2d_async(d_uoff2, h_uoff2.data(), h_uoff2.size() * sizeof(uint32_t), stream, err));
-            const char* names[3] = {"f16_n32", "fp4_tc", "opt_1term"};
-            for (int path = 0; path < 3; ++path) {
+            const char* names[2] = {"f16_n32", "opt_1term"};
+            for (int path = 0; path < 2; ++path) {
                 for (int split = 0; split < 2; ++split) {
                     auto wave = [&](float* acc, bool second) {
                         const uint32_t u0 = second ? kSplitU : 0u;
@@ -527,7 +525,7 @@ inline void test_w2_moe_and_dense_prefill_bench() {
                         const uint32_t p0 = second ? p_split : 0u;
                         const uint32_t np = split ? (second ? total_pairs - p_split : p_split) : total_pairs;
                         const uint32_t* uoff = second ? d_uoff2 : d_uoff;
-                        if (path == 2) {
+                        if (path == 1) {
                             EXTENSA_ASSERT(nvfp4_experts_batch_grouped_opt(
                                 d_slot_ptrs + u0, uoff, d_ucnt + u0, nu, d_ptok + p0, d_pw + p0, d_x, d_out_opt,
                                 kBatch, kH, kI, L.gate_data_off, L.gate_scale_off, L.up_data_off, L.up_scale_off,
@@ -538,9 +536,7 @@ inline void test_w2_moe_and_dense_prefill_bench() {
                                 d_slot_ptrs + u0, uoff, d_ucnt + u0, nu, d_ptok + p0, d_pw + p0, d_x, d_inter_f16,
                                 d_out_opt, kBatch, kH, kI, L.gate_data_off, L.gate_scale_off, L.up_data_off,
                                 L.up_scale_off, L.down_data_off, L.down_scale_off, L.meta_off,
-                                stream, err, !second, d_x_f16, second, nullptr, 0.0f, 0.0f,
-                                path == 1 ? d_x_sc : nullptr, second, path == 1 ? d_i_sc : nullptr, np,
-                                /*wave_has_small_cnt=*/true, /*force_fp4_tc=*/path == 1, acc));
+                                stream, err, !second, d_x_f16, second, nullptr, 0.0f, 0.0f, acc));
                         }
                     };
                     auto run = [&](bool fixed) {
@@ -578,22 +574,20 @@ inline void test_w2_moe_and_dense_prefill_bench() {
             EXTENSA_ASSERT(cuda_event_sync(ev1, err));
             return static_cast<double>(cuda_event_elapsed_ms(ev0, ev1)) / 20.0;
         };
-        // Prepare x_fp4 for base_fp4tc, then time base_fp4tc
+        // Prepare x_f16 for f16_n32, then time f16_n32
         EXTENSA_ASSERT(nvfp4_experts_batch_grouped(
             d_slot_ptrs, d_uoff, d_ucnt, kU, d_ptok, d_pw,
             d_x, d_inter_f16, d_out_base, kBatch, kH, kI,
             L.gate_data_off, L.gate_scale_off, L.up_data_off, L.up_scale_off,
             L.down_data_off, L.down_scale_off, L.meta_off,
-            stream, err, true, d_x_f16, false, nullptr, 0.0f, 0.0f,
-            d_x_sc, false, d_i_sc, total_pairs, true, true));
+            stream, err, true, d_x_f16, false));
         const double ms_base = time_wave([&]() {
             EXTENSA_ASSERT(nvfp4_experts_batch_grouped(
                 d_slot_ptrs, d_uoff, d_ucnt, kU, d_ptok, d_pw,
                 d_x, d_inter_f16, d_out_base, kBatch, kH, kI,
                 L.gate_data_off, L.gate_scale_off, L.up_data_off, L.up_scale_off,
                 L.down_data_off, L.down_scale_off, L.meta_off,
-                stream, err, true, d_x_f16, true, nullptr, 0.0f, 0.0f,
-                d_x_sc, true, d_i_sc, total_pairs, true, true));
+                stream, err, true, d_x_f16, true));
         });
         // Prepare x_fp4 for opt_1term, then time opt_1term
         EXTENSA_ASSERT(nvfp4_experts_batch_grouped_opt(
@@ -612,7 +606,7 @@ inline void test_w2_moe_and_dense_prefill_bench() {
                 stream, err, true, 0.0f, 0.0f,
                 d_x_sc, true, d_i_sc, total_pairs));
         });
-        std::printf("[w2-bench] moe-wave (32 Zipf experts, %u pairs): base_fp4tc=%.3fms  opt_1term=%.3fms (%.2fx vs base)\n",
+        std::printf("[w2-bench] moe-wave (32 Zipf experts, %u pairs): f16_n32=%.3fms  opt_1term=%.3fms (%.2fx vs f16)\n",
                     total_pairs, ms_base, ms_opt, ms_base / std::max(ms_opt, 1e-6));
     }
 

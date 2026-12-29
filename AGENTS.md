@@ -28,7 +28,7 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/ops/gemv_q6.cu`, `gemv_q6_batch32.cu` | Q6 decode/verify GEMV: single/batch-8/batch-32 tensor-core GEMVs, DP4A path, gather, fused GDN/QSA input projections, `hc` down/up Q6 paths |
 | `src/ops/gemv_q6_lmhead.cu`, `gemv_q2_lmhead.cu` | Q6 `lm_head` (argmax/top-k, bit-plane repack and registry, screened `lm_head`) and opt-in 2-bit screened `lm_head` for Mistral 5 |
 | `src/ops/gemv_moe_nvfp4_decode.cu` | NVFP4 MoE expert GEMVs for decode (small token counts) |
-| `src/ops/gemv_moe_nvfp4_prefill.cu` | NVFP4 grouped MoE prefill kernels (N=32 direct-FP16 path plus tier-2 `n64`/`n128` FP4 tensor-core kernels) |
+| `src/ops/gemv_moe_nvfp4_prefill.cu` | NVFP4 grouped MoE prefill kernels (`N=32` direct-FP16 path; Blackwell FP4 tensor-core grouped prefill lives in `gemm_blackwell.cu`) |
 | `src/ops/gemv_moe_mxfp4.cu`, `gemv_moe_mxfp4_decode_tc.cu` | MXFP4 routed MoE expert kernels for Mistral 5 prefill (V1/V2 W4A8 grouped) and decode/verify (FP16-TC `f16tc` + SIMT fallback) |
 | `src/ops/gemm.cu` | `BlasContext`: cuBLAS/`cublasLt` BF16 and FP8 GEMMs, Q6/FP8/MXFP8 dequant, `sm_61`/`sm_75` workspaces |
 | `src/ops/gemm_blackwell.cu` | Blackwell prefill accelerators: L2 discard, `QMMA.SF` FP8 dense GEMM, grouped NVFP4 prefill |

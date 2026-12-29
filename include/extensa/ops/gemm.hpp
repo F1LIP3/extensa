@@ -39,6 +39,7 @@ public:
     void release();
     bool is_sm61() const { return is_sm61_; }
     bool is_sm75() const { return is_sm75_; }
+    int cc() const { return cc_; }
 
     // Y[B, rows] = X[B, cols] @ (W_fp8[rows, cols] * row_scales[rows])^T
     // Uses `w_bf16_scratch` (at least rows * cols * 2 bytes) and `x_bf16_scratch` (at least B * cols * 2 bytes)

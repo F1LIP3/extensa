@@ -41,10 +41,9 @@ struct DenseNvfp4Policy {
     // Reserved policy fields retained for layout compatibility.
     bool qsa_nvfp4{false};
     bool qsa_qo_nvfp4{false};
-    bool hc_nvfp4{false};      // EXTENSA_HC_NVFP4=1/0 (default 0; opt-in NVFP4 for both hc.down and hc.up)
     bool hc_up_nvfp4{false};   // EXTENSA_HC_UP_NVFP4=1/0 (default 0; opt-in NVFP4 for hc.up)
 
-    bool any() const { return shared_nvfp4 || qsa_nvfp4 || qsa_qo_nvfp4 || hc_nvfp4 || hc_up_nvfp4; }
+    bool any() const { return shared_nvfp4 || qsa_nvfp4 || qsa_qo_nvfp4 || hc_up_nvfp4; }
 };
 
 inline bool vram_reclaim_enabled() {
@@ -92,7 +91,6 @@ inline uint32_t dense_packing_fingerprint_bits(const DeviceInfo& dev, bool dense
     const bool reclaim_weights = reclaim && vram_reclaim_weights_enabled();
     uint32_t bits = 0u;
     if (pol.shared_nvfp4) bits |= (1u << 1);
-    if (pol.hc_nvfp4)     bits |= (1u << 2);
     if (pol.hc_up_nvfp4)  bits |= (1u << 3);
     if (reclaim)          bits |= (1u << 4);
     if (reclaim_weights)  bits |= (1u << 5);

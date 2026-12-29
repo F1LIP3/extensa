@@ -1262,7 +1262,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     const bool use_l2_discard = !pf_f32 && ops::prefill_l2_discard_enabled();
 
     const bool large_tiles = use_fp8_tc && batch > 256u && has_large_prefill_l2();
-    const bool use_qmma = use_fp8_tc && ops::prefill_moe_opt_enabled();
+    const bool use_qmma = use_fp8_tc && (blas_.cc() >= 120);
     auto dense_fp8 = [&]<typename Out>(const uint8_t* w, const float* ws, const uint8_t* x, const float* xs,
                                       Out* y, uint32_t m, uint32_t n, uint32_t k, float alpha,
                                       void* stream, std::string& error) {
@@ -1451,7 +1451,6 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
         uint32_t nu{0};
         uint32_t p0{0};
         uint32_t np{0};
-        uint32_t min_cnt{0xFFFFFFFFu};
         uint32_t max_cnt{0u};
         uint32_t stage_buf{0};
         bool prefetched{false};
@@ -1499,10 +1498,6 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     bool s57_probe_pending = false;
     double s57_pending_cpu_ms = 0.0;
 
-    static const bool ple_fused_enabled = []() {
-        const char* env = std::getenv("EXTENSA_PLE_FUSED");
-        return !(env != nullptr && env[0] == '0' && env[1] == '\0');
-    }();
     static const bool moe_subprofile = []() {
         const char* env = std::getenv("EXTENSA_MOE_SUBPROFILE");
         return (env != nullptr && env[0] != '\0' && env[0] != '0');
@@ -1611,9 +1606,8 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     };
     pf_add(pf_setup_t0, pf_setup_ms);
 
-    const bool use_fp4_tc = !pf_f32 && (batch >= 1024u) && ops::prefill_fp4_tc_enabled();
     const bool use_fp4_opt =
-        use_fp4_tc && ops::prefill_moe_opt_enabled() &&
+        !pf_f32 && (batch >= 1024u) && ops::prefill_fp4_tc_enabled() &&
         ((S::kHiddenSize & 127u) == 0u) && ((S::kMoeInter & 127u) == 0u) &&
         (ops::nvfp4_opt_act_scratch_bytes(batch, S::kHiddenSize) <= (32ull << 20)) &&
         (ops::nvfp4_opt_inter_scratch_bytes(kMaxWavePairs, S::kMoeInter, 2048u) <= (32ull << 20));
@@ -1631,10 +1625,6 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     const uint64_t packed_inter = ops::nvfp4_opt_inter_scratch_bytes(
         total_pairs_cap, S::kMoeInter, S::kNumExperts + (total_pairs_cap >> 7));
     const bool full_wave_fits = large_tiles && use_fp4_opt && packed_x + packed_inter <= packed_capacity;
-    if (use_fp4_tc) {
-        EXTENSA_ASSERT(ops::nvfp4_act_scratch_bytes(batch, S::kHiddenSize) <= (32ull << 20));
-        EXTENSA_ASSERT(ops::nvfp4_act_scratch_bytes(kMaxWavePairs, S::kMoeInter) <= (32ull << 20));
-    }
 
     // Only run speculative top-of-layer prefetch when host experts are truly pinned (true async DMA),
     // OR for unpinned tail layers via the 2x4-slot pinned h_promo_bounce_ background feeder thread!
@@ -1657,7 +1647,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
             static_cast<uint64_t>(layer_idx) * S::kNumExperts * el.slot_bytes,
             static_cast<uint64_t>(S::kNumExperts) * el.slot_bytes);
         out.layer_hybrid_cpu =
-            hybrid_cpu_enabled && !(env_cpu_share < 0.0f && out.layer_pinned && use_fp4_tc && batch >= 1024u);
+            hybrid_cpu_enabled && !(env_cpu_share < 0.0f && out.layer_pinned && use_fp4_opt && batch >= 1024u);
         out.use_bounce = (!out.layer_pinned && can_unpinned_bounce);
         const bool allow_pref = (enable_expert_prefetch && out.layer_pinned) || out.use_bounce;
         out.layer_pref_bufs = (!allow_pref)
@@ -1943,35 +1933,17 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                 }
 
                 float* R_tile = d_m_R + static_cast<size_t>(off) * S::kHcStreamDim;
-                if (ple_fused_enabled) {
-                    // Phase 8C fused PLE post-GEMM: 1 register-cached norm+gate+conv_norm kernel + gated dilated conv
-                    // (eliminates 3 kernel launches and 275 MiB materialized gated buffer!).
-                    if (!kernels::ple_norm_gate_conv_norm(d_t_tmp8192, R_tile, val_tile,
-                                                          w_->ple_norm_key, w_->ple_norm_query, w_->ple_norm_conv,
-                                                          d_t_xn, d_t_small_b, S::kHiddenSize, S::kHcCount,
-                                                          eps, stream_, err, tc))
-                        return fail();
-                    if (!kernels::ple_dilated_conv_residual_gated_window(d_ple_hist_, d_t_xn, w_->ple_conv1d,
-                                                                         val_tile, d_t_small_b, R_tile,
-                                                                         S::kHiddenSize, S::kHcCount, tc, stream_, err))
-                        return fail();
-                } else {
-                    if (!kernels::rmsnorm_per_stream(d_t_tmp8192, w_->ple_norm_key, d_t_xn,
-                                                     S::kHiddenSize, S::kHcCount, eps, stream_, err, tc))
-                        return fail();
-                    if (!kernels::rmsnorm_per_stream(R_tile, w_->ple_norm_query, d_t_hc_gate,
-                                                     S::kHiddenSize, S::kHcCount, eps, stream_, err, tc))
-                        return fail();
-                    if (!kernels::ple_gate_broadcast(d_t_xn, d_t_hc_gate, val_tile,
-                                                     d_t_tmp8192, S::kHiddenSize, S::kHcCount, stream_, err, tc))
-                        return fail();
-                    if (!kernels::rmsnorm_per_stream(d_t_tmp8192, w_->ple_norm_conv, d_t_xn,
-                                                     S::kHiddenSize, S::kHcCount, eps, stream_, err, tc))
-                        return fail();
-                    if (!kernels::ple_dilated_conv_residual_window(d_ple_hist_, d_t_xn, w_->ple_conv1d, d_t_tmp8192,
-                                                                   R_tile, S::kHcStreamDim, tc, stream_, err))
-                        return fail();
-                }
+                // Phase 8C fused PLE post-GEMM: 1 register-cached norm+gate+conv_norm kernel + gated dilated conv
+                // (eliminates 3 kernel launches and 275 MiB materialized gated buffer!).
+                if (!kernels::ple_norm_gate_conv_norm(d_t_tmp8192, R_tile, val_tile,
+                                                      w_->ple_norm_key, w_->ple_norm_query, w_->ple_norm_conv,
+                                                      d_t_xn, d_t_small_b, S::kHiddenSize, S::kHcCount,
+                                                      eps, stream_, err, tc))
+                    return fail();
+                if (!kernels::ple_dilated_conv_residual_gated_window(d_ple_hist_, d_t_xn, w_->ple_conv1d,
+                                                                     val_tile, d_t_small_b, R_tile,
+                                                                     S::kHiddenSize, S::kHcCount, tc, stream_, err))
+                    return fail();
             }
             if (moe_subprofile) {
                 pf_add(t_ple_gpu0, sub_ple_gpu_ms);
@@ -3023,7 +2995,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                     for (uint32_t i = 0u; i < n_miss_cands; ++i) sorted_cnts[i] = miss_cands[i].cnt;
                     const PrefillMoeSplit split = plan_prefill_moe_split(
                         sorted_cnts.data(), n_miss_cands, batch, resident_pairs, env_cpu_share,
-                        /*fp4_tc_active=*/use_fp4_tc, /*experts_pinned=*/layer_pinned,
+                        /*fp4_tc_active=*/use_fp4_opt, /*experts_pinned=*/layer_pinned,
                         /*s57_cpu_pace=*/s57_pacer.pace_scale);
                     const uint32_t n_split_cpu = split.cpu_experts;
                     for (uint32_t i = 0u; i < n_split_cpu; ++i) {
@@ -3097,7 +3069,6 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                     p_cur += cnt;
                     ++cur.nu;
                     cur.np += cnt;
-                    cur.min_cnt = std::min(cur.min_cnt, cnt);
                     cur.max_cnt = std::max(cur.max_cnt, cnt);
                 }
                 if (cur.nu > 0) res_waves.push_back(cur);
@@ -3158,7 +3129,6 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                     p_cur += cnt;
                     ++cur.nu;
                     cur.np += cnt;
-                    cur.min_cnt = std::min(cur.min_cnt, cnt);
                     cur.max_cnt = std::max(cur.max_cnt, cnt);
                 }
                 if (cur.nu > 0u) {
@@ -3238,7 +3208,6 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                     cur.gids[cur.nu] = gid;
                     ++cur.nu;
                     cur.np += cnt;
-                    cur.min_cnt = std::min(cur.min_cnt, cnt);
                 }
                 flush_nonpref_wave();
             }
@@ -3273,18 +3242,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
         if (u_cur > 0u) {
             if (!cuda_copy_h2d_async(d_m_g_meta, h_meta, meta_total_bytes, stream_, err)) return fail();
         }
-        const uint32_t fp4_min_cnt = use_fp4_tc ? ops::prefill_fp4_tc_min_cnt() : 32u;
-        bool any_wave_needs_f16 = !pf_f32 && !use_fp4_tc && (!res_waves.empty() || !miss_waves.empty());
-        if (!pf_f32 && use_fp4_tc && !use_fp4_opt) {
-            for (const auto& rw : res_waves) {
-                if (rw.min_cnt < fp4_min_cnt) { any_wave_needs_f16 = true; break; }
-            }
-            if (!any_wave_needs_f16) {
-                for (const auto& mw : miss_waves) {
-                    if (mw.min_cnt < fp4_min_cnt) { any_wave_needs_f16 = true; break; }
-                }
-            }
-        }
+        const bool any_wave_needs_f16 = !pf_f32 && !use_fp4_opt && (!res_waves.empty() || !miss_waves.empty());
         // Ensure commit_stream_ BF16 D2H of d_m_mixed_bf16 completes only if MoE will overwrite aliased d_m_mixed_f16!
         if (d2h_mixed_in_flight && any_wave_needs_f16) {
             if (!cuda_stream_wait_event(stream_, ev_commit_done_, err)) return fail();
@@ -3322,15 +3280,14 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
         bool x_f16_ready = false;
         bool x_fp4_ready = false;
         bool x_q8_ready = false;
-        auto* d_x_fp4_scratch = use_fp4_tc ? reinterpret_cast<uint8_t*>(d_w_bf16_extra) : nullptr;
-        auto* d_inter_fp4_scratch = use_fp4_tc ? reinterpret_cast<uint8_t*>(d_w_bf16_primary) : nullptr;
+        auto* d_x_fp4_scratch = use_fp4_opt ? reinterpret_cast<uint8_t*>(d_w_bf16_extra) : nullptr;
+        auto* d_inter_fp4_scratch = use_fp4_opt ? reinterpret_cast<uint8_t*>(d_w_bf16_primary) : nullptr;
         if (full_wave) {
             d_x_fp4_scratch = borrow_base + L.off_blas_ws - packed_x;
             EXTENSA_ASSERT(d_inter_fp4_scratch + packed_inter <= d_x_fp4_scratch);
         }
 
         auto launch_moe_wave = [&](const MoeWave& w) -> bool {
-            const bool has_small = (w.min_cnt < fp4_min_cnt);
             if (pf_f32) {
                 if (!ops::nvfp4_experts_batch_grouped_q8(d_all_slots + w.u0, d_all_uoff + w.u0, d_all_ucnt + w.u0, w.nu,
                                                          d_all_ptok + w.p0, d_all_pw + w.p0,
@@ -3390,22 +3347,11 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                                                   /*num_unique_dev=*/nullptr,
                                                   /*gate_softcap=*/0.0f,
                                                   /*up_softcap=*/0.0f,
-                                                  /*x_fp4_scratch_dev=*/d_x_fp4_scratch,
-                                                  /*x_fp4_ready=*/x_fp4_ready,
-                                                  /*inter_fp4_scratch_dev=*/d_inter_fp4_scratch,
-                                                  /*wave_total_pairs=*/w.np,
-                                                  /*wave_has_small_cnt=*/has_small,
-                                                  /*force_fp4_tc=*/false,
                                                   /*fixed_acc_dev=*/d_m_moe_acc)) {
                 return false;
             }
             out_zeroed = true;
-            if (use_fp4_tc) {
-                x_fp4_ready = true;
-                if (has_small) x_f16_ready = true;
-            } else {
-                x_f16_ready = true;
-            }
+            x_f16_ready = true;
             return true;
         };
 
@@ -3468,7 +3414,6 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
             const uint32_t gid0 = l * S::kNumExperts;
             MoeWave wave{};
             wave.nu = S::kNumExperts;
-            wave.min_cnt = 0;  // non-opt dispatch must allow the small-count path
             // wave.max_cnt stays 0: tiled dispatch needs a host-known max count.
             for (uint32_t p = 0; p < total_pairs_cap; p += wave_cap) {
                 wave.np = std::min(wave_cap, total_pairs_cap - p);
@@ -3500,14 +3445,11 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
             pf_add(t_mw0, sub_moe_waves_ms);
         }
         // Drop dead MoE activation/intermediate scratch from L2 without DRAM write-back before next layer!
-        if (use_l2_discard && use_fp4_tc && x_fp4_ready) {
-            const size_t x_sc_b = use_fp4_opt
-                ? static_cast<size_t>(ops::nvfp4_opt_act_scratch_bytes(batch, S::kHiddenSize))
-                : static_cast<size_t>(ops::nvfp4_act_scratch_bytes(batch, S::kHiddenSize));
+        if (use_l2_discard && use_fp4_opt && x_fp4_ready) {
+            const size_t x_sc_b = static_cast<size_t>(ops::nvfp4_opt_act_scratch_bytes(batch, S::kHiddenSize));
             if (!ops::discard_l2_buffer(d_x_fp4_scratch, x_sc_b, stream_, err)) return fail();
-            const size_t i_sc_b = use_fp4_opt
-                ? static_cast<size_t>(ops::nvfp4_opt_inter_scratch_bytes(std::min(total_pairs_cap, wave_cap), S::kMoeInter))
-                : static_cast<size_t>(ops::nvfp4_act_scratch_bytes(std::min<uint32_t>(total_pairs_cap, kMaxWavePairs), S::kMoeInter));
+            const size_t i_sc_b = static_cast<size_t>(
+                ops::nvfp4_opt_inter_scratch_bytes(std::min(total_pairs_cap, wave_cap), S::kMoeInter));
             if (!ops::discard_l2_buffer(d_inter_fp4_scratch, i_sc_b, stream_, err)) return fail();
         }
 
@@ -3811,7 +3753,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                      "[prefill-gpu B=%u borrow=%u streamed=%.2fGB%s%s%s%s] setup=%.1fms pref=%.1fms ple=%.1fms hc=%.1fms gdn=%.1fms qsa=%.1fms moe=%.1fms restore=%.1fms",
                      batch, n_borrow, static_cast<double>(total_streamed_bytes) / 1e9,
                      use_fp8_tc ? " fp8tc" : (pf_f32 ? " f32+q8" : ""),
-                     use_fp4_opt ? " fp4_opt" : (use_fp4_tc ? " fp4tc" : ""),
+                     use_fp4_opt ? " fp4_opt" : "",
                      use_l2_discard ? " l2disc" : "",
                      experts_pinned ? "" : " pageable",
                      pf_setup_ms, pf_pref_ms, pf_ple_ms, pf_hc_ms, pf_gdn_ms, pf_qsa_ms, pf_moe_ms, pf_rest_ms);

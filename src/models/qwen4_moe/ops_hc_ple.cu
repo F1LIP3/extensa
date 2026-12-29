@@ -637,8 +637,7 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
                                                 uint32_t hidden,
                                                 uint32_t hc,
                                                 float eps,
-                                                bool vectorized,
-                                                bool early_trigger) {
+                                                bool vectorized) {
     const uint32_t c = blockIdx.x;
     const uint32_t b = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -671,7 +670,7 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
     const float w = 2.0f * sigmoidf(gate / static_cast<float>(hc));
 
     pdl_wait();
-    if (early_trigger) pdl_trigger();
+    pdl_trigger();
 
     if (Large || vectorized) {
         const float* bo = pdl_coherent(block_out + bo_base + d0);
@@ -716,7 +715,6 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
             *reinterpret_cast<uint2*>(xn_bf16_out + r_base + d1) =
                 make_uint2(*reinterpret_cast<const uint32_t*>(&b10), *reinterpret_cast<const uint32_t*>(&b11));
         }
-        if (!early_trigger) pdl_trigger();
         return;
     }
 
@@ -744,7 +742,6 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
             xn_bf16_out[r_base + d] = *reinterpret_cast<const uint16_t*>(&bv);
         }
     }
-    if (!early_trigger) pdl_trigger();
 }
 
 __global__ void ple_dequant_fp8_kernel(const uint8_t* __restrict__ raw,
@@ -3970,8 +3967,7 @@ bool gr_post_residual_rmsnorm(float* R_dev, const float* block_out_dev, const fl
     const auto kernel = large ? gr_post_residual_rmsnorm_kernel<true> : gr_post_residual_rmsnorm_kernel<false>;
     return pdl_launch("gr_post_residual_rmsnorm", err, kernel,
                       dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
-                      R_dev, block_out_dev, inject_dev, next_gamma_dev, xn_out_dev, xn_bf16_out_dev, hidden, hc, eps, vectorized,
-                      ::extensa::ops::pdl_early_trigger_enabled());
+                      R_dev, block_out_dev, inject_dev, next_gamma_dev, xn_out_dev, xn_bf16_out_dev, hidden, hc, eps, vectorized);
 }
 
 bool ple_dequant_fp8(const uint8_t* raw_fp8_dev, float weight_scale, float* out_f32_dev,

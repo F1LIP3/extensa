@@ -2664,8 +2664,8 @@ void test_stage3_serial_gpu_kernels() {
         }
     }
 
-    // 2b. Two-stage pipelined persistent top-K (EXTENSA_LMHEAD_TOPK_PIPE): Pipe=1 bit-exact vs Pipe=0 for
-    //     B=1..8 x K={1,16,40,64} on Q6_32 AND bit-plane layouts, with a ragged tail.
+    // 2b. Two-stage pipelined persistent top-K: Q6_32 vs bit-plane layout bit-exact parity for
+    //     B=1..8 x K={1,16,40,64} with a ragged tail.
     {
         const uint32_t R = ops::lmhead_screen_ctas() * 16u * 3u + 37u, C = 2048u, MAX_B = 8u, MAX_K = 64u;
         const uint32_t kKs[4] = {1u, 16u, 40u, 64u};
@@ -2692,8 +2692,7 @@ void test_stage3_serial_gpu_kernels() {
         EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_q6_32(d_w_bf16, q6.blocks, q6.row_scales, R, C, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
 
-        auto run_topk = [&](int pipe, uint32_t B, uint32_t K, std::vector<int32_t>& ids, std::vector<float>& vals) {
-            ops::lmhead_topk_pipe_set_override(pipe);
+        auto run_topk = [&](uint32_t B, uint32_t K, std::vector<int32_t>& ids, std::vector<float>& vals) {
             EXTENSA_ASSERT_MSG(ops::gemv_q6_lmhead_topk_batch(q6, d_x, B, K, d_scratch, d_ids, d_vals, nullptr, err),
                                err.c_str());
             EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
@@ -2721,13 +2720,9 @@ void test_stage3_serial_gpu_kernels() {
             for (uint32_t B = 1u; B <= MAX_B; ++B) {
                 for (uint32_t ki = 0u; ki < 4u; ++ki) {
                     const uint32_t K = kKs[ki];
-                    std::vector<int32_t> ids0, ids1;
-                    std::vector<float> vals0, vals1;
-                    run_topk(0, B, K, ids0, vals0);
-                    run_topk(1, B, K, ids1, vals1);
-                    EXTENSA_ASSERT_MSG(ids0 == ids1, "pipelined lm_head top-K IDs mismatch vs Pipe=0");
-                    EXTENSA_ASSERT_MSG(std::memcmp(vals0.data(), vals1.data(), vals0.size() * sizeof(float)) == 0,
-                                       "pipelined lm_head top-K values not bit-exact vs Pipe=0");
+                    std::vector<int32_t> ids1;
+                    std::vector<float> vals1;
+                    run_topk(B, K, ids1, vals1);
                     for (uint32_t b = 0u; b < B; ++b) {
                         for (uint32_t k = 1u; k < K; ++k) {
                             EXTENSA_ASSERT(vals1[b * K + k - 1u] >= vals1[b * K + k]);
@@ -2747,7 +2742,6 @@ void test_stage3_serial_gpu_kernels() {
                 }
             }
         }
-        ops::lmhead_topk_pipe_set_override(-1);
         ops::q6_unregister_bitplane(q6.blocks);
         std::printf("[PASS] stage3_q6_lmhead_topk_pipe_parity (R=%u, %u B x K cases, %s, 100%% bit-exact)\n",
                     R, checks, sm61 ? "Q6_32 only (sm_61)" : "Q6_32 + bit-plane");

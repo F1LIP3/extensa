@@ -359,13 +359,6 @@ bool load_api_key_file(const std::string& path, std::vector<std::string>& out_ke
 }
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
-bool fast_load_env_enabled() {
-    if (const char* env = std::getenv("EXTENSA_FAST_LOAD")) {
-        return std::atoi(env) != 0;
-    }
-    return true;
-}
-
 bool sleep_retain_env_enabled() {
     if (const char* env = std::getenv("EXTENSA_SLEEP_RETAIN_RAM")) {
         return std::atoi(env) != 0;
@@ -527,7 +520,7 @@ int cmd_load_test_qwen4(const std::string& model_dir,
     w.lora_allow_unapplied = lora_allow_unapplied;
 
     const auto t_total0 = std::chrono::steady_clock::now();
-    if (fast_load_env_enabled()) {
+    {
         AsyncGpuWake gpu_wake;
         gpu_wake.start(0);
         if (!w.preload_host(model_dir, direct_ple, &gpu_wake.done, err)) {
@@ -535,11 +528,6 @@ int cmd_load_test_qwen4(const std::string& model_dir,
             return 1;
         }
         if (!gpu_wake.wait(dev, err)) {
-            std::fprintf(stderr, "error: %s\n", err.c_str());
-            return 1;
-        }
-    } else {
-        if (!query_device_info(0, dev, err)) {
             std::fprintf(stderr, "error: %s\n", err.c_str());
             return 1;
         }
@@ -679,12 +667,9 @@ int cmd_generate_qwen4(const std::string& model_dir,
 
     std::string err;
     DeviceInfo dev{};
-    const bool use_fast_load = fast_load_env_enabled();
     AsyncGpuWake gpu_wake;
-    if (use_fast_load) {
-        gpu_wake.start(0);
-        prefetch_dflash_async(dflash_dir);
-    }
+    gpu_wake.start(0);
+    prefetch_dflash_async(dflash_dir);
 
     tokenizer::Qwen4Tokenizer tok;
     if (!tok.load(model_dir, err)) {
@@ -737,20 +722,13 @@ int cmd_generate_qwen4(const std::string& model_dir,
     w.lora_dir = lora_dir;
     w.lora_scale = lora_scale;
     w.lora_allow_unapplied = lora_allow_unapplied;
-    if (use_fast_load) {
-        if (!w.preload_host(model_dir, direct_ple, &gpu_wake.done, err)) {
-            std::fprintf(stderr, "load error: %s\n", err.c_str());
-            return 1;
-        }
-        if (!gpu_wake.wait(dev, err)) {
-            std::fprintf(stderr, "error: %s\n", err.c_str());
-            return 1;
-        }
-    } else {
-        if (!query_device_info(0, dev, err)) {
-            std::fprintf(stderr, "error: %s\n", err.c_str());
-            return 1;
-        }
+    if (!w.preload_host(model_dir, direct_ple, &gpu_wake.done, err)) {
+        std::fprintf(stderr, "load error: %s\n", err.c_str());
+        return 1;
+    }
+    if (!gpu_wake.wait(dev, err)) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
     }
 
     const auto kv_sel = auto_select_kv_mode(kv_mode_explicit, q4_kv, dev.vram_total_bytes, ctx_tokens);
@@ -1218,10 +1196,9 @@ int cmd_serve_qwen4(const std::string& model_dir,
     }
 
     std::string err;
-    const bool use_fast_load = fast_load_env_enabled();
     std::unique_ptr<AsyncGpuWake> initial_gpu_wake;
     // --lazy-start: no device query or draft prefetch until the first request (0 MiB VRAM while idle).
-    if (server::serve_launch_initial_fast_load(use_fast_load, lazy_start)) {
+    if (server::serve_launch_initial_fast_load(/*use_fast_load=*/true, lazy_start)) {
         initial_gpu_wake = std::make_unique<AsyncGpuWake>();
         initial_gpu_wake->start(0);
         prefetch_dflash_async(dflash_dir);
@@ -1250,7 +1227,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
     const bool dense_bf16 = (bf16_env != nullptr && std::atoi(bf16_env) != 0);
     SleepingWeights sleeping;
     uint64_t model_fp = 0;
-    const bool retain_ram = idle_sleep_sec && use_fast_load && sleep_retain_env_enabled() &&
+    const bool retain_ram = idle_sleep_sec && sleep_retain_env_enabled() &&
                             expert_store.mode != ExpertStoreMode::Mmap;
 
     bool eff_q4_kv = q4_kv;
@@ -1275,7 +1252,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         w->lora_scale = lora_scale;
         w->lora_allow_unapplied = lora_allow_unapplied;
 
-        if (use_fast_load) {
+        {
             std::unique_ptr<AsyncGpuWake> gpu_wake = std::move(initial_gpu_wake);
             if (!gpu_wake) {
                 gpu_wake = std::make_unique<AsyncGpuWake>();
@@ -1286,8 +1263,6 @@ int cmd_serve_qwen4(const std::string& model_dir,
                 return nullptr;
             }
             if (!gpu_wake->wait(dev, werr)) return nullptr;
-        } else {
-            if (!query_device_info(0, dev, werr)) return nullptr;
         }
 
         if (!kv_auto_resolved) {
@@ -1772,7 +1747,7 @@ int main(int argc, char** argv) {
     bool json_object_mode = false;
     std::string json_schema_file;
     uint64_t vram_headroom_mib = 64;
-    bool vram_headroom_explicit = false;
+    [[maybe_unused]] bool vram_headroom_explicit = false;
     uint32_t ple_cache_mb = 0;
     std::string expert_store_mode;
     std::string expert_store_path;

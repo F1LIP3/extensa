@@ -115,7 +115,7 @@ static void test_all_vram_prefill_routing() {
         EXTENSA_ASSERT(got_off == ho && got_cnt == hc && got_tok == ht && got_weights == hs);
     }
 
-    if (prefill_moe_opt_enabled()) {
+    if (prefill_fp4_tc_enabled()) {
         const auto layout = W2ExpertLayout::make(H, I);
         std::mt19937 rng(991);
         std::vector<uint8_t> blob(6 * layout.slot_bytes);
@@ -159,15 +159,17 @@ static void test_w2_long_prefill_dense_bench() {
     using namespace extensa;
     using namespace extensa::ops;
     using extensa::tests::w2_detail::bf16_to_f32_host;
-    if (!prefill_moe_opt_enabled()) {
-        std::printf("[w2-bench] long dense SKIP (requires sm_120a)\n");
-        return;
-    }
     std::string err;
     void* stream = nullptr;
     EXTENSA_ASSERT(cuda_stream_create(stream, err));
     BlasContext blas;
     EXTENSA_ASSERT(blas.init(stream, err));
+    if (blas.cc() < 120) {
+        std::printf("[w2-bench] long dense SKIP (requires sm_120a)\n");
+        blas.release();
+        cuda_stream_destroy(stream);
+        return;
+    }
     void *ev0 = nullptr, *ev1 = nullptr;
     EXTENSA_ASSERT(cuda_event_create(ev0, err));
     EXTENSA_ASSERT(cuda_event_create(ev1, err));
@@ -808,7 +810,7 @@ static void test_phase14a_dense_nvfp4_kernels() {
         std::printf("[PASS] phase14a_qsa_nvfp4 (B=1..9, gemv_rel=%.5f, fp8_prefill_rel=%.5f)\n", max_rel, rel_pf);
     }
 
-    // 4. HC NVFP4 (hc_read_fused_q6_fp8_batch with NVFP4 down + up + block_inject & cached Fp8Matrix prefill)
+    // 4. HC.up NVFP4 (hc_read_fused_q6_fp8_batch with Q6_32 down + NVFP4 up + block_inject & cached Fp8Matrix prefill)
     {
         arena.reset();
         constexpr uint32_t LO = 256u, SDIM = 8192u, H = 2048u, HC = 4u, MAX_B = 8u;
@@ -824,11 +826,10 @@ static void test_phase14a_dense_nvfp4_kernels() {
         auto* d_tmp = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(LO) * SDIM * 2u, 256));
         ops::Q6Matrix mdn{};
         mdn.rows = LO; mdn.cols = SDIM;
-        mdn.blocks = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(LO) * (SDIM >> 1), 256));
-        mdn.nvfp4_gscales = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(LO) * (SDIM >> 4), 256));
-        mdn.row_scales = static_cast<float*>(arena.alloc(LO * sizeof(float), 256));
+        mdn.blocks = static_cast<uint8_t*>(arena.alloc(mdn.data_bytes(), 256));
+        mdn.row_scales = static_cast<float*>(arena.alloc(mdn.row_scale_bytes(), 256));
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tmp, h_dn16.data(), h_dn16.size() * 2u, err), err.c_str());
-        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_nvfp4_mse(d_tmp, mdn.blocks, mdn.nvfp4_gscales, mdn.row_scales, LO, SDIM, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_q6_32(d_tmp, mdn.blocks, mdn.row_scales, LO, SDIM, err), err.c_str());
 
         ops::Fp8Matrix mup{};
         mup.rows = SDIM; mup.cols = LO;
@@ -931,7 +932,7 @@ static void test_phase14a_dense_nvfp4_kernels() {
         const double rel_up_pf = rel_l2(got_gf, ref_gf);
         EXTENSA_ASSERT_MSG(rel_up_pf < 0.05, "HC.up NVFP4 cached FP8-TC prefill parity failed");
         ops::fp8_nvfp4_unregister(mup.data);
-        std::printf("[PASS] phase14a_hc_nvfp4 (B=1..8, mix_rel=%.5f, inj_rel=%.5f, cached_fp8_prefill_rel=%.5f)\n",
+        std::printf("[PASS] phase14a_hc_up_nvfp4 (B=1..8, mix_rel=%.5f, inj_rel=%.5f, cached_fp8_prefill_rel=%.5f)\n",
                     max_mix_rel, max_inj_rel, rel_up_pf);
     }
 
@@ -950,7 +951,6 @@ static void test_phase14a_dense_nvfp4_kernels() {
             return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string());
         };
         const auto prev_sh = save_env("EXTENSA_SHARED_NVFP4");
-        const auto prev_hc = save_env("EXTENSA_HC_NVFP4");
         const auto prev_hcup = save_env("EXTENSA_HC_UP_NVFP4");
         const auto prev_vr = save_env("EXTENSA_VRAM_RECLAIM");
         const auto prev_vrw = save_env("EXTENSA_VRAM_RECLAIM_WEIGHTS");
@@ -964,7 +964,6 @@ static void test_phase14a_dense_nvfp4_kernels() {
         set_env_var("EXTENSA_VRAM_RECLAIM", nullptr);
         set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", nullptr);
         set_env_var("EXTENSA_SHARED_NVFP4", nullptr);
-        set_env_var("EXTENSA_HC_NVFP4", nullptr);
         set_env_var("EXTENSA_HC_UP_NVFP4", nullptr);
 
         // Default dense policy keeps dense weights at >= 6-8 bits (no NVFP4 dense packings) for KLD <= 0.025.
@@ -985,7 +984,7 @@ static void test_phase14a_dense_nvfp4_kernels() {
         const auto p_sh_120 = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, true, true);
         const auto p_sh_61 = models::qwen4_moe::compute_memory_plan(cfg, d61, 131072u, true, true);
         const auto p_sh_bf16 = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, false, true);
-        EXTENSA_ASSERT(p_sh_120.nvfp4_policy.shared_nvfp4 && !p_sh_120.nvfp4_policy.hc_up_nvfp4 && !p_sh_120.nvfp4_policy.hc_nvfp4);
+        EXTENSA_ASSERT(p_sh_120.nvfp4_policy.shared_nvfp4 && !p_sh_120.nvfp4_policy.hc_up_nvfp4);
         EXTENSA_ASSERT(!p_sh_61.nvfp4_policy.any());
         EXTENSA_ASSERT(!p_sh_bf16.nvfp4_policy.any());
         const uint32_t bits_sh = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
@@ -999,7 +998,6 @@ static void test_phase14a_dense_nvfp4_kernels() {
         EXTENSA_ASSERT(bits_both != bits_sh && bits_both != bits_def);
 
         set_env_var("EXTENSA_SHARED_NVFP4", prev_sh.first ? prev_sh.second.c_str() : nullptr);
-        set_env_var("EXTENSA_HC_NVFP4", prev_hc.first ? prev_hc.second.c_str() : nullptr);
         set_env_var("EXTENSA_HC_UP_NVFP4", prev_hcup.first ? prev_hcup.second.c_str() : nullptr);
         set_env_var("EXTENSA_VRAM_RECLAIM", prev_vr.first ? prev_vr.second.c_str() : nullptr);
         set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", prev_vrw.first ? prev_vrw.second.c_str() : nullptr);

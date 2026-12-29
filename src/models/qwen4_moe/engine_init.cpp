@@ -132,9 +132,6 @@ bool unified_spec_graph_eligible(const UnifiedSpecGraphInputs& in) {
     if (!in.gdn_fp16_state) return false;
     // The QSA launcher captures rope_delta by value. Only zero is replay-safe across requests.
     if (in.dynamic_rope) return false;
-    // Greedy + ReAnchor conflict: the legacy greedy ReAnchor recorder reads the host argmax D2H,
-    // which the unified path does not perform; those rounds stay legacy.
-    if (in.greedy_reanchor_conflict) return false;
     // eff_k <= 64: the GPU top-k target rows fit the V x eff_k scratch the fold kernels read.
     if (in.eff_k == 0u || in.eff_k > 64u) return false;
     // V <= 16: VerifyAcceptParams.verify_ids holds exactly kMaxVerifyWindow (16) rows.
@@ -627,7 +624,6 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     draft_scale_ = draft_shaping_scale();
     draft_top_p_ = draft_shaping_top_p();
     trim_override_ = all_vram_trim_override();
-    (void) ReAnchorState::enabled();
     sam_skip_on_ = SamSkipController::env_enabled();
     sam_min_match_ = SamSkipController::env_min_match();
     sam_min_explicit_ = SamSkipController::env_min_match_explicit();
@@ -647,8 +643,6 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     suffix_cache_.cache_env_setting();
     (void) device_join_spin_us();
     (void) ops::moe_stream8_enabled();
-    (void) ops::pdl_early_trigger_enabled();
-    (void) ops::lmhead_topk_pipe_enabled();
     if (!cuda_event_create(ev_router_, err)) return false;
     if (!cuda_event_create(ev_a_, err)) return false;
     if (!cuda_event_create(ev_b_, err)) return false;
@@ -1196,7 +1190,6 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             if (!device) (void) cudaGetLastError();
             drafter_->set_unified_embed_table(static_cast<const uint16_t*>(device));
         }
-        w5c_reanchor_ = ReAnchorState::enabled();
         w5c_unified_ready_ = true;
     }
     h_verify_draft_ids_ = reinterpret_cast<int32_t*>(hb + 61568);                       // 64 B

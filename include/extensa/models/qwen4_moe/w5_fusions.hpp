@@ -79,7 +79,6 @@ struct UnifiedSpecGraphInputs {
     bool stoch_dists_ready;         // !has_stochastic_draft || the GPU stochastic selector produced dists
     bool gdn_fp16_state;            // FP16 GDN state (f16 / f16_inline fold variants only)
     bool dynamic_rope;             // nonzero multimodal RoPE delta is a captured scalar
-    bool greedy_reanchor_conflict;  // greedy round with ReAnchor enabled (needs host argmax D2H)
     uint32_t eff_k;                 // stochastic target top-k (kMaxVerifyWindow <= 16 window)
     uint32_t V;                     // verify window size V_A + V_B
 };

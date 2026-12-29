@@ -22,6 +22,7 @@
 //       fed directly to mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 (zero weight conversion).
 
 #include "extensa/ops/gemv_q6_batch32.hpp"
+#include "extensa/ops/l2.cuh"
 #include "gemv_common.cuh"
 
 #include <cuda_bf16.h>

@@ -308,7 +308,6 @@ struct Qwen4Weights : Qwen4HostWeights {
                                std::string& err,
                                bool q4_kv_override = false);
 
-    bool pack_experts_in_ram(SafeTensorsArchive& ar, uint64_t arena_bytes, std::string& err);
     bool map_expert_store(const std::string& model_dir, const SafeTensorsArchive& ar, std::string& err);
 
 private:

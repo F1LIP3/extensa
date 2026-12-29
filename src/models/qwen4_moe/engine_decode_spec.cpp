@@ -1,7 +1,7 @@
 // Module: Qwen4Engine speculative decoding orchestration (DFlash2/SAM drafting, verification, rollback).
 // Siblings: engine_decode.cpp (core decode forward); shared header: engine_internal.hpp.
 // Entry points: Qwen4Engine::{speculative_step,rollback_verify_state}.
-// Targets: greedy & stochastic Block Verification, adaptive SAM-skip, reanchor, and suffix-cache drafting.
+// Targets: greedy & stochastic Block Verification, adaptive SAM-skip, and suffix-cache drafting.
 
 #include "extensa/models/qwen4_moe/engine.hpp"
 
@@ -399,20 +399,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                                           ? static_cast<uint32_t>(params.top_k)
                                           : 64u;
         const float draft_t = use_stoch ? params.temperature : 0.0f;
-        // Linear drafts still use the previous rejected row for re-anchoring.
         DraftTreeConfig draft_cfg{};
         draft_cfg.tree_enabled = 0u;
-        if (use_stoch && ReAnchorState::enabled()) {
-            const auto& ra = drafter_->reanchor_state();
-            if (ra.bonus_anchor == anchor_tok && ra.stoch_rej_count > 0u && ra.stoch_rej_tok >= 0) {
-                draft_cfg.reanchor_tok = ra.stoch_rej_tok;
-                draft_cfg.reanchor_count = std::min<uint32_t>(ra.stoch_rej_count, 8u);
-                for (uint32_t k = 0u; k < draft_cfg.reanchor_count; ++k) {
-                    draft_cfg.reanchor_top_ids[k] = ra.stoch_rej_ids[k];
-                    draft_cfg.reanchor_top_probs[k] = ra.stoch_rej_probs[k];
-                }
-            }
-        }
         // Pre-submit anchor_tok's 16 PLE rows right before DFlash2 draft (~1.35-1.45 ms GPU window):
         // hides 100% of anchor_tok's NVMe latency behind drafting, wakes NVMe/io-wq early, and
         // populates ple_cache_ so token 0 of verify_ids hits 100% in RAM inside forward_chunk().
@@ -602,55 +590,6 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                         if (cand == S::kEosTokenId || cand == S::kEotTokenId) break;
                         branch_b_ids[V_B++] = cand;
                     }
-                } else if (ReAnchorState::enabled() && max_new_tokens >= 3u) {
-                    // Phase 10B (opt-in): Seed Branch B continuation from rejected-row target argmax (1-tok shift)
-                    // or zero-cost Markov selector walk from pos0_alt_tok (budget-matched within max_total_V!).
-                    const auto& ra = drafter_->reanchor_state();
-                    if (ra.rej_count >= 1u && ra.bonus_anchor == anchor_tok && pos0_alt_tok == ra.rej_tokens[0]) {
-                        const uint32_t avail_ra = std::min<uint32_t>({ra.rej_count, 2u, max_new_tokens - 2u});
-                        for (uint32_t k = 0u; k < avail_ra; ++k) {
-                            const int32_t cand = ra.rej_argmax[k];
-                            if (cand < 0 || cand == S::kEosTokenId || cand == S::kEotTokenId) break;
-                            if (V_A + V_B >= max_total_V) {
-                                if (V_A > 4u) --V_A;
-                                else break;
-                            }
-                            branch_b_ids[V_B++] = cand;
-                        }
-                    } else {
-                        int32_t alt_c[2]{-1, -1};
-                        float alt_p[2]{0.0f, 0.0f};
-                        const uint32_t n_alt = drafter_->last_pos0_alt_cont(alt_c, alt_p);
-                        for (uint32_t k = 0u; k < n_alt && V_B < 3u && V_B + 1u < max_new_tokens; ++k) {
-                            const float min_p = (k == 0u) ? 0.35f : 0.45f;
-                            if (alt_c[k] < 0 || alt_p[k] < min_p ||
-                                alt_c[k] == S::kEosTokenId || alt_c[k] == S::kEotTokenId) {
-                                break;
-                            }
-                            if (V_A + V_B >= max_total_V) {
-                                if (V_A > 4u) --V_A;
-                                else break;
-                            }
-                            branch_b_ids[V_B++] = alt_c[k];
-                        }
-                    }
-                }
-            }
-        }
-        // Phase 10B (opt-in): Rejected-row insertion re-anchor splice on Branch A tail (0 extra verify cost!).
-        // If previous round inserted 1 token `anchor_tok` before our drafted suffix (draft_ids[0] == ra.rej_tokens[0]),
-        // splice the target's already-computed argmax `ra.rej_argmax` into low-confidence Branch A tail slots.
-        if (ReAnchorState::enabled() && is_greedy && V_B == 0u && V_A >= 3u) {
-            const auto& ra = drafter_->reanchor_state();
-            if (ra.rej_count >= 1u && ra.bonus_anchor == anchor_tok && draft_ids[0] == ra.rej_tokens[0]) {
-                for (uint32_t k = 0u; k < ra.rej_count && k + 1u < V_A - 1u; ++k) {
-                    const int32_t cand = ra.rej_argmax[k];
-                    if (cand < 0 || cand == S::kEosTokenId || cand == S::kEotTokenId) break;
-                    if (draft_probs[k + 1u] < 0.45f && cand != draft_ids[k + 1u]) {
-                        draft_ids[k + 1u] = cand;
-                        break;
-                    }
-                    if (k + 1u < ra.rej_count && draft_ids[k + 1u] != ra.rej_tokens[k + 1u]) break;
                 }
             }
         }
@@ -815,10 +754,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         w5c_in.gpu_accept_ready = (d_verify_res_ != nullptr && d_verify_draft_ids_ != nullptr);
         w5c_in.stoch_dists_ready = (!has_stochastic_draft || gpu_stoch_used);
         w5c_in.gdn_fp16_state = gdn_state_fp16_;
-        // Greedy ReAnchor records rejected rows from the host argmax D2H, which the unified path
-        // does not perform; those rounds stay legacy (stochastic ReAnchor reads the result struct).
         w5c_in.dynamic_rope = rope_delta_ != 0;
-        w5c_in.greedy_reanchor_conflict = (params.temperature <= 0.0f && w5c_reanchor_);
         w5c_in.eff_k = eff_k_cfg;
         w5c_in.V = V;
         w5c_unified = unified_spec_graph_eligible(w5c_in);
@@ -1485,34 +1421,6 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const double round_cpu_ms = std::max(0.0, stats_.miss_h2d_ms - cpu_ms_before_verify);
     stats_.prof_dflash_verify_ms += round_verify_ms;
     stats_.wall_accept_ms += std::max(0.0, round_verify_ms - round_target_fwd_ms);
-
-    // Phase 10B + Track C2 (opt-in): Record rejected verify rows for greedy argmax OR stochastic lossless mixture ReAnchor!
-    if (drafter_) {
-        auto& ra = drafter_->reanchor_state();
-        ra.clear();
-        if (ReAnchorState::enabled() && is_greedy && !use_greedy_relaxed && !constrained_active && win_branch == 0u &&
-            matched_drafts < n_draft_verify && bonus_tok >= 0 &&
-            bonus_tok != S::kEosTokenId && bonus_tok != S::kEotTokenId) {
-            const uint32_t rej_start = matched_drafts + 1u;  // verify_ids index of first rejected draft token
-            const uint32_t avail = (V_A > rej_start) ? std::min<uint32_t>(V_A - rej_start, ReAnchorState::kMaxRej) : 0u;
-            ra.bonus_anchor = bonus_tok;
-            for (uint32_t k = 0u; k < avail; ++k) {
-                ra.rej_tokens[k] = verify_ids[rej_start + k];
-                ra.rej_argmax[k] = h_verify_argmax_ids_[rej_start + k];
-            }
-            ra.rej_count = avail;
-        } else if (ReAnchorState::enabled() && !is_greedy && !constrained_active && use_gpu_accept_ran &&
-                   h_verify_res_ != nullptr && h_verify_res_->rej_count > 0u && h_verify_res_->rej_tok >= 0 &&
-                   bonus_tok >= 0 && bonus_tok != S::kEosTokenId && bonus_tok != S::kEotTokenId) {
-            ra.bonus_anchor = bonus_tok;
-            ra.stoch_rej_tok = h_verify_res_->rej_tok;
-            ra.stoch_rej_count = std::min<uint32_t>(h_verify_res_->rej_count, 8u);
-            for (uint32_t k = 0u; k < ra.stoch_rej_count; ++k) {
-                ra.stoch_rej_ids[k] = h_verify_res_->rej_top_ids[k];
-                ra.stoch_rej_probs[k] = h_verify_res_->rej_top_probs[k];
-            }
-        }
-    }
 
     // 4. Stop cleanly if any accepted draft token is EOS/EOT (or `</tool_call>` when disable_parallel is active)
     const bool use_gpu_tree_tokens = (use_gpu_accept_ran && active_tree.has_branch() && h_verify_res_ != nullptr);

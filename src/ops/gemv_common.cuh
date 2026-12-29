@@ -610,17 +610,7 @@ bool hc_read_fused_q6_fp8_batch_sm61(const Q6Matrix& down,
                                      const uint16_t* block_inject_bf16,
                                      float* inject_out_dev);
 
-// Phase 14A: Composable NVFP4 HC down/up kernel launchers (shared by hc_read_fused_q6_fp8_batch & hc_read_fused_nvfp4_batch).
-bool launch_hc_down_splitk_nvfp4(const Nvfp4Matrix& down,
-                                 const float* xn_dev,
-                                 float* partial_dev,
-                                 uint32_t batch,
-                                 cudaStream_t cs,
-                                 std::string& err,
-                                 const uint16_t* block_inject_bf16,
-                                 float* inject_out_dev,
-                                 bool use_pdl_v2 = false);
-
+// Phase 14A: Composable NVFP4 hc.up kernel launcher (called by hc_read_fused_q6_fp8_batch).
 bool launch_hc_up_silu_mix_4sk_nvfp4(const Nvfp4Matrix& up,
                                      const float* partial_dev,
                                      const float* xn_dev,

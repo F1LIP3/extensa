@@ -165,31 +165,6 @@ struct SpecCostModel {
                        bool update_acceptance = true);
 };
 
-// Phase 10B + Track C2: Rejected-row target argmax & stochastic distribution state for opt-in ReAnchor
-// (EXTENSA_DFLASH_REANCHOR=1/0, default 0). In stochastic mode, feeds exact lossless mixture proposal
-// q'_p = (1 - lambda) * q_{df2,p} + lambda * p_rej on 1-token insertion-shift triggers.
-struct ReAnchorState {
-    static constexpr uint32_t kMaxRej = 15u;
-    int32_t rej_tokens[kMaxRej]{};
-    int32_t rej_argmax[kMaxRej]{};
-    uint32_t rej_count{0u};
-    int32_t bonus_anchor{-1};
-
-    // Stochastic rejected-row target distribution (top-8 normalized p_rej)
-    int32_t stoch_rej_tok{-1};
-    uint32_t stoch_rej_count{0u};
-    int32_t stoch_rej_ids[8]{};
-    float stoch_rej_probs[8]{};
-
-    void clear() {
-        rej_count = 0u;
-        bonus_anchor = -1;
-        stoch_rej_tok = -1;
-        stoch_rej_count = 0u;
-    }
-    static bool enabled();
-};
-
 // Track C2: Device metadata for graph-fused commit+draft (zero loose commit launches!).
 struct alignas(16) DFlashCommitMeta {
     uint32_t count{0u};
@@ -391,19 +366,10 @@ public:
     SpecCostModel& cost_model(bool stochastic) { return stochastic ? cost_model_stoch_ : cost_model_greedy_; }
     const SpecCostModel& cost_model(bool stochastic) const { return stochastic ? cost_model_stoch_ : cost_model_greedy_; }
 
-    // Phase 10B opt-in rejected-row re-anchor state and Markov Branch-B continuation from last draft().
-    ReAnchorState& reanchor_state() { return reanchor_state_; }
-    const ReAnchorState& reanchor_state() const { return reanchor_state_; }
-
     // Phase 14B adaptive SAM-skip controllers (separate EMAs for greedy vs stochastic decode).
     SamSkipController& sam_skip(bool stochastic) { return stochastic ? sam_skip_stoch_ : sam_skip_greedy_; }
     const SamSkipController& sam_skip(bool stochastic) const { return stochastic ? sam_skip_stoch_ : sam_skip_greedy_; }
     bool nvfp4_all_active() const { return nvfp4_all_active_; }
-    uint32_t last_pos0_alt_cont(int32_t out_ids[2], float out_probs[2]) const {
-        if (out_ids) { out_ids[0] = last_alt_cont_[0]; out_ids[1] = last_alt_cont_[1]; }
-        if (out_probs) { out_probs[0] = last_alt_cont_probs_[0]; out_probs[1] = last_alt_cont_probs_[1]; }
-        return last_alt_cont_len_;
-    }
 
     // Save/restore the compact ~10.3 MiB KV ring for server prefix-caching checkpoints.
     bool save_ring_checkpoint(std::vector<uint8_t>& out_bytes, void* stream, std::string& err) const;
@@ -444,7 +410,6 @@ private:
         bool gpu_sel{false};
         bool stochastic{false};
         bool pdl_active{false};
-        bool reanchor{false};
         const void* pen_ids{nullptr};
         const void* pen_counts{nullptr};
         uint32_t k_cand{16u};
@@ -576,15 +541,11 @@ private:
     uint32_t draft_vocab_limit_{kDefaultDraftVocabLimit};  // Pruned [0..40960) + dynamic 1024-token supplement
     float* d_sp_logits_{nullptr};                          // [block, kMaxSuppTokens] dynamic supplement logits scratch
 
-    // Phase 10A online cost models & Phase 10B opt-in re-anchor / Markov Branch-B continuation state
+    // Phase 10A online cost models & Phase 14B SAM-skip controllers
     SpecCostModel cost_model_greedy_{};
     SpecCostModel cost_model_stoch_{};
-    ReAnchorState reanchor_state_{};
     SamSkipController sam_skip_greedy_{};
     SamSkipController sam_skip_stoch_{};
-    int32_t last_alt_cont_[2]{-1, -1};
-    float last_alt_cont_probs_[2]{0.0f, 0.0f};
-    uint32_t last_alt_cont_len_{0u};
     StochAltBranch last_stoch_alt_{};
 
     // Shadow-View SAM + non-owning/lazy tokenizer

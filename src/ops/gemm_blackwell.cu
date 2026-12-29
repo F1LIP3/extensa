@@ -1129,18 +1129,6 @@ gemm_fp8_qmma_sf_dense_kernel(const uint8_t* __restrict__ w_fp8,
 
 }  // namespace
 
-bool prefill_moe_opt_enabled() {
-#if !EXTENSA_HAVE_CUDA_FP4
-    return false;
-#else
-    if (const char* env_v = std::getenv("EXTENSA_PREFILL_MOE_OPT"); env_v && env_v[0] != '\0') {
-        if (std::atoi(env_v) == 0) return false;
-        return detail::current_device_cc() >= 120;
-    }
-    return detail::current_device_cc() >= 120;  // Default ON on Blackwell sm_120a!
-#endif
-}
-
 bool nvfp4_experts_batch_grouped_opt(const uint8_t* const* unique_slots_dev,
                                      const uint32_t* unique_off_dev,
                                      const uint32_t* unique_cnt_dev,

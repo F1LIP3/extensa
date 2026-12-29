@@ -1279,8 +1279,7 @@ inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     uint32_t r1,
                                     float w,
                                     uint32_t out_row_off = 0u,
-                                    uint8_t base_u8 = 0u,
-                                    bool pf16 = false) {
+                                    uint8_t base_u8 = 0u) {
     const __m256i kLut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
         12, 11, 10, 9, 8, 6, 4, 0));
@@ -1291,7 +1290,7 @@ inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
     constexpr uint32_t kScStride = Sc6 ? 24u : 32u;
 
     uint32_t row = r0;
-    if (pf16) prefetch_down_prologue(d_base, s_base, r0, r1, kRowBytes, kScStride);
+    prefetch_down_prologue(d_base, s_base, r0, r1, kRowBytes, kScStride);
     for (; row + 3u < r1; row += 4u) {
         const uint8_t* w0 = d_base + static_cast<size_t>(row) * kRowBytes;
         const uint8_t* w1 = w0 + kRowBytes;
@@ -1301,21 +1300,7 @@ inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
         const uint8_t* s1 = s0 + kScStride;
         const uint8_t* s2 = s1 + kScStride;
         const uint8_t* s3 = s2 + kScStride;
-        if (pf16) {
-            prefetch_down_staged(d_base, s_base, row, 4u, r1, kRowBytes, kScStride);
-        } else if (row + 8u < r1) {
-            const uint8_t* pf = w0 + 8u * kRowBytes;
-            _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pf + 128u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pf + 256u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pf + 384u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pf + 512u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pf + 640u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pf + 768u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pf + 896u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(s0 + 8u * kScStride), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(s0 + 8u * kScStride + 64u), _MM_HINT_T0);
-        }
+        prefetch_down_staged(d_base, s_base, row, 4u, r1, kRowBytes, kScStride);
         __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(),
                a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
 #if defined(__GNUC__) && !defined(__clang__)
@@ -1378,8 +1363,7 @@ inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     float wt0,
                                     float wt1,
                                     uint32_t out_row_off = 0u,
-                                    uint8_t base_u8 = 0u,
-                                    bool pf16 = false) {
+                                    uint8_t base_u8 = 0u) {
     const __m256i kLut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
         12, 11, 10, 9, 8, 6, 4, 0));
@@ -1391,7 +1375,7 @@ inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
     constexpr uint32_t kScStride = Sc6 ? 24u : 32u;
 
     uint32_t row = r0;
-    if (pf16) prefetch_down_prologue(d_base, s_base, r0, r1, kRowBytes, kScStride);
+    prefetch_down_prologue(d_base, s_base, r0, r1, kRowBytes, kScStride);
     for (; row + 3u < r1; row += 4u) {
         const uint8_t* w0 = d_base + static_cast<size_t>(row) * kRowBytes;
         const uint8_t* w1 = w0 + kRowBytes;
@@ -1401,16 +1385,7 @@ inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
         const uint8_t* s1 = s0 + kScStride;
         const uint8_t* s2 = s1 + kScStride;
         const uint8_t* s3 = s2 + kScStride;
-        if (pf16) {
-            prefetch_down_staged(d_base, s_base, row, 4u, r1, kRowBytes, kScStride);
-        } else if (row + 8u < r1) {
-            const uint8_t* pf = w0 + 8u * kRowBytes;
-            _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pf + 256u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pf + 512u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pf + 768u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(s0 + 8u * kScStride), _MM_HINT_T0);
-        }
+        prefetch_down_staged(d_base, s_base, row, 4u, r1, kRowBytes, kScStride);
         __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
         __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
 #if defined(__GNUC__) && !defined(__clang__)
@@ -1495,8 +1470,7 @@ inline void down_range_cnt3_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     float wt1,
                                     float wt2,
                                     uint32_t out_row_off = 0u,
-                                    uint8_t base_u8 = 0u,
-                                    bool pf16 = false) {
+                                    uint8_t base_u8 = 0u) {
     const __m256i kLut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
         12, 11, 10, 9, 8, 6, 4, 0));
@@ -1506,22 +1480,13 @@ inline void down_range_cnt3_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
     constexpr uint32_t kScStride = Sc6 ? 24u : 32u;
 
     uint32_t row = r0;
-    if (pf16) prefetch_down_prologue(d_base, s_base, r0, r1, kRowBytes, kScStride);
+    prefetch_down_prologue(d_base, s_base, r0, r1, kRowBytes, kScStride);
     for (; row + 1u < r1; row += 2u) {
         const uint8_t* w0 = d_base + static_cast<size_t>(row) * kRowBytes;
         const uint8_t* w1 = w0 + kRowBytes;
         const uint8_t* s0 = s_base + static_cast<size_t>(row) * kScStride;
         const uint8_t* s1 = s0 + kScStride;
-        if (pf16) {
-            prefetch_down_staged(d_base, s_base, row, 2u, r1, kRowBytes, kScStride);
-        } else if (row + 8u < r1) {
-            const uint8_t* pf = w0 + 8u * kRowBytes;
-            _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pf + 128u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pf + 256u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(pf + 384u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(s0 + 8u * kScStride), _MM_HINT_T0);
-        }
+        prefetch_down_staged(d_base, s_base, row, 2u, r1, kRowBytes, kScStride);
         __m256 a00 = _mm256_setzero_ps(), a10 = _mm256_setzero_ps(), a20 = _mm256_setzero_ps();
         __m256 a01 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
 #if defined(__GNUC__) && !defined(__clang__)

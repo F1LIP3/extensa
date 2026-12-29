@@ -436,13 +436,6 @@ namespace extensa {
 
 namespace {
 
-bool io_prefill_v2_enabled() {
-    if (const char* env = std::getenv("EXTENSA_PLE_MT_URING"); env && env[0] == '0' && env[1] == '\0') {
-        return false;
-    }
-    return true;
-}
-
 uint32_t desired_io_workers() {
     if (const char* env = std::getenv("EXTENSA_IOURING_WORKERS"); env && env[0] != '\0') {
         const int v = std::atoi(env);
@@ -938,7 +931,7 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
 
     // Pre-initialize multi-ring worker pool at load time (when queue_depth >= 128, i.e. real PLE store)
     // so zero io_uring_queue_init / register_buffers mmap_lock syscalls ever collide with Layer 0 cuBLASLt init!
-    if (queue_depth_ >= 128u && timeout_ms_ > 0u && io_prefill_v2_enabled() && desired_io_workers() > 1u) {
+    if (queue_depth_ >= 128u && timeout_ms_ > 0u && desired_io_workers() > 1u) {
         std::string mt_err;
         (void) ensure_mt_pool(mt_err);
     }
@@ -1184,7 +1177,7 @@ bool IoUringStore::submit_batch(const IoReadReq* reqs, size_t count, std::string
     if (count == 0) return true;
     if (!fallback_to_pread_ && timeout_ms_ == 0) fallback_to_sync();
     if (fallback_to_pread_) return read_batch_pread(reqs, count, err);
-    if (count >= 512u && io_prefill_v2_enabled() && desired_io_workers() > 1u) {
+    if (count >= 512u && desired_io_workers() > 1u) {
         std::string mt_err;
         if (ensure_mt_pool(mt_err)) return submit_batch_mt(reqs, count, err);
     }

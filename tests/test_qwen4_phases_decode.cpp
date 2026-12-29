@@ -2380,14 +2380,8 @@ static void test_phase10_cost_model_and_reanchor() {
                     w_weak, w_hi, w_stair, w_after_rej, w_after_acc, sigma0_low, sigma0_hi);
     }
 
-    // 2. Phase 10B: ReAnchorState + GPU lazy_select_candidate_path(..., alt_cont_steps=2) parity vs CPU Markov walk!
+    // 2. Phase 10B: GPU lazy_select_candidate_path(..., alt_cont_steps=2) parity vs CPU Markov walk!
     {
-        ReAnchorState ra;
-        ra.rej_count = 3u;
-        ra.bonus_anchor = 42;
-        ra.clear();
-        EXTENSA_ASSERT(ra.rej_count == 0u && ra.bonus_anchor == -1);
-
         std::string err;
         constexpr uint32_t kB = 7u;
         constexpr uint32_t kTopK = 16u;

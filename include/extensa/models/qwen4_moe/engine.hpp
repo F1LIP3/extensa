@@ -1093,7 +1093,6 @@ private:
     // replay of the accept -> GDN/PLE/QSA commit -> DFlash2 reseed tail, ONE D2H of the result
     // (reuses the existing d_verify_res_/h_verify_res_ slots) + ONE stream sync.
     bool w5c_unified_ready_{false};
-    bool w5c_reanchor_{false};
     kernels::VerifyAcceptParams* d_w5c_params_{nullptr};
     kernels::VerifyAcceptParams* h_w5c_params_{nullptr};  // pinned host fill slot
     kernels::QsaLayerCommitDesc* d_w5c_qsa_descs_{nullptr};  // filled once at init (stable views)
@@ -1485,13 +1484,8 @@ uint64_t resolve_vram_headroom_mib(uint64_t cli_headroom_mib,
 
 }  // namespace extensa::models::qwen4_moe
 
-// Wave 2 Blackwell prefill accelerator entrypoints (implemented in src/ops/gemm.cu & src/ops/gemv_dense_nvfp4.cu).
+// Wave 2 Blackwell prefill accelerator entrypoints (implemented in src/ops/gemm_blackwell.cu).
 namespace extensa::ops {
-
-// Toggle for Wave 2 Blackwell sm_120a optimized prefill MoE (1-term mxf4nvf4 exact tile table +
-// ldmatrix + L2 Evict::first + redux.sync.max.abs.f32 + opaque register pin) & dense QMMA.SF GEMM
-// (EXTENSA_PREFILL_MOE_OPT=1 default on sm_120a, 0 on older GPUs).
-bool prefill_moe_opt_enabled();
 
 inline uint64_t nvfp4_opt_act_scratch_bytes(uint32_t n_rows, uint32_t cols) {
     const uint64_t c_b = (static_cast<uint64_t>(n_rows) * (cols >> 1) + 255ull) & ~255ull;

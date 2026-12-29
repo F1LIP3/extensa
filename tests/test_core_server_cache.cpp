@@ -620,12 +620,10 @@ void test_phase6_disk_prefix_cache() {
                 return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string());
             };
             const auto prev_sh = save_env("EXTENSA_SHARED_NVFP4");
-            const auto prev_hc = save_env("EXTENSA_HC_NVFP4");
             const auto prev_hcup = save_env("EXTENSA_HC_UP_NVFP4");
             const auto prev_vr = save_env("EXTENSA_VRAM_RECLAIM");
             const auto prev_vrw = save_env("EXTENSA_VRAM_RECLAIM_WEIGHTS");
             set_env_var("EXTENSA_SHARED_NVFP4", nullptr);
-            set_env_var("EXTENSA_HC_NVFP4", nullptr);
             set_env_var("EXTENSA_HC_UP_NVFP4", nullptr);
             set_env_var("EXTENSA_VRAM_RECLAIM", nullptr);
             set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", nullptr);
@@ -645,7 +643,7 @@ void test_phase6_disk_prefix_cache() {
 
             set_env_var("EXTENSA_SHARED_NVFP4", "1");
             const auto pol_sh = models::qwen4_moe::resolve_dense_nvfp4_policy(d120, false);
-            EXTENSA_ASSERT(pol_sh.shared_nvfp4 && !pol_sh.hc_up_nvfp4 && !pol_sh.hc_nvfp4);
+            EXTENSA_ASSERT(pol_sh.shared_nvfp4 && !pol_sh.hc_up_nvfp4);
             EXTENSA_ASSERT(!models::qwen4_moe::resolve_dense_nvfp4_policy(d61, false).any());
             EXTENSA_ASSERT(!models::qwen4_moe::resolve_dense_nvfp4_policy(d120, true).any());
             const uint32_t b_sh = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
@@ -653,25 +651,9 @@ void test_phase6_disk_prefix_cache() {
 
             set_env_var("EXTENSA_HC_UP_NVFP4", "1");
             const auto pol_both = models::qwen4_moe::resolve_dense_nvfp4_policy(d120, false);
-            EXTENSA_ASSERT(pol_both.shared_nvfp4 && pol_both.hc_up_nvfp4 && !pol_both.hc_nvfp4);
+            EXTENSA_ASSERT(pol_both.shared_nvfp4 && pol_both.hc_up_nvfp4);
             const uint32_t b_both = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
             EXTENSA_ASSERT(b_both != b_sh && b_both != b_def);
-
-            set_env_var("EXTENSA_HC_UP_NVFP4", "0");
-            set_env_var("EXTENSA_HC_NVFP4", "1");
-            const auto pol_hc = models::qwen4_moe::resolve_dense_nvfp4_policy(d120, false);
-            EXTENSA_ASSERT(pol_hc.hc_nvfp4 && !pol_hc.hc_up_nvfp4);
-            models::qwen4_moe::Qwen4Config cfg_hc{};
-            DeviceInfo d120_mem = d120;
-            d120_mem.vram_total_bytes = 8ull << 30;
-            d120_mem.vram_free_bytes = 7800ull << 20;
-            const auto plan_hc = models::qwen4_moe::compute_memory_plan(cfg_hc, d120_mem, 131072u, true, true);
-            const uint32_t b_hc = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
-            EXTENSA_ASSERT((b_hc & (1u << 2)) != 0u && b_hc != b_both && b_hc != b_sh);
-            set_env_var("EXTENSA_HC_NVFP4", "0");
-            const auto plan_sh_only = models::qwen4_moe::compute_memory_plan(cfg_hc, d120_mem, 131072u, true, true);
-            EXTENSA_ASSERT(plan_hc.expert_cache_slots > plan_sh_only.expert_cache_slots + 40u);
-            set_env_var("EXTENSA_HC_UP_NVFP4", "1");
 
             set_env_var("EXTENSA_VRAM_RECLAIM", "0");
             const uint32_t b_norec = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
@@ -683,7 +665,6 @@ void test_phase6_disk_prefix_cache() {
             EXTENSA_ASSERT(b_recw != b_both);
 
             set_env_var("EXTENSA_SHARED_NVFP4", prev_sh.first ? prev_sh.second.c_str() : nullptr);
-            set_env_var("EXTENSA_HC_NVFP4", prev_hc.first ? prev_hc.second.c_str() : nullptr);
             set_env_var("EXTENSA_HC_UP_NVFP4", prev_hcup.first ? prev_hcup.second.c_str() : nullptr);
             set_env_var("EXTENSA_VRAM_RECLAIM", prev_vr.first ? prev_vr.second.c_str() : nullptr);
             set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", prev_vrw.first ? prev_vrw.second.c_str() : nullptr);

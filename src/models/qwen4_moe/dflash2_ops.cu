@@ -1913,8 +1913,7 @@ moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
                                       uint32_t* __restrict__ out_pair_tok,
                                       float* __restrict__ out_pair_w,
                                       uint32_t* __restrict__ out_num_unique_hits,
-                                      bool pack_weights_after_ids,
-                                      bool early_trigger) {
+                                      bool pack_weights_after_ids) {
     __shared__ int32_t s_ids[128];
     __shared__ float s_w[128];
     __shared__ uint32_t s_num_u;
@@ -1928,7 +1927,7 @@ moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
     // load overlaps the predecessor grid; logits are read only after the wait.
     const int32_t slot = layer_expert_to_slot[tid];
     ::extensa::pdl_wait();
-    if (early_trigger) ::extensa::pdl_trigger();
+    ::extensa::pdl_trigger();
     if (tid == 0u) {
         s_num_u = 0u;
         s_tot_p = 0u;
@@ -2017,7 +2016,6 @@ moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
     if (tid == 0u) {
         *out_num_unique_hits = s_num_u;
     }
-    if (!early_trigger) ::extensa::pdl_trigger();
 }
 
 // Phase 14B Decode Fusion #3: Fused MoE Combine (GPU hits + optional CPU misses [FP32 or FP16] + gated shared expert)
@@ -2036,8 +2034,7 @@ moe_combine_post_residual_rmsnorm_kernel(float* __restrict__ R,
                                          float* __restrict__ xn_out,
                                          uint32_t hidden,
                                          uint32_t hc,
-                                         float eps,
-                                         bool early_trigger) {
+                                         float eps) {
     const uint32_t c = blockIdx.x;
     const uint32_t b = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -2068,7 +2065,7 @@ moe_combine_post_residual_rmsnorm_kernel(float* __restrict__ R,
     }
 
     ::extensa::pdl_wait();
-    if (early_trigger) ::extensa::pdl_trigger();
+    ::extensa::pdl_trigger();
     const float sg = df2_sigmoidf(shared_gate_scalars[b]);
 
     if (hidden == 2048u) {
@@ -2126,7 +2123,6 @@ moe_combine_post_residual_rmsnorm_kernel(float* __restrict__ R,
             *reinterpret_cast<float4*>(xn_out + r_base + d1) =
                 make_float4(rv1.x * sc * g1.x, rv1.y * sc * g1.y, rv1.z * sc * g1.z, rv1.w * sc * g1.w);
         }
-        if (!early_trigger) ::extensa::pdl_trigger();
         return;
     }
 
@@ -2160,7 +2156,6 @@ moe_combine_post_residual_rmsnorm_kernel(float* __restrict__ R,
             xn_out[r_base + d] = R[r_base + d] * sc * next_gamma[gamma_base + d];
         }
     }
-    if (!early_trigger) ::extensa::pdl_trigger();
 }
 
 constexpr uint32_t kTopkChunk = 2048u;
@@ -2917,46 +2912,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 }
             }
 
-            // C2: Opt-in lossless ReAnchor stochastic mixture q'_p = (1 - lambda) * q_df2 + lambda * p_rej
             int32_t* dist_ids = s_dist_ids;
-            if (tree_cfg_dev != nullptr && tree_cfg_dev->reanchor_count > 0u && p == 1u &&
-                prev == tree_cfg_dev->reanchor_tok && prev >= 0) {
-                const float lam = fminf(0.8f, fmaxf(0.0f, tree_cfg_dev->reanchor_lambda));
-                const uint32_t ra_cnt = min(tree_cfg_dev->reanchor_count, 8u);
-                float ra_sum = 0.0f;
-                for (uint32_t j = 0u; j < ra_cnt; ++j) {
-                    ra_sum += fmaxf(0.0f, tree_cfg_dev->reanchor_top_probs[j]);
-                }
-                if (lam > 0.0f && ra_sum > 1e-7f) {
-                    const float keep = 1.0f - lam;
-                    for (uint32_t i = 0u; i < cut; ++i) probs[i] *= keep;
-                    for (uint32_t j = 0u; j < ra_cnt; ++j) {
-                        const int32_t rid = tree_cfg_dev->reanchor_top_ids[j];
-                        const float rp = lam * fmaxf(0.0f, tree_cfg_dev->reanchor_top_probs[j]) / ra_sum;
-                        if (rid < 0 || rp <= 0.0f) continue;
-                        bool found = false;
-                        for (uint32_t i = 0u; i < cut; ++i) {
-                            if (dist_ids[i] == rid) {
-                                probs[i] += rp;
-                                found = true;
-                                break;
-                            }
-                        }
-                        if (!found && cut < DraftPosDist::kMaxK) {
-                            dist_ids[cut] = rid;
-                            probs[cut] = rp;
-                            ++cut;
-                        }
-                    }
-                    float msum = 0.0f;
-                    for (uint32_t i = 0u; i < cut; ++i) msum += probs[i];
-                    if (msum > 0.0f) {
-                        const float inv_m = 1.0f / msum;
-                        for (uint32_t i = 0u; i < cut; ++i) probs[i] *= inv_m;
-                    }
-                }
-            }
-
             const float alpha_hat = fminf(0.99f, fmaxf(0.25f, 1.0f - 0.14f * H_p));
 
             if (!tree_mode) {
@@ -3191,6 +3147,73 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                     }
                     out_tokens[n_pos] = alt_id;
                     if (out_probs != nullptr) out_probs[n_pos] = alt_pr;
+
+                    const uint32_t max_n = min(tree_cfg_dev->max_nodes, min(n_pos + 1u, TreeSpecDesc::kMaxNodes));
+                    if (tree_cfg_dev->sam_alt_len >= 1u && tree_cfg_dev->sam_alt_ids[0] >= 0 && max_n >= 3u) {
+                        const int32_t s0 = tree_cfg_dev->sam_alt_ids[0];
+                        bool already_root = false;
+                        for (uint32_t c = 1u; c < s_tree.n_nodes; ++c) {
+                            if (s_tree.parent[c] == 0u && s_node_tok[c] == s0) {
+                                already_root = true;
+                                break;
+                            }
+                        }
+                        if (!already_root) {
+                            const uint32_t sam_len = min(tree_cfg_dev->sam_alt_len, 3u);
+                            uint8_t s_parents[TreeSpecDesc::kMaxNodes];
+                            for (uint32_t i = 0u; i < TreeSpecDesc::kMaxNodes; ++i) {
+                                s_parents[i] = (i < s_tree.n_nodes) ? s_tree.parent[i] : 0u;
+                            }
+                            uint8_t det_m = s_tree.det_mask;
+                            uint32_t b = s_tree.n_nodes;
+                            uint32_t take = 0u;
+                            if (s_tree.n_nodes < max_n) {
+                                b = s_tree.n_nodes;
+                                take = min(sam_len, max_n - s_tree.n_nodes);
+                            } else if (s_tree.root_fork_mask != 0u) {
+                                uint32_t last_rb = 1u;
+                                for (uint32_t c = 2u; c < s_tree.n_nodes; ++c) {
+                                    if (s_tree.parent[c] == 0u) last_rb = c;
+                                }
+                                if (last_rb >= 2u) {
+                                    b = last_rb;
+                                    take = min(sam_len, s_tree.n_nodes - b);
+                                }
+                            } else if (s_tree.n_nodes >= 4u) {
+                                take = min(sam_len, min(2u, s_tree.n_nodes - 3u));
+                                b = s_tree.n_nodes - take;
+                            }
+                            if (take > 0u && b >= 2u && b + take <= max_n) {
+                                det_m &= static_cast<uint8_t>((1u << b) - 1u);
+                                for (uint32_t k = 0u; k < take; ++k) {
+                                    const uint32_t node = b + k;
+                                    const int32_t sid = tree_cfg_dev->sam_alt_ids[k];
+                                    if (sid < 0) {
+                                        take = k;
+                                        break;
+                                    }
+                                    s_parents[node] = (k == 0u) ? 0u : static_cast<uint8_t>(node - 1u);
+                                    det_m |= static_cast<uint8_t>(1u << node);
+                                    s_node_tok[node] = sid;
+                                    out_tokens[node - 1u] = sid;
+                                    if (out_probs != nullptr) out_probs[node - 1u] = 0.55f;
+                                    if (out_conf != nullptr) out_conf[node - 1u] = 0.55f;
+                                    if (out_conf_exp != nullptr) out_conf_exp[node - 1u] = 0.55f;
+                                    if (out_dists != nullptr) {
+                                        DraftPosDist& dist = out_dists[node - 1u];
+                                        dist.count = 1u;
+                                        dist.raw_count = 0u;
+                                        dist.entropy = 0.0f;
+                                        dist.ids[0] = sid;
+                                        dist.probs[0] = 1.0f;
+                                    }
+                                }
+                                if (take > 0u) {
+                                    s_tree = TreeSpecDesc::from_parents(b + take, s_parents, det_m);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3874,7 +3897,7 @@ bool moe_router_top8_and_plan_batch(const float* logits_dev,
                                  cache_base, slot_bytes, batch,
                                  out_unique_slots_dev, out_unique_off_dev, out_unique_cnt_dev,
                                  out_pair_tok_dev, out_pair_w_dev, out_num_unique_hits_dev,
-                                 pack_weights_after_ids, ::extensa::ops::pdl_early_trigger_enabled());
+                                 pack_weights_after_ids);
 }
 
 bool moe_combine_post_residual_rmsnorm(float* R_dev,
@@ -3901,14 +3924,14 @@ bool moe_combine_post_residual_rmsnorm(float* R_dev,
                                      dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                                      R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev, cpu_out_dev,
                                      has_gpu_mask, has_cpu_mask, inject_dev, next_gamma_dev, xn_out_dev,
-                                     hidden, hc, eps, ::extensa::ops::pdl_early_trigger_enabled());
+                                     hidden, hc, eps);
     }
     return ::extensa::pdl_launch("moe_combine_post_residual_rmsnorm", err,
                                  moe_combine_post_residual_rmsnorm_kernel<false>,
                                  dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                                  R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev, cpu_out_dev,
                                  has_gpu_mask, has_cpu_mask, inject_dev, next_gamma_dev, xn_out_dev,
-                                 hidden, hc, eps, ::extensa::ops::pdl_early_trigger_enabled());
+                                 hidden, hc, eps);
 }
 
 __global__ void __launch_bounds__(64, 4)

@@ -940,7 +940,11 @@ bool build_tekken_codec(const tokenizer::TiktokenTokenizer& tok, TekkenCodecStat
   for (int len = 1; len <= 3; ++len) {
     const int count = len == 1 ? 10 : (len == 2 ? 100 : 1000);
     for (int v = 0; v < count; ++v) {
-      std::snprintf(buf, sizeof buf, "%0*d", len, v);
+      int t = v;
+      for (int d = len - 1; d >= 0; --d, t /= 10) {
+        buf[d] = static_cast<char>('0' + (t % 10));
+      }
+      buf[len] = '\0';
       const std::vector<int32_t> ids = tok.encode(buf, false);
       if (ids.empty()) {
         err = "failed to encode a digit chunk";

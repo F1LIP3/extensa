@@ -272,7 +272,7 @@ __device__ __forceinline__ void lmhead_next_stage_coords(uint32_t blk, uint32_t 
 
 // Persistent 4-warp Split-K fused Q6_32 lm_head + exact top-K (1 <= batch <= 8, 1 <= top_k <= 64):
 // Exact 16-rows/CTA 4-warp Split-K DRAM burst pattern + ballot-filtered warp-0-only candidate collection (8 KB smem)!
-template <bool PdlV2, bool Pipe>
+template <bool PdlV2>
 __global__ void __launch_bounds__(128, 4)
 gemv_q6_lmhead_topk_persistent_kernel(const uint8_t* __restrict__ blocks,
                                       const float* __restrict__ r_scales,
@@ -309,15 +309,13 @@ gemv_q6_lmhead_topk_persistent_kernel(const uint8_t* __restrict__ blocks,
 
     // Pipe prologue: stage 0 reads only static weights, so it is issued before the PDL wait on x_f16.
     LmheadStage stage{};
-    if constexpr (Pipe) {
-        if (my_steps > 0u) {
-            const auto* sb0 = reinterpret_cast<const Q6Block1024Pod*>(
-                blocks + static_cast<size_t>(min(start_row + g, rows - 1u)) * nblk * 800ull);
-            const auto* sb1 = reinterpret_cast<const Q6Block1024Pod*>(
-                blocks + static_cast<size_t>(min(start_row + g + 8u, rows - 1u)) * nblk * 800ull);
-            lmhead_load_stage(stage, sb0->gs, sb1->gs, sb0->lo, sb1->lo, sb0->hi_pair, sb1->hi_pair,
-                              warp, c);
-        }
+    if (my_steps > 0u) {
+        const auto* sb0 = reinterpret_cast<const Q6Block1024Pod*>(
+            blocks + static_cast<size_t>(min(start_row + g, rows - 1u)) * nblk * 800ull);
+        const auto* sb1 = reinterpret_cast<const Q6Block1024Pod*>(
+            blocks + static_cast<size_t>(min(start_row + g + 8u, rows - 1u)) * nblk * 800ull);
+        lmhead_load_stage(stage, sb0->gs, sb1->gs, sb0->lo, sb1->lo, sb0->hi_pair, sb1->hi_pair,
+                          warp, c);
     }
 
     if constexpr (PdlV2) ::extensa::pdl_wait();
@@ -337,69 +335,20 @@ gemv_q6_lmhead_topk_persistent_kernel(const uint8_t* __restrict__ blocks,
         const uint32_t r0_s = r0_ok ? r0 : (rows - 1u);
         const uint32_t r1_s = r1_ok ? r1 : (rows - 1u);
 
-        const auto* blk_r0 = reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(r0_s) * nblk * 800ull);
-        const auto* blk_r1 = reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(r1_s) * nblk * 800ull);
-
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if constexpr (Pipe) {
-            for (uint32_t blk = 0; blk < nblk; ++blk) {
-                uint32_t n_r0, n_r1, n_blk;
-                lmhead_next_stage_coords(blk, nblk, step, my_steps, row0, row_stride, g, rows, r0_s, r1_s,
-                                         n_r0, n_r1, n_blk);
-                const auto* nb0 = reinterpret_cast<const Q6Block1024Pod*>(
-                    blocks + (static_cast<size_t>(n_r0) * nblk + n_blk) * 800ull);
-                const auto* nb1 = reinterpret_cast<const Q6Block1024Pod*>(
-                    blocks + (static_cast<size_t>(n_r1) * nblk + n_blk) * 800ull);
-                LmheadStage next;
-                lmhead_load_stage(next, nb0->gs, nb1->gs, nb0->lo, nb1->lo, nb0->hi_pair, nb1->hi_pair,
-                                  warp, c);
-                lmhead_stage_mma<LmheadMmaQ6, PdlV2>(d, stage, xf16_coh, warp, g, c, batch, cols, blk);
-                stage = next;
-            }
-        } else {
-            for (uint32_t blk = 0; blk < nblk; ++blk) {
-                const Q6Block1024Pod* bp0 = blk_r0 + blk;
-                const Q6Block1024Pod* bp1 = blk_r1 + blk;
-                const uint2 gs0_lane = *(reinterpret_cast<const uint2*>(bp0->gs) + c);
-                const uint2 gs1_lane = *(reinterpret_cast<const uint2*>(bp1->gs) + c);
-
-                for (uint32_t p = warp; p < 8u; p += 4u) {
-                    const uint32_t src_lane = (g << 2) | (p >> 1);
-                    const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
-                    const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
-                    const uint2 hi0_ab = *(bp0->hi_pair + p * 4u + c);
-                    const uint2 hi1_ab = *(bp1->hi_pair + p * 4u + c);
-                    const uint2 lo0_a = *(bp0->lo + p * 8u + c);
-                    const uint2 lo1_a = *(bp1->lo + p * 8u + c);
-                    const uint2 lo0_b = *(bp0->lo + p * 8u + 4u + c);
-                    const uint2 lo1_b = *(bp1->lo + p * 8u + 4u + c);
-
-                    {
-                        uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
-                        if (g < batch) {
-                            const uint16_t* xp = xf16_coh + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + c * 16u;
-                            xv0 = PdlV2 ? ld_coherent_u4(xp) : reinterpret_cast<const uint4*>(xp)[0];
-                            xv1 = PdlV2 ? ld_coherent_u4(xp + 8u) : reinterpret_cast<const uint4*>(xp)[1];
-                        }
-                        const uint32_t sh = (c >> 1) * 8u;
-                        const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
-                        const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
-                        mma_q6_chunk16(d, lo0_a, hi0_ab.x, sc0, lo1_a, hi1_ab.x, sc1, xv0, xv1);
-                    }
-                    {
-                        uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
-                        if (g < batch) {
-                            const uint16_t* xp = xf16_coh + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + 64u + c * 16u;
-                            xv0 = PdlV2 ? ld_coherent_u4(xp) : reinterpret_cast<const uint4*>(xp)[0];
-                            xv1 = PdlV2 ? ld_coherent_u4(xp + 8u) : reinterpret_cast<const uint4*>(xp)[1];
-                        }
-                        const uint32_t sh = (2u + (c >> 1)) * 8u;
-                        const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
-                        const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
-                        mma_q6_chunk16(d, lo0_b, hi0_ab.y, sc0, lo1_b, hi1_ab.y, sc1, xv0, xv1);
-                    }
-                }
-            }
+        for (uint32_t blk = 0; blk < nblk; ++blk) {
+            uint32_t n_r0, n_r1, n_blk;
+            lmhead_next_stage_coords(blk, nblk, step, my_steps, row0, row_stride, g, rows, r0_s, r1_s,
+                                     n_r0, n_r1, n_blk);
+            const auto* nb0 = reinterpret_cast<const Q6Block1024Pod*>(
+                blocks + (static_cast<size_t>(n_r0) * nblk + n_blk) * 800ull);
+            const auto* nb1 = reinterpret_cast<const Q6Block1024Pod*>(
+                blocks + (static_cast<size_t>(n_r1) * nblk + n_blk) * 800ull);
+            LmheadStage next;
+            lmhead_load_stage(next, nb0->gs, nb1->gs, nb0->lo, nb1->lo, nb0->hi_pair, nb1->hi_pair,
+                              warp, c);
+            lmhead_stage_mma<LmheadMmaQ6, PdlV2>(d, stage, xf16_coh, warp, g, c, batch, cols, blk);
+            stage = next;
         }
 
         s_red[warp][g][col0] = d[0];
@@ -1408,7 +1357,7 @@ struct LmheadMmaQ6Bp {
 };
 
 // Full unscreened bit-plane Q6 lm_head top-K (active T>0 path).
-template <bool PdlV2, bool Pipe>
+template <bool PdlV2>
 __global__ void __launch_bounds__(128, 4)
 gemv_q6_bp_lmhead_topk_persistent_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_base,
                                          const Q6Lo2Block1024Pod* __restrict__ p1_base,
@@ -1446,15 +1395,13 @@ gemv_q6_bp_lmhead_topk_persistent_kernel(const Q6ScreenBlock1024Pod* __restrict_
 
     // Pipe prologue: stage 0 reads only static weights, so it is issued before the PDL wait on x_f16.
     LmheadStage stage{};
-    if constexpr (Pipe) {
-        if (my_steps > 0u) {
-            const size_t sr0 = static_cast<size_t>(min(start_row + g, rows - 1u)) * nblk;
-            const size_t sr1 = static_cast<size_t>(min(start_row + g + 8u, rows - 1u)) * nblk;
-            const Q6ScreenBlock1024Pod* sb0 = p0_base + sr0;
-            const Q6ScreenBlock1024Pod* sb1 = p0_base + sr1;
-            lmhead_load_stage(stage, sb0->gs, sb1->gs, sb0->hi4, sb1->hi4,
-                              p1_base[sr0].lo2_pair, p1_base[sr1].lo2_pair, warp, c);
-        }
+    if (my_steps > 0u) {
+        const size_t sr0 = static_cast<size_t>(min(start_row + g, rows - 1u)) * nblk;
+        const size_t sr1 = static_cast<size_t>(min(start_row + g + 8u, rows - 1u)) * nblk;
+        const Q6ScreenBlock1024Pod* sb0 = p0_base + sr0;
+        const Q6ScreenBlock1024Pod* sb1 = p0_base + sr1;
+        lmhead_load_stage(stage, sb0->gs, sb1->gs, sb0->hi4, sb1->hi4,
+                          p1_base[sr0].lo2_pair, p1_base[sr1].lo2_pair, warp, c);
     }
 
     if constexpr (PdlV2) ::extensa::pdl_wait();
@@ -1472,71 +1419,18 @@ gemv_q6_bp_lmhead_topk_persistent_kernel(const Q6ScreenBlock1024Pod* __restrict_
         const uint32_t r0_s = r0_ok ? r0 : (rows - 1u);
         const uint32_t r1_s = r1_ok ? r1 : (rows - 1u);
 
-        const Q6ScreenBlock1024Pod* p0_r0 = p0_base + static_cast<size_t>(r0_s) * nblk;
-        const Q6ScreenBlock1024Pod* p0_r1 = p0_base + static_cast<size_t>(r1_s) * nblk;
-        const Q6Lo2Block1024Pod* p1_r0 = p1_base + static_cast<size_t>(r0_s) * nblk;
-        const Q6Lo2Block1024Pod* p1_r1 = p1_base + static_cast<size_t>(r1_s) * nblk;
-
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if constexpr (Pipe) {
-            for (uint32_t blk = 0; blk < nblk; ++blk) {
-                uint32_t n_r0, n_r1, n_blk;
-                lmhead_next_stage_coords(blk, nblk, step, my_steps, row0, row_stride, g, rows, r0_s, r1_s,
-                                         n_r0, n_r1, n_blk);
-                const size_t ni0 = static_cast<size_t>(n_r0) * nblk + n_blk;
-                const size_t ni1 = static_cast<size_t>(n_r1) * nblk + n_blk;
-                LmheadStage next;
-                lmhead_load_stage(next, p0_base[ni0].gs, p0_base[ni1].gs, p0_base[ni0].hi4, p0_base[ni1].hi4,
-                                  p1_base[ni0].lo2_pair, p1_base[ni1].lo2_pair, warp, c);
-                lmhead_stage_mma<LmheadMmaQ6Bp, PdlV2>(d, stage, xf16_coh, warp, g, c, batch, cols, blk);
-                stage = next;
-            }
-        } else {
-            for (uint32_t blk = 0; blk < nblk; ++blk) {
-                const Q6ScreenBlock1024Pod* bp0 = p0_r0 + blk;
-                const Q6ScreenBlock1024Pod* bp1 = p0_r1 + blk;
-                const Q6Lo2Block1024Pod* lp0 = p1_r0 + blk;
-                const Q6Lo2Block1024Pod* lp1 = p1_r1 + blk;
-                const uint2 gs0_lane = *(reinterpret_cast<const uint2*>(bp0->gs) + c);
-                const uint2 gs1_lane = *(reinterpret_cast<const uint2*>(bp1->gs) + c);
-
-                for (uint32_t p = warp; p < 8u; p += 4u) {
-                    const uint32_t src_lane = (g << 2) | (p >> 1);
-                    const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
-                    const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
-                    const uint2 lo0_ab = *(lp0->lo2_pair + p * 4u + c);
-                    const uint2 lo1_ab = *(lp1->lo2_pair + p * 4u + c);
-                    const uint2 hi0_a = *(bp0->hi4 + p * 8u + c);
-                    const uint2 hi1_a = *(bp1->hi4 + p * 8u + c);
-                    const uint2 hi0_b = *(bp0->hi4 + p * 8u + 4u + c);
-                    const uint2 hi1_b = *(bp1->hi4 + p * 8u + 4u + c);
-
-                    {
-                        uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
-                        if (g < batch) {
-                            const uint16_t* xp = xf16_coh + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + c * 16u;
-                            xv0 = PdlV2 ? ld_coherent_u4(xp) : reinterpret_cast<const uint4*>(xp)[0];
-                            xv1 = PdlV2 ? ld_coherent_u4(xp + 8u) : reinterpret_cast<const uint4*>(xp)[1];
-                        }
-                        const uint32_t sh = (c >> 1) * 8u;
-                        const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
-                        const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
-                        mma_q6_bp_chunk16(d, hi0_a, lo0_ab.x, sc0, hi1_a, lo1_ab.x, sc1, xv0, xv1);
-                    }
-                    {
-                        uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
-                        if (g < batch) {
-                            const uint16_t* xp = xf16_coh + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + 64u + c * 16u;
-                            xv0 = PdlV2 ? ld_coherent_u4(xp) : reinterpret_cast<const uint4*>(xp)[0];
-                            xv1 = PdlV2 ? ld_coherent_u4(xp + 8u) : reinterpret_cast<const uint4*>(xp)[1];
-                        }
-                        const uint32_t sh = (2u + (c >> 1)) * 8u;
-                        const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
-                        const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
-                        mma_q6_bp_chunk16(d, hi0_b, lo0_ab.y, sc0, hi1_b, lo1_ab.y, sc1, xv0, xv1);
-                    }
-                }
-            }
+        for (uint32_t blk = 0; blk < nblk; ++blk) {
+            uint32_t n_r0, n_r1, n_blk;
+            lmhead_next_stage_coords(blk, nblk, step, my_steps, row0, row_stride, g, rows, r0_s, r1_s,
+                                     n_r0, n_r1, n_blk);
+            const size_t ni0 = static_cast<size_t>(n_r0) * nblk + n_blk;
+            const size_t ni1 = static_cast<size_t>(n_r1) * nblk + n_blk;
+            LmheadStage next;
+            lmhead_load_stage(next, p0_base[ni0].gs, p0_base[ni1].gs, p0_base[ni0].hi4, p0_base[ni1].hi4,
+                              p1_base[ni0].lo2_pair, p1_base[ni1].lo2_pair, warp, c);
+            lmhead_stage_mma<LmheadMmaQ6Bp, PdlV2>(d, stage, xf16_coh, warp, g, c, batch, cols, blk);
+            stage = next;
         }
 
         s_red[warp][g][col0] = d[0];
@@ -3720,23 +3614,8 @@ bool screened_lmhead_enabled() {
 }
 
 namespace {
-std::atomic<int> g_lmhead_topk_pipe_override{-1};
 std::atomic<int> g_lmhead_screen_topk_override{-1};
 }  // namespace
-
-bool lmhead_topk_pipe_enabled() {
-    const int ov = g_lmhead_topk_pipe_override.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        const char* env_v = std::getenv("EXTENSA_LMHEAD_TOPK_PIPE");
-        return !(env_v && env_v[0] != '\0' && std::atoi(env_v) == 0);
-    }();
-    return env_on;
-}
-
-void lmhead_topk_pipe_set_override(int mode) {
-    g_lmhead_topk_pipe_override.store(mode, std::memory_order_relaxed);
-}
 
 bool lmhead_screen_topk_enabled() {
     const int ov = g_lmhead_screen_topk_override.load(std::memory_order_relaxed);
@@ -3751,8 +3630,6 @@ bool lmhead_screen_topk_enabled() {
 void lmhead_screen_topk_set_override(int mode) {
     g_lmhead_screen_topk_override.store(mode, std::memory_order_relaxed);
 }
-
-
 bool q6_is_bitplane(const Q6Matrix& w) {
     uint32_t total_rows = 0u;
     return lookup_q6_bitplane(w, total_rows);
@@ -4181,27 +4058,20 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
         const uint32_t total_x = batch * w.cols;
         launch_f32_to_f16_vec(x_dev, x_f16, total_x, cs);
         const bool use_pdl_v2 = pdl_v2_enabled();
-        const bool use_pipe = lmhead_topk_pipe_enabled();
         if (lookup_q6_bitplane(w, total_rows)) {
             const uint32_t nblk = w.cols >> 10;
             const auto* p0 = reinterpret_cast<const Q6ScreenBlock1024Pod*>(w.blocks);
             const auto* p1 = reinterpret_cast<const Q6Lo2Block1024Pod*>(
                 w.blocks + static_cast<size_t>(total_rows) * nblk * sizeof(Q6ScreenBlock1024Pod));
-            const auto kernel =
-                use_pdl_v2 ? (use_pipe ? gemv_q6_bp_lmhead_topk_persistent_kernel<true, true>
-                                       : gemv_q6_bp_lmhead_topk_persistent_kernel<true, false>)
-                           : (use_pipe ? gemv_q6_bp_lmhead_topk_persistent_kernel<false, true>
-                                       : gemv_q6_bp_lmhead_topk_persistent_kernel<false, false>);
+            const auto kernel = use_pdl_v2 ? gemv_q6_bp_lmhead_topk_persistent_kernel<true>
+                                           : gemv_q6_bp_lmhead_topk_persistent_kernel<false>;
             if (!launch_lmhead_topk_persistent(use_pdl_v2, "gemv_q6_bp_lmhead_topk_persistent", err, kernel, num_ctas, cs,
                                                p0, p1, w.row_scales, x_f16, cta_topk, batch, top_k, w.rows, w.cols)) {
                 return false;
             }
         } else {
-            const auto kernel =
-                use_pdl_v2 ? (use_pipe ? gemv_q6_lmhead_topk_persistent_kernel<true, true>
-                                       : gemv_q6_lmhead_topk_persistent_kernel<true, false>)
-                           : (use_pipe ? gemv_q6_lmhead_topk_persistent_kernel<false, true>
-                                       : gemv_q6_lmhead_topk_persistent_kernel<false, false>);
+            const auto kernel = use_pdl_v2 ? gemv_q6_lmhead_topk_persistent_kernel<true>
+                                           : gemv_q6_lmhead_topk_persistent_kernel<false>;
             if (!launch_lmhead_topk_persistent(use_pdl_v2, "gemv_q6_lmhead_topk_persistent", err, kernel, num_ctas, cs,
                                                w.blocks, w.row_scales, x_f16, cta_topk, batch, top_k, w.rows, w.cols)) {
                 return false;

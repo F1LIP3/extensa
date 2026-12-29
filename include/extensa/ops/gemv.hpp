@@ -286,19 +286,7 @@ void pdl_v2_set_override(int mode);
 // Wave 5B review 9d: current runtime override (-1 = auto/env); tests save/restore with this.
 int pdl_v2_get_override();
 
-// Wave 5B: SINGLE shared EXTENSA_PDL_EARLY_TRIGGER helper (defined once in src/ops/gemv_q6.cu,
-// cached on first use; unset or empty = default on, "0" = off). Every PDL-v2 early-trigger site
-// (MoE gate_up P6, hc_up P1, P2/P3/P4 hc_ple/dflash2) must call this helper -- never re-parse the
-// env locally and never call getenv in the token loop. pdl_early_trigger_set_override() is a
-// test-only runtime override (-1 = auto/env).
-bool pdl_early_trigger_enabled();
-void pdl_early_trigger_set_override(int mode);
-
-// Two-stage register-pipelined persistent T>0 lm_head top-K (default ON; EXTENSA_LMHEAD_TOPK_PIPE=0 disables).
-bool lmhead_topk_pipe_enabled();
-void lmhead_topk_pipe_set_override(int mode);
-
-// Bit-plane p0-screened lm_head top-K (default ON; EXTENSA_LMHEAD_SCREEN_TOPK=0 falls back to unscreened top-K).
+// Bit-plane p0-screened lm_head top-K (default OFF; EXTENSA_LMHEAD_SCREEN_TOPK=1 opts in).
 bool lmhead_screen_topk_enabled();
 void lmhead_screen_topk_set_override(int mode);
 
@@ -585,27 +573,14 @@ bool shared_expert_fused_nvfp4_batch(const Nvfp4Matrix& gate_w,
                                      bool x_f16_ready = false);
 
 // Returns true when Blackwell sm_100+/sm_120a native W4A4 FP4 Tensor Core prefill MoE is available & enabled
-// (default enabled on sm_100+, toggleable via EXTENSA_PREFILL_FP4_TC=1/0).
+// (default enabled on sm_120+, toggleable via EXTENSA_PREFILL_FP4_TC=1/0).
 bool prefill_fp4_tc_enabled();
 
-// Minimum token multiplicity per expert routed to native W4A4 FP4 TC (wide-tile N=64/N=128 kernels).
-uint32_t prefill_fp4_tc_min_cnt();
-
-// Scratch bytes required for quantized NVFP4 activations of shape [n_rows, cols] (data + UE4M3 scales + FP32 row scales).
-inline uint64_t nvfp4_act_scratch_bytes(uint32_t n_rows, uint32_t cols) {
-    const uint64_t data_b = (static_cast<uint64_t>(n_rows) * (cols >> 1) + 255ull) & ~255ull;
-    const uint64_t sc_b = (static_cast<uint64_t>(n_rows) * (cols >> 4) + 255ull) & ~255ull;
-    const uint64_t rsc_b = (static_cast<uint64_t>(n_rows) * sizeof(float) + 255ull) & ~255ull;
-    return data_b + sc_b + rsc_b;
-}
-
-// Grouped batched NVFP4 routed experts for B <= 32 tokens (prefill & DFlash2 verification):
-// Reads each unique hit expert's weights ONCE across up to 8 routed tokens!
+// Grouped batched NVFP4 routed experts (prefill Direct-FP16 fallback & DFlash2 verification):
+// Reads each unique hit expert's weights ONCE across routed tokens!
 // When x_f16_dev != nullptr, uses zero-barrier direct-FP16 TC kernels (~275+ GB/s, 87% GDDR7 roof!).
 // If x_f16_ready is true, skips converting x_dev -> x_f16_dev (reusing shared_expert_fused's x_f16!).
-// When x_fp4_scratch_dev & inter_fp4_scratch_dev are supplied on Blackwell sm_120a with batch >= 1024
-// (or force_fp4_tc = true), high-multiplicity experts (cnt >= 32) run on native mma.m16n8k64 NVFP4 Tensor Cores!
-// With fixed_acc_dev ([batch * hidden * 2] floats, zeroed by the caller) the batched FP16/FP4 tensor-core kernels
+// With fixed_acc_dev ([batch * hidden * 2] floats, zeroed by the caller) the batched FP16 tensor-core kernels
 // accumulate there exactly and in any CTA order, so repeat runs match bit for bit; moe_fixed_acc_add_f32 adds it
 // to out_dev after the last wave. Other paths (batch < 64, sm_61, fallbacks) and nonfinite or >= 2^15
 // contributions still use float atomics on out_dev, which keeps zero_out semantics unchanged.
@@ -636,12 +611,6 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  const uint32_t* num_unique_dev = nullptr,
                                  float gate_softcap = 0.0f,
                                  float up_softcap = 0.0f,
-                                 uint8_t* x_fp4_scratch_dev = nullptr,
-                                 bool x_fp4_ready = false,
-                                 uint8_t* inter_fp4_scratch_dev = nullptr,
-                                 uint32_t wave_total_pairs = 0u,
-                                 bool wave_has_small_cnt = true,
-                                 bool force_fp4_tc = false,
                                  float* fixed_acc_dev = nullptr);
 
 // out[i] += the exact fixed-point sum held in acc[2i], acc[2i + 1], for n (even) routed-MoE outputs.

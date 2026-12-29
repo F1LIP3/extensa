@@ -280,24 +280,19 @@ struct alignas(8) TreeSpecDesc {
 static_assert(sizeof(TreeSpecDesc) == 64u, "TreeSpecDesc must be exactly 64 bytes");
 
 // Configuration uploaded once per draft round alongside DraftStochParams so the GPU selector kernel
-// runs the MoE-aware 6-template topology DP using live round-0 entropy H_0 + live SpecCostModel costs,
-// optionally attaches deterministic Hybrid SAM Branch B and lossless ReAnchor mixture proposals!
+// runs the MoE-aware 6-template topology DP using live round-0 entropy H_0 + live SpecCostModel costs
+// and optionally attaches deterministic Hybrid SAM Branch B.
 struct alignas(16) DraftTreeConfig {
     uint32_t max_nodes{8u};          // upper bound on V (<= 8, clamped by max_V, max_new_tokens, rem_ctx)
     uint32_t tree_enabled{1u};       // (0 -> linear / legacy 2-branch only)
     uint32_t sam_alt_len{0u};        // 0..3 tokens of Hybrid SAM Branch B continuation
     int32_t sam_alt_ids[3]{-1, -1, -1};
-    int32_t reanchor_tok{-1};        // previous round's first rejected draft token (for 1-tok shift match)
     float draft_overhead_ms{2.8f};
     float verify_fixed_ms{14.0f};
     float verify_var_unit_ms{2.2f};
     float sibling_discount{0.72f};   // CPU MoE miss sharing discount for sibling nodes sharing same parent prefix
     float sigma[8]{0.70f, 0.65f, 0.60f, 0.55f, 0.50f, 0.45f, 0.40f, 0.35f};
-    uint32_t reanchor_count{0u};     // 0..8 top probs of previous round's rejected row (EXTENSA_DFLASH_REANCHOR=1)
-    float reanchor_lambda{0.35f};    // lossless mixture weight lambda in q' = (1-lambda)*q_df2 + lambda*p_rej
     uint32_t min_nodes{3u};          // minimum verify window V
-    int32_t reanchor_top_ids[8]{};
-    float reanchor_top_probs[8]{};
 };
 static_assert(sizeof(DraftTreeConfig) <= 256u, "DraftTreeConfig must fit in 256-byte pinned staging slot");
 

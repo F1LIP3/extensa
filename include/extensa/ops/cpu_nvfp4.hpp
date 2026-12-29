@@ -316,7 +316,6 @@ public:
     bool hybrid_auto_enabled() const { return hybrid_auto_eligible_; }
     uint32_t hybrid_probe_arm_count() const { return hybrid_num_arms_; }
     uint32_t hybrid_probe_arm_threads(uint32_t i) const { return (i < hybrid_num_arms_) ? hybrid_arms_[i].threads : 0u; }
-    bool down_pf16_enabled() const { return down_pf16_; }
 
 private:
     struct Job {
@@ -386,7 +385,6 @@ private:
     uint32_t active_toks_[64]{};
     uint32_t n_active_toks_{0};
     bool use_pipelined_s56_{false};
-    bool down_pf16_{true};  // EXTENSA_CPU_DOWN_PF16: staged 16-row L2/L1 Stage 6 down_proj prefetch
     static constexpr uint32_t kMaxPipelinedExperts = 32u;
     struct alignas(64) PaddedAtomicU32 {
         std::atomic<uint32_t> val{0};

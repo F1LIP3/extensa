@@ -788,6 +788,7 @@ std::string roundtrip(uint16_t port, const std::string& path, const std::string&
                             "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
     for (size_t sent = 0; sent < req.size();) {
         const auto n = extensa::compat::socket_send(fd, req.data() + sent, req.size() - sent);
+        if (n < 0 && extensa::compat::socket_err_is_eintr(extensa::compat::socket_last_error())) continue;
         EXTENSA_ASSERT(n > 0);
         sent += static_cast<size_t>(n);
     }
@@ -795,6 +796,7 @@ std::string roundtrip(uint16_t port, const std::string& path, const std::string&
     char buf[4096];
     for (;;) {
         const auto n = extensa::compat::socket_recv(fd, buf, sizeof(buf));
+        if (n < 0 && extensa::compat::socket_err_is_eintr(extensa::compat::socket_last_error())) continue;
         if (n <= 0) break;
         resp.append(buf, static_cast<size_t>(n));
     }
@@ -1880,18 +1882,6 @@ void test_p1_cpu_topology_physical_cores() {
         struct MetaPod {
             float gate_in, gate_w2, up_in, up_w2, down_in, down_w2;
         };
-        const char* prev_pf16 = std::getenv("EXTENSA_CPU_DOWN_PF16");
-        const std::string saved_pf16 = prev_pf16 ? std::string(prev_pf16) : std::string();
-        const bool had_pf16 = (prev_pf16 != nullptr);
-        const bool pf16_default = !(had_pf16 && !saved_pf16.empty() && std::atoi(saved_pf16.c_str()) == 0);
-        auto set_pf16 = [&](const char* v) { extensa::compat::set_env("EXTENSA_CPU_DOWN_PF16", v); };
-        auto restore_pf16 = [&]() {
-            if (had_pf16) {
-                extensa::compat::set_env("EXTENSA_CPU_DOWN_PF16", saved_pf16.c_str());
-            } else {
-                extensa::compat::unset_env("EXTENSA_CPU_DOWN_PF16");
-            }
-        };
         auto run_parity_case = [&](uint32_t H, uint32_t I, uint32_t B, const std::vector<uint32_t>& cnts,
                                    float g_cap, float u_cap, uint32_t threads) {
             const uint32_t num_u = static_cast<uint32_t>(cnts.size());
@@ -1970,54 +1960,30 @@ void test_p1_cpu_topology_physical_cores() {
 
             p2.init(threads);
             EXTENSA_ASSERT(p2.moe_v2_enabled());
-            EXTENSA_ASSERT(p2.down_pf16_enabled() == pf16_default);
             p2.run_grouped_misses(slots.data(), uoff.data(), cnts.data(), num_u, ptok.data(), pw.data(),
                                   x.data(), out_v2.data(), B, H, I,
                                   g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
                                   nullptr, g_cap, u_cap);
+            std::vector<float> out_prefill(static_cast<size_t>(B) * H, 7.0f);
+            p2.run_prefill_misses(slots.data(), uoff.data(), cnts.data(), num_u, ptok.data(), pw.data(),
+                                  static_cast<uint32_t>(ptok.size()), x.data(), out_prefill.data(), B, H, I,
+                                  g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
+                                  nullptr, g_cap, u_cap);
             p2.shutdown();
 
-            // Wave 3A-4: Stage 6 staged 16-row prefetch only moves cache lines, so toggling
-            // EXTENSA_CPU_DOWN_PF16 must be bit-exact on both the decode (grouped) and prefill Stage 6 paths.
-            std::vector<float> out_pf_on(static_cast<size_t>(B) * H, 7.0f);
-            std::vector<float> out_pf_off(static_cast<size_t>(B) * H, -7.0f);
-            std::vector<float> out_nopf(static_cast<size_t>(B) * H, 9.0f);
-            for (const char* pf_env : {"1", "0"}) {
-                set_pf16(pf_env);
-                auto p3_storage = std::make_unique<CpuNvfp4Pool>();
-                auto& p3 = *p3_storage;
-                p3.init(threads);
-                EXTENSA_ASSERT(p3.down_pf16_enabled() == (pf_env[0] == '1'));
-                std::vector<float>& dst = (pf_env[0] == '1') ? out_pf_on : out_pf_off;
-                p3.run_prefill_misses(slots.data(), uoff.data(), cnts.data(), num_u, ptok.data(), pw.data(),
-                                      static_cast<uint32_t>(ptok.size()), x.data(), dst.data(), B, H, I,
-                                      g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
-                                      nullptr, g_cap, u_cap);
-                if (pf_env[0] == '0') {
-                    p3.run_grouped_misses(slots.data(), uoff.data(), cnts.data(), num_u, ptok.data(), pw.data(),
-                                          x.data(), out_nopf.data(), B, H, I,
-                                          g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off,
-                                          meta_off, nullptr, g_cap, u_cap);
-                }
-                p3.shutdown();
-            }
-            restore_pf16();
-            EXTENSA_ASSERT_MSG(std::memcmp(out_pf_on.data(), out_pf_off.data(), out_pf_on.size() * sizeof(float)) == 0,
-                               "EXTENSA_CPU_DOWN_PF16 changed run_prefill_misses output");
-            if (pf16_default) {
-                EXTENSA_ASSERT_MSG(std::memcmp(out_v2.data(), out_nopf.data(), out_v2.size() * sizeof(float)) == 0,
-                                   "EXTENSA_CPU_DOWN_PF16 changed run_grouped_misses output");
-            }
-
             float max_diff = 0.0f;
+            float max_pf_diff = 0.0f;
             float max_mag = 1.0f;
             for (size_t i = 0; i < out_serial.size(); ++i) {
-                EXTENSA_ASSERT(std::isfinite(out_serial[i]) && std::isfinite(out_v2[i]));
+                EXTENSA_ASSERT(std::isfinite(out_serial[i]) && std::isfinite(out_v2[i]) && std::isfinite(out_prefill[i]));
                 max_mag = std::max(max_mag, std::fabs(out_serial[i]));
                 max_diff = std::max(max_diff, std::fabs(out_serial[i] - out_v2[i]));
+                max_pf_diff = std::max(max_pf_diff, std::fabs(out_serial[i] - out_prefill[i]));
             }
             const float rel_diff = max_diff / max_mag;
+            const float rel_pf_diff = max_pf_diff / max_mag;
             EXTENSA_ASSERT_MSG(rel_diff < 1e-5f, "Phase 12C parallel and serial results diverged");
+            EXTENSA_ASSERT_MSG(rel_pf_diff < 1e-5f, "Phase 12C prefill and serial results diverged");
         };
 
         // Qwen4 exact shape (ng==32 specialized Stage 6) across 1T, 4T, and default hybrid P+E pool!
@@ -2364,9 +2330,9 @@ void test_p1_iouring_timeout_and_pread_fallback() {
             EXTENSA_ASSERT(ofs2.good());
         }
 
-        const char* prev_mt = std::getenv("EXTENSA_PLE_MT_URING");
-        const std::string saved_mt = prev_mt ? std::string(prev_mt) : std::string();
-        const bool had_mt = (prev_mt != nullptr);
+        const char* prev_w = std::getenv("EXTENSA_IOURING_WORKERS");
+        const std::string saved_w = prev_w ? std::string(prev_w) : std::string();
+        const bool had_w = (prev_w != nullptr);
 
         constexpr size_t kLargeN = 2048u;
         std::vector<std::vector<uint8_t>> large_bufs(kLargeN);
@@ -2402,8 +2368,8 @@ void test_p1_iouring_timeout_and_pread_fallback() {
         };
 
         for (bool try_direct : {false, true}) {
-            for (const char* mt_val : {"1", "0"}) {
-                compat::set_env("EXTENSA_PLE_MT_URING", mt_val);
+            for (const char* w_val : {"2", "1"}) {
+                compat::set_env("EXTENSA_IOURING_WORKERS", w_val);
                 IoUringStore io;
                 EXTENSA_ASSERT_MSG(io.init({tmp_path, tmp_path2}, 64u, try_direct, err), err.c_str());
                 // Exercise two consecutive large batches (verifies persistent MtPool reuse!) + sorted & unsorted
@@ -2416,10 +2382,10 @@ void test_p1_iouring_timeout_and_pread_fallback() {
             }
         }
 
-        if (had_mt) {
-            compat::set_env("EXTENSA_PLE_MT_URING", saved_mt.c_str());
+        if (had_w) {
+            compat::set_env("EXTENSA_IOURING_WORKERS", saved_w.c_str());
         } else {
-            compat::unset_env("EXTENSA_PLE_MT_URING");
+            compat::unset_env("EXTENSA_IOURING_WORKERS");
         }
         std::error_code ec2;
         std::filesystem::remove(tmp_path2, ec2);
@@ -2429,15 +2395,11 @@ void test_p1_iouring_timeout_and_pread_fallback() {
     // F. Multi-ring (MtPool) stalled pipe timeout must cancel+drain in-flight SQEs cleanly before
     // exiting worker rings and falling back to pread (no lingering kernel writes after return).
     {
-        const char* prev_mt = std::getenv("EXTENSA_PLE_MT_URING");
-        const std::string saved_mt = prev_mt ? std::string(prev_mt) : std::string();
-        const bool had_mt = (prev_mt != nullptr);
         const char* prev_w = std::getenv("EXTENSA_IOURING_WORKERS");
         const std::string saved_w = prev_w ? std::string(prev_w) : std::string();
         const bool had_w = (prev_w != nullptr);
 
         compat::set_env("EXTENSA_IOURING_TIMEOUT_MS", "40");
-        compat::set_env("EXTENSA_PLE_MT_URING", "1");
         compat::set_env("EXTENSA_IOURING_WORKERS", "2");
 
         int pfd[2] = {-1, -1};
@@ -2487,11 +2449,6 @@ void test_p1_iouring_timeout_and_pread_fallback() {
         }
 
         restore_env();
-        if (had_mt) {
-            compat::set_env("EXTENSA_PLE_MT_URING", saved_mt.c_str());
-        } else {
-            compat::unset_env("EXTENSA_PLE_MT_URING");
-        }
         if (had_w) {
             compat::set_env("EXTENSA_IOURING_WORKERS", saved_w.c_str());
         } else {

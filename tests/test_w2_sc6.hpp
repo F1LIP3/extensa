@@ -210,9 +210,8 @@ inline void test_release_memory_plans() {
     using S = Qwen4A3BShape;
     EnvRestore sc6("EXTENSA_SC6_SCALES"), reclaim("EXTENSA_VRAM_RECLAIM"),
                weights("EXTENSA_VRAM_RECLAIM_WEIGHTS"), shared("EXTENSA_SHARED_NVFP4"),
-               hc("EXTENSA_HC_NVFP4"), up("EXTENSA_HC_UP_NVFP4"),
-               max_slots("EXTENSA_MAX_VRAM_SLOTS");
-    for (const auto* setting : {&sc6, &reclaim, &weights, &shared, &hc, &up, &max_slots}) {
+               up("EXTENSA_HC_UP_NVFP4"), max_slots("EXTENSA_MAX_VRAM_SLOTS");
+    for (const auto* setting : {&sc6, &reclaim, &weights, &shared, &up, &max_slots}) {
         set_env_local(setting->key.c_str(), nullptr);
     }
 
@@ -539,17 +538,17 @@ inline bool test_sc6_gpu_parity_and_bench() {
     {
         ops::set_moe_stream8_override(1);
         const uint32_t B = 8u;
-        const uint32_t pairs = upload_routing(B, 14u, 4u);
+        (void) upload_routing(B, 14u, 4u);
         if (!ops::nvfp4_experts_batch_grouped(d_ptrs_u8, d_uoff, d_ucnt, 14u, d_ptok, d_pw,
                                               d_x, d_inter, d_out_u8, B, H, I,
                                               u8l.g_data_off, u8l.g_scale_off, u8l.u_data_off, u8l.u_scale_off,
                                               u8l.d_data_off, u8l.d_scale_off, u8l.meta_off, stream, err,
-                                              true, d_xf16, false, nullptr, 0.0f, 0.0f, nullptr, false, nullptr, pairs) ||
+                                              true, d_xf16, false) ||
             !ops::nvfp4_experts_batch_grouped(d_ptrs_sc6, d_uoff, d_ucnt, 14u, d_ptok, d_pw,
                                               d_x, d_inter, d_out_sc6, B, H, I,
                                               sc6l.g_data_off, sc6l.g_scale_off, sc6l.u_data_off, sc6l.u_scale_off,
                                               sc6l.d_data_off, sc6l.d_scale_off, sc6l.meta_off, stream, err,
-                                              true, d_xf16, true, nullptr, 0.0f, 0.0f, nullptr, false, nullptr, pairs)) {
+                                              true, d_xf16, true)) {
             std::fprintf(stderr, "FAIL: stream8 launch: %s\n", err.c_str());
             ops::set_moe_stream8_override(-1);
             cuda_stream_destroy(stream);
@@ -566,17 +565,17 @@ inline bool test_sc6_gpu_parity_and_bench() {
     // 3c. f16_tc (stream8=0, B=4) + f16_tc_n32 (B=64) + f32_tc (x_f16=null, B=4)
     {
         ops::set_moe_stream8_override(0);
-        const uint32_t pairs4 = upload_routing(4u, 8u, 4u);
+        (void) upload_routing(4u, 8u, 4u);
         (void) ops::nvfp4_experts_batch_grouped(d_ptrs_u8, d_uoff, d_ucnt, 8u, d_ptok, d_pw,
                                                 d_x, d_inter, d_out_u8, 4u, H, I,
                                                 u8l.g_data_off, u8l.g_scale_off, u8l.u_data_off, u8l.u_scale_off,
                                                 u8l.d_data_off, u8l.d_scale_off, u8l.meta_off, stream, err,
-                                                true, d_xf16, false, nullptr, 0.0f, 0.0f, nullptr, false, nullptr, pairs4);
+                                                true, d_xf16, false);
         (void) ops::nvfp4_experts_batch_grouped(d_ptrs_sc6, d_uoff, d_ucnt, 8u, d_ptok, d_pw,
                                                 d_x, d_inter, d_out_sc6, 4u, H, I,
                                                 sc6l.g_data_off, sc6l.g_scale_off, sc6l.u_data_off, sc6l.u_scale_off,
                                                 sc6l.d_data_off, sc6l.d_scale_off, sc6l.meta_off, stream, err,
-                                                true, d_xf16, true, nullptr, 0.0f, 0.0f, nullptr, false, nullptr, pairs4);
+                                                true, d_xf16, true);
         if (!check_gpu_diff(4u, "f16_tc(B=4,U=8)", 1e-4f)) { ops::set_moe_stream8_override(-1); cuda_stream_destroy(stream); return false; }
 
         // f32_tc (x_f16 = nullptr)
@@ -591,50 +590,46 @@ inline bool test_sc6_gpu_parity_and_bench() {
         if (!check_gpu_diff(4u, "f32_tc(B=4,U=8)", 1e-4f)) { ops::set_moe_stream8_override(-1); cuda_stream_destroy(stream); return false; }
 
         // f16_tc_n32 (B=64)
-        const uint32_t pairs64 = upload_routing(64u, 8u, 32u);
+        (void) upload_routing(64u, 8u, 32u);
         (void) ops::nvfp4_experts_batch_grouped(d_ptrs_u8, d_uoff, d_ucnt, 8u, d_ptok, d_pw,
                                                 d_x, d_inter, d_out_u8, 64u, H, I,
                                                 u8l.g_data_off, u8l.g_scale_off, u8l.u_data_off, u8l.u_scale_off,
                                                 u8l.d_data_off, u8l.d_scale_off, u8l.meta_off, stream, err,
-                                                true, d_xf16, false, nullptr, 0.0f, 0.0f, nullptr, false, nullptr, pairs64);
+                                                true, d_xf16, false);
         (void) ops::nvfp4_experts_batch_grouped(d_ptrs_sc6, d_uoff, d_ucnt, 8u, d_ptok, d_pw,
                                                 d_x, d_inter, d_out_sc6, 64u, H, I,
                                                 sc6l.g_data_off, sc6l.g_scale_off, sc6l.u_data_off, sc6l.u_scale_off,
                                                 sc6l.d_data_off, sc6l.d_scale_off, sc6l.meta_off, stream, err,
-                                                true, d_xf16, true, nullptr, 0.0f, 0.0f, nullptr, false, nullptr, pairs64);
+                                                true, d_xf16, true);
         if (!check_gpu_diff(64u, "f16_tc_n32(B=64,U=8)", 1e-4f)) { ops::set_moe_stream8_override(-1); cuda_stream_destroy(stream); return false; }
 
-        // fp4_tc n64 & n128 on Blackwell
+        // fp4_tc opt on Blackwell
         if (ops::prefill_fp4_tc_enabled()) {
             const uint32_t pairs_n64 = upload_routing(64u, 8u, 64u);
-            (void) ops::nvfp4_experts_batch_grouped(d_ptrs_u8, d_uoff, d_ucnt, 8u, d_ptok, d_pw,
-                                                    d_x, d_inter, d_out_u8, 64u, H, I,
-                                                    u8l.g_data_off, u8l.g_scale_off, u8l.u_data_off, u8l.u_scale_off,
-                                                    u8l.d_data_off, u8l.d_scale_off, u8l.meta_off, stream, err,
-                                                    true, d_xf16, true, nullptr, 0.0f, 0.0f, d_xfp4, false, d_ifp4,
-                                                    pairs_n64, false, true);
-            (void) ops::nvfp4_experts_batch_grouped(d_ptrs_sc6, d_uoff, d_ucnt, 8u, d_ptok, d_pw,
-                                                    d_x, d_inter, d_out_sc6, 64u, H, I,
-                                                    sc6l.g_data_off, sc6l.g_scale_off, sc6l.u_data_off, sc6l.u_scale_off,
-                                                    sc6l.d_data_off, sc6l.d_scale_off, sc6l.meta_off, stream, err,
-                                                    true, d_xf16, true, nullptr, 0.0f, 0.0f, d_xfp4, true, d_ifp4,
-                                                    pairs_n64, false, true);
-            if (!check_gpu_diff(64u, "fp4_tc_n64(B=64,U=8)", 1e-4f)) { ops::set_moe_stream8_override(-1); cuda_stream_destroy(stream); return false; }
+            (void) ops::nvfp4_experts_batch_grouped_opt(d_ptrs_u8, d_uoff, d_ucnt, 8u, d_ptok, d_pw,
+                                                        d_x, d_out_u8, 64u, H, I,
+                                                        u8l.g_data_off, u8l.g_scale_off, u8l.u_data_off, u8l.u_scale_off,
+                                                        u8l.d_data_off, u8l.d_scale_off, u8l.meta_off, stream, err,
+                                                        true, 0.0f, 0.0f, d_xfp4, false, d_ifp4, pairs_n64);
+            (void) ops::nvfp4_experts_batch_grouped_opt(d_ptrs_sc6, d_uoff, d_ucnt, 8u, d_ptok, d_pw,
+                                                        d_x, d_out_sc6, 64u, H, I,
+                                                        sc6l.g_data_off, sc6l.g_scale_off, sc6l.u_data_off, sc6l.u_scale_off,
+                                                        sc6l.d_data_off, sc6l.d_scale_off, sc6l.meta_off, stream, err,
+                                                        true, 0.0f, 0.0f, d_xfp4, true, d_ifp4, pairs_n64);
+            if (!check_gpu_diff(64u, "fp4_opt(B=64,U=8)", 1e-4f)) { ops::set_moe_stream8_override(-1); cuda_stream_destroy(stream); return false; }
 
             const uint32_t pairs_n128 = upload_routing(128u, 4u, 128u);
-            (void) ops::nvfp4_experts_batch_grouped(d_ptrs_u8, d_uoff, d_ucnt, 4u, d_ptok, d_pw,
-                                                    d_x, d_inter, d_out_u8, 128u, H, I,
-                                                    u8l.g_data_off, u8l.g_scale_off, u8l.u_data_off, u8l.u_scale_off,
-                                                    u8l.d_data_off, u8l.d_scale_off, u8l.meta_off, stream, err,
-                                                    true, d_xf16, false, nullptr, 0.0f, 0.0f, d_xfp4, false, d_ifp4,
-                                                    pairs_n128, false, true);
-            (void) ops::nvfp4_experts_batch_grouped(d_ptrs_sc6, d_uoff, d_ucnt, 4u, d_ptok, d_pw,
-                                                    d_x, d_inter, d_out_sc6, 128u, H, I,
-                                                    sc6l.g_data_off, sc6l.g_scale_off, sc6l.u_data_off, sc6l.u_scale_off,
-                                                    sc6l.d_data_off, sc6l.d_scale_off, sc6l.meta_off, stream, err,
-                                                    true, d_xf16, true, nullptr, 0.0f, 0.0f, d_xfp4, true, d_ifp4,
-                                                    pairs_n128, false, true);
-            if (!check_gpu_diff(128u, "fp4_tc_n128(B=128,U=4)", 1e-4f)) { ops::set_moe_stream8_override(-1); cuda_stream_destroy(stream); return false; }
+            (void) ops::nvfp4_experts_batch_grouped_opt(d_ptrs_u8, d_uoff, d_ucnt, 4u, d_ptok, d_pw,
+                                                        d_x, d_out_u8, 128u, H, I,
+                                                        u8l.g_data_off, u8l.g_scale_off, u8l.u_data_off, u8l.u_scale_off,
+                                                        u8l.d_data_off, u8l.d_scale_off, u8l.meta_off, stream, err,
+                                                        true, 0.0f, 0.0f, d_xfp4, false, d_ifp4, pairs_n128);
+            (void) ops::nvfp4_experts_batch_grouped_opt(d_ptrs_sc6, d_uoff, d_ucnt, 4u, d_ptok, d_pw,
+                                                        d_x, d_out_sc6, 128u, H, I,
+                                                        sc6l.g_data_off, sc6l.g_scale_off, sc6l.u_data_off, sc6l.u_scale_off,
+                                                        sc6l.d_data_off, sc6l.d_scale_off, sc6l.meta_off, stream, err,
+                                                        true, 0.0f, 0.0f, d_xfp4, true, d_ifp4, pairs_n128);
+            if (!check_gpu_diff(128u, "fp4_opt(B=128,U=4)", 1e-4f)) { ops::set_moe_stream8_override(-1); cuda_stream_destroy(stream); return false; }
         }
         ops::set_moe_stream8_override(-1);
     }
@@ -648,7 +643,7 @@ inline bool test_sc6_gpu_parity_and_bench() {
         for (uint32_t U : {8u, 16u}) {
             const uint32_t B = (U == 8u) ? 1u : 8u;
             const uint32_t cnt_u = (U == 8u) ? 1u : 4u;
-            const uint32_t pairs = upload_routing(B, U, cnt_u);
+            (void) upload_routing(B, U, cnt_u);
             auto bench = [&](const char* label, bool sc6) {
                 const auto& l = sc6 ? sc6l : u8l;
                 const uint8_t* const* dp = sc6 ? d_ptrs_sc6 : d_ptrs_u8;
@@ -657,7 +652,7 @@ inline bool test_sc6_gpu_parity_and_bench() {
                                                             d_x, d_inter, d_out_sc6, B, H, I,
                                                             l.g_data_off, l.g_scale_off, l.u_data_off, l.u_scale_off,
                                                             l.d_data_off, l.d_scale_off, l.meta_off, stream, err,
-                                                            true, d_xf16, true, nullptr, 0.0f, 0.0f, nullptr, false, nullptr, pairs);
+                                                            true, d_xf16, true);
                 }
                 constexpr int kIters = 200;
                 (void) cuda_event_record(ev0, stream, err);
@@ -666,7 +661,7 @@ inline bool test_sc6_gpu_parity_and_bench() {
                                                             d_x, d_inter, d_out_sc6, B, H, I,
                                                             l.g_data_off, l.g_scale_off, l.u_data_off, l.u_scale_off,
                                                             l.d_data_off, l.d_scale_off, l.meta_off, stream, err,
-                                                            true, d_xf16, true, nullptr, 0.0f, 0.0f, nullptr, false, nullptr, pairs);
+                                                            true, d_xf16, true);
                 }
                 (void) cuda_event_record(ev1, stream, err);
                 (void) cuda_event_sync(ev1, err);

@@ -102,7 +102,6 @@ DenseNvfp4Policy resolve_dense_nvfp4_policy(const DeviceInfo& dev, bool dense_bf
     // the v1.0.0 KLD <= 0.025 gate across dense and sparse positions (and INT4 KV passes the
     // 3,321-row full-corpus mean). Opt-in NVFP4 dense packings remain available via env toggles.
     pol.shared_nvfp4 = read_toggle("EXTENSA_SHARED_NVFP4", false);
-    pol.hc_nvfp4 = read_toggle("EXTENSA_HC_NVFP4", false);
     pol.hc_up_nvfp4 = read_toggle("EXTENSA_HC_UP_NVFP4", false);
     return pol;
 }
@@ -148,10 +147,8 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     const uint64_t qsa_mat = qsa_qo_mat + qsa_rest_mat;
     const uint64_t hc_sites = static_cast<uint64_t>(S::kNumLayers * 2 + 1);
     const uint64_t hc_one = static_cast<uint64_t>(S::kHcLowRank) * S::kHcStreamDim;
-    const uint64_t hc_down_mat = nvfp4.hc_nvfp4
-                                     ? ((hc_sites * hc_one * nvfp4_num) / nvfp4_den)
-                                     : ((hc_sites * hc_one * q6_num) / q6_den);
-    const uint64_t hc_up_mat = (nvfp4.hc_nvfp4 || nvfp4.hc_up_nvfp4)
+    const uint64_t hc_down_mat = (hc_sites * hc_one * q6_num) / q6_den;
+    const uint64_t hc_up_mat = nvfp4.hc_up_nvfp4
                                    ? ((hc_sites * hc_one * nvfp4_num) / nvfp4_den)
                                    : (reclaim_weights ? ((hc_sites * hc_one * q6_num) / q6_den)
                                                       : (hc_sites * hc_one * q_mult));
@@ -248,8 +245,7 @@ void print_memory_plan(const MemoryPlan& p, const DeviceInfo& dev) {
                 first = false;
             };
             if (p.nvfp4_policy.shared_nvfp4) append("sh");
-            if (p.nvfp4_policy.hc_nvfp4) append("hc");
-            else if (p.nvfp4_policy.hc_up_nvfp4) append("hcup");
+            if (p.nvfp4_policy.hc_up_nvfp4) append("hcup");
             dense_tag += ")";
         } else {
             dense_tag = "Q6/MXFP8";

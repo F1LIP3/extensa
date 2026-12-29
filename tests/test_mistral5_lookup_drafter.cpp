@@ -842,13 +842,12 @@ std::string tekken_fixture_json(const std::vector<std::string>& extra) {
   std::vector<std::string> vocab;
   for (int i = 0; i < 256; ++i) vocab.emplace_back(1, static_cast<char>(i));
   for (int v = 0; v < 100; ++v) {
-    char buf[3];
-    std::snprintf(buf, sizeof buf, "%02d", v);
+    char buf[3] = {static_cast<char>('0' + (v / 10)), static_cast<char>('0' + (v % 10)), '\0'};
     vocab.emplace_back(buf);
   }
   for (int v = 0; v < 1000; ++v) {
-    char buf[4];
-    std::snprintf(buf, sizeof buf, "%03d", v);
+    char buf[4] = {static_cast<char>('0' + (v / 100)), static_cast<char>('0' + ((v / 10) % 10)),
+                   static_cast<char>('0' + (v % 10)), '\0'};
     vocab.emplace_back(buf);
   }
   for (const auto& p : extra) vocab.push_back(p);

@@ -43,7 +43,7 @@ bool quantize_bf16_to_nvfp4_mse(const void* src_bf16_dev,
 
 // Per-row FP8-E4M3 tensor quantized on load from BF16.
 // Original value ≈ float(data[r, c]) * row_scales[r].
-// When nvfp4_gscales != nullptr (Phase 14A EXTENSA_HC_NVFP4=1), `data` stores packed NVFP4 E2M1 [rows, cols/2],
+// When nvfp4_gscales != nullptr (Phase 14A EXTENSA_HC_UP_NVFP4=1), `data` stores packed NVFP4 E2M1 [rows, cols/2],
 // `nvfp4_gscales` stores [rows, cols/16] UE4M3 group scales, and `row_scales` stores [rows] NVFP4 row scales.
 struct Fp8Matrix {
     uint8_t* data{nullptr};          // [rows, cols] FP8 E4M3 (or NVFP4 [rows, cols/2], or Q6Block256 [rows, (cols/256)*200])

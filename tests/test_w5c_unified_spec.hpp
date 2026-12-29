@@ -27,7 +27,6 @@ UnifiedSpecGraphInputs w5c_base_inputs() {
     in.gpu_accept_ready = true;
     in.stoch_dists_ready = true;
     in.gdn_fp16_state = true;
-    in.greedy_reanchor_conflict = false;
     in.eff_k = 40u;
     in.V = 8u;
     return in;
@@ -79,11 +78,6 @@ inline void test_w5c_unified_spec_cpu() {
     {
         auto in = w5c_base_inputs();
         in.gdn_fp16_state = false;
-        EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
-    }
-    {
-        auto in = w5c_base_inputs();
-        in.greedy_reanchor_conflict = true;
         EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
     }
     {

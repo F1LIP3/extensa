@@ -4,7 +4,7 @@
 //   gemv_q6_gather_batch, hc_read_fused_q6_fp8_batch (B=1 hc.up mix kernel),
 //   hc_read_fused_q6_fp8_batch_with_residual (F1 fused residual+RMSNorm prologue),
 //   gemv_q6_gdn_out_norm_gate_b1 (F3 fused GDN-out norm+gate+Q6 GEMV), gemv_q6_ple_key_val_fused (F6-PLE1),
-//   q6_fuse_inputs_{enabled,set_override}, pdl_v2_{enabled,set_override}, pdl_early_trigger_enabled (P1),
+//   q6_fuse_inputs_{enabled,set_override}, pdl_v2_{enabled,set_override},
 //   q6_dp4a_{enabled,set_override,get_override} (EXTENSA_Q6_DP4A=0|1 q8_1 INT8-activation __dp4a path).
 // Targets: sm_75+ FP16/FP8-TC decode & batch<=8 (PDL v2 on sm_120a; sm_61 falls back to gemv_sm61.cu).
 
@@ -2671,8 +2671,7 @@ hc_up_silu_mix_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
                                  const float* __restrict__ xn,
                                  float* __restrict__ mixed,
                                  uint16_t* __restrict__ mixed_f16,
-                                 uint32_t batch,
-                                 uint32_t early_trigger) {
+                                 uint32_t batch) {
     constexpr uint32_t kLo = 256u;
     constexpr uint32_t kHidden = 2048u;
     constexpr uint32_t kHc = 4u;
@@ -2822,11 +2821,11 @@ hc_up_silu_mix_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
         }
         __syncthreads();
 
-        // P1: early trigger before the final global store epilogue (EXTENSA_PDL_EARLY_TRIGGER,
-        // default on). The dependent grid's pdl_wait() still blocks until this grid fully
-        // completes, so the epilogue stores stay race-free; only launch latency is hidden.
+        // P1: early trigger before the final global store epilogue. The dependent grid's
+        // pdl_wait() still blocks until this grid fully completes, so the epilogue stores
+        // stay race-free; only launch latency is hidden.
         if constexpr (PdlV2) {
-            if (early_trigger != 0u && tile_idx + 1u == t_end) ::extensa::pdl_trigger();
+            if (tile_idx + 1u == t_end) ::extensa::pdl_trigger();
         }
 
         if (warp == 0) {
@@ -2853,9 +2852,6 @@ hc_up_silu_mix_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
         }
         if (tile_idx + 1u < t_end) __syncthreads();
         cur = nxt;
-    }
-    if constexpr (PdlV2) {
-        if (early_trigger == 0u) ::extensa::pdl_trigger();
     }
 }
 
@@ -2966,7 +2962,6 @@ hc_up_mix_fp8_b1_kernel(const uint8_t* __restrict__ up_data,
 
 std::atomic<int> g_q6_fuse_inputs_override{-1};
 std::atomic<int> g_pdl_v2_override{-1};
-std::atomic<int> g_pdl_early_trigger_override{-1};
 std::atomic<int> g_q6_dp4a_override{-1};
 
 // Choose dynamic SMEM tile depth in 1024-col blocks (<= 9 KiB for B=1..3, 1 blk for B=4..8 -> <= 12 KiB).
@@ -3626,26 +3621,6 @@ int pdl_v2_get_override() {
     return g_pdl_v2_override.load(std::memory_order_relaxed);
 }
 
-// P1: early pdl_trigger() in hc_up_silu_mix_fp8_tc_kernel (EXTENSA_PDL_EARLY_TRIGGER,
-// default on). The dependent grid's pdl_wait() still blocks until this grid fully
-// completes, so moving the trigger ahead of the store epilogue only hides launch latency.
-// Wave 5B: this is the ONE shared definition of the EXTENSA_PDL_EARLY_TRIGGER helper
-// (declared in extensa/ops/gemv.hpp); ops_hc_ple.cu, dflash2_ops.cu and
-// gemv_moe_nvfp4_decode.cu call it instead of re-parsing the env locally.
-bool pdl_early_trigger_enabled() {
-    const int ov = g_pdl_early_trigger_override.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        const char* env_v = std::getenv("EXTENSA_PDL_EARLY_TRIGGER");
-        return !(env_v && env_v[0] != '\0' && std::atoi(env_v) == 0);
-    }();
-    return env_on;
-}
-
-void pdl_early_trigger_set_override(int mode) {
-    g_pdl_early_trigger_override.store(mode, std::memory_order_relaxed);
-}
-
 bool q6_dp4a_enabled() {
     const int ov = g_q6_dp4a_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
@@ -3866,8 +3841,6 @@ bool gemv_q6_dp4a_prequant(const Q6Matrix& w,
         }
     }
 }
-
-
 bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                                 const Fp8Matrix& up,
                                 const float* xn_dev,
@@ -3884,13 +3857,13 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
         return false;
     }
     if (down.bf16_ref != nullptr || up.bf16_ref != nullptr ||
-        (!down.is_nvfp4() && (down.blocks == nullptr || down.row_scales == nullptr)) ||
+        down.blocks == nullptr || down.row_scales == nullptr ||
         (!up.is_nvfp4() && !up.is_q6_256() && (up.data == nullptr || up.row_scales == nullptr))) {
         err = "hc_read_fused_q6_fp8_batch requires packed weights (not BF16 reference)";
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
-    if (detail::sm61_device() && !down.is_nvfp4() && !up.is_nvfp4() && !up.is_q6_256()) {
+    if (detail::sm61_device() && !up.is_nvfp4() && !up.is_q6_256()) {
         if (!detail::hc_read_fused_q6_fp8_batch_sm61(
                 down, up, xn_dev, partial_dev, mixed_dev, batch, cs, err, block_inject_bf16, inject_out_dev)) {
             return false;
@@ -3902,13 +3875,8 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     }
     const bool use_pdl_v2 = pdl_v2_enabled();
     const bool large_bw = large_blackwell_decode();
-    const bool split8 = large_bw && !down.is_nvfp4() && !up.is_nvfp4() && !up.is_q6_256();
-    if (down.is_nvfp4()) {
-        if (!detail::launch_hc_down_splitk_nvfp4(
-                down.as_nvfp4(), xn_dev, partial_dev, batch, cs, err, block_inject_bf16, inject_out_dev, use_pdl_v2)) {
-            return false;
-        }
-    } else {
+    const bool split8 = large_bw && !up.is_nvfp4() && !up.is_q6_256();
+    {
         const uint32_t q6_ctas = split8 ? 128u : 64u;
         const uint32_t grid_down = q6_ctas + ((block_inject_bf16 != nullptr && inject_out_dev != nullptr) ? 4u : 0u);
         if (use_pdl_v2) {
@@ -3953,20 +3921,18 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     }
     // Large Blackwell: one full 16-dim tile per CTA (128 CTAs over 170 SMs); otherwise 2 x 16-dim tiles (64 CTAs).
     const uint32_t grid_up = large_bw ? 128u : 64u;
-    const uint32_t early_trig = pdl_early_trigger_enabled() ? 1u : 0u;
     if (use_pdl_v2) {
         const auto kernel = split8 ? hc_up_silu_mix_fp8_tc_kernel<true, true, 8u>
                           : large_bw ? hc_up_silu_mix_fp8_tc_kernel<true, true>
                                      : hc_up_silu_mix_fp8_tc_kernel<true, false>;
         return ::extensa::pdl_launch("hc_up_silu_mix_fp8", err, kernel, dim3(grid_up), dim3(128u), 0, cs,
-                                     up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch,
-                                     early_trig);
+                                     up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch);
     }
     const auto kernel = split8 ? hc_up_silu_mix_fp8_tc_kernel<false, true, 8u>
                       : large_bw ? hc_up_silu_mix_fp8_tc_kernel<false, true>
                                  : hc_up_silu_mix_fp8_tc_kernel<false, false>;
     kernel<<<grid_up, 128u, 0, cs>>>(
-        up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch, early_trig);
+        up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("hc_up_silu_mix_fp8 launch: ") + cudaGetErrorString(e);
@@ -4051,7 +4017,6 @@ bool hc_read_fused_q6_fp8_batch_with_residual(const Q6Matrix& down,
     // top of that (B8 = 16 KB dynamic), handed out by this launcher.
     const size_t dyn_smem = (batch > 1u) ? static_cast<size_t>(batch) * 2048u : 0u;
     const bool use_pdl_v2 = pdl_v2_enabled();
-    const uint32_t early_trig = pdl_early_trigger_enabled() ? 1u : 0u;
 
     // hc.down + fused residual prologue (SplitK=8: 16 row-tiles x 8 K-splits + 4 inject CTAs).
     if (use_pdl_v2) {
@@ -4093,12 +4058,11 @@ bool hc_read_fused_q6_fp8_batch_with_residual(const Q6Matrix& down,
     if (use_pdl_v2) {
         const auto kernel = hc_up_silu_mix_fp8_tc_kernel<true, true, 8u>;
         return ::extensa::pdl_launch("hc_up_silu_mix_fp8", err, kernel, dim3(grid_up), dim3(128u), 0, cs,
-                                     up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch,
-                                     early_trig);
+                                     up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch);
     }
     const auto kernel = hc_up_silu_mix_fp8_tc_kernel<false, true, 8u>;
     kernel<<<grid_up, 128u, 0, cs>>>(
-        up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch, early_trig);
+        up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("hc_up_silu_mix_fp8 launch: ") + cudaGetErrorString(e);

@@ -412,7 +412,7 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
             }
         }
 
-        auto run_case = [&](const std::vector<float>& x_in, const uint32_t cnts[4], bool has_small) -> double {
+        auto run_case = [&](const std::vector<float>& x_in, const uint32_t cnts[4]) -> double {
             std::vector<uint32_t> uoff(n_exps), ucnt(n_exps), ptok;
             std::vector<float> pw;
             for (uint32_t e = 0; e < n_exps; ++e) {
@@ -432,8 +432,8 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
             auto* d_inter = static_cast<float*>(arena.alloc(tot_p * I * 4ull, 256));
             auto* d_out_w4a16 = static_cast<float*>(arena.alloc(B * H * 4ull, 256));
             auto* d_out_w4a4 = static_cast<float*>(arena.alloc(B * H * 4ull, 256));
-            auto* d_x_fp4 = static_cast<uint8_t*>(arena.alloc(ops::nvfp4_act_scratch_bytes(B, H), 256));
-            auto* d_i_fp4 = static_cast<uint8_t*>(arena.alloc(ops::nvfp4_act_scratch_bytes(tot_p, I), 256));
+            auto* d_x_fp4 = static_cast<uint8_t*>(arena.alloc(ops::nvfp4_opt_act_scratch_bytes(B, H), 256));
+            auto* d_i_fp4 = static_cast<uint8_t*>(arena.alloc(ops::nvfp4_opt_inter_scratch_bytes(tot_p, I), 256));
             auto* d_uslots = static_cast<const uint8_t**>(arena.alloc(n_exps * sizeof(uint8_t*), 256));
             auto* d_uoff = static_cast<uint32_t*>(arena.alloc(n_exps * 4ull, 256));
             auto* d_ucnt = static_cast<uint32_t*>(arena.alloc(n_exps * 4ull, 256));
@@ -456,12 +456,12 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
                                    g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
                                    nullptr, err, true, d_xf16, false),
                                err.c_str());
-            EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+            EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped_opt(
                                    d_uslots, d_uoff, d_ucnt, n_exps, d_ptok, d_pw,
-                                   d_x, d_inter, d_out_w4a4, B, H, I,
+                                   d_x, d_out_w4a4, B, H, I,
                                    g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
-                                   nullptr, err, true, d_xf16, false, nullptr, 0.0f, 0.0f,
-                                   d_x_fp4, false, d_i_fp4, tot_p, has_small, /*force_fp4_tc=*/true),
+                                   nullptr, err, true, 0.0f, 0.0f,
+                                   d_x_fp4, false, d_i_fp4, tot_p),
                                err.c_str());
             EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
             std::vector<float> href(B * H), hgot(B * H);
@@ -473,9 +473,9 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
 
         const uint32_t mixed_cnts[4] = {12u, 32u, 48u, 64u};
         const uint32_t pure_cnts[4] = {32u, 40u, 48u, 64u};
-        fp4_mixed_rel = run_case(h_x, mixed_cnts, true);
-        fp4_pure_rel = run_case(h_x, pure_cnts, false);
-        fp4_exactx_rel = run_case(h_x_exact, pure_cnts, false);
+        fp4_mixed_rel = run_case(h_x, mixed_cnts);
+        fp4_pure_rel = run_case(h_x, pure_cnts);
+        fp4_exactx_rel = run_case(h_x_exact, pure_cnts);
         std::printf("  [diag] fp4_tc rel_l2 vs W4A16: mixed=%.4f pure=%.4f exact_x=%.4f\n",
                     fp4_mixed_rel, fp4_pure_rel, fp4_exactx_rel);
         // 3-GEMM random-Gaussian W4A4 SwiGLU compounds x->E2M1 (~10.5% on Gate & Up) + inter->E2M1 (~12%) -> ~0.18-0.21;
@@ -521,8 +521,8 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
                 auto* d_inter = static_cast<float*>(arena.alloc(tot_p * I * 4ull, 256));
                 auto* d_out_ref = static_cast<float*>(arena.alloc(sweep_b * H * 4ull, 256));
                 auto* d_out_got = static_cast<float*>(arena.alloc(sweep_b * H * 4ull, 256));
-                auto* d_x_fp4 = static_cast<uint8_t*>(arena.alloc(ops::nvfp4_act_scratch_bytes(sweep_b, H), 256));
-                auto* d_i_fp4 = static_cast<uint8_t*>(arena.alloc(ops::nvfp4_act_scratch_bytes(tot_p, I), 256));
+                auto* d_x_fp4 = static_cast<uint8_t*>(arena.alloc(ops::nvfp4_opt_act_scratch_bytes(sweep_b, H), 256));
+                auto* d_i_fp4 = static_cast<uint8_t*>(arena.alloc(ops::nvfp4_opt_inter_scratch_bytes(tot_p, I), 256));
                 auto* d_uslots = static_cast<const uint8_t**>(arena.alloc(kSweepExps * sizeof(uint8_t*), 256));
                 auto* d_uoff = static_cast<uint32_t*>(arena.alloc(kSweepExps * 4ull, 256));
                 auto* d_ucnt = static_cast<uint32_t*>(arena.alloc(kSweepExps * 4ull, 256));
@@ -548,12 +548,12 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
                                            g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
                                            nullptr, err, true, d_xf16, false, nullptr, gsc, usc),
                                        err.c_str());
-                    EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+                    EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped_opt(
                                            d_uslots, d_uoff, d_ucnt, kSweepExps, d_ptok, d_pw,
-                                           d_x, d_inter, d_out_got, sweep_b, H, I,
+                                           d_x, d_out_got, sweep_b, H, I,
                                            g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
-                                           nullptr, err, true, d_xf16, false, nullptr, gsc, usc,
-                                           d_x_fp4, false, d_i_fp4, tot_p, /*wave_has_small_cnt=*/true, /*force_fp4_tc=*/true),
+                                           nullptr, err, true, gsc, usc,
+                                           d_x_fp4, false, d_i_fp4, tot_p),
                                        err.c_str());
                     EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
                     std::vector<float> href(sweep_b * H), hgot(sweep_b * H);
@@ -635,11 +635,9 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
             EXTENSA_ASSERT_MSG(arena.init(360ull << 20, err), err.c_str());
             auto* d_cache = static_cast<uint8_t*>(arena.alloc(h_exp_slots.size(), 256));
             auto* d_x = static_cast<float*>(arena.alloc(h_bm_x.size() * 4ull, 256));
-            auto* d_xf16 = static_cast<uint16_t*>(arena.alloc(h_bm_x.size() * 2ull, 256));
-            auto* d_inter = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kBM_Pairs) * kBM_I * 2ull, 256));
             auto* d_out_new = static_cast<float*>(arena.alloc(h_bm_x.size() * 4ull, 256));
-            auto* d_x_fp4 = static_cast<uint8_t*>(arena.alloc(ops::nvfp4_act_scratch_bytes(kBM_B, kBM_H), 256));
-            auto* d_i_fp4 = static_cast<uint8_t*>(arena.alloc(ops::nvfp4_act_scratch_bytes(kBM_Pairs, kBM_I), 256));
+            auto* d_x_fp4 = static_cast<uint8_t*>(arena.alloc(ops::nvfp4_opt_act_scratch_bytes(kBM_B, kBM_H), 256));
+            auto* d_i_fp4 = static_cast<uint8_t*>(arena.alloc(ops::nvfp4_opt_inter_scratch_bytes(kBM_Pairs, kBM_I), 256));
             auto* d_uslots = static_cast<const uint8_t**>(arena.alloc(kBM_E * sizeof(uint8_t*), 256));
             auto* d_uoff = static_cast<uint32_t*>(arena.alloc(kBM_E * 4ull, 256));
             auto* d_ucnt = static_cast<uint32_t*>(arena.alloc(kBM_E * 4ull, 256));
@@ -657,20 +655,17 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
             EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pw, pw.data(), kBM_Pairs * 4ull, err), err.c_str());
 
             auto run_one = [&](float* out_p, bool x_ready) {
-                EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+                EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped_opt(
                                        d_uslots, d_uoff, d_ucnt, kBM_E, d_ptok, d_pw,
-                                       d_x, d_inter, out_p, kBM_B, kBM_H, kBM_I,
+                                       d_x, out_p, kBM_B, kBM_H, kBM_I,
                                        S::kGateDataOff, S::kGateScaleOff, S::kUpDataOff, S::kUpScaleOff,
                                        S::kDownDataOff, S::kDownScaleOff, S::kMetaOff,
-                                       nullptr, err, /*zero_out=*/true, d_xf16, /*x_f16_ready=*/true,
-                                       nullptr, 0.0f, 0.0f,
-                                       d_x_fp4, /*x_fp4_ready=*/x_ready, d_i_fp4, kBM_Pairs,
-                                       /*wave_has_small_cnt=*/false, /*force_fp4_tc=*/true),
+                                       nullptr, err, /*zero_out=*/true, 0.0f, 0.0f,
+                                       d_x_fp4, /*x_opt_ready=*/x_ready, d_i_fp4, kBM_Pairs),
                                    err.c_str());
             };
 
             constexpr int kIters = 10;
-            EXTENSA_ASSERT(ops::prefill_fp4_tc_min_cnt() == 8u);
             run_one(d_out_new, false);  // warmup and quantize activations
             EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
             const auto t_new0 = std::chrono::steady_clock::now();
@@ -2100,8 +2095,8 @@ void test_prefill_phase7c_dense_floor_kernels() {
             auto* d_inter = static_cast<float*>(z_va.alloc(static_cast<size_t>(total_pairs) * I * 4ull, 256));
             auto* d_out_ref = static_cast<float*>(z_va.alloc(h_x.size() * 4ull, 256));
             auto* d_out_zipf = static_cast<float*>(z_va.alloc(h_x.size() * 4ull, 256));
-            auto* d_x_fp4 = static_cast<uint8_t*>(z_va.alloc(ops::nvfp4_act_scratch_bytes(B_z, H), 256));
-            auto* d_i_fp4 = static_cast<uint8_t*>(z_va.alloc(ops::nvfp4_act_scratch_bytes(total_pairs, I), 256));
+            auto* d_x_fp4 = static_cast<uint8_t*>(z_va.alloc(ops::nvfp4_opt_act_scratch_bytes(B_z, H), 256));
+            auto* d_i_fp4 = static_cast<uint8_t*>(z_va.alloc(ops::nvfp4_opt_inter_scratch_bytes(total_pairs, I), 256));
 
             std::vector<const uint8_t*> h_sptr(n_exps);
             for (uint32_t e = 0; e < n_exps; ++e) h_sptr[e] = d_slots_mem + e * slot_bytes;
@@ -2121,17 +2116,23 @@ void test_prefill_phase7c_dense_floor_kernels() {
                                    g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
                                    stream, err, /*zero_out=*/true, d_xf16, /*x_f16_ready=*/false),
                                err.c_str());
-            // Zipf-split path (exercises Z-split on sm_120a FP4 TC when enabled, and f16_tc_n32 Z-split otherwise!)
-            EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
-                                   d_uslots, d_uoff, d_ucnt, n_exps, d_ptok, d_pw,
-                                   d_x, d_inter, d_out_zipf, B_z, H, I,
-                                   g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
-                                   stream, err, /*zero_out=*/true, d_xf16, /*x_f16_ready=*/true,
-                                   nullptr, 0.0f, 0.0f,
-                                   ops::prefill_fp4_tc_enabled() ? d_x_fp4 : nullptr, /*x_fp4_ready=*/false,
-                                   ops::prefill_fp4_tc_enabled() ? d_i_fp4 : nullptr,
-                                   /*wave_total_pairs=*/total_pairs, /*wave_has_small_cnt=*/true),
-                               err.c_str());
+            // Zipf-split path (exercises 1-term Blackwell FP4 TC opt when enabled, and f16_tc_n32 Z-split otherwise!)
+            if (ops::prefill_fp4_tc_enabled()) {
+                EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped_opt(
+                                       d_uslots, d_uoff, d_ucnt, n_exps, d_ptok, d_pw,
+                                       d_x, d_out_zipf, B_z, H, I,
+                                       g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
+                                       stream, err, /*zero_out=*/true, 0.0f, 0.0f,
+                                       d_x_fp4, /*x_opt_ready=*/false, d_i_fp4, total_pairs),
+                                   err.c_str());
+            } else {
+                EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+                                       d_uslots, d_uoff, d_ucnt, n_exps, d_ptok, d_pw,
+                                       d_x, d_inter, d_out_zipf, B_z, H, I,
+                                       g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
+                                       stream, err, /*zero_out=*/true, d_xf16, /*x_f16_ready=*/true),
+                                   err.c_str());
+            }
             EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
             std::vector<float> o_ref(B_z * H), o_zipf(B_z * H);
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(o_ref.data(), d_out_ref, o_ref.size() * 4ull, err), err.c_str());

@@ -530,17 +530,6 @@ void SpecCostModel::observe_round(uint32_t W_verified,
     }
 }
 
-bool ReAnchorState::enabled() {
-    static const bool value = [] {
-        const char* env = std::getenv("EXTENSA_DFLASH_REANCHOR");
-        if (env != nullptr && env[0] != '\0') {
-            return std::atoi(env) != 0;
-        }
-        return false;
-    }();
-    return value;
-}
-
 bool SamSkipController::env_enabled() {
     const char* env = std::getenv("EXTENSA_SAM_SKIP_DRAFT");
     if (env != nullptr && env[0] != '\0') {
@@ -1289,10 +1278,8 @@ bool DFlash2Drafter::reset(void* stream, std::string& err) {
     reset_supplement();
     cost_model_greedy_.reset_acceptance();
     cost_model_stoch_.reset_acceptance();
-    reanchor_state_.clear();
     sam_skip_greedy_.reset();
     sam_skip_stoch_.reset();
-    last_alt_cont_len_ = 0u;
     pending_commit_ = {};
     disarm_unified_reseed();
     shadow_sam_.reset();
@@ -1603,8 +1590,6 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     const void* g_pen_ids = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_ids_dev) : nullptr;
     const void* g_pen_cnt = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_counts_dev) : nullptr;
     const bool pdl_active = pdl_enabled();
-    const bool reanchor_active = (!stochastic && gpu_sel_active && ReAnchorState::enabled());
-    last_alt_cont_len_ = 0u;
     last_stoch_alt_ = {};
 
     void* graph_exec = nullptr;
@@ -1616,7 +1601,6 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             g.gpu_sel == gpu_sel_active &&
             g.stochastic == stochastic &&
             g.pdl_active == pdl_active &&
-            g.reanchor == reanchor_active &&
             g.pen_ids == g_pen_ids &&
             g.pen_counts == g_pen_cnt &&
             g.k_cand == k_cand &&
@@ -1929,7 +1913,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                             selector_succ_cb_dev(),
                             d_anchor_pos_ + 1, D1, cfg_.selector_top_k, cfg_.selector_rank, cfg_.vocab_size,
                             d_out_draft_, d_out_probs_, stream, err,
-                            reanchor_active ? 2u : 0u, d_out_conf_, d_out_conf_exp_)) {
+                            0u, d_out_conf_, d_out_conf_exp_)) {
                         return false;
                     }
                     if (!cuda_copy_d2h_async(h_out_draft_, d_out_draft_, 64u * sizeof(uint32_t), stream, err)) {
@@ -1977,7 +1961,6 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         entry.gpu_sel = gpu_sel_active;
         entry.stochastic = stochastic;
         entry.pdl_active = pdl_active;
-        entry.reanchor = reanchor_active;
         entry.pen_ids = g_pen_ids;
         entry.pen_counts = g_pen_cnt;
         entry.k_cand = k_cand;
@@ -2007,13 +1990,6 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             last_stoch_alt_.b1_prob = h_out_probs_[D1 + 3u];
         }
         if (stochastic && out_tree != nullptr) *out_tree = *h_out_tree_;
-        if (reanchor_active && D1 >= 3u && h_out_draft_[D1] >= 0 && D1 + 3u <= 16u) {
-            last_alt_cont_[0] = h_out_draft_[D1 + 1u];
-            last_alt_cont_[1] = h_out_draft_[D1 + 2u];
-            last_alt_cont_probs_[0] = h_out_probs_[D1 + 1u];
-            last_alt_cont_probs_[1] = h_out_probs_[D1 + 2u];
-            last_alt_cont_len_ = (last_alt_cont_[0] >= 0) ? ((last_alt_cont_[1] >= 0) ? 2u : 1u) : 0u;
-        }
         if (stochastic && out_gpu_stoch_used) *out_gpu_stoch_used = true;
     } else {
         const uint16_t* pred_ptr = h_pred_cb_mapped_
