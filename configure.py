@@ -20,15 +20,31 @@ def git_revision():
         return "unknown"
 
 
+AGENT_SETUP_CXX = [
+    "src/core/setup/config_io.cpp",
+    "src/core/setup/toml_codex.cpp",
+    "src/core/setup/yaml_omp.cpp",
+    "src/core/setup/agent_setup.cpp",
+]
+
+PREFIX_CACHE_CXX = [
+    "src/core/radix_prefix_cache.cpp",
+    "src/core/disk_prefix_format.cpp",
+    "src/core/disk_prefix_cache.cpp",
+    "src/core/disk_prefix_prefetch.cpp",
+    "src/core/os_compat.cpp",
+]
+
 CORE_CXX = [
+    "src/cli_args.cpp",
     "src/core/json.cpp",
     "src/core/image_codec.cpp",
     "src/core/runtime_config.cpp",
-    "src/core/agent_setup.cpp",
+    *AGENT_SETUP_CXX,
     "src/core/safetensors.cpp",
     "src/core/expert_store.cpp",
     "src/core/io_uring_store.cpp",
-    "src/core/radix_prefix_cache.cpp",
+    *PREFIX_CACHE_CXX,
     "src/ops/cpu_nvfp4.cpp",
     "src/ops/cpu_nvfp4_kernels.cpp",
     "src/tokenizer/tiktoken_bpe.cpp",
@@ -127,6 +143,9 @@ MODEL_SOURCES = {
             "src/models/qwen4_moe/dflash2.cpp",
             "src/models/qwen4_moe/decode_graph.cpp",
             "src/models/qwen4_moe/engine_init.cpp",
+            "src/models/qwen4_moe/engine_nvme_spill.cpp",
+            "src/models/qwen4_moe/engine_kv_pager.cpp",
+            "src/models/qwen4_moe/engine_sampler.cpp",
             "src/models/qwen4_moe/engine_cache.cpp",
             "src/models/qwen4_moe/engine_decode.cpp",
             "src/models/qwen4_moe/engine_decode_spec.cpp",
@@ -467,7 +486,9 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, exper
             app_lib_objs.append(obj)
 
     main_obj = "build/obj/src/main.cpp.obj"
+    doctor_obj = "build/obj/src/cli_doctor.cpp.obj"
     lines.append(f"build {main_obj}: cxx src/main.cpp")
+    lines.append(f"build {doctor_obj}: cxx src/cli_doctor.cpp")
     lines.append(f'  cxxflags = $cxxflags /DEXTENSA_REVISION=\\"{git_revision()}\\"')
     test_objs = []
     for src in TEST_CXX + [src for m in models for src in TEST_CXX_BY_MODEL[m]]:
@@ -480,7 +501,7 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, exper
             test_objs.append(obj)
             lines.append(f"build {obj}: cu {src}")
     lines.append("")
-    lines.append(f"build build/extensa.exe: link {main_obj} {' '.join(app_lib_objs)}")
+    lines.append(f"build build/extensa.exe: link {main_obj} {doctor_obj} {' '.join(app_lib_objs)}")
     lines.append(f"build build/extensa-test.exe: link {' '.join(test_objs)} {' '.join(test_lib_objs)}")
     lines.append("")
     lines.append("default build/extensa.exe build/extensa-test.exe")
@@ -605,7 +626,9 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
             app_lib_objs.append(obj)
 
     main_obj = "build/obj/src/main.cpp.o"
+    doctor_obj = "build/obj/src/cli_doctor.cpp.o"
     lines.append(f"build {main_obj}: cxx src/main.cpp")
+    lines.append(f"build {doctor_obj}: cxx src/cli_doctor.cpp")
     lines.append(f'  cxxflags = $cxxflags -DEXTENSA_REVISION=\\"{git_revision()}\\"')
     test_objs = []
     for src in TEST_CXX + [src for m in models for src in TEST_CXX_BY_MODEL[m]]:
@@ -618,7 +641,7 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
             test_objs.append(obj)
             lines.append(f"build {obj}: cu {src}")
     lines.append("")
-    lines.append(f"build build/extensa: link {main_obj} {' '.join(app_lib_objs)}")
+    lines.append(f"build build/extensa: link {main_obj} {doctor_obj} {' '.join(app_lib_objs)}")
     lines.append(f"build build/extensa-test: link {' '.join(test_objs)} {' '.join(test_lib_objs)}")
     lines.append("")
     lines.append("default build/extensa build/extensa-test")
@@ -672,7 +695,8 @@ def generate_vulkan(args, target_os):
             "src/server/mistral_protocol.cpp",
             "src/server/json_grammar.cpp",
             "src/server/tool_calling.cpp",
-            "src/core/radix_prefix_cache.cpp",
+            *PREFIX_CACHE_CXX,
+            *AGENT_SETUP_CXX,
         ] + engine
     binaries = [f"build/{name}{exe}" for name in targets]
     if windows:
@@ -688,7 +712,10 @@ def generate_vulkan(args, target_os):
             "include/extensa/models/qwen4_moe/shape.hpp include/extensa/ops/vk_igpu_nvfp4.hpp "
             "include/extensa/ops/detail/fp16_scalar.hpp include/extensa/ops/philox.hpp "
             "include/extensa/tokenizer/tiktoken_bpe.hpp include/extensa/core/memory.hpp "
-            "include/extensa/core/radix_prefix_cache.hpp include/extensa/server/anthropic_protocol.hpp "
+            "include/extensa/core/radix_prefix_cache.hpp include/extensa/core/disk_prefix_format.hpp "
+            "include/extensa/core/disk_prefix_cache.hpp include/extensa/core/os_compat.hpp "
+            "include/extensa/core/agent_setup.hpp src/core/disk_prefix_prefetch.hpp src/core/setup/setup_internal.hpp "
+            "include/extensa/server/anthropic_protocol.hpp "
             "include/extensa/server/gemini_protocol.hpp include/extensa/server/mistral_protocol.hpp "
             "src/server/protocol_common.hpp include/extensa/server/engine_iface.hpp "
             "include/extensa/server/http_server.hpp include/extensa/server/json_grammar.hpp "

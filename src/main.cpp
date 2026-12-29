@@ -1,3 +1,4 @@
+#include "extensa/cli_args.hpp"
 #include "extensa/core/agent_setup.hpp"
 #include "extensa/core/auto_config.hpp"
 #include "extensa/core/expert_store.hpp"
@@ -49,277 +50,16 @@
 #endif
 #include <vector>
 #ifndef _WIN32
-#include <dlfcn.h>
 #include <fcntl.h>
-#include <sys/utsname.h>
-#ifdef __GLIBC__
-#include <gnu/libc-version.h>
-#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
 
+namespace extensa {
+void print_doctor();
+}
+
 namespace {
-
-enum class ModelArch : uint8_t {
-    Unknown = 0,
-    Qwen4Moe = 1,
-    Mistral5 = 2,
-};
-
-ModelArch detect_model_arch(const std::string& model_dir, std::string& raw_type, std::string& err) {
-    std::error_code ec;
-    const bool params = !std::filesystem::exists(model_dir + "/config.json", ec) && !ec &&
-                        std::filesystem::exists(model_dir + "/params.json", ec);
-    const auto path = model_dir + (params ? "/params.json" : "/config.json");
-    const auto parsed = extensa::json::parse_file(path);
-    if (!parsed.ok || !parsed.value.is_object()) {
-        err = "failed to parse " + path + ": " + parsed.error;
-        return ModelArch::Unknown;
-    }
-    const auto& root = parsed.value;
-    if (params && (root.get("gdp") || root.get("hybrid_layer_pattern") ||
-                   root.get("dsa") || root.get("wide_residual"))) {
-        raw_type = "mistral5";
-        return ModelArch::Mistral5;
-    }
-    if (const auto* mt = root.get("model_type"); mt && mt->is_string()) {
-        raw_type = mt->as_string();
-    } else if (const auto* tc = root.get("text_config"); tc && tc->is_object()) {
-        if (const auto* tmt = tc->get("model_type"); tmt && tmt->is_string()) {
-            raw_type = tmt->as_string();
-        }
-    }
-
-    if (raw_type == "mistral5" || raw_type == "nemochonk") return ModelArch::Mistral5;
-    if (raw_type == "qwen4_moe" || raw_type == "qwen4_moe_text" || raw_type == "qwen3_5_moe") {
-        return ModelArch::Qwen4Moe;
-    }
-
-    if (const auto* archs = root.get("architectures"); archs && archs->is_array()) {
-        for (const auto& a : archs->as_array()) {
-            if (!a.is_string()) continue;
-            const std::string& s = a.as_string();
-            if (s.find("Mistral5") != std::string::npos || s.find("NemoChonk") != std::string::npos)
-                return ModelArch::Mistral5;
-            if (s.find("Qwen4") != std::string::npos) return ModelArch::Qwen4Moe;
-        }
-    }
-
-    err = "unrecognized model_type '" + raw_type + "' in " + path;
-    return ModelArch::Unknown;
-}
-
-std::string compiled_models_list() {
-    std::string s;
-#ifdef EXTENSA_MODEL_QWEN4_MOE
-    if (!s.empty()) s += ",";
-    s += "qwen4_moe";
-#endif
-#ifdef EXTENSA_MODEL_MISTRAL5
-    if (!s.empty()) s += ",";
-    s += "mistral5";
-#endif
-    return s.empty() ? "(none)" : s;
-}
-
-constexpr const char* kExtensaVersion = "0.9.0";
-
-void print_doctor() {
-    std::printf("Extensa %s (git %s)\n", kExtensaVersion, EXTENSA_REVISION);
-    std::string driver = "unknown";
-    std::string cpu = "unknown";
-#ifdef _WIN32
-    std::puts("OS: Windows");
-    if (const char* name = std::getenv("PROCESSOR_IDENTIFIER")) cpu = name;
-    const char* uring = "n/a";
-    const char* pcre = "linked";
-#else
-    struct utsname os{};
-    uname(&os);
-    const char* glibc = "n/a";
-#ifdef __GLIBC__
-    glibc = gnu_get_libc_version();
-#endif
-    std::printf("OS: %s %s %s, glibc %s\n", os.sysname, os.release, os.machine, glibc);
-    std::ifstream("/sys/module/nvidia/version") >> driver;
-    std::ifstream info("/proc/cpuinfo");
-    for (std::string line; std::getline(info, line);) {
-        if (line.starts_with("model name") && line.find(": ") != std::string::npos) {
-            cpu = line.substr(line.find(": ") + 2);
-            break;
-        }
-    }
-    const char* uring = dlsym(RTLD_DEFAULT, "io_uring_queue_init") ? "OK" : "missing";
-    const char* pcre = dlsym(RTLD_DEFAULT, "pcre2_compile_8") ? "OK" : "missing";
-#endif
-    std::printf("CPU: %s (%u threads), %.1f GiB RAM\n", cpu.c_str(), std::thread::hardware_concurrency(),
-                extensa::query_host_mem_info().total_bytes / 1073741824.0);
-    int runtime = 0;
-    std::printf("NVIDIA driver: %s, CUDA runtime ", driver.c_str());
-    if (cudaRuntimeGetVersion(&runtime) == cudaSuccess) {
-        std::printf("%d.%d\n", runtime / 1000, runtime / 10 % 100);
-    } else {
-        std::puts("unavailable");
-    }
-    cudaDeviceProp gpu{};
-    const auto status = cudaGetDeviceProperties(&gpu, 0);
-    if (status == cudaSuccess) {
-        std::printf("GPU 0: %s (sm_%d%d), %zu MiB VRAM\n", gpu.name, gpu.major, gpu.minor,
-                    gpu.totalGlobalMem >> 20);
-    } else {
-        std::printf("GPU 0: %s\n", cudaGetErrorString(status));
-    }
-    std::printf("Libraries: liburing %s, PCRE2 %s\n", uring, pcre);
-}
-
-void print_usage() {
-    const std::string mods = compiled_models_list();
-    std::printf(
-        "Extensa v%s — 8 GB+ Consumer GPU Inference Engine [models=%s]\n"
-        "Usage:\n"
-        "  extensa inspect     <model_dir> [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16]\n"
-        "  extensa tokenize    <model_dir> --prompt TEXT [--prompt-file PATH] [--effort LEVEL]\n"
-        "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16] [--buffered-ple|--direct-ple]\n"
-        "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--image PATH]...\n"
-        "                      [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]] [--max-tokens N]\n"
-        "                      [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N] [--effort LEVEL]\n"
-        "                      [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple|--direct-ple] [--raw] [--profile]\n"
-        "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N] [--json-object | --json-schema PATH]\n"
-        "                      [--expert-profile PATH] [--deterministic-promotions]\n"
-        "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
-        "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16] [--ple-cache-mb N] [--rows-from R] [--prefill-stride N]\n"
-        "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
-        "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
-        "                      [--lazy-start] [--sse-keepalive-ms N]\n"
-        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
-        "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
-        "  extensa doctor      Print system diagnostics for bug reports\n"
-        "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME] [--api-key KEY] [--ctx N] [--config-path PATH])\n"
-        "  extensa --help | --version\n"
-        "\n"
-        "  Mistral 5 supports --dense-mode native|mxfp8|hybrid, --kv-mode fp8|bf16 and --min-p F.\n"
-        "  qwen4_moe defaults: --kv-mode auto picks int4 on <= 10 GiB GPUs at --ctx >= 32768 (else int8); serve enables a\n"
-        "  2,048 MiB lazy NVMe prefix cache when >= 16 GiB disk is free (--prefix-cache-disk-mib 0 disables); pass --expert-store mmap [--expert-store-path PATH] on 16 GB Linux hosts.\n"
-        "  --effort LEVEL: off|none|disabled, minimal, low, medium, high, xhigh|max, or a number in [0, 1]; qwen4_moe folds\n"
-        "  minimal->low and medium->high and maps numbers onto those levels.\n"
-        "  Warm expert profile (generate/serve, override with --expert-profile): $XDG_CACHE_HOME/extensa/warm-cache/<model>-<hash>.bin\n"
-        "  (~/.cache/... without XDG_CACHE_HOME), read fallback <model_dir>/.extensa-warm-cache.bin.\n"
-        "  Mistral 5: --mtp | --no-mtp | --spec-draft-k 0..3 (default auto), --lora-partial skips routed experts.\n"
-        "  --lora-allow-unapplied: skip unsupported routed-expert tensors in --lora (default: strict).\n"
-        "  --dflash: if the optional drafter fails to load, warn and continue without speculation.\n"
-        "  --spec-relaxed (qwen4_moe): bare, 1, on or true = preset 0.5/1.2; 1.0 = tau 1; 0 or off disables.\n"
-        "  dump-logits --rows-from R writes decode rows >= R (default 0).\n"
-        "  --prefill-stride N instead prefills from scratch at lengths R+N, R+2N, ... and writes each last row.\n"
-        "  Prefixes under 96 tokens use chunked decode. Larger ones use GPU prefill when resources permit.\n"
-        "  generate --deterministic-promotions (qwen4_moe): drain async expert-cache promotions at fixed boundaries (removes cache-timing races; not bit-exact text across batched GPU reductions); off by default.\n"
-        "  serve --sse-keepalive-ms N: SSE keepalive comment period during cold load and streaming prefill (default 15000, 0 disables).\n"
-        "  serve --lazy-start: listen (READY) with 0 MiB VRAM and load on the first inference POST; that request pays the\n"
-        "  cold load. Load errors return HTTP 503 or an in-stream error after SSE opens. Combine with --idle-sleep.\n"
-        "  --host takes an IPv4 address or 'localhost'; serve warns when it binds a non-loopback address without --api-key-file.\n",
-        kExtensaVersion, mods.c_str());
-}
-
-bool parse_u32_cli(std::string_view s, uint32_t& out, uint32_t min_v = 0u, uint32_t max_v = UINT32_MAX) {
-    if (s.empty()) return false;
-    uint64_t v = 0;
-    const auto res = std::from_chars(s.data(), s.data() + s.size(), v);
-    if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || v < min_v || v > max_v) return false;
-    out = static_cast<uint32_t>(v);
-    return true;
-}
-
-bool parse_u64_cli(std::string_view s, uint64_t& out) {
-    if (s.empty()) return false;
-    uint64_t v = 0;
-    const auto res = std::from_chars(s.data(), s.data() + s.size(), v);
-    if (res.ec != std::errc{} || res.ptr != s.data() + s.size()) return false;
-    out = v;
-    return true;
-}
-
-bool parse_i32_cli(std::string_view s, int32_t& out, int32_t min_v = INT32_MIN, int32_t max_v = INT32_MAX) {
-    if (s.empty()) return false;
-    int64_t v = 0;
-    const auto res = std::from_chars(s.data(), s.data() + s.size(), v);
-    if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || v < min_v || v > max_v) return false;
-    out = static_cast<int32_t>(v);
-    return true;
-}
-
-// Strict dotted-quad IPv4 parse (the server binds AF_INET only). Sets first_octet on success.
-bool parse_ipv4_cli(std::string_view s, uint32_t& first_octet) {
-    uint32_t octets = 0;
-    size_t pos = 0;
-    while (octets < 4) {
-        size_t end = pos;
-        while (end < s.size() && s[end] >= '0' && s[end] <= '9') ++end;
-        uint32_t v = 0;
-        if (end == pos || end - pos > 3 || (end - pos > 1 && s[pos] == '0') || !parse_u32_cli(s.substr(pos, end - pos), v, 0u, 255u)) return false;
-        if (octets == 0) first_octet = v;
-        ++octets;
-        if (octets == 4) return end == s.size();
-        if (end >= s.size() || s[end] != '.') return false;
-        pos = end + 1;
-    }
-    return false;
-}
-
-// Normalises --host: "localhost" maps to 127.0.0.1 because the IPv4-only bind path does not resolve
-// names. Returns false (with err set) for anything that is not an IPv4 literal.
-bool normalize_bind_host_cli(std::string& host, bool& loopback, std::string& err) {
-    std::string lower = host;
-    for (char& ch : lower) {
-        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    }
-    if (lower == "localhost") host = "127.0.0.1";
-    uint32_t first = 0;
-    if (!parse_ipv4_cli(host, first)) {
-        err = host.find(':') != std::string::npos
-                  ? "invalid --host '" + host + "' (IPv6 is not supported; use 127.0.0.1, 0.0.0.0 or another IPv4 address)"
-                  : "invalid --host '" + host + "' (expected an IPv4 address or 'localhost')";
-        return false;
-    }
-    loopback = (first == 127u);
-    return true;
-}
-
-// Flags that take a value: if one is the last argument, report it as missing instead of unknown.
-bool cli_flag_takes_value(std::string_view a) {
-    static constexpr std::string_view kValueFlags[] = {
-        "--ctx", "--prompt", "--prompt-file", "--prompt-ids-file", "--image", "--out", "--lora", "--lora-scale",
-        "--dflash", "--spec-window", "--spec-draft-k", "--expert-profile", "--effort", "--max-tokens", "--temp", "--top-p", "--top-k",
-        "--rep-penalty", "--seed", "--host", "--port", "--model-name", "--api-key-file", "--cors-origin",
-        "--idle-sleep", "--sse-keepalive-ms", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
-        "--min-p", "--dense-mode", "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from", "--prefill-stride",
-    };
-    for (const auto f : kValueFlags) {
-        if (a == f) return true;
-    }
-    return false;
-}
-
-#ifdef EXTENSA_MODEL_QWEN4_MOE
-// --spec-relaxed takes an optional value: consume the next argument unless it is another flag.
-// A leading '-' followed by a digit or '.' is a (negative) number, not a flag, so it is consumed
-// and rejected by the parser with a clear message instead of surfacing as "unknown flag: -0.3".
-bool spec_relaxed_next_is_value(const char* next) {
-    if (next == nullptr) return false;
-    if (next[0] != '-') return true;  // includes "", which the caller rejects explicitly
-    return (next[1] >= '0' && next[1] <= '9') || next[1] == '.';
-}
-#endif
-
-bool parse_f32_cli(std::string_view s, float& out) {
-    if (s.empty()) return false;
-    std::string tmp(s);
-    char* end = nullptr;
-    errno = 0;
-    const float v = std::strtof(tmp.c_str(), &end);
-    if (errno == ERANGE || end != tmp.c_str() + tmp.size() || !std::isfinite(v)) return false;
-    out = v;
-    return true;
-}
 
 bool load_api_key_file(const std::string& path, std::vector<std::string>& out_keys, std::string& err) {
     out_keys.clear();
@@ -1663,347 +1403,43 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
 }  // namespace
 
 int main(int argc, char** argv) {
-    (void) extensa::compat::disable_windows_power_throttling();
-    if (argc >= 2) {
-        const std::string_view a1(argv[1]);
-        if (a1 == "-h" || a1 == "--help" || a1 == "help") {
-            print_usage();
+    using namespace extensa;
+    (void) compat::disable_windows_power_throttling();
+    auto parsed = parse_cli_args(argc, argv);
+    switch (parsed.action) {
+        case CliAction::Help:
+            std::fputs(cli_usage().c_str(), stdout);
             return 0;
-        }
-        if (a1 == "-v" || a1 == "--version" || a1 == "version") {
-            std::printf("extensa %s [models=%s]\n", kExtensaVersion, compiled_models_list().c_str());
+        case CliAction::Version:
+            std::fputs(cli_version().c_str(), stdout);
             return 0;
-        }
-        if (a1 == "doctor" && argc == 2) {
+        case CliAction::Doctor:
             print_doctor();
             return 0;
-        }
-        if (a1 == "setup") {
-            return extensa::setup::run_setup_cli(argc, argv);
-        }
-        for (int i = 2; i < argc; ++i) {
-            const std::string_view ai(argv[i]);
-            if (ai == "-h" || ai == "--help") {
-                print_usage();
-                return 0;
-            }
-        }
-    }
-    if (argc < 3) {
-        print_usage();
-        return 2;
-    }
-    const std::string cmd = argv[1];
-    const std::string model_dir = argv[2];
-    uint32_t ctx_tokens = 16384;
-    uint32_t max_tokens = 128;
-    float temperature = 0.0f;
-    bool temp_set = false;
-    float top_p = 0.95f;
-    int32_t top_k = 40;
-    float rep_penalty = 1.0f;
-    uint64_t seed = 42ull;
-    std::string prompt;
-    std::string prompt_file;
-    std::string prompt_ids_file;
-    std::vector<std::string> image_paths;
-    std::string out_path;
-    std::string lora_dir;
-    float lora_scale = 1.0f;
-    bool lora_allow_unapplied = false;
-    std::optional<uint32_t> mtp_depth;
-    std::string dflash_dir;
-    uint32_t spec_window = 8;
-    bool spec_relaxed_set = false;
-    float spec_relaxed_tau = 0.0f;
-    float spec_relaxed_entropy = 1.2f;
-    bool deterministic_promotions = false;
-    uint64_t rows_from = 0;
-    uint32_t prefill_stride = 0;
-    std::string expert_profile;
-    std::string effort = "low";
-    std::string host = "127.0.0.1";
-    uint16_t port = 8087;
-    std::string model_name;
-    std::string api_key_file;
-    std::string cors_origin;
-    uint32_t idle_sleep_sec = 0;
-    bool lazy_start = false;
-    uint32_t sse_keepalive_ms = 15000;  // ServerConfig default; 0 disables
-    bool sse_keepalive_set = false;
-    bool direct_ple = true;
-    bool ple_mode_explicit = false;  // --buffered-ple / --direct-ple override the high-RAM auto policy
-    bool q4_kv = false;
-    bool kv_mode_explicit = false;
-    bool fp8_kv = false, bf16_kv = false;
-    float min_p = 0;
-    std::string dense_mode;
-    bool raw_prompt = false;
-    bool profile = false;
-    bool json_object_mode = false;
-    std::string json_schema_file;
-    uint64_t vram_headroom_mib = 64;
-    [[maybe_unused]] bool vram_headroom_explicit = false;
-    uint32_t ple_cache_mb = 0;
-    std::string expert_store_mode;
-    std::string expert_store_path;
-    std::string prefix_cache_dir;
-    std::string prefix_cache_disk_mib;
-
-    for (int i = 3; i < argc; ++i) {
-        const std::string a = argv[i];
-        if (i + 1 >= argc && cli_flag_takes_value(a)) {
-            std::fprintf(stderr, "missing value for %s\n", a.c_str());
+        case CliAction::Setup:
+            return setup::run_setup_cli(argc, argv);
+        case CliAction::Error:
+            if (!parsed.error.empty()) std::fprintf(stderr, "%s\n", parsed.error.c_str());
+            if (parsed.show_usage) std::fputs(cli_usage().c_str(), stdout);
             return 2;
-        }
-        if (a == "--ctx" && i + 1 < argc) {
-            if (!parse_u32_cli(argv[++i], ctx_tokens, 1u, 1048576u)) {
-                std::fprintf(stderr, "invalid --ctx (expected integer in 1..1048576)\n");
-                return 2;
-            }
-        } else if (a == "--prompt" && i + 1 < argc) {
-            prompt = argv[++i];
-        } else if (a == "--prompt-file" && i + 1 < argc) {
-            prompt_file = argv[++i];
-        } else if (a == "--prompt-ids-file" && i + 1 < argc) {
-            prompt_ids_file = argv[++i];
-        } else if (a == "--image" && i + 1 < argc) {
-            image_paths.push_back(argv[++i]);
-        } else if (a == "--out" && i + 1 < argc) {
-            out_path = argv[++i];
-        } else if (a == "--lora" && i + 1 < argc) {
-            lora_dir = argv[++i];
-        } else if (a == "--mtp" || a == "--no-mtp") {
-            mtp_depth = a == "--mtp" ? UINT32_MAX : 0u;
-        } else if (a == "--spec-draft-k" && i + 1 < argc) {
-            uint32_t k;
-            if (!parse_u32_cli(argv[++i], k, 0, 3)) {
-                std::fprintf(stderr, "invalid --spec-draft-k (expected 0..3)\n");
-                return 2;
-            }
-            mtp_depth = k;
-        } else if (a == "--lora-allow-unapplied" || a == "--lora-partial") {
-            lora_allow_unapplied = true;
-        } else if (a == "--lora-scale" && i + 1 < argc) {
-            if (!parse_f32_cli(argv[++i], lora_scale)) {
-                std::fprintf(stderr, "invalid --lora-scale (must be finite)\n");
-                return 2;
-            }
-        } else if (a == "--dflash" && i + 1 < argc) {
-            dflash_dir = argv[++i];
-        } else if (a == "--spec-window" && i + 1 < argc) {
-            if (!parse_u32_cli(argv[++i], spec_window, 1u, 64u)) {
-                std::fprintf(stderr, "invalid --spec-window (expected integer in 1..64)\n");
-                return 2;
-            }
-        } else if (a == "--spec-relaxed") {
-#ifdef EXTENSA_MODEL_QWEN4_MOE
-            // Bare flag, "1", "on" or "true" select the 0.5/1.2 preset; write "1.0" for tau = 1.
-            spec_relaxed_set = true;
-            spec_relaxed_tau = 0.5f;
-            spec_relaxed_entropy = 1.2f;
-            if (i + 1 < argc && spec_relaxed_next_is_value(argv[i + 1])) {
-                const char* raw = argv[++i];
-                extensa::models::qwen4_moe::SpecRelaxedConfig parsed{};
-                if (raw[0] == '\0' || !extensa::models::qwen4_moe::parse_spec_relaxed_spec(raw, parsed)) {
-                    std::fprintf(stderr, "invalid --spec-relaxed '%s' (expected TAU or TAU/H, e.g. 0.5/1.2 or 0)\n", raw);
-                    return 2;
-                }
-                spec_relaxed_tau = parsed.tau;
-                spec_relaxed_entropy = parsed.min_entropy;
-            }
-#else
-            std::fprintf(stderr, "error: --spec-relaxed is only implemented for qwen4_moe (compiled models: %s)\n",
-                         compiled_models_list().c_str());
-            return 2;
-#endif
-        } else if (a == "--deterministic-promotions") {
-            deterministic_promotions = true;
-        } else if (a == "--prefill-stride" && i + 1 < argc) {
-            if (!parse_u32_cli(argv[++i], prefill_stride, 1u)) {
-                std::fprintf(stderr, "invalid --prefill-stride (expected positive integer)\n");
-                return 2;
-            }
-        } else if (a == "--rows-from" && i + 1 < argc) {
-            if (!parse_u64_cli(argv[++i], rows_from)) {
-                std::fprintf(stderr, "invalid --rows-from (expected unsigned integer row index)\n");
-                return 2;
-            }
-        } else if (a == "--expert-profile" && i + 1 < argc) {
-            expert_profile = argv[++i];
-        } else if (a == "--effort" && i + 1 < argc) {
-            const char* raw = argv[++i];
-            effort = extensa::tokenizer::normalize_reasoning_effort(raw);
-            if (effort.empty()) {
-                std::fprintf(stderr,
-                             "invalid --effort '%s' (expected off|none|disabled, minimal, low, medium, high, xhigh|max, "
-                             "or a number in [0, 1])\n",
-                             raw);
-                return 2;
-            }
-        } else if (a == "--max-tokens" && i + 1 < argc) {
-            if (!parse_u32_cli(argv[++i], max_tokens, 1u, UINT32_MAX)) {
-                std::fprintf(stderr, "invalid --max-tokens (expected positive integer)\n");
-                return 2;
-            }
-        } else if (a == "--temp" && i + 1 < argc) {
-            if (!parse_f32_cli(argv[++i], temperature) || temperature < 0.0f) {
-                std::fprintf(stderr, "invalid --temp (expected finite number >= 0)\n");
-                return 2;
-            }
-            temp_set = true;
-        } else if (a == "--top-p" && i + 1 < argc) {
-            if (!parse_f32_cli(argv[++i], top_p) || top_p <= 0.0f || top_p > 1.0f) {
-                std::fprintf(stderr, "invalid --top-p (expected finite number in (0, 1])\n");
-                return 2;
-            }
-        } else if (a == "--top-k" && i + 1 < argc) {
-            if (!parse_i32_cli(argv[++i], top_k, 0, INT32_MAX)) {
-                std::fprintf(stderr, "invalid --top-k (expected non-negative integer)\n");
-                return 2;
-            }
-        } else if (a == "--rep-penalty" && i + 1 < argc) {
-            if (!parse_f32_cli(argv[++i], rep_penalty) || rep_penalty <= 0.0f) {
-                std::fprintf(stderr, "invalid --rep-penalty (expected finite number > 0)\n");
-                return 2;
-            }
-        } else if (a == "--seed" && i + 1 < argc) {
-            if (!parse_u64_cli(argv[++i], seed)) {
-                std::fprintf(stderr, "invalid --seed (expected unsigned integer)\n");
-                return 2;
-            }
-        } else if (a == "--host" && i + 1 < argc) {
-            host = argv[++i];
-        } else if (a == "--port" && i + 1 < argc) {
-            uint32_t p32 = 0;
-            if (!parse_u32_cli(argv[++i], p32, 0u, 65535u)) {
-                std::fprintf(stderr, "invalid --port (expected integer in 0..65535)\n");
-                return 2;
-            }
-            port = static_cast<uint16_t>(p32);
-        } else if (a == "--model-name" && i + 1 < argc) {
-            model_name = argv[++i];
-        } else if (a == "--api-key-file" && i + 1 < argc) {
-            api_key_file = argv[++i];
-        } else if (a == "--cors-origin" && i + 1 < argc) {
-            cors_origin = argv[++i];
-        } else if (a == "--lazy-start") {
-            lazy_start = true;
-        } else if (a == "--idle-sleep" && i + 1 < argc) {
-            if (!parse_u32_cli(argv[++i], idle_sleep_sec, 0u, UINT32_MAX)) {
-                std::fprintf(stderr, "invalid --idle-sleep (expected unsigned integer seconds)\n");
-                return 2;
-            }
-        } else if (a == "--sse-keepalive-ms" && i + 1 < argc) {
-            if (!parse_u32_cli(argv[++i], sse_keepalive_ms, 0u, 3600000u)) {
-                std::fprintf(stderr, "invalid --sse-keepalive-ms (expected unsigned integer milliseconds 0..3600000, 0 disables)\n");
-                return 2;
-            }
-            sse_keepalive_set = true;
-        } else if (a == "--vram-headroom" && i + 1 < argc) {
-            if (!parse_u64_cli(argv[++i], vram_headroom_mib)) {
-                std::fprintf(stderr, "invalid --vram-headroom (expected unsigned integer MiB)\n");
-                return 2;
-            }
-            vram_headroom_explicit = true;
-        } else if (a == "--ple-cache-mb" && i + 1 < argc) {
-            uint32_t v = 0;
-            if (!parse_u32_cli(argv[++i], v, 1u, UINT32_MAX)) {
-                std::fprintf(stderr, "invalid --ple-cache-mb (expected positive integer)\n");
-                return 2;
-            }
-            ple_cache_mb = std::clamp<uint32_t>(v, 1u, 256u);
-        } else if (a == "--expert-store" && i + 1 < argc) {
-            expert_store_mode = argv[++i];
-        } else if (a == "--expert-store-path" && i + 1 < argc) {
-            expert_store_path = argv[++i];
-        } else if (a == "--prefix-cache-dir" && i + 1 < argc) {
-            prefix_cache_dir = argv[++i];
-        } else if (a == "--prefix-cache-disk-mib" && i + 1 < argc) {
-            prefix_cache_disk_mib = argv[++i];
-        } else if (a == "--dense-mode" && i + 1 < argc) {
-            dense_mode = argv[++i];
-        } else if (a == "--min-p" && i + 1 < argc) {
-            if (!parse_f32_cli(argv[++i], min_p) || min_p < 0 || min_p > 1) {
-                std::fprintf(stderr, "invalid --min-p (expected 0..1)\n");
-                return 2;
-            }
-        } else if (a == "--kv-mode" && i + 1 < argc) {
-            const std::string mode = argv[++i];
-            fp8_kv = mode == "fp8";
-            bf16_kv = mode == "bf16";
-            if (mode == "int8" || fp8_kv || bf16_kv) {
-                q4_kv = false;
-                kv_mode_explicit = true;
-            } else if (mode == "int4") {
-                q4_kv = true;
-                kv_mode_explicit = true;
-            } else if (mode == "auto") {
-                q4_kv = false;
-                kv_mode_explicit = false;
-            } else {
-                std::fprintf(stderr, "invalid --kv-mode '%s' (expected 'auto', 'int8', 'int4', 'fp8', or 'bf16')\n", mode.c_str());
-                return 2;
-            }
-        } else if (a == "--buffered-ple") {
-            direct_ple = false;
-            ple_mode_explicit = true;
-        } else if (a == "--direct-ple") {
-            direct_ple = true;
-            ple_mode_explicit = true;
-        } else if (a == "--raw") {
-            raw_prompt = true;
-        } else if (a == "--profile") {
-            profile = true;
-        } else if (a == "--json-object") {
-            json_object_mode = true;
-        } else if (a == "--json-schema" && i + 1 < argc) {
-            json_schema_file = argv[++i];
-        } else {
-            std::fprintf(stderr, "unknown flag: %s\n", a.c_str());
-            return 2;
-        }
+        case CliAction::Dispatch:
+            break;
     }
-
-    if (lora_allow_unapplied && lora_dir.empty()) {
-        std::fprintf(stderr, "error: --lora-allow-unapplied requires --lora <dir>\n");
-        return 2;
-    }
-    if (deterministic_promotions && cmd != "generate") {
-        std::fprintf(stderr, "error: --deterministic-promotions is only valid for generate\n");
-        return 2;
-    }
-    if (lazy_start && cmd != "serve") {
-        std::fprintf(stderr, "error: --lazy-start is only valid for serve\n");
-        return 2;
-    }
-    if (sse_keepalive_set && cmd != "serve") {
-        std::fprintf(stderr, "error: --sse-keepalive-ms is only valid for serve\n");
-        return 2;
-    }
-    if (prefill_stride != 0 && cmd != "dump-logits") {
-        std::fprintf(stderr, "error: --prefill-stride is only valid for dump-logits\n");
-        return 2;
-    }
-    if (rows_from != 0 && cmd != "dump-logits") {
-        std::fprintf(stderr, "error: --rows-from is only valid for dump-logits\n");
-        return 2;
-    }
-
-    if (!prompt_file.empty()) {
-        std::ifstream ifs(prompt_file, std::ios::binary);
+    auto& opts = parsed.options;
+    if (!opts.prompt_file.empty()) {
+        std::ifstream ifs(opts.prompt_file, std::ios::binary);
         if (!ifs) {
-            std::fprintf(stderr, "cannot open --prompt-file: %s\n", prompt_file.c_str());
+            std::fprintf(stderr, "cannot open --prompt-file: %s\n", opts.prompt_file.c_str());
             return 2;
         }
-        prompt.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+        opts.prompt.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
     }
 
     std::vector<int32_t> pretokenized_ids;
-    if (!prompt_ids_file.empty()) {
-        std::ifstream ifs(prompt_ids_file, std::ios::binary);
+    if (!opts.prompt_ids_file.empty()) {
+        std::ifstream ifs(opts.prompt_ids_file, std::ios::binary);
         if (!ifs) {
-            std::fprintf(stderr, "cannot open --prompt-ids-file: %s\n", prompt_ids_file.c_str());
+            std::fprintf(stderr, "cannot open --prompt-ids-file: %s\n", opts.prompt_ids_file.c_str());
             return 2;
         }
         std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
@@ -2020,7 +1456,8 @@ int main(int argc, char** argv) {
                 return 2;
             }
             int32_t tid = -1;
-            if (!parse_i32_cli(std::string_view(txt).substr(pos, end - pos), tid, 0, INT32_MAX)) {
+            const auto token = std::from_chars(txt.data() + pos, txt.data() + end, tid);
+            if (token.ec != std::errc{} || token.ptr != txt.data() + end) {
                 std::fprintf(stderr, "invalid/out-of-range token ID in --prompt-ids-file at byte %zu\n", pos);
                 return 2;
             }
@@ -2029,30 +1466,10 @@ int main(int argc, char** argv) {
         }
     }
 
-#ifndef EXTENSA_MODEL_QWEN4_MOE
-    (void) lora_dir;
-    (void) lora_scale;
-    (void) dflash_dir;
-    (void) spec_window;
-    (void) spec_relaxed_set;
-    (void) spec_relaxed_tau;
-    (void) spec_relaxed_entropy;
-    (void) deterministic_promotions;
-    (void) expert_profile;
-    (void) direct_ple;
-    (void) ple_mode_explicit;
-    (void) q4_kv;
-    (void) temp_set;
-    (void) raw_prompt;
-    (void) json_object_mode;
-    (void) kv_mode_explicit;
-    (void) profile;
-    (void) ple_cache_mb;
-#endif
     extensa::ExpertStoreOptions expert_store;
     {
         std::string serr;
-        if (!extensa::resolve_expert_store_options(expert_store_mode, expert_store_path, expert_store, serr)) {
+        if (!extensa::resolve_expert_store_options(opts.expert_store_mode, opts.expert_store_path, expert_store, serr)) {
             std::fprintf(stderr, "%s\n", serr.c_str());
             return 2;
         }
@@ -2060,116 +1477,89 @@ int main(int argc, char** argv) {
     extensa::DiskPrefixCacheOptions prefix_cache_opts;
     {
         std::string perr;
-        if (!extensa::resolve_prefix_cache_options(prefix_cache_dir, prefix_cache_disk_mib, prefix_cache_opts, perr)) {
+        if (!extensa::resolve_prefix_cache_options(opts.prefix_cache_dir, opts.prefix_cache_disk_mib, prefix_cache_opts, perr)) {
             std::fprintf(stderr, "%s\n", perr.c_str());
             return 2;
         }
     }
     const char* env_prefix_mib = std::getenv("EXTENSA_PREFIX_CACHE_DISK_MIB");
     const bool prefix_cache_explicit =
-        !prefix_cache_disk_mib.empty() || (env_prefix_mib != nullptr && env_prefix_mib[0] != '\0');
+        !opts.prefix_cache_disk_mib.empty() || (env_prefix_mib != nullptr && env_prefix_mib[0] != '\0');
 #ifndef EXTENSA_MODEL_QWEN4_MOE
     (void) prefix_cache_explicit;
 #endif
 
-    if (cmd == "serve") {
-        bool loopback = false;
-        std::string herr;
-        if (!normalize_bind_host_cli(host, loopback, herr)) {
-            std::fprintf(stderr, "%s\n", herr.c_str());
-            return 2;
-        }
-        if (!loopback && api_key_file.empty()) {
-            std::fprintf(stderr,
-                         "[extensa] WARNING: binding %s:%u without authentication; anyone who can reach this address "
-                         "can use the API. Pass --api-key-file PATH or bind 127.0.0.1.\n",
-                         host.c_str(), static_cast<unsigned>(port));
-        }
-    }
+    const auto diagnostic = validate_cli_command(opts);
+    if (!diagnostic.message.empty()) std::fprintf(stderr, "%s\n", diagnostic.message.c_str());
+    if (diagnostic.show_usage) std::fputs(cli_usage().c_str(), stdout);
+    if (diagnostic.exit_code != 0) return diagnostic.exit_code;
 
-    if (cmd == "tokenize") {
-        if (prompt.empty()) {
-            std::fprintf(stderr, "tokenize requires --prompt TEXT or --prompt-file PATH\n");
-            return 2;
-        }
-        return cmd_tokenize(model_dir, prompt, effort);
-    }
-    if (cmd != "inspect" && cmd != "load-test" && cmd != "generate" &&
-        cmd != "dump-logits" && cmd != "serve") {
-        std::fprintf(stderr, "unknown command: %s\n", cmd.c_str());
-        print_usage();
-        return 2;
-    }
+    if (opts.cmd == "tokenize") return cmd_tokenize(opts.model_dir, opts.prompt, opts.effort);
     std::string raw_type, detect_err;
-    const ModelArch arch = detect_model_arch(model_dir, raw_type, detect_err);
+    const ModelArch arch = detect_model_arch(opts.model_dir, raw_type, detect_err);
     if (arch == ModelArch::Unknown) {
         std::fprintf(stderr, "error: %s\n", detect_err.c_str());
         return 1;
     }
 
-    if (mtp_depth && arch != ModelArch::Mistral5) {
-        std::fprintf(stderr, "MTP options require Mistral 5\n");
+    if (const char* error = validate_cli_model_options(opts, arch)) {
+        std::fprintf(stderr, "%s\n", error);
         return 2;
     }
     if (arch == ModelArch::Mistral5) {
 #ifdef EXTENSA_MODEL_MISTRAL5
-        if ((kv_mode_explicit && !fp8_kv && !bf16_kv) || !dflash_dir.empty() ||
-            !image_paths.empty() || json_object_mode || !json_schema_file.empty()) {
-            std::fprintf(stderr, "unsupported Mistral 5 option (text only, fp8 or bf16 KV)\n");
-            return 2;
-        }
-        if ((cmd == "generate" || cmd == "dump-logits") && prompt.empty() && pretokenized_ids.empty()) {
+        if ((opts.cmd == "generate" || opts.cmd == "dump-logits") && opts.prompt.empty() && pretokenized_ids.empty()) {
             std::fprintf(stderr, "Mistral 5 requires a prompt or prompt IDs\n");
             return 2;
         }
         m5::EngineOptions opt;
-        opt.draft_k = mtp_depth;
-        opt.lora_dir = lora_dir;
-        opt.lora_scale = lora_scale;
-        opt.lora_partial = lora_allow_unapplied;
-        opt.ctx_tokens = ctx_tokens;
+        opt.draft_k = opts.mtp_depth;
+        opt.lora_dir = opts.lora_dir;
+        opt.lora_scale = opts.lora_scale;
+        opt.lora_partial = opts.lora_allow_unapplied;
+        opt.ctx_tokens = opts.ctx_tokens;
         opt.expert_store = expert_store;
-        opt.bf16_kv = bf16_kv;
-        opt.min_p = min_p;
-        if (vram_headroom_mib > (UINT64_MAX >> 21)) return 2;
-        opt.headroom_bytes = vram_headroom_mib << 20;
-        if (dense_mode.empty()) {
-            if (auto v = std::getenv("EXTENSA_M5_DENSE_MODE")) dense_mode = v;
+        opt.bf16_kv = opts.bf16_kv;
+        opt.min_p = opts.min_p;
+        if (opts.vram_headroom_mib > (UINT64_MAX >> 21)) return 2;
+        opt.headroom_bytes = opts.vram_headroom_mib << 20;
+        if (opts.dense_mode.empty()) {
+            if (auto v = std::getenv("EXTENSA_M5_DENSE_MODE")) opts.dense_mode = v;
         }
-        if (dense_mode == "native") opt.dense_mode = m5::DenseQuantMode::CheckpointNative;
-        else if (dense_mode == "mxfp8") opt.dense_mode = m5::DenseQuantMode::AllMxFp8;
-        else if (dense_mode == "hybrid") opt.dense_mode = m5::DenseQuantMode::HybridQ6MxFp8;
-        else if (!dense_mode.empty() && dense_mode != "auto") {
+        if (opts.dense_mode == "native") opt.dense_mode = m5::DenseQuantMode::CheckpointNative;
+        else if (opts.dense_mode == "mxfp8") opt.dense_mode = m5::DenseQuantMode::AllMxFp8;
+        else if (opts.dense_mode == "hybrid") opt.dense_mode = m5::DenseQuantMode::HybridQ6MxFp8;
+        else if (!opts.dense_mode.empty() && opts.dense_mode != "auto") {
             std::fprintf(stderr, "invalid Mistral 5 dense mode (expected auto, native, mxfp8 or hybrid)\n");
             return 2;
         }
-        if (cmd == "generate" || cmd == "serve") {
+        if (opts.cmd == "generate" || opts.cmd == "serve") {
             using extensa::WarmAccess;
-            opt.warm_profile_in = extensa::warm_cache_path(model_dir, expert_profile, WarmAccess::Read, {}, lora_dir);
-            opt.warm_profile_out = extensa::warm_cache_path(model_dir, expert_profile, WarmAccess::Write, {}, lora_dir);
+            opt.warm_profile_in = extensa::warm_cache_path(opts.model_dir, opts.expert_profile, WarmAccess::Read, {}, opts.lora_dir);
+            opt.warm_profile_out = extensa::warm_cache_path(opts.model_dir, opts.expert_profile, WarmAccess::Write, {}, opts.lora_dir);
         }
         std::string err;
         int rc;
-        if (cmd == "serve") {
+        if (opts.cmd == "serve") {
             extensa::server::ServerConfig sc;
-            sc.host = host;
-            sc.port = port;
-            sc.model_id = model_name.empty() ? "mistral5" : model_name;
-            sc.max_ctx = ctx_tokens;
-            sc.default_effort = effort;
-            sc.default_temperature = temp_set ? temperature : 0.7f;
-            sc.default_top_p = top_p;
-            sc.default_top_k = top_k;
-            sc.idle_sleep_sec = idle_sleep_sec;
-            sc.sse_keepalive_ms = sse_keepalive_ms;
-            sc.cors_origin = cors_origin;
-            if (!api_key_file.empty() && !load_api_key_file(api_key_file, sc.api_keys, err)) rc = 1;
-            else rc = serve_mistral5(model_dir, opt, sc, lazy_start, err);
+            sc.host = opts.host;
+            sc.port = opts.port;
+            sc.model_id = opts.model_name.empty() ? "mistral5" : opts.model_name;
+            sc.max_ctx = opts.ctx_tokens;
+            sc.default_effort = opts.effort;
+            sc.default_temperature = opts.temp_set ? opts.temperature : 0.7f;
+            sc.default_top_p = opts.top_p;
+            sc.default_top_k = opts.top_k;
+            sc.idle_sleep_sec = opts.idle_sleep_sec;
+            sc.sse_keepalive_ms = opts.sse_keepalive_ms;
+            sc.cors_origin = opts.cors_origin;
+            if (!opts.api_key_file.empty() && !load_api_key_file(opts.api_key_file, sc.api_keys, err)) rc = 1;
+            else rc = serve_mistral5(opts.model_dir, opt, sc, opts.lazy_start, err);
             for (auto& key : sc.api_keys) extensa::server::secure_wipe_string(key);
         } else {
-            rc = run_mistral5(cmd, model_dir, opt, prompt, std::move(pretokenized_ids), raw_prompt, effort,
-                              out_path, rows_from, prefill_stride, max_tokens,
-                              {temperature, top_p, top_k, rep_penalty, seed}, profile, err);
+            rc = run_mistral5(opts.cmd, opts.model_dir, opt, opts.prompt, std::move(pretokenized_ids), opts.raw_prompt, opts.effort,
+                              opts.out_path, opts.rows_from, opts.prefill_stride, opts.max_tokens,
+                              {opts.temperature, opts.top_p, opts.top_k, opts.rep_penalty, opts.seed}, opts.profile, err);
         }
         if (rc) std::fprintf(stderr, "Mistral 5 error: %s\n", err.c_str());
         return rc;
@@ -2180,22 +1570,14 @@ int main(int argc, char** argv) {
     }
 
     if (arch == ModelArch::Qwen4Moe) {
-        if (bf16_kv || min_p != 0 || !dense_mode.empty()) {
-            std::fprintf(stderr, "Mistral 5 option not supported by qwen4_moe\n");
-            return 2;
-        }
-        if (fp8_kv) {
-            std::fprintf(stderr, "error: --kv-mode fp8 is not supported by qwen4_moe\n");
-            return 2;
-        }
 #ifdef EXTENSA_MODEL_QWEN4_MOE
-        const std::string eff_name = model_name.empty() ? "qwen4-35b-a3b" : model_name;
+        const std::string eff_name = opts.model_name.empty() ? "qwen4-35b-a3b" : opts.model_name;
         // High-RAM auto policy: buffered PLE reads. Never for inspect (no PLE I/O) or dump-logits (KLD gold stays on
         // the deterministic O_DIRECT path with the default row cache).
-        if (!ple_mode_explicit && cmd != "inspect" && cmd != "dump-logits" &&
+        if (!opts.ple_mode_explicit && opts.cmd != "inspect" && opts.cmd != "dump-logits" &&
             extensa::models::qwen4_moe::high_ram_ple_host(expert_store.mode == extensa::ExpertStoreMode::Mmap)) {
-            direct_ple = false;
-            const bool auto_cache = (ple_cache_mb == 0u) && (extensa::env::get_nonempty_env("EXTENSA_PLE_CACHE_MB") == nullptr);
+            opts.direct_ple = false;
+            const bool auto_cache = (opts.ple_cache_mb == 0u) && (extensa::env::get_nonempty_env("EXTENSA_PLE_CACHE_MB") == nullptr);
 #ifndef _WIN32
             std::fprintf(stderr, "[extensa] PLE: buffered page-cache reads%s (>= 48 GiB RAM auto policy; "
                                  "--direct-ple forces O_DIRECT)\n", auto_cache ? " + 256 MiB row cache" : "");
@@ -2204,47 +1586,47 @@ int main(int argc, char** argv) {
                                  "--direct-ple forces unbuffered reads)\n", auto_cache ? " + 256 MiB row cache" : "");
 #endif
         }
-        if (cmd == "inspect") return cmd_inspect_qwen4(model_dir, ctx_tokens, q4_kv);
-        if (cmd == "load-test") return cmd_load_test_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, ctx_tokens, q4_kv, direct_ple, expert_store);
-        if (cmd == "generate") {
-            if (prompt.empty() && pretokenized_ids.empty() && image_paths.empty()) {
+        if (opts.cmd == "inspect") return cmd_inspect_qwen4(opts.model_dir, opts.ctx_tokens, opts.q4_kv);
+        if (opts.cmd == "load-test") return cmd_load_test_qwen4(opts.model_dir, opts.lora_dir, opts.lora_scale, opts.lora_allow_unapplied, opts.ctx_tokens, opts.q4_kv, opts.direct_ple, expert_store);
+        if (opts.cmd == "generate") {
+            if (opts.prompt.empty() && pretokenized_ids.empty() && opts.image_paths.empty()) {
                 std::fprintf(stderr, "generate requires --prompt TEXT, --prompt-file PATH, --prompt-ids-file PATH, or --image PATH\n");
                 return 2;
             }
-            return cmd_generate_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, dflash_dir, spec_window,
-                                      spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
-                                      expert_profile, deterministic_promotions, prompt,
-                                      pretokenized_ids, image_paths, effort, ctx_tokens, q4_kv, kv_mode_explicit,
-                                      max_tokens, temperature, top_p, top_k, rep_penalty, seed, direct_ple, raw_prompt,
-                                      profile, vram_headroom_mib, vram_headroom_explicit, ple_cache_mb, json_object_mode, json_schema_file,
+            return cmd_generate_qwen4(opts.model_dir, opts.lora_dir, opts.lora_scale, opts.lora_allow_unapplied, opts.dflash_dir, opts.spec_window,
+                                      opts.spec_relaxed_set, opts.spec_relaxed_tau, opts.spec_relaxed_entropy,
+                                      opts.expert_profile, opts.deterministic_promotions, opts.prompt,
+                                      pretokenized_ids, opts.image_paths, opts.effort, opts.ctx_tokens, opts.q4_kv, opts.kv_mode_explicit,
+                                      opts.max_tokens, opts.temperature, opts.top_p, opts.top_k, opts.rep_penalty, opts.seed, opts.direct_ple, opts.raw_prompt,
+                                      opts.profile, opts.vram_headroom_mib, opts.vram_headroom_explicit, opts.ple_cache_mb, opts.json_object_mode, opts.json_schema_file,
                                       expert_store, prefix_cache_opts);
         }
-        if (cmd == "dump-logits") {
-            if ((prompt.empty() && pretokenized_ids.empty()) || out_path.empty()) {
+        if (opts.cmd == "dump-logits") {
+            if ((opts.prompt.empty() && pretokenized_ids.empty()) || opts.out_path.empty()) {
                 std::fprintf(stderr, "dump-logits requires (--prompt|--prompt-file|--prompt-ids-file) and --out FILE.f32\n");
                 return 2;
             }
-            return cmd_dump_logits_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, prompt, pretokenized_ids, out_path,
-                                         rows_from, prefill_stride, ctx_tokens, q4_kv, direct_ple, ple_cache_mb, expert_store);
+            return cmd_dump_logits_qwen4(opts.model_dir, opts.lora_dir, opts.lora_scale, opts.lora_allow_unapplied, opts.prompt, pretokenized_ids, opts.out_path,
+                                         opts.rows_from, opts.prefill_stride, opts.ctx_tokens, opts.q4_kv, opts.direct_ple, opts.ple_cache_mb, expert_store);
         }
-        if (cmd == "serve") {
-            const float serve_temp = temp_set ? temperature : 0.7f;
-            return cmd_serve_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, dflash_dir, spec_window,
-                                   spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
-                                   expert_profile, host, port,
-                                   eff_name, api_key_file, cors_origin, idle_sleep_sec, lazy_start, sse_keepalive_ms, serve_temp, top_p, top_k, effort,
-                                   ctx_tokens, q4_kv, kv_mode_explicit, direct_ple, vram_headroom_mib, vram_headroom_explicit, ple_cache_mb,
+        if (opts.cmd == "serve") {
+            const float serve_temp = opts.temp_set ? opts.temperature : 0.7f;
+            return cmd_serve_qwen4(opts.model_dir, opts.lora_dir, opts.lora_scale, opts.lora_allow_unapplied, opts.dflash_dir, opts.spec_window,
+                                   opts.spec_relaxed_set, opts.spec_relaxed_tau, opts.spec_relaxed_entropy,
+                                   opts.expert_profile, opts.host, opts.port,
+                                   eff_name, opts.api_key_file, opts.cors_origin, opts.idle_sleep_sec, opts.lazy_start, opts.sse_keepalive_ms, serve_temp, opts.top_p, opts.top_k, opts.effort,
+                                   opts.ctx_tokens, opts.q4_kv, opts.kv_mode_explicit, opts.direct_ple, opts.vram_headroom_mib, opts.vram_headroom_explicit, opts.ple_cache_mb,
                                    expert_store, prefix_cache_opts, prefix_cache_explicit);
         }
 #else
         std::fprintf(stderr,
                      "error: checkpoint '%s' is model_type='%s' (qwen4_moe), which was not compiled into this binary "
                      "(compiled models: %s). Rebuild with: python3 configure.py --models=qwen4_moe && ninja\n",
-                     model_dir.c_str(), raw_type.c_str(), compiled_models_list().c_str());
+                     opts.model_dir.c_str(), raw_type.c_str(), compiled_models_list().c_str());
         return 1;
 #endif
     }
 
-    print_usage();
+    std::fputs(cli_usage().c_str(), stdout);
     return 2;
 }

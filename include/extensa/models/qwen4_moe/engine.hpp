@@ -399,6 +399,22 @@ private:
     bool alloc_nvme_stage_chunk(std::string& err);
     void release_nvme_stage_chunks();
     void trim_host_kv_pool(uint32_t keep_pages = 0u);
+    struct KvGrowth;
+    enum class KvSpillOutcome : uint8_t { None, ReusedHost, DirectVramToNvme, Failed };
+    bool drain_kv_growth_transfers(std::string& err);
+    uint8_t* carve_kv_expert_slots(uint32_t slots);
+    bool grow_kv_index_scores(uint32_t needed_pages, uint32_t expert_floor, std::string& err);
+    uint8_t* alloc_kv_index_page(uint32_t expert_floor);
+    uint32_t adaptive_kv_host_cap(uint32_t needed_tokens);
+    bool prepare_kv_spill(const KvGrowth& growth, std::string& err);
+    bool spill_host_kv_page(int32_t host_victim, KvGrowth& growth, void*& host_p,
+                            uint8_t*& host_dev_p, std::string& err);
+    bool spill_vram_kv_page(uint32_t p, int32_t cold, KvGrowth& growth, std::string& err);
+    KvSpillOutcome spill_kv_page(uint32_t p, int32_t cold, uint32_t start_idx, KvGrowth& growth,
+                                  void*& host_p, uint8_t*& host_dev_p, std::string& err);
+    bool place_kv_page_in_host(uint32_t p, int32_t cold, void* host_p, uint8_t* host_dev_p,
+                               const KvGrowth& growth, std::string& err);
+    bool grow_kv_page(KvGrowth& growth, std::string& err);
 
     // Multi-branch deduplicated Radix Tree prefix cache (shares immutable 1,024-token KV pages across branches!)
     bool save_checkpoint_entry(std::string& err, bool force_streaming_flush = false, bool* out_stream_saved = nullptr,
