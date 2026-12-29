@@ -298,6 +298,46 @@ void test_lora_mapping_merge_and_scales() {
           "mtp_layers.0.attention.wq.weight");
     CHECK(m5::map_mistral5_lora_target("layers.7.mlp.routed_expert.down_proj") ==
           "layers.7.routed_expert_down_proj.weight");
+    CHECK(m5::map_mistral5_lora_target("base_model.model.model.layers.5.mlp.latent_down_proj") ==
+          "layers.5.routed_expert_down_proj.weight");
+    CHECK(m5::map_mistral5_lora_target("base_model.model.model.layers.5.mlp.latent_up_proj") ==
+          "layers.5.routed_expert_up_proj.weight");
+    CHECK(m5::map_mistral5_lora_target("layers.5.latent_down_proj") ==
+          "layers.5.routed_expert_down_proj.weight");
+    CHECK(m5::map_mistral5_lora_target("layers.5.latent_up_proj") ==
+          "layers.5.routed_expert_up_proj.weight");
+    CHECK(m5::map_mistral5_lora_target("mtp_layers.0.mlp.latent_down_proj") ==
+          "mtp_layers.0.routed_expert_down_proj.weight");
+    CHECK(m5::map_mistral5_lora_target("mtp_layers.0.mlp.latent_up_proj") ==
+          "mtp_layers.0.routed_expert_up_proj.weight");
+
+    // Verify Unsloth mlp.latent_{down,up}_proj adapters load and merge cleanly with 0 skipped experts.
+    {
+        TempDir latent_dir;
+        const std::string lcfg = R"({"peft_type":"LORA","r":1,"lora_alpha":2.0})";
+        write_adapter(latent_dir.path, lcfg, {
+            f32_tensor("base_model.model.layers.5.mlp.latent_down_proj.lora_A.weight", {1, 32}, ones32),
+            f32_tensor("base_model.model.layers.5.mlp.latent_down_proj.lora_B.weight", {2, 1}, {1.5f, -0.5f}),
+            f32_tensor("base_model.model.layers.5.mlp.latent_up_proj.lora_A.weight", {1, 32}, ones32),
+            f32_tensor("base_model.model.layers.5.mlp.latent_up_proj.lora_B.weight", {2, 1}, {0.25f, 0.75f}),
+        });
+        m5::Mistral5LoraAdapter ladapter;
+        std::string lerr;
+        CHECK(ladapter.load(latent_dir.path.string(), 1.0f, lerr, false, &model_config));
+        CHECK(ladapter.skipped_tensor_count() == 0);
+        CHECK(ladapter.pair_count() == 2);
+        CHECK(ladapter.find("layers.5.routed_expert_down_proj.weight") != nullptr);
+        CHECK(ladapter.find("layers.5.routed_expert_up_proj.weight") != nullptr);
+        std::array<uint16_t, 64> base_lat{};
+        std::vector<float> merged_lat;
+        CHECK(ladapter.merge_to_fp32("layers.5.routed_expert_down_proj.weight", base_lat, 2, 32, merged_lat, lerr));
+        check_near(merged_lat[0], 3.0, 1e-6, "latent_down_proj alias merge row 0");
+        check_near(merged_lat[32], -1.0, 1e-6, "latent_down_proj alias merge row 1");
+        CHECK(ladapter.merge_to_fp32("layers.5.routed_expert_up_proj.weight", base_lat, 2, 32, merged_lat, lerr));
+        check_near(merged_lat[0], 0.5, 1e-6, "latent_up_proj alias merge row 0");
+        check_near(merged_lat[32], 1.5, 1e-6, "latent_up_proj alias merge row 1");
+        CHECK(ladapter.verify_all_applied(lerr));
+    }
 
     std::array<uint16_t, 64> base_q{};
     std::vector<float> merged_q;

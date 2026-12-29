@@ -38,10 +38,10 @@ def write_safetensors(path: Path, tensors: dict[str, tuple[list[int], bytes]]) -
 def build_zero_lora(out_dir: Path, rank: int = 64, alpha: int = 128) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     # Representative subset covering every non-GDP mergeable format in NemoChonk Nano:
-    #   - DSA Q6 (layer 5 wq/wk/wv/wo)
-    #   - Dense FFN Q6 (layer 1 w1/w2)
-    #   - MoE latent down (Q6) + up (MxFp8 -> exact BF16) (layer 6)
-    #   - MoE shared experts Q6 (layer 6 w1/w2)
+    #   - Dense FFN Q6 (layer 1 w1/w2 — block 0 ffn_checkpoint_index=1)
+    #   - DSA Q6 (layer 5 wq/wk/wv/wo — block 3 mixer_checkpoint_index=5)
+    #   - MoE latent down (Q6) + up (MxFp8 -> exact BF16) (layer 5 — sublayer 6 folded via shortcut_moe_pos1)
+    #   - MoE shared experts Q6 (layer 5 w1/w2 — block 3 ffn_checkpoint_index=5)
     targets = [
         ("layers.1.ffn.ffn.w1", 12288, 3072),
         ("layers.1.ffn.ffn.w2", 3072, 12288),
@@ -49,10 +49,10 @@ def build_zero_lora(out_dir: Path, rank: int = 64, alpha: int = 128) -> int:
         ("layers.5.attention.wk", 256, 3072),
         ("layers.5.attention.wv", 256, 3072),
         ("layers.5.attention.wo", 3072, 4096),
-        ("layers.6.routed_expert_down_proj", 768, 3072),
-        ("layers.6.routed_expert_up_proj", 3072, 768),
-        ("layers.6.shared_experts.w1", 4096, 3072),
-        ("layers.6.shared_experts.w2", 3072, 4096),
+        ("layers.5.routed_expert_down_proj", 768, 3072),
+        ("layers.5.routed_expert_up_proj", 3072, 768),
+        ("layers.5.shared_experts.w1", 4096, 3072),
+        ("layers.5.shared_experts.w2", 3072, 4096),
     ]
     bf16_one = struct.pack("<H", 0x3F80)  # 1.0 in BF16
     bf16_zero = b"\x00\x00"

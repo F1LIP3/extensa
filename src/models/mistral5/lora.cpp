@@ -57,6 +57,10 @@ std::string map_mistral5_lora_target(std::string_view source) {
         {"mlp.routed_experts.up_proj", "routed_expert_up_proj"},
         {"mlp.routed_expert.down_proj", "routed_expert_down_proj"},
         {"mlp.routed_expert.up_proj", "routed_expert_up_proj"},
+        {"mlp.latent_down_proj", "routed_expert_down_proj"},
+        {"mlp.latent_up_proj", "routed_expert_up_proj"},
+        {".latent_down_proj", ".routed_expert_down_proj"},
+        {".latent_up_proj", ".routed_expert_up_proj"},
     };
     for (const auto& [from, to] : mlp_aliases) {
         if (replace_suffix(from, to)) break;
