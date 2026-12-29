@@ -1,5 +1,7 @@
 #include "ops_common.cuh"
 #include "extensa/models/qwen4_moe/dflash2_types.hpp"
+#include "extensa/models/qwen4_moe/ops_hc_ple.hpp"
+#include "extensa/models/qwen4_moe/ops_verify.hpp"
 #include "../../ops/gemv_common.cuh"
 
 #include <cooperative_groups.h>

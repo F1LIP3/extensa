@@ -6,9 +6,11 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
 
 #include "extensa/core/assert.hpp"
-#include "extensa/core/win_compat.hpp"
+#include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
 #include "extensa/models/qwen4_moe/w5_fusions.hpp"
+#include "extensa/models/qwen4_moe/weights.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
 #include "extensa/server/json_grammar.hpp"

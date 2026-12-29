@@ -22,7 +22,7 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | Path | Owns |
 |---|---|
 | `src/main.cpp` | CLI entry: `inspect`, `tokenize`, `load-test`, `generate`, `dump-logits`, `serve`, `setup`, `--help`, `--version` |
-| `src/core/` | Shared runtime: safetensors loader, device memory arenas (`memory.cu`), expert store (RAM/mmap), `io_uring`/IOCP NVMe reads, radix prefix cache, JSON |
+| `src/core/` | Shared runtime: safetensors loader, `RuntimeConfig` & env parsers (`runtime_config.cpp`), generic image codecs (`image_codec.cpp`), device memory arenas (`memory.cu`), expert store (RAM/mmap), `io_uring`/IOCP NVMe reads, radix prefix cache, JSON |
 | `src/core/agent_setup.cpp`, `include/extensa/core/agent_setup.hpp` | Zero-dependency `extensa setup` CLI helper (`pi`, `omp`, `claude-code`, `codex`, `opencode`; dry-run, atomic `0600` apply, conflict guard, check, uninstall) |
 | `src/ops/` | Shared CUDA/CPU compute plus Qwen4-specific kernels, grouped below |
 | `src/ops/gemv_q6.cu`, `gemv_q6_batch32.cu` | Q6 decode/verify GEMV: single/batch-8/batch-32 tensor-core GEMVs, DP4A path, gather, fused GDN/QSA input projections, `hc` down/up Q6 paths |
@@ -33,7 +33,7 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/ops/gemm.cu` | `BlasContext`: cuBLAS/`cublasLt` BF16 and FP8 GEMMs, Q6/FP8/MXFP8 dequant, `sm_61`/`sm_75` workspaces |
 | `src/ops/gemm_blackwell.cu` | Blackwell prefill accelerators: L2 discard, `QMMA.SF` FP8 dense GEMM, grouped NVFP4 prefill |
 | `src/ops/gemv_fp8_bf16.cu`, `gemv_dense_nvfp4.cu` | FP8/BF16 dense GEMVs; fused NVFP4 shared expert |
-| `src/ops/gemv_sm61.cu` | Pascal (`sm_61`) INT8 fallback kernels |
+| `src/ops/gemv_sm61.cu`, `gemv_sm61_stub.cpp` | Pascal (`sm_61`) INT8 fallback kernels (non-`sm_61` `build/extensa` links the stub; `build/extensa-test` links `gemv_sm61.cu`) |
 | `src/ops/cpu_nvfp4.cpp`, `cpu_mxfp4.cpp` | `CpuNvfp4Pool` and Mistral 5 `CpuMxfp4Pool`: hybrid CPU expert worker pools, stage dispatch, decode/prefill miss execution |
 | `src/ops/cpu_nvfp4_kernels.cpp` | CPU topology discovery and pinning, spin/low-power wait knobs, SC6 scale packing and expert scale flags |
 | `src/ops/fp8_pack.cu` | On-load FP8 dense packing |

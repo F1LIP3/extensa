@@ -1,11 +1,9 @@
 #pragma once
 
+#include "extensa/core/image_codec.hpp"
 #include "extensa/core/json.hpp"
 #include "extensa/server/engine_iface.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
-#ifdef EXTENSA_MODEL_QWEN4_MOE
-#include "extensa/models/qwen4_moe/vision.hpp"
-#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -200,13 +198,11 @@ bool parse_openai_content_array_raw(const json::Value& content_arr,
                                     std::vector<RawImagePayload>& out_images,
                                     std::string& err);
 
-#ifdef EXTENSA_MODEL_QWEN4_MOE
 // Parse an OpenAI message `content` array into ordered ChatMessage parts and decoded RGB images.
 bool parse_openai_content_array(const json::Value& content_arr,
                                 tokenizer::ChatMessage& out_msg,
-                                std::vector<models::qwen4_moe::RgbImage>& out_images,
+                                std::vector<RgbImage>& out_images,
                                 std::string& err);
-#endif
 
 // Blocking OpenAI + Anthropic-compatible HTTP/1.1 + SSE server
 // (/health, /metrics, /v1/models, /v1/chat/completions, /v1/messages).

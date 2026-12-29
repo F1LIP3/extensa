@@ -2,7 +2,9 @@
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/win_compat.hpp"
+#include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/weights.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
 #include "extensa/server/engine_iface.hpp"

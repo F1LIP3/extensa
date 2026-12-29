@@ -22,8 +22,10 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/lora.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
 #include "extensa/models/qwen4_moe/vision.hpp"
 #include "extensa/models/qwen4_moe/vision_npu.hpp"
+#include "extensa/models/qwen4_moe/weights.hpp"
 #endif
 #include "extensa/ops/cpu_nvfp4.hpp"
 #include "extensa/ops/vk_igpu_nvfp4.hpp"

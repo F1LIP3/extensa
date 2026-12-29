@@ -3,7 +3,7 @@
 // and embedding 30 unreachable Pascal kernels while build/extensa-test keeps gemv_sm61.cu
 // linked for continuous Pascal DP4A parity coverage.
 
-#include "extensa/ops/gemv.hpp"
+#include "extensa/ops/gemv_sm61.hpp"
 
 #include <cuda_runtime.h>
 #include <string>

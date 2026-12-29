@@ -22,6 +22,7 @@ def git_revision():
 
 CORE_CXX = [
     "src/core/json.cpp",
+    "src/core/image_codec.cpp",
     "src/core/runtime_config.cpp",
     "src/core/agent_setup.cpp",
     "src/core/safetensors.cpp",

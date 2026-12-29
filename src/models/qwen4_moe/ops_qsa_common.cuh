@@ -8,6 +8,7 @@
 
 #include "ops_common.cuh"
 #include "extensa/core/memory.hpp"
+#include "extensa/models/qwen4_moe/ops_qsa.hpp"
 
 #include <atomic>
 #include <cstdlib>

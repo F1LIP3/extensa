@@ -25,7 +25,7 @@
 // stream serialization on CC>=9.
 
 #include "extensa/models/qwen4_moe/dflash2_types.hpp"
-#include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/ops_types.hpp"
 #include "extensa/models/qwen4_moe/spec_tree.hpp"
 
 #include <cuda_runtime.h>

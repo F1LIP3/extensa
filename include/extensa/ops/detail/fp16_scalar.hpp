@@ -1,6 +1,6 @@
 #pragma once
 
-#include "extensa/core/win_compat.hpp"
+#include "extensa/core/compiler.hpp"
 
 #include <algorithm>
 #include <cstdint>

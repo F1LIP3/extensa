@@ -8,7 +8,7 @@
 
 #include "extensa/ops/cpu_nvfp4.hpp"
 #include "extensa/ops/detail/fp16_scalar.hpp"
-#include "extensa/core/win_compat.hpp"
+#include "extensa/core/compiler.hpp"
 
 #include <immintrin.h>
 #if defined(_MSC_VER)

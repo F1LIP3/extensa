@@ -1,5 +1,6 @@
 #pragma once
 
+#include "extensa/core/image_codec.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/ops/gemm.hpp"
 
@@ -56,11 +57,11 @@ struct VisionConfig {
     }
 };
 
-struct RgbImage {
-    uint32_t width{0};
-    uint32_t height{0};
-    std::vector<uint8_t> pixels;  // [height, width, 3] RGB row-major
-};
+using ::extensa::RgbImage;
+using ::extensa::decode_base64;
+using ::extensa::parse_data_uri_base64;
+using ::extensa::decode_image_bytes;
+using ::extensa::decode_image_file;
 
 struct ImageGridTHW {
     uint32_t t{1};
@@ -94,17 +95,6 @@ struct VisionEmbeddingBatch {
 // Load vision_config + preprocessor_config.json from model_dir.
 // Sets out.has_vision = false (still returns true) if checkpoint has no vision_config.
 bool load_vision_config(const std::string& model_dir, VisionConfig& out, std::string& err);
-
-// Base64 & data URI helpers (zero external deps).
-bool decode_base64(std::string_view b64, std::vector<uint8_t>& out, std::string& err);
-bool parse_data_uri_base64(std::string_view uri,
-                           std::string& out_mime,
-                           std::vector<uint8_t>& out_bytes,
-                           std::string& err);
-
-// Self-contained image decoders (PNG, JPEG baseline/progressive, PPM/PGM, BMP -> RGB8).
-bool decode_image_bytes(const uint8_t* data, size_t size, RgbImage& out, std::string& err);
-bool decode_image_file(const std::string& path, RgbImage& out, std::string& err);
 
 // Qwen2VL/Qwen4 smart_resize + bicubic resize + normalization + 2x2 merge-block patchification.
 bool smart_resize(uint32_t height,

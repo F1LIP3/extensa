@@ -2,7 +2,6 @@
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/pdl.cuh"
-#include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/ops/fp_unpack.cuh"
 #include "extensa/ops/philox.hpp"
 

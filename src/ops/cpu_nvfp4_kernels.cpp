@@ -6,6 +6,7 @@
 
 #include "cpu_nvfp4_internal.hpp"
 #include "extensa/core/runtime_config.hpp"
+#include "extensa/core/win_compat.hpp"
 
 namespace extensa::ops {
 namespace cpu_nvfp4_detail {

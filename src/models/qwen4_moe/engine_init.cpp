@@ -4,8 +4,11 @@
 #include "extensa/core/assert.hpp"
 #include "extensa/core/auto_config.hpp"
 #include "extensa/core/win_compat.hpp"
+#include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
 #include "extensa/models/qwen4_moe/w5_fusions.hpp"
+#include "extensa/models/qwen4_moe/weights.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
 #include "extensa/server/json_grammar.hpp"
@@ -595,6 +598,10 @@ uint64_t resolve_vram_headroom_mib(uint64_t cli_headroom_mib,
         }
     }
     return cli_headroom_mib;
+}
+
+bool Qwen4Engine::has_drafter() const {
+    return drafter_ != nullptr && drafter_->is_loaded();
 }
 
 bool Qwen4Engine::init(Qwen4Weights* weights,

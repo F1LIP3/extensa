@@ -3791,10 +3791,9 @@ bool parse_openai_content_array_raw(const json::Value& content_arr,
     return true;
 }
 
-#ifdef EXTENSA_MODEL_QWEN4_MOE
 bool parse_openai_content_array(const json::Value& content_arr,
                                 tokenizer::ChatMessage& out_msg,
-                                std::vector<models::qwen4_moe::RgbImage>& out_images,
+                                std::vector<RgbImage>& out_images,
                                 std::string& err) {
     std::vector<RawImagePayload> raw_images;
     if (!parse_openai_content_array_raw(content_arr, out_msg, raw_images, err)) {
@@ -3802,8 +3801,8 @@ bool parse_openai_content_array(const json::Value& content_arr,
     }
     out_images.reserve(out_images.size() + raw_images.size());
     for (const auto& payload : raw_images) {
-        models::qwen4_moe::RgbImage img;
-        if (!models::qwen4_moe::decode_image_bytes(payload.bytes.data(), payload.bytes.size(), img, err)) {
+        RgbImage img;
+        if (!decode_image_bytes(payload.bytes.data(), payload.bytes.size(), img, err)) {
             err = "failed to decode image_url (" + payload.media_type + "): " + err;
             return false;
         }
@@ -3811,7 +3810,6 @@ bool parse_openai_content_array(const json::Value& content_arr,
     }
     return true;
 }
-#endif
 
 int run_openai_server(const ServerHooks& hooks,
                       const tokenizer::TiktokenTokenizer& tokenizer,
