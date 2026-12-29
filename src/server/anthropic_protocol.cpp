@@ -227,6 +227,8 @@ bool parse_anthropic_messages_request(std::string_view body,
                 if (!bt->is_int() || bt->as_i64() <= 0) {
                     return fail(err_type, err_msg, "thinking.budget_tokens must be a positive integer");
                 }
+                out.max_thinking_tokens = static_cast<uint32_t>(
+                    std::min<int64_t>(bt->as_i64(), static_cast<int64_t>(std::numeric_limits<uint32_t>::max())));
                 // Budget is decode-side metadata. Changing the template effort invalidates the prompt head.
             } else {
                 out.chat_opts.reasoning_effort = "high";
@@ -843,6 +845,7 @@ void handle_anthropic_messages(InferenceSocket fd,
     gen.tool_schemas = std::move(areq.tool_schemas);
     gen.tools_enabled = !gen.chat_opts.tools.empty();
     gen.max_tokens = areq.max_tokens;
+    gen.max_thinking_tokens = areq.max_thinking_tokens;
     gen.sampling.seed = next_random_seed();
     gen.sampling.temperature = areq.temperature;
     gen.sampling.top_p = areq.top_p;

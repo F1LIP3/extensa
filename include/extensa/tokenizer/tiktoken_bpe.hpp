@@ -76,8 +76,9 @@ std::string normalize_reasoning_effort(std::string_view raw);
 // and xhigh. Unknown values render as "high", the ChatOptions default.
 std::string qwen4_template_effort(std::string_view effort);
 
-// Tekken v15 accepts only low, high and max, and cannot turn thinking off: off and minimal render as low,
-// medium as high, xhigh as max; numeric < 0.5 is low, < 0.95 high, else max. Unknown values render as "high".
+// Tekken v15 [MODEL_SETTINGS] accepts only low, high and max: off and minimal render as low
+// (true "off" thinking suppression is enforced at token 0 in generation_runner), medium as high,
+// xhigh as max; numeric < 0.5 is low, < 0.95 high, else max. Unknown values render as "high".
 std::string mistral5_template_effort(std::string_view effort);
 
 // JSON string literal for `s`, escaped as Python's json.dumps(s, ensure_ascii=False) does.

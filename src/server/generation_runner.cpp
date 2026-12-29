@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -189,6 +190,18 @@ bool idle_think_compact_enabled() {
     return extensa::env::parse_env_bool("EXTENSA_IDLE_THINK_COMPACT", true);
 }
 
+uint32_t default_max_thinking_tokens() {
+    return static_cast<uint32_t>(extensa::env::parse_env_u64(
+        "EXTENSA_MAX_THINKING_TOKENS", 0ull, 0ull,
+        static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()), /*clamp=*/true));
+}
+
+constexpr uint32_t kThinkWrapGraceTokens = 64u;
+constexpr uint32_t kThinkOffRetries = 16u;
+constexpr std::string_view kThinkWrapCue =
+    "\nI have enough information; I will now produce the final response or tool call.\n";
+constexpr std::string_view kThinkWrapCueShort = "\nNow answering.\n";
+
 const char* stop_reason_log_label(StopReasonKind k) {
     switch (k) {
         case StopReasonKind::Eos: return "stop";
@@ -204,6 +217,23 @@ const char* stop_reason_log_label(StopReasonKind k) {
 constexpr uint64_t kMaxRequestDecodedImageBytes = 64ull * 1024ull * 1024ull;  // 64 MiB RGB budget per request
 
 }  // namespace
+
+bool is_thinking_wrap_boundary(std::string_view piece) noexcept {
+    if (piece.empty()) return false;
+    if (piece.find('\n') != std::string_view::npos) return true;
+    size_t end = piece.size();
+    while (end > 0u && (piece[end - 1u] == ' ' || piece[end - 1u] == '\t' || piece[end - 1u] == '\r')) {
+        --end;
+    }
+    if (end == 0u) return false;
+    const char last = piece[end - 1u];
+    if (last == '.' || last == '?' || last == '!') return true;
+    if (end >= 3u) {
+        const std::string_view tail = piece.substr(end - 3u, 3u);
+        if (tail == "\xE3\x80\x82" || tail == "\xEF\xBC\x9F" || tail == "\xEF\xBC\x81") return true;
+    }
+    return false;
+}
 
 bool is_tekken(const tokenizer::TiktokenTokenizer& tok) {
     return tok.chat_format().tool_syntax == tokenizer::ToolSyntax::MistralTekken;
@@ -232,7 +262,10 @@ bool apply_tool_choice(const tokenizer::TiktokenTokenizer& tok, ToolChoiceSpec s
         gen.stop_after_first_tool = spec.disable_parallel;
         if (forced) {
             gen.mistral_tool_names = spec.allowed_names;
-            gen.mistral_tool_prefix = std::make_unique<MistralToolChoicePrefix>(std::move(spec), tok);
+            const bool allow_thinking =
+                tokenizer::normalize_reasoning_effort(gen.chat_opts.reasoning_effort) != "off";
+            gen.mistral_tool_prefix =
+                std::make_unique<MistralToolChoicePrefix>(std::move(spec), tok, allow_thinking);
         }
     } else if (forced || spec.disable_parallel) {
         gen.tool_choice_runner =
@@ -427,10 +460,26 @@ void run_generation(socket_t fd,
     const bool tekken = is_tekken(tok);
     const int32_t think_start_id = fmt.think_open_id;
     const int32_t think_end_id = fmt.think_close_id;
+    const bool thinking_off = (tokenizer::normalize_reasoning_effort(params.chat_opts.reasoning_effort) == "off");
     // Qwen4's prompt already opens <think>. A Tekken model opens [THINK] itself, tracked by mistral_parser.
-    bool in_think = (!tekken && params.chat_opts.reasoning_effort != "off" && think_start_id >= 0);
+    bool in_think = (!tekken && !thinking_off && think_start_id >= 0);
     bool saw_think_end = false;
     uint32_t think_span_tokens = 0;
+
+    // Soft-to-hard thinking budget-forcing with an always-on answer reserve.
+    const uint32_t explicit_think_budget =
+        params.max_thinking_tokens.has_value() ? *params.max_thinking_tokens : default_max_thinking_tokens();
+    const uint32_t answer_reserve =
+        thinking_off ? 0u : compute_thinking_answer_reserve(max_tokens, params.thinking_answer_reserve);
+    const bool budget_forcing_active =
+        !thinking_off && think_end_id >= 0 && (explicit_think_budget > 0u || answer_reserve > 0u);
+    const uint32_t hard_close_rem_floor =
+        (answer_reserve > 0u)
+            ? std::max<uint32_t>(2u, answer_reserve - std::min<uint32_t>(kThinkWrapGraceTokens, answer_reserve / 2u))
+            : 2u;
+    bool think_wrap_waiting = false;
+    bool think_budget_enforced = false;
+    uint32_t think_wrap_wait_tokens = 0u;
 
     // Keep <think>...</think> unconstrained; activate grammar / tool_choice on first token after </think>.
     if (params.grammar_runner) {
@@ -649,18 +698,52 @@ void run_generation(socket_t fd,
         return true;
     };
 
+    auto is_currently_thinking = [&]() -> bool {
+        return tekken ? mistral_parser->in_reasoning() : (in_think && !in_tool);
+    };
+
     // First token after prefill.
     auto sample_first_tok = [&](int32_t& out) -> bool {
         if (params.mistral_tool_prefix && params.mistral_tool_prefix->is_constraining()) {
             return forced_decoder.next(-1, generated, out, res.err);
         }
         if (tekken && params.grammar_runner) {
+            if (thinking_off) {
+                params.grammar_runner->set_activate_after(-1);
+                return engine.sample_next(params.sampling, generated, out, res.err,
+                                          params.grammar_runner.get(), params.tool_choice_runner.get());
+            }
             // The model decides whether to reason first. If it does, the grammar starts after [/THINK];
             // otherwise the same logits are sampled again under the grammar.
             if (!engine.sample_next(params.sampling, generated, out, res.err)) return false;
             const bool thinks = out == think_start_id;
             params.grammar_runner->set_activate_after(thinks ? think_end_id : -1);
             if (thinks) return true;
+        }
+        if (tekken && thinking_off && think_start_id >= 0 && !params.grammar_runner) {
+            if (engine.sample_allowed_fn != nullptr) {
+                const int32_t blocked = think_start_id;
+                const TokenAllowFn allow{[](const void* p, int32_t id) {
+                                             return id != *static_cast<const int32_t*>(p);
+                                         },
+                                         &blocked};
+                if (!engine.sample_allowed_fn(engine.ctx, params.sampling, generated, allow, out, res.err)) {
+                    return false;
+                }
+                if (out >= 0) return true;
+            }
+            if (!engine.sample_next(params.sampling, generated, out, res.err)) return false;
+            if (out != think_start_id) return true;
+            SamplingParams retry = params.sampling;
+            retry.temperature = std::max(1.0f, retry.temperature);
+            retry.top_p = 1.0f;
+            retry.top_k = 0;
+            for (uint32_t i = 0; i < kThinkOffRetries; ++i) {
+                retry.seed += 0x9E3779B97F4A7C15ull;
+                if (!engine.sample_next(retry, generated, out, res.err)) return false;
+                if (out != think_start_id) return true;
+            }
+            return true;
         }
         return engine.sample_next(params.sampling, generated, out, res.err, params.grammar_runner.get(),
                                   params.tool_choice_runner.get());
@@ -675,6 +758,49 @@ void run_generation(socket_t fd,
         } else if (emit_generated_tok(cur_tok)) {
             std::vector<int32_t> step_toks;
             bool complete_round = false;
+
+            auto force_close_thinking = [&]() -> bool {
+                const uint32_t rem = max_tokens - static_cast<uint32_t>(generated.size());
+                if (rem < 2u) return true;
+                complete_round = false;
+                if (!engine.forward_token(cur_tok, /*compute_logits=*/false, res.err)) {
+                    res.stop_reason = StopReasonKind::Error;
+                    return false;
+                }
+                const uint32_t min_answer_left =
+                    (answer_reserve > 0u) ? std::max<uint32_t>(1u, answer_reserve / 4u) : 1u;
+                const uint32_t max_cue_tokens =
+                    (rem > min_answer_left + 1u) ? (rem - min_answer_left - 1u) : 0u;
+                std::vector<int32_t> inject_ids;
+                if (max_cue_tokens > 0u) {
+                    auto full_cue = tok.encode(kThinkWrapCue, /*allow_special=*/false);
+                    if (!full_cue.empty() && full_cue.size() <= max_cue_tokens) {
+                        inject_ids = std::move(full_cue);
+                    } else {
+                        auto short_cue = tok.encode(kThinkWrapCueShort, /*allow_special=*/false);
+                        if (!short_cue.empty() && short_cue.size() <= max_cue_tokens) {
+                            inject_ids = std::move(short_cue);
+                        }
+                    }
+                }
+                inject_ids.push_back(think_end_id);
+                for (size_t i = 0; i < inject_ids.size(); ++i) {
+                    const int32_t t = inject_ids[i];
+                    if (!emit_generated_tok(t)) return false;
+                    cur_tok = t;
+                    if (i + 1u < inject_ids.size()) {
+                        if (!engine.forward_token(t, /*compute_logits=*/false, res.err)) {
+                            res.stop_reason = StopReasonKind::Error;
+                            return false;
+                        }
+                    }
+                }
+                think_wrap_waiting = false;
+                think_budget_enforced = true;
+                complete_round = true;
+                return true;
+            };
+
             while (generated.size() < max_tokens && res.client_alive) {
                 if (std::chrono::steady_clock::now() >= metrics.next_update) metrics.publish();
                 if (cancel_check.is_cancelled()) {
@@ -685,6 +811,35 @@ void run_generation(socket_t fd,
                                       prompt_ids, generated, res.err);
                     break;
                 }
+                if (!is_currently_thinking()) {
+                    think_wrap_waiting = false;
+                } else if (budget_forcing_active && !think_budget_enforced) {
+                    const uint32_t rem = max_tokens - static_cast<uint32_t>(generated.size());
+                    const bool hit_explicit =
+                        (explicit_think_budget > 0u && res.reasoning_tokens >= explicit_think_budget);
+                    const bool hit_reserve = (answer_reserve > 0u && rem <= answer_reserve);
+                    if (!think_wrap_waiting && (hit_explicit || hit_reserve)) {
+                        think_wrap_waiting = true;
+                        think_wrap_wait_tokens =
+                            (hit_explicit && res.reasoning_tokens > explicit_think_budget)
+                                ? (res.reasoning_tokens - explicit_think_budget)
+                                : 0u;
+                    }
+                    if (think_wrap_waiting) {
+                        const bool is_special_tok =
+                            tekken ? (cur_tok < fmt.num_leading_specials)
+                                   : (cur_tok == think_start_id || cur_tok == think_end_id ||
+                                      cur_tok == tool_call_open_id || cur_tok == tool_call_close_id);
+                        const bool at_boundary =
+                            !is_special_tok && is_thinking_wrap_boundary(tok.decode_token(cur_tok));
+                        if (rem >= 2u &&
+                            (at_boundary || think_wrap_wait_tokens >= kThinkWrapGraceTokens ||
+                             rem <= hard_close_rem_floor)) {
+                            if (!force_close_thinking()) break;
+                            if (generated.size() >= max_tokens) break;
+                        }
+                    }
+                }
                 complete_round = false;
                 if (params.mistral_tool_prefix && params.mistral_tool_prefix->is_constraining()) {
                     if (!forced_decoder.next(cur_tok, generated, cur_tok, res.err)) {
@@ -692,9 +847,23 @@ void run_generation(socket_t fd,
                         break;
                     }
                     if (!emit_generated_tok(cur_tok)) break;
-                } else if (engine.has_drafter()) {
-                    const uint32_t rem = max_tokens - static_cast<uint32_t>(generated.size());
-                    if (!engine.speculative_step(cur_tok, rem, params.sampling, generated, step_toks, res.err,
+                    if (think_wrap_waiting && is_currently_thinking()) ++think_wrap_wait_tokens;
+                    complete_round = true;
+                } else if (engine.has_drafter() && !think_wrap_waiting) {
+                    uint32_t spec_rem = max_tokens - static_cast<uint32_t>(generated.size());
+                    if (budget_forcing_active && !think_budget_enforced && is_currently_thinking()) {
+                        uint32_t dist = spec_rem;
+                        if (explicit_think_budget > 0u) {
+                            dist = std::min(dist, (res.reasoning_tokens < explicit_think_budget)
+                                                      ? (explicit_think_budget - res.reasoning_tokens)
+                                                      : 1u);
+                        }
+                        if (answer_reserve > 0u) {
+                            dist = std::min(dist, (spec_rem > answer_reserve) ? (spec_rem - answer_reserve) : 1u);
+                        }
+                        spec_rem = std::min(spec_rem, std::max<uint32_t>(1u, dist));
+                    }
+                    if (!engine.speculative_step(cur_tok, spec_rem, params.sampling, generated, step_toks, res.err,
                                                  params.grammar_runner.get(), params.tool_choice_runner.get())) {
                         res.stop_reason = StopReasonKind::Error;
                         break;
@@ -727,6 +896,7 @@ void run_generation(socket_t fd,
                         break;
                     }
                     if (!emit_generated_tok(cur_tok)) break;
+                    if (think_wrap_waiting && is_currently_thinking()) ++think_wrap_wait_tokens;
                     complete_round = true;
                 }
             }

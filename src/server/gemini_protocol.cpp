@@ -243,13 +243,17 @@ bool parse_config(const Value& cfg, GeminiRequest& out, std::string& err) {
             if (!show->is_bool()) return fail(err, "Expected boolean includeThoughts");
             out.include_thoughts = show->as_bool();
         }
-        // Qwen controls effort through its chat template, without a separate hard token limit.
         if (const auto* budget = field(*thinking, "thinkingBudget", "thinking_budget")) {
             if (!budget->is_int() || budget->as_i64() < -1) return fail(err, "Invalid thinkingBudget");
             const auto tokens = budget->as_i64();
-            // -1 keeps the server default. An explicit thinkingLevel below takes precedence.
-            if (tokens == 0) out.chat_opts.reasoning_effort = "off";
-            else if (tokens > 0) out.chat_opts.reasoning_effort = tokens <= 1024 ? "low" : tokens <= 4096 ? "medium" : "high";
+            // -1 keeps the server default. An explicit thinkingLevel below takes precedence for effort.
+            if (tokens == 0) {
+                out.chat_opts.reasoning_effort = "off";
+            } else if (tokens > 0) {
+                out.chat_opts.reasoning_effort = tokens <= 1024 ? "low" : tokens <= 4096 ? "medium" : "high";
+                out.max_thinking_tokens = static_cast<uint32_t>(
+                    std::min<int64_t>(tokens, static_cast<int64_t>(UINT32_MAX)));
+            }
         }
         if (const auto* level = field(*thinking, "thinkingLevel", "thinking_level")) {
             auto effort = tokenizer::normalize_reasoning_effort(level->as_string_or(""));
@@ -432,6 +436,7 @@ void handle_gemini(InferenceSocket fd, const HttpRequest& req, bool stream, Serv
     gen.tools_enabled = !gen.chat_opts.tools.empty();
     if (!render_tools_for_format(tok, gen.chat_opts.tools, err)) return bad_request();
     gen.max_tokens = request.generation.max_tokens;
+    gen.max_thinking_tokens = request.max_thinking_tokens;
     gen.sampling.seed = next_random_seed();
     gen.sampling.temperature = request.generation.temperature;
     gen.sampling.top_p = request.generation.top_p;

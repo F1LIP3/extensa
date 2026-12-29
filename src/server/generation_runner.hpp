@@ -131,6 +131,10 @@ struct GenerationParams {
     bool tools_enabled{false};
     bool preserve_tool_thinking{false};
     uint32_t max_tokens{4096};
+    // Optional thinking budget override: nullopt = inherit EXTENSA_MAX_THINKING_TOKENS (0 = unlimited explicit cap).
+    std::optional<uint32_t> max_thinking_tokens;
+    // Optional answer reserve override: nullopt = min(2048, max_tokens / 4); 0 = disable reserve.
+    std::optional<uint32_t> thinking_answer_reserve;
     SamplingParams sampling;
     std::vector<std::string> stop_sequences;
     std::unique_ptr<JsonGrammarRunner> grammar_runner;

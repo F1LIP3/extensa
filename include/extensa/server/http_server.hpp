@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -263,6 +264,20 @@ bool parse_openai_content_array(const json::Value& content_arr,
                                 tokenizer::ChatMessage& out_msg,
                                 std::vector<RgbImage>& out_images,
                                 std::string& err);
+
+// Default answer reserve when thinking is active: min(2048, max_tokens / 4),
+// or clamped `override_reserve` (0 disables the reserve).
+constexpr uint32_t compute_thinking_answer_reserve(uint32_t max_tokens,
+                                                   std::optional<uint32_t> override_reserve = std::nullopt) noexcept {
+    if (override_reserve.has_value()) {
+        return *override_reserve < max_tokens ? *override_reserve : max_tokens;
+    }
+    const uint32_t quarter = max_tokens / 4u;
+    return quarter < 2048u ? quarter : 2048u;
+}
+
+// Returns true when a decoded thinking token ends cleanly on a paragraph/newline or sentence boundary.
+bool is_thinking_wrap_boundary(std::string_view piece) noexcept;
 
 // Blocking OpenAI + Anthropic-compatible HTTP/1.1 + SSE server
 // (/health, /metrics, /v1/models, /v1/chat/completions, /v1/messages).

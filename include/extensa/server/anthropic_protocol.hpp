@@ -6,6 +6,7 @@
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,6 +48,7 @@ struct AnthropicRequest {
     std::vector<std::string> tool_names;  // declared tool names (empty if tool_choice == None)
     AnthropicToolChoice tool_choice;
     uint32_t max_tokens{4096};
+    std::optional<uint32_t> max_thinking_tokens;
     float temperature{0.7f};
     float top_p{0.95f};
     int32_t top_k{40};

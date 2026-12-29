@@ -29,6 +29,7 @@ struct GeminiRequest {
     ToolParamSchemas tool_schemas;
     std::vector<std::string> required_names; // nonempty only for ANY
     std::vector<std::string> stop_sequences;
+    std::optional<uint32_t> max_thinking_tokens;
     bool include_thoughts{false};
     bool json_output{false};
     std::optional<json::Value> schema;

@@ -40,6 +40,7 @@ void test_radix_prefix_cache();
 void test_disk_prefix_cache();
 void test_json_schema_grammar();
 void test_server_security_and_protocols();
+void test_thinking_controls();
 namespace extensa::tests { bool test_fp16_scalar_rounding(); }
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_npu_probe_cpu();
@@ -179,6 +180,7 @@ constexpr TestCase cases[] = {
     test_case<test_disk_prefix_cache>("disk_prefix_cache", TestDomain::Cpu),
     test_case<test_json_schema_grammar>("json_schema_grammar", TestDomain::Cpu),
     test_case<test_server_security_and_protocols>("server_security_and_protocols", TestDomain::Cpu),
+    test_case<test_thinking_controls>("thinking_controls", TestDomain::Cpu),
     test_case<extensa::tests::test_fp16_scalar_rounding>("fp16_scalar_rounding", TestDomain::Cpu),
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_case<test_npu_probe_cpu>("npu_probe_cpu", TestDomain::Cpu),

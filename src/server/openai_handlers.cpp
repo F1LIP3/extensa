@@ -166,6 +166,41 @@ bool parse_and_validate_openai_sampling(const json::Value& root,
     return true;
 }
 
+bool parse_optional_thinking_budget(const json::Value& root,
+                                    bool check_reasoning_obj,
+                                    std::optional<uint32_t>& out_budget,
+                                    std::string& err) {
+    auto parse_field = [&](const json::Value* v, const char* name) -> bool {
+        if (!v || v->is_null()) return true;
+        if (!v->is_int() || v->as_i64(-1) < 0) {
+            err = std::string(name) + " must be a non-negative integer";
+            return false;
+        }
+        out_budget = static_cast<uint32_t>(
+            std::min<int64_t>(v->as_i64(), static_cast<int64_t>(std::numeric_limits<uint32_t>::max())));
+        return true;
+    };
+    const auto* primary = root.get("max_thinking_tokens");
+    const auto* alias = root.get("thinking_token_budget");
+    if (primary && !primary->is_null()) {
+        return parse_field(primary, "max_thinking_tokens");
+    }
+    if (alias && !alias->is_null()) {
+        return parse_field(alias, "thinking_token_budget");
+    }
+    if (check_reasoning_obj) {
+        if (const auto* rs = root.get("reasoning"); rs && rs->is_object()) {
+            if (const auto* rm = rs->get("max_thinking_tokens"); rm && !rm->is_null()) {
+                return parse_field(rm, "reasoning.max_thinking_tokens");
+            }
+            if (const auto* rb = rs->get("budget_tokens"); rb && !rb->is_null()) {
+                return parse_field(rb, "reasoning.budget_tokens");
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 bool parse_openai_content_array_raw(const json::Value& content_arr,
@@ -388,6 +423,14 @@ void handle_chat_completions(InferenceSocket fd,
     if (const auto* ctk = root.get("chat_template_kwargs"); ctk && ctk->is_object()) {
         if (const auto* et = ctk->get("enable_thinking"); et && !et->as_bool(true)) {
             gen.chat_opts.reasoning_effort = "off";
+        }
+    }
+    {
+        std::string budget_err;
+        if (!parse_optional_thinking_budget(root, /*check_reasoning_obj=*/false, gen.max_thinking_tokens, budget_err)) {
+            send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
+                                "invalid_request_error", budget_err, cfg.cors_origin);
+            return;
         }
     }
 
@@ -913,6 +956,13 @@ void handle_openai_responses(InferenceSocket fd,
     } else if (const auto* re = root.get("reasoning_effort"); re && re->is_string()) {
         if (auto e = tokenizer::normalize_reasoning_effort(re->as_string()); !e.empty()) {
             gen.chat_opts.reasoning_effort = std::move(e);
+        }
+    }
+    {
+        std::string budget_err;
+        if (!parse_optional_thinking_budget(root, /*check_reasoning_obj=*/true, gen.max_thinking_tokens, budget_err)) {
+            send_error_response(fd, false, 400, "Bad Request", "invalid_request_error", budget_err, cfg.cors_origin);
+            return;
         }
     }
 

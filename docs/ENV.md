@@ -55,6 +55,7 @@ Conventions:
 | `EXTENSA_CPU_SPIN_MODE` | `auto` | How CPU workers wait: `auto`, `hybrid`, `short`, `tpause` (also `umwait`, `waitpkg`) or `legacy`. Unknown values mean `auto`. | `src/ops/cpu_nvfp4.cpp`, `src/ops/cpu_nvfp4_kernels.cpp` |
 | `EXTENSA_PCORE_SPIN_US` | 35 | Microseconds a P-core busy-spins before a low-power wait. CPU pool: 0–20000; decode device join: clamped to 0–500. | `src/models/qwen4_moe/engine_internal.hpp`, `src/ops/cpu_nvfp4_kernels.cpp` |
 | `EXTENSA_CPU_HYBRID_AUTO` | on | Boolean. Lets the CPU pool probe P-core/E-core thread counts on hybrid CPUs. | `src/ops/cpu_nvfp4.cpp` |
+| `EXTENSA_MAX_THINKING_TOKENS` | `0` (unlimited explicit cap) | Non-negative integer (applies to `qwen4_moe` and `mistral5` in `serve`). Default per-turn reasoning-token cap before soft-to-hard thinking wrap-up (up to 64-token boundary wait, wrap-up cue, and closing thinking token); overridden by request `max_thinking_tokens` / `thinking_token_budget` / Anthropic `thinking.budget_tokens` / Gemini `thinkingBudget`. Always-on answer reserve `min(2048, max_tokens / 4)` still protects final answers even when `0`. | `src/server/generation_runner.cpp` |
 
 Eligible single-token (B=1) decode steps use the all-VRAM graph path. Branching verification can replay only dense attention rounds that end within the indexer budget (2,048 tokens by default). Sparse branching rounds run eagerly.
 
