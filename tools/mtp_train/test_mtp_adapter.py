@@ -363,6 +363,13 @@ class TestMistral5MtpAdapter(unittest.TestCase):
             docs = [torch.randint(0, cfg.vocab_size, (24,), dtype=torch.int32) for _ in range(6)]
             write_synthetic_extmtp(data_dir / "shard0.extmtp", docs, dim=cfg.hidden_size, top_k=8, vocab=cfg.vocab_size)
 
+            # Verify meta-init loader drops unused verifier_lm_head and keeps vocab tables in BF16
+            loaded = Mistral5MTPDraftModel.from_mistral5_checkpoint(cfg, model_dir, dtype=torch.bfloat16)
+            if loaded.speculators_model is not None:
+                self.assertFalse(hasattr(loaded.speculators_model, "verifier_lm_head"))
+            self.assertEqual(loaded.embed_tokens.weight.dtype, torch.bfloat16)
+            self.assertEqual(loaded.lm_head.weight.dtype, torch.bfloat16)
+
             # Test both pure speculators MTPDraftModel CE (kl_weight=0) and dual-temp KL (kl_weight=0.5)
             for idx, kl_w in enumerate(("0.0", "0.5")):
                 out_dir = save_dir / f"run_{idx}"

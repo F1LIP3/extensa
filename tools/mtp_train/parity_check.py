@@ -240,6 +240,9 @@ def run_parity_gate(
 
     ref = ExplicitFp32MtpReference(layer)
     cache = _StepCache()
+    # Hoist lm_head_weight once onto device (avoids re-casting 3 GiB per step in the 256x3 loop).
+    lm_dtype = torch.bfloat16 if lm_head_weight.dtype == torch.bfloat16 else torch.float32
+    lm_head_dev = lm_head_weight.to(device=device, dtype=lm_dtype)
 
     cos_vals: list[float] = []
     logit_diffs: list[float] = []
@@ -274,8 +277,8 @@ def run_parity_gate(
             cos = float(F.cosine_similarity(out_vec.unsqueeze(0), ref_h.unsqueeze(0), dim=-1).item())
             cos_vals.append(cos)
 
-            out_logits = F.linear(out_vec, lm_head_weight.to(device=device, dtype=torch.float32))
-            ref_logits = F.linear(ref_h, lm_head_weight.to(device=device, dtype=torch.float32))
+            out_logits = F.linear(out_vec.to(lm_dtype), lm_head_dev).float()
+            ref_logits = F.linear(ref_h.to(lm_dtype), lm_head_dev).float()
             logit_diffs.append(float((out_logits - ref_logits).abs().max().item()))
 
             pred_id = int(out_logits.argmax().item())

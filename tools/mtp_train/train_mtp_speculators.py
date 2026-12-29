@@ -234,13 +234,14 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         predequant_experts=args.predequant_experts,
         _attn_implementation="sdpa" if torch.cuda.is_available() else "eager",
     )
-    model = Mistral5MTPDraftModel(
+    model = Mistral5MTPDraftModel.from_mistral5_checkpoint(
         mtp_cfg,
+        args.model_dir,
         num_speculative_steps=args.num_steps,
         kl_weight=args.kl_weight,
         kl_temp=args.kl_temp,
+        dtype=torch.bfloat16,
     )
-    model.load_from_mistral5_checkpoint(args.model_dir, dtype=torch.bfloat16)
 
     # Keep trainable MTP dense weights in FP32 master copy while frozen tables stay BF16/uint8.
     for p in model.mtp_layer.parameters():

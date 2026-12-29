@@ -606,6 +606,8 @@ class Mistral5MTPDraftModel(nn.Module):
                 ),
             )
             self._speculators_model = MTPDraftModel(spec_cfg)
+            if hasattr(self._speculators_model, "verifier_lm_head"):
+                del self._speculators_model.verifier_lm_head
             self._speculators_model.verifier_norm = _IdentityVerifierNorm()
             self._speculators_model.verifier_norm.requires_grad_(False)
             self.mtp_layer: Mistral5MtpLayer = self._speculators_model.mtp_layers[0]
@@ -622,6 +624,33 @@ class Mistral5MTPDraftModel(nn.Module):
     @property
     def speculators_model(self) -> Any:
         return self._speculators_model
+
+    @classmethod
+    def from_mistral5_checkpoint(
+        cls,
+        mtp_config: Mistral5MtpConfig,
+        model_dir: str | Path,
+        *,
+        num_speculative_steps: int = 3,
+        kl_weight: float = 0.5,
+        kl_temp: float = 0.7,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> "Mistral5MTPDraftModel":
+        """Fast meta-init + direct BF16 load avoiding 9.6 GiB FP32 RNG init of vocab tables."""
+        with torch.device("meta"):
+            model = cls(
+                mtp_config,
+                num_speculative_steps=num_speculative_steps,
+                kl_weight=kl_weight,
+                kl_temp=kl_temp,
+            )
+        model.to_empty(device="cpu")
+        model.embed_tokens.to(dtype=dtype)
+        model.lm_head.to(dtype=dtype)
+        model.mtp_layer.to(dtype=dtype)
+        model.mtp_layer.router_biases.data = model.mtp_layer.router_biases.data.float()
+        model.load_from_mistral5_checkpoint(model_dir, dtype=dtype)
+        return model
 
     def load_from_mistral5_checkpoint(
         self,

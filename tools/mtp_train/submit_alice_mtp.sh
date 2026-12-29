@@ -29,8 +29,11 @@ set -euo pipefail
 
 USER_BASE="${MTP_BASE_DIR:-/zfsstore/user/${USER}/mtp-train}"
 VENV="${MTP_VENV:-${USER_BASE}/venv}"
-REPO_DIR="${MTP_REPO_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}"
-MODEL_DIR="${MTP_MODEL_DIR:-${USER_BASE}/model}"
+REPO_DIR="${MTP_REPO_DIR:-${SLURM_SUBMIT_DIR:-${USER_BASE}/repo}}"
+if [ ! -f "${REPO_DIR}/tools/mtp_train/train_mtp_speculators.py" ] && [ -f "${USER_BASE}/repo/tools/mtp_train/train_mtp_speculators.py" ]; then
+    REPO_DIR="${USER_BASE}/repo"
+fi
+MODEL_DIR="${MTP_MODEL_DIR:-${USER_BASE}/slim-ckpt}"
 DATA_DIR="${MTP_DATA_DIR:-${USER_BASE}/hidden-states}"
 SAVE_DIR="${MTP_SAVE_DIR:-${USER_BASE}/checkpoints/run-${SLURM_JOB_ID:-local}}"
 mkdir -p "${USER_BASE}/logs" "${SAVE_DIR}"
