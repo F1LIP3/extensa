@@ -3319,8 +3319,10 @@ bool gemv_nvfp4_batch_sm61(const Nvfp4Matrix& w,
                 default: gemv_nvfp4_sm61_batch_dp4a_kernel<8><<<grid, 128u, 0, cs>>>(
                     w.data, w.group_scales, w.row_scales, xq8, xsc32, yb, w.rows, w.cols); break;
             }
+#if defined(EXTENSA_OPS_NVFP4_MOE)
         } else if (b == 1u) {
             if (!gemv_nvfp4(w, xb, yb, stream, err)) return false;
+#endif
         } else {
             const uint32_t grid = (w.rows + 7u) / 8u;
             gemv_nvfp4_sm61_batch_kernel<<<grid, 256u, 0, cs>>>(

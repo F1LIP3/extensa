@@ -2285,7 +2285,12 @@ bool gemv_fp8(const Fp8Matrix& w, const float* x_dev, float* y_dev, void* stream
         return gemv_bf16(w.bf16_ref, x_dev, y_dev, w.rows, w.cols, stream, err);
     }
     if (w.is_nvfp4()) {
+#if defined(EXTENSA_OPS_NVFP4_MOE)
         return gemv_nvfp4(w.as_nvfp4(), x_dev, y_dev, stream, err);
+#else
+        err = "gemv_fp8: NVFP4 dense path requires EXTENSA_OPS_NVFP4_MOE";
+        return false;
+#endif
     }
     if (w.is_q6_256()) {
         if ((w.cols & 255u) != 0u) {
@@ -2345,7 +2350,12 @@ bool gemv_fp8_batch(const Fp8Matrix& w,
         return gemv_bf16_batch(w.bf16_ref, x_dev, y_dev, batch, w.rows, w.cols, stream, err);
     }
     if (w.is_nvfp4()) {
+#if defined(EXTENSA_OPS_NVFP4_MOE)
         return gemv_nvfp4_batch(w.as_nvfp4(), x_dev, y_dev, batch, stream, err);
+#else
+        err = "gemv_fp8_batch: NVFP4 dense path requires EXTENSA_OPS_NVFP4_MOE";
+        return false;
+#endif
     }
     if (w.is_q6_256()) {
         for (uint32_t b = 0u; b < batch; ++b) {
@@ -2669,7 +2679,12 @@ bool gemv_mxfp8(const MxFp8Matrix& w, const float* x_dev, float* y_dev, void* st
         return gemv_bf16(w.bf16_ref, x_dev, y_dev, w.rows, w.cols, stream, err);
     }
     if (w.is_nvfp4()) {
+#if defined(EXTENSA_OPS_NVFP4_MOE)
         return gemv_nvfp4(w.as_nvfp4(), x_dev, y_dev, stream, err);
+#else
+        err = "gemv_fp8: NVFP4 dense path requires EXTENSA_OPS_NVFP4_MOE";
+        return false;
+#endif
     }
     if ((w.cols & 31u) != 0) {
         err = "gemv_mxfp8 requires cols % 32 == 0";
@@ -2709,7 +2724,12 @@ bool gemv_mxfp8_batch(const MxFp8Matrix& w,
         return gemv_bf16_batch(w.bf16_ref, x_dev, y_dev, batch, w.rows, w.cols, stream, err);
     }
     if (w.is_nvfp4()) {
+#if defined(EXTENSA_OPS_NVFP4_MOE)
         return gemv_nvfp4_batch(w.as_nvfp4(), x_dev, y_dev, batch, stream, err);
+#else
+        err = "gemv_fp8_batch: NVFP4 dense path requires EXTENSA_OPS_NVFP4_MOE";
+        return false;
+#endif
     }
     if (batch == 1u) return gemv_mxfp8(w, x_dev, y_dev, stream, err);
     if ((w.cols & 31u) != 0) {
@@ -2756,10 +2776,15 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
     if (batch == 0u) return true;
     if (gate_w.bf16_ref == nullptr && up_w.bf16_ref == nullptr && down_w.bf16_ref == nullptr &&
         gate_w.is_nvfp4() && up_w.is_nvfp4() && down_w.is_nvfp4()) {
+#if defined(EXTENSA_OPS_NVFP4_MOE)
         return shared_expert_fused_nvfp4_batch(
             gate_w.as_nvfp4(), up_w.as_nvfp4(), down_w.as_nvfp4(),
             expert_gate_bf16, x_dev, x_f16_dev, inter_f16_dev, out_dev, gate_scalar_dev,
             batch, stream, err, /*apply_sigmoid_gate=*/false, x_f16_ready);
+#else
+        err = "shared_expert_fused_mxfp8_batch: NVFP4 path requires EXTENSA_OPS_NVFP4_MOE";
+        return false;
+#endif
     }
     if (batch > 16u || (gate_w.cols & 31u) != 0 || (gate_w.rows & 31u) != 0 ||
         up_w.rows != gate_w.rows || up_w.cols != gate_w.cols ||

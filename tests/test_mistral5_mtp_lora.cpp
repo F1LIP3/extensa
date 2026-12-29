@@ -3,6 +3,7 @@
 
 #include "extensa/core/safetensors.hpp"
 #include "extensa/models/mistral5/lora.hpp"
+#include "extensa/ops/tensor_views.hpp"
 #include "extensa/models/mistral5/mtp.hpp"
 #include "extensa/models/mistral5/weights.hpp"
 
@@ -329,6 +330,46 @@ void test_lora_mapping_merge_and_scales() {
     check_near(new_reconstructed, merged_value, 16.0, "fresh merged MXFP8 scale");
     CHECK(std::fabs(old_reconstructed - merged_value) > 70.0f);
     CHECK(!adapter.quantize_merged_mxfp8("layers.3.attention.wq.weight", base_v, 1, 32, quantized, err));
+
+    // Verify Mistral 5 inherits kit::LoraMerger fail-fast PEFT guards (use_dora, fan_in_fan_out, modules_to_save).
+    for (const char* bad_cfg : {
+             R"({"peft_type":"LORA","r":1,"lora_alpha":1,"use_dora":true})",
+             R"({"peft_type":"LORA","r":1,"lora_alpha":1,"fan_in_fan_out":true})",
+             R"({"peft_type":"LORA","r":1,"lora_alpha":1,"modules_to_save":["lm_head"]})",
+         }) {
+        TempDir bad_dir;
+        write_adapter(bad_dir.path, bad_cfg,
+                      {f32_tensor("layers.0.attention.wq.lora_A.weight", {1, 32}, ones32),
+                       f32_tensor("layers.0.attention.wq.lora_B.weight", {2, 1}, {1, 1})});
+        m5::Mistral5LoraAdapter bad_adapter;
+        std::string bad_err;
+        CHECK(!bad_adapter.load(bad_dir.path.string(), 1.0f, bad_err, false, &model_config));
+        CHECK(bad_err.find("unsupported LoRA feature") != std::string::npos);
+    }
+
+    // Exercise POD ops::tensor_views construction & tagging on CPU.
+    {
+        using namespace extensa::ops;
+        DenseWeightView empty_v;
+        CHECK(empty_v.empty() && empty_v.format == WeightFormat::Empty);
+        uint16_t dummy_bf16 = 0;
+        const auto bf_v = DenseWeightView::from_bf16(&dummy_bf16, 16, 32);
+        CHECK(!bf_v.empty() && bf_v.format == WeightFormat::Bf16 && bf_v.rows == 16 && bf_v.cols == 32);
+        uint8_t dummy_u8 = 0;
+        float dummy_f32 = 1.0f;
+        Q6Matrix q6{&dummy_u8, &dummy_f32, 64, 1024, nullptr, nullptr};
+        const auto q6_v = DenseWeightView::from_q6(q6);
+        CHECK(!q6_v.empty() && q6_v.format == WeightFormat::Q6_32 && q6_v.q6.blocks == &dummy_u8);
+        MxFp8Matrix mx{&dummy_u8, &dummy_u8, 32, 64, nullptr, nullptr};
+        const auto mx_v = DenseWeightView::from_mxfp8(mx);
+        CHECK(!mx_v.empty() && mx_v.format == WeightFormat::MxFp8 && mx_v.mxfp8.data == &dummy_u8);
+        MoeRoutePlanView plan{};
+        Nvfp4ExpertLayout layout{};
+        LinearScratch scratch{};
+        std::string lerr;
+        CHECK(!linear_dispatch(empty_v, nullptr, nullptr, 1, LinearMode::Decode, scratch, nullptr, lerr));
+        CHECK(plan.max_unique == 0 && layout.slot_bytes == 0);
+    }
 }
 
 int run_tests() {

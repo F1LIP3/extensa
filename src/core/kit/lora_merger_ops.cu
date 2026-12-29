@@ -1,11 +1,11 @@
-#include "extensa/models/qwen4_moe/lora.hpp"
+#include "extensa/kit/lora_merger.hpp"
 
 #include <cmath>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace extensa::models::qwen4_moe {
+namespace extensa::kit {
 namespace {
 
 constexpr uint32_t kTileM = 32u;
@@ -27,7 +27,7 @@ __device__ __forceinline__ float load_lora_elem_f32(const void* ptr, uint64_t id
 }
 
 // 2D shared-memory tiled in-place BF16 LoRA merge:
-//   W[i, j] = __float2bfloat16_rn(bf16_to_f32(W[i, j]) + scale * sum_{k=0..rank-1} B[i, k] * A[k, j])
+//   W[i, j] = __float2bfloat16_rn(bf16_to_f32(W[i, j]) + scale * sum_{k=0..rank-1} B[b_row_offset + i, k] * A[k, j])
 // Grid: x = ceil(rows / 32), y = ceil(cols / 64). Block: 256 threads (8x32; 4 rows x 2 cols per thread).
 __global__ void lora_merge_bf16_inplace_kernel(__nv_bfloat16* __restrict__ d_W,
                                                const void* __restrict__ d_A,
@@ -37,6 +37,7 @@ __global__ void lora_merge_bf16_inplace_kernel(__nv_bfloat16* __restrict__ d_W,
                                                uint32_t rows,
                                                uint32_t cols,
                                                uint32_t rank,
+                                               uint64_t b_row_offset,
                                                float scale) {
     const uint32_t row0 = blockIdx.x * kTileM;
     const uint32_t col0 = blockIdx.y * kTileN;
@@ -60,7 +61,7 @@ __global__ void lora_merge_bf16_inplace_kernel(__nv_bfloat16* __restrict__ d_W,
             const uint32_t gr = row0 + br;
             const uint32_t gk = k0 + bk;
             s_B[br][bk] = (gr < rows && bk < k_lim)
-                ? load_lora_elem_f32(d_B, static_cast<uint64_t>(gr) * rank + gk, dt_b)
+                ? load_lora_elem_f32(d_B, (b_row_offset + static_cast<uint64_t>(gr)) * rank + gk, dt_b)
                 : 0.0f;
         }
 
@@ -123,7 +124,8 @@ bool lora_merge_bf16_inplace(uint16_t* d_W,
                              uint32_t rank,
                              float scale,
                              void* stream,
-                             std::string& err) {
+                             std::string& err,
+                             uint64_t b_row_offset) {
     const int dt_a = encode_lora_dtype(dtype_A);
     const int dt_b = encode_lora_dtype(dtype_B);
     if (dt_a < 0 || dt_b < 0) {
@@ -143,7 +145,7 @@ bool lora_merge_bf16_inplace(uint16_t* d_W,
 
     const dim3 grid((rows + kTileM - 1u) / kTileM, (cols + kTileN - 1u) / kTileN, 1u);
     lora_merge_bf16_inplace_kernel<<<grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-        reinterpret_cast<__nv_bfloat16*>(d_W), d_A, dt_a, d_B, dt_b, rows, cols, rank, scale);
+        reinterpret_cast<__nv_bfloat16*>(d_W), d_A, dt_a, d_B, dt_b, rows, cols, rank, b_row_offset, scale);
     const cudaError_t st = cudaGetLastError();
     if (st != cudaSuccess) {
         err = std::string("lora_merge_bf16_inplace_kernel launch failed: ") + cudaGetErrorString(st);
@@ -152,4 +154,4 @@ bool lora_merge_bf16_inplace(uint16_t* d_W,
     return true;
 }
 
-}  // namespace extensa::models::qwen4_moe
+}  // namespace extensa::kit

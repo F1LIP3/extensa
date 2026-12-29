@@ -3069,7 +3069,12 @@ bool gemv_q6(const Q6Matrix& w, const float* x_dev, float* y_dev, void* stream, 
         return gemv_bf16(w.bf16_ref, x_dev, y_dev, w.rows, w.cols, stream, err);
     }
     if (w.is_nvfp4()) {
+#if defined(EXTENSA_OPS_NVFP4_MOE)
         return gemv_nvfp4(w.as_nvfp4(), x_dev, y_dev, stream, err);
+#else
+        err = "gemv_q6: NVFP4 dense path requires EXTENSA_OPS_NVFP4_MOE";
+        return false;
+#endif
     }
     if ((w.cols & 1023u) != 0) {
         err = "gemv_q6 requires cols % 1024 == 0";
@@ -3135,7 +3140,12 @@ bool gemv_q6_batch(const Q6Matrix& w,
         return gemv_bf16_batch(w.bf16_ref, x_dev, y_dev, batch, w.rows, w.cols, stream, err);
     }
     if (w.is_nvfp4()) {
+#if defined(EXTENSA_OPS_NVFP4_MOE)
         return gemv_nvfp4_batch(w.as_nvfp4(), x_dev, y_dev, batch, stream, err);
+#else
+        err = "gemv_q6_batch: NVFP4 dense path requires EXTENSA_OPS_NVFP4_MOE";
+        return false;
+#endif
     }
     if (batch == 1) return gemv_q6(w, x_dev, y_dev, stream, err);
     if ((w.cols & 1023u) != 0) {
@@ -3272,6 +3282,7 @@ bool gemv_q6_batch_exact(const Q6Matrix& w,
         return gemv_bf16_batch_exact(w.bf16_ref, x_dev, y_dev, batch, w.rows, w.cols, stream, err);
     }
     if (w.is_nvfp4()) {
+#if defined(EXTENSA_OPS_NVFP4_MOE)
         const Nvfp4Matrix nv = w.as_nvfp4();
         for (uint32_t b = 0u; b < batch; ++b) {
             if (!gemv_nvfp4(nv, x_dev + static_cast<size_t>(b) * w.cols,
@@ -3280,6 +3291,10 @@ bool gemv_q6_batch_exact(const Q6Matrix& w,
             }
         }
         return true;
+#else
+        err = "gemv_q6_batch_exact: NVFP4 dense path requires EXTENSA_OPS_NVFP4_MOE";
+        return false;
+#endif
     }
     if (batch == 1u) {
         // Keep B == 1 routed 100% to the existing untouched gemv_q6_warp_kernel path.
@@ -3904,8 +3919,13 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
         }
     }
     if (up.is_nvfp4()) {
+#if defined(EXTENSA_OPS_NVFP4_MOE)
         return detail::launch_hc_up_silu_mix_4sk_nvfp4(
             up.as_nvfp4(), partial_dev, xn_dev, mixed_dev, batch, cs, err, mixed_f16_dev, use_pdl_v2);
+#else
+        err = "hc_read_fused_q6_fp8_batch: NVFP4 path requires EXTENSA_OPS_NVFP4_MOE";
+        return false;
+#endif
     }
     if (up.is_q6_256()) {
         if (!detail::launch_hc_up_silu_mix_4sk_q6_256(up, partial_dev, xn_dev, mixed_dev, batch, cs, err)) return false;

@@ -25,8 +25,9 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/main_vulkan.cpp` | Standalone `--vulkan` CLI entry (no CUDA): `generate`, `dump-logits`, `serve`, `tokenize`, `check` |
 | `src/extensa.manifest` | Windows UTF-8 activeCodePage manifest embedded by `--vulkan` MSVC builds |
 | `src/core/` | Shared runtime: safetensors loader, `RuntimeConfig` & env parsers (`runtime_config.cpp`), generic image codecs (`image_codec.cpp`), device memory arenas (`memory.cu`), expert store (RAM/mmap), `io_uring`/IOCP NVMe reads, radix prefix cache, JSON |
+| `src/core/kit/`, `include/extensa/kit/` | Zero-overhead model-agnostic Extensa Kit building blocks: unified on-load PEFT LoRA merger & fresh-scale MXFP8/Q6 requantizer (`lora_merger.{hpp,cpp}`, `lora_merger_ops.cu`) |
 | `src/core/agent_setup.cpp`, `include/extensa/core/agent_setup.hpp` | Zero-dependency `extensa setup` CLI helper (`pi`, `omp`, `claude-code`, `codex`, `opencode`; dry-run, atomic `0600` apply, conflict guard, check, uninstall) |
-| `src/ops/` | Shared CUDA/CPU compute plus Qwen4-specific kernels, grouped below |
+| `src/ops/` | Shared CUDA/CPU compute (`OPS_GROUPS` in `configure.py`) plus POD views (`include/extensa/ops/tensor_views.hpp`), grouped below |
 | `src/ops/gemv_q6.cu`, `gemv_q6_batch32.cu` | Q6 decode/verify GEMV: single/batch-8/batch-32 tensor-core GEMVs, DP4A path, gather, fused GDN/QSA input projections, `hc` down/up Q6 paths |
 | `src/ops/gemv_q6_lmhead.cu`, `gemv_q2_lmhead.cu` | Q6 `lm_head` (argmax/top-k, bit-plane repack and registry, screened `lm_head`) and opt-in 2-bit screened `lm_head` for Mistral 5 |
 | `src/ops/gemv_moe_nvfp4_decode.cu` | NVFP4 MoE expert GEMVs for decode (small token counts) |
@@ -54,7 +55,7 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/models/qwen4_moe/ops_gdn.cu` | Gated DeltaNet: conv, recurrent window, chunkwise WY prefill, state commit |
 | `src/models/qwen4_moe/ops_hc_ple.cu` | Hyper-connections, MoE router, gated shared expert, PLE dequant/conv, argmax and repetition penalty |
 | `src/models/qwen4_moe/dflash2.cpp`, `dflash2_ops.cu`, `spec_tree.cpp` | DFlash2 drafter and speculation trees |
-| `src/models/qwen4_moe/weights.cpp`, `config.cpp`, `lora*.{cpp,cu}` | Weight loading/packing, config parsing, LoRA |
+| `src/models/qwen4_moe/weights.cpp`, `config.cpp` | Weight loading/packing, config parsing (`lora.hpp` delegates to `kit::LoraMerger`) |
 | `src/models/qwen4_moe/vk_layers.cpp`, `vk_model.cpp`, `vk_layers_spv.hpp`, `vk_read_ahead.hpp`, `vk_engine.cpp` | Standalone Vulkan 1.3 Qwen4 MoE layers, VRAM/RAM expert cache, background read-ahead, DFlash2 drafter, vision encoder, and HTTP server adapter (`--vulkan` / `--vulkan-test-only`) |
 | `src/models/qwen4_moe/vision.cpp`, `vision_ops.cu`, `vision_npu.cpp` | Vision encoder; `vision_npu.cpp` is built only with `--enable-npu-vision` |
 | `src/models/mistral5/` | Mistral 5 MoE model (`--models=mistral5`), grouped below |

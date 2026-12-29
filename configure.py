@@ -53,8 +53,7 @@ CORE_CXX = [
     "src/core/expert_store.cpp",
     "src/core/io_uring_store.cpp",
     *PREFIX_CACHE_CXX,
-    "src/ops/cpu_nvfp4.cpp",
-    "src/ops/cpu_nvfp4_kernels.cpp",
+    "src/core/kit/lora_merger.cpp",
     "src/tokenizer/tiktoken_bpe.cpp",
     "src/server/json_grammar.cpp",
     *HTTP_SERVER_CXX,
@@ -66,17 +65,60 @@ CORE_CXX = [
 
 CORE_CU = [
     "src/core/memory.cu",
-    "src/ops/fp8_pack.cu",
-    "src/ops/gemv_fp8_bf16.cu",
-    "src/ops/gemv_dense_nvfp4.cu",
-    "src/ops/gemv_moe_nvfp4_decode.cu",
-    "src/ops/gemv_moe_nvfp4_prefill.cu",
-    "src/ops/gemv_q6.cu",
-    "src/ops/gemv_q6_lmhead.cu",
-    "src/ops/gemv_sm61.cu",
-    "src/ops/gemm.cu",
-    "src/ops/gemm_blackwell.cu",
+    "src/core/kit/lora_merger_ops.cu",
 ]
+
+# Modular Blackwell/CUDA kernel groups opted into per model via MODEL_SOURCES[m]["ops_groups"].
+OPS_GROUPS = {
+    "core_dense": {
+        "cxx": [
+            "src/ops/cpu_nvfp4.cpp",
+            "src/ops/cpu_nvfp4_kernels.cpp",
+        ],
+        "cu": [
+            "src/ops/fp8_pack.cu",
+            "src/ops/gemv_fp8_bf16.cu",
+            "src/ops/gemv_q6.cu",
+            "src/ops/gemv_q6_lmhead.cu",
+            "src/ops/gemv_sm61.cu",
+            "src/ops/gemm.cu",
+            "src/ops/gemm_blackwell.cu",
+        ],
+    },
+    "nvfp4_moe": {
+        "cxx": [],
+        "cu": [
+            "src/ops/gemv_dense_nvfp4.cu",
+            "src/ops/gemv_moe_nvfp4_decode.cu",
+            "src/ops/gemv_moe_nvfp4_prefill.cu",
+        ],
+        "define": "EXTENSA_OPS_NVFP4_MOE=1",
+    },
+    "mxfp4_moe": {
+        "cxx": [
+            "src/ops/cpu_mxfp4.cpp",
+        ],
+        "cu": [
+            "src/ops/gemv_moe_mxfp4.cu",
+            "src/ops/gemv_moe_mxfp4_decode_tc.cu",
+        ],
+        "define": "EXTENSA_OPS_MXFP4_MOE=1",
+    },
+    "q2_lmhead": {
+        "cxx": [],
+        "cu": [
+            "src/ops/gemv_q2_lmhead.cu",
+        ],
+        "define": "EXTENSA_OPS_Q2_LMHEAD=1",
+    },
+    "q6_b32": {
+        "cxx": [],
+        "cu": [
+            "src/ops/gemv_q6_batch32.cu",
+        ],
+        "define": "EXTENSA_OPS_Q6_B32=1",
+    },
+}
 
 TEST_CXX = [
     "tests/test_main.cpp",
@@ -117,8 +159,8 @@ TEST_CU_BY_MODEL = {
 
 MODEL_SOURCES = {
     "mistral5": {
+        "ops_groups": ["core_dense", "mxfp4_moe", "q2_lmhead", "q6_b32"],
         "cxx": [
-            "src/ops/cpu_mxfp4.cpp",
             "src/models/mistral5/config.cpp",
             "src/models/mistral5/weights.cpp",
             "src/models/mistral5/mtp.cpp",
@@ -130,10 +172,6 @@ MODEL_SOURCES = {
             "src/models/mistral5/engine_prefill.cpp",
         ],
         "cu": [
-            "src/ops/gemv_moe_mxfp4.cu",
-            "src/ops/gemv_moe_mxfp4_decode_tc.cu",
-            "src/ops/gemv_q2_lmhead.cu",
-            "src/ops/gemv_q6_batch32.cu",
             "src/models/mistral5/ops_gdp.cu",
             "src/models/mistral5/ops_dsa.cu",
             "src/models/mistral5/ops_wide_res.cu",
@@ -142,9 +180,9 @@ MODEL_SOURCES = {
         "define": "EXTENSA_MODEL_MISTRAL5=1",
     },
     "qwen4_moe": {
+        "ops_groups": ["core_dense", "nvfp4_moe"],
         "cxx": [
             "src/models/qwen4_moe/config.cpp",
-            "src/models/qwen4_moe/lora.cpp",
             "src/models/qwen4_moe/weights.cpp",
             "src/models/qwen4_moe/vision.cpp",
             "src/models/qwen4_moe/spec_tree.cpp",
@@ -167,13 +205,40 @@ MODEL_SOURCES = {
             "src/models/qwen4_moe/ops_qsa_decode.cu",
             "src/models/qwen4_moe/ops_qsa_prefill.cu",
             "src/models/qwen4_moe/ops_spec_fold.cu",
-            "src/models/qwen4_moe/lora_ops.cu",
             "src/models/qwen4_moe/vision_ops.cu",
             "src/models/qwen4_moe/dflash2_ops.cu",
         ],
         "define": "EXTENSA_MODEL_QWEN4_MOE=1",
     },
 }
+
+
+def resolve_model_sources(models):
+    """Resolve deduplicated C++/CUDA source lists and preprocessor defines for selected models."""
+    cxx_sources = list(CORE_CXX)
+    cu_sources = list(CORE_CU)
+    defines = []
+
+    def _extend_unique(dst, items):
+        for item in items:
+            if item not in dst:
+                dst.append(item)
+
+    for m in models:
+        spec = MODEL_SOURCES[m]
+        for grp_name in spec.get("ops_groups", ()):
+            if grp_name not in OPS_GROUPS:
+                sys.exit(f"Unknown ops_group '{grp_name}' referenced by model '{m}'")
+            grp = OPS_GROUPS[grp_name]
+            _extend_unique(cxx_sources, grp.get("cxx", ()))
+            _extend_unique(cu_sources, grp.get("cu", ()))
+            if "define" in grp:
+                _extend_unique(defines, [grp["define"]])
+        _extend_unique(defines, [spec["define"]])
+        _extend_unique(cxx_sources, spec["cxx"])
+        _extend_unique(cu_sources, spec["cu"])
+
+    return cxx_sources, cu_sources, defines
 
 
 def _version_key(path):
@@ -674,7 +739,7 @@ def generate_vulkan(args, target_os):
         "src/ops/vk_igpu_nvfp4.cpp",
         "src/models/qwen4_moe/vk_layers.cpp",
         "src/models/qwen4_moe/vk_model.cpp",
-        "src/models/qwen4_moe/lora.cpp",
+        "src/core/kit/lora_merger.cpp",
         "src/models/qwen4_moe/vision.cpp",
         "src/core/image_codec.cpp",
         "src/core/runtime_config.cpp",
@@ -731,7 +796,7 @@ def generate_vulkan(args, target_os):
             "include/extensa/server/http_server.hpp include/extensa/server/json_grammar.hpp "
             "include/extensa/server/stop_filter.hpp include/extensa/server/tool_calling.hpp "
             "include/extensa/server/tool_choice.hpp include/extensa/models/qwen4_moe/vk_engine.hpp "
-            "include/extensa/models/qwen4_moe/lora.hpp src/ops/vk_api.hpp "
+            "include/extensa/models/qwen4_moe/lora.hpp include/extensa/kit/lora_merger.hpp src/ops/vk_api.hpp "
             "src/ops/vk_igpu_nvfp4_spv.hpp src/ops/vk_router_spv.hpp "
             "include/extensa/models/qwen4_moe/vk_layers.hpp include/extensa/models/qwen4_moe/vk_model.hpp "
             "src/models/qwen4_moe/vk_layers_spv.hpp src/models/qwen4_moe/vk_read_ahead.hpp "
@@ -853,13 +918,8 @@ def main():
         if m not in MODEL_SOURCES:
             sys.exit(f"Unknown model module: {m} (available: {', '.join(MODEL_SOURCES)})")
 
-    cxx_sources = list(CORE_CXX)
-    cu_sources = list(CORE_CU)
-    defines = [MODEL_SOURCES[m]["define"] for m in models]
+    cxx_sources, cu_sources, defines = resolve_model_sources(models)
     experimental = []
-    for m in models:
-        cxx_sources.extend(MODEL_SOURCES[m]["cxx"])
-        cu_sources.extend(MODEL_SOURCES[m]["cu"])
     if args.enable_npu_vision:
         experimental.append("npu-vision")
         defines.append("ENABLE_EXPERIMENTAL_NPU_VISION=1")
