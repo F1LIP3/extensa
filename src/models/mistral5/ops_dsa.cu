@@ -617,6 +617,7 @@ __global__ void dsa_indexer_append_k_kernel(const void* __restrict__ k_raw,
                                             const float* __restrict__ k_norm_b,
                                             DsaIdxKvView idx_kv,
                                             uint64_t base_pos,
+                                            const int32_t* __restrict__ base_pos_dev,
                                             float eps) {
     const uint64_t t = blockIdx.x;
     const uint32_t d = threadIdx.x;  // 0..127
@@ -624,6 +625,7 @@ __global__ void dsa_indexer_append_k_kernel(const void* __restrict__ k_raw,
     const uint32_t lane = d & 31u;
     __shared__ float s_red[4];
     ::extensa::pdl_wait();
+    const uint64_t eff_base = base_pos_dev ? static_cast<uint64_t>(*base_pos_dev) : base_pos;
 
     const float x = load_elem<KBf16>(k_raw, t * kDsaIdxHeadDim + d);
     float s = warp_sum(x);
@@ -650,7 +652,7 @@ __global__ void dsa_indexer_append_k_kernel(const void* __restrict__ k_raw,
     float scale, inv_scale;
     upward_pow2_fp8_scale(amax, kDsaIdxAmaxFloor, scale, inv_scale);
 
-    DsaIdxKRow* row = idx_kv_row_rw(idx_kv, base_pos + t);
+    DsaIdxKRow* row = idx_kv_row_rw(idx_kv, eff_base + t);
     row->k_fp8[d] = quantize_f32_to_fp8_e4m3(y, inv_scale);
     if (d == 0u) row->scale = scale;
     ::extensa::pdl_trigger();
@@ -2084,7 +2086,8 @@ template <bool InBf16>
 __global__ void dsa_kv_append_fp8_kernel(const void* __restrict__ k_in,
                                          const void* __restrict__ v_in,
                                          DsaKvView kv,
-                                         uint64_t base_pos) {
+                                         uint64_t base_pos,
+                                         const int32_t* __restrict__ base_pos_dev) {
     const uint64_t t = blockIdx.x;
     const uint32_t tid = threadIdx.x;  // 0..255
     const uint32_t half = tid >> 7;    // 0 or 1 (128 dims each)
@@ -2094,7 +2097,8 @@ __global__ void dsa_kv_append_fp8_kernel(const void* __restrict__ k_in,
     __shared__ float s_am[8];
     ::extensa::pdl_wait();
 
-    DsaFp8KvRow* row = kv_fp8_row_rw(kv, base_pos + t);
+    const uint64_t eff_base = base_pos_dev ? static_cast<uint64_t>(*base_pos_dev) : base_pos;
+    DsaFp8KvRow* row = kv_fp8_row_rw(kv, eff_base + t);
 
     // K halves
     const float kv_val = load_elem<InBf16>(k_in, t * kDsaHeadDim + tid);
@@ -2138,11 +2142,13 @@ template <bool InBf16>
 __global__ void dsa_kv_append_bf16_kernel(const void* __restrict__ k_in,
                                           const void* __restrict__ v_in,
                                           DsaKvView kv,
-                                          uint64_t base_pos) {
+                                          uint64_t base_pos,
+                                          const int32_t* __restrict__ base_pos_dev) {
     const uint64_t t = blockIdx.x;
     const uint32_t tid = threadIdx.x;  // 0..255
     ::extensa::pdl_wait();
-    DsaBf16KvRow* row = kv_bf16_row_rw(kv, base_pos + t);
+    const uint64_t eff_base = base_pos_dev ? static_cast<uint64_t>(*base_pos_dev) : base_pos;
+    DsaBf16KvRow* row = kv_bf16_row_rw(kv, eff_base + t);
     if constexpr (InBf16) {
         row->k[tid] = reinterpret_cast<const uint16_t*>(k_in)[t * kDsaHeadDim + tid];
         row->v[tid] = reinterpret_cast<const uint16_t*>(v_in)[t * kDsaHeadDim + tid];
@@ -2200,6 +2206,7 @@ dsa_mqa_warp_kernel(const void* __restrict__ q_in,
                     float* __restrict__ partial_m,
                     float* __restrict__ partial_l,
                     uint64_t base_pos,
+                    const int32_t* __restrict__ base_pos_dev,
                     uint32_t h_q,
                     uint32_t topk,
                     uint32_t num_splits,
@@ -2228,7 +2235,8 @@ dsa_mqa_warp_kernel(const void* __restrict__ q_in,
         }
     }
 
-    const uint64_t seq_len = base_pos + b + 1ull;
+    const uint64_t eff_base = base_pos_dev ? static_cast<uint64_t>(*base_pos_dev) : base_pos;
+    const uint64_t seq_len = eff_base + b + 1ull;
     const bool use_sparse = (selected_indices != nullptr && topk > 0u && seq_len > static_cast<uint64_t>(topk));
     const uint64_t total_kv = use_sparse ? static_cast<uint64_t>(topk) : seq_len;
     const int32_t* sel_row = use_sparse ? (selected_indices + b * static_cast<uint64_t>(topk)) : nullptr;
@@ -3281,6 +3289,7 @@ bool launch_mqa_warp(const void* q_dev,
                      float* partial_m,
                      float* partial_l,
                      uint64_t base_pos,
+                     const int32_t* base_pos_dev,
                      uint32_t batch,
                      uint32_t h_q,
                      uint32_t topk,
@@ -3291,7 +3300,7 @@ bool launch_mqa_warp(const void* q_dev,
     const dim3 grid((h_q + 7u) / 8u, SplitK ? num_splits : 1u, batch);
     dsa_mqa_warp_kernel<IsBf16Kv, QBf16, OutBf16, SplitK><<<grid, 256u, 0, s>>>(
         q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l,
-        base_pos, h_q, topk, num_splits, softmax_scale);
+        base_pos, base_pos_dev, h_q, topk, num_splits, softmax_scale);
     return check_launch("dsa_mqa_warp_kernel", err);
 }
 
@@ -3490,7 +3499,8 @@ bool dsa_indexer_append_k(const void* k_raw_dev,
                           uint32_t batch,
                           float eps,
                           void* stream,
-                          std::string& err) {
+                          std::string& err,
+                          const int32_t* base_pos_dev) {
     if (batch == 0u) return true;
     if (k_raw_dev == nullptr || (idx_kv.contiguous == nullptr && idx_kv.pages == nullptr)) {
         err = "dsa_indexer_append_k: null input or idx_kv";
@@ -3499,10 +3509,10 @@ bool dsa_indexer_append_k(const void* k_raw_dev,
     auto s = static_cast<cudaStream_t>(stream);
     if (k_is_bf16) {
         dsa_indexer_append_k_kernel<true><<<batch, kDsaIdxHeadDim, 0, s>>>(
-            k_raw_dev, k_norm_weight_f32_dev, k_norm_bias_f32_dev, idx_kv, base_pos, eps);
+            k_raw_dev, k_norm_weight_f32_dev, k_norm_bias_f32_dev, idx_kv, base_pos, base_pos_dev, eps);
     } else {
         dsa_indexer_append_k_kernel<false><<<batch, kDsaIdxHeadDim, 0, s>>>(
-            k_raw_dev, k_norm_weight_f32_dev, k_norm_bias_f32_dev, idx_kv, base_pos, eps);
+            k_raw_dev, k_norm_weight_f32_dev, k_norm_bias_f32_dev, idx_kv, base_pos, base_pos_dev, eps);
     }
     return check_launch("dsa_indexer_append_k", err);
 }
@@ -3763,7 +3773,8 @@ bool dsa_kv_append(const void* k_in_dev,
                    uint64_t base_pos,
                    uint32_t batch,
                    void* stream,
-                   std::string& err) {
+                   std::string& err,
+                   const int32_t* base_pos_dev) {
     if (batch == 0u) return true;
     if (k_in_dev == nullptr || v_in_dev == nullptr || (kv.contiguous == nullptr && kv.pages == nullptr)) {
         err = "dsa_kv_append: null pointer";
@@ -3772,15 +3783,15 @@ bool dsa_kv_append(const void* k_in_dev,
     auto s = static_cast<cudaStream_t>(stream);
     if (kv.format == DsaKvFormat::Fp8_528) {
         if (kv_in_is_bf16) {
-            dsa_kv_append_fp8_kernel<true><<<batch, kDsaHeadDim, 0, s>>>(k_in_dev, v_in_dev, kv, base_pos);
+            dsa_kv_append_fp8_kernel<true><<<batch, kDsaHeadDim, 0, s>>>(k_in_dev, v_in_dev, kv, base_pos, base_pos_dev);
         } else {
-            dsa_kv_append_fp8_kernel<false><<<batch, kDsaHeadDim, 0, s>>>(k_in_dev, v_in_dev, kv, base_pos);
+            dsa_kv_append_fp8_kernel<false><<<batch, kDsaHeadDim, 0, s>>>(k_in_dev, v_in_dev, kv, base_pos, base_pos_dev);
         }
     } else {
         if (kv_in_is_bf16) {
-            dsa_kv_append_bf16_kernel<true><<<batch, kDsaHeadDim, 0, s>>>(k_in_dev, v_in_dev, kv, base_pos);
+            dsa_kv_append_bf16_kernel<true><<<batch, kDsaHeadDim, 0, s>>>(k_in_dev, v_in_dev, kv, base_pos, base_pos_dev);
         } else {
-            dsa_kv_append_bf16_kernel<false><<<batch, kDsaHeadDim, 0, s>>>(k_in_dev, v_in_dev, kv, base_pos);
+            dsa_kv_append_bf16_kernel<false><<<batch, kDsaHeadDim, 0, s>>>(k_in_dev, v_in_dev, kv, base_pos, base_pos_dev);
         }
     }
     return check_launch("dsa_kv_append", err);
@@ -3826,7 +3837,8 @@ bool dsa_mqa_decode(const void* q_dev,
                     void* splitk_ws_dev,
                     uint32_t num_splits,
                     void* stream,
-                    std::string& err) {
+                    std::string& err,
+                    const int32_t* base_pos_dev) {
     if (batch == 0u || h_q == 0u) return true;
     if (q_dev == nullptr || out_dev == nullptr || (kv.contiguous == nullptr && kv.pages == nullptr)) {
         err = "dsa_mqa_decode: null pointer";
@@ -3873,22 +3885,22 @@ bool dsa_mqa_decode(const void* q_dev,
     const uint32_t mode = (is_bf16_kv ? 8u : 0u) | (q_is_bf16 ? 4u : 0u) | (out_is_bf16 ? 2u : 0u) |
                           (do_split ? 1u : 0u);
     switch (mode) {
-        case 0u: ok = launch_mqa_warp<false, false, false, false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
-        case 1u: ok = launch_mqa_warp<false, false, false, true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
-        case 2u: ok = launch_mqa_warp<false, false, true,  false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
-        case 3u: ok = launch_mqa_warp<false, false, true,  true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
-        case 4u: ok = launch_mqa_warp<false, true,  false, false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
-        case 5u: ok = launch_mqa_warp<false, true,  false, true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
-        case 6u: ok = launch_mqa_warp<false, true,  true,  false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
-        case 7u: ok = launch_mqa_warp<false, true,  true,  true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
-        case 8u: ok = launch_mqa_warp<true,  false, false, false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
-        case 9u: ok = launch_mqa_warp<true,  false, false, true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
-        case 10u: ok = launch_mqa_warp<true, false, true,  false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
-        case 11u: ok = launch_mqa_warp<true, false, true,  true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
-        case 12u: ok = launch_mqa_warp<true, true,  false, false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
-        case 13u: ok = launch_mqa_warp<true, true,  false, true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
-        case 14u: ok = launch_mqa_warp<true, true,  true,  false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
-        case 15u: ok = launch_mqa_warp<true, true,  true,  true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 0u: ok = launch_mqa_warp<false, false, false, false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 1u: ok = launch_mqa_warp<false, false, false, true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 2u: ok = launch_mqa_warp<false, false, true,  false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 3u: ok = launch_mqa_warp<false, false, true,  true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 4u: ok = launch_mqa_warp<false, true,  false, false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 5u: ok = launch_mqa_warp<false, true,  false, true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 6u: ok = launch_mqa_warp<false, true,  true,  false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 7u: ok = launch_mqa_warp<false, true,  true,  true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 8u: ok = launch_mqa_warp<true,  false, false, false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 9u: ok = launch_mqa_warp<true,  false, false, true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 10u: ok = launch_mqa_warp<true, false, true,  false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 11u: ok = launch_mqa_warp<true, false, true,  true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 12u: ok = launch_mqa_warp<true, true,  false, false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 13u: ok = launch_mqa_warp<true, true,  false, true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 14u: ok = launch_mqa_warp<true, true,  true,  false>(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
+        case 15u: ok = launch_mqa_warp<true, true,  true,  true >(q_dev, kv, selected_indices_dev, out_dev, partial_o, partial_m, partial_l, base_pos, base_pos_dev, batch, h_q, topk, splits, softmax_scale, s, err); break;
     }
     if (!ok) return false;
 

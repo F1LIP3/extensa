@@ -2,7 +2,9 @@
 #include <array>
 #include <memory>
 #include "extensa/core/io_uring_store.hpp"
+#include "extensa/kit/cuda_graph_manager.hpp"
 #include "extensa/kit/spec_lookup.hpp"
+#include "extensa/kit/workspace_binder.hpp"
 #include "extensa/models/mistral5/weights.hpp"
 #include "extensa/models/mistral5/mtp.hpp"
 #include "extensa/models/mistral5/mtp_fast_draft.hpp"
@@ -51,7 +53,7 @@ class Mistral5Engine {
     bool has_drafter() const { return plan_.mtp_enabled || suffix_enabled_; }
     extensa::kit::LookupDrafterAdapter& lookup_drafter() { return lookup_drafter_; }
     const extensa::kit::LookupDrafterAdapter& lookup_drafter() const { return lookup_drafter_; }
-    uint64_t graph_replays() const { return graph_replays_; }
+    uint64_t graph_replays() const { return graphs_.total_replays(); }
     const server::ServeEngineStats& stats() const { return stats_; }
     RadixCacheStats radix_cache_stats() const { return {}; }
     uint32_t kv_page_tokens() const { return kKvPageTokens; }
@@ -222,11 +224,21 @@ class Mistral5Engine {
     };
     std::vector<Route> routes_queued_;     // MoE layers in launch order
     size_t routes_served_{};
-    // CUDA graphs of consecutive GDP blocks, indexed by batch size (1 = decode, 2..6 = verify) and first block.
+    // CUDA graphs over consecutive blocks (including dynamic-pos dense DSA), managed by kit::CudaGraphManager.
     static constexpr uint32_t kVerifyGraphMaxBatch = 6;
-    bool graph_{}, verify_graph_{};
-    uint64_t graph_replays_{};
-    std::array<std::vector<void*>, kVerifyGraphMaxBatch + 1> graphs_{};
+    static constexpr uint32_t kMaxGraphSegments = 64;
+    static constexpr size_t kMaxGraphBuckets = 32;
+    struct GraphKey {
+        uint32_t batch{0};
+        uint8_t dsa_mode{0};  // 0 = GDP-only, 1 = dense DSA single-split (pos+n <= 256), 2 = dense DSA split-K
+        bool verifying{false};
+        bool operator==(const GraphKey& o) const {
+            return batch == o.batch && dsa_mode == o.dsa_mode && verifying == o.verifying;
+        }
+    };
+    bool graph_{}, verify_graph_{}, dsa_graph_active_{};
+    uint8_t dsa_graph_mode_{0};
+    extensa::kit::CudaGraphManager<GraphKey, extensa::kit::StandardGraphParams, kMaxGraphSegments, 1u> graphs_;
     // Bulk prefill runs up to kBulkTokens through one layer at a time, so each cold expert crosses PCIe once per
     // pass. Its workspace is borrowed from a contiguous run of expert cache slots and returned afterwards.
     // Dense layers and mixers still work on kBulkRows at a time.

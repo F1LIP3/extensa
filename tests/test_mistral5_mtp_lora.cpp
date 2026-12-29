@@ -3,6 +3,9 @@
 
 #include "extensa/core/safetensors.hpp"
 #include "extensa/core/win_compat.hpp"
+#include "extensa/kit/cuda_graph_manager.hpp"
+#include "extensa/kit/model_runner.hpp"
+#include "extensa/kit/workspace_binder.hpp"
 #include "extensa/models/mistral5/lora.hpp"
 #include "extensa/ops/tensor_views.hpp"
 #include "extensa/models/mistral5/mtp.hpp"
@@ -459,10 +462,268 @@ void test_lora_mapping_merge_and_scales() {
     }
 }
 
+struct MockKitEngine {
+    uint32_t ctx{64};
+    bool drafter{false};
+    int32_t next_tok{10};
+    std::vector<int32_t> scripted_spec;
+    size_t spec_idx{0};
+    int32_t last_fwd_tok{-1};
+    uint32_t fwd_calls{0};
+    uint32_t logits_requested{0};
+    uint32_t prefill_calls{0};
+    struct MockStats {
+        uint64_t prefill_gpu_tokens{0};
+        uint64_t chunk_forward_tokens{0};
+    };
+    MockStats st{};
+
+    uint32_t max_ctx() const { return ctx; }
+    bool has_drafter() const { return drafter; }
+    const MockStats& stats() const { return st; }
+
+    bool reset(std::string&) {
+        last_fwd_tok = -1;
+        return true;
+    }
+    bool forward_token(int32_t tok, bool compute_logits, std::string&) {
+        last_fwd_tok = tok;
+        ++fwd_calls;
+        if (compute_logits) ++logits_requested;
+        return true;
+    }
+    bool copy_logits_to_host(std::vector<float>& out_logits, std::string&) {
+        out_logits = {static_cast<float>(last_fwd_tok), static_cast<float>(fwd_calls), 3.5f, -1.25f};
+        return true;
+    }
+    bool sample_next(const extensa::SamplingParams&,
+                     const std::vector<int32_t>&,
+                     int32_t& out_tok,
+                     std::string&,
+                     const extensa::server::JsonGrammarRunner* = nullptr) {
+        out_tok = next_tok++;
+        return true;
+    }
+    bool forward_token_and_sample(int32_t tok,
+                                  const extensa::SamplingParams&,
+                                  const std::vector<int32_t>&,
+                                  int32_t& out_tok,
+                                  std::string&,
+                                  const extensa::server::JsonGrammarRunner* = nullptr) {
+        last_fwd_tok = tok;
+        ++fwd_calls;
+        out_tok = next_tok++;
+        return true;
+    }
+    bool speculative_step(int32_t anchor,
+                          uint32_t max_new,
+                          const extensa::SamplingParams&,
+                          const std::vector<int32_t>&,
+                          std::vector<int32_t>& out_toks,
+                          std::string&,
+                          extensa::server::JsonGrammarRunner* = nullptr) {
+        last_fwd_tok = anchor;
+        out_toks.clear();
+        for (uint32_t i = 0; i < std::min<uint32_t>(2u, max_new) && spec_idx < scripted_spec.size(); ++i) {
+            out_toks.push_back(scripted_spec[spec_idx++]);
+        }
+        return true;
+    }
+};
+static_assert(extensa::kit::ModelBackendConcept<MockKitEngine>);
+
+void test_kit_workspace_graph_runner() {
+    using namespace extensa::kit;
+
+    // 1. WorkspaceBinder: deterministic two-pass sizing vs binding parity, 256B alignment, zero-count & conditional slices.
+    {
+        float* a = reinterpret_cast<float*>(0x1);
+        uint16_t* b = nullptr;
+        void* c = reinterpret_cast<void*>(0x2);
+        int32_t* d = reinterpret_cast<int32_t*>(0x3);
+        void* e = nullptr;
+
+        auto bind_layout = [&](WorkspaceBinder& wb, bool want_d) {
+            wb.bind(a, 17);          // 68 B -> aligned to 256
+            wb.bind(b, 0);           // 0 B -> nullptr, no advance
+            wb.bind_raw(c, 513);     // 513 B -> aligned to 768
+            wb.bind_if(want_d, d, 3);
+            wb.bind_raw_if(!want_d, e, 100);
+        };
+
+        WorkspaceBinder sizing(nullptr);
+        CHECK(!sizing.is_binding());
+        bind_layout(sizing, /*want_d=*/true);
+        const uint64_t total_bytes = sizing.bytes();
+        CHECK(total_bytes == 256ull + 768ull + 256ull);
+        CHECK(a == nullptr && b == nullptr && c == nullptr && d == nullptr && e == nullptr);
+
+        alignas(256) std::vector<uint8_t> backing(total_bytes + 256u, 0u);
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(backing.data());
+        uint8_t* aligned_base = reinterpret_cast<uint8_t*>((raw + 255u) & ~uintptr_t(255u));
+
+        WorkspaceBinder binding(aligned_base);
+        CHECK(binding.is_binding());
+        bind_layout(binding, /*want_d=*/true);
+        CHECK(binding.bytes() == total_bytes);
+        CHECK(reinterpret_cast<uint8_t*>(a) == aligned_base);
+        CHECK(b == nullptr);
+        CHECK(static_cast<uint8_t*>(c) == aligned_base + 256u);
+        CHECK(reinterpret_cast<uint8_t*>(d) == aligned_base + 256u + 768u);
+        CHECK(e == nullptr);
+        CHECK((reinterpret_cast<uintptr_t>(a) & 255u) == 0u);
+        CHECK((reinterpret_cast<uintptr_t>(c) & 255u) == 0u);
+        CHECK((reinterpret_cast<uintptr_t>(d) & 255u) == 0u);
+    }
+
+    // 2. CudaGraphManager: POD params size, CPU-only state checks (zero CUDA runtime calls when uninitialized).
+    {
+        struct TestKey {
+            uint32_t batch{0};
+            uint8_t mode{0};
+            bool operator==(const TestKey&) const = default;
+        };
+        static_assert(sizeof(StandardGraphParams) == 64u);
+        CudaGraphManager<TestKey, StandardGraphParams, 4u, 2u> gm;
+        CHECK(!gm.is_initialized());
+        CHECK(gm.device_params() == nullptr);
+        CHECK(gm.cached_bucket_count() == 0u && gm.total_captures() == 0u && gm.total_replays() == 0u);
+
+        const TestKey k1{1u, 0u}, k2{4u, 2u};
+        CHECK(!gm.is_failed(k1));
+        gm.mark_failed(k1);
+        CHECK(gm.is_failed(k1) && !gm.is_failed(k2));
+
+        std::string gerr;
+        StandardGraphParams gp{};
+        CHECK(!gm.update_params(gp, nullptr, gerr) && !gerr.empty());
+        gerr.clear();
+        CHECK(!gm.run_or_capture(k2, 0u, 0u, nullptr, [](std::string&) { return true; }, gerr) && !gerr.empty());
+        gm.invalidate_graphs();
+        gm.release();
+        CHECK(!gm.is_failed(k1));
+    }
+
+    // 3. ModelRunner: load_prompt_ids_file, load_api_key_file, run_dump_logits_loop, run_generate_loop.
+    {
+        TempDir dir;
+        std::string err;
+
+        // Prompt IDs file: valid + malformed.
+        const auto ids_path = dir.path / "ids.txt";
+        {
+            std::ofstream ofs(ids_path);
+            ofs << "  1, 2,\n3\t42   99\r\n";
+        }
+        std::vector<int32_t> parsed_ids;
+        CHECK(load_prompt_ids_file(ids_path.string(), parsed_ids, err));
+        CHECK((parsed_ids == std::vector<int32_t>{1, 2, 3, 42, 99}));
+
+        const auto bad_ids_path = dir.path / "bad_ids.txt";
+        {
+            std::ofstream ofs(bad_ids_path);
+            ofs << "1, abc, 3";
+        }
+        CHECK(!load_prompt_ids_file(bad_ids_path.string(), parsed_ids, err) && !err.empty());
+
+        // API key file: skips blanks & comments, trims whitespace, rejects empty.
+        const auto keys_path = dir.path / "keys.txt";
+        {
+            std::ofstream ofs(keys_path);
+            ofs << "# header comment\n\n  sk-alpha-1  \r\n\t# second comment\nsk-beta-2\t\n";
+        }
+        std::vector<std::string> keys;
+        CHECK(load_api_key_file(keys_path.string(), keys, err));
+        CHECK((keys == std::vector<std::string>{"sk-alpha-1", "sk-beta-2"}));
+
+        const auto empty_keys_path = dir.path / "empty_keys.txt";
+        {
+            std::ofstream ofs(empty_keys_path);
+            ofs << "# only comment\n   \n";
+        }
+        CHECK(!load_api_key_file(empty_keys_path.string(), keys, err));
+
+        // run_dump_logits_loop: decode mode (skip_unwritten_logits=true) & prefill_stride mode.
+        const auto dump_path = dir.path / "logits.f32";
+        const std::vector<int32_t> prompt = {11, 22, 33, 44, 55};
+        {
+            MockKitEngine eng;
+            DumpLogitsResult res;
+            CHECK(run_dump_logits_loop(
+                eng, prompt, dump_path.string(), /*rows_from=*/2u, /*prefill_stride=*/0u,
+                /*skip_unwritten_logits=*/true,
+                [](uint32_t, std::string&) { return true; },
+                res, err));
+            CHECK(res.rows_written == 3u && res.row_floats == 4u);
+            CHECK(eng.fwd_calls == 5u && eng.logits_requested == 3u);
+            std::ifstream ifs(dump_path, std::ios::binary);
+            std::vector<float> dumped(3u * 4u, 0.0f);
+            ifs.read(reinterpret_cast<char*>(dumped.data()), static_cast<std::streamsize>(dumped.size() * sizeof(float)));
+            CHECK(ifs.good() && dumped[0] == 33.0f && dumped[4] == 44.0f && dumped[8] == 55.0f);
+        }
+        {
+            MockKitEngine eng;
+            DumpLogitsResult res;
+            std::vector<uint32_t> counts;
+            CHECK(run_dump_logits_loop(
+                eng, prompt, dump_path.string(), /*rows_from=*/1u, /*prefill_stride=*/2u,
+                /*skip_unwritten_logits=*/false,
+                [&](uint32_t count, std::string&) {
+                    counts.push_back(count);
+                    eng.last_fwd_tok = static_cast<int32_t>(count);
+                    eng.st.prefill_gpu_tokens += count;
+                    return true;
+                },
+                res, err));
+            CHECK((counts == std::vector<uint32_t>{3u, 5u}));
+            CHECK(res.rows_written == 2u && res.prefill_pure_gpu == 2u && res.prefill_gpu_tokens == 8u);
+        }
+
+        // run_generate_loop: non-speculative (EOS stop & max_tokens cap) + speculative (EOS stop).
+        extensa::SamplingParams sp{};
+        {
+            MockKitEngine eng;
+            eng.drafter = false;
+            eng.next_tok = 10;
+            std::vector<int32_t> gen, emitted;
+            double dec_sec = -1.0;
+            CHECK(run_generate_loop(
+                eng, /*max_tokens=*/5u, sp, /*eos_id=*/13, /*eot_id=*/99, nullptr,
+                [&](int32_t t) { emitted.push_back(t); },
+                gen, dec_sec, err));
+            CHECK((gen == std::vector<int32_t>{10, 11, 12}));
+            CHECK(emitted == gen && dec_sec >= 0.0);
+        }
+        {
+            MockKitEngine eng;
+            eng.drafter = true;
+            eng.next_tok = 20;
+            eng.scripted_spec = {21, 22, 23, 99, 25};
+            std::vector<int32_t> gen, emitted;
+            double dec_sec = -1.0;
+            CHECK(run_generate_loop(
+                eng, /*max_tokens=*/10u, sp, /*eos_id=*/98, /*eot_id=*/99, nullptr,
+                [&](int32_t t) { emitted.push_back(t); },
+                gen, dec_sec, err));
+            CHECK((gen == std::vector<int32_t>{20, 21, 22, 23}));
+            CHECK(emitted == gen && dec_sec >= 0.0);
+        }
+        {
+            MockKitEngine eng;
+            std::vector<int32_t> gen;
+            double dec_sec = -1.0;
+            CHECK(run_generate_loop(
+                eng, /*max_tokens=*/0u, sp, 1, 2, nullptr, [](int32_t) {}, gen, dec_sec, err));
+            CHECK(gen.empty() && dec_sec >= 0.0);
+        }
+    }
+}
+
 int run_tests() {
     test_mtp_math_and_cache();
     test_suffix_drafter();
     test_lora_mapping_merge_and_scales();
+    test_kit_workspace_graph_runner();
     if (g_failures == 0) {
         std::printf("Mistral 5 MTP/LoRA tests passed\n");
         return 0;

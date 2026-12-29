@@ -222,6 +222,7 @@ class ArchitectureTest(unittest.TestCase):
             "src/core/kit/spec_lookup.cpp",
             "src/core/kit/spec_cost.cpp",
             "src/core/kit/spec_tree.cpp",
+            "src/core/kit/cuda_graph_manager.cpp",
         ):
             self.assertIn(kit_src, q_cxx)
         for core_cu in (
@@ -246,6 +247,7 @@ class ArchitectureTest(unittest.TestCase):
             "src/core/kit/spec_lookup.cpp",
             "src/core/kit/spec_cost.cpp",
             "src/core/kit/spec_tree.cpp",
+            "src/core/kit/cuda_graph_manager.cpp",
         ):
             self.assertIn(kit_src, m_cxx)
         for core_cu in (

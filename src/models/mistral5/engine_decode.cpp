@@ -130,9 +130,12 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
         xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, cfg_.dim, false);
         xq_ptr = &xq;
     }
+    const int32_t* dyn_pos = (capturing_ && dsa_graph_active_ && &b != &mtp_ && graphs_.device_params())
+                                 ? &graphs_.device_params()->base_pos
+                                 : nullptr;
     if (!linear(b.wk, x_, k_, n, err, nullptr, xq_ptr) || !linear(b.wv, x_, v_, n, err, nullptr, xq_ptr) ||
-        !dsa_kv_append(k_, v_, false, b.kv, pos, n, s, err) || !linear(b.ik, x_, ik_, n, err, nullptr, xq_ptr) ||
-        !dsa_indexer_append_k(ik_, false, b.kgamma, b.kbias, b.index, pos, n, d.indexer_eps, s, err))
+        !dsa_kv_append(k_, v_, false, b.kv, pos, n, s, err, dyn_pos) || !linear(b.ik, x_, ik_, n, err, nullptr, xq_ptr) ||
+        !dsa_indexer_append_k(ik_, false, b.kgamma, b.kbias, b.index, pos, n, d.indexer_eps, s, err, dyn_pos))
         return false;
     if (keys_only)
         return true;
@@ -172,17 +175,24 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
         selection = selected_;
     }
     if (n == 1 || verifying_) {
-        // A window crossing the split threshold needs both single-token reduction orders.
-        const uint32_t prefix = pos < kDsaSplitMinPos ? std::min(n, kDsaSplitMinPos - pos) : 0u;
-        if (prefix && !dsa_mqa_decode(q_, false, b.kv, selection, out_, false, pos, prefix, d.n_heads, topk,
-                                      kDsaDefaultSoftmaxScale, split_, 1, s, err))
-            return false;
-        if (prefix < n) {
-            const size_t offset = size_t(prefix) * d.n_heads * kDsaHeadDim;
-            const auto* indices = selection ? selection + size_t(prefix) * topk : nullptr;
-            if (!dsa_mqa_decode(q_ + offset, false, b.kv, indices, out_ + offset, false, pos + prefix, n - prefix,
-                                d.n_heads, topk, kDsaDefaultSoftmaxScale, split_, kDsaSplits, s, err))
+        if (dyn_pos != nullptr) {
+            const uint32_t splits = (dsa_graph_mode_ == 2u) ? kDsaSplits : 1u;
+            if (!dsa_mqa_decode(q_, false, b.kv, nullptr, out_, false, pos, n, d.n_heads, topk,
+                                kDsaDefaultSoftmaxScale, split_, splits, s, err, dyn_pos))
                 return false;
+        } else {
+            // A window crossing the split threshold needs both single-token reduction orders.
+            const uint32_t prefix = pos < kDsaSplitMinPos ? std::min(n, kDsaSplitMinPos - pos) : 0u;
+            if (prefix && !dsa_mqa_decode(q_, false, b.kv, selection, out_, false, pos, prefix, d.n_heads, topk,
+                                          kDsaDefaultSoftmaxScale, split_, 1, s, err))
+                return false;
+            if (prefix < n) {
+                const size_t offset = size_t(prefix) * d.n_heads * kDsaHeadDim;
+                const auto* indices = selection ? selection + size_t(prefix) * topk : nullptr;
+                if (!dsa_mqa_decode(q_ + offset, false, b.kv, indices, out_ + offset, false, pos + prefix, n - prefix,
+                                    d.n_heads, topk, kDsaDefaultSoftmaxScale, split_, kDsaSplits, s, err))
+                    return false;
+            }
         }
     } else if (!dsa_mqa_prefill(q_, false, b.kv, selection, out_, false, pos, n, d.n_heads, topk,
                                 kDsaDefaultSoftmaxScale, bulk_n_ ? kv_ws_ : nullptr, s, err))
@@ -708,46 +718,18 @@ bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
     return write_and_prep_next(b.ffn, moe ? x_ : delta_);
 }
 
-// Replay blocks [begin, end) of a single-token (n==1) or verify (2<=n<=kVerifyGraphMaxBatch) step, capturing on first use.
+// Replay blocks [begin, end) of a single-token (n==1) or verify (2<=n<=kVerifyGraphMaxBatch) step,
+// capturing on first use via kit::CudaGraphManager (zero std::function overhead on hot replay).
 bool Mistral5Engine::run_graph(size_t begin, size_t end, uint32_t n, std::string& err) {
-    auto& exec = graphs_[n][begin];
-    auto eager = [&] {
+    const GraphKey key{n, dsa_graph_active_ ? dsa_graph_mode_ : static_cast<uint8_t>(0u), verifying_};
+    const uint32_t seg = static_cast<uint32_t>(begin);
+    if (seg >= kMaxGraphSegments || !graphs_.is_initialized()) {
         for (size_t j = begin; j < end; ++j)
             if (!run_block(j, n, err))
                 return false;
         return true;
-    };
-    if (!exec) {
-        // Instantiation can need an idle device, so no kernel may still be waiting for the host
-        // and any in-flight cold-cache H2D copies must be finished before capture begins.
-        if (!serve_routes(0, true, err) || !cuda_stream_sync(copy_stream_, err))
-            return false;
-        capturing_ = true;
-        bool ok = cuda_stream_begin_capture(stream_, err);
-        if (ok) {
-            ok = eager();
-            std::string end_err;
-            if (!cuda_stream_end_capture_instantiate(stream_, exec, end_err) && ok) {
-                err = end_err;
-                ok = false;
-            }
-        }
-        capturing_ = false;
-        if (!ok) {
-            // Nothing ran during capture, so the same blocks can still run eagerly.
-            cuda_graph_exec_destroy(exec);
-            exec = nullptr;
-            if (n > 1)
-                verify_graph_ = false;
-            else
-                graph_ = verify_graph_ = false;
-            std::fprintf(stderr, "[m5] graph capture (B=%u) failed, using eager: %s\n", n, err.c_str());
-            if (!cuda_stream_recover_capture(stream_, err) || !cuda_stream_recover_capture(moe_aux_stream_, err))
-                return false;
-            err.clear();
-            return eager();
-        }
     }
+
     size_t layers = 0;
     for (size_t j = begin; j < end; ++j)
         if (cfg_.blocks[j].ffn == FfnKind::Moe) {
@@ -756,20 +738,53 @@ bool Mistral5Engine::run_graph(size_t begin, size_t end, uint32_t n, std::string
                 ++layers;
         }
     const size_t cap = (n == 1) ? kMaxQueuedRoutes : std::max<size_t>(layers, kMaxQueuedRoutes / 2);
-    if (!serve_routes(cap - std::min(cap, layers), true, err) || !upload_slots(err) ||
-        !cuda_graph_launch(exec, stream_, err))
+
+    uint32_t cached_b = 0u, cached_e = 0u;
+    const bool already_cached = graphs_.has_cached_segment(key, seg, cached_b, cached_e);
+    if (!already_cached && !graphs_.is_failed(key)) {
+        // Instantiation can need an idle device, so drain mailbox waiters & cold-cache H2D before capture.
+        if (!serve_routes(0, true, err) || !cuda_stream_sync(copy_stream_, err))
+            return false;
+    }
+    if (!serve_routes(cap - std::min(cap, layers), true, err) || !upload_slots(err))
         return false;
-    ++graph_replays_;
-    for (size_t j = begin; j < end; ++j)
-        if (cfg_.blocks[j].ffn == FfnKind::Moe) {
-            const uint32_t ml = cfg_.blocks[j].moe_index;
-            if (ml < fully_resident_.size() && fully_resident_[ml]) {
-                stats_.expert_cache_hits += n * cfg_.moe.top_k;
-                stats_.decode_expert_hits += n * cfg_.moe.top_k;
-            } else {
-                routes_queued_.push_back({ml, n});
+
+    const uint64_t replays_before = graphs_.total_replays();
+    auto record_fn = [&](std::string& e) -> bool {
+        const bool was_failed = graphs_.is_failed(key);
+        capturing_ = !was_failed;
+        for (size_t j = begin; j < end; ++j) {
+            if (!run_block(j, n, e)) {
+                capturing_ = false;
+                return false;
             }
         }
+        capturing_ = false;
+        return true;
+    };
+    auto on_fail = [&](const GraphKey& fk, const std::string& cap_err) {
+        if (fk.batch > 1u)
+            verify_graph_ = false;
+        else
+            graph_ = verify_graph_ = false;
+        std::fprintf(stderr, "[m5] graph capture (B=%u, dsa=%u) failed, using eager: %s\n",
+                     fk.batch, unsigned(fk.dsa_mode), cap_err.c_str());
+    };
+    if (!graphs_.run_or_capture(key, seg, 0u, stream_, record_fn, err, 0u, moe_aux_stream_, on_fail))
+        return false;
+    if (graphs_.total_replays() > replays_before) {
+        graphs_.set_segment_meta(key, seg, static_cast<uint32_t>(begin), static_cast<uint32_t>(end));
+        for (size_t j = begin; j < end; ++j)
+            if (cfg_.blocks[j].ffn == FfnKind::Moe) {
+                const uint32_t ml = cfg_.blocks[j].moe_index;
+                if (ml < fully_resident_.size() && fully_resident_[ml]) {
+                    stats_.expert_cache_hits += n * cfg_.moe.top_k;
+                    stats_.decode_expert_hits += n * cfg_.moe.top_k;
+                } else {
+                    routes_queued_.push_back({ml, n});
+                }
+            }
+    }
     return true;
 }
 
@@ -825,13 +840,40 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
         if (!wide_write_dual_read_rmsnorm(p, stream_, err))
             return false;
     }
-    const bool can_graph = (n == 1 && !verifying_ && graph_) ||
-                           (verifying_ && verify_graph_ && n >= 2 && n <= kVerifyGraphMaxBatch);
+    const bool can_graph = ((n == 1 && !verifying_ && graph_) ||
+                            (verifying_ && verify_graph_ && n >= 2 && n <= kVerifyGraphMaxBatch)) &&
+                           graphs_.is_initialized();
+    const uint32_t pos_now = static_cast<uint32_t>(current_pos());
+    const bool dense_dsa_ok = can_graph && (pos_now + n <= cfg_.dsa.topk) &&
+                              ((pos_now + n <= kDsaSplitMinPos) || (pos_now >= kDsaSplitMinPos));
+    dsa_graph_active_ = dense_dsa_ok;
+    dsa_graph_mode_ = dense_dsa_ok ? ((pos_now >= kDsaSplitMinPos) ? 2u : 1u) : 0u;
+    if (dsa_graph_active_) {
+        extensa::kit::StandardGraphParams gp{};
+        gp.base_pos = current_pos();
+        gp.n_tok = n;
+        gp.is_sparse = 0u;
+        gp.has_hits = 1u;
+        if (!graphs_.update_params(gp, stream_, err))
+            return false;
+    }
+    const size_t max_seg_moe = (n == 1) ? kMaxQueuedRoutes : std::max<size_t>(1u, kMaxQueuedRoutes / 2);
     for (size_t j = 0; j < blocks_.size();) {
         size_t end = j;
-        if (can_graph)
-            while (end < blocks_.size() && blocks_[end].state)
+        if (can_graph) {
+            size_t unpinned_moe = 0;
+            while (end < blocks_.size() && (blocks_[end].state || dsa_graph_active_)) {
+                const bool is_unpinned_moe =
+                    (cfg_.blocks[end].ffn == FfnKind::Moe) &&
+                    !(cfg_.blocks[end].moe_index < fully_resident_.size() &&
+                      fully_resident_[cfg_.blocks[end].moe_index]);
+                if (is_unpinned_moe && unpinned_moe >= max_seg_moe && end > j)
+                    break;
+                if (is_unpinned_moe)
+                    ++unpinned_moe;
                 ++end;
+            }
+        }
         if (end > j ? !run_graph(j, end, n, err) : !run_block(j, n, err))
             return false;
         j = std::max(end, j + 1);
@@ -839,6 +881,7 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
         if (!serve_routes(0, false, err))
             return false;
     }
+    dsa_graph_active_ = false;
     // Catchup can overwrite scratch before the head runs. Only fuse a direct readout.
     gpu::Q8_1Vec head_q8{};
     const uint32_t head_rows = verifying_ ? n : 1u;

@@ -56,9 +56,7 @@ Mistral5Engine::~Mistral5Engine() {
     for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_, scan_stream_})
         if (s)
             cuda_stream_sync(s, ignored);
-    for (auto& gv : graphs_)
-        for (auto g : gv)
-            cuda_graph_exec_destroy(g);
+    graphs_.release();
     cuda_free_pinned_small(mail_);
     if (head_.q6.blocks)
         gpu::q6_unregister_bitplane(head_.q6.blocks);
@@ -77,16 +75,9 @@ Mistral5Engine::~Mistral5Engine() {
 // Run once to size, then again with the allocated base. Auxiliary MoE work has
 // independent storage so it can outlive the main stream's mixer scratch.
 uint64_t Mistral5Engine::workspace(uint8_t* base) {
-    uint64_t bytes = 0;
-    auto reserve = [&]<class T>(T*& p, uint64_t n) {
-        p = base ? reinterpret_cast<T*>(base + bytes) : nullptr;
-        bytes += (sizeof(T) * n + 255) & ~255ull;
-    };
-    auto scratch = [&](void*& p, uint64_t n) {
-        uint8_t* ptr;
-        reserve(ptr, n);
-        p = ptr;
-    };
+    extensa::kit::WorkspaceBinder binder(base);
+    auto reserve = [&]<class T>(T*& p, uint64_t n) { binder.bind(p, n); };
+    auto scratch = [&](void*& p, uint64_t n) { binder.bind_raw(p, n); };
     auto& d = cfg_.dsa;
     auto& m = cfg_.moe;
     // Dense scratch holds b rows. Residual streams, routing and expert latents hold every row of the pass.
@@ -232,7 +223,7 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
         reserve(kv_ws_, max_ctx());
     if (bulk_n_)
         reserve(bulk_stage_, 2 * kBulkStage * plan_.expert_slot_bytes);
-    return bytes;
+    return binder.bytes();
 }
 
 bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std::string& err) {
@@ -1099,8 +1090,8 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         const bool wanted = env && *env ? std::atoi(env) != 0 : vram_total >= (23ull << 30);
         graph_ = wanted && vram_total > (12ull << 30) && !serial_;
         verify_graph_ = graph_;
-        for (auto& gv : graphs_)
-            gv.resize(blocks_.size());
+        if (graph_ && !graphs_.init(kMaxGraphBuckets, err))
+            return false;
     }
     // Hybrid cold-miss execution: DMA mode keeps the pinned host store and the VRAM expert
     // cache, but computes cold misses on the CPU pool instead of stalling on PCIe weight DMA.

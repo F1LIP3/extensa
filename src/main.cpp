@@ -11,6 +11,7 @@
 #include "extensa/core/sampling.hpp"
 #include "extensa/core/runtime_config.hpp"
 #include "extensa/core/win_compat.hpp"
+#include "extensa/kit/model_runner.hpp"
 #include "extensa/server/engine_iface.hpp"
 #include "extensa/server/http_server.hpp"
 #include "extensa/server/json_grammar.hpp"
@@ -62,45 +63,8 @@ void print_doctor();
 
 namespace {
 
-bool load_api_key_file(const std::string& path, std::vector<std::string>& out_keys, std::string& err) {
-    out_keys.clear();
-#ifndef _WIN32
-    struct stat st{};
-    if (::stat(path.c_str(), &st) == 0 && (st.st_mode & 0077) != 0) {
-        std::fprintf(stderr,
-                     "[extensa] WARNING: api-key file '%s' has permissions %04o (group/other accessible); "
-                     "recommend: chmod 600 %s\n",
-                     path.c_str(), static_cast<unsigned>(st.st_mode & 0777), path.c_str());
-    }
-#endif
-    std::ifstream ifs(path);
-    if (!ifs.is_open()) {
-        err = "cannot open api-key file: " + path;
-        return false;
-    }
-    std::string line;
-    while (std::getline(ifs, line)) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
-            line.pop_back();
-        }
-        size_t start = 0;
-        while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) ++start;
-        std::string key = line.substr(start);
-        extensa::server::secure_wipe_string(line);
-        if (key.empty() || key[0] == '#') {
-            extensa::server::secure_wipe_string(key);
-            continue;
-        }
-        out_keys.push_back(std::move(key));
-    }
-    if (out_keys.empty()) {
-        err = "api-key file is empty: " + path;
-        return false;
-    }
-    return true;
-}
-
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+static_assert(extensa::kit::ModelBackendConcept<extensa::models::qwen4_moe::Qwen4Engine>);
 bool sleep_retain_env_enabled() {
     return extensa::env::parse_env_bool("EXTENSA_SLEEP_RETAIN_RAM", true);
 }
@@ -604,57 +568,14 @@ int cmd_generate_qwen4(const std::string& model_dir,
         }
     }
 
-    auto emit_tok = [&](int32_t tid) {
-        generated.push_back(tid);
-        if (grammar_runner) (void) grammar_runner->accept_token(tid);
-        const std::string piece = tok.decode_token(tid);
-        std::fwrite(piece.data(), 1, piece.size(), stdout);
-        std::fflush(stdout);
-    };
-
-    const auto t_dec0 = std::chrono::steady_clock::now();
-    if (max_tokens > 0) {
-        int32_t cur_tok = -1;
-        if (!eng.sample_next(sp, generated, cur_tok, err, grammar_runner.get())) {
-            std::fprintf(stderr, "\nsample error: %s\n", err.c_str());
-            return 1;
-        }
-        if (cur_tok != Qwen4A3BShape::kEosTokenId && cur_tok != Qwen4A3BShape::kEotTokenId) {
-            emit_tok(cur_tok);
-            std::vector<int32_t> step_toks;
-            while (generated.size() < max_tokens) {
-                if (eng.has_drafter()) {
-                    const uint32_t rem = max_tokens - static_cast<uint32_t>(generated.size());
-                    if (!eng.speculative_step(cur_tok, rem, sp, generated, step_toks, err, grammar_runner.get())) {
-                        std::fprintf(stderr, "\nspeculative decode error: %s\n", err.c_str());
-                        return 1;
-                    }
-                    bool hit_eos = false;
-                    for (int32_t t : step_toks) {
-                        if (t == Qwen4A3BShape::kEosTokenId || t == Qwen4A3BShape::kEotTokenId) {
-                            hit_eos = true;
-                            break;
-                        }
-                        emit_tok(t);
-                        cur_tok = t;
-                        if (generated.size() >= max_tokens) break;
-                    }
-                    if (hit_eos) break;
-                } else {
-                    if (!eng.forward_token_and_sample(cur_tok, sp, generated, cur_tok, err, grammar_runner.get())) {
-                        std::fprintf(stderr, "\ndecode error: %s\n", err.c_str());
-                        return 1;
-                    }
-                    if (cur_tok == Qwen4A3BShape::kEosTokenId || cur_tok == Qwen4A3BShape::kEotTokenId) {
-                        break;
-                    }
-                    emit_tok(cur_tok);
-                }
-            }
-        }
+    double dec_sec = 0.0;
+    if (!kit::run_generate_loop(eng, tok, max_tokens, sp,
+                                Qwen4A3BShape::kEosTokenId, Qwen4A3BShape::kEotTokenId,
+                                grammar_runner.get(), generated, dec_sec, err)) {
+        std::fprintf(stderr, "\ndecode error: %s\n", err.c_str());
+        return 1;
     }
     std::printf("\n");
-    const double dec_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
     const auto ds = eng.stats();
     const double hit_pct = 100.0 * ds.expert_cache_hits /
                            std::max<uint64_t>(1, ds.expert_cache_hits + ds.expert_cache_misses);
@@ -825,55 +746,28 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
     if (extensa::env::parse_env_bool("EXTENSA_DETERMINISTIC_PREFILL", true)) {
         eng.set_deterministic_prefill(true);
     }
-    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
-    if (!ofs) {
-        std::fprintf(stderr, "cannot open --out %s\n", out_path.c_str());
-        return 1;
-    }
-    std::vector<float> row;
-    uint64_t prefill_gpu_total = 0, prefill_chunk_total = 0, prefill_pure_gpu = 0;
-    const size_t steps = prefill_stride ? (ids.size() - rows_from) / prefill_stride : ids.size();
-    for (size_t i = 0; i < steps; ++i) {
-        if (prefill_stride) {
-            // Call the cold path of prefill_cached directly, bypassing RAM and disk prefix lookups.
-            const auto count = static_cast<uint32_t>(rows_from + (i + 1) * prefill_stride);
-            const uint64_t gpu0 = eng.stats().prefill_gpu_tokens;
-            const uint64_t chunk0 = eng.stats().chunk_forward_tokens;
-            if (!eng.reset(err) || !eng.forward_batch(ids.data(), count, /*compute_last_logits=*/true, err)) {
-                std::fprintf(stderr, "prefill error at length %u: %s\n", count, err.c_str());
-                return 1;
-            }
-            const uint64_t gpu_d = eng.stats().prefill_gpu_tokens - gpu0;
-            const uint64_t chunk_d = eng.stats().chunk_forward_tokens - chunk0;
-            prefill_gpu_total += gpu_d;
-            prefill_chunk_total += chunk_d;
-            if (gpu_d == count && chunk_d == 0u) ++prefill_pure_gpu;
-        } else if (!eng.forward_token(ids[i], /*compute_logits=*/true, err)) {
-            std::fprintf(stderr, "forward_token error at %zu: %s\n", i, err.c_str());
-            return 1;
-        }
-        if (!prefill_stride && i < rows_from) continue;  // the token still ran; only its row is not written
-        if (!eng.copy_logits_to_host(row, err)) {
-            std::fprintf(stderr, "copy_logits error: %s\n", err.c_str());
-            return 1;
-        }
-        ofs.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size() * sizeof(float)));
-    }
-    ofs.flush();
-    if (!ofs) {
-        std::fprintf(stderr, "write error on --out %s\n", out_path.c_str());
+    kit::DumpLogitsResult dump_res;
+    if (!kit::run_dump_logits_loop(
+            eng, ids, out_path, rows_from, prefill_stride, /*skip_unwritten_logits=*/false,
+            [&](uint32_t count, std::string& perr) {
+                return eng.reset(perr) && eng.forward_batch(ids.data(), count, /*compute_last_logits=*/true, perr);
+            },
+            dump_res, err)) {
+        std::fprintf(stderr, "dump-logits error: %s\n", err.c_str());
         return 1;
     }
     if (prefill_stride) {
         std::fprintf(stderr, "[extensa] dumped %zu prefill logit rows (%zu floats each, stride=%u, rows_from=%llu) to %s\n",
-                     steps, row.size(), prefill_stride, static_cast<unsigned long long>(rows_from), out_path.c_str());
+                     dump_res.rows_written, dump_res.row_floats, prefill_stride,
+                     static_cast<unsigned long long>(rows_from), out_path.c_str());
         std::fprintf(stderr, "[extensa] prefill coverage: %llu/%zu probes fully on GPU prefill; tokens gpu=%llu chunked=%llu\n",
-                     static_cast<unsigned long long>(prefill_pure_gpu), steps,
-                     static_cast<unsigned long long>(prefill_gpu_total), static_cast<unsigned long long>(prefill_chunk_total));
+                     static_cast<unsigned long long>(dump_res.prefill_pure_gpu), dump_res.rows_written,
+                     static_cast<unsigned long long>(dump_res.prefill_gpu_tokens),
+                     static_cast<unsigned long long>(dump_res.prefill_chunk_tokens));
         return 0;
     }
     std::fprintf(stderr, "[extensa] dumped %zu logit rows (%zu floats each, rows %llu..%zu) to %s (slots=%u)\n",
-                 ids.size() - static_cast<size_t>(rows_from), row.size(), static_cast<unsigned long long>(rows_from),
+                 dump_res.rows_written, dump_res.row_floats, static_cast<unsigned long long>(rows_from),
                  ids.size() - 1, out_path.c_str(), w.expert_cache_slots);
     return 0;
 }
@@ -944,7 +838,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
 
     std::vector<std::string> api_keys;
     if (!api_key_file.empty()) {
-        if (!load_api_key_file(api_key_file, api_keys, err)) {
+        if (!kit::load_api_key_file(api_key_file, api_keys, err)) {
             std::fprintf(stderr, "error: %s\n", err.c_str());
             return 1;
         }
@@ -1228,6 +1122,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
 
 #ifdef EXTENSA_MODEL_MISTRAL5
 namespace m5 = extensa::models::mistral5;
+static_assert(extensa::kit::ModelBackendConcept<m5::Mistral5Engine>);
 
 int inspect_mistral5(const std::string& dir, const m5::EngineOptions& opt, std::string& err) {
     m5::Mistral5Config cfg;
@@ -1259,7 +1154,7 @@ int inspect_mistral5(const std::string& dir, const m5::EngineOptions& opt, std::
 }
 
 int serve_mistral5(const std::string& dir, const m5::EngineOptions& opt, extensa::server::ServerConfig& sc,
-                   bool lazy, std::string& err) {
+                   const std::string& api_key_file, bool lazy, std::string& err) {
     using namespace extensa;
     tokenizer::TiktokenTokenizer tok;
     if (!tok.load(dir, err)) return 1;
@@ -1287,8 +1182,7 @@ int serve_mistral5(const std::string& dir, const m5::EngineOptions& opt, extensa
         engine.reset();
         return cuda_device_reset();
     };
-    if (!lazy && !hooks.ensure_awake(err)) return 1;
-    return server::run_openai_server(hooks, tok, sc, err);
+    return kit::run_serve_harness(hooks, tok, sc, api_key_file, lazy, err);
 }
 
 int run_mistral5(const std::string& cmd, const std::string& dir, const m5::EngineOptions& opt,
@@ -1336,21 +1230,15 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
     }
     if (ids.size() > engine.max_ctx()) { err = "prompt exceeds context"; return 2; }
     if (dump) {
-        std::ofstream out(path, std::ios::binary);
-        if (!out) { err = "cannot open logit output"; return 1; }
-        std::vector<float> row;
-        size_t steps = stride ? (ids.size() - from) / stride : ids.size();
-        for (size_t j = 0; j < steps; ++j) {
-            if (stride) {
-                if (!engine.prefill(std::span(ids).first(from + (j + 1) * stride), err)) return 1;
-            } else {
-                if (!engine.forward_token(ids[j], j >= from, err)) return 1;
-                if (j < from) continue;
-            }
-            if (!engine.copy_logits_to_host(row, err)) return 1;
-            out.write(reinterpret_cast<const char*>(row.data()), row.size() * sizeof(float));
+        kit::DumpLogitsResult dump_res;
+        if (!kit::run_dump_logits_loop(
+                engine, ids, path, from, stride, /*skip_unwritten_logits=*/true,
+                [&](uint32_t count, std::string& perr) {
+                    return engine.prefill(std::span(ids).first(count), perr);
+                },
+                dump_res, err)) {
+            return 1;
         }
-        if (!out.flush()) { err = "logit write failed"; return 1; }
         return 0;
     }
     using Clock = std::chrono::steady_clock;
@@ -1359,31 +1247,11 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
     auto ready = Clock::now();
     std::vector<int32_t> generated;
     limit = std::min<uint32_t>(limit, engine.max_ctx() - ids.size() + 1);
-    generated.reserve(limit);
-    std::vector<int32_t> step;
-    step.reserve(4);
-    bool stop = false;
-    while (!stop && generated.size() < limit) {
-        step.clear();
-        if (generated.empty()) {
-            step.resize(1);
-            if (!engine.sample_next(sampling, generated, step.front(), err)) return 1;
-        } else if (engine.has_drafter()) {
-            if (!engine.speculative_step(generated.back(), limit - generated.size(), sampling, generated, step, err)) return 1;
-        } else {
-            step.resize(1);
-            if (!engine.forward_token_and_sample(generated.back(), sampling, generated, step.front(), err)) return 1;
-        }
-        for (auto token : step) {
-            if (token == tok.eos_token_id() || token == tok.eot_token_id()) {
-                stop = true;
-                break;
-            }
-            generated.push_back(token);
-            auto piece = tok.decode_token(token);
-            std::fwrite(piece.data(), 1, piece.size(), stdout);
-        }
-        std::fflush(stdout);
+    double tg = 0.0;
+    if (!kit::run_generate_loop(engine, tok, limit, sampling,
+                                tok.eos_token_id(), tok.eot_token_id(), nullptr,
+                                generated, tg, err)) {
+        return 1;
     }
     if (profile) {
         const auto& stats = engine.stats();
@@ -1393,9 +1261,8 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
                      (unsigned long long)engine.graph_replays());
     }
     double pp = std::chrono::duration<double>(ready - start).count();
-    double tg = std::chrono::duration<double>(Clock::now() - ready).count();
     std::fprintf(stderr, "\nPP %.2f tok/s (%zu), TG %.2f tok/s (%zu)\n",
-                 ids.size() / pp, ids.size(), generated.size() / tg, generated.size());
+                 ids.size() / pp, ids.size(), generated.size() / std::max(tg, 1e-9), generated.size());
     return 0;
 }
 #endif
@@ -1437,32 +1304,10 @@ int main(int argc, char** argv) {
 
     std::vector<int32_t> pretokenized_ids;
     if (!opts.prompt_ids_file.empty()) {
-        std::ifstream ifs(opts.prompt_ids_file, std::ios::binary);
-        if (!ifs) {
-            std::fprintf(stderr, "cannot open --prompt-ids-file: %s\n", opts.prompt_ids_file.c_str());
+        std::string pid_err;
+        if (!extensa::kit::load_prompt_ids_file(opts.prompt_ids_file, pretokenized_ids, pid_err)) {
+            std::fprintf(stderr, "%s\n", pid_err.c_str());
             return 2;
-        }
-        std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        size_t pos = 0;
-        while (pos < txt.size()) {
-            while (pos < txt.size() && (txt[pos] == ',' || txt[pos] == ' ' || txt[pos] == '\n' || txt[pos] == '\r' || txt[pos] == '\t')) {
-                ++pos;
-            }
-            if (pos >= txt.size()) break;
-            size_t end = pos;
-            while (end < txt.size() && txt[end] >= '0' && txt[end] <= '9') ++end;
-            if (end == pos) {
-                std::fprintf(stderr, "malformed token ID in --prompt-ids-file at byte %zu\n", pos);
-                return 2;
-            }
-            int32_t tid = -1;
-            const auto token = std::from_chars(txt.data() + pos, txt.data() + end, tid);
-            if (token.ec != std::errc{} || token.ptr != txt.data() + end) {
-                std::fprintf(stderr, "invalid/out-of-range token ID in --prompt-ids-file at byte %zu\n", pos);
-                return 2;
-            }
-            pretokenized_ids.push_back(tid);
-            pos = end;
         }
     }
 
@@ -1553,9 +1398,7 @@ int main(int argc, char** argv) {
             sc.idle_sleep_sec = opts.idle_sleep_sec;
             sc.sse_keepalive_ms = opts.sse_keepalive_ms;
             sc.cors_origin = opts.cors_origin;
-            if (!opts.api_key_file.empty() && !load_api_key_file(opts.api_key_file, sc.api_keys, err)) rc = 1;
-            else rc = serve_mistral5(opts.model_dir, opt, sc, opts.lazy_start, err);
-            for (auto& key : sc.api_keys) extensa::server::secure_wipe_string(key);
+            rc = serve_mistral5(opts.model_dir, opt, sc, opts.api_key_file, opts.lazy_start, err);
         } else {
             rc = run_mistral5(opts.cmd, opts.model_dir, opt, opts.prompt, std::move(pretokenized_ids), opts.raw_prompt, opts.effort,
                               opts.out_path, opts.rows_from, opts.prefill_stride, opts.max_tokens,

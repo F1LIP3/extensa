@@ -57,6 +57,7 @@ CORE_CXX = [
     "src/core/kit/spec_lookup.cpp",
     "src/core/kit/spec_cost.cpp",
     "src/core/kit/spec_tree.cpp",
+    "src/core/kit/cuda_graph_manager.cpp",
     "src/tokenizer/tiktoken_bpe.cpp",
     "src/server/json_grammar.cpp",
     *HTTP_SERVER_CXX,

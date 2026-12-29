@@ -117,7 +117,8 @@ bool dsa_indexer_append_k(const void* k_raw_dev,
                           uint32_t batch,
                           float eps,
                           void* stream,
-                          std::string& err);
+                          std::string& err,
+                          const int32_t* base_pos_dev = nullptr);
 
 // Prepare indexer queries q_raw [batch, H_idx, 128] (BF16 or FP32) and FP32 w_raw [batch, H_idx]:
 //   1. Upward power-of-two FP8 E4M3 quantization per head (block 128, amax_floor = 1e-10) -> q_fp8_dev
@@ -204,7 +205,8 @@ bool dsa_kv_append(const void* k_in_dev,
                    uint64_t base_pos,
                    uint32_t batch,
                    void* stream,
-                   std::string& err);
+                   std::string& err,
+                   const int32_t* base_pos_dev = nullptr);
 
 // Dequantize [0 .. num_rows - 1] rows of 528 B FP8 KV cache into a contiguous 1024 B BF16 workspace
 // (used by prefill BF16 gather crossover when batch * 256 > max_seq).
@@ -254,7 +256,8 @@ bool dsa_mqa_decode(const void* q_dev,
                     void* splitk_ws_dev,
                     uint32_t num_splits,
                     void* stream,
-                    std::string& err);
+                    std::string& err,
+                    const int32_t* base_pos_dev = nullptr);
 
 // Sparse/Dense MQA Prefill — Direct-FP8 sparse gather path (factors 4 pow2 scales out of 128-wide dots).
 // Also supports BF16 KV if kv.format == Bf16_1024.
