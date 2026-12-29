@@ -173,9 +173,11 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     else
         routing_ = nullptr;
     const gpu::MxFp4Path grouped_path =
-        bulk_n_ ? ((gpu::mxfp4_prefill_moe_v2_enabled() && (l % 128 == 0) && (i % 128 == 0))
-                       ? gpu::MxFp4Path::BlackwellW4A8
-                       : gpu::MxFp4Path::Auto)
+        bulk_n_ ? (bulk_path_ == gpu::MxFp4Path::PortableW4A16
+                       ? gpu::MxFp4Path::PortableW4A16
+                       : ((gpu::mxfp4_prefill_moe_v2_enabled() && (l % 128 == 0) && (i % 128 == 0))
+                              ? gpu::MxFp4Path::BlackwellW4A8
+                              : gpu::MxFp4Path::Auto))
                 : gpu::MxFp4Path::PortableW4A16;
     const uint64_t decode_tc_bytes =
         !bulk_n_ ? gpu::mxfp4_decode_tc_scratch_bytes(window_rows(), window_rows() * m.top_k, l, i) : 0ull;
@@ -314,6 +316,9 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     } else {
         prefill_fp8_dense_ = fp8_ok ? PrefillFp8DenseMode::All : PrefillFp8DenseMode::Off;
     }
+    if (const char* w4a16_env = std::getenv("EXTENSA_M5_BULK_MOE_W4A16");
+        w4a16_env && *w4a16_env && std::atoi(w4a16_env) != 0)
+        bulk_path_ = gpu::MxFp4Path::PortableW4A16;
     MemoryPlanOptions o;
     o.ctx_tokens = opts.ctx_tokens;
     o.dense_mode = opts.dense_mode;

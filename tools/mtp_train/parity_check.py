@@ -240,9 +240,35 @@ def run_parity_gate(
 
     ref = ExplicitFp32MtpReference(layer)
     cache = _StepCache()
-    # Hoist lm_head_weight once onto device (avoids re-casting 3 GiB per step in the 256x3 loop).
-    lm_dtype = torch.bfloat16 if lm_head_weight.dtype == torch.bfloat16 else torch.float32
-    lm_head_dev = lm_head_weight.to(device=device, dtype=lm_dtype)
+    # Keep lm_head compact (BF16 = 1.5 GiB on device) and compute exact FP32 matvec in 32K-row tiles (~384 MiB temp).
+    lm_store_dtype = torch.bfloat16 if lm_head_weight.dtype == torch.bfloat16 else torch.float32
+    lm_head_dev = lm_head_weight.to(device=device, dtype=lm_store_dtype)
+    vocab_size = lm_head_dev.shape[0]
+    lm_tile_rows = 32768
+
+    def _compare_logits_fp32(v_out: torch.Tensor, v_ref: torch.Tensor) -> tuple[float, int, int]:
+        pair = torch.stack((v_out, v_ref), dim=0)  # [2, D] fp32
+        max_diff = 0.0
+        best_out_val = float("-inf")
+        best_out_id = -1
+        best_ref_val = float("-inf")
+        best_ref_id = -1
+        for start in range(0, vocab_size, lm_tile_rows):
+            end = min(start + lm_tile_rows, vocab_size)
+            tile_f32 = lm_head_dev[start:end].float()
+            logits = F.linear(pair, tile_f32)
+            diff = float((logits[0] - logits[1]).abs().max().item())
+            if diff > max_diff:
+                max_diff = diff
+            ov, oi = logits[0].max(dim=-1)
+            if float(ov.item()) > best_out_val:
+                best_out_val = float(ov.item())
+                best_out_id = start + int(oi.item())
+            rv, ri = logits[1].max(dim=-1)
+            if float(rv.item()) > best_ref_val:
+                best_ref_val = float(rv.item())
+                best_ref_id = start + int(ri.item())
+        return max_diff, best_out_id, best_ref_id
 
     cos_vals: list[float] = []
     logit_diffs: list[float] = []
@@ -277,15 +303,12 @@ def run_parity_gate(
             cos = float(F.cosine_similarity(out_vec.unsqueeze(0), ref_h.unsqueeze(0), dim=-1).item())
             cos_vals.append(cos)
 
-            out_logits = F.linear(out_vec.to(lm_dtype), lm_head_dev).float()
-            ref_logits = F.linear(ref_h.to(lm_dtype), lm_head_dev).float()
-            logit_diffs.append(float((out_logits - ref_logits).abs().max().item()))
-
-            pred_id = int(out_logits.argmax().item())
+            max_diff_step, pred_id, ref_id_computed = _compare_logits_fp32(out_vec, ref_h)
+            logit_diffs.append(max_diff_step)
             if ref_draft_tokens is not None and depth == 0:
                 ref_id = int(ref_draft_tokens[t].item())
             else:
-                ref_id = int(ref_logits.argmax().item())
+                ref_id = ref_id_computed
             top1_matches += int(pred_id == ref_id)
             top1_total += 1
 
