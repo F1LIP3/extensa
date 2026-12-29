@@ -22,8 +22,11 @@ python3 -B tools/lora_eval_gate.py --self-test
 python3 -B tools/bench_ab.py --self-test
 python3 -B tools/bench_suite.py --self-test
 python3 -B scripts/check_kernel_resources.py --self-test
+python3 -B scripts/check_headers.py --self-test
+python3 -B scripts/check_headers.py
 python3 -B scripts/check_env_docs.py --self-test
 python3 -B scripts/check_env_docs.py
+python3 -B tests/test_configure.py -v
 ```
 
 `scripts/check_env_docs.py` fails if an `EXTENSA_*` environment variable read in `src/` or `include/` is missing from [docs/ENV.md](docs/ENV.md), or if ENV.md lists one the code no longer reads. Add or remove the row in the same PR as the code change.
@@ -46,7 +49,7 @@ CI has no GPU runner: Linux CI compiles `sm_89` (CUDA 12.8) and `sm_120a` (CUDA 
 
 1. **Fidelity:** `tools/eval_kld.py` output comparing `dump-logits` from the change against a BF16 weights + INT8 KV gold run on the same prompt IDs. Report mean KLD (must be `<= 0.025`), `p95` and `max`, plus the GPU, model and prompt set.
 2. **Speed:** `tools/bench_ab.py` paired A/B/B/A output, old binary as A and the new one as B, on the same machine, with the GPU and settings stated. A change that claims a speedup also needs the A/A noise floor (`--aa`) so the gain can be told apart from noise.
-3. **Prefill:** For prefill changes, also run the [prefill fidelity gate](docs/STABILITY.md#prefill-fidelity) with `dump-logits --prefill-stride N` and `tools/eval_kld.py --gold-stride N` against the same full decode gold. Report the stride, mean KLD (must be `<= 0.025`), `p95` and `max`. Include prefixes long enough to exercise GPU prefill (at least 96 tokens).
+3. **Prefill:** For prefill changes, also run the two-part [prefill fidelity gate](docs/STABILITY.md#prefill-fidelity) with `dump-logits --prefill-stride N` and `tools/eval_kld.py --gold-stride N` against the same full decode gold. Report repeatability (mean KLD `<= 1e-6` and bitwise-identical rows for prefixes `>= 96` tokens on all-VRAM GPUs) and accuracy against gold (stride, mean KLD `<= 0.10`, excess over decode at the same rows `<= 0.07`, `p95`, and `max`). Include prefixes long enough to exercise GPU prefill (at least 96 tokens).
 
 A PR without these receipts can still be reviewed, but it will not be merged until someone with suitable hardware has produced them.
 

@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 
-DEFAULT_MODEL = os.path.expanduser("~/.local/share/models/qwen4-35b-a3b-nvfp4")
+DEFAULT_MODEL = os.path.expanduser("~/.local/share/extensa/base")
 
 # Regexes matching Extensa stderr telemetry (src/main.cpp, engine_prefill.cpp, weights.cpp)
 RE_PREFILL = re.compile(

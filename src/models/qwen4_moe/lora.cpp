@@ -9,7 +9,15 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+// GCC libstdc++ <regex> emits a false-positive -Wmaybe-uninitialized inside _NFA::_M_insert_* under -O1 -fsanitize=address.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
 #include <regex>
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include <vector>
 
 namespace extensa::models::qwen4_moe {

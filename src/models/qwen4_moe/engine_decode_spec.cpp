@@ -358,7 +358,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     std::vector<int32_t> base_pen_ids;
     std::vector<uint32_t> base_pen_counts;
     bool base_pen_on_gpu = false;
-    constexpr size_t kMaxGpuPenUnique = gpu_pen_unique_cap<Qwen4Engine>();
+    constexpr size_t kPenUniqueCap = gpu_pen_unique_cap<Qwen4Engine>();
     if (has_rep_pen && !recent_tokens.empty()) {
         std::vector<int32_t> sorted_rec;
         sorted_rec.reserve(recent_tokens.size());
@@ -376,7 +376,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             base_pen_counts.push_back(cnt);
             i += cnt;
         }
-        if (d_pen_ids_ && d_pen_counts_ && base_pen_ids.size() <= kMaxGpuPenUnique && !base_pen_ids.empty()) {
+        if (d_pen_ids_ && d_pen_counts_ && base_pen_ids.size() <= kPenUniqueCap && !base_pen_ids.empty()) {
             if (!cuda_copy_h2d_async(d_pen_ids_, base_pen_ids.data(), base_pen_ids.size() * sizeof(int32_t), stream_, err))
                 return false;
             if (!cuda_copy_h2d_async(d_pen_counts_, base_pen_counts.data(), base_pen_counts.size() * sizeof(uint32_t), stream_, err))

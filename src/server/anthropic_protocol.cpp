@@ -397,7 +397,8 @@ bool parse_anthropic_messages_request(std::string_view body,
             bool user_cache_bp = false;
             for (const auto& blk : cv->as_array()) {
                 if (!blk.is_object()) return fail(err_type, err_msg, "content block must be an object");
-                const bool blk_cache_bp = (blk.get("cache_control") && blk.get("cache_control")->is_object());
+                const auto* cc = blk.get("cache_control");
+                const bool blk_cache_bp = (cc && cc->is_object());
                 const auto* btv = blk.get("type");
                 if (!btv || !btv->is_string()) return fail(err_type, err_msg, "content block requires string type");
                 const std::string& btype = btv->as_string();

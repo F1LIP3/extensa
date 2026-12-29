@@ -9,6 +9,15 @@ This file holds the chronological milestone log and the detailed architecture no
 - "Bit-exact" or "`0.00e+00`" means zero measured divergence from the path it replaces. Only such claims use that wording.
 - Earlier versions of the README quoted `12–16×`, `~165×` and `~189×` speedups over `llama.cpp`. Those were ratios against reference figures (`10–15 tok/s` decode, `~30 tok/s` prefill for `Q4_K_XL`), not controlled same-run comparisons, and the large ratios applied only to cold prefill. They are kept below only where they are part of the historical record, with that qualification.
 
+## `v0.8.2` → `v0.9.0` — `--lazy-start`, deterministic prefill gate, `doctor`, installer & Wave 5.5 hardening
+
+Shipped changes:
+
+- **`serve --lazy-start` & cold streaming wakes:** Starts listening (`READY=1`) with `0 MiB` VRAM and loads the model on the first authenticated inference POST; streams early SSE headers and keepalive comments during cold loads and `--idle-sleep` wakes, returning in-stream terminal errors or HTTP 503 and cleaning up partial CUDA state on failed loads.
+- **Deterministic batched prefill & two-part prefill gate:** Added `EXTENSA_DETERMINISTIC_PREFILL` (on by default in `dump-logits`) with order-independent fixed-point routed-MoE accumulation and `dump-logits --prefill-stride N`, recalibrating the prefill fidelity gate around exact repeatability (`<= 1e-6`, bitwise `>= 96`-token rows) plus gold accuracy (`<= 0.10` mean, `<= 0.07` excess over decode).
+- **Onboarding & diagnostics:** Added `extensa doctor` concise diagnostics, the verified Linux `install.sh` installer, and `configure.py --launcher=ccache` cross-worktree caching.
+- **Tooling & engine hygiene:** Added `scripts/check_kernel_resources.py` (with anonymous-namespace hash normalization), retired dead Wave 5 toggles and legacy overrides, cached token-loop env switches at engine init, and split the largest test files along the `test_main.cpp` registry.
+
 ## `v0.8.1` → `v0.8.2` — idle-sleep prompt persistence, P-1 capabilities, SSE keepalives, XDG warm profiles & CLI hardening
 
 Shipped changes:

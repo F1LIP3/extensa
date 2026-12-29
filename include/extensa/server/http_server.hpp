@@ -66,6 +66,7 @@ struct ServerConfig {
     uint32_t default_max_tokens{4096};
     uint32_t max_ctx{16384};
     uint32_t idle_sleep_sec{0};       // 0 = stay loaded forever
+    uint32_t idle_sleep_ms_override{0};  // test-only sub-second idle-sleep override (0 = use idle_sleep_sec * 1000)
     float default_temperature{0.7f};
     float default_top_p{0.95f};
     int32_t default_top_k{40};

@@ -1,9 +1,50 @@
-"""Architecture detection without a GPU or driver."""
+"""Unit tests for configure.py without a GPU or driver."""
 import subprocess
+import sys
 import unittest
+from pathlib import Path
 from unittest.mock import mock_open, patch
 
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 import configure
+
+
+def _linux_args(**overrides):
+    defaults = {
+        "launcher": "none",
+        "ccache_base_dir": None,
+        "asan": False,
+        "ubsan": False,
+        "tsan": False,
+        "debug": False,
+        "portable": True,
+        "lto": False,
+        "werror": False,
+        "cxx": "g++",
+        "cuda_path": "/opt/cuda",
+        "cuda_arch": "89",
+        "out": "build.ninja",
+    }
+    defaults.update(overrides)
+    return type("Args", (), defaults)()
+
+
+def _win_args(**overrides):
+    defaults = {
+        "pcre2_dir": "C:\\pcre2",
+        "pcre2_static": False,
+        "static": False,
+        "cuda_path": "C:\\CUDA\\v12.8",
+        "cuda_arch": "89",
+        "debug": False,
+        "werror": False,
+        "out": "build.ninja",
+    }
+    defaults.update(overrides)
+    return type("Args", (), defaults)()
 
 
 class ArchitectureTest(unittest.TestCase):
@@ -27,17 +68,38 @@ class ArchitectureTest(unittest.TestCase):
 
     @patch("configure.detect_pcre2_windows", return_value=("C:\\pcre2", "pcre2-8.lib", False, False))
     @patch("configure.git_revision", return_value="testrev")
-    def test_windows_stack_reserve(self, _rev, _pcre2):
-        args = type("Args", (), {
-            "pcre2_dir": "C:\\pcre2",
-            "pcre2_static": False,
-            "static": False,
-            "cuda_path": "C:\\CUDA\\v12.8",
-            "cuda_arch": "89",
-            "debug": False,
-            "out": "build.ninja",
-        })()
-        lines, _ = configure.generate_windows_ninja(args, ["qwen4_moe"], [], [], [])
+    def test_windows_stack_reserve_and_werror(self, _rev, _pcre2):
+        lines, _ = configure.generate_windows_ninja(_win_args(werror=False), ["qwen4_moe"], [], [], [])
         ldflags = [line for line in lines if line.startswith("ldflags = ")]
+        cxxflags = [line for line in lines if line.startswith("cxxflags = ")]
         self.assertEqual(len(ldflags), 1)
         self.assertIn("/STACK:8388608", ldflags[0])
+        self.assertEqual(len(cxxflags), 1)
+        self.assertNotIn("/WX", cxxflags[0])
+
+        lines_w, _ = configure.generate_windows_ninja(_win_args(werror=True), ["qwen4_moe"], [], [], [])
+        cxxflags_w = [line for line in lines_w if line.startswith("cxxflags = ")][0]
+        self.assertIn("/WX", cxxflags_w)
+
+    @patch("configure.git_revision", return_value="testrev")
+    def test_linux_warnings_and_werror(self, _rev):
+        lines, _ = configure.generate_linux_ninja(_linux_args(werror=False), ["qwen4_moe"], [], [], [])
+        cxxflags = [line for line in lines if line.startswith("cxxflags = ")][0]
+        nvccflags = [line for line in lines if line.startswith("nvccflags = ")][0]
+        for flag in ("-Wshadow", "-Wformat=2", "-Wundef", "-Wnull-dereference"):
+            self.assertIn(flag, cxxflags)
+        self.assertNotIn("-Werror", cxxflags)
+        self.assertIn("-Xcompiler -Wall,-Wextra,-Wno-unused-parameter", nvccflags)
+        self.assertIn("--Werror cross-execution-space-call", nvccflags)
+
+        lines_w, _ = configure.generate_linux_ninja(_linux_args(werror=True), ["qwen4_moe"], [], [], [])
+        cxxflags_w = [line for line in lines_w if line.startswith("cxxflags = ")][0]
+        self.assertIn("-Werror", cxxflags_w)
+
+    def test_linux_asan_tsan_conflict(self):
+        with self.assertRaisesRegex(SystemExit, "--asan and --tsan"):
+            configure.generate_linux_ninja(_linux_args(asan=True, tsan=True), ["qwen4_moe"], [], [], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

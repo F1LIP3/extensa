@@ -3,7 +3,6 @@
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "test_w2_sc6.hpp"
 #endif
-#include "../src/core/cache_paths.hpp"
 #include "../src/ops/cpu_nvfp4_internal.hpp"
 #include <atomic>
 #include <condition_variable>

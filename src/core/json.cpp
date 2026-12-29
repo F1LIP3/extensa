@@ -354,6 +354,13 @@ private:
 
 }  // namespace
 
+const Value* Value::get(std::string_view key) const {
+    if (!is_object()) return nullptr;
+    const auto& obj = std::get<Object>(data);
+    auto it = obj.find(key);
+    return it == obj.end() ? nullptr : &it->second;
+}
+
 ParseResult parse(std::string_view input) {
     ParseResult r;
     Parser p(input);

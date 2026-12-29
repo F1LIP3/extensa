@@ -1068,8 +1068,8 @@ static void test_agent_setup() {
             oml.mode = Mode::Apply;
             EXTENSA_ASSERT(run_agent_setup(oml).ok);
             {
-                std::ifstream in(ml);
-                std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                std::ifstream ifs(ml);
+                std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
                 const size_t p_auth = body.find("[model_providers.extensa.auth]");
                 const size_t p_end = body.find("# <<< extensa-setup (extensa) <<<");
                 EXTENSA_ASSERT(p_auth != std::string::npos && p_end != std::string::npos);
@@ -1105,15 +1105,15 @@ static void test_agent_setup() {
                 oc.mode = Mode::Apply;
                 EXTENSA_ASSERT(run_agent_setup(oc).ok);
                 {
-                    std::ifstream in(cmt);
-                    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    std::ifstream ifs(cmt);
+                    std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
                     EXTENSA_ASSERT(body.find("[mcp_servers.mytool]") != std::string::npos);
                 }
                 oc.mode = Mode::Uninstall;
                 EXTENSA_ASSERT(run_agent_setup(oc).ok);
                 {
-                    std::ifstream in(cmt);
-                    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    std::ifstream ifs(cmt);
+                    std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
                     EXTENSA_ASSERT(body.find("[mcp_servers.mytool]") != std::string::npos);
                     EXTENSA_ASSERT(body.find("command = \"echo\"") != std::string::npos);
                     EXTENSA_ASSERT(body.find("extensa-setup") == std::string::npos);
@@ -1211,15 +1211,15 @@ static void test_agent_setup() {
                 op.mode = Mode::Apply;
                 EXTENSA_ASSERT(run_agent_setup(op).ok);
                 {
-                    std::ifstream in(pre);
-                    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    std::ifstream ifs(pre);
+                    std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
                     EXTENSA_ASSERT(body.find("\"a=b\" = [\n  \"keep\",\n]") != std::string::npos);
                 }
                 op.mode = Mode::Uninstall;
                 EXTENSA_ASSERT(run_agent_setup(op).ok);
                 {
-                    std::ifstream in(pre);
-                    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    std::ifstream ifs(pre);
+                    std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
                     EXTENSA_ASSERT(body.find("\"a=b\" = [\n  \"keep\",\n]") != std::string::npos);
                     EXTENSA_ASSERT(body.find("extensa-setup") == std::string::npos);
                 }
@@ -1319,8 +1319,8 @@ static void test_agent_setup() {
             om.mode = Mode::Apply;
             EXTENSA_ASSERT(run_agent_setup(om).ok);
             {
-                std::ifstream in(mcp);
-                std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                std::ifstream ifs(mcp);
+                std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
                 EXTENSA_ASSERT(body.find("[mcp_servers.mytool]") != std::string::npos);
                 EXTENSA_ASSERT(body.find("command = \"echo\"") != std::string::npos);
                 const size_t p_parent = body.find("[model_providers.extensa]");
@@ -1332,8 +1332,8 @@ static void test_agent_setup() {
             om.mode = Mode::Uninstall;
             EXTENSA_ASSERT(run_agent_setup(om).ok);
             {
-                std::ifstream in(mcp);
-                std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                std::ifstream ifs(mcp);
+                std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
                 EXTENSA_ASSERT(body.find("[mcp_servers.mytool]") != std::string::npos);
                 EXTENSA_ASSERT(body.find("command = \"echo\"") != std::string::npos);
                 EXTENSA_ASSERT(body.find("extensa-setup") == std::string::npos);

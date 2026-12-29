@@ -9,7 +9,6 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/ops/detail/fp16_scalar.hpp"
-#include "test_w2_sc6.hpp"
 #include <limits>
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
@@ -1844,17 +1843,17 @@ void test_prefill_phase7c_dense_floor_kernels() {
         {
             constexpr uint32_t kMaxB = 64u, H = S::kHiddenSize, HC = S::kHcCount, D = S::kHcStreamDim;
             std::mt19937 rng_ple(202612098u);
-            std::normal_distribution<float> nd(0.0f, 0.45f);
+            std::normal_distribution<float> nd_ple(0.0f, 0.45f);
             std::vector<float> h_key(kMaxB * D), h_R_init(kMaxB * D), h_val(kMaxB * H);
             std::vector<float> h_nk(D), h_nq(D), h_nc(D), h_cw(D * 4u), h_hist_init(9u * D);
-            for (float& v : h_key) v = nd(rng_ple);
-            for (float& v : h_R_init) v = nd(rng_ple);
-            for (float& v : h_val) v = nd(rng_ple);
-            for (float& v : h_nk) v = 0.85f + 0.15f * nd(rng_ple);
-            for (float& v : h_nq) v = 0.85f + 0.15f * nd(rng_ple);
-            for (float& v : h_nc) v = 0.85f + 0.15f * nd(rng_ple);
-            for (float& v : h_cw) v = 0.25f * nd(rng_ple);
-            for (float& v : h_hist_init) v = nd(rng_ple);
+            for (float& v : h_key) v = nd_ple(rng_ple);
+            for (float& v : h_R_init) v = nd_ple(rng_ple);
+            for (float& v : h_val) v = nd_ple(rng_ple);
+            for (float& v : h_nk) v = 0.85f + 0.15f * nd_ple(rng_ple);
+            for (float& v : h_nq) v = 0.85f + 0.15f * nd_ple(rng_ple);
+            for (float& v : h_nc) v = 0.85f + 0.15f * nd_ple(rng_ple);
+            for (float& v : h_cw) v = 0.25f * nd_ple(rng_ple);
+            for (float& v : h_hist_init) v = nd_ple(rng_ple);
 
             VramArena ple_va;
             EXTENSA_ASSERT_MSG(ple_va.init(32ull << 20, err), err.c_str());
@@ -1920,7 +1919,7 @@ void test_prefill_phase7c_dense_floor_kernels() {
         {
             constexpr uint32_t B_hc = 37u, H = S::kHiddenSize, HC = S::kHcCount, D = S::kHcStreamDim;
             std::mt19937 rng_hc(202612099u);
-            std::normal_distribution<float> nd(0.0f, 0.5f);
+            std::normal_distribution<float> nd_hc(0.0f, 0.5f);
             std::vector<float> h_R(B_hc * D), h_bo(B_hc * H), h_inj(B_hc * HC), h_gamma(D);
             std::vector<float> h_shared(B_hc * H), h_sgate(B_hc), h_cpu(B_hc * H);
             std::vector<uint16_t> h_binj(HC * D), h_gate_bf16(B_hc * D);
@@ -1929,15 +1928,15 @@ void test_prefill_phase7c_dense_floor_kernels() {
                 std::memcpy(&u, &v, 4);
                 return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
             };
-            for (float& v : h_R) v = nd(rng_hc);
-            for (float& v : h_bo) v = nd(rng_hc);
-            for (float& v : h_inj) v = nd(rng_hc);
-            for (float& v : h_gamma) v = 0.9f + 0.1f * nd(rng_hc);
-            for (float& v : h_shared) v = nd(rng_hc);
-            for (float& v : h_sgate) v = nd(rng_hc);
-            for (float& v : h_cpu) v = nd(rng_hc);
-            for (uint16_t& v : h_binj) v = f2b(0.05f * nd(rng_hc));
-            for (uint16_t& v : h_gate_bf16) v = f2b(nd(rng_hc));
+            for (float& v : h_R) v = nd_hc(rng_hc);
+            for (float& v : h_bo) v = nd_hc(rng_hc);
+            for (float& v : h_inj) v = nd_hc(rng_hc);
+            for (float& v : h_gamma) v = 0.9f + 0.1f * nd_hc(rng_hc);
+            for (float& v : h_shared) v = nd_hc(rng_hc);
+            for (float& v : h_sgate) v = nd_hc(rng_hc);
+            for (float& v : h_cpu) v = nd_hc(rng_hc);
+            for (uint16_t& v : h_binj) v = f2b(0.05f * nd_hc(rng_hc));
+            for (uint16_t& v : h_gate_bf16) v = f2b(nd_hc(rng_hc));
 
             VramArena hc_va;
             EXTENSA_ASSERT_MSG(hc_va.init(32ull << 20, err), err.c_str());
@@ -2053,7 +2052,7 @@ void test_prefill_phase7c_dense_floor_kernels() {
             std::mt19937 rng_z(202612097u);
             std::uniform_int_distribution<int> byte_dist(0, 255);
             std::uniform_int_distribution<int> sc_dist(18, 65);
-            std::normal_distribution<float> nd(0.0f, 0.3f);
+            std::normal_distribution<float> nd_z(0.0f, 0.3f);
 
             std::vector<uint8_t> h_slots(n_exps * slot_bytes, 0);
             for (uint32_t s = 0; s < n_exps; ++s) {
@@ -2072,7 +2071,7 @@ void test_prefill_phase7c_dense_floor_kernels() {
                 m[0] = 0.025f; m[1] = 1.0f; m[2] = 0.031f; m[3] = 1.0f; m[4] = 0.029f; m[5] = 1.0f;
             }
             std::vector<float> h_x(B_z * H);
-            for (float& v : h_x) v = nd(rng_z);
+            for (float& v : h_x) v = nd_z(rng_z);
 
             const uint32_t cnts[n_exps] = {512u, 256u, 64u, 40u, 16u, 8u};
             uint32_t total_pairs = 0u;

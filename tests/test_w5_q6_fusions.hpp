@@ -231,12 +231,12 @@ inline void test_w5_f1_hc_residual_parity() {
             const float d_Rdiff = w5_max_abs_diff(h_Ro.data(), h_Rr.data(), B * HC * H);
             const float d_xn = w5_max_abs_diff(h_xf.data(), h_xr.data(), B * SD);
             const float d_mix = w5_max_abs_diff(h_mf.data(), h_mr.data(), B * H);
-            const float d_inj = w5_max_abs_diff(h_if_.data(), h_ir.data(), B * HC);
-            const float worst = std::max({d_Rdiff, d_xn, d_mix, d_inj});
+            const float diff_inj = w5_max_abs_diff(h_if_.data(), h_ir.data(), B * HC);
+            const float worst = std::max({d_Rdiff, d_xn, d_mix, diff_inj});
             overall = std::max(overall, worst);
             EXTENSA_ASSERT_MSG(worst < 1e-3f, "w5 F1 HC residual+norm max_abs >= 1e-3");
             std::printf("  [w5-f1] res_mode=%d B=%u: R=%.2e xn=%.2e mixed=%.2e inject=%.2e\n", res_mode, B, d_Rdiff,
-                        d_xn, d_mix, d_inj);
+                        d_xn, d_mix, diff_inj);
         }
     }
 

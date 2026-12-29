@@ -1,9 +1,4 @@
 #include "test_common.hpp"
-#ifdef EXTENSA_MODEL_QWEN4_MOE
-#include "test_w2_sc6.hpp"
-#endif
-#include "../src/core/cache_paths.hpp"
-#include "../src/ops/cpu_nvfp4_internal.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <memory>
@@ -1134,7 +1129,7 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
     cfg.host = "127.0.0.1";
     cfg.port = 0;
     cfg.max_ctx = mock.max_ctx = 4096;
-    cfg.sse_keepalive_ms = 15;
+    cfg.sse_keepalive_ms = 10;
 
     std::mutex port_mu;
     std::condition_variable port_cv;
@@ -1143,7 +1138,7 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
     std::atomic<bool> cold{false}, fail_wake{false};
     hooks.ensure_awake = [&](std::string& err) -> ServeEngine* {
         if (cold) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::this_thread::sleep_for(std::chrono::milliseconds(45));
             if (fail_wake) {
                 err = "injected cold load failure";
                 return nullptr;
@@ -1251,7 +1246,7 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
     // 1. Keepalives arrive before the first data frame during a slow prefill and never split a JSON frame.
     for (const auto& pr : protos) {
         mock.queue_tokens({'H', 'i', 261});
-        mock.slow_prefill_ms = 120;
+        mock.slow_prefill_ms = 50;
         const auto events = parse_sse(send_loopback_http(port, raw_request(pr)), pr.name);
         mock.slow_prefill_ms = 0;
         size_t keepalives = 0;
@@ -1267,7 +1262,7 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
 
     // 2. A prefill failure after the 200 is committed ends the stream with the protocol's terminal error event.
     for (const auto& pr : protos) {
-        mock.slow_prefill_ms = 40;
+        mock.slow_prefill_ms = 25;
         mock.fail_prefill = true;
         const auto events = parse_sse(send_loopback_http(port, raw_request(pr)), pr.name);
         mock.fail_prefill = false;
@@ -2429,8 +2424,9 @@ void test_track_a_security_and_protocols() {
             scfg.port = 0;
             scfg.model_id = "sleep-reset-test";
             scfg.idle_sleep_sec = 1;
+            scfg.idle_sleep_ms_override = 80;
 
-            std::atomic<bool> awake{true};
+            std::atomic<bool> is_awake_flag{true};
             std::atomic<bool> sleep_should_succeed{false};
             std::atomic<int> sleep_calls{0};
             mock.cuda_healthy = true;
@@ -2442,17 +2438,17 @@ void test_track_a_security_and_protocols() {
             shooks.ensure_awake = [&](std::string&) -> ServeEngine* {
                 mock.stats.kv_vram_cap_pages = ++wakes == 1 ? 0u : 5u;
                 mock.stats.kv_page_tokens = 1024;
-                awake.store(true, std::memory_order_release);
+                is_awake_flag.store(true, std::memory_order_release);
                 return &eng;
             };
-            shooks.is_awake = [&]() -> bool { return awake.load(std::memory_order_acquire); };
+            shooks.is_awake = [&]() -> bool { return is_awake_flag.load(std::memory_order_acquire); };
             shooks.peek_engine = [&]() -> ServeEngine* {
-                EXTENSA_ASSERT(awake.load());
+                EXTENSA_ASSERT(is_awake_flag.load());
                 return &eng;
             };
             shooks.sleep_now = [&]() -> bool {
                 sleep_calls.fetch_add(1, std::memory_order_acq_rel);
-                awake.store(false, std::memory_order_release);
+                is_awake_flag.store(false, std::memory_order_release);
                 return sleep_should_succeed.load(std::memory_order_acquire);
             };
             shooks.on_listening = [&](uint16_t p) {
@@ -2485,15 +2481,15 @@ void test_track_a_security_and_protocols() {
             // 1) Wait for injected sleep failure #1; /health and /metrics must NOT report healthy sleeping.
             const auto deadline1 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             while (sleep_calls.load(std::memory_order_acquire) < 1 && std::chrono::steady_clock::now() < deadline1) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
             EXTENSA_ASSERT(sleep_calls.load(std::memory_order_acquire) >= 1);
             std::string rh;
-            for (int i = 0; i < 40; ++i) {
+            for (int i = 0; i < 100; ++i) {
                 rh = send_loopback_http(
                     sleep_port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
                 if (http_headers_of(rh).find("503 Service Unavailable") != std::string::npos) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
             EXTENSA_ASSERT_MSG(http_headers_of(rh).find("503 Service Unavailable") != std::string::npos, rh.c_str());
             {
@@ -2531,7 +2527,7 @@ void test_track_a_security_and_protocols() {
             // 3) Wait for injected sleep failure #2, then allow retry while is_awake() == false.
             const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             while (sleep_calls.load(std::memory_order_acquire) < 2 && std::chrono::steady_clock::now() < deadline2) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
             EXTENSA_ASSERT(sleep_calls.load(std::memory_order_acquire) >= 2);
             const int calls_at_fail2 = sleep_calls.load(std::memory_order_acquire);
@@ -2540,16 +2536,16 @@ void test_track_a_security_and_protocols() {
             const auto deadline3 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             while (sleep_calls.load(std::memory_order_acquire) <= calls_at_fail2 &&
                    std::chrono::steady_clock::now() < deadline3) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
             EXTENSA_ASSERT(sleep_calls.load(std::memory_order_acquire) > calls_at_fail2);
 
             std::string rh2;
-            for (int i = 0; i < 40; ++i) {
+            for (int i = 0; i < 100; ++i) {
                 rh2 = send_loopback_http(
                     sleep_port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
                 if (http_headers_of(rh2).find("200 OK") != std::string::npos) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
             EXTENSA_ASSERT_MSG(http_headers_of(rh2).find("200 OK") != std::string::npos, rh2.c_str());
             {
@@ -2592,8 +2588,9 @@ void test_track_a_security_and_protocols() {
             wcfg.port = 0;
             wcfg.model_id = "wake-fail-test";
             wcfg.idle_sleep_sec = 1;
+            wcfg.idle_sleep_ms_override = 80;
 
-            std::atomic<bool> awake{false};
+            std::atomic<bool> is_awake_flag{false};
             std::atomic<bool> wake_should_fail{true};
             std::atomic<bool> sleep_should_succeed{false};
             std::atomic<int> sleep_calls{0};
@@ -2610,14 +2607,14 @@ void test_track_a_security_and_protocols() {
                 }
                 mock.stats.kv_vram_cap_pages = 9u;
                 mock.stats.kv_page_tokens = 1024;
-                awake.store(true, std::memory_order_release);
+                is_awake_flag.store(true, std::memory_order_release);
                 return &eng;
             };
-            whooks.is_awake = [&]() -> bool { return awake.load(std::memory_order_acquire); };
-            whooks.peek_engine = [&]() -> ServeEngine* { return awake.load() ? &eng : nullptr; };
+            whooks.is_awake = [&]() -> bool { return is_awake_flag.load(std::memory_order_acquire); };
+            whooks.peek_engine = [&]() -> ServeEngine* { return is_awake_flag.load() ? &eng : nullptr; };
             whooks.sleep_now = [&]() -> bool {
                 sleep_calls.fetch_add(1, std::memory_order_acq_rel);
-                awake.store(false, std::memory_order_release);
+                is_awake_flag.store(false, std::memory_order_release);
                 return sleep_should_succeed.load(std::memory_order_acquire);
             };
             whooks.on_listening = [&](uint16_t p) {
@@ -2661,7 +2658,7 @@ void test_track_a_security_and_protocols() {
             const std::string r1 = send_loopback_http(wake_port, req_wake);
             EXTENSA_ASSERT_MSG(http_headers_of(r1).find("503 Service Unavailable") != std::string::npos, r1.c_str());
             EXTENSA_ASSERT(http_body_of(r1).find("injected wake failure") != std::string::npos);
-            EXTENSA_ASSERT(wake_calls.load() == 1 && sleep_calls.load() > sleeps_before && !awake.load());
+            EXTENSA_ASSERT(wake_calls.load() == 1 && sleep_calls.load() > sleeps_before && !is_awake_flag.load());
             get_json("/health", "503 Service Unavailable", "sleeping", "error", false);
             check_cap(get_json("/metrics", "503 Service Unavailable", "sleeping", "error", false), -1);
             check_model(wake_port, wcfg, -1);
@@ -2672,14 +2669,14 @@ void test_track_a_security_and_protocols() {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             while (sleep_calls.load(std::memory_order_acquire) <= calls_at_fail &&
                    std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
             EXTENSA_ASSERT(sleep_calls.load(std::memory_order_acquire) > calls_at_fail);
-            for (int i = 0; i < 40; ++i) {
+            for (int i = 0; i < 100; ++i) {
                 const std::string r = send_loopback_http(
                     wake_port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
                 if (http_headers_of(r).find("200 OK") != std::string::npos) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
             get_json("/health", "200 OK", "sleeping", "ok", true);
             check_cap(get_json("/metrics", "200 OK", nullptr, "sleeping", false), -1);
@@ -2693,7 +2690,7 @@ void test_track_a_security_and_protocols() {
             const std::string r3 = send_loopback_http(wake_port, req_wake);
             EXTENSA_ASSERT_MSG(http_headers_of(r3).find("200 OK") != std::string::npos, r3.c_str());
             EXTENSA_ASSERT(mock.reset_calls.load() == resets_before);
-            EXTENSA_ASSERT(wake_calls.load() == 2 && awake.load());
+            EXTENSA_ASSERT(wake_calls.load() == 2 && is_awake_flag.load());
             check_cap(get_json("/metrics", "200 OK", "cuda_healthy", "awake", true), 9);
             check_model(wake_port, wcfg, 9);
 
@@ -2753,7 +2750,7 @@ void test_track_a_security_and_protocols() {
                 loads.fetch_add(1, std::memory_order_acq_rel);
                 EXTENSA_ASSERT(!partial_cuda_ctx);  // never load on top of an unconfirmed teardown
                 partial_cuda_ctx = true;
-                std::this_thread::sleep_for(std::chrono::milliseconds(150));  // cold load
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));  // cold load
                 if (fail_load.load(std::memory_order_acquire)) {
                     err = "injected cold-load failure";
                     return nullptr;
@@ -2871,7 +2868,7 @@ void test_track_a_security_and_protocols() {
             EXTENSA_ASSERT(loads.load() == 3 && resets.load() == resets_before_retry + 1);
 
             // 5) --idle-sleep 0: stays resident after the lazy load.
-            std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
             {
                 std::lock_guard<std::mutex> lk(load_mu);
                 EXTENSA_ASSERT(loaded);

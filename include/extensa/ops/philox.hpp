@@ -26,7 +26,7 @@ EXTENSA_HD Philox4x32 philox4x32_10(uint64_t seed, uint32_t ctr0, uint32_t ctr1,
     uint32_t k1 = static_cast<uint32_t>(seed >> 32);
     uint32_t c0 = ctr0, c1 = ctr1, c2 = ctr2, c3 = ctr3;
 
-#ifdef __CUDACC__
+#ifdef __CUDA_ARCH__
 #pragma unroll
 #endif
     for (int round = 0; round < 10; ++round) {

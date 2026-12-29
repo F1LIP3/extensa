@@ -2,8 +2,6 @@
 #include "extensa/models/qwen4_moe/ops_gdn.hpp"
 #include "extensa/ops/detail/fp16_scalar.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
-#include "test_prefill_moe.hpp"
-#include "test_w2_prefill.hpp"
 #include "test_w5_gdn_qsa.hpp"
 #include "test_w5_q6_fusions.hpp"
 #include "test_w5_router.hpp"
@@ -1697,8 +1695,8 @@ void test_phase9_draft_gather_and_gpu_selector() {
         double sum = 0.0;
         for (const auto& p : ref_cands) sum += std::exp(static_cast<double>(p.first - mx));
         const float lse = mx + static_cast<float>(std::log(sum));
-        std::sort(ref_cands.begin(), ref_cands.end(), [](const auto& a, const auto& b) {
-            return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+        std::sort(ref_cands.begin(), ref_cands.end(), [](const auto& lhs, const auto& rhs) {
+            return (lhs.first != rhs.first) ? (lhs.first > rhs.first) : (lhs.second < rhs.second);
         });
         for (uint32_t k = 0; k < kTopK; ++k) {
             EXTENSA_ASSERT(h_ids[static_cast<size_t>(b) * kTopK + k] == ref_cands[k].second);
@@ -1833,8 +1831,8 @@ void test_phase9b_microkernels() {
         std::vector<std::pair<float, int32_t>> ref(V);
         const float* lr = h_logits.data() + static_cast<size_t>(b) * V;
         for (uint32_t i = 0; i < V; ++i) ref[i] = {lr[i], static_cast<int32_t>(i)};
-        std::partial_sort(ref.begin(), ref.begin() + 64, ref.end(), [](const auto& a, const auto& b) {
-            return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+        std::partial_sort(ref.begin(), ref.begin() + 64, ref.end(), [](const auto& lhs, const auto& rhs) {
+            return (lhs.first != rhs.first) ? (lhs.first > rhs.first) : (lhs.second < rhs.second);
         });
         EXTENSA_ASSERT(h_arg[b] == ref[0].second);
         EXTENSA_ASSERT(h_arg[b] == 17);

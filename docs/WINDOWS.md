@@ -53,7 +53,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir C:\models\qwen4-dflash2
 
 ## 3. Run Extensa
 
-Start the local OpenAI + Anthropic API server:
+Start the local OpenAI + Anthropic + Gemini API server:
 
 ```bat
 build\extensa.exe serve C:\models\qwen4-nvfp4 ^

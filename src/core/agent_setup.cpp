@@ -1910,14 +1910,14 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
         } else if (opts.agent == "opencode") {
             if (const auto* provs = root.get("provider"); provs && provs->is_object()) {
                 if (const auto* p = provs->get(opts.provider_id); p && p->is_object()) {
-                    const bool npm_ok =
-                        p->get("npm") && p->get("npm")->as_string_or("") == "@ai-sdk/openai-compatible";
-                    const bool url_ok = p->get("options") && p->get("options")->is_object() &&
-                                        p->get("options")->get("baseURL") &&
-                                        p->get("options")->get("baseURL")->as_string_or("") == oai_url;
-                    const bool model_ok = p->get("models") && p->get("models")->is_object() &&
-                                          p->get("models")->get(opts.model_id) &&
-                                          p->get("models")->get(opts.model_id)->is_object();
+                    const auto* npm = p->get("npm");
+                    const bool npm_ok = npm && npm->as_string_or("") == "@ai-sdk/openai-compatible";
+                    const auto* popts = p->get("options");
+                    const auto* burl = (popts && popts->is_object()) ? popts->get("baseURL") : nullptr;
+                    const bool url_ok = burl && burl->as_string_or("") == oai_url;
+                    const auto* pmods = p->get("models");
+                    const auto* pmod = (pmods && pmods->is_object()) ? pmods->get(opts.model_id) : nullptr;
+                    const bool model_ok = pmod && pmod->is_object();
                     ok = npm_ok && url_ok && model_ok;
                 }
             }
@@ -1960,8 +1960,8 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
                             auto& arr = std::get<json::Array>(mit->second.data);
                             const size_t before = arr.size();
                             arr.erase(std::remove_if(arr.begin(), arr.end(), [&](const json::Value& m) {
-                                          return m.is_object() && m.get("id") &&
-                                                 m.get("id")->as_string_or("") == opts.model_id;
+                                          const auto* mid = m.is_object() ? m.get("id") : nullptr;
+                                          return mid && mid->as_string_or("") == opts.model_id;
                                       }),
                                       arr.end());
                             removed = (arr.size() < before);
@@ -2202,16 +2202,20 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
                     }
                     if (const auto* mods = p->get("models"); mods && mods->is_array()) {
                         const json::Value fresh_prov = build_pi_provider(opts, /*redact_secret=*/false);
-                        const json::Value& expected_model = fresh_prov.get("models")->as_array()[0];
-                        for (const auto& m : mods->as_array()) {
-                            if (m.is_object() && m.get("id") && m.get("id")->as_string_or("") == opts.model_id) {
-                                if (!json_values_equal(m, expected_model)) {
-                                    res.error = "model '" + opts.model_id + "' under provider '" + opts.provider_id +
-                                                "' already has custom settings in " + res.target_path +
-                                                " (pass --force to overwrite)";
-                                    return res;
+                        const auto* fresh_mods = fresh_prov.get("models");
+                        if (fresh_mods && fresh_mods->is_array() && !fresh_mods->as_array().empty()) {
+                            const json::Value& expected_model = fresh_mods->as_array()[0];
+                            for (const auto& m : mods->as_array()) {
+                                const auto* mid = m.is_object() ? m.get("id") : nullptr;
+                                if (mid && mid->as_string_or("") == opts.model_id) {
+                                    if (!json_values_equal(m, expected_model)) {
+                                        res.error = "model '" + opts.model_id + "' under provider '" + opts.provider_id +
+                                                    "' already has custom settings in " + res.target_path +
+                                                    " (pass --force to overwrite)";
+                                        return res;
+                                    }
+                                    break;
                                 }
-                                break;
                             }
                         }
                     }
@@ -2277,7 +2281,9 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
                     if (const auto* mods = p->get("models"); mods && mods->is_object()) {
                         if (const auto* existing_m = mods->get(opts.model_id)) {
                             const json::Value fresh_prov = build_opencode_provider(opts, /*redact_secret=*/false);
-                            const json::Value* expected_m = fresh_prov.get("models")->get(opts.model_id);
+                            const auto* fresh_mods = fresh_prov.get("models");
+                            const json::Value* expected_m =
+                                (fresh_mods && fresh_mods->is_object()) ? fresh_mods->get(opts.model_id) : nullptr;
                             if (expected_m && !json_values_equal(*existing_m, *expected_m)) {
                                 res.error = "model '" + opts.model_id + "' under provider '" + opts.provider_id +
                                             "' already has custom settings in " + res.target_path +

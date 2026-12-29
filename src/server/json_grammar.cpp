@@ -112,8 +112,8 @@ int32_t JsonSchemaGrammar::compile_node(const json::Value& v, std::string& err, 
         const json::Value* non_null = nullptr;
         uint32_t non_null_cnt = 0;
         for (const auto& item : union_arr->as_array()) {
-            if (item.is_object() && item.get("type") && item.get("type")->is_string() &&
-                item.get("type")->as_string() == "null") {
+            const auto* tv = item.is_object() ? item.get("type") : nullptr;
+            if (tv && tv->is_string() && tv->as_string() == "null") {
                 has_null = true;
             } else {
                 non_null = &item;

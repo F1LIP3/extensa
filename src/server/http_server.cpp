@@ -51,6 +51,8 @@ namespace {
 
 std::atomic<bool> g_stop{false};
 std::atomic<uint64_t> g_req_seq{0};
+std::mutex g_stop_wake_mu;
+std::function<void()> g_stop_wake_fn;
 
 void on_stop_signal() {
     g_stop.store(true, std::memory_order_relaxed);
@@ -1005,6 +1007,8 @@ void secure_wipe_string(std::string& s) {
 
 void request_server_stop() {
     g_stop.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(g_stop_wake_mu);
+    if (g_stop_wake_fn) g_stop_wake_fn();
 }
 
 bool is_http_authorized(const HttpRequest& req, const ServerConfig& cfg) {
@@ -2158,7 +2162,8 @@ void handle_chat_completions(InferenceSocket fd,
         }
     }
 
-    const bool stream = root.get("stream") ? root.get("stream")->as_bool(false) : false;
+    const auto* stream_v = root.get("stream");
+    const bool stream = stream_v ? stream_v->as_bool(false) : false;
     {
         std::string samp_err;
         if (!parse_and_validate_openai_sampling(root, cfg, /*use_max_output_tokens_key=*/false,
@@ -2999,13 +3004,15 @@ void handle_openai_responses(InferenceSocket fd,
                         bool has_img = false;
                         for (const auto& part : cv->as_array()) {
                             if (!part.is_object()) continue;
-                            const std::string pt = part.get("type") ? part.get("type")->as_string_or("") : "";
+                            const auto* ptv = part.get("type");
+                            const std::string pt = ptv ? ptv->as_string_or("") : "";
                             if (pt == "input_image" || pt == "image_url") {
                                 const auto* iu = part.get("image_url");
+                                const auto* iuv = (iu && iu->is_object()) ? iu->get("url") : nullptr;
                                 std::string url;
                                 if (iu && iu->is_string()) url = iu->as_string();
-                                else if (iu && iu->is_object() && iu->get("url") && iu->get("url")->is_string()) {
-                                    url = iu->get("url")->as_string();
+                                else if (iuv && iuv->is_string()) {
+                                    url = iuv->as_string();
                                 } else {
                                     send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
                                                         "input_image requires image_url", cfg.cors_origin);
@@ -3051,7 +3058,8 @@ void handle_openai_responses(InferenceSocket fd,
         }
     }
 
-    const bool stream = root.get("stream") ? root.get("stream")->as_bool(false) : false;
+    const auto* stream_v = root.get("stream");
+    const bool stream = stream_v ? stream_v->as_bool(false) : false;
     {
         std::string samp_err;
         if (!parse_and_validate_openai_sampling(root, cfg, /*use_max_output_tokens_key=*/true,
@@ -3130,9 +3138,8 @@ void handle_openai_responses(InferenceSocket fd,
                                             "function tool requires non-empty name", cfg.cors_origin);
                         return;
                     }
-                    std::string desc = (t.get("description") && t.get("description")->is_string())
-                                           ? t.get("description")->as_string()
-                                           : std::string{};
+                    const auto* desc_v = t.get("description");
+                    std::string desc = (desc_v && desc_v->is_string()) ? desc_v->as_string() : std::string{};
                     std::string raw_params = "{}";
                     std::vector<std::pair<std::string, std::string>> members;
                     if (raw_object_members(raw[i], members)) {
@@ -3178,8 +3185,10 @@ void handle_openai_responses(InferenceSocket fd,
             }
         } else if (choice->is_object()) {
             const auto* nv = choice->get("name");
-            if (!nv && choice->get("function") && choice->get("function")->is_object()) {
-                nv = choice->get("function")->get("name");
+            if (!nv) {
+                if (const auto* fn_obj = choice->get("function"); fn_obj && fn_obj->is_object()) {
+                    nv = fn_obj->get("name");
+                }
             }
             if (!nv || !nv->is_string() || nv->as_string().empty() ||
                 declared_tool_set.find(nv->as_string()) == declared_tool_set.end()) {
@@ -3610,18 +3619,24 @@ public:
         return PushStatus::Ok;
     }
 
-    PopStatus pop_wait(T& out, int timeout_ms) {
+    PopStatus pop_wait(T& out, int timeout_ms, const std::atomic<bool>* stop = nullptr) {
         std::unique_lock<std::mutex> lk(mu_);
-        const bool woke = cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
-                                       [&]() { return !q_.empty() || closed_; });
+        const bool woke = cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() {
+            return !q_.empty() || closed_ || (stop && stop->load(std::memory_order_acquire));
+        });
         if (!q_.empty()) {
             out = std::move(q_.front());
             q_.pop_front();
             approx_size_.store(q_.size(), std::memory_order_release);
             return PopStatus::Ok;
         }
-        if (closed_) return PopStatus::Closed;
+        if (closed_ || (stop && stop->load(std::memory_order_acquire))) return PopStatus::Closed;
         return woke ? PopStatus::Closed : PopStatus::Timeout;
+    }
+
+    void notify_all() {
+        std::lock_guard<std::mutex> lk(mu_);
+        cv_.notify_all();
     }
 
     bool empty_approx() const {
@@ -3853,6 +3868,27 @@ int run_openai_server(const ServerHooks& hooks,
     constexpr size_t kReaderThreads = 4u;
     BoundedQueue<socket_t> io_queue(kMaxQueuedConnections);
     BoundedQueue<ParsedWorkItem> gpu_queue(kMaxQueuedConnections);
+    struct StopWakeGuard {
+        StopWakeGuard(BoundedQueue<socket_t>& ioq, BoundedQueue<ParsedWorkItem>& gpuq, socket_t listen_fd) {
+            std::lock_guard<std::mutex> lk(g_stop_wake_mu);
+            g_stop_wake_fn = [&ioq, &gpuq, listen_fd]() {
+                ioq.notify_all();
+                gpuq.notify_all();
+#ifndef _WIN32
+                if (listen_fd != kInvalidSocket) ::shutdown(listen_fd, SHUT_RDWR);
+#else
+                (void)listen_fd;
+#endif
+            };
+            if (g_stop.load(std::memory_order_acquire)) g_stop_wake_fn();
+        }
+        ~StopWakeGuard() { reset(); }
+        void reset() {
+            std::lock_guard<std::mutex> lk(g_stop_wake_mu);
+            g_stop_wake_fn = nullptr;
+        }
+    };
+    StopWakeGuard stop_wake_guard(io_queue, gpu_queue, sfd);
     Metrics metrics{hooks, cfg};
     metrics.publish();
     std::atomic<bool> sleeping_flag{hooks.is_awake ? !hooks.is_awake() : false};
@@ -3862,7 +3898,7 @@ int run_openai_server(const ServerHooks& hooks,
     // Handles EMFILE/ENFILE with backoff and rejects overload (>64 queued) immediately with 503.
     std::thread accept_thread([&]() {
         while (!g_stop.load(std::memory_order_acquire)) {
-            const int prc = compat::socket_poll_read(sfd, 250);
+            const int prc = compat::socket_poll_read(sfd, 50);
             if (prc == 0) continue;
             if (prc < 0) {
                 if (compat::socket_err_is_eintr(compat::socket_last_error())) continue;
@@ -3913,7 +3949,7 @@ int run_openai_server(const ServerHooks& hooks,
         reader_threads.emplace_back([&]() {
             while (!g_stop.load(std::memory_order_acquire)) {
                 socket_t cfd = kInvalidSocket;
-                const auto pop_st = io_queue.pop_wait(cfd, 250);
+                const auto pop_st = io_queue.pop_wait(cfd, 250, &g_stop);
                 if (pop_st == BoundedQueue<socket_t>::PopStatus::Timeout) continue;
                 if (pop_st == BoundedQueue<socket_t>::PopStatus::Closed) break;
 
@@ -4144,8 +4180,15 @@ int run_openai_server(const ServerHooks& hooks,
             }
         }
 
+        const uint64_t idle_sleep_ms = cfg.idle_sleep_ms_override > 0
+                                           ? static_cast<uint64_t>(cfg.idle_sleep_ms_override)
+                                           : static_cast<uint64_t>(cfg.idle_sleep_sec) * 1000ull;
+        const bool idle_sleep_on = idle_sleep_ms > 0;
+        const int pop_timeout_ms = (idle_sleep_on && idle_sleep_ms < 500ull)
+                                       ? static_cast<int>(std::max<uint64_t>(10ull, idle_sleep_ms / 4ull))
+                                       : 500;
         ParsedWorkItem item;
-        const auto pop_st = gpu_queue.pop_wait(item, 500);
+        const auto pop_st = gpu_queue.pop_wait(item, pop_timeout_ms, &g_stop);
         if (pop_st == BoundedQueue<ParsedWorkItem>::PopStatus::Timeout) {
             if (hooks.idle_maintenance) hooks.idle_maintenance();
             const bool retry_failed = sleep_failed_flag.load(std::memory_order_acquire);
@@ -4153,18 +4196,18 @@ int run_openai_server(const ServerHooks& hooks,
             // still retried, every kTeardownRetrySec, so partial GPU state is not held indefinitely.
             constexpr uint32_t kTeardownRetrySec = 30;
             const bool awake_now = hooks.is_awake && hooks.is_awake();
-            const bool idle_sleep_on = cfg.idle_sleep_sec > 0;
-            const uint32_t retry_sec = idle_sleep_on ? cfg.idle_sleep_sec : kTeardownRetrySec;
+            const uint64_t retry_ms =
+                idle_sleep_on ? idle_sleep_ms : static_cast<uint64_t>(kTeardownRetrySec) * 1000ull;
             if (hooks.is_awake && hooks.sleep_now &&
                 (idle_sleep_on ? (awake_now || retry_failed) : (retry_failed && !awake_now))) {
                 const auto now = Clock::now();
-                const auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(now - last_activity).count();
+                const auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_activity).count();
                 const bool retry_due =
                     !retry_failed ||
                     last_sleep_attempt == Clock::time_point::min() ||
-                    std::chrono::duration_cast<std::chrono::seconds>(now - last_sleep_attempt).count() >=
-                        static_cast<int64_t>(retry_sec);
-                if ((!idle_sleep_on || idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec)) && retry_due) {
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - last_sleep_attempt).count() >=
+                        static_cast<int64_t>(retry_ms);
+                if ((!idle_sleep_on || idle_ms >= static_cast<int64_t>(idle_sleep_ms)) && retry_due) {
                     if (prepare_teardown() && hooks.sleep_now()) {
                         metrics.hit_ratio = -1;
                         metrics.stats = {};
@@ -4293,6 +4336,7 @@ int run_openai_server(const ServerHooks& hooks,
     sd_notify_state("STOPPING=1");
     const bool teardown_ready = prepare_teardown();
     g_stop.store(true, std::memory_order_release);
+    stop_wake_guard.reset();
     compat::close_socket(sfd);
     io_queue.close();
     gpu_queue.close();

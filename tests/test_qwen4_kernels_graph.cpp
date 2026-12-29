@@ -4,11 +4,6 @@
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "test_prefill_moe.hpp"
 #include "test_w2_prefill.hpp"
-#include "test_w5_gdn_qsa.hpp"
-#include "test_w5_q6_fusions.hpp"
-#include "test_w5_router.hpp"
-#include "test_w5_spec_fold.hpp"
-#include "test_w5_tail_ple.hpp"
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/spec_tree.hpp"
 #include <limits>
@@ -1854,10 +1849,10 @@ void test_blackwell_graph_d3_d5_parity() {
         std::vector<float> x(B * H), base(2 * H), ref(B * H);
         fill_det(x, 101u, 0.75f);
         fill_det(base, 102u, 0.5f);
-        std::vector<uint16_t> half(B * H), got(B * H);
-        for (size_t i = 0; i < x.size(); ++i) half[i] = ops::detail::f32_to_f16_scalar_rn(x[i]);
+        std::vector<uint16_t> h_half(B * H), got(B * H);
+        for (size_t i = 0; i < x.size(); ++i) h_half[i] = ops::detail::f32_to_f16_scalar_rn(x[i]);
         auto* dx = upload(x);
-        auto* dx16 = upload(half);
+        auto* dx16 = upload(h_half);
         auto* db = upload(base);
         auto* dyn = floats(B * ld);
         auto* post = floats(B * ld);

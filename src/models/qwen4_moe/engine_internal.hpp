@@ -35,4 +35,6 @@ inline float read_prefill_cpu_share_env() {
     return -1.0f;  // auto-tune
 }
 
+bool has_large_prefill_l2();
+
 }  // namespace extensa::models::qwen4_moe

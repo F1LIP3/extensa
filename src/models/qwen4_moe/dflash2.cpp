@@ -53,7 +53,8 @@ bool load_dflash2_config(const std::string& dflash_dir, DFlash2Config& out, std:
     out.num_key_value_heads = u32(root, "num_key_value_heads", 2);
     out.head_dim = u32(root, "head_dim", 128);
     out.sliding_window = u32(root, "sliding_window", 2048);
-    out.is_causal = root.get("is_causal") ? root.get("is_causal")->as_bool(true) : true;
+    const auto* causal_v = root.get("is_causal");
+    out.is_causal = causal_v ? causal_v->as_bool(true) : true;
     if (const auto* v = root.get("rms_norm_eps")) out.rms_norm_eps = static_cast<float>(v->as_f64(1e-6));
     if (const auto* v = root.get("rope_theta")) out.rope_theta = v->as_f64(1e7);
 
@@ -63,7 +64,8 @@ bool load_dflash2_config(const std::string& dflash_dir, DFlash2Config& out, std:
         return false;
     }
     out.block_size = u32(*dc, "block_size", u32(root, "block_size", 8));
-    out.mask_token_id = static_cast<int32_t>(dc->get("mask_token_id") ? dc->get("mask_token_id")->as_i64(248077) : 248077);
+    const auto* mask_v = dc->get("mask_token_id");
+    out.mask_token_id = static_cast<int32_t>(mask_v ? mask_v->as_i64(248077) : 248077);
     out.conv_kernel_size = u32(*dc, "conv_kernel_size", 2);
     out.conv_group_size = u32(*dc, "conv_group_size", 16);
     out.selector_rank = u32(*dc, "selector_rank", 256);

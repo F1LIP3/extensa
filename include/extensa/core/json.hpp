@@ -51,12 +51,7 @@ struct Value {
     const Array& as_array() const { return std::get<Array>(data); }
     const Object& as_object() const { return std::get<Object>(data); }
 
-    const Value* get(std::string_view key) const {
-        if (!is_object()) return nullptr;
-        const auto& obj = std::get<Object>(data);
-        auto it = obj.find(key);
-        return it == obj.end() ? nullptr : &it->second;
-    }
+    const Value* get(std::string_view key) const;
 };
 
 struct ParseResult {

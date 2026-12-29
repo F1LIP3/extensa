@@ -28,6 +28,8 @@ jobs:
           python3 -B tools/bench_ab.py --self-test
           python3 -B tools/bench_suite.py --self-test
           python3 -B scripts/check_kernel_resources.py --self-test
+          python3 -B scripts/check_headers.py --self-test
+          python3 -B tests/test_configure.py -v
 
       - name: Check EXTENSA_* env docs
         run: |
@@ -87,19 +89,28 @@ jobs:
 
       - name: Configure Ninja build (${{ matrix.name }})
         run: |
-          python3 configure.py --models=qwen4_moe --cuda-arch=${{ matrix.cuda_arch }} --portable --cxx=${{ matrix.cxx }} ${{ matrix.extra_flags }}
+          python3 configure.py --models=qwen4_moe --cuda-arch=${{ matrix.cuda_arch }} --portable --werror --cxx=${{ matrix.cxx }} ${{ matrix.extra_flags }}
+
+      - name: Check standalone public headers
+        if: matrix.name == 'gcc-release'
+        run: |
+          python3 -B scripts/check_headers.py --cxx=${{ matrix.cxx }}
 
       - name: Build extensa and extensa-test
         run: |
           ninja
 
-      - name: Report CUDA kernel stack and local memory
+      - name: Check CUDA kernel stack and local memory
         if: matrix.name == 'gcc-release' || matrix.name == 'gcc-cuda13-sm120a'
-        continue-on-error: true
         run: |
           cuda="${{ matrix.cuda }}"
-          python3 -B scripts/check_kernel_resources.py --report-only \
-            --baseline "scripts/kernel_resources/sm_${{ matrix.cuda_arch }}-cuda${cuda%.*}.txt" build/extensa
+          baseline="scripts/kernel_resources/sm_${{ matrix.cuda_arch }}-cuda${cuda%.*}.txt"
+          if [ -f "$baseline" ]; then
+            python3 -B scripts/check_kernel_resources.py --baseline "$baseline" build/extensa
+          else
+            echo "::warning::Missing kernel resource baseline $baseline; running report-only until baseline is committed."
+            python3 -B scripts/check_kernel_resources.py --report-only --baseline "$baseline" build/extensa
+          fi
 
       - name: Run CPU-only unit, adversarial and loopback HTTP tests
         env:

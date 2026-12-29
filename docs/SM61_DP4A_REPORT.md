@@ -1,5 +1,7 @@
 # Extensa on Pascal (GTX 1080): dp4a Decode & FP32-Prefill Optimization Report
 
+> **Historical snapshot (PR #7, Dec 2026):** File paths (such as `ops_qsa.cu`, later split into `ops_qsa_{indexer,decode,prefill}.cu`) and environment knobs (such as `EXTENSA_SPEC_CUM_CUT`, since retired) reflect the codebase at the time of this report. See [docs/ENV.md](ENV.md) and [AGENTS.md](../AGENTS.md) for current paths and knobs.
+
 This report covers the Pascal (`sm_61`) dp4a and FP32-prefill optimization pass contributed in PR #7
 (`KGoldenboy`): **decode 31.15 → 74.95 tok/s (+141%)** and **prefill 197 → 238 tok/s (+21%)**
 on a GTX 1080 8 GB at zero extra VRAM, with the full test suite green at every stage.

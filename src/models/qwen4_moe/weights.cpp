@@ -1420,7 +1420,7 @@ Qwen4Weights::~Qwen4Weights() {
     ops::fp8_nvfp4_unregister(final_hc_mixer.up.data);
 }
 
-bool Qwen4Weights::preload_host(const std::string& model_dir,
+bool Qwen4Weights::preload_host(const std::string& dir,
                                 bool direct_io_ple,
                                 const std::atomic<bool>* stop_early,
                                 std::string& err) {
@@ -1432,10 +1432,10 @@ bool Qwen4Weights::preload_host(const std::string& model_dir,
 
     const auto t0 = Clock::now();
     auto ps = std::make_unique<PreloadState>();
-    ps->model_dir = model_dir;
+    ps->model_dir = dir;
     ps->direct_io_ple = direct_io_ple;
 
-    if (!load_config(model_dir, config, err)) return false;
+    if (!load_config(dir, config, err)) return false;
     std::string mismatch;
     if (!config.matches_a3b_shape(mismatch)) {
         err = "config does not match Qwen4-35B-A3B shape: " + mismatch;
@@ -1443,7 +1443,7 @@ bool Qwen4Weights::preload_host(const std::string& model_dir,
     }
 
     const auto t_ar0 = Clock::now();
-    if (!ps->ar.open(model_dir, err)) return false;
+    if (!ps->ar.open(dir, err)) return false;
     const double ar_open_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ar0).count();
     const auto t_ple0 = Clock::now();
     if (!init_ple_store(ps->ar, direct_io_ple, ple, err)) return false;
@@ -1574,7 +1574,7 @@ bool Qwen4Weights::preload_host(const std::string& model_dir,
     return true;
 }
 
-bool Qwen4Weights::load(const std::string& model_dir,
+bool Qwen4Weights::load(const std::string& dir,
                         const DeviceInfo& dev,
                         uint32_t ctx_tokens,
                         bool direct_io_ple,
@@ -1584,7 +1584,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
     using S = Qwen4A3BShape;
     using Clock = std::chrono::steady_clock;
 
-    this->model_dir = model_dir;
+    this->model_dir = dir;
     lora_loaded = false;
     lora_rank = 0;
     lora_alpha = 0.0f;
@@ -1597,7 +1597,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
     const bool use_fast_load = fast_load_enabled();
     std::unique_ptr<PreloadState> pre;
     if (use_fast_load && preload_ && preload_->valid &&
-        preload_->model_dir == model_dir && preload_->direct_io_ple == direct_io_ple) {
+        preload_->model_dir == dir && preload_->direct_io_ple == direct_io_ple) {
         pre = std::move(preload_);
     } else {
         preload_.reset();
@@ -2237,8 +2237,8 @@ bool Qwen4Weights::load(const std::string& model_dir,
                         high_ram_ple_host_now(expert_store.mode == ExpertStoreMode::Mmap) &&
                         s < ar.shards().size()) {
                         const std::string& sp = ar.shards()[s].path;
-                        for (const auto& pp : ple.paths) {
-                            if (pp == sp) { evict_shard = false; break; }
+                        for (const auto& ple_path : ple.paths) {
+                            if (ple_path == sp) { evict_shard = false; break; }
                         }
                     }
                     ar.unmap_shard(s, /*evict_page_cache=*/evict_shard);
@@ -2431,12 +2431,12 @@ bool Qwen4Weights::pack_experts_in_ram(SafeTensorsArchive& ar, uint64_t arena_by
 
 // Opt-in `--expert-store mmap`: reuse <model_dir>/.extensa-expert-store.bin when its header, fingerprint and
 // spot-check match the shards, otherwise build it once (bounded RSS, tmp + rename), then map it read-only.
-bool Qwen4Weights::map_expert_store(const std::string& model_dir, const SafeTensorsArchive& ar, std::string& err) {
+bool Qwen4Weights::map_expert_store(const std::string& dir, const SafeTensorsArchive& ar, std::string& err) {
     ExpertStoreSpec spec;
     if (!build_expert_store_spec(ar, spec, err)) return false;
     uint64_t fingerprint = 0;
     if (!expert_store_fingerprint(spec, fingerprint, err)) return false;
-    expert_store_path = expert_store.path.empty() ? expert_store_default_path(model_dir, fingerprint) : expert_store.path;
+    expert_store_path = expert_store.path.empty() ? expert_store_default_path(dir, fingerprint) : expert_store.path;
 
     std::string why;
     expert_store_built = false;

@@ -1,9 +1,5 @@
 #include "test_common.hpp"
-#ifdef EXTENSA_MODEL_QWEN4_MOE
-#include "test_w2_sc6.hpp"
-#endif
 #include "../src/core/cache_paths.hpp"
-#include "../src/ops/cpu_nvfp4_internal.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <memory>
@@ -901,9 +897,9 @@ void test_phase6_disk_prefix_cache() {
             std::vector<int32_t> toks(n);
             std::iota(toks.begin(), toks.end(), base);
             auto cp = checkpoint(toks);
-            for (uint32_t pg = 0; pg < cp->kv_pages; ++pg) {
-                (*cp->kv_page_data[pg])[0] = tag;
-                (*cp->kv_page_data[pg])[1] = static_cast<uint8_t>(pg);
+            for (uint32_t pidx = 0; pidx < cp->kv_pages; ++pidx) {
+                (*cp->kv_page_data[pidx])[0] = tag;
+                (*cp->kv_page_data[pidx])[1] = static_cast<uint8_t>(pidx);
             }
             return cp;
         };

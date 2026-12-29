@@ -9,7 +9,6 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/ops/detail/fp16_scalar.hpp"
-#include "test_w2_sc6.hpp"
 #include <limits>
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
@@ -660,7 +659,7 @@ void test_track_bc_stoch_tree_tvd_cpu() {
             auto eval_budget_matched_mc = [&](const TreeSpecDesc& tree, bool use_res_qb, double& out_al,
                                               double& out_tvd0, double& out_chi2_0, double& out_tvd_joint,
                                               int32_t eos_id = -1, int32_t eot_id = -1) {
-                constexpr uint32_t kDraws = 100000u;
+                constexpr uint32_t kMcDraws = 100000u;
                 std::vector<uint64_t> cnt0(kV8, 0ull);
                 std::vector<uint64_t> cnt_joint(kV8 * kV8, 0ull);
                 uint64_t total_acc = 0ull;
@@ -668,7 +667,7 @@ void test_track_bc_stoch_tree_tvd_cpu() {
                 std::mt19937_64 rng_mc(20261220ull + n * 17u + (use_res_qb ? 1u : 0u));
                 std::uniform_real_distribution<double> u01(0.0, 1.0);
 
-                auto sample_cat = [&](const double* probs) -> int32_t {
+                auto sample_cat_mc = [&](const double* probs) -> int32_t {
                     double u = u01(rng_mc);
                     for (uint32_t i = 0u; i < kV8; ++i) {
                         u -= probs[i];
@@ -686,12 +685,12 @@ void test_track_bc_stoch_tree_tvd_cpu() {
                 }
                 for (uint32_t i = 0u; i < kV8; ++i) tprobs[i] = static_cast<float>(p0_exact[i]);
 
-                for (uint32_t d = 0u; d < kDraws; ++d) {
+                for (uint32_t d = 0u; d < kMcDraws; ++d) {
                     int32_t node_tok[TreeSpecDesc::kMaxNodes]{};
                     DraftPosDist dd[TreeSpecDesc::kMaxNodes]{};
                     node_tok[0] = 0;
                     // Draw node 1 (a_0) from q_A
-                    const int32_t a0 = sample_cat(q_A);
+                    const int32_t a0 = sample_cat_mc(q_A);
                     node_tok[1] = a0;
                     dd[0].count = kV8;
                     for (uint32_t i = 0u; i < kV8; ++i) {
@@ -714,7 +713,7 @@ void test_track_bc_stoch_tree_tvd_cpu() {
                                 s += w;
                             }
                             for (uint32_t i = 0u; i < kV8; ++i) qb[i] /= s;
-                            node_tok[v] = sample_cat(qb);
+                            node_tok[v] = sample_cat_mc(qb);
                             dd[v - 1u].count = kV8;
                             for (uint32_t i = 0u; i < kV8; ++i) {
                                 dd[v - 1u].ids[i] = static_cast<int32_t>(i);
@@ -722,7 +721,7 @@ void test_track_bc_stoch_tree_tvd_cpu() {
                             }
                         } else {
                             const uint32_t pt = static_cast<uint32_t>(node_tok[par]);
-                            node_tok[v] = sample_cat(q1_cond[pt]);
+                            node_tok[v] = sample_cat_mc(q1_cond[pt]);
                             dd[v - 1u].count = kV8;
                             for (uint32_t i = 0u; i < kV8; ++i) {
                                 dd[v - 1u].ids[i] = static_cast<int32_t>(i);
@@ -750,7 +749,7 @@ void test_track_bc_stoch_tree_tvd_cpu() {
                     } else if (res.matched_drafts == 1u && !res.stopped_on_eos) {
                         tok1 = res.bonus_tok;
                     } else {
-                        tok1 = sample_cat(p1_cond[static_cast<size_t>(tok0)]);
+                        tok1 = sample_cat_mc(p1_cond[static_cast<size_t>(tok0)]);
                     }
                     if (res.matched_drafts >= 1u && (tok0 == eos_id || tok0 == eot_id)) {
                         EXTENSA_ASSERT(res.stopped_on_eos == 1u && res.matched_drafts == 1u && res.bonus_tok == -1);
@@ -758,20 +757,20 @@ void test_track_bc_stoch_tree_tvd_cpu() {
                     EXTENSA_ASSERT(tok1 >= 0 && tok1 < static_cast<int32_t>(kV8));
                     ++cnt_joint[static_cast<size_t>(tok0) * kV8 + static_cast<size_t>(tok1)];
                 }
-                out_al = static_cast<double>(total_acc) / static_cast<double>(kDraws);
+                out_al = static_cast<double>(total_acc) / static_cast<double>(kMcDraws);
                 out_tvd0 = 0.0;
                 out_chi2_0 = 0.0;
                 for (uint32_t i = 0u; i < kV8; ++i) {
-                    const double emp = static_cast<double>(cnt0[i]) / static_cast<double>(kDraws);
+                    const double emp = static_cast<double>(cnt0[i]) / static_cast<double>(kMcDraws);
                     out_tvd0 += 0.5 * std::fabs(emp - p0_exact[i]);
-                    const double exp_c = p0_exact[i] * static_cast<double>(kDraws);
+                    const double exp_c = p0_exact[i] * static_cast<double>(kMcDraws);
                     const double diff = static_cast<double>(cnt0[i]) - exp_c;
                     out_chi2_0 += (diff * diff) / exp_c;
                 }
                 out_tvd_joint = 0.0;
                 for (uint32_t x0 = 0u; x0 < kV8; ++x0) {
                     for (uint32_t x1 = 0u; x1 < kV8; ++x1) {
-                        const double emp = static_cast<double>(cnt_joint[x0 * kV8 + x1]) / static_cast<double>(kDraws);
+                        const double emp = static_cast<double>(cnt_joint[x0 * kV8 + x1]) / static_cast<double>(kMcDraws);
                         const double exact = p0_exact[x0] * p1_cond[x0][x1];
                         out_tvd_joint += 0.5 * std::fabs(emp - exact);
                     }

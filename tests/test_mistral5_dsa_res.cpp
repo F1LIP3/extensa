@@ -881,7 +881,7 @@ void cpu_mqa_gold(const std::vector<float>& q_f32,
                         d1 += static_cast<double>(qp[128u + i]) * fp8_e4m3_to_f64_host(row.k1[i]);
                     }
                     dot = d0 * static_cast<double>(row.s_k0) + d1 * static_cast<double>(row.s_k1);
-                } else {
+                } else if (bf16_kv != nullptr) {
                     const auto& row = (*bf16_kv)[pos];
                     for (uint32_t i = 0; i < 256u; ++i) {
                         dot += static_cast<double>(qp[i]) * static_cast<double>(bf16_to_f32_host(row.k[i]));
@@ -907,7 +907,7 @@ void cpu_mqa_gold(const std::vector<float>& q_f32,
                         acc[i] += w0 * fp8_e4m3_to_f64_host(row.v0[i]);
                         acc[128u + i] += w1 * fp8_e4m3_to_f64_host(row.v1[i]);
                     }
-                } else {
+                } else if (bf16_kv != nullptr) {
                     const auto& row = (*bf16_kv)[positions[idx]];
                     for (uint32_t i = 0; i < 256u; ++i) {
                         acc[i] += p * static_cast<double>(bf16_to_f32_host(row.v[i]));

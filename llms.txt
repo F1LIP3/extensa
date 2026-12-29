@@ -29,6 +29,7 @@
 ## HTTP API Endpoints
 - OpenAI: `POST /v1/chat/completions` (SSE, `<think>`, streaming tools, JSON Schema grammar), `POST /v1/responses`, `GET /v1/models`
 - Anthropic: `POST /v1/messages`, `POST /v1/messages/count_tokens`
+- Gemini: `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent` (`?alt=sse` or JSON array), `:countTokens`, `GET /v1beta/models`, `GET /v1beta/models/{model}` (`x-goog-api-key` or `?key=` auth)
 - Ops: `GET /metrics` (JSON telemetry), `GET /health` (non-blocking liveness & sleep state)
 
 ## Verification & Documentation

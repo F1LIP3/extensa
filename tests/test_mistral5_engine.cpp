@@ -459,17 +459,17 @@ void test_mistral5_engine() {
         hybrid.ctx_tokens = 64;
         hybrid.dense_mode = DenseQuantMode::HybridQ6MxFp8;
         EXTENSA_ASSERT_MSG(engine.init(wide.string(), hybrid, err), err.c_str());
-        std::vector<int32_t> ids{7, 20, 33};
+        std::vector<int32_t> wide_ids{7, 20, 33};
         int32_t screened = -1, full = -1;
-        EXTENSA_ASSERT_MSG(engine.prefill(ids, err) && engine.forward_token_and_sample(46, {}, ids, screened, err),
+        EXTENSA_ASSERT_MSG(engine.prefill(wide_ids, err) && engine.forward_token_and_sample(46, {}, wide_ids, screened, err),
                            err.c_str());
-        EXTENSA_ASSERT_MSG(engine.prefill(ids, err) && engine.forward_token(46, true, err) &&
-                               engine.sample_next({}, ids, full, err),
+        EXTENSA_ASSERT_MSG(engine.prefill(wide_ids, err) && engine.forward_token(46, true, err) &&
+                               engine.sample_next({}, wide_ids, full, err),
                            err.c_str());
         EXTENSA_ASSERT(screened == full);
         EXTENSA_ASSERT(engine.has_drafter());
         std::vector<int32_t> step;
-        EXTENSA_ASSERT_MSG(engine.speculative_step(full, 3, {}, ids, step, err) && !step.empty(), err.c_str());
+        EXTENSA_ASSERT_MSG(engine.speculative_step(full, 3, {}, wide_ids, step, err) && !step.empty(), err.c_str());
         std::printf("M5 Q6 screened/full top=%d/%d\n", screened, full);
     }
     fs::remove_all(dir);

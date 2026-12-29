@@ -49,11 +49,15 @@ v1.0.0 is single-client for inference. Concurrent requests queue and the server 
 | `POST /v1/responses` | OpenAI Responses, streaming and non-streaming |
 | `POST /v1/messages` | Anthropic Messages, streaming and non-streaming, tools |
 | `POST /v1/messages/count_tokens` | Anthropic token counting |
+| `POST /v1beta/models/{model}:generateContent` | Gemini content generation, inline images, function calls, JSON schemas |
+| `POST /v1beta/models/{model}:streamGenerateContent` | Gemini streaming (`?alt=sse` for SSE, or streamed JSON array) |
+| `POST /v1beta/models/{model}:countTokens` | Gemini token counting |
+| `GET /v1beta/models`, `GET /v1beta/models/{model}` | Gemini model discovery |
 | `GET /v1/models` | OpenAI model list |
 | `GET /health`, `GET /` | Liveness; unauthenticated |
 | `GET /metrics` | Runtime state as JSON |
 
-Each protocol route accepts the subset of its upstream request schema that Extensa implements, and returns errors in that protocol's error shape. Auth (`Authorization: Bearer <key>` or `x-api-key: <key>`) applies to every route except `/health`, `/` and `OPTIONS` preflight once `--api-key-file` is given.
+Each protocol route accepts the subset of its upstream request schema that Extensa implements, and returns errors in that protocol's error shape. Auth (`Authorization: Bearer <key>`, `x-api-key: <key>`, plus `x-goog-api-key: <key>` or `?key=<key>` on `/v1beta/*`) applies to every route except `/health`, `/` and `OPTIONS` preflight once `--api-key-file` is given.
 
 ### Response keys
 

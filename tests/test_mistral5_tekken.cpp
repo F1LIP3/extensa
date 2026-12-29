@@ -549,6 +549,7 @@ void test_tool_choice() {
     none.mode = ToolChoiceMode::None;
     MistralToolChoicePrefix n(none, tok);
     std::vector<float> logits(tok.vocab_size(), 0.0f);
+    CHECK(logits.size() > 1100u);
     logits[9] = 9.0f;
     logits[1100] = 5.0f;
     CHECK(!n.is_constraining() && n.select_best_allowed(n.state(), logits.data(), tok.vocab_size()) == 1100);

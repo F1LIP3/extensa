@@ -20,7 +20,8 @@ bool load_config(const std::string& model_dir, Qwen4Config& out, std::string& er
         return false;
     }
     const auto& root = parsed.value;
-    out.model_type = root.get("model_type") ? root.get("model_type")->as_string_or("") : "";
+    const auto* mt = root.get("model_type");
+    out.model_type = mt ? mt->as_string_or("") : "";
     const auto* tc = root.get("text_config");
     if (!tc || !tc->is_object()) {
         err = "config.json missing text_config object";
