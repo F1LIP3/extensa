@@ -1,8 +1,11 @@
 #include "extensa/server/anthropic_protocol.hpp"
+#include "generation_runner.hpp"
+#include "http_codec.hpp"
 #include "protocol_common.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <limits>
 #include <unordered_set>
 
@@ -751,6 +754,239 @@ std::string AnthropicSseFormatter::finish(std::string_view stop_reason,
                          std::to_string(final_usage.output_tokens) + "}}");
     out += sse_frame("message_stop", "{\"type\":\"message_stop\"}");
     return out;
+}
+
+void handle_anthropic_count_tokens(socket_t fd,
+                                   const std::string& body,
+                                   const tokenizer::TiktokenTokenizer& tok,
+                                   const ServerConfig& cfg) {
+    AnthropicDefaults defaults;
+    defaults.model_id = cfg.model_id;
+    defaults.reasoning_effort = cfg.default_effort;
+    defaults.temperature = cfg.default_temperature;
+    defaults.top_p = cfg.default_top_p;
+    defaults.top_k = cfg.default_top_k;
+
+    AnthropicRequest areq;
+    std::string err_type;
+    std::string err_msg;
+    if (!parse_anthropic_messages_request(body, defaults, areq, err_type, err_msg, /*require_max_tokens=*/false)) {
+        send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
+                            err_type.empty() ? "invalid_request_error" : err_type, err_msg, cfg.cors_origin);
+        return;
+    }
+    if (!render_tools_for_format(tok, areq.chat_opts.tools, err_msg)) {
+        send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
+                            "invalid_request_error", err_msg, cfg.cors_origin);
+        return;
+    }
+    const auto prompt_ids = tok.encode_chat(areq.messages, areq.chat_opts);
+    send_json_response(fd, 200, "OK",
+                       "{\"input_tokens\":" + std::to_string(prompt_ids.size()) + "}",
+                       cfg.cors_origin);
+}
+
+void handle_anthropic_messages(InferenceSocket fd,
+                               const std::string& body,
+                               ServeEngine& engine,
+                               const tokenizer::TiktokenTokenizer& tok,
+                               const ServerConfig& cfg,
+                               bool& out_engine_dirty,
+                               Metrics& metrics,
+                               std::optional<PendingThinkCompact>& out_pending_compact) {
+    AnthropicDefaults defaults;
+    defaults.model_id = cfg.model_id;
+    defaults.reasoning_effort = cfg.default_effort;
+    defaults.temperature = cfg.default_temperature;
+    defaults.top_p = cfg.default_top_p;
+    defaults.top_k = cfg.default_top_k;
+
+    AnthropicRequest areq;
+    std::string err_type;
+    std::string err_msg;
+    if (!parse_anthropic_messages_request(body, defaults, areq, err_type, err_msg)) {
+        send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
+                            err_type.empty() ? "invalid_request_error" : err_type, err_msg, cfg.cors_origin);
+        return;
+    }
+
+    if (!render_tools_for_format(tok, areq.chat_opts.tools, err_msg)) {
+        send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
+                            "invalid_request_error", err_msg, cfg.cors_origin);
+        return;
+    }
+
+    const int64_t created = static_cast<int64_t>(std::time(nullptr));
+    const uint64_t seq_no = next_request_seq();
+    const std::string msg_id = "msg_extensa_" + std::to_string(created) + "_" + std::to_string(seq_no);
+
+    GenerationParams gen;
+    gen.req_id = msg_id;
+    gen.preserve_tool_thinking = true;
+    gen.messages = std::move(areq.messages);
+    gen.images.reserve(areq.images.size());
+    for (auto& ib : areq.images) {
+        RawImagePayload rip;
+        rip.media_type = std::move(ib.media_type);
+        rip.bytes = std::move(ib.bytes);
+        gen.images.push_back(std::move(rip));
+    }
+    if (!gen.images.empty()) {
+        std::string img_err;
+        if (!validate_request_images(gen.images, engine, img_err)) {
+            send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
+                                "invalid_request_error", img_err, cfg.cors_origin);
+            return;
+        }
+    }
+    gen.chat_opts = std::move(areq.chat_opts);
+    gen.tool_schemas = std::move(areq.tool_schemas);
+    gen.tools_enabled = !gen.chat_opts.tools.empty();
+    gen.max_tokens = areq.max_tokens;
+    gen.sampling.seed = next_random_seed();
+    gen.sampling.temperature = areq.temperature;
+    gen.sampling.top_p = areq.top_p;
+    gen.sampling.top_k = areq.top_k;
+    gen.stop_sequences = std::move(areq.stop_sequences);
+
+    ToolChoiceSpec tc_spec;
+    tc_spec.disable_parallel = areq.tool_choice.disable_parallel_tool_use;
+    switch (areq.tool_choice.type) {
+        case AnthropicToolChoiceType::Auto:
+            tc_spec.mode = ToolChoiceMode::Auto;
+            break;
+        case AnthropicToolChoiceType::None:
+            tc_spec.mode = ToolChoiceMode::None;
+            break;
+        case AnthropicToolChoiceType::Any:
+            tc_spec.mode = ToolChoiceMode::Required;
+            tc_spec.allowed_names = areq.tool_names;
+            break;
+        case AnthropicToolChoiceType::Tool:
+            tc_spec.mode = ToolChoiceMode::Named;
+            tc_spec.forced_name = areq.tool_choice.name;
+            tc_spec.allowed_names = {areq.tool_choice.name};
+            break;
+    }
+    (void) apply_tool_choice(tok, std::move(tc_spec), gen);
+
+    auto make_tool_use_id = [&](size_t idx) {
+        return "toolu_" + std::to_string(created) + "_" + std::to_string(seq_no) + "_" + std::to_string(idx);
+    };
+
+    AnthropicSseFormatter sse;
+    GenerationCallbacks cb;
+    bool stream_committed = false;
+    if (areq.stream) {
+        cb.on_stream_open = [&]() -> bool {
+            stream_committed = true;
+            return fd.sse_open || send_str(fd, sse_response_headers(cfg.cors_origin));
+        };
+        cb.keepalive_ms = cfg.sse_keepalive_ms;
+        cb.on_prefill_done = [&](uint32_t prompt_tokens, uint32_t cached_tokens) -> bool {
+            AnthropicUsage init_usage;
+            init_usage.input_tokens = (prompt_tokens >= cached_tokens) ? (prompt_tokens - cached_tokens) : 0u;
+            init_usage.output_tokens = 0;
+            init_usage.cache_read_input_tokens = cached_tokens;
+            init_usage.cache_creation_input_tokens = 0;
+            return send_chunked_frame(fd, sse.message_start(msg_id, areq.model, init_usage));
+        };
+        cb.on_text_delta = [&](bool is_reasoning, std::string_view text) -> bool {
+            const std::string frame = is_reasoning ? sse.thinking_delta(text) : sse.text_delta(text);
+            return frame.empty() ? true : send_chunked_frame(fd, frame);
+        };
+        cb.on_tool_event = [&](const ToolStreamEvent& ev) -> bool {
+            if (ev.kind == ToolStreamEvent::Kind::ToolStart) {
+                return send_chunked_frame(fd, sse.tool_use_start(make_tool_use_id(ev.index), ev.name));
+            }
+            if (ev.kind == ToolStreamEvent::Kind::ArgsDelta && !ev.json_delta.empty()) {
+                return send_chunked_frame(fd, sse.tool_use_delta(ev.json_delta));
+            }
+            if (ev.kind == ToolStreamEvent::Kind::ToolEnd) {
+                const std::string frame = sse.close_current_block();
+                return frame.empty() ? true : send_chunked_frame(fd, frame);
+            }
+            return true;
+        };
+    }
+
+    GenerationResult res;
+    run_generation(fd, gen, engine, tok, cb, res, metrics);
+    if (is_result_dirty(res)) out_engine_dirty = true;
+    else if (res.pending_compact) out_pending_compact = std::move(res.pending_compact);
+
+    if (res.prompt_invalid) {
+        send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
+                            "invalid_request_error", res.err, cfg.cors_origin);
+        return;
+    }
+    if (res.prefill_failed && !stream_committed) {
+        send_error_response(fd, /*anthropic_format=*/true, 500, "Internal Server Error",
+                            "api_error", res.err, cfg.cors_origin);
+        return;
+    }
+    if (!res.client_alive) return;
+
+    if (res.stop_reason == StopReasonKind::Error) {
+        const std::string emsg = res.err.empty() ? "generation error" : res.err;
+        if (areq.stream) {
+            std::string frame = sse.close_current_block();
+            frame += "event: error\ndata: " + format_anthropic_error("api_error", emsg) + "\n\n";
+            if (send_chunked_frame(fd, frame)) {
+                send_chunked_eof(fd);
+            }
+        } else {
+            send_error_response(fd, /*anthropic_format=*/true, 500, "Internal Server Error",
+                                "api_error", emsg, cfg.cors_origin);
+        }
+        return;
+    }
+
+    std::string stop_reason = "end_turn";
+    switch (res.stop_reason) {
+        case StopReasonKind::ToolCalls: stop_reason = "tool_use"; break;
+        case StopReasonKind::StopSequence: stop_reason = "stop_sequence"; break;
+        case StopReasonKind::MaxTokens: stop_reason = "max_tokens"; break;
+        case StopReasonKind::Eos:
+        case StopReasonKind::Error:
+            stop_reason = "end_turn";
+            break;
+        case StopReasonKind::Cancelled: return;
+    }
+
+    AnthropicUsage final_usage;
+    final_usage.input_tokens =
+        (res.prompt_tokens >= res.cached_tokens) ? (res.prompt_tokens - res.cached_tokens) : 0u;
+    final_usage.output_tokens = res.completion_tokens;
+    final_usage.cache_read_input_tokens = res.cached_tokens;
+    final_usage.cache_creation_input_tokens = 0;
+
+    if (areq.stream) {
+        const std::string tail =
+            sse.finish(stop_reason, final_usage, res.matched_stop_sequence, res.has_matched_stop);
+        if (send_chunked_frame(fd, tail)) {
+            send_chunked_eof(fd);
+        }
+    } else {
+        AnthropicResponseData resp;
+        resp.id = msg_id;
+        resp.model = areq.model;
+        resp.thinking = std::move(res.full_reasoning);
+        resp.text = std::move(res.full_content);
+        resp.tool_uses.reserve(res.tool_calls.size());
+        for (size_t i = 0; i < res.tool_calls.size(); ++i) {
+            AnthropicToolUseBlock blk;
+            blk.id = make_tool_use_id(i);
+            blk.name = res.tool_calls[i].name;
+            blk.input_json = res.tool_calls[i].arguments_json;
+            resp.tool_uses.push_back(std::move(blk));
+        }
+        resp.stop_reason = std::move(stop_reason);
+        resp.stop_sequence = res.matched_stop_sequence;
+        resp.has_stop_sequence = res.has_matched_stop;
+        resp.usage = final_usage;
+        send_json_response(fd, 200, "OK", format_anthropic_response(resp), cfg.cors_origin);
+    }
 }
 
 }  // namespace extensa::server

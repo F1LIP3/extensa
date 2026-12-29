@@ -1,0 +1,230 @@
+#pragma once
+
+// Internal GPU queue worker, generation/speculation/stream dispatch, and sleep/wake lifecycle.
+
+#include "extensa/server/http_server.hpp"
+#include "extensa/server/json_grammar.hpp"
+#include "extensa/server/mistral_protocol.hpp"
+#include "extensa/server/tool_calling.hpp"
+#include "extensa/server/tool_choice.hpp"
+#include "http_codec.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace extensa::server {
+
+template <typename T>
+class BoundedQueue {
+public:
+    enum class PushStatus { Ok, Full, Closed };
+    enum class PopStatus { Ok, Timeout, Closed };
+
+    explicit BoundedQueue(size_t cap) : cap_(cap) {}
+
+    PushStatus push(T item) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (closed_) return PushStatus::Closed;
+            if (q_.size() >= cap_) return PushStatus::Full;
+            q_.push_back(std::move(item));
+            approx_size_.store(q_.size(), std::memory_order_release);
+        }
+        cv_.notify_one();
+        return PushStatus::Ok;
+    }
+
+    PopStatus pop_wait(T& out, int timeout_ms, const std::atomic<bool>* stop = nullptr) {
+        std::unique_lock<std::mutex> lk(mu_);
+        const bool woke = cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() {
+            return !q_.empty() || closed_ || (stop && stop->load(std::memory_order_acquire));
+        });
+        if (!q_.empty()) {
+            out = std::move(q_.front());
+            q_.pop_front();
+            approx_size_.store(q_.size(), std::memory_order_release);
+            return PopStatus::Ok;
+        }
+        if (closed_ || (stop && stop->load(std::memory_order_acquire))) return PopStatus::Closed;
+        return woke ? PopStatus::Closed : PopStatus::Timeout;
+    }
+
+    void notify_all() {
+        std::lock_guard<std::mutex> lk(mu_);
+        cv_.notify_all();
+    }
+
+    bool empty_approx() const {
+        return approx_size_.load(std::memory_order_acquire) == 0u;
+    }
+
+    void close() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            closed_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    template <typename Fn>
+    void drain(Fn&& fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        while (!q_.empty()) {
+            fn(q_.front());
+            q_.pop_front();
+        }
+        approx_size_.store(0u, std::memory_order_release);
+    }
+
+private:
+    size_t cap_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<T> q_;
+    std::atomic<size_t> approx_size_{0};
+    bool closed_{false};
+};
+
+struct ParsedWorkItem {
+    socket_t fd{kInvalidSocket};
+    HttpRequest req;
+};
+
+struct MetricsSnapshot {
+    int status{200};
+    const char* reason{"OK"};
+    std::string body;
+    std::string models;
+};
+
+// Only the GPU owner formats snapshots or touches engine state. Readers hold a
+// reference through send, so slow clients cannot block the next publication.
+struct Metrics {
+    const ServerHooks& hooks;
+    const ServerConfig& cfg;
+    std::atomic<std::shared_ptr<const MetricsSnapshot>> snapshot{};
+    double hit_ratio{-1};
+    ServeEngineStats stats{};
+    uint64_t previous_evictions{0};
+    std::chrono::steady_clock::time_point next_update{};
+
+    void publish(bool sleep_failed = false);
+};
+
+struct GenerationParams {
+    std::string req_id;
+    std::vector<tokenizer::ChatMessage> messages;
+    std::vector<RawImagePayload> images;
+    tokenizer::ChatOptions chat_opts;
+    ToolParamSchemas tool_schemas;
+    bool tools_enabled{false};
+    bool preserve_tool_thinking{false};
+    uint32_t max_tokens{4096};
+    SamplingParams sampling;
+    std::vector<std::string> stop_sequences;
+    std::unique_ptr<JsonGrammarRunner> grammar_runner;
+    std::unique_ptr<ToolChoiceRunner> tool_choice_runner;  // Qwen4 XML only
+    // Tekken only. Applied by MistralForcedDecoder.
+    std::unique_ptr<MistralToolChoicePrefix> mistral_tool_prefix;
+    std::vector<std::string> mistral_tool_names;  // names mistral_tool_prefix accepts
+    bool stop_after_first_tool{false};            // Tekken only: parallel calls are disabled
+};
+
+struct GenerationCallbacks {
+    // Streaming only: commits the 200 + text/event-stream headers once the prompt is valid, before prefill.
+    // After it returns true every failure must be reported in-band as a terminal SSE event.
+    std::function<bool()> on_stream_open;
+    uint32_t keepalive_ms{0};  // keepalive comment period during prefill after on_stream_open; 0 = off
+    std::function<bool(uint32_t prompt_tokens, uint32_t cached_tokens)> on_prefill_done;
+    std::function<bool(bool is_reasoning, std::string_view text)> on_text_delta;
+    std::function<bool(const ToolStreamEvent& ev)> on_tool_event;
+};
+
+struct PendingThinkCompact {
+    std::vector<int32_t> base_tokens;
+    std::string raw_content;
+    std::vector<ParsedToolCall> raw_tool_calls;
+    uint32_t think_tokens{0};
+};
+
+struct GenerationResult : GenerationStatus {
+    uint32_t prompt_tokens{0};
+    uint32_t cached_tokens{0};
+    uint32_t completion_tokens{0};
+    uint32_t reasoning_tokens{0};
+    double prefill_sec{0.0};
+    double decode_sec{0.0};
+    uint64_t spec_rounds{0};
+    uint64_t spec_accepted{0};
+    std::string full_reasoning;
+    std::string full_content;
+    std::vector<ParsedToolCall> tool_calls;
+    std::string matched_stop_sequence;
+    bool has_matched_stop{false};
+    bool prompt_invalid{false};
+    std::string err;
+    std::optional<PendingThinkCompact> pending_compact;
+};
+
+bool is_tekken(const tokenizer::TiktokenTokenizer& tok);
+bool render_tools_for_format(const tokenizer::TiktokenTokenizer& tok, std::vector<std::string>& tools,
+                             std::string& err);
+bool apply_tool_choice(const tokenizer::TiktokenTokenizer& tok, ToolChoiceSpec spec, GenerationParams& gen);
+bool validate_request_images(std::vector<RawImagePayload>& images, const ServeEngine& engine, std::string& err);
+
+// Shared prefill + speculative/token decode + cancellation + stop-filter + incremental tool-call core.
+void run_generation(socket_t fd,
+                    GenerationParams& params,
+                    ServeEngine& engine,
+                    const tokenizer::TiktokenTokenizer& tok,
+                    const GenerationCallbacks& cb,
+                    GenerationResult& res,
+                    Metrics& metrics);
+
+// Protocol HTTP handler entrypoints implemented in anthropic_protocol.cpp and gemini_protocol.cpp.
+enum class GeminiRoute : uint8_t { Other, Invalid, List, Get, Count, Generate, Stream };
+GeminiRoute gemini_route(const HttpRequest& req);
+void handle_gemini_models(socket_t fd, GeminiRoute route, const HttpRequest& req, const ServerConfig& cfg);
+void handle_gemini_count(socket_t fd, const std::string& body, const tokenizer::TiktokenTokenizer& tok,
+                         const ServerConfig& cfg);
+void handle_gemini(InferenceSocket fd, const HttpRequest& req, bool stream, ServeEngine& engine,
+                   const tokenizer::TiktokenTokenizer& tok, const ServerConfig& cfg, bool& dirty,
+                   Metrics& metrics, std::optional<PendingThinkCompact>& pending);
+
+void handle_anthropic_count_tokens(socket_t fd,
+                                   const std::string& body,
+                                   const tokenizer::TiktokenTokenizer& tok,
+                                   const ServerConfig& cfg);
+void handle_anthropic_messages(InferenceSocket fd,
+                               const std::string& body,
+                               ServeEngine& engine,
+                               const tokenizer::TiktokenTokenizer& tok,
+                               const ServerConfig& cfg,
+                               bool& out_engine_dirty,
+                               Metrics& metrics,
+                               std::optional<PendingThinkCompact>& out_pending_compact);
+
+// GPU owner loop: drains gpu_queue, manages idle compaction, idle sleep/teardown retry, /v1/memory,
+// cold wake keepalives, and protocol handler dispatch. Runs `on_stopping` before final teardown.
+// Returns true if teardown succeeded cleanly.
+bool run_gpu_worker_loop(const ServerHooks& hooks,
+                         const tokenizer::TiktokenTokenizer& tokenizer,
+                         const ServerConfig& cfg,
+                         BoundedQueue<ParsedWorkItem>& gpu_queue,
+                         Metrics& metrics,
+                         std::atomic<bool>& sleeping_flag,
+                         std::atomic<bool>& sleep_failed_flag,
+                         void (*on_stopping)());
+
+}  // namespace extensa::server

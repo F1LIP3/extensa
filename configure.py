@@ -35,6 +35,14 @@ PREFIX_CACHE_CXX = [
     "src/core/os_compat.cpp",
 ]
 
+HTTP_SERVER_CXX = [
+    "src/server/http_auth.cpp",
+    "src/server/http_codec.cpp",
+    "src/server/generation_runner.cpp",
+    "src/server/openai_handlers.cpp",
+    "src/server/http_server.cpp",
+]
+
 CORE_CXX = [
     "src/cli_args.cpp",
     "src/core/json.cpp",
@@ -49,7 +57,7 @@ CORE_CXX = [
     "src/ops/cpu_nvfp4_kernels.cpp",
     "src/tokenizer/tiktoken_bpe.cpp",
     "src/server/json_grammar.cpp",
-    "src/server/http_server.cpp",
+    *HTTP_SERVER_CXX,
     "src/server/tool_calling.cpp",
     "src/server/mistral_protocol.cpp",
     "src/server/anthropic_protocol.cpp",
@@ -689,7 +697,7 @@ def generate_vulkan(args, target_os):
             "src/main_vulkan.cpp",
             "src/tokenizer/tiktoken_bpe.cpp",
             "src/models/qwen4_moe/vk_engine.cpp",
-            "src/server/http_server.cpp",
+            *HTTP_SERVER_CXX,
             "src/server/anthropic_protocol.cpp",
             "src/server/gemini_protocol.cpp",
             "src/server/mistral_protocol.cpp",
@@ -717,7 +725,9 @@ def generate_vulkan(args, target_os):
             "include/extensa/core/agent_setup.hpp src/core/disk_prefix_prefetch.hpp src/core/setup/setup_internal.hpp "
             "include/extensa/server/anthropic_protocol.hpp "
             "include/extensa/server/gemini_protocol.hpp include/extensa/server/mistral_protocol.hpp "
-            "src/server/protocol_common.hpp include/extensa/server/engine_iface.hpp "
+            "src/server/protocol_common.hpp src/server/http_auth.hpp src/server/http_codec.hpp "
+            "src/server/generation_runner.hpp src/server/openai_handlers.hpp "
+            "include/extensa/server/engine_iface.hpp "
             "include/extensa/server/http_server.hpp include/extensa/server/json_grammar.hpp "
             "include/extensa/server/stop_filter.hpp include/extensa/server/tool_calling.hpp "
             "include/extensa/server/tool_choice.hpp include/extensa/models/qwen4_moe/vk_engine.hpp "

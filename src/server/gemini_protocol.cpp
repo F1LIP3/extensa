@@ -1,8 +1,12 @@
 #include "extensa/server/gemini_protocol.hpp"
+#include "generation_runner.hpp"
+#include "http_auth.hpp"
+#include "http_codec.hpp"
 #include "protocol_common.hpp"
 
 #include <algorithm>
 #include <charconv>
+#include <memory>
 #include <unordered_set>
 
 namespace extensa::server {
@@ -350,4 +354,157 @@ std::string format_gemini_response(std::string_view model, std::string_view thou
 }
 
 std::string format_gemini_sse(std::string_view json) { return "data: " + std::string(json) + "\n\n"; }
+
+namespace {
+
+GeminiDefaults gemini_defaults(const ServerConfig& cfg) {
+    return {cfg.default_effort, cfg.default_temperature, cfg.default_top_p, cfg.default_top_k, cfg.default_max_tokens};
+}
+
+}  // namespace
+
+GeminiRoute gemini_route(const HttpRequest& req) {
+    std::string_view path = req.path;
+    constexpr std::string_view prefix = "/v1beta/models";
+    if (path == prefix && req.method == "GET") return GeminiRoute::List;
+    if (!path.starts_with("/v1beta/")) return GeminiRoute::Other;
+    if (!path.starts_with("/v1beta/models/")) return GeminiRoute::Invalid;
+    path.remove_prefix(prefix.size() + 1);
+    const auto colon = path.find(':');
+    const auto model = path.substr(0, colon);
+    if (model.empty() || model.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != path.npos)
+        return GeminiRoute::Invalid;
+    if (colon == path.npos) return req.method == "GET" ? GeminiRoute::Get : GeminiRoute::Invalid;
+    if (req.method != "POST") return GeminiRoute::Invalid;
+    const auto action = path.substr(colon + 1);
+    if (action == "generateContent") return GeminiRoute::Generate;
+    if (action == "streamGenerateContent") return GeminiRoute::Stream;
+    if (action == "countTokens") return GeminiRoute::Count;
+    return GeminiRoute::Invalid;
+}
+
+void handle_gemini_models(socket_t fd, GeminiRoute route, const HttpRequest& req, const ServerConfig& cfg) {
+    const std::string_view id = route == GeminiRoute::List
+                                    ? std::string_view(cfg.model_id)
+                                    : std::string_view(req.path).substr(std::string_view("/v1beta/models/").size());
+    send_json_response(fd, 200, "OK", format_gemini_model(id, route == GeminiRoute::List), cfg.cors_origin);
+}
+
+void handle_gemini_count(socket_t fd, const std::string& body, const tokenizer::TiktokenTokenizer& tok,
+                         const ServerConfig& cfg) {
+    GeminiRequest request;
+    std::string err;
+    if (!parse_gemini_request(body, gemini_defaults(cfg), request, err, true)) {
+        send_json_response(fd, 400, "Bad Request", format_gemini_error(400, err), cfg.cors_origin);
+        return;
+    }
+    if (!render_tools_for_format(tok, request.chat_opts.tools, err)) {
+        send_json_response(fd, 400, "Bad Request", format_gemini_error(400, err), cfg.cors_origin);
+        return;
+    }
+    const auto ids = tok.encode_chat(request.messages, request.chat_opts);
+    send_json_response(fd, 200, "OK", "{\"totalTokens\":" + std::to_string(ids.size()) + "}", cfg.cors_origin);
+}
+
+void handle_gemini(InferenceSocket fd, const HttpRequest& req, bool stream, ServeEngine& engine,
+                   const tokenizer::TiktokenTokenizer& tok, const ServerConfig& cfg, bool& dirty,
+                   Metrics& metrics, std::optional<PendingThinkCompact>& pending) {
+    GeminiRequest request;
+    std::string err;
+    auto bad_request = [&] {
+        send_error_response(fd, false, 400, "Bad Request", "", err, cfg.cors_origin);
+    };
+    if (!parse_gemini_request(req.body, gemini_defaults(cfg), request, err)) return bad_request();
+
+    GenerationParams gen;
+    gen.req_id = "gemini-" + std::to_string(next_request_seq());
+    gen.preserve_tool_thinking = request.include_thoughts;
+    gen.messages = std::move(request.messages);
+    gen.images.reserve(request.images.size());
+    for (auto& image : request.images) {
+        auto& payload = gen.images.emplace_back();
+        payload.media_type = std::move(image.media_type);
+        payload.bytes = std::move(image.bytes);
+    }
+    if (!gen.images.empty() && !validate_request_images(gen.images, engine, err)) return bad_request();
+    gen.chat_opts = std::move(request.chat_opts);
+    gen.tool_schemas = std::move(request.tool_schemas);
+    gen.tools_enabled = !gen.chat_opts.tools.empty();
+    if (!render_tools_for_format(tok, gen.chat_opts.tools, err)) return bad_request();
+    gen.max_tokens = request.generation.max_tokens;
+    gen.sampling.seed = next_random_seed();
+    gen.sampling.temperature = request.generation.temperature;
+    gen.sampling.top_p = request.generation.top_p;
+    gen.sampling.top_k = request.generation.top_k;
+    gen.stop_sequences = std::move(request.stop_sequences);
+    if (!request.required_names.empty()) {
+        ToolChoiceSpec spec;
+        spec.mode = ToolChoiceMode::Required;
+        spec.allowed_names = std::move(request.required_names);
+        (void) apply_tool_choice(tok, std::move(spec), gen);
+    } else if (request.json_output) {
+        JsonSchemaGrammar gram;
+        if (request.schema) {
+            if (!JsonSchemaGrammar::from_json_schema(*request.schema, gram, err)) return bad_request();
+        } else {
+            gram = JsonSchemaGrammar::make_json_object();
+        }
+        gen.grammar_runner = std::make_unique<JsonGrammarRunner>(
+            std::move(gram), &tok, tok.eos_token_id(), tok.eot_token_id());
+    }
+
+    const bool sse = stream && req.gemini_sse;
+    bool array_open = false;
+    bool first = true;
+    auto emit = [&](const std::string& json_str, bool final) {
+        if (!stream) {
+            send_json_response(fd, 200, "OK", json_str, cfg.cors_origin);
+            return true;
+        }
+        const auto frame = sse ? format_gemini_sse(json_str) : (first ? "" : ",") + json_str + (final ? "]" : "");
+        first = false;
+        return send_chunked_frame(fd, frame) && (!final || send_chunked_eof(fd));
+    };
+    GenerationCallbacks cb;
+    if (stream) {
+        cb.on_stream_open = [&] {
+            if (sse) {
+                if (!fd.sse_open) fd.sse_open = send_str(fd, sse_response_headers(cfg.cors_origin));
+                return fd.sse_open;
+            }
+            array_open = send_str(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" +
+                build_security_and_cors_headers(cfg.cors_origin) +
+                "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n") && send_chunked_frame(fd, "[");
+            return array_open;
+        };
+        if (sse) cb.keepalive_ms = cfg.sse_keepalive_ms;
+        cb.on_text_delta = [&](bool thought, std::string_view delta) {
+            if (thought && !request.include_thoughts) return true;
+            return emit(format_gemini_response(cfg.model_id, thought ? delta : "", thought ? "" : delta, {}), false);
+        };
+    }
+
+    GenerationResult res;
+    run_generation(fd, gen, engine, tok, cb, res, metrics);
+    if (is_result_dirty(res)) dirty = true;
+    else if (res.pending_compact) pending = std::move(res.pending_compact);
+    if (res.prompt_invalid) {
+        err = res.err;
+        return bad_request();
+    }
+    if (!res.client_alive || res.stop_reason == StopReasonKind::Cancelled) return;
+    if (res.prefill_failed || res.stop_reason == StopReasonKind::Error) {
+        if (res.err.empty()) res.err = "generation error";
+        if (array_open) emit(format_gemini_error(500, res.err), true);
+        else send_error_response(fd, false, 500, "Internal Server Error", "", res.err, cfg.cors_origin);
+        return;
+    }
+    // Gemini functionCall.args is a complete Struct, never a partial JSON string.
+    const std::string_view thought = !stream && request.include_thoughts ? std::string_view(res.full_reasoning) : "";
+    const std::string_view text = stream ? "" : std::string_view(res.full_content);
+    emit(format_gemini_response(cfg.model_id, thought, text, res.tool_calls,
+        res.stop_reason == StopReasonKind::MaxTokens ? "MAX_TOKENS" : "STOP",
+        {res.prompt_tokens, res.completion_tokens, res.cached_tokens, res.reasoning_tokens}), true);
+}
+
 } // namespace extensa::server

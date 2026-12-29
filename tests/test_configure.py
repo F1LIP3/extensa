@@ -138,7 +138,7 @@ class ArchitectureTest(unittest.TestCase):
         self.assertIn("src/server/gemini_protocol.cpp", text)
         self.assertIn("src/server/mistral_protocol.cpp", text)
         app_link = next(line for line in text.splitlines() if line.startswith("build build/extensa: link "))
-        for src in configure.PREFIX_CACHE_CXX + configure.AGENT_SETUP_CXX:
+        for src in configure.PREFIX_CACHE_CXX + configure.AGENT_SETUP_CXX + configure.HTTP_SERVER_CXX:
             self.assertIn(f"build/obj/vulkan/{src}.o", app_link.split())
         self.assertIn("-DEXTENSA_NO_CUDA=1", text)
         self.assertIn("-luring -lpthread -ldl -lm", text)
@@ -185,7 +185,7 @@ class ArchitectureTest(unittest.TestCase):
         self.assertIn("src/server/protocol_common.hpp", text)
         app_build = next(line for line in lines if line.startswith("build build/extensa.exe: vulkan "))
         sources, headers = app_build.split(" | ")
-        for src in configure.PREFIX_CACHE_CXX + configure.AGENT_SETUP_CXX:
+        for src in configure.PREFIX_CACHE_CXX + configure.AGENT_SETUP_CXX + configure.HTTP_SERVER_CXX:
             self.assertIn(src, sources.split())
         for header in (
             "include/extensa/core/disk_prefix_format.hpp",
@@ -194,6 +194,10 @@ class ArchitectureTest(unittest.TestCase):
             "include/extensa/core/agent_setup.hpp",
             "src/core/disk_prefix_prefetch.hpp",
             "src/core/setup/setup_internal.hpp",
+            "src/server/http_auth.hpp",
+            "src/server/http_codec.hpp",
+            "src/server/generation_runner.hpp",
+            "src/server/openai_handlers.hpp",
         ):
             self.assertIn(header, headers.split())
         self.assertIn("src/extensa.manifest", text)
