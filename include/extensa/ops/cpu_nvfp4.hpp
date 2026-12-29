@@ -441,7 +441,7 @@ private:
 
     // Quantized activation buffers (pre-split even/odd nibbles per 16-element group for zero-shuffle AVX-VNNI)
     static constexpr uint32_t kMaxGroups = 256;  // up to 4096 hidden
-    static constexpr uint32_t kMaxExperts = 8;
+    static constexpr uint32_t kMaxExperts = 16;
     static constexpr uint32_t kMaxBatchTok = 64;
     static constexpr uint32_t kMaxGroupedPairs = 512;
     alignas(64) int8_t x_q8_even_[kMaxBatchTok * kMaxGroups * 8]{};

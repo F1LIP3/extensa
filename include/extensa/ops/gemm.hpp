@@ -7,9 +7,9 @@
 
 namespace extensa::ops {
 
-// Stable counting sort of top-k pairs (IDs in [0,256)). All arrays are device
-// resident. offsets/counts: 256 each; tokens/sorted_weights: pairs each;
-// scratch: 256 uint32_t per 256-pair block. Optional layer map and cumulative
+// Stable counting sort of top-k pairs (IDs in [0,num_experts), up to 512 experts). All arrays are device
+// resident. offsets/counts: num_experts each; tokens/sorted_weights: pairs each;
+// scratch: num_experts uint32_t per 256-pair block. Optional layer map and cumulative
 // hits let consecutive input waves share the same metadata and token space.
 bool moe_build_all_vram_prefill_routing(const int32_t* ids, const float* weights,
                                         uint32_t pairs, uint32_t top_k,
@@ -18,7 +18,8 @@ bool moe_build_all_vram_prefill_routing(const int32_t* ids, const float* weights
                                         uint32_t* scratch, void* stream, std::string& err,
                                         uint32_t pair_base = 0, const int32_t* layer_map = nullptr,
                                         const uint8_t* cache = nullptr, uint64_t slot_bytes = 0,
-                                        const uint8_t** slots = nullptr, float* layer_hits = nullptr);
+                                        const uint8_t** slots = nullptr, float* layer_hits = nullptr,
+                                        uint32_t num_experts = 256);
 
 // Returns true when FP8-E4M3 Tensor Core dense prefill (cublasLt) is supported & enabled
 // (default ON on sm_89+ / Ada & Blackwell, toggleable via EXTENSA_PREFILL_FP8_TC=1/0).

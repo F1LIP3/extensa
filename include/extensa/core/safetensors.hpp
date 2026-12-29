@@ -18,6 +18,8 @@ enum class DType : uint8_t {
     I8 = 5,
     I32 = 6,
     I64 = 7,
+    F8_E8M0 = 8,
+    F8_E5M2 = 9,
     UNKNOWN = 255,
 };
 

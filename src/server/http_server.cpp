@@ -4,6 +4,7 @@
 #include "extensa/server/anthropic_protocol.hpp"
 #include "extensa/server/gemini_protocol.hpp"
 #include "extensa/server/json_grammar.hpp"
+#include "extensa/server/mistral_protocol.hpp"
 #include "extensa/server/stop_filter.hpp"
 #include "extensa/server/tool_calling.hpp"
 #include "extensa/server/tool_choice.hpp"
@@ -32,6 +33,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -44,34 +46,6 @@ static_assert(sizeof(extensa::server::socket_t) == sizeof(SOCKET), "socket_t mus
 #endif
 
 namespace extensa::server {
-
-// Fused non-speculative decode step: forward `token` + sample the next token in one engine call (Qwen4:
-// forward_token_and_sample, which keeps greedy lm_head argmax inside the B=1 CUDA graph). ServeEngine has no
-// slot for it, so main.cpp registers it per bound engine ctx; run_generation() falls back to
-// forward_token() + sample_next() for any other engine.
-using DecodeStepFn = bool (*)(void* ctx, int32_t token, const SamplingParams& params,
-                              const std::vector<int32_t>& recent_tokens, int32_t& out_token, std::string& err,
-                              const JsonGrammarRunner* grammar, ToolChoiceRunner* tool_choice);
-void set_decode_step_hook(const void* ctx, DecodeStepFn fn);
-
-namespace {
-
-std::mutex g_decode_step_mu;
-const void* g_decode_step_ctx = nullptr;
-DecodeStepFn g_decode_step_fn = nullptr;
-
-DecodeStepFn decode_step_hook_for(const void* ctx) {
-    std::lock_guard<std::mutex> lk(g_decode_step_mu);
-    return (ctx != nullptr && ctx == g_decode_step_ctx) ? g_decode_step_fn : nullptr;
-}
-
-}  // namespace
-
-void set_decode_step_hook(const void* ctx, DecodeStepFn fn) {
-    std::lock_guard<std::mutex> lk(g_decode_step_mu);
-    g_decode_step_ctx = (fn != nullptr) ? ctx : nullptr;
-    g_decode_step_fn = (ctx != nullptr) ? fn : nullptr;
-}
 
 namespace {
 
@@ -622,6 +596,7 @@ compat::ssize_t recv_with_timeout(socket_t fd,
 // (eliminates O(T^2) repeated full-history re-tokenization and supports Anthropic cache_control breakpoints).
 void compute_prefix_hints_from_boundaries(const std::vector<tokenizer::ChatMessage>& msgs,
                                           bool tools_enabled,
+                                          tokenizer::ToolSyntax syntax,
                                           uint32_t prompt_len,
                                           const std::vector<uint32_t>& turn_boundaries,
                                           const std::vector<uint32_t>& priority_boundaries,
@@ -637,7 +612,8 @@ void compute_prefix_hints_from_boundaries(const std::vector<tokenizer::ChatMessa
     }
 
     // In Qwen4, turn_boundaries has an optional entry at index 0 for the tools block
-    // followed by one boundary per message in order.
+    // followed by one boundary per message in order. Tekken puts the tools boundary right after the
+    // leading system messages, so the same index is the end of its system + tools head.
     const size_t tools_offset = tools_enabled ? 1u : 0u;
     if ((leading_sys > 0 || tools_enabled) && leading_sys < msgs.size()) {
         const size_t sys_bidx = tools_offset + leading_sys - 1u;
@@ -664,7 +640,10 @@ void compute_prefix_hints_from_boundaries(const std::vector<tokenizer::ChatMessa
     // cold multi-turn conversation executes in <= 2 contiguous prefill passes!
     if (msgs.size() > leading_sys + 1u) {
         // Pre-last-message boundary: end of message (msgs.size() - 2) right before the final message.
-        const size_t pre_last_bidx = tools_offset + (msgs.size() - 2u);
+        // Tekken merges consecutive same-role messages, so count from the end (its last boundary is the prompt end).
+        const size_t pre_last_bidx = syntax == tokenizer::ToolSyntax::MistralTekken
+                                         ? std::max<size_t>(turn_boundaries.size(), 2u) - 2u
+                                         : tools_offset + (msgs.size() - 2u);
         if (pre_last_bidx < turn_boundaries.size()) {
             const uint32_t pos = turn_boundaries[pre_last_bidx];
             if (pos > sys_prefix_hint + 64u && pos < prompt_len && seen.insert(pos).second) {
@@ -1074,7 +1053,141 @@ struct GenerationParams {
     SamplingParams sampling;
     std::vector<std::string> stop_sequences;
     std::unique_ptr<JsonGrammarRunner> grammar_runner;
-    std::unique_ptr<ToolChoiceRunner> tool_choice_runner;
+    std::unique_ptr<ToolChoiceRunner> tool_choice_runner;  // Qwen4 XML only
+    // Tekken only. Applied by MistralForcedDecoder.
+    std::unique_ptr<MistralToolChoicePrefix> mistral_tool_prefix;
+    std::vector<std::string> mistral_tool_names;  // names mistral_tool_prefix accepts
+    bool stop_after_first_tool{false};            // Tekken only: parallel calls are disabled
+};
+
+bool is_tekken(const tokenizer::TiktokenTokenizer& tok) {
+    return tok.chat_format().tool_syntax == tokenizer::ToolSyntax::MistralTekken;
+}
+
+// Rewrites OpenAI tool objects into the exact form the loaded chat format was trained on (no-op for Qwen4).
+bool render_tools_for_format(const tokenizer::TiktokenTokenizer& tok, std::vector<std::string>& tools,
+                             std::string& err) {
+    if (!is_tekken(tok)) return true;
+    for (size_t i = 0; i < tools.size(); ++i) {
+        std::string rendered;
+        if (!mistral_tool_json(tools[i], rendered)) {
+            err = "tools[" + std::to_string(i) +
+                  "] is invalid: description must be a string and the parameter schema an object";
+            return false;
+        }
+        tools[i] = std::move(rendered);
+    }
+    return true;
+}
+
+// Installs the tool_choice / parallel-call constraint for the loaded chat format.
+// Returns true when a tool call is forced.
+bool apply_tool_choice(const tokenizer::TiktokenTokenizer& tok, ToolChoiceSpec spec, GenerationParams& gen) {
+    if (!gen.tools_enabled) return false;
+    const bool forced = spec.mode == ToolChoiceMode::Required || spec.mode == ToolChoiceMode::Named;
+    const auto& fmt = tok.chat_format();
+    if (is_tekken(tok)) {
+        gen.stop_after_first_tool = spec.disable_parallel;
+        if (forced) {
+            gen.mistral_tool_names = spec.allowed_names;
+            gen.mistral_tool_prefix = std::make_unique<MistralToolChoicePrefix>(std::move(spec), tok);
+        }
+    } else if (forced || spec.disable_parallel) {
+        gen.tool_choice_runner =
+            std::make_unique<ToolChoiceRunner>(std::move(spec), &tok, fmt.tool_open_id, fmt.tool_close_id);
+    }
+    return forced;
+}
+
+// Decodes the tokens MistralToolChoicePrefix constrains, one per call. Tokens with a single legal value are
+// emitted without computing logits. The rest are sampled under the constraint when the engine supports it
+// (ServeEngine::sample_allowed_fn). Otherwise an illegal sample is replaced by the only sensible control token
+// or, inside a name, sampled again. Reasoning is always sampled freely: only ending it early needs a fix-up.
+class MistralForcedDecoder {
+public:
+    MistralForcedDecoder(ServeEngine& engine, const tokenizer::TiktokenTokenizer& tok, const GenerationParams& params)
+        : engine_(engine), tok_(tok), params_(params) {}
+
+    // `prev` is the last emitted token, not yet forwarded; -1 right after prefill.
+    bool next(int32_t prev, const std::vector<int32_t>& generated, int32_t& out, std::string& err) {
+        using Phase = MistralToolChoicePrefix::Phase;
+        const auto& prefix = *params_.mistral_tool_prefix;
+        const auto& fmt = tok_.chat_format();
+        if (pos_ == queue_.size()) set_queue(prefix.forced_tokens(kMaxForced));
+        if (pos_ < queue_.size()) {
+            if (prev >= 0 && !engine_.forward_token(prev, /*compute_logits=*/false, err)) return false;
+            out = queue_[pos_++];
+            return true;
+        }
+
+        const Phase phase = prefix.state().phase;
+        const bool masked = phase != Phase::Thinking && engine_.sample_allowed_fn != nullptr;
+        if (phase == Phase::Thinking && engine_.decode_step_fn != nullptr) {
+            if (!engine_.decode_step_fn(engine_.ctx, prev, params_.sampling, generated, out, err, nullptr, nullptr)) {
+                return false;
+            }
+        } else {
+            if (prev >= 0 && !engine_.forward_token(prev, /*compute_logits=*/true, err)) return false;
+            if (masked) {
+                const TokenAllowFn allow{[](const void* p, int32_t id) {
+                                             const auto& c = *static_cast<const MistralToolChoicePrefix*>(p);
+                                             return c.is_token_allowed(c.state(), id);
+                                         },
+                                         &prefix};
+                if (!engine_.sample_allowed_fn(engine_.ctx, params_.sampling, generated, allow, out, err)) return false;
+            } else if (!engine_.sample_next(params_.sampling, generated, out, err)) {
+                return false;
+            }
+        }
+        if (prefix.is_token_allowed(prefix.state(), out)) return true;
+        if (phase == Phase::Thinking) {
+            out = fmt.think_close_id;  // it tried to end the turn or call a tool from inside its reasoning
+            return true;
+        }
+        if (phase != Phase::Name) {
+            out = fmt.tool_open_id;
+            return true;
+        }
+
+        SamplingParams retry = params_.sampling;
+        retry.temperature = std::max(1.0f, retry.temperature);
+        retry.top_p = 1.0f;
+        retry.top_k = 0;
+        for (uint32_t i = 0; !masked && i < kNameRetries; ++i) {
+            retry.seed += 0x9E3779B97F4A7C15ull;
+            if (!engine_.sample_next(retry, generated, out, err)) return false;
+            if (prefix.is_token_allowed(prefix.state(), out)) return true;
+        }
+        // The model does not want any declared name: end the current one if complete, else take the first match.
+        const std::string& so_far = prefix.state().name;
+        std::vector<int32_t> rest;
+        if (!prefix.is_token_allowed(prefix.state(), fmt.tool_args_id)) {
+            for (const auto& name : params_.mistral_tool_names) {
+                if (!name.starts_with(so_far)) continue;
+                rest = tok_.encode(std::string_view(name).substr(so_far.size()), /*allow_special=*/false);
+                break;
+            }
+        }
+        rest.push_back(fmt.tool_args_id);
+        set_queue(std::move(rest));
+        out = queue_[pos_++];
+        return true;
+    }
+
+private:
+    static constexpr uint32_t kMaxForced = 256;
+    static constexpr uint32_t kNameRetries = 16;
+
+    void set_queue(std::vector<int32_t> ids) {
+        queue_ = std::move(ids);
+        pos_ = 0;
+    }
+
+    ServeEngine& engine_;
+    const tokenizer::TiktokenTokenizer& tok_;
+    const GenerationParams& params_;
+    std::vector<int32_t> queue_;
+    size_t pos_{0};
 };
 
 struct GenerationCallbacks {
@@ -1263,7 +1376,7 @@ void run_generation(socket_t fd,
 
     uint32_t sys_prefix_hint = 0;
     std::vector<uint32_t> extra_ckpt_hints;
-    compute_prefix_hints_from_boundaries(params.messages, params.tools_enabled,
+    compute_prefix_hints_from_boundaries(params.messages, params.tools_enabled, tok.chat_format().tool_syntax,
                                          static_cast<uint32_t>(prompt_ids.size()),
                                          turn_bounds, priority_bounds,
                                          sys_prefix_hint, extra_ckpt_hints);
@@ -1396,9 +1509,12 @@ void run_generation(socket_t fd,
 
     const int32_t eos_id = tok.eos_token_id();
     const int32_t eot_id = tok.eot_token_id();
-    const int32_t think_start_id = tok.special_id("<think>");
-    const int32_t think_end_id = tok.special_id("</think>");
-    bool in_think = (params.chat_opts.reasoning_effort != "off" && think_start_id >= 0);
+    const tokenizer::ChatFormatSpec& fmt = tok.chat_format();
+    const bool tekken = is_tekken(tok);
+    const int32_t think_start_id = fmt.think_open_id;
+    const int32_t think_end_id = fmt.think_close_id;
+    // Qwen4's prompt already opens <think>. A Tekken model opens [THINK] itself, tracked by mistral_parser.
+    bool in_think = (!tekken && params.chat_opts.reasoning_effort != "off" && think_start_id >= 0);
     bool saw_think_end = false;
     uint32_t think_span_tokens = 0;
 
@@ -1411,12 +1527,16 @@ void run_generation(socket_t fd,
     }
 
     const int32_t tool_call_open_id =
-        params.tools_enabled ? tok.special_id("<tool_call>") : -1;
+        params.tools_enabled ? fmt.tool_open_id : -1;
     const int32_t tool_call_close_id =
-        params.tools_enabled ? tok.special_id("</tool_call>") : -1;
+        params.tools_enabled ? fmt.tool_close_id : -1;
     StreamingToolCallParser tool_parser(params.tools_enabled ? &params.tool_schemas : nullptr);
     StopSequenceFilter stop_filter(std::move(params.stop_sequences));
     std::vector<ToolStreamEvent> tool_events;
+    std::optional<MistralToolCallParser> mistral_parser;
+    if (tekken) mistral_parser.emplace(fmt);
+    std::vector<MistralStreamEvent> mistral_events;
+    MistralForcedDecoder forced_decoder(engine, tok, params);
     bool in_tool = false;
     bool saw_any_tool_open = false;
     bool stopped_by_disable_parallel = false;
@@ -1454,6 +1574,77 @@ void run_generation(socket_t fd,
         return true;
     };
 
+    // Visible text goes through the stop-sequence filter. Returns false when generation must end.
+    auto emit_visible_text = [&](std::string_view text) -> bool {
+        std::string safe_out;
+        const bool matched_stop = stop_filter.push(text, safe_out);
+        if (!safe_out.empty() && !emit_delta_text(/*is_reasoning=*/false, safe_out)) return false;
+        if (matched_stop) {
+            res.stop_reason = StopReasonKind::StopSequence;
+            res.matched_stop_sequence = stop_filter.matched_stop();
+            res.has_matched_stop = true;
+            return false;
+        }
+        return true;
+    };
+
+    // Forwards mistral_events to the protocol callbacks. With parallel calls disabled, anything after the
+    // first finished call is dropped and `first_tool_done` is set.
+    bool first_tool_done = false;
+    auto dispatch_mistral_events = [&]() -> bool {
+        bool ok = true;
+        for (auto& ev : mistral_events) {
+            using Kind = MistralStreamEvent::Kind;
+            if (ev.kind == Kind::ReasoningDelta) {
+                ok = emit_delta_text(/*is_reasoning=*/true, ev.text);
+            } else if (ev.kind == Kind::ContentDelta) {
+                ok = emit_visible_text(ev.text);
+            } else {
+                ToolStreamEvent out;
+                out.index = ev.index;
+                if (ev.kind == Kind::ToolStart) {
+                    std::string held;
+                    stop_filter.flush(held);
+                    ok = emit_delta_text(/*is_reasoning=*/false, held);
+                    out.kind = ToolStreamEvent::Kind::ToolStart;
+                    out.name = std::move(ev.name);
+                } else if (ev.kind == Kind::ArgsDelta) {
+                    out.kind = ToolStreamEvent::Kind::ArgsDelta;
+                    out.json_delta = std::move(ev.text);
+                } else {
+                    out.kind = ToolStreamEvent::Kind::ToolEnd;
+                    first_tool_done = params.stop_after_first_tool;
+                }
+                if (ok) {
+                    tool_events.push_back(std::move(out));
+                    ok = dispatch_tool_events();
+                }
+            }
+            if (!ok || first_tool_done) break;
+        }
+        mistral_events.clear();
+        return ok;
+    };
+
+    auto emit_mistral_tok = [&](int32_t next_tok) -> bool {
+        MistralToolCallParser& parser = *mistral_parser;
+        const bool special = next_tok < fmt.num_leading_specials;
+        if (parser.in_reasoning() && !special) ++res.reasoning_tokens;
+        const bool call_token =
+            next_tok == fmt.tool_open_id || next_tok == fmt.tool_args_id || next_tok == fmt.tool_call_id_id;
+        if (call_token && !params.tools_enabled) {
+            parser.on_text(tok.decode_token(next_tok), mistral_events);  // no tools declared: plain text, as for Qwen4
+        } else {
+            parser.on_token(next_tok, special ? std::string{} : tok.decode_token(next_tok), mistral_events);
+        }
+        if (!dispatch_mistral_events()) return false;
+        if (first_tool_done) {
+            res.stop_reason = StopReasonKind::ToolCalls;
+            return false;
+        }
+        return true;
+    };
+
     auto emit_generated_tok = [&](int32_t next_tok) -> bool {
         generated.push_back(next_tok);
         if (params.grammar_runner) {
@@ -1462,6 +1653,10 @@ void run_generation(socket_t fd,
         if (params.tool_choice_runner) {
             (void) params.tool_choice_runner->accept_token(next_tok);
         }
+        if (params.mistral_tool_prefix) {
+            (void) params.mistral_tool_prefix->accept(next_tok);
+        }
+        if (tekken) return emit_mistral_tok(next_tok);
         if (!in_tool && think_end_id >= 0 && next_tok == think_end_id) {
             if (in_think && !saw_think_end) {
                 saw_think_end = true;
@@ -1481,16 +1676,8 @@ void run_generation(socket_t fd,
         if (!in_think && tool_call_open_id >= 0 && next_tok == tool_call_open_id) {
             if (!in_tool) {
                 if (!utf8_pending.empty()) {
-                    std::string safe_out;
-                    const bool matched_stop = stop_filter.push(utf8_pending, safe_out);
-                    utf8_pending.clear();
-                    if (!safe_out.empty() && !emit_delta_text(/*is_reasoning=*/false, safe_out)) return false;
-                    if (matched_stop) {
-                        res.stop_reason = StopReasonKind::StopSequence;
-                        res.matched_stop_sequence = stop_filter.matched_stop();
-                        res.has_matched_stop = true;
-                        return false;
-                    }
+                    const std::string pending = std::exchange(utf8_pending, {});
+                    if (!emit_visible_text(pending)) return false;
                 }
                 std::string held;
                 stop_filter.flush(held);
@@ -1529,31 +1716,37 @@ void run_generation(socket_t fd,
                 tool_parser.on_text(ready, tool_events);
                 return dispatch_tool_events();
             }
-            std::string safe_out;
-            const bool matched_stop = stop_filter.push(ready, safe_out);
-            if (!safe_out.empty() && !emit_delta_text(/*is_reasoning=*/false, safe_out)) {
-                return false;
-            }
-            if (matched_stop) {
-                res.stop_reason = StopReasonKind::StopSequence;
-                res.matched_stop_sequence = stop_filter.matched_stop();
-                res.has_matched_stop = true;
-                return false;
-            }
+            return emit_visible_text(ready);
         }
         return true;
     };
 
+    // First token after prefill.
+    auto sample_first_tok = [&](int32_t& out) -> bool {
+        if (params.mistral_tool_prefix && params.mistral_tool_prefix->is_constraining()) {
+            return forced_decoder.next(-1, generated, out, res.err);
+        }
+        if (tekken && params.grammar_runner) {
+            // The model decides whether to reason first. If it does, the grammar starts after [/THINK];
+            // otherwise the same logits are sampled again under the grammar.
+            if (!engine.sample_next(params.sampling, generated, out, res.err)) return false;
+            const bool thinks = out == think_start_id;
+            params.grammar_runner->set_activate_after(thinks ? think_end_id : -1);
+            if (thinks) return true;
+        }
+        return engine.sample_next(params.sampling, generated, out, res.err, params.grammar_runner.get(),
+                                  params.tool_choice_runner.get());
+    };
+
     if (max_tokens > 0 && !cancel_check.is_cancelled()) {
         int32_t cur_tok = -1;
-        if (!engine.sample_next(params.sampling, generated, cur_tok, res.err,
-                                params.grammar_runner.get(), params.tool_choice_runner.get())) {
+        if (!sample_first_tok(cur_tok)) {
             res.stop_reason = StopReasonKind::Error;
         } else if (cur_tok == eos_id || cur_tok == eot_id) {
             res.stop_reason = StopReasonKind::Eos;
         } else if (emit_generated_tok(cur_tok)) {
             std::vector<int32_t> step_toks;
-            const DecodeStepFn decode_step = decode_step_hook_for(engine.ctx);
+            const auto decode_step = engine.decode_step_fn;
             while (generated.size() < max_tokens && res.client_alive) {
                 if (std::chrono::steady_clock::now() >= metrics.next_update) metrics.publish();
                 if (cancel_check.is_cancelled()) {
@@ -1563,7 +1756,13 @@ void run_generation(socket_t fd,
                                       prompt_ids, generated, res.err);
                     break;
                 }
-                if (engine.has_drafter()) {
+                if (params.mistral_tool_prefix && params.mistral_tool_prefix->is_constraining()) {
+                    if (!forced_decoder.next(cur_tok, generated, cur_tok, res.err)) {
+                        res.stop_reason = StopReasonKind::Error;
+                        break;
+                    }
+                    if (!emit_generated_tok(cur_tok)) break;
+                } else if (engine.has_drafter()) {
                     const uint32_t rem = max_tokens - static_cast<uint32_t>(generated.size());
                     if (!engine.speculative_step(cur_tok, rem, params.sampling, generated, step_toks, res.err,
                                                  params.grammar_runner.get(), params.tool_choice_runner.get())) {
@@ -1620,6 +1819,16 @@ void run_generation(socket_t fd,
         res.stop_reason = StopReasonKind::Cancelled;
     }
 
+    if (mistral_parser && res.client_alive && !res.has_matched_stop && res.stop_reason != StopReasonKind::Error &&
+        !first_tool_done) {
+        mistral_parser->finish(mistral_events);
+        (void) dispatch_mistral_events();
+        if (mistral_parser->calls().empty() && !mistral_parser->all_valid()) {
+            std::fprintf(stderr, "[extensa-srv] req=%s dropped a tool call without name or arguments\n",
+                         params.req_id.c_str());
+        }
+    }
+
     // Flush any held-back stop-filter suffix when generation ended without hitting a stop sequence or error.
     if (res.client_alive && !in_tool && !res.has_matched_stop && res.stop_reason != StopReasonKind::Error) {
         if (!utf8_pending.empty()) {
@@ -1670,6 +1879,14 @@ void run_generation(socket_t fd,
         }
     }
 
+    if (mistral_parser && !mistral_parser->calls().empty()) {
+        for (const auto& call : mistral_parser->calls()) res.tool_calls.push_back({call.name, call.arguments_json});
+        if (res.stop_reason == StopReasonKind::Eos ||
+            (res.stop_reason == StopReasonKind::MaxTokens && mistral_parser->all_valid())) {
+            res.stop_reason = StopReasonKind::ToolCalls;
+        }
+    }
+
     res.completion_tokens = static_cast<uint32_t>(generated.size());
     res.decode_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
     res.spec_rounds = engine.stats().spec_rounds - spec_rounds_before;
@@ -1682,7 +1899,7 @@ void run_generation(socket_t fd,
         (res.stop_reason == StopReasonKind::Eos || res.stop_reason == StopReasonKind::ToolCalls ||
          res.stop_reason == StopReasonKind::MaxTokens || res.stop_reason == StopReasonKind::StopSequence);
     const bool preserve_tool_loop = params.preserve_tool_thinking && !res.tool_calls.empty();
-    if (idle_think_compact_enabled() && engine.supports_idle_compact() &&
+    if (fmt.supports_idle_think_compact && idle_think_compact_enabled() && engine.supports_idle_compact() &&
         params.images.empty() && params.chat_opts.add_generation_prompt &&
         tokenizer::qwen4_template_effort(params.chat_opts.reasoning_effort) != "off" &&
         clean_finish && saw_think_end && !in_think && think_span_tokens > 0u &&
@@ -1717,7 +1934,7 @@ void run_generation(socket_t fd,
                  new_pf_tokens / std::max(res.prefill_sec, 1e-6),
                  res.completion_tokens, res.completion_tokens / std::max(res.decode_sec, 1e-6),
                  res.spec_rounds > 0
-                     ? (", dflash2=" +
+                     ? (std::string(", ") + (engine.spec_label ? engine.spec_label : "dflash2") + "=" +
                         std::to_string(1.0 + static_cast<double>(res.spec_accepted) / res.spec_rounds).substr(0, 4) +
                         "/r")
                            .c_str()
@@ -1917,6 +2134,7 @@ void handle_chat_completions(InferenceSocket fd,
                     return;
                 }
                 call.name = name->as_string();
+                if (args_present && !trim_ws(args->as_string()).empty()) call.raw_arguments = args->as_string();
                 call.has_id = json_id_to_string(tc.get("id"), call.id);
                 cm.tool_calls.push_back(std::move(call));
             }
@@ -2092,12 +2310,12 @@ void handle_chat_completions(InferenceSocket fd,
         gen.tools_enabled = true;
     }
 
-    const bool forcing_tool =
-        gen.tools_enabled && (tc_spec.mode == ToolChoiceMode::Required || tc_spec.mode == ToolChoiceMode::Named);
-    if (gen.tools_enabled && (forcing_tool || tc_spec.disable_parallel)) {
-        gen.tool_choice_runner = std::make_unique<ToolChoiceRunner>(
-            std::move(tc_spec), &tok, tok.special_id("<tool_call>"), tok.special_id("</tool_call>"));
+    if (std::string terr; !render_tools_for_format(tok, gen.chat_opts.tools, terr)) {
+        send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
+                            "invalid_request_error", terr, cfg.cors_origin);
+        return;
     }
+    const bool forcing_tool = apply_tool_choice(tok, std::move(tc_spec), gen);
 
     // Parse OpenAI `response_format` (`json_object` or `json_schema`) for grammar-guided speculation.
     // Note: when `tool_choice` forces a tool call, tool_choice takes precedence so constraints never conflict.
@@ -2306,6 +2524,10 @@ void handle_gemini_count(socket_t fd, const std::string& body, const tokenizer::
         send_json_response(fd, 400, "Bad Request", format_gemini_error(400, err), cfg.cors_origin);
         return;
     }
+    if (!render_tools_for_format(tok, request.chat_opts.tools, err)) {
+        send_json_response(fd, 400, "Bad Request", format_gemini_error(400, err), cfg.cors_origin);
+        return;
+    }
     const auto ids = tok.encode_chat(request.messages, request.chat_opts);
     send_json_response(fd, 200, "OK", "{\"totalTokens\":" + std::to_string(ids.size()) + "}", cfg.cors_origin);
 }
@@ -2334,6 +2556,7 @@ void handle_gemini(InferenceSocket fd, const HttpRequest& req, bool stream, Serv
     gen.chat_opts = std::move(request.chat_opts);
     gen.tool_schemas = std::move(request.tool_schemas);
     gen.tools_enabled = !gen.chat_opts.tools.empty();
+    if (!render_tools_for_format(tok, gen.chat_opts.tools, err)) return bad_request();
     gen.max_tokens = request.generation.max_tokens;
     gen.sampling.seed = next_random_seed();
     gen.sampling.temperature = request.generation.temperature;
@@ -2344,8 +2567,7 @@ void handle_gemini(InferenceSocket fd, const HttpRequest& req, bool stream, Serv
         ToolChoiceSpec spec;
         spec.mode = ToolChoiceMode::Required;
         spec.allowed_names = std::move(request.required_names);
-        gen.tool_choice_runner = std::make_unique<ToolChoiceRunner>(
-            std::move(spec), &tok, tok.special_id("<tool_call>"), tok.special_id("</tool_call>"));
+        (void) apply_tool_choice(tok, std::move(spec), gen);
     } else if (request.json_output) {
         JsonSchemaGrammar gram;
         if (request.schema) {
@@ -2430,6 +2652,11 @@ void handle_anthropic_count_tokens(socket_t fd,
                             err_type.empty() ? "invalid_request_error" : err_type, err_msg, cfg.cors_origin);
         return;
     }
+    if (!render_tools_for_format(tok, areq.chat_opts.tools, err_msg)) {
+        send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
+                            "invalid_request_error", err_msg, cfg.cors_origin);
+        return;
+    }
     const auto prompt_ids = tok.encode_chat(areq.messages, areq.chat_opts);
     send_json_response(fd, 200, "OK",
                        "{\"input_tokens\":" + std::to_string(prompt_ids.size()) + "}",
@@ -2457,6 +2684,12 @@ void handle_anthropic_messages(InferenceSocket fd,
     if (!parse_anthropic_messages_request(body, defaults, areq, err_type, err_msg)) {
         send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
                             err_type.empty() ? "invalid_request_error" : err_type, err_msg, cfg.cors_origin);
+        return;
+    }
+
+    if (!render_tools_for_format(tok, areq.chat_opts.tools, err_msg)) {
+        send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
+                            "invalid_request_error", err_msg, cfg.cors_origin);
         return;
     }
 
@@ -2512,13 +2745,7 @@ void handle_anthropic_messages(InferenceSocket fd,
             tc_spec.allowed_names = {areq.tool_choice.name};
             break;
     }
-    const bool need_tc_runner =
-        gen.tools_enabled &&
-        (tc_spec.mode == ToolChoiceMode::Required || tc_spec.mode == ToolChoiceMode::Named || tc_spec.disable_parallel);
-    if (need_tc_runner) {
-        gen.tool_choice_runner = std::make_unique<ToolChoiceRunner>(
-            std::move(tc_spec), &tok, tok.special_id("<tool_call>"), tok.special_id("</tool_call>"));
-    }
+    (void) apply_tool_choice(tok, std::move(tc_spec), gen);
 
     auto make_tool_use_id = [&](size_t idx) {
         return "toolu_" + std::to_string(created) + "_" + std::to_string(seq_no) + "_" + std::to_string(idx);
@@ -2687,6 +2914,8 @@ void handle_openai_responses(InferenceSocket fd,
         um.content = inp->as_string();
         gen.messages.push_back(std::move(um));
     } else if (inp->is_array()) {
+        // Tekken keeps past reasoning: it is attached to the assistant item that follows it.
+        std::string pending_reasoning;
         for (const auto& item : inp->as_array()) {
             if (item.is_string()) {
                 tokenizer::ChatMessage um;
@@ -2720,11 +2949,13 @@ void handle_openai_responses(InferenceSocket fd,
                                         "function_call.arguments must be a JSON object string", cfg.cors_origin);
                     return;
                 }
-                if (!gen.messages.empty() && gen.messages.back().role == "assistant") {
+                if (!trim_ws(args_str).empty()) tc.raw_arguments = args_str;
+                if (pending_reasoning.empty() && !gen.messages.empty() && gen.messages.back().role == "assistant") {
                     gen.messages.back().tool_calls.push_back(std::move(tc));
                 } else {
                     tokenizer::ChatMessage am;
                     am.role = "assistant";
+                    am.reasoning_content = std::exchange(pending_reasoning, {});
                     am.tool_calls.push_back(std::move(tc));
                     gen.messages.push_back(std::move(am));
                 }
@@ -2740,12 +2971,26 @@ void handle_openai_responses(InferenceSocket fd,
                 }
                 gen.messages.push_back(std::move(tm));
             } else if (itype == "reasoning") {
-                // Accepted for multi-turn compatibility.
+                // Accepted for multi-turn compatibility; Qwen4 renders past turns without it.
+                if (!is_tekken(tok)) continue;
+                for (const char* key : {"content", "summary"}) {
+                    const auto* parts = item.get(key);
+                    if (!parts || !parts->is_array() || parts->as_array().empty()) continue;
+                    for (const auto& part : parts->as_array()) {
+                        const auto* txt = part.is_object() ? part.get("text") : nullptr;
+                        if (!txt || !txt->is_string()) continue;
+                        if (!pending_reasoning.empty()) pending_reasoning.push_back('\n');
+                        pending_reasoning += txt->as_string();
+                    }
+                    break;  // `summary` only repeats `content`
+                }
             } else {
                 // Default: message item
                 tokenizer::ChatMessage cm;
                 cm.role = item.get("role") ? item.get("role")->as_string_or("user") : "user";
                 if (cm.role == "developer") cm.role = "system";
+                std::string reasoning = std::exchange(pending_reasoning, {});
+                if (cm.role == "assistant") cm.reasoning_content = std::move(reasoning);
                 if (const auto* cv = item.get("content")) {
                     if (cv->is_string()) {
                         cm.content = cv->as_string();
@@ -2955,12 +3200,12 @@ void handle_openai_responses(InferenceSocket fd,
         gen.tool_schemas = std::move(parsed_tool_schemas);
         gen.tools_enabled = true;
     }
-    const bool forcing_tool =
-        gen.tools_enabled && (tc_spec.mode == ToolChoiceMode::Required || tc_spec.mode == ToolChoiceMode::Named);
-    if (gen.tools_enabled && (forcing_tool || tc_spec.disable_parallel)) {
-        gen.tool_choice_runner = std::make_unique<ToolChoiceRunner>(
-            std::move(tc_spec), &tok, tok.special_id("<tool_call>"), tok.special_id("</tool_call>"));
+    if (std::string terr; !render_tools_for_format(tok, gen.chat_opts.tools, terr)) {
+        send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
+                            "invalid_request_error", terr, cfg.cors_origin);
+        return;
     }
+    const bool forcing_tool = apply_tool_choice(tok, std::move(tc_spec), gen);
 
     // Optional structured output: text.format.{type:"json_object"|"json_schema"}
     if (const auto* tx = root.get("text"); tx && tx->is_object()) {

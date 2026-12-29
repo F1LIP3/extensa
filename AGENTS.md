@@ -3,11 +3,11 @@
 ## Principles
 - **Zero Python at runtime:** Single native C++20 + CUDA binary built via `python3 configure.py && ninja`.
 - **Raw safetensors first:** Never require proprietary repacking; load Hugging Face safetensors directly (with optional on-load FP8 dense packing for 8 GB VRAM).
-- **Qwen4-MoE-first, compile-time model selection:** `qwen4_moe` is the sole model target. `--models=...` selects model sources and defines at configure time; there is no virtual dispatch inside the token loop.
+- **Dual-model, compile-time selection:** Supports `qwen4_moe` (default) and `mistral5` (or both via `--models=qwen4_moe,mistral5`). `--models=...` selects model sources and defines at configure time; there is no virtual dispatch inside the token loop.
 - **TigerStyle discipline:** Release-active invariants (`EXTENSA_ASSERT`), explicit memory arenas, zero hidden allocations in hot paths.
 
 ## Build & Test
-- Configure: `python3 configure.py --models=qwen4_moe` (auto-detects CUDA and GPU architecture `sm_61`–`sm_120a`, or pass `--cuda-arch=89 --portable`).
+- Configure: `python3 configure.py --models=qwen4_moe,mistral5` (defaults to `--models=qwen4_moe`; also supports single-model `--models=mistral5`; auto-detects CUDA and GPU architecture `sm_61`–`sm_120a`, or pass `--cuda-arch=89 --portable`).
 - Build: `ninja` (produces `./build/extensa` and `./build/extensa-test`).
 - Experimental backends are opt-in at configure time and OFF by default: `--enable-npu-vision` (Intel NPU vision via OpenVINO C API, `vision_npu.cpp`) and `--enable-vk-igpu` (Vulkan iGPU NVFP4 MoE co-processor, `vk_igpu_nvfp4.cpp`). Vulkan iGPU has Linux CI compile coverage; neither backend has CI hardware coverage.
 - Unit tests: `./build/extensa-test` (CPU-only subset: `./build/extensa-test --cpu-only`). Test temp paths are isolated per PID, so `--cpu-only` is safe to run concurrently across worktrees.
@@ -25,15 +25,16 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/core/` | Shared runtime: safetensors loader, device memory arenas (`memory.cu`), expert store (RAM/mmap), `io_uring`/IOCP NVMe reads, radix prefix cache, JSON |
 | `src/core/agent_setup.cpp`, `include/extensa/core/agent_setup.hpp` | Zero-dependency `extensa setup` CLI helper (`pi`, `omp`, `claude-code`, `codex`, `opencode`; dry-run, atomic `0600` apply, conflict guard, check, uninstall) |
 | `src/ops/` | Shared CUDA/CPU compute plus Qwen4-specific kernels, grouped below |
-| `src/ops/gemv_q6.cu` | Q6 decode GEMV: single/batch-8 tensor-core GEMVs, gather, fused GDN/QSA input projections, `hc` down/up Q6 paths |
-| `src/ops/gemv_q6_lmhead.cu` | Q6 `lm_head`: argmax/top-k, bit-plane repack and registry, screened `lm_head` |
+| `src/ops/gemv_q6.cu`, `gemv_q6_batch32.cu` | Q6 decode/verify GEMV: single/batch-8/batch-32 tensor-core GEMVs, DP4A path, gather, fused GDN/QSA input projections, `hc` down/up Q6 paths |
+| `src/ops/gemv_q6_lmhead.cu`, `gemv_q2_lmhead.cu` | Q6 `lm_head` (argmax/top-k, bit-plane repack and registry, screened `lm_head`) and opt-in 2-bit screened `lm_head` for Mistral 5 |
 | `src/ops/gemv_moe_nvfp4_decode.cu` | NVFP4 MoE expert GEMVs for decode (small token counts) |
 | `src/ops/gemv_moe_nvfp4_prefill.cu` | NVFP4 grouped MoE prefill kernels (N=32 direct-FP16 path plus tier-2 `n64`/`n128` FP4 tensor-core kernels) |
+| `src/ops/gemv_moe_mxfp4.cu`, `gemv_moe_mxfp4_decode_tc.cu` | MXFP4 routed MoE expert kernels for Mistral 5 prefill (V1/V2 W4A8 grouped) and decode/verify (FP16-TC `f16tc` + SIMT fallback) |
 | `src/ops/gemm.cu` | `BlasContext`: cuBLAS/`cublasLt` BF16 and FP8 GEMMs, Q6/FP8/MXFP8 dequant, `sm_61`/`sm_75` workspaces |
 | `src/ops/gemm_blackwell.cu` | Blackwell prefill accelerators: L2 discard, `QMMA.SF` FP8 dense GEMM, grouped NVFP4 prefill |
 | `src/ops/gemv_fp8_bf16.cu`, `gemv_dense_nvfp4.cu` | FP8/BF16 dense GEMVs; fused NVFP4 shared expert |
 | `src/ops/gemv_sm61.cu` | Pascal (`sm_61`) INT8 fallback kernels |
-| `src/ops/cpu_nvfp4.cpp` | `CpuNvfp4Pool`: hybrid CPU expert worker pool, stage dispatch, decode/prefill miss execution |
+| `src/ops/cpu_nvfp4.cpp`, `cpu_mxfp4.cpp` | `CpuNvfp4Pool` and Mistral 5 `CpuMxfp4Pool`: hybrid CPU expert worker pools, stage dispatch, decode/prefill miss execution |
 | `src/ops/cpu_nvfp4_kernels.cpp` | CPU topology discovery and pinning, spin/low-power wait knobs, SC6 scale packing and expert scale flags |
 | `src/ops/fp8_pack.cu` | On-load FP8 dense packing |
 | `src/ops/vk_igpu_nvfp4.cpp`, `shaders/` | Experimental Vulkan iGPU MoE path (built only with `--enable-vk-igpu`) |
@@ -53,11 +54,18 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/models/qwen4_moe/dflash2.cpp`, `dflash2_ops.cu`, `spec_tree.cpp` | DFlash2 drafter and speculation trees |
 | `src/models/qwen4_moe/weights.cpp`, `config.cpp`, `lora*.{cpp,cu}` | Weight loading/packing, config parsing, LoRA |
 | `src/models/qwen4_moe/vision.cpp`, `vision_ops.cu`, `vision_npu.cpp` | Vision encoder; `vision_npu.cpp` is built only with `--enable-npu-vision` |
-| `src/server/` | OpenAI/Anthropic-compatible HTTP server (`http_server.cpp`), Anthropic protocol, tool calling, JSON grammar |
-| `src/tokenizer/` | tiktoken-style BPE tokenizer (`tiktoken_bpe.cpp`, PCRE2) |
+| `src/models/mistral5/` | Mistral 5 MoE model (`--models=mistral5`), grouped below |
+| `src/models/mistral5/engine_init.cpp`, `engine_prefill.cpp`, `engine_decode.cpp` | `Mistral5Engine`: VRAM/LRU/DMA expert layout, bulk/chunk prefill, decode/verify loops, GDP CUDA graphs, speculative step |
+| `src/models/mistral5/ops_gdp.cu` | Gated Delta Product (GDP): conv, recurrent decode/verify, FP16-TC 2-pass chunkwise WY prefill (`gdp_wy_prep_v2`/`gdp_wy_scan_v2`) |
+| `src/models/mistral5/ops_dsa.cu` | DeepSeek Sparse Attention (DSA) for Mistral 5: `QMMA.SF` indexer, GVR top-k, MQA prefill and decode |
+| `src/models/mistral5/ops_wide_res.cu`, `ops_moe_m5.cu` | Wide residual projections and Mistral 5 MoE router/dispatch/combine kernels |
+| `src/models/mistral5/mtp.cpp`, `mtp_fast_draft.cpp`, `lookup_drafter.cpp` | Multi-Token Prediction (MTP) drafter, fast draft vocab pruning, and zero-GPU-cost suffix/lookup drafting |
+| `src/models/mistral5/config.cpp`, `weights.cpp`, `lora.cpp` | Mistral 5 config parsing, safetensors/MXFP4/MXFP8/Q6 weight loading & packing, LoRA |
+| `src/server/` | OpenAI/Anthropic/Gemini-compatible HTTP server (`http_server.cpp`), Anthropic/Gemini/Mistral protocols, tool calling, JSON grammar |
+| `src/tokenizer/` | tiktoken-style BPE + Mistral Tekken tokenizer (`tiktoken_bpe.cpp`, PCRE2, chat templates & tool syntax for Qwen4 and Tekken) |
 | `src/core/cache_paths.hpp` | Shared `extensa_cache_root()` & XDG warm-profile path builder (optional LoRA key, legacy fallback) |
-| `tests/` | `extensa-test` sources: `test_main.cpp` (CLI/agent_setup/warm-path tests + registry), `test_core_server_{cache,protocol,serve}.cpp` (CPU-only), `test_qwen4_kernels_{phase,graph}.cpp` & `test_qwen4_phases_{vision_lora,decode,prefill,track}.cpp` (GPU parity), `test_prefill_qsa.cu` |
-| `tools/` | Dev-only Python verification harnesses: `bench_ab.py` (A/B/B/A judge), `bench_suite.py` (chat + long-context suite, `suites/`), `eval_kld.py` (deterministic KLD + `p95`/`max` over `dump-logits`), `lora_eval_gate.py` (LoRA release gate) |
+| `tests/` | `extensa-test` sources: `test_main.cpp` (CLI/agent_setup/warm-path tests + registry), `test_core_server_{cache,protocol,serve}.cpp` (CPU-only), `test_qwen4_*` + `test_prefill_qsa.cu` (`qwen4_moe`), `test_mistral5_*.cpp` (`mistral5`) |
+| `tools/` | Dev-only Python verification harnesses: `bench_ab.py` (A/B/B/A judge), `bench_suite.py` (chat + long-context suite, `suites/`), `eval_kld.py` (deterministic KLD + `p95`/`max` over `dump-logits`), `lora_eval_gate.py` (LoRA release gate), `mistral5_gold_oracle.py` |
 | `.github/workflows/` | `ci-linux.yml` (CUDA 12.8/13.1 + tool/env self-tests), `ci-windows.yml`, `release.yml` (tag-triggered draft Linux tarballs) |
 | `scripts/` | `check_env_docs.py` (enforces `docs/ENV.md` parity with `EXTENSA_*` reads) |
 | `docs/` | `STABILITY.md`, `WINDOWS.md`, `ENV.md`, `HISTORY.md`, `SM61_DP4A_REPORT.md` (plus root `CONTRIBUTING.md`, `SECURITY.md`) |

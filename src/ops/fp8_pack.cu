@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cfloat>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_map>
 
@@ -429,6 +430,20 @@ struct Q6Block1024 {
 };
 static_assert(sizeof(Q6Block1024) == 800);
 
+// Upward-ceil conversion to non-negative FP8 E4M3 (0x00..0x7E, never NaN 0x7F).
+// Guarantees e4m3(code) >= x for all x in [0, 448], eliminating peak-weight clipping in Q6 blocks.
+__device__ __forceinline__ uint8_t float_to_e4m3_ceil(float x) {
+    if (!(x > 0.0f)) return 0u;
+    if (x >= kFp8E4M3Max) return 0x7Eu;
+    uint8_t code = static_cast<uint8_t>(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3));
+    const float exact = __half2float(fp8_e4m3_to_halfraw(code));
+    if (exact < x && code < 0x7Eu) {
+        ++code;
+    }
+    return code;
+}
+
+template <bool CeilScale>
 __global__ void bf16_to_q6_32_kernel(const __nv_bfloat16* __restrict__ src,
                                      uint8_t* __restrict__ dst_blocks,
                                      float* __restrict__ dst_rscales,
@@ -483,8 +498,13 @@ __global__ void bf16_to_q6_32_kernel(const __nv_bfloat16* __restrict__ src,
             uint8_t gs_fp8 = 0u;
             uint32_t u = 32u;
             if (gamax > 0.0f) {
-                const float gs_raw = fminf(gamax / 31.0f, 448.0f);
-                gs_fp8 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(gs_raw, __NV_SATFINITE, __NV_E4M3));
+                if constexpr (CeilScale) {
+                    const float gs_raw = fminf(__fdiv_rn(gamax, 31.0f), kFp8E4M3Max);
+                    gs_fp8 = float_to_e4m3_ceil(gs_raw);
+                } else {
+                    const float gs_raw = fminf(gamax / 31.0f, 448.0f);
+                    gs_fp8 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(gs_raw, __NV_SATFINITE, __NV_E4M3));
+                }
                 const float gs_exact = __half2float(fp8_e4m3_to_halfraw(gs_fp8));
                 if (gs_exact > 0.0f) {
                     const int qi = max(-31, min(31, __float2int_rn(val / gs_exact)));
@@ -728,8 +748,15 @@ bool quantize_bf16_to_q6_32(const void* src_bf16_dev,
     }
     // Overwriting dst_blocks_dev with standard Q6Block1024Pod layout invalidates any stale bit-plane metadata.
     q6_unregister_bitplane(dst_blocks_dev);
-    bf16_to_q6_32_kernel<<<rows, 256u>>>(
-        static_cast<const __nv_bfloat16*>(src_bf16_dev), dst_blocks_dev, dst_row_scales_dev, rows, cols);
+    const char* ceil_env = std::getenv("EXTENSA_Q6_CEIL_SCALE");
+    const bool ceil_scale = ceil_env && *ceil_env && std::atoi(ceil_env) != 0;
+    if (ceil_scale) {
+        bf16_to_q6_32_kernel<true><<<rows, 256u>>>(
+            static_cast<const __nv_bfloat16*>(src_bf16_dev), dst_blocks_dev, dst_row_scales_dev, rows, cols);
+    } else {
+        bf16_to_q6_32_kernel<false><<<rows, 256u>>>(
+            static_cast<const __nv_bfloat16*>(src_bf16_dev), dst_blocks_dev, dst_row_scales_dev, rows, cols);
+    }
     const cudaError_t st = cudaGetLastError();
     if (st != cudaSuccess) {
         err = std::string("bf16_to_q6_32_kernel launch failed: ") + cudaGetErrorString(st);

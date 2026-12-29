@@ -1507,6 +1507,19 @@ static void test_cli_flag_parsing(const char* argv0) {
             EXTENSA_ASSERT(false);
         }
     };
+    const auto model = fs::temp_directory_path() / ("extensa-arch-" + std::to_string(extensa::compat::current_pid()));
+    EXTENSA_ASSERT(fs::create_directory(model));
+    const std::string inspect = "inspect \"" + model.string() + "\" --kv-mode fp8";
+    std::ofstream(model / "params.json") << R"({"hybrid_layer_pattern":"M*E","gdp":{}})";
+    expect(inspect, 1, "Mistral 5", "invalid --kv-mode");
+    for (const char* type : {"nemochonk", "mistral5"}) {
+        std::ofstream(model / "config.json") << R"({"model_type":")" << type << R"("})";
+        expect(inspect, 1, "Mistral 5", nullptr);
+    }
+    std::ofstream(model / "config.json") << R"({"model_type":"qwen4_moe"})";
+    expect(inspect, 2, "not supported by qwen4_moe", nullptr);
+    fs::remove_all(model);
+
     // --effort: shared table, case-insensitive, numerics in [0, 1]; unknown and missing values rejected.
     for (const char* ok : {"off", "none", "disabled", "minimal", "low", "medium", "high", "xhigh", "MAX", "0", "0.5", "1"}) {
         expect(gen + "--effort " + ok, 1, nullptr, "invalid --effort");
@@ -1522,9 +1535,9 @@ static void test_cli_flag_parsing(const char* argv0) {
     expect(gen + "--effort", 2, "missing value for --effort", "unknown flag");
     expect(gen + "--temp", 2, "missing value for --temp", "unknown flag");
     // --spec-relaxed: optional value; a following flag is not consumed, a negative number is.
+#ifdef EXTENSA_MODEL_QWEN4_MOE
     expect(gen + "--spec-relaxed", 1, nullptr, "unknown flag");
     expect(gen + "--spec-relaxed --temp 0", 1, nullptr, "unknown flag");
-#ifdef EXTENSA_MODEL_QWEN4_MOE
     expect(gen + "--spec-relaxed -0.3", 2, "invalid --spec-relaxed '-0.3'", "unknown flag");
     expect(gen + "--spec-relaxed 0.5/1.2", 1, nullptr, "invalid --spec-relaxed");
     expect(gen + "--spec-relaxed ''", 2, "invalid --spec-relaxed ''", nullptr);
@@ -1656,6 +1669,8 @@ static void test_cli_flag_parsing(const char* argv0) {
 #endif
 
 int main(int argc, char** argv) {
+    // Mistral 5 decode needs every kernel loaded before it runs, and CUDA reads this only once.
+    extensa::compat::set_env("CUDA_MODULE_LOADING", "EAGER");
     bool cpu_only = false;
     bool real_compact_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -1676,6 +1691,12 @@ int main(int argc, char** argv) {
     }
 
     // Pure CPU-only unit, security, adversarial & loopback HTTP tests (safe in GPU-less CI & ASan/UBSan).
+    for (const auto& [name, dt] : {std::pair{"F8_E8M0", extensa::DType::F8_E8M0},
+                                  std::pair{"F8_E5M2", extensa::DType::F8_E5M2}}) {
+        EXTENSA_ASSERT(extensa::parse_dtype(name) == dt);
+        EXTENSA_ASSERT(extensa::dtype_bytes(dt) == 1);
+        EXTENSA_ASSERT(std::string_view(extensa::dtype_name(dt)) == name);
+    }
     test_json();
     test_warm_cache_paths();
     test_reasoning_effort_table();
@@ -1707,6 +1728,19 @@ int main(int argc, char** argv) {
     test_top3_json_schema_grammar();
     test_track_a_security_and_protocols();
     EXTENSA_ASSERT(extensa::tests::test_fp16_scalar_rounding());
+#ifdef EXTENSA_MODEL_MISTRAL5
+void test_mistral5_tekken();
+void test_mistral5_config_weights();
+void test_mistral5_cpu_mxfp4();
+void test_mistral5_mtp_lora();
+void test_mistral5_mtp_fast_draft();
+void test_mistral5_lookup_drafter();
+void test_mistral5_gdp_kernels();
+void test_mistral5_dsa_res_kernels();
+void test_mistral5_mxfp4_moe_kernels();
+void test_mistral5_engine();
+#endif
+
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_npu_probe_cpu();
     test_adaptive_pin_budget_and_elastic_eviction_cpu();
@@ -1714,6 +1748,14 @@ int main(int argc, char** argv) {
     extensa::tests::test_w5a_adaptive_v();
     extensa::tests::test_w5c_unified_spec_cpu();
     extensa::tests::test_nvme_spill_cpu();
+#endif
+#ifdef EXTENSA_MODEL_MISTRAL5
+    test_mistral5_tekken();
+    test_mistral5_config_weights();
+    test_mistral5_cpu_mxfp4();
+    test_mistral5_mtp_lora();
+    test_mistral5_mtp_fast_draft();
+    test_mistral5_lookup_drafter();
 #endif
 
     if (cpu_only) {
@@ -1726,6 +1768,12 @@ int main(int argc, char** argv) {
     test_expert_store_file_backed_arena();
     test_stage1_fixes();
     test_phase11_auto_config();
+#ifdef EXTENSA_MODEL_MISTRAL5
+    test_mistral5_gdp_kernels();
+    test_mistral5_dsa_res_kernels();
+    test_mistral5_mxfp4_moe_kernels();
+    test_mistral5_engine();
+#endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_idle_think_compact_gpu();
     test_stage2_stochastic_gpu_and_block_verify();

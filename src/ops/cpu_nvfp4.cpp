@@ -1931,6 +1931,7 @@ void CpuNvfp4Pool::run_experts(const uint8_t* const* host_slots,
                                uint64_t meta_off,
                                float gate_softcap,
                                float up_softcap) {
+    EXTENSA_ASSERT(num_experts <= kMaxExperts);
     if (num_experts == 0) {
         std::memset(out_f32, 0, static_cast<size_t>(hidden_size) * sizeof(float));
         return;

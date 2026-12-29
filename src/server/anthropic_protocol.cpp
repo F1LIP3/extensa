@@ -347,7 +347,7 @@ bool parse_anthropic_messages_request(std::string_view body,
                     }
                     cm.reasoning_content += tv->as_string();
                 } else if (btype == "redacted_thinking") {
-                    // Accepted and ignored for Qwen4 prompt encoding.
+                    // Accepted and ignored: it holds no readable text to encode.
                 } else if (btype == "tool_use") {
                     const auto* nv = blk.get("name");
                     if (!nv || !nv->is_string() || nv->as_string().empty()) {
@@ -372,6 +372,7 @@ bool parse_anthropic_messages_request(std::string_view body,
                             if (!tool_call_prompt_args(raw_input, tc.args)) {
                                 return fail(err_type, err_msg, "invalid tool_use.input JSON object");
                             }
+                            tc.raw_arguments = std::move(raw_input);  // rendered verbatim by Tekken, unused by Qwen4
                         } else {
                             return fail(err_type, err_msg, "failed to extract raw tool_use.input object");
                         }
@@ -464,7 +465,8 @@ bool parse_anthropic_messages_request(std::string_view body,
         }
     }
 
-    // 7. Parse `tools` into Qwen4-formatted py_json OpenAI wrappers + ToolParamSchemas.
+    // 7. Parse `tools` into py_json OpenAI wrappers + ToolParamSchemas. Key order is kept, so the server can
+    //    still rewrite the wrappers for a Tekken model with mistral_tool_json().
     std::vector<std::string> parsed_tool_wrappers;
     std::vector<std::string> declared_tool_names;
     std::unordered_set<std::string> declared_tool_set;

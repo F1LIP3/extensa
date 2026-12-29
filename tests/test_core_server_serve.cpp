@@ -562,6 +562,7 @@ std::string base64_encode_test(const uint8_t* data, size_t len) {
     return out;
 }
 
+#ifdef EXTENSA_MODEL_QWEN4_MOE
 std::vector<uint8_t> build_synthetic_png(uint32_t w,
                                          uint32_t h,
                                          uint8_t bit_depth,
@@ -598,6 +599,7 @@ std::vector<uint8_t> build_synthetic_png(uint32_t w,
     append_chunk("IEND", {});
     return out;
 }
+#endif
 
 std::string send_loopback_http(uint16_t port, const std::string& raw_request) {
     using namespace extensa::server;
@@ -906,6 +908,7 @@ void test_idle_think_compaction(const extensa::tokenizer::TiktokenTokenizer& syn
     {
         extensa::models::qwen4_moe::Qwen4Engine q4;
         const ServeEngine se = bind_serve_engine(&q4);
+        EXTENSA_ASSERT(se.decode_step_fn != nullptr);
         EXTENSA_ASSERT(se.supports_idle_compact());
     }
 #endif

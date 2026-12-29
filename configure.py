@@ -33,6 +33,7 @@ CORE_CXX = [
     "src/server/json_grammar.cpp",
     "src/server/http_server.cpp",
     "src/server/tool_calling.cpp",
+    "src/server/mistral_protocol.cpp",
     "src/server/anthropic_protocol.cpp",
     "src/server/gemini_protocol.cpp",
 ]
@@ -56,21 +57,64 @@ TEST_CXX = [
     "tests/test_core_server_cache.cpp",
     "tests/test_core_server_protocol.cpp",
     "tests/test_core_server_serve.cpp",
-    "tests/test_qwen4_kernels_phase.cpp",
-    "tests/test_qwen4_kernels_graph.cpp",
-    "tests/test_qwen4_phases_vision_lora.cpp",
-    "tests/test_qwen4_phases_decode.cpp",
-    "tests/test_qwen4_phases_prefill.cpp",
-    "tests/test_qwen4_phases_track.cpp",
 ]
 
+TEST_CXX_BY_MODEL = {
+    "mistral5": [
+        "tests/test_mistral5_tekken.cpp",
+        "tests/test_mistral5_config_weights.cpp",
+        "tests/test_mistral5_cpu_mxfp4.cpp",
+        "tests/test_mistral5_gdp.cpp",
+        "tests/test_mistral5_dsa_res.cpp",
+        "tests/test_mistral5_mxfp4_moe.cpp",
+        "tests/test_mistral5_mtp_lora.cpp",
+        "tests/test_mistral5_mtp_fast_draft.cpp",
+        "tests/test_mistral5_lookup_drafter.cpp",
+        "tests/test_mistral5_engine.cpp",
+    ],
+    "qwen4_moe": [
+        "tests/test_qwen4_kernels_phase.cpp",
+        "tests/test_qwen4_kernels_graph.cpp",
+        "tests/test_qwen4_phases_vision_lora.cpp",
+        "tests/test_qwen4_phases_decode.cpp",
+        "tests/test_qwen4_phases_prefill.cpp",
+        "tests/test_qwen4_phases_track.cpp",
+    ],
+}
+
 TEST_CU_BY_MODEL = {
+    "mistral5": [],
     "qwen4_moe": [
         "tests/test_prefill_qsa.cu",
     ],
 }
 
 MODEL_SOURCES = {
+    "mistral5": {
+        "cxx": [
+            "src/ops/cpu_mxfp4.cpp",
+            "src/models/mistral5/config.cpp",
+            "src/models/mistral5/weights.cpp",
+            "src/models/mistral5/mtp.cpp",
+            "src/models/mistral5/mtp_fast_draft.cpp",
+            "src/models/mistral5/lookup_drafter.cpp",
+            "src/models/mistral5/lora.cpp",
+            "src/models/mistral5/engine_init.cpp",
+            "src/models/mistral5/engine_decode.cpp",
+            "src/models/mistral5/engine_prefill.cpp",
+        ],
+        "cu": [
+            "src/ops/gemv_moe_mxfp4.cu",
+            "src/ops/gemv_moe_mxfp4_decode_tc.cu",
+            "src/ops/gemv_q2_lmhead.cu",
+            "src/ops/gemv_q6_batch32.cu",
+            "src/models/mistral5/ops_gdp.cu",
+            "src/models/mistral5/ops_dsa.cu",
+            "src/models/mistral5/ops_wide_res.cu",
+            "src/models/mistral5/ops_moe_m5.cu",
+        ],
+        "define": "EXTENSA_MODEL_MISTRAL5=1",
+    },
     "qwen4_moe": {
         "cxx": [
             "src/models/qwen4_moe/config.cpp",
@@ -412,7 +456,7 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, exper
     lines.append(f"build {main_obj}: cxx src/main.cpp")
     lines.append(f'  cxxflags = $cxxflags /DEXTENSA_REVISION=\\"{git_revision()}\\"')
     test_objs = []
-    for src in TEST_CXX:
+    for src in TEST_CXX + [src for m in models for src in TEST_CXX_BY_MODEL[m]]:
         obj = f"build/obj/{src}.obj"
         test_objs.append(obj)
         lines.append(f"build {obj}: cxx {src}")
@@ -525,7 +569,7 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
     lines.append(f"build {main_obj}: cxx src/main.cpp")
     lines.append(f'  cxxflags = $cxxflags -DEXTENSA_REVISION=\\"{git_revision()}\\"')
     test_objs = []
-    for src in TEST_CXX:
+    for src in TEST_CXX + [src for m in models for src in TEST_CXX_BY_MODEL[m]]:
         obj = f"build/obj/{src}.o"
         test_objs.append(obj)
         lines.append(f"build {obj}: cxx {src}")
