@@ -1,6 +1,7 @@
 #include "extensa/kit/lora_merger.hpp"
 
 #include "extensa/core/assert.hpp"
+#include "extensa/core/runtime_config.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -112,6 +113,18 @@ inline float e4m3_to_f32_host(uint8_t bits) {
     return (bits & 0x80u) != 0 ? -a : a;
 }
 
+// Upward-ceil conversion to non-negative FP8 E4M3 (0x00..0x7E, never NaN 0x7F).
+// Matches float_to_e4m3_ceil in src/ops/fp8_pack.cu bit-for-bit.
+inline uint8_t f32_to_e4m3_ceil_host(float x) {
+    if (!(x > 0.0f)) return 0u;
+    if (x >= kE4M3Max) return 0x7Eu;
+    uint8_t code = f32_to_e4m3_host(x);
+    if (e4m3_to_f32_host(code) < x && code < 0x7Eu) {
+        ++code;
+    }
+    return code;
+}
+
 inline float fresh_ue8m0_scale(float amax) {
     if (!(amax > 0.0f)) return 1.0f;
     const float ratio = std::max(amax * (1.0f / kE4M3Max), 1e-30f);
@@ -125,12 +138,11 @@ bool has_regex_meta(std::string_view s) {
 }
 
 template <typename T>
-T resolve_pattern_value(const std::map<std::string, T, std::less<>>& pattern,
-                        std::string_view target_module,
-                        T default_val) {
-    if (pattern.empty()) return default_val;
+const T* find_pattern_value(const std::map<std::string, T, std::less<>>& pattern,
+                            std::string_view target_module) {
+    if (pattern.empty()) return nullptr;
     if (auto it = pattern.find(target_module); it != pattern.end()) {
-        return it->second;
+        return &it->second;
     }
     // PEFT suffix match on dot boundary (prefer longest matching suffix).
     size_t best_len = 0;
@@ -146,7 +158,7 @@ T resolve_pattern_value(const std::map<std::string, T, std::less<>>& pattern,
             }
         }
     }
-    if (best_val != nullptr) return *best_val;
+    if (best_val != nullptr) return best_val;
 
     // Regex fallback matching PEFT's pattern semantics.
     const std::string target_str(target_module);
@@ -155,11 +167,23 @@ T resolve_pattern_value(const std::map<std::string, T, std::less<>>& pattern,
         try {
             const std::regex re(k);
             if (std::regex_search(target_str, re)) {
-                return v;
+                return &v;
             }
         } catch (const std::regex_error&) {
             // Ignore invalid regex keys when falling back.
         }
+    }
+    return nullptr;
+}
+
+template <typename T>
+T resolve_pattern_value(const std::map<std::string, T, std::less<>>& pattern,
+                        std::string_view target_module,
+                        std::string_view fallback_module,
+                        T default_val) {
+    if (const T* hit = find_pattern_value(pattern, target_module)) return *hit;
+    if (!fallback_module.empty() && fallback_module != target_module) {
+        if (const T* hit = find_pattern_value(pattern, fallback_module)) return *hit;
     }
     return default_val;
 }
@@ -468,6 +492,7 @@ bool pack_merged_q6_host(std::span<const float> merged,
         err = "invalid merged Q6 dimensions";
         return false;
     }
+    const bool ceil_scale = extensa::env::parse_env_bool("EXTENSA_Q6_CEIL_SCALE", false);
     blocks.assign(merged.size() / 1024 * 800, 0);
     row_scales.resize(rows);
     for (size_t r = 0; r < rows; ++r) {
@@ -486,7 +511,9 @@ bool pack_merged_q6_host(std::span<const float> merged,
             auto* block = blocks.data() + (r * cols + c) / 1024 * 800;
             float amax = 0.0f;
             for (size_t j = 0; j < 32; ++j) amax = std::max(amax, std::abs(row[c + j] * inv));
-            const uint8_t gs = block[768 + c % 1024 / 32] = f32_to_e4m3_host(amax / 31.0f);
+            const float gs_raw = std::min(amax / 31.0f, kE4M3Max);
+            const uint8_t gs = block[768 + c % 1024 / 32] =
+                ceil_scale ? f32_to_e4m3_ceil_host(gs_raw) : f32_to_e4m3_host(gs_raw);
             const float scale = e4m3_to_f32_host(gs);
             for (unsigned j = 0; j < 32; ++j) {
                 const unsigned u = static_cast<unsigned>(
@@ -662,7 +689,8 @@ bool LoraMergerBase::load_impl(const std::string& lora_dir,
                 return false;
             }
             const std::string slice_weight = sl.target_module + ".weight";
-            const uint32_t expected_r = resolve_pattern_value(cfg_.rank_pattern, sl.target_module, cfg_.r);
+            const uint32_t expected_r =
+                resolve_pattern_value(cfg_.rank_pattern, sl.target_module, mapped_mod, cfg_.r);
             if (r_a != expected_r) {
                 err = "LoRA rank mismatch for '" + slice_weight + "': adapter_config.json expects r=" +
                       std::to_string(expected_r) + ", tensor has r=" + std::to_string(r_a);
@@ -670,7 +698,8 @@ bool LoraMergerBase::load_impl(const std::string& lora_dir,
                 return false;
             }
 
-            const float alpha = resolve_pattern_value(cfg_.alpha_pattern, sl.target_module, cfg_.lora_alpha);
+            const float alpha =
+                resolve_pattern_value(cfg_.alpha_pattern, sl.target_module, mapped_mod, cfg_.lora_alpha);
             const double denom = cfg_.use_rslora ? std::sqrt(static_cast<double>(r_a))
                                                  : static_cast<double>(r_a);
             const double eff_scale = (static_cast<double>(alpha) / denom) * static_cast<double>(lora_scale_);

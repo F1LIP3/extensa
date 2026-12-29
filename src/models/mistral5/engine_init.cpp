@@ -401,11 +401,9 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         (c.vocab_size >= 65536u) ? MtpDraftVocabPolicy::draft_vocab_rows(c.vocab_size) : c.vocab_size;
     if (verify_enabled())
         recent_.reserve(max_ctx() + 4);
-    if (suffix_enabled_ && lookup_drafter_ == &suffix_) {
-        auto lookup_adapter = std::make_unique<LookupDrafterAdapter>();
+    if (suffix_enabled_ && !lookup_drafter_.has_vocab_codec()) {
         std::string codec_err;
-        (void)attach_tekken_vocab_codec(*lookup_adapter, dir, codec_err);
-        set_lookup_drafter(std::move(lookup_adapter));
+        (void)extensa::kit::attach_tekken_vocab_codec(lookup_drafter_, dir, codec_err);
     }
     p.expert_cache_slots = std::min<uint64_t>(
         {opts.cache_slots, p.total_expert_slots, (dev.vram_free_bytes - p.fixed_vram_bytes()) / p.expert_slot_bytes});
@@ -1130,8 +1128,7 @@ bool Mistral5Engine::reset(std::string& err) {
         !cuda_stream_sync(evict_stream_, err))
         return false;
     history_.clear();
-    if (lookup_drafter_)
-        lookup_drafter_->clear();
+    lookup_drafter_.clear();
     adaptive_.reset();
     gated_ = false;
     timed_rounds_ = 0;

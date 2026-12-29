@@ -1,4 +1,4 @@
-#include "extensa/models/mistral5/lookup_drafter.hpp"
+#include "extensa/kit/spec_lookup.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
 #include <algorithm>
@@ -6,7 +6,7 @@
 #include <cstring>
 #include <memory>
 
-namespace extensa::models::mistral5 {
+namespace extensa::kit {
 namespace {
 
 size_t pow2_at_least(size_t n) {
@@ -1057,4 +1057,432 @@ bool attach_tekken_vocab_codec(LookupDrafterAdapter& adapter, const std::string&
   return attach_tekken_vocab_codec(adapter, tok, err);
 }
 
-}  // namespace extensa::models::mistral5
+namespace {
+
+uint64_t suffix_gram_key(const int32_t* last) {
+    uint64_t h = 0;
+    for (uint32_t j = 0; j < SuffixDrafter::kGram; ++j) {
+        h = (h ^ static_cast<uint32_t>(last[-static_cast<int>(j)])) * 0x9e3779b97f4a7c15ull;
+    }
+    return h ^ (h >> 32);
+}
+
+}  // namespace
+
+void SuffixDrafter::clear() {
+    next_.clear();
+    indexed_ = 0;
+    min_match_ = kGram;
+}
+
+uint32_t SuffixDrafter::draft(std::span<const int32_t> history, int32_t anchor, std::span<int32_t> out) {
+    const size_t n = history.size();
+    for (indexed_ = std::max<size_t>(indexed_, kGram - 1); indexed_ < n; ++indexed_) {
+        next_[suffix_gram_key(&history[indexed_])] = static_cast<uint32_t>(indexed_ + 1);
+    }
+    if (n + 1 < kGram || out.empty()) return 0;
+    auto at_idx = [&](size_t j) { return j < n ? history[j] : anchor; };
+    int32_t tail[kGram];
+    for (uint32_t j = 0; j < kGram; ++j) tail[j] = at_idx(n + 1 - kGram + j);
+    const auto it = next_.find(suffix_gram_key(tail + kGram - 1));
+    if (it == next_.end()) return 0;
+    const size_t next = it->second;
+    uint32_t match = 0;
+    while (match < 32 && match < next && at_idx(next - 1 - match) == at_idx(n - match)) ++match;
+    if (match < min_match_) return 0;
+    const size_t count = std::min<size_t>(out.size(), n + 1 - next);
+    for (size_t j = 0; j < count; ++j) out[j] = at_idx(next + j);
+    return static_cast<uint32_t>(count);
+}
+
+void SuffixDrafter::report(uint32_t drafted, uint32_t accepted) {
+    if (accepted == drafted) {
+        min_match_ = kGram;
+    } else if (2 * accepted < drafted) {
+        min_match_ = std::min(2 * min_match_, 16u);
+    } else if (min_match_ > kGram) {
+        min_match_ = std::max(kGram, min_match_ - 2u);
+    }
+}
+
+void OnlineSam::clear() {
+    nodes_.clear();
+    overflow_.clear();
+    nodes_.emplace_back();  // root state 0: link=-1, len=0
+    last_ = 0;
+}
+
+void OnlineSam::reserve_for_tokens(size_t token_count) {
+    nodes_.reserve(token_count * 2u + 16u);
+}
+
+int32_t OnlineSam::find_edge(int32_t state, int32_t tok) const {
+    const auto& st = nodes_[static_cast<size_t>(state)];
+    if (st.k0 == tok) return st.v0;
+    if (st.k1 == tok) return st.v1;
+    if (st.overflow >= 0) {
+        for (const auto& kv : overflow_[static_cast<size_t>(st.overflow)]) {
+            if (kv.first == tok) return kv.second;
+        }
+    }
+    return -1;
+}
+
+void OnlineSam::set_edge(int32_t state, int32_t tok, int32_t dst) {
+    auto& st = nodes_[static_cast<size_t>(state)];
+    if (st.k0 == tok || st.k0 < 0) {
+        st.k0 = tok;
+        st.v0 = dst;
+        return;
+    }
+    if (st.k1 == tok || st.k1 < 0) {
+        st.k1 = tok;
+        st.v1 = dst;
+        return;
+    }
+    if (st.overflow < 0) {
+        st.overflow = static_cast<int32_t>(overflow_.size());
+        overflow_.emplace_back();
+    }
+    auto& ov = overflow_[static_cast<size_t>(st.overflow)];
+    for (auto& kv : ov) {
+        if (kv.first == tok) {
+            kv.second = dst;
+            return;
+        }
+    }
+    ov.emplace_back(tok, dst);
+}
+
+void OnlineSam::extend(int32_t tok, int32_t pos) {
+    if (nodes_.empty()) clear();
+    const int32_t cur = static_cast<int32_t>(nodes_.size());
+    nodes_.emplace_back();
+    nodes_[static_cast<size_t>(cur)].len = nodes_[static_cast<size_t>(last_)].len + 1;
+    nodes_[static_cast<size_t>(cur)].last_pos = pos;
+
+    int32_t p = last_;
+    while (p >= 0 && find_edge(p, tok) < 0) {
+        set_edge(p, tok, cur);
+        p = nodes_[static_cast<size_t>(p)].link;
+    }
+    if (p < 0) {
+        nodes_[static_cast<size_t>(cur)].link = 0;
+    } else {
+        const int32_t q = find_edge(p, tok);
+        if (nodes_[static_cast<size_t>(p)].len + 1 == nodes_[static_cast<size_t>(q)].len) {
+            nodes_[static_cast<size_t>(cur)].link = q;
+        } else {
+            const int32_t clone = static_cast<int32_t>(nodes_.size());
+            State cl = nodes_[static_cast<size_t>(q)];
+            cl.len = nodes_[static_cast<size_t>(p)].len + 1;
+            if (cl.overflow >= 0) {
+                const int32_t new_ov = static_cast<int32_t>(overflow_.size());
+                overflow_.push_back(overflow_[static_cast<size_t>(cl.overflow)]);
+                cl.overflow = new_ov;
+            }
+            nodes_.push_back(cl);
+            while (p >= 0 && find_edge(p, tok) == q) {
+                set_edge(p, tok, clone);
+                p = nodes_[static_cast<size_t>(p)].link;
+            }
+            nodes_[static_cast<size_t>(q)].link = clone;
+            nodes_[static_cast<size_t>(cur)].link = clone;
+        }
+    }
+    int32_t up = nodes_[static_cast<size_t>(cur)].link;
+    for (int hop = 0; hop < 16 && up > 0; ++hop) {
+        auto& ust = nodes_[static_cast<size_t>(up)];
+        if (ust.last_pos == pos) break;
+        ust.last_pos = pos;
+        up = ust.link;
+    }
+    last_ = cur;
+}
+
+void OnlineSam::index_range(const std::vector<int32_t>& history, size_t begin_idx, size_t end_idx) {
+    if (nodes_.empty()) clear();
+    const size_t n = std::min(end_idx, history.size());
+    for (size_t i = begin_idx; i < n; ++i) {
+        extend(history[i], static_cast<int32_t>(i));
+    }
+}
+
+void OnlineSam::rebuild(const std::vector<int32_t>& history) {
+    clear();
+    reserve_for_tokens(history.size());
+    index_range(history, 0u, history.size());
+}
+
+void OnlineSam::shrink_if_large() {
+    if (nodes_.capacity() > 65536u) {
+        nodes_.shrink_to_fit();
+    }
+    if (overflow_.capacity() > 16384u) {
+        std::vector<std::vector<std::pair<int32_t, int32_t>>>().swap(overflow_);
+    }
+}
+
+bool OnlineSam::query_longest_suffix(int32_t anchor_tok, int32_t& out_match_pos, uint32_t& out_match_len) const {
+    out_match_pos = -1;
+    out_match_len = 0u;
+    if (nodes_.size() <= 1u) return false;
+    int32_t q = last_;
+    while (q >= 0) {
+        const int32_t nxt = find_edge(q, anchor_tok);
+        if (nxt >= 0) {
+            const auto& ns = nodes_[static_cast<size_t>(nxt)];
+            out_match_pos = ns.last_pos;
+            out_match_len = static_cast<uint32_t>(nodes_[static_cast<size_t>(q)].len + 1);
+            return (out_match_pos >= 0 && out_match_len > 0u);
+        }
+        q = nodes_[static_cast<size_t>(q)].link;
+    }
+    return false;
+}
+
+bool OnlineSam::query_suffix_after(int32_t anchor_tok,
+                                   int32_t next_tok,
+                                   int32_t& out_match_pos,
+                                   uint32_t& out_match_len) const {
+    out_match_pos = -1;
+    out_match_len = 0u;
+    if (nodes_.size() <= 1u) return false;
+    int32_t q = last_;
+    while (q >= 0) {
+        const int32_t nxt = find_edge(q, anchor_tok);
+        if (nxt >= 0) {
+            int32_t u = nxt;
+            while (u >= 0) {
+                const int32_t nxt2 = find_edge(u, next_tok);
+                if (nxt2 >= 0) {
+                    const auto& ns = nodes_[static_cast<size_t>(nxt2)];
+                    out_match_pos = ns.last_pos;
+                    out_match_len = static_cast<uint32_t>(nodes_[static_cast<size_t>(u)].len + 1);
+                    return (out_match_pos >= 0 && out_match_len >= 2u);
+                }
+                u = nodes_[static_cast<size_t>(u)].link;
+            }
+            return false;
+        }
+        q = nodes_[static_cast<size_t>(q)].link;
+    }
+    return false;
+}
+
+void CrossRequestSuffixCache::HistoryTable::ensure_allocated() {
+    if (slots.empty()) slots.resize(kSets * kWays);
+}
+
+void CrossRequestSuffixCache::HistoryTable::insert(uint64_t key, uint64_t end) {
+    ensure_allocated();
+    const size_t base = static_cast<size_t>(key & (kSets - 1u)) * kWays;
+    size_t victim = base;
+    uint64_t min_end1 = slots[base].end1;
+    for (size_t w = 0u; w < kWays; ++w) {
+        Slot& s = slots[base + w];
+        if (s.end1 != 0ull && s.key == key) {
+            s.end1 = end + 1ull;
+            return;
+        }
+        if (s.end1 < min_end1) {
+            min_end1 = s.end1;
+            victim = base + w;
+        }
+    }
+    slots[victim] = Slot{key, end + 1ull};
+}
+
+uint64_t CrossRequestSuffixCache::HistoryTable::find(uint64_t key) const noexcept {
+    if (slots.empty()) return 0ull;
+    const size_t base = static_cast<size_t>(key & (kSets - 1u)) * kWays;
+    for (size_t w = 0u; w < kWays; ++w) {
+        const Slot& s = slots[base + w];
+        if (s.end1 != 0ull && s.key == key) return s.end1;
+    }
+    return 0ull;
+}
+
+uint64_t CrossRequestSuffixCache::window_hash(const int32_t* tokens, uint32_t length) noexcept {
+    uint64_t hash = 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(length);
+    for (uint32_t i = 0u; i < length; ++i) {
+        hash ^= static_cast<uint32_t>(tokens[i]);
+        hash *= 0xff51afd7ed558ccdull;
+        hash ^= hash >> 32;
+    }
+    return hash;
+}
+
+double CrossRequestSuffixCache::compute_probability(double hits, double misses, size_t match) noexcept {
+    const double matched = static_cast<double>(match > kMatchFloor ? (match - kMatchFloor) : 0u);
+    const double prob = (hits + kPriorHits + matched) /
+                        (hits + misses + kPriorHits + kPriorMisses + matched);
+    return std::clamp(prob, kMinProb, kMaxProb);
+}
+
+bool CrossRequestSuffixCache::is_enabled_unlocked() const noexcept {
+    if (enabled_override_ >= 0) return enabled_override_ != 0;
+    return env_mode_ >= 0 ? env_mode_ != 0 : env_enabled();
+}
+
+void CrossRequestSuffixCache::cache_env_setting() {
+    std::lock_guard<std::mutex> lock(mu_);
+    env_mode_ = env_enabled() ? 1 : 0;
+}
+
+void CrossRequestSuffixCache::set_enabled_override(int mode) noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    enabled_override_ = mode;
+}
+
+bool CrossRequestSuffixCache::is_enabled() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return is_enabled_unlocked();
+}
+
+void CrossRequestSuffixCache::clear() {
+    std::lock_guard<std::mutex> lock(mu_);
+    ring_.clear();
+    pos_ = 0ull;
+    for (auto& tbl : tables_) tbl.slots.clear();
+    estimates_ = {};
+    last_proposal_.clear();
+    last_window_ = -1;
+    total_recorded_ = 0ull;
+    total_proposals_ = 0ull;
+    total_accepted_ = 0ull;
+}
+
+void CrossRequestSuffixCache::record_output(const int32_t* tokens, size_t count) {
+    if (tokens == nullptr || count < 5u) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!is_enabled_unlocked()) return;
+    if (ring_.empty()) ring_.assign(kCapacity, kSentinel);
+    if (pos_ > 0ull && ring_[(pos_ - 1ull) & kMask] != kSentinel) {
+        ring_[pos_ & kMask] = kSentinel;
+        ++pos_;
+    }
+    size_t run_len = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        const int32_t tok = tokens[i];
+        if (tok < 0) {
+            ring_[pos_ & kMask] = kSentinel;
+            ++pos_;
+            run_len = 0u;
+            continue;
+        }
+        ring_[pos_ & kMask] = tok;
+        ++run_len;
+        ++total_recorded_;
+        if (i + 1u < count && tokens[i + 1u] >= 0) {
+            for (size_t w = 0u; w < kWindows.size(); ++w) {
+                const uint32_t len = kWindows[w];
+                if (run_len < len) continue;
+                tables_[w].insert(window_hash(tokens + i + 1u - len, len), pos_);
+            }
+        }
+        ++pos_;
+    }
+}
+
+CrossRequestSuffixCache::Proposal CrossRequestSuffixCache::propose(const int32_t* context,
+                                                                   size_t length,
+                                                                   int32_t* out_tokens,
+                                                                   uint32_t max_out,
+                                                                   int32_t eos_id,
+                                                                   int32_t eot_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    last_proposal_.clear();
+    last_window_ = -1;
+    Proposal res{};
+    if (!is_enabled_unlocked() || context == nullptr || out_tokens == nullptr ||
+        max_out == 0u || pos_ == 0ull || length < kWindows.back() || ring_.empty()) {
+        return res;
+    }
+
+    const uint64_t hist_min = (pos_ > kCapacity) ? (pos_ - kCapacity) : 0ull;
+    for (size_t w = 0u; w < kWindows.size(); ++w) {
+        const uint32_t size = kWindows[w];
+        if (length < size) continue;
+        const int32_t* suffix = context + length - size;
+        const uint64_t end1 = tables_[w].find(window_hash(suffix, size));
+        if (end1 == 0ull) continue;
+        const uint64_t end = end1 - 1ull;
+        if (end + 1ull < size || (end + 1ull - size) < hist_min) continue;
+        if (end + 1ull >= pos_) continue;
+        if (ring_[(end + 1ull) & kMask] == kSentinel) continue;
+
+        bool exact = true;
+        for (uint32_t i = 0u; i < size; ++i) {
+            if (ring_[(end + 1ull - size + i) & kMask] != suffix[i]) {
+                exact = false;
+                break;
+            }
+        }
+        if (!exact) continue;
+
+        size_t match = size;
+        while (match < kMatchLimit && end >= match && (end - match) >= hist_min &&
+               length - 1u >= match) {
+            const int32_t ht = ring_[(end - match) & kMask];
+            if (ht == kSentinel || ht != context[length - 1u - match]) break;
+            ++match;
+        }
+
+        uint32_t count = 0u;
+        while (count < max_out && end + 1ull + count < pos_) {
+            const int32_t tok = ring_[(end + 1ull + count) & kMask];
+            if (tok == kSentinel || tok < 0) break;
+            if ((eos_id >= 0 && tok == eos_id) || (eot_id >= 0 && tok == eot_id)) break;
+            out_tokens[count++] = tok;
+        }
+        if (count == 0u) continue;
+
+        const double prob = compute_probability(estimates_[w].hits, estimates_[w].misses, match);
+        res.count = count;
+        res.match_len = static_cast<uint32_t>(match);
+        res.window_idx = static_cast<int32_t>(w);
+        res.token_prob = static_cast<float>(prob);
+        res.expected_accepted = static_cast<float>(expected_accepted_for(prob, count));
+
+        last_proposal_.assign(out_tokens, out_tokens + count);
+        last_window_ = static_cast<int32_t>(w);
+        ++total_proposals_;
+        return res;
+    }
+    return res;
+}
+
+void CrossRequestSuffixCache::observe(const int32_t* committed, uint32_t committed_count) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (last_window_ < 0 || last_proposal_.empty()) return;
+    const size_t limit = std::min<size_t>(last_proposal_.size(), committed_count);
+    size_t hits = 0u;
+    while (hits < limit && committed != nullptr && last_proposal_[hits] == committed[hits]) {
+        ++hits;
+    }
+    Estimate& est = estimates_[static_cast<size_t>(last_window_)];
+    est.hits = kDecay * est.hits + static_cast<double>(hits);
+    est.misses = kDecay * est.misses + (hits < limit ? 1.0 : 0.0);
+    total_accepted_ += static_cast<uint64_t>(hits);
+    last_window_ = -1;
+    last_proposal_.clear();
+}
+
+uint64_t CrossRequestSuffixCache::total_recorded() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return total_recorded_;
+}
+
+uint64_t CrossRequestSuffixCache::total_proposals() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return total_proposals_;
+}
+
+uint64_t CrossRequestSuffixCache::total_accepted() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return total_accepted_;
+}
+
+}  // namespace extensa::kit
+

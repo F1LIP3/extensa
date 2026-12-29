@@ -1,6 +1,7 @@
 #pragma once
 
 #include "extensa/core/memory.hpp"
+#include "extensa/kit/spec_cost.hpp"
 #include "extensa/models/qwen4_moe/dflash2_ops.hpp"
 #include "extensa/models/qwen4_moe/dflash2_types.hpp"
 #include "extensa/models/qwen4_moe/spec_tree.hpp"
@@ -61,139 +62,8 @@ struct DFlash2LayerWeights {
     float* base_f{nullptr};  // [4, hidden]
 };
 
-// Phase 10A: Closed-Form Online Speculative Draft-Width Cost Model (always enabled).
-// Tracks live EMA per-slot conditional acceptance probabilities sigma[j] (calibrated against drafter probs)
-// and measured step costs (fixed overhead D + fixed GPU verify cost + sublinear CPU MoE miss slope + N=8 TC stair).
-// Picks W* = v* + 1 maximizing E[accepted(v) + 1] / (D + V(v + 1)).
-struct SpecCostModel {
-    static constexpr uint32_t kMaxSlots = 15u;
-    static constexpr uint32_t kTcTileN = 8u;
-    // Wave 5A mode 1: cold-start GPU-MoE slope prior (ms/token, projected into the exact 10-85%
-    // slope band on activation/reset) and the hard floor for the online verify fixed cost. The
-    // floor keeps verify_fixed_ms positive so the slope band clamp
-    // [0.10 * verify_fixed_ms, 0.85 * verify_fixed_ms] never sees lo > hi (std::clamp UB).
-    static constexpr float kGpuSlopePriorMs = 0.42f;
-    static constexpr float kVerifyFixedFloorMs = 0.5f;
-
-    float sigma[kMaxSlots]{};
-    float draft_p_ema[kMaxSlots]{};
-    uint32_t slot_obs[kMaxSlots]{};
-
-    float draft_overhead_ms{1.2f};
-    float verify_fixed_ms{11.5f};
-    float verify_var_unit_ms{0.85f};
-    // Wave 5A (EXTENSA_ALL_VRAM_ADAPTIVE_V): online 2-parameter GPU-MoE unique-expert slope for
-    // all_vram verify rounds (cpu_miss_ms == 0), basis phi(W) = (W^0.72 - 1) / (8^0.72 - 1).
-    // The engine projects the 0.42 ms/token prior into the exact 10-85% slope band via
-    // set_all_vram() when every routed expert is VRAM-resident; hybrid setups keep 0.0f so the
-    // legacy CPU miss slope keeps carrying the variable cost and output stays bit-identical.
-    float gpu_var_unit_ms{0.0f};
-    uint32_t gpu_slope_obs{0u};
-    // Engine-set: true only when large_all_vram_spec && EXTENSA_ALL_VRAM_ADAPTIVE_V > 0. Gates the
-    // online slope + {3,5,8} ladder so 8 GB hybrid / RTX 5060 never activate the adaptive path.
-    bool all_vram_{false};
-    int adaptive_mode_{0};
-    uint32_t cost_obs{0u};
-    float dflash2_acc_ema{0.0f};
-    uint32_t dflash2_acc_obs{0u};
-
-    SpecCostModel();
-    void reset_acceptance();
-    void reset_all();
-
-    static bool enabled();
-
-    // Wave 5A: EXTENSA_ALL_VRAM_ADAPTIVE_V mode (0 = legacy SpecCostModel, 1 = online GPU-MoE slope
-    // + {3,5,8} bucketed ladder, 2 = causal trim snapped to {3,5,8}). Default 0 for clean A/B bring-up.
-    static int adaptive_v_mode();
-    // Wave 5A: engine syncs live expert residency. Projects the 0.42 ms/token GPU-MoE slope prior
-    // into the exact 10-85% band on the false->true transition and clears it on true->false
-    // (no-op when unchanged).
-    void set_all_vram(bool resident, int mode = adaptive_v_mode());
-    bool all_vram() const { return all_vram_; }
-
-    float predict_step_ms(uint32_t W) const;
-    float calibrated_slot_prob(uint32_t j, float raw_p) const;
-    float expected_accepted_drafts(uint32_t max_drafts = 7u) const;
-    float expected_accepted_ema() const;
-    uint32_t choose_verify_window(const float* draft_probs,
-                                  uint32_t max_V,
-                                  uint32_t min_V = 3u,
-                                  bool stochastic = false) const;
-    void observe_round(uint32_t W_verified,
-                       uint32_t n_draft_verify,
-                       uint32_t matched_drafts,
-                       const float* draft_probs,
-                       float draft_plus_commit_ms,
-                       float verify_ms,
-                       float cpu_miss_ms,
-                       bool update_acceptance = true);
-};
-
-// Phase 14B: Adaptive SAM-Skip DFlash2 controller (EXTENSA_SAM_SKIP_DRAFT=1/0, default 1;
-// EXTENSA_SAM_SKIP_MIN_MATCH, default 5). Tracks live per-mode acceptance EMA, context-scaled
-// match confidence, full-window verbatim streak (V<=8 -> V<=16 escalation), and fast backoff to
-// hybrid DFlash2 + SAM Branch B when recent SAM-skip acceptance drops below 50%.
-struct SamSkipController {
-    float acc_ema{0.65f};
-    uint32_t obs{0u};
-    uint32_t cooldown_rounds{0u};
-    uint32_t skip_rounds{0u};
-    uint32_t backoff_events{0u};
-    uint32_t consecutive_full_hits{0u};
-    uint32_t momentum_rounds{0u};
-    uint32_t miss_streak{0u};
-    size_t prompt_len{0u};
-
-    void reset() {
-        acc_ema = 0.65f;
-        obs = 0u;
-        cooldown_rounds = 0u;
-        skip_rounds = 0u;
-        backoff_events = 0u;
-        consecutive_full_hits = 0u;
-        momentum_rounds = 0u;
-        miss_streak = 0u;
-        prompt_len = 0u;
-    }
-
-    static bool env_enabled();
-    static uint32_t env_min_match();
-    static bool env_min_match_explicit();
-
-    // Decide whether a SAM match of `match_len` should skip DFlash2 GPU drafting this round.
-    // `from_prompt` distinguishes prompt-sourced verbatim copies (code edits, refactoring, quoting)
-    // from self-generated output template repeats (e.g. JSON arrays with changing IDs/IPs).
-    bool should_skip(uint32_t match_len,
-                     uint32_t min_match,
-                     bool stochastic,
-                     size_t context_len = 0u,
-                     bool explicit_min = false,
-                     bool from_prompt = true) const;
-
-    // Only escalate verify window beyond the N=8 Blackwell TC sweet spot (up to V=16) after >=2
-    // consecutive full-window (100% accepted) prompt-verbatim hits with match_len >= 12 (or >=3
-    // hits with match_len >= 20 for self-generated repeats).
-    bool allow_wide_window(uint32_t match_len, uint32_t min_match, bool stochastic, bool from_prompt = true) const;
-
-    // Conservative cap for a cold marginal match (5..6 tokens without verified momentum) so prose
-    // never forces a wide V=8 verify round on a weak coincidental n-gram.
-    uint32_t max_skip_verify_window(uint32_t match_len,
-                                    uint32_t min_match,
-                                    bool stochastic,
-                                    uint32_t max_v,
-                                    uint32_t max_wide_v,
-                                    bool from_prompt = true) const;
-
-    // Record the outcome of a SAM-skip round (updating acc_ema, full-hit streak, and backoff).
-    void observe_skip(uint32_t n_draft_verify, uint32_t matched_drafts);
-
-    // Record a Hybrid DFlash2 + SAM Branch B win (immediately wakes from backoff and grants momentum).
-    void observe_branch_b_win(uint32_t matched_drafts);
-
-    // Tick down cooldown & momentum on non-SAM-skip rounds so prose -> code transitions re-probe cleanly.
-    void tick_dflash_round();
-};
+using ::extensa::kit::SamSkipController;
+using ::extensa::kit::SpecCostModel;
 
 class DFlash2Drafter {
 public:

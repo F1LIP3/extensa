@@ -2,6 +2,7 @@
 #include <array>
 #include <memory>
 #include "extensa/core/io_uring_store.hpp"
+#include "extensa/kit/spec_lookup.hpp"
 #include "extensa/models/mistral5/weights.hpp"
 #include "extensa/models/mistral5/mtp.hpp"
 #include "extensa/models/mistral5/mtp_fast_draft.hpp"
@@ -48,14 +49,8 @@ class Mistral5Engine {
     uint32_t active_expert_slots() const { return plan_.expert_cache_slots; }
     // Suffix/lookup drafts stay available when MTP is disabled or gated off.
     bool has_drafter() const { return plan_.mtp_enabled || suffix_enabled_; }
-    void set_lookup_drafter(TokenLookupDrafter* drafter) {
-        owned_lookup_.reset();
-        lookup_drafter_ = drafter ? drafter : &suffix_;
-    }
-    void set_lookup_drafter(std::unique_ptr<TokenLookupDrafter> drafter) {
-        owned_lookup_ = std::move(drafter);
-        lookup_drafter_ = owned_lookup_ ? owned_lookup_.get() : &suffix_;
-    }
+    extensa::kit::LookupDrafterAdapter& lookup_drafter() { return lookup_drafter_; }
+    const extensa::kit::LookupDrafterAdapter& lookup_drafter() const { return lookup_drafter_; }
     uint64_t graph_replays() const { return graph_replays_; }
     const server::ServeEngineStats& stats() const { return stats_; }
     RadixCacheStats radix_cache_stats() const { return {}; }
@@ -276,9 +271,7 @@ class Mistral5Engine {
     MtpAdaptiveDepth adaptive_;
     static constexpr uint32_t kDraftTopK = 16, kMaxWindow = 32, kGateRounds = 16;
     static constexpr uint32_t kQ2LmheadMaxBatch = 8, kQ2LmheadMaxCand = 512;
-    SuffixDrafter suffix_;
-    std::unique_ptr<TokenLookupDrafter> owned_lookup_;
-    TokenLookupDrafter* lookup_drafter_{&suffix_};
+    extensa::kit::LookupDrafterAdapter lookup_drafter_;
     void* draft_topk_{};
     bool verifying_{}, gated_{}, automatic_{}, expand_up_{}, suffix_enabled_{}, mtp_anchor_cached_{};
     uint32_t verify_layer_{}, timed_rounds_{}, draft_vocab_rows_{};

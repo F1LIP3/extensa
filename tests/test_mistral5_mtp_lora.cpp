@@ -2,6 +2,7 @@
 // Standalone: g++ -O2 -std=c++20 -pthread -Iinclude tests/test_mistral5_mtp_lora.cpp src/models/mistral5/{config,weights,mtp,lora}.cpp src/core/{json,safetensors,expert_store}.cpp -o /tmp/m5_mtp_lora
 
 #include "extensa/core/safetensors.hpp"
+#include "extensa/core/win_compat.hpp"
 #include "extensa/models/mistral5/lora.hpp"
 #include "extensa/ops/tensor_views.hpp"
 #include "extensa/models/mistral5/mtp.hpp"
@@ -345,6 +346,92 @@ void test_lora_mapping_merge_and_scales() {
         std::string bad_err;
         CHECK(!bad_adapter.load(bad_dir.path.string(), 1.0f, bad_err, false, &model_config));
         CHECK(bad_err.find("unsupported LoRA feature") != std::string::npos);
+    }
+
+    // Verify fused-key rank_pattern / alpha_pattern fallback (pre-slice fused key `attention.in_proj`).
+    {
+        TempDir fused_dir;
+        const std::string fcfg = R"({
+            "peft_type": "LORA",
+            "r": 2,
+            "lora_alpha": 2.0,
+            "rank_pattern": {"attention.in_proj": 1},
+            "alpha_pattern": {"attention.in_proj": 4.0}
+        })";
+        write_adapter(fused_dir.path, fcfg, {
+            f32_tensor("layers.1.attention.in_proj.lora_A.weight", {1, 32}, ones32),
+            f32_tensor("layers.1.attention.in_proj.lora_B.weight", {6, 1}, fused_b),
+        });
+        m5::Mistral5LoraAdapter fadapter;
+        std::string ferr;
+        CHECK(fadapter.load(fused_dir.path.string(), 1.0f, ferr, false, &model_config));
+        CHECK(fadapter.pair_count() == 6);
+        const auto* wk = fadapter.find("layers.1.attention.wk.weight");
+        CHECK(wk != nullptr && wk->rank == 1 && wk->alpha == 4.0f && wk->scale == 4.0f);
+    }
+
+    // Zero-LoRA (B=0) Q6 host packer identity & EXTENSA_Q6_CEIL_SCALE=0 vs 1 verification.
+    {
+        std::vector<uint16_t> base_bf(2048);
+        std::vector<float> base_fp(2048);
+        for (size_t j = 0; j < base_bf.size(); ++j) {
+            // Include non-exact values between FP8 E4M3 grid points so ceil vs nearest differs cleanly.
+            const float v = static_cast<float>(static_cast<int>((j * 97u) % 63u) - 31) *
+                            std::ldexp(1.0f, -static_cast<int>((j / 32u) % 5u)) +
+                            ((j % 32u == 0u) ? 0.37f : 0.0f);
+            base_bf[j] = to_bf16(v);
+            base_fp[j] = m5::bf16_to_f32(base_bf[j]);
+        }
+        std::vector<float> zeros_b(2, 0.0f);
+        std::vector<float> ones_1024(1024, 1.0f);
+        TempDir zdir;
+        write_adapter(zdir.path, R"({"peft_type":"LORA","r":1,"lora_alpha":1.0})", {
+            f32_tensor("layers.0.attention.wo.lora_A.weight", {1, 1024}, ones_1024),
+            f32_tensor("layers.0.attention.wo.lora_B.weight", {2, 1}, zeros_b),
+        });
+        const char* prev_ceil = std::getenv("EXTENSA_Q6_CEIL_SCALE");
+        const std::string saved_ceil = prev_ceil ? prev_ceil : "";
+        const bool had_ceil = prev_ceil != nullptr;
+
+        std::vector<uint8_t> qb_rn_base, qb_rn_zero, qb_ceil_base, qb_ceil_zero;
+        std::vector<float> qs_rn_base, qs_rn_zero, qs_ceil_base, qs_ceil_zero;
+        std::string qerr;
+
+        extensa::compat::set_env("EXTENSA_Q6_CEIL_SCALE", "0");
+        {
+            m5::Mistral5LoraAdapter zad;
+            std::vector<float> merged;
+            CHECK(zad.load(zdir.path.string(), 1.0f, qerr, false, &model_config));
+            CHECK(zad.merge_to_fp32("layers.0.attention.wo.weight", base_bf, 2, 1024, merged, qerr));
+            CHECK(m5::pack_merged_q6(base_fp, 2, 1024, qb_rn_base, qs_rn_base, qerr));
+            CHECK(m5::pack_merged_q6(merged, 2, 1024, qb_rn_zero, qs_rn_zero, qerr));
+            CHECK(qb_rn_base == qb_rn_zero && qs_rn_base == qs_rn_zero);
+        }
+
+        extensa::compat::set_env("EXTENSA_Q6_CEIL_SCALE", "1");
+        {
+            m5::Mistral5LoraAdapter zad;
+            std::vector<float> merged;
+            CHECK(zad.load(zdir.path.string(), 1.0f, qerr, false, &model_config));
+            CHECK(zad.merge_to_fp32("layers.0.attention.wo.weight", base_bf, 2, 1024, merged, qerr));
+            CHECK(m5::pack_merged_q6(base_fp, 2, 1024, qb_ceil_base, qs_ceil_base, qerr));
+            CHECK(m5::pack_merged_q6(merged, 2, 1024, qb_ceil_zero, qs_ceil_zero, qerr));
+            CHECK(qb_ceil_base == qb_ceil_zero && qs_ceil_base == qs_ceil_zero);
+            // Verify ceil mode produces non-clipping group scales >= nearest mode on every group.
+            bool saw_ceil_up = false;
+            for (size_t blk = 0; blk < 2; ++blk) {
+                for (size_t g = 0; g < 32; ++g) {
+                    const uint8_t s_rn = qb_rn_base[blk * 800 + 768 + g];
+                    const uint8_t s_cl = qb_ceil_base[blk * 800 + 768 + g];
+                    CHECK(s_cl >= s_rn && s_cl <= 0x7Eu);
+                    if (s_cl > s_rn) saw_ceil_up = true;
+                }
+            }
+            CHECK(saw_ceil_up);
+        }
+
+        if (had_ceil) extensa::compat::set_env("EXTENSA_Q6_CEIL_SCALE", saved_ceil.c_str());
+        else extensa::compat::unset_env("EXTENSA_Q6_CEIL_SCALE");
     }
 
     // Exercise POD ops::tensor_views construction & tagging on CPU.

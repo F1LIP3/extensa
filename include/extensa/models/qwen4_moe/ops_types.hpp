@@ -1,5 +1,7 @@
 #pragma once
 
+#include "extensa/kit/spec_tree.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -109,32 +111,6 @@ struct QsaKvView {
 };
 #undef EXTENSA_QSA_HD
 
-struct alignas(16) VerifyAcceptResult {
-    uint32_t matched_drafts{0};
-    uint32_t accepted{1};
-    int32_t bonus_tok{-1};
-    uint32_t stopped_on_eos{0};
-
-    // Track C1/C2: On-GPU tree verify winning path (zero 2nd D2H / zero 2nd sync!)
-    uint32_t win_branch{0};        // 0 = primary/linear branch, 1 = non-linear tree/Branch-B path
-    uint32_t win_leaf{0};          // winning node index in [0..n_nodes-1]
-    uint64_t win_path_packed{0};   // byte k = physical row of depth k (0 if strictly linear [0..accepted-1])
-    int32_t win_tokens[8]{};       // accepted draft tokens along winning path [0..matched_drafts-1]
-
-    // Track B1: Dual-stratum 7-warp counterfactual overlap telemetry for both p=0 and p>=1
-    float pos0_entropy{0.0f};
-    float pos1_entropy{0.0f};
-    uint32_t has_ov_grid{0};
-    uint32_t has_ov_grid_p1{0};
-    float ov_grid[7]{};            // beta in {0.55, 0.65, 0.75, 0.85, 0.95, 1.05, 1.15} at p=0
-    float ov_grid_p1[7]{};         // beta in {0.55, 0.65, 0.75, 0.85, 0.95, 1.05, 1.15} at p>=1
-
-    // Track C2: Stochastic ReAnchor rejected-row top-8 target distribution p_rej
-    int32_t rej_tok{-1};
-    uint32_t rej_count{0};
-    int32_t rej_top_ids[8]{};
-    float rej_top_probs[8]{};
-};
-static_assert(sizeof(VerifyAcceptResult) <= 256u, "VerifyAcceptResult must fit in 256-byte pinned slot");
+using ::extensa::kit::VerifyAcceptResult;
 
 }  // namespace extensa::models::qwen4_moe::kernels

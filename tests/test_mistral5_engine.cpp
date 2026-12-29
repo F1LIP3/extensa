@@ -368,12 +368,16 @@ void lora_test(const fs::path& dir) {
     auto scales = static_cast<float*>(arena.alloc(8));
     std::vector<uint8_t> qb, reference(3200);
     std::vector<float> qs, reference_scales(2);
-    EXTENSA_ASSERT_MSG(pack_merged_q6(fp, 2, 2048, qb, qs, err) && cuda_copy_h2d(src, bf.data(), 8192, err) &&
-                           extensa::ops::quantize_bf16_to_q6_32(src, packed, scales, 2, 2048, err) &&
-                           cuda_copy_d2h(reference.data(), packed, 3200, err) &&
-                           cuda_copy_d2h(reference_scales.data(), scales, 8, err),
-                       err.c_str());
-    EXTENSA_ASSERT(qb == reference && qs == reference_scales);
+    Env ceil_env("EXTENSA_Q6_CEIL_SCALE");
+    for (const char* mode : {"0", "1"}) {
+        compat::set_env(ceil_env.key, mode);
+        EXTENSA_ASSERT_MSG(pack_merged_q6(fp, 2, 2048, qb, qs, err) && cuda_copy_h2d(src, bf.data(), 8192, err) &&
+                               extensa::ops::quantize_bf16_to_q6_32(src, packed, scales, 2, 2048, err) &&
+                               cuda_copy_d2h(reference.data(), packed, 3200, err) &&
+                               cuda_copy_d2h(reference_scales.data(), scales, 8, err),
+                           err.c_str());
+        EXTENSA_ASSERT(qb == reference && qs == reference_scales);
+    }
 }
 } // namespace
 

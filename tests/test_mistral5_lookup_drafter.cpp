@@ -758,8 +758,10 @@ void test_benchmark_16k() {
 
 void test_engine_adapter() {
   std::printf("test_engine_adapter\n");
+  static_assert(extensa::kit::LookupDrafterConcept<extensa::models::mistral5::LookupDrafterAdapter>);
+  static_assert(extensa::kit::LookupDrafterConcept<extensa::kit::SuffixDrafter>);
   extensa::models::mistral5::LookupDrafterAdapter adapter(4096, 16384);
-  extensa::models::mistral5::TokenLookupDrafter* iface = &adapter;
+  auto* iface = &adapter;
   std::vector<int32_t> hist = {10, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30};
   std::array<int32_t, 16> out{};
   uint32_t k = iface->draft(hist, 40, out);

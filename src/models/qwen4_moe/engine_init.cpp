@@ -1399,154 +1399,25 @@ bool Qwen4Engine::sync_commit_stream(std::string& err) {
     return true;
 }
 
-int32_t Qwen4Engine::sam_find_edge(int32_t state, int32_t tok) const {
-    const auto& st = sam_nodes_[static_cast<size_t>(state)];
-    if (st.k0 == tok) return st.v0;
-    if (st.k1 == tok) return st.v1;
-    if (st.overflow >= 0) {
-        for (const auto& kv : sam_overflow_[static_cast<size_t>(st.overflow)]) {
-            if (kv.first == tok) return kv.second;
-        }
-    }
-    return -1;
-}
-
-void Qwen4Engine::sam_set_edge(int32_t state, int32_t tok, int32_t dst) {
-    auto& st = sam_nodes_[static_cast<size_t>(state)];
-    if (st.k0 == tok || st.k0 < 0) {
-        st.k0 = tok;
-        st.v0 = dst;
-        return;
-    }
-    if (st.k1 == tok || st.k1 < 0) {
-        st.k1 = tok;
-        st.v1 = dst;
-        return;
-    }
-    if (st.overflow < 0) {
-        st.overflow = static_cast<int32_t>(sam_overflow_.size());
-        sam_overflow_.emplace_back();
-    }
-    auto& ov = sam_overflow_[static_cast<size_t>(st.overflow)];
-    for (auto& kv : ov) {
-        if (kv.first == tok) {
-            kv.second = dst;
-            return;
-        }
-    }
-    ov.emplace_back(tok, dst);
-}
-
-void Qwen4Engine::sam_extend(int32_t tok, int32_t pos) {
-    const int32_t cur = static_cast<int32_t>(sam_nodes_.size());
-    sam_nodes_.emplace_back();
-    sam_nodes_[static_cast<size_t>(cur)].len = sam_nodes_[static_cast<size_t>(sam_last_)].len + 1;
-    sam_nodes_[static_cast<size_t>(cur)].last_pos = pos;
-
-    int32_t p = sam_last_;
-    while (p >= 0 && sam_find_edge(p, tok) < 0) {
-        sam_set_edge(p, tok, cur);
-        p = sam_nodes_[static_cast<size_t>(p)].link;
-    }
-    if (p < 0) {
-        sam_nodes_[static_cast<size_t>(cur)].link = 0;
-    } else {
-        const int32_t q = sam_find_edge(p, tok);
-        if (sam_nodes_[static_cast<size_t>(p)].len + 1 == sam_nodes_[static_cast<size_t>(q)].len) {
-            sam_nodes_[static_cast<size_t>(cur)].link = q;
-        } else {
-            const int32_t clone = static_cast<int32_t>(sam_nodes_.size());
-            SamState cl = sam_nodes_[static_cast<size_t>(q)];
-            cl.len = sam_nodes_[static_cast<size_t>(p)].len + 1;
-            if (cl.overflow >= 0) {
-                const int32_t new_ov = static_cast<int32_t>(sam_overflow_.size());
-                sam_overflow_.push_back(sam_overflow_[static_cast<size_t>(cl.overflow)]);
-                cl.overflow = new_ov;
-            }
-            sam_nodes_.push_back(cl);
-            while (p >= 0 && sam_find_edge(p, tok) == q) {
-                sam_set_edge(p, tok, clone);
-                p = sam_nodes_[static_cast<size_t>(p)].link;
-            }
-            sam_nodes_[static_cast<size_t>(q)].link = clone;
-            sam_nodes_[static_cast<size_t>(cur)].link = clone;
-        }
-    }
-    // Propagate most-recent occurrence `pos` up the top 16 suffix links (O(1) bounded) so recency stays fresh!
-    int32_t up = sam_nodes_[static_cast<size_t>(cur)].link;
-    for (int hop = 0; hop < 16 && up > 0; ++hop) {
-        auto& ust = sam_nodes_[static_cast<size_t>(up)];
-        if (ust.last_pos == pos) break;
-        ust.last_pos = pos;
-        up = ust.link;
-    }
-    sam_last_ = cur;
-}
-
 bool Qwen4Engine::sam_query_longest_suffix(int32_t anchor_tok, int32_t& out_match_pos, uint32_t& out_match_len) const {
-    out_match_pos = -1;
-    out_match_len = 0u;
-    if (sam_nodes_.size() <= 1u) return false;
-    int32_t q = sam_last_;
-    while (q >= 0) {
-        const int32_t nxt = sam_find_edge(q, anchor_tok);
-        if (nxt >= 0) {
-            const auto& ns = sam_nodes_[static_cast<size_t>(nxt)];
-            out_match_pos = ns.last_pos;
-            out_match_len = static_cast<uint32_t>(sam_nodes_[static_cast<size_t>(q)].len + 1);
-            return (out_match_pos >= 0 && out_match_len > 0u);
-        }
-        q = sam_nodes_[static_cast<size_t>(q)].link;
-    }
-    return false;
+    return online_sam_.query_longest_suffix(anchor_tok, out_match_pos, out_match_len);
 }
 
 bool Qwen4Engine::sam_query_suffix_after(int32_t anchor_tok, int32_t next_tok,
                                          int32_t& out_match_pos, uint32_t& out_match_len) const {
-    out_match_pos = -1;
-    out_match_len = 0u;
-    if (sam_nodes_.size() <= 1u) return false;
-    int32_t q = sam_last_;
-    while (q >= 0) {
-        const int32_t nxt = sam_find_edge(q, anchor_tok);
-        if (nxt >= 0) {
-            int32_t u = nxt;
-            while (u >= 0) {
-                const int32_t nxt2 = sam_find_edge(u, next_tok);
-                if (nxt2 >= 0) {
-                    const auto& ns = sam_nodes_[static_cast<size_t>(nxt2)];
-                    out_match_pos = ns.last_pos;
-                    out_match_len = static_cast<uint32_t>(sam_nodes_[static_cast<size_t>(u)].len + 1);
-                    return (out_match_pos >= 0 && out_match_len >= 2u);
-                }
-                u = sam_nodes_[static_cast<size_t>(u)].link;
-            }
-            return false;
-        }
-        q = sam_nodes_[static_cast<size_t>(q)].link;
-    }
-    return false;
+    return online_sam_.query_suffix_after(anchor_tok, next_tok, out_match_pos, out_match_len);
 }
 
 void Qwen4Engine::ngram_clear() {
-    sam_nodes_.clear();
-    sam_overflow_.clear();
-    sam_nodes_.emplace_back();  // root state 0: link=-1, len=0
-    sam_last_ = 0;
+    online_sam_.clear();
 }
 
 void Qwen4Engine::ngram_index_range(size_t begin_idx, size_t end_idx) {
-    if (sam_nodes_.empty()) ngram_clear();
-    const size_t n = std::min(end_idx, history_tokens_.size());
-    for (size_t i = begin_idx; i < n; ++i) {
-        sam_extend(history_tokens_[i], static_cast<int32_t>(i));
-    }
+    online_sam_.index_range(history_tokens_, begin_idx, end_idx);
 }
 
 void Qwen4Engine::ngram_rebuild() {
-    ngram_clear();
-    sam_nodes_.reserve(history_tokens_.size() * 2u + 16u);
-    ngram_index_range(0u, history_tokens_.size());
+    online_sam_.rebuild(history_tokens_);
 }
 
 bool Qwen4Engine::salvage_decode_abort(const std::vector<int32_t>& prompt, const std::vector<int32_t>& generated,
@@ -1590,12 +1461,7 @@ bool Qwen4Engine::reset(std::string& err) {
     if (history_tokens_.capacity() > 32768u) {
         std::vector<int32_t>().swap(history_tokens_);
     }
-    if (sam_nodes_.capacity() > 65536u) {
-        sam_nodes_.shrink_to_fit();
-    }
-    if (sam_overflow_.capacity() > 16384u) {
-        std::vector<std::vector<std::pair<int32_t, int32_t>>>().swap(sam_overflow_);
-    }
+    online_sam_.shrink_if_large();
     if (!release_kv_pages(err, /*reclaim_host_pool=*/true)) return false;
     if (d_state_base_ != nullptr && state_zero_bytes_ > 0u) {
         if (!cuda_memset_zero_async(d_state_base_, state_zero_bytes_, stream_, err)) return false;

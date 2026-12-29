@@ -54,6 +54,9 @@ CORE_CXX = [
     "src/core/io_uring_store.cpp",
     *PREFIX_CACHE_CXX,
     "src/core/kit/lora_merger.cpp",
+    "src/core/kit/spec_lookup.cpp",
+    "src/core/kit/spec_cost.cpp",
+    "src/core/kit/spec_tree.cpp",
     "src/tokenizer/tiktoken_bpe.cpp",
     "src/server/json_grammar.cpp",
     *HTTP_SERVER_CXX,
@@ -66,6 +69,7 @@ CORE_CXX = [
 CORE_CU = [
     "src/core/memory.cu",
     "src/core/kit/lora_merger_ops.cu",
+    "src/core/kit/spec_verify.cu",
 ]
 
 # Modular Blackwell/CUDA kernel groups opted into per model via MODEL_SOURCES[m]["ops_groups"].
@@ -76,6 +80,10 @@ OPS_GROUPS = {
             "src/ops/cpu_nvfp4_kernels.cpp",
         ],
         "cu": [
+            "src/ops/activations.cu",
+            "src/ops/norms.cu",
+            "src/ops/sampling_ops.cu",
+            "src/ops/moe_routing.cu",
             "src/ops/fp8_pack.cu",
             "src/ops/gemv_fp8_bf16.cu",
             "src/ops/gemv_q6.cu",
@@ -165,7 +173,6 @@ MODEL_SOURCES = {
             "src/models/mistral5/weights.cpp",
             "src/models/mistral5/mtp.cpp",
             "src/models/mistral5/mtp_fast_draft.cpp",
-            "src/models/mistral5/lookup_drafter.cpp",
             "src/models/mistral5/lora.cpp",
             "src/models/mistral5/engine_init.cpp",
             "src/models/mistral5/engine_decode.cpp",
@@ -175,7 +182,6 @@ MODEL_SOURCES = {
             "src/models/mistral5/ops_gdp.cu",
             "src/models/mistral5/ops_dsa.cu",
             "src/models/mistral5/ops_wide_res.cu",
-            "src/models/mistral5/ops_moe_m5.cu",
         ],
         "define": "EXTENSA_MODEL_MISTRAL5=1",
     },
@@ -185,7 +191,6 @@ MODEL_SOURCES = {
             "src/models/qwen4_moe/config.cpp",
             "src/models/qwen4_moe/weights.cpp",
             "src/models/qwen4_moe/vision.cpp",
-            "src/models/qwen4_moe/spec_tree.cpp",
             "src/models/qwen4_moe/dflash2.cpp",
             "src/models/qwen4_moe/decode_graph.cpp",
             "src/models/qwen4_moe/engine_init.cpp",

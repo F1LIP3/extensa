@@ -370,22 +370,8 @@ private:
     bool last_req_aborted_{false};
     std::vector<int32_t> history_tokens_;
 
-    // Stage 6A: Zero-VRAM O(1) Online Suffix Automaton (SAM) over full committed history (up to 256K tokens!)
-    // Finds the EXACT longest repeated suffix of arbitrary length (not just 4/6-gram!) in O(1) amortized time!
-    struct SamState {
-        int32_t link{-1};
-        int32_t len{0};
-        int32_t last_pos{-1};
-        int32_t k0{-1}, v0{-1};
-        int32_t k1{-1}, v1{-1};
-        int32_t overflow{-1};
-    };
-    std::vector<SamState> sam_nodes_;
-    std::vector<std::vector<std::pair<int32_t, int32_t>>> sam_overflow_;
-    int32_t sam_last_{0};
-    int32_t sam_find_edge(int32_t state, int32_t tok) const;
-    void sam_set_edge(int32_t state, int32_t tok, int32_t dst);
-    void sam_extend(int32_t tok, int32_t pos);
+    // Zero-VRAM O(1) Online Suffix Automaton (SAM) over committed token history.
+    extensa::kit::OnlineSam online_sam_;
     bool sam_query_longest_suffix(int32_t anchor_tok, int32_t& out_match_pos, uint32_t& out_match_len) const;
     bool sam_query_suffix_after(int32_t anchor_tok, int32_t next_tok, int32_t& out_match_pos, uint32_t& out_match_len) const;
     void ngram_clear();

@@ -1233,12 +1233,12 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
     const uint32_t room = std::min(remaining, max_ctx() - uint32_t(history_.size())) - 1;
     const bool draft = has_drafter() && room && !history_.empty() && !grammar && !tc;
     std::array<int32_t, kMaxWindow> window{anchor};
-    if (draft && suffix_enabled_ && gpu_route_ && lookup_drafter_) {
+    if (draft && suffix_enabled_ && gpu_route_) {
         const auto slots = std::span(window).subspan(1, std::min(room, window_rows() - 1));
-        if (const uint32_t copied = lookup_drafter_->draft(history_, anchor, slots)) {
+        if (const uint32_t copied = lookup_drafter_.draft(history_, anchor, slots)) {
             if (!verify(std::span(window).first(copied + 1), p, recent, out, err))
                 return false;
-            lookup_drafter_->report(copied, out.size() - 1);
+            lookup_drafter_.report(copied, out.size() - 1);
             return true;
         }
     }

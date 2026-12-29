@@ -1,5 +1,4 @@
-#include "extensa/models/qwen4_moe/spec_tree.hpp"
-#include "extensa/models/qwen4_moe/dflash2.hpp"
+#include "extensa/kit/spec_tree.hpp"
 #include "extensa/ops/philox.hpp"
 
 #include <algorithm>
@@ -9,7 +8,7 @@
 #include <cstring>
 #include <limits>
 
-namespace extensa::models::qwen4_moe {
+namespace extensa::kit {
 
 // Live draft-shaping knobs (env-backed) and the causal-trim default tau.
 float draft_shaping_scale() {
@@ -1115,4 +1114,4 @@ ShadowViewSam::Proposal ShadowViewSam::propose_tokens(
     return prop;
 }
 
-}  // namespace extensa::models::qwen4_moe
+}  // namespace extensa::kit

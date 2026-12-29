@@ -208,8 +208,22 @@ class ArchitectureTest(unittest.TestCase):
 
     def test_ops_groups_resolution(self):
         q_cxx, q_cu, q_defs = configure.resolve_model_sources(["qwen4_moe"])
-        self.assertIn("src/core/kit/lora_merger.cpp", q_cxx)
-        self.assertIn("src/core/kit/lora_merger_ops.cu", q_cu)
+        for kit_src in (
+            "src/core/kit/lora_merger.cpp",
+            "src/core/kit/spec_lookup.cpp",
+            "src/core/kit/spec_cost.cpp",
+            "src/core/kit/spec_tree.cpp",
+        ):
+            self.assertIn(kit_src, q_cxx)
+        for core_cu in (
+            "src/core/kit/lora_merger_ops.cu",
+            "src/core/kit/spec_verify.cu",
+            "src/ops/activations.cu",
+            "src/ops/norms.cu",
+            "src/ops/sampling_ops.cu",
+            "src/ops/moe_routing.cu",
+        ):
+            self.assertIn(core_cu, q_cu)
         self.assertIn("src/ops/gemv_moe_nvfp4_decode.cu", q_cu)
         self.assertNotIn("src/ops/gemv_moe_mxfp4.cu", q_cu)
         self.assertNotIn("src/ops/gemv_q2_lmhead.cu", q_cu)
@@ -218,8 +232,22 @@ class ArchitectureTest(unittest.TestCase):
         self.assertNotIn("EXTENSA_OPS_MXFP4_MOE=1", q_defs)
 
         m_cxx, m_cu, m_defs = configure.resolve_model_sources(["mistral5"])
-        self.assertIn("src/core/kit/lora_merger.cpp", m_cxx)
-        self.assertIn("src/core/kit/lora_merger_ops.cu", m_cu)
+        for kit_src in (
+            "src/core/kit/lora_merger.cpp",
+            "src/core/kit/spec_lookup.cpp",
+            "src/core/kit/spec_cost.cpp",
+            "src/core/kit/spec_tree.cpp",
+        ):
+            self.assertIn(kit_src, m_cxx)
+        for core_cu in (
+            "src/core/kit/lora_merger_ops.cu",
+            "src/core/kit/spec_verify.cu",
+            "src/ops/activations.cu",
+            "src/ops/norms.cu",
+            "src/ops/sampling_ops.cu",
+            "src/ops/moe_routing.cu",
+        ):
+            self.assertIn(core_cu, m_cu)
         self.assertIn("src/ops/cpu_mxfp4.cpp", m_cxx)
         self.assertIn("src/ops/gemv_moe_mxfp4.cu", m_cu)
         self.assertIn("src/ops/gemv_q2_lmhead.cu", m_cu)

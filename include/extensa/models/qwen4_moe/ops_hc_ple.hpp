@@ -1,6 +1,9 @@
 #pragma once
 
 #include "extensa/models/qwen4_moe/spec_tree.hpp"
+#include "extensa/ops/activations.hpp"
+#include "extensa/ops/moe_routing.hpp"
+#include "extensa/ops/norms.hpp"
 
 #include <cstdint>
 #include <string>
@@ -24,18 +27,7 @@ bool replicate_embed_and_rmsnorm_l0(const uint16_t* emb_bf16_dev, float* R_dev, 
                                     const float* gamma_l0_dev, uint32_t hidden, uint32_t hc, float eps,
                                     void* stream, std::string& err, uint32_t batch = 1);
 
-// Per-stream RMSNorm (batched across `batch` tokens): xn[b, c, d] = RMSNorm(R[b, c], eps) * gamma[c, d].
-// If out_bf16_dev != nullptr, simultaneously emits BF16 copy in-register (eliminates separate F32->BF16 pass!).
-bool rmsnorm_per_stream(const float* in_dev,
-                        const float* gamma_dev,
-                        float* out_dev,
-                        uint32_t hidden,
-                        uint32_t hc,
-                        float eps,
-                        void* stream,
-                        std::string& err,
-                        uint32_t batch = 1,
-                        uint16_t* out_bf16_dev = nullptr);
+using ::extensa::ops::rmsnorm_per_stream;
 
 // Hyper-connection post-down SiLU: lo[i] = silu(lo[i] / hc).
 bool gr_down_silu(float* lo_dev, uint32_t hc_lr, uint32_t hc, void* stream, std::string& err);
@@ -309,45 +301,10 @@ bool gr_post_residual_rmsnorm_inject(float* R_dev,
                                      std::string& err,
                                      uint32_t batch = 1);
 
-// MoE router (batched across `batch` tokens): softmax over 256 logits, top-8, renormalized to sum to 1.
-bool moe_router_top8(const float* logits_dev,
-                     int32_t* ids_dev,
-                     float* weights_dev,
-                     void* stream,
-                     std::string& err,
-                     uint32_t batch = 1);
-
-// Stage 5B: Device-side MoE GPU-hit route planner (1 CTA x 256 threads, ~2 us, ZERO host sync!).
-// Reads router_ids[batch, 8], router_weights[batch, 8], and layer_expert_to_slot[256] directly in VRAM,
-// and populates grouped GPU hit metadata + *out_num_unique_hits_dev so nvfp4_experts_batch_grouped
-// launches immediately behind shared_expert with zero ev_router_ host round-trip!
-bool moe_plan_route_batch(const int32_t* router_ids_dev,
-                          const float* router_weights_dev,
-                          const int32_t* layer_expert_to_slot_dev,
-                          const uint8_t* cache_base_dev,
-                          uint64_t slot_bytes,
-                          uint32_t batch,
-                          const uint8_t** out_unique_slots_dev,
-                          uint32_t* out_unique_off_dev,
-                          uint32_t* out_unique_cnt_dev,
-                          uint32_t* out_pair_tok_dev,
-                          float* out_pair_w_dev,
-                          uint32_t* out_num_unique_hits_dev,
-                          void* stream,
-                          std::string& err);
-
-// Shared expert SwiGLU: inter[i] = silu(gate[i]) * up[i].
-bool swiglu(const float* gate_dev, const float* up_dev, float* out_dev, uint32_t n, void* stream, std::string& err);
-
-// Phase 14C: Fused SwiGLU + rowwise dynamic FP8-E4M3 quantization (eliminates intermediate F32 write+read!).
-bool swiglu_quantize_f32_to_fp8_rowwise(const float* gate_dev,
-                                        const float* up_dev,
-                                        uint8_t* dst_fp8_dev,
-                                        float* dst_row_scales_dev,
-                                        uint32_t rows,
-                                        uint32_t cols,
-                                        void* stream,
-                                        std::string& err);
+using ::extensa::ops::moe_plan_route_batch;
+using ::extensa::ops::moe_router_top8;
+using ::extensa::ops::swiglu;
+using ::extensa::ops::swiglu_quantize_f32_to_fp8_rowwise;
 
 // Combine GPU routed output (optional if has_gpu_hits=false), CPU routed output (optional if cpu_out_dev=nullptr),
 // and sigmoid(shared_gate[0]) * shared_out[d] into routed_out_dev[d].
@@ -396,23 +353,7 @@ bool quantize_f32_to_q8_16_interleaved(const float* x_dev,
                                        void* stream,
                                        std::string& err);
 
-// Fused MoE Router Top-8 + Device Route Plan in one 1-CTA x 256-thread PDL launch (1 <= batch <= 16).
-bool moe_router_top8_and_plan_batch(const float* logits_dev,
-                                    int32_t* ids_dev,
-                                    float* weights_dev,
-                                    const int32_t* layer_expert_to_slot_dev,
-                                    const uint8_t* cache_base,
-                                    uint64_t slot_bytes,
-                                    uint32_t batch,
-                                    const uint8_t** out_unique_slots_dev,
-                                    uint32_t* out_unique_off_dev,
-                                    uint32_t* out_unique_cnt_dev,
-                                    uint32_t* out_pair_tok_dev,
-                                    float* out_pair_w_dev,
-                                    uint32_t* out_num_unique_hits_dev,
-                                    void* stream,
-                                    std::string& err,
-                                    bool pack_weights_after_ids = false);
+using ::extensa::ops::moe_router_top8_and_plan_batch;
 
 // Fused MoE Combine (GPU hits + optional CPU misses + gated shared expert) + HC Post-Residual + Optional Next RMSNorm.
 bool moe_combine_post_residual_rmsnorm(float* R_dev,
