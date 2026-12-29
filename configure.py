@@ -530,8 +530,18 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
     gencode = f"arch=compute_{args.cuda_arch},code=sm_{args.cuda_arch}"
 
     werror = getattr(args, "werror", False)
+    gcc_major = None
+    if werror:
+        try:
+            ver_out = subprocess.check_output([args.cxx, "-dumpversion"], stderr=subprocess.DEVNULL, text=True).strip()
+            if ver_out and "clang" not in os.path.basename(args.cxx).lower():
+                gcc_major = int(ver_out.split(".")[0])
+        except (OSError, subprocess.SubprocessError, ValueError):
+            gcc_major = None
+    # GCC 13 has known -Wnull-dereference false positives inside libstdc++ std::vector at -O3 (PR108860).
+    gcc13_null_deref = " -Wno-error=null-dereference" if (werror and gcc_major == 13) else ""
     cxx_warn = "-Wall -Wextra -Wno-unused-parameter -Wshadow -Wformat=2 -Wundef -Wnull-dereference" + (
-        " -Werror" if werror else ""
+        f" -Werror{gcc13_null_deref}" if werror else ""
     )
     nvcc_warn = "-Xcompiler -Wall,-Wextra,-Wno-unused-parameter --Werror cross-execution-space-call"
 

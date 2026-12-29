@@ -1054,7 +1054,8 @@ void test_mistral_http_server() {
         const std::string n = std::to_string(tok.encode("plan é汉").size());
         EXTENSA_ASSERT_MSG(raw.find("\"reasoning_tokens\":" + n + "}") != std::string::npos, raw.c_str());
         const std::string resp = post("/v1/responses", "{\"input\":\"hi\"," + tools + "}", full);
-        EXTENSA_ASSERT_MSG(resp.find(R"("arguments":"{\"b\":1,\"a\":2}")") != std::string::npos, resp.c_str());
+        const std::string want_args = R"("arguments":"{\"b\":1,\"a\":2}")";
+        EXTENSA_ASSERT_MSG(resp.find(want_args) != std::string::npos, resp.c_str());
     }
 
     // Stop sequences see visible text only, even when split across tokens.
