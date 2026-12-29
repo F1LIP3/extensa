@@ -505,12 +505,13 @@ bool SseKeepalive::finish() {
     }
     cv_.notify_all();
     if (worker_.joinable()) worker_.join();
-    return !send_failed_;
+    return !send_failed_.load(std::memory_order_acquire);
 }
 
 bool SseKeepalive::client_gone() {
+    if (send_failed_.load(std::memory_order_acquire)) return true;
     std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
-    return lk.owns_lock() && (send_failed_ || is_client_disconnected(fd_));
+    return lk.owns_lock() && (send_failed_.load(std::memory_order_acquire) || is_client_disconnected(fd_));
 }
 
 void SseKeepalive::run() {
@@ -518,7 +519,7 @@ void SseKeepalive::run() {
     while (!cv_.wait_for(lk, interval_, [this] { return stop_; })) {
         if (server_stop_requested()) return;
         if (!send_chunked_frame(fd_, ": keepalive\n\n")) {
-            send_failed_ = true;
+            send_failed_.store(true, std::memory_order_release);
             return;
         }
     }

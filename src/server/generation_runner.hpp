@@ -223,8 +223,7 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                          const ServerConfig& cfg,
                          BoundedQueue<ParsedWorkItem>& gpu_queue,
                          Metrics& metrics,
-                         std::atomic<bool>& sleeping_flag,
-                         std::atomic<bool>& sleep_failed_flag,
+                         ServerPowerStateMachine& power_state,
                          void (*on_stopping)());
 
 }  // namespace extensa::server

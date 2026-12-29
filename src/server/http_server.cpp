@@ -349,8 +349,8 @@ int run_openai_server(const ServerHooks& hooks,
     StopWakeGuard stop_wake_guard(io_queue, gpu_queue, sfd);
     Metrics metrics{hooks, cfg};
     metrics.publish();
-    std::atomic<bool> sleeping_flag{hooks.is_awake ? !hooks.is_awake() : false};
-    std::atomic<bool> sleep_failed_flag{false};
+    ServerPowerStateMachine power_state{
+        (hooks.is_awake && !hooks.is_awake()) ? ServerPowerState::Sleeping : ServerPowerState::Active};
 
     // Dedicated non-blocking accept thread: NEVER calls recv/MSG_PEEK or reads HTTP headers/bodies.
     // Handles EMFILE/ENFILE with backoff and rejects overload (>64 queued) immediately with 503.
@@ -470,9 +470,8 @@ int run_openai_server(const ServerHooks& hooks,
                     continue;
                 }
                 if (req.method == "GET" && (req.path == "/health" || req.path == "/")) {
-                    const bool sleeping = sleeping_flag.load(std::memory_order_acquire);
-                    const bool sleep_failed = sleep_failed_flag.load(std::memory_order_acquire);
-                    if (sleep_failed) {
+                    const ServerPowerState pstate = power_state.state();
+                    if (pstate == ServerPowerState::SleepFailed) {
                         send_json_response(
                             cfd, 503, "Service Unavailable",
                             std::string("{\"status\":\"error\",\"error\":\"cuda teardown failed\",\"sleeping\":false,\"model\":\"") +
@@ -482,7 +481,7 @@ int run_openai_server(const ServerHooks& hooks,
                     } else {
                         send_json_response(cfd, 200, "OK",
                                            std::string("{\"status\":\"ok\",\"sleeping\":") +
-                                               (sleeping ? "true" : "false") +
+                                               (pstate == ServerPowerState::Sleeping ? "true" : "false") +
                                                ",\"model\":\"" + json_escape(cfg.model_id) +
                                                "\",\"max_ctx\":" + std::to_string(cfg.max_ctx) + "}",
                                            cfg.cors_origin);
@@ -552,7 +551,7 @@ int run_openai_server(const ServerHooks& hooks,
     sd_notify_state("READY=1");
 
     const bool teardown_ready =
-        run_gpu_worker_loop(hooks, tokenizer, cfg, gpu_queue, metrics, sleeping_flag, sleep_failed_flag, notify_stopping);
+        run_gpu_worker_loop(hooks, tokenizer, cfg, gpu_queue, metrics, power_state, notify_stopping);
 
     g_stop.store(true, std::memory_order_release);
     stop_wake_guard.reset();

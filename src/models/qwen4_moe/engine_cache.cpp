@@ -530,7 +530,9 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     for (uint32_t p = 0; p < shared_full_pages; ++p) {
         cp->kv_page_data[p] = parent_cp->kv_page_data[p];  // ZERO copy, ZERO extra RAM!
     }
-    if (!radix_cache_.reserve(*cp, new_bytes, role, kMaxCheckpoints, reserve_cap, make_ram_evict_cb(&history_tokens_))) {
+    auto reserve_guard = radix_cache_.reserve_transaction(
+        *cp, new_bytes, role, kMaxCheckpoints, reserve_cap, make_ram_evict_cb(&history_tokens_));
+    if (!reserve_guard) {
         if (prompt) return stream_live();
         if (role != RadixPrefixCache::Role::Optional)
             std::fprintf(stderr, "[extensa] prefix-cache: insufficient RAM for protected checkpoint at %d\n", pos_);
@@ -585,6 +587,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     PrefixCheckpoint* stored = radix_cache_.insert(std::move(cp));
     if (prompt && stored) disk_cache_.commit_prompt(stored->tokens);
     radix_cache_.protect(role, stored, eff_protect_cap);
+    reserve_guard.commit();
     // Lazy write-back (default): keep in RAM only during active turns (0 SSD writes!).
     // Eager mode (EXTENSA_PREFIX_CACHE_WRITE_MODE=eager): persist immediately per turn for testing/rollback.
     if (!skip_disk_save && stored && disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
@@ -634,7 +637,7 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err, bool prompt
             existing->image_spans == history_image_spans_ &&
             std::equal(existing->tokens.begin(), existing->tokens.end(), history_tokens_.begin())) {
             existing->last_used_seq = radix_cache_.next_lru();
-            if (prompt_end) multimodal_prompt_ = existing.get();
+            if (prompt_end) multimodal_prompt_ = existing;
             return true;
         }
     }
@@ -675,12 +678,13 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err, bool prompt
     if (!fits_ram) return true;
 
     // Enforce small multimodal RAM cap (evict oldest multimodal entry when full, never touching parent_cp).
+    const auto mm_prompt = multimodal_prompt_.lock();
     while (multimodal_checkpoints_.size() >= kMaxMultimodalCheckpoints) {
         size_t victim = multimodal_checkpoints_.size();
         uint64_t oldest_seq = UINT64_MAX;
         for (size_t i = 0; i < multimodal_checkpoints_.size(); ++i) {
             auto& c = multimodal_checkpoints_[i];
-            if (!c || c.get() == parent_cp || c.get() == multimodal_prompt_) continue;
+            if (!c || c.get() == parent_cp || c == mm_prompt) continue;
             if (c->last_used_seq < oldest_seq) {
                 oldest_seq = c->last_used_seq;
                 victim = i;
@@ -690,7 +694,7 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err, bool prompt
         multimodal_checkpoints_.erase(multimodal_checkpoints_.begin() + static_cast<ptrdiff_t>(victim));
     }
 
-    auto cp = std::make_unique<PrefixCheckpoint>();
+    auto cp = std::make_shared<PrefixCheckpoint>();
     cp->tokens = history_tokens_;
     cp->pos = pos_;
     cp->rope_delta = rope_delta_;
@@ -739,7 +743,7 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err, bool prompt
     }
     if (!cuda_stream_sync(stream_, err)) return false;
 
-    if (prompt_end) multimodal_prompt_ = cp.get();
+    if (prompt_end) multimodal_prompt_ = cp;
     multimodal_checkpoints_.push_back(std::move(cp));
     return true;
 }
@@ -778,6 +782,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         std::string derr;
         uint64_t file_bytes = 0;
         bool touched_live = false;
+        bool hard_engine_err = false;
         double prep_ms = 0.0, cons_total_ms = 0.0, cons_vram_ms = 0.0, cons_host_ms = 0.0, cons_nvme_ms = 0.0;
         uint32_t n_vram = 0u, n_host = 0u, n_nvme = 0u;
         uint32_t expected_stream_pages = 0u;
@@ -812,27 +817,32 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                 written_stream_pages = 0u;
                 stream_page_seen.assign(need_pages, 0u);
                 touched_live = true;
-                if (!sync_commit_stream(perr)) return false;
-                if (!flush_deferred_borrowed_slots(perr)) return false;
+                auto fail_hard = [&]() -> bool {
+                    hard_engine_err = true;
+                    return false;
+                };
+                if (!sync_commit_stream(perr)) return fail_hard();
+                if (!flush_deferred_borrowed_slots(perr)) return fail_hard();
+                EXTENSA_ASSERT(deferred_active_slots_ == 0xFFFFFFFFu);
                 const auto t1 = now_tp();
-                if (!release_kv_pages(perr, /*reclaim_host_pool=*/false)) return false;
+                if (!release_kv_pages(perr, /*reclaim_host_pool=*/false)) return fail_hard();
                 const auto t2 = now_tp();
                 if (hdr_info.pos > 0) {
                     if (!ensure_kv_pages(static_cast<uint32_t>(hdr_info.pos), perr,
                                          /*allow_spill_unwritten=*/true, /*for_full_restore=*/true)) {
-                        return false;
+                        return fail_hard();
                     }
                 }
                 const auto t3 = now_tp();
                 trim_host_kv_pool(0u);
                 const auto t4 = now_tp();
                 if (!cuda_copy_h2d_async(d_state_base_, hdr_info.state_bytes.data(), state_zero_bytes_, stream_, perr)) {
-                    return false;
+                    return fail_hard();
                 }
                 if (drafter_) {
-                    if (!drafter_->restore_ring_checkpoint(hdr_info.dflash_ring_bytes, stream_, perr)) return false;
+                    if (!drafter_->restore_ring_checkpoint(hdr_info.dflash_ring_bytes, stream_, perr)) return fail_hard();
                 }
-                if (!cuda_stream_sync(stream_, perr)) return false;
+                if (!cuda_stream_sync(stream_, perr)) return fail_hard();
                 if (profile_) {
                     const auto t5 = now_tp();
                     std::fprintf(stderr,
@@ -849,7 +859,10 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                     return false;
                 }
                 if (!profile_) {
-                    if (!write_live_kv_page(p, src, cerr)) return false;
+                    if (!write_live_kv_page(p, src, cerr)) {
+                        hard_engine_err = true;
+                        return false;
+                    }
                     stream_page_seen[p] = 1u;
                     ++written_stream_pages;
                     return true;
@@ -869,6 +882,8 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                 if (wok) {
                     stream_page_seen[p] = 1u;
                     ++written_stream_pages;
+                } else {
+                    hard_engine_err = true;
                 }
                 return wok;
             },
@@ -884,6 +899,10 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                 std::fprintf(stderr, "[extensa] disk restore streaming failed: %s\n", derr.c_str());
             } else if (!err.empty()) {
                 std::fprintf(stderr, "[extensa] disk restore consumer failed: %s\n", err.c_str());
+            }
+            // Propagate CUDA / OOM / live-page write errors so callers do not silently treat them as cache misses.
+            if ((hard_engine_err || !cuda_is_healthy()) && err.empty()) {
+                err = !derr.empty() ? derr : "CUDA/OOM error during streaming disk prefix restore";
             }
             if (touched_live) {
                 std::string reset_err;
@@ -953,6 +972,9 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
 
     // Restore GPU/KV state first; keep in RAM Radix Tree when it fits within the RAM cap.
     if (!restore_checkpoint_entry(*disk_cp, err)) {
+        if (!cuda_is_healthy() && err.empty()) {
+            err = "CUDA device entered fatal error state during disk prefix restore";
+        }
         return false;
     }
 
@@ -975,9 +997,11 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         const auto role = full_prompt && disk_cp->tokens.size() == prompt.size() ? Role::Prompt
                         : disk_cp->tokens.size() == sys_hint ? Role::System : Role::Optional;
         radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, nullptr, on_ram_evict);
-        if (radix_cache_.reserve(*disk_cp, 0, role, kMaxCheckpoints, ram_cap, on_ram_evict)) {
+        auto guard = radix_cache_.reserve_transaction(*disk_cp, 0, role, kMaxCheckpoints, ram_cap, on_ram_evict);
+        if (guard) {
             disk_cp->last_used_seq = radix_cache_.next_lru();
             radix_cache_.protect(role, radix_cache_.insert(std::move(disk_cp)), protect_cap);
+            guard.commit();
         }
     }
     return true;
@@ -1001,6 +1025,7 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     }
     if (!sync_commit_stream(err)) return false;
     if (!flush_deferred_borrowed_slots(err)) return false;
+    EXTENSA_ASSERT(deferred_active_slots_ == 0xFFFFFFFFu);
 
     auto fail_and_reset = [&]() -> bool {
         std::string reset_err;

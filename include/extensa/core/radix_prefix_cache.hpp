@@ -101,8 +101,49 @@ class RadixPrefixCache {
 public:
     struct Node {
         std::vector<int32_t> edge;
-        std::unique_ptr<PrefixCheckpoint> ckpt;
+        std::shared_ptr<PrefixCheckpoint> ckpt;
         std::vector<std::unique_ptr<Node>> children;
+    };
+
+    // RAII rollback guard for transactional reserve(): restores still-resident prior pins_
+    // automatically if D2H/NVMe checkpoint capture fails before commit().
+    class ReserveGuard {
+    public:
+        ReserveGuard() = default;
+        ReserveGuard(RadixPrefixCache* cache, std::array<std::weak_ptr<const PrefixCheckpoint>, 2> saved_pins) noexcept
+            : cache_(cache), saved_pins_(std::move(saved_pins)), active_(cache != nullptr) {}
+        ReserveGuard(const ReserveGuard&) = delete;
+        ReserveGuard& operator=(const ReserveGuard&) = delete;
+        ReserveGuard(ReserveGuard&& other) noexcept
+            : cache_(other.cache_), saved_pins_(std::move(other.saved_pins_)), active_(other.active_) {
+            other.cache_ = nullptr;
+            other.active_ = false;
+        }
+        ReserveGuard& operator=(ReserveGuard&& other) noexcept {
+            if (this != &other) {
+                rollback();
+                cache_ = other.cache_;
+                saved_pins_ = std::move(other.saved_pins_);
+                active_ = other.active_;
+                other.cache_ = nullptr;
+                other.active_ = false;
+            }
+            return *this;
+        }
+        ~ReserveGuard() { rollback(); }
+
+        explicit operator bool() const noexcept { return active_; }
+        bool ok() const noexcept { return active_; }
+        void commit() noexcept {
+            active_ = false;
+            cache_ = nullptr;
+        }
+        void rollback() noexcept;
+
+    private:
+        RadixPrefixCache* cache_{nullptr};
+        std::array<std::weak_ptr<const PrefixCheckpoint>, 2> saved_pins_{};
+        bool active_{false};
     };
 
     RadixPrefixCache() : root_(std::make_unique<Node>()) {}
@@ -128,6 +169,7 @@ public:
     }
     using Protected = std::array<const PrefixCheckpoint*, 4>;
     void protect(Role role, const PrefixCheckpoint* cp, uint64_t protect_cap = kLowMemoryCap);
+    const PrefixCheckpoint* pinned(Role role) const;
     // Find the deepest checkpoint whose token sequence is a strict prefix of `prompt` (or exact match if allow_exact).
     PrefixCheckpoint* find_longest_prefix(const std::vector<int32_t>& prompt, bool allow_exact = false);
 
@@ -145,8 +187,15 @@ public:
 
     // Pending already owns its shared pages. Charge their union with resident
     // pages plus all bytes yet to be allocated, even if the parent is evicted.
+    // Leaves pins_ unchanged when budget trimming fails.
     bool reserve(const PrefixCheckpoint& pending, uint64_t unallocated, Role role,
                  uint32_t max_ckpts, uint64_t cap, const EvictCallback& on_evict = {});
+
+    // Transactional reserve(): returns an active ReserveGuard on success. If the caller exits before
+    // calling guard.commit() (e.g. D2H/NVMe copy failure), any still-resident prior pins_ are restored.
+    [[nodiscard]] ReserveGuard reserve_transaction(const PrefixCheckpoint& pending, uint64_t unallocated, Role role,
+                                                   uint32_t max_ckpts, uint64_t cap,
+                                                   const EvictCallback& on_evict = {});
 
     bool evict_to_budget(uint32_t max_ckpts, uint64_t max_ram_bytes,
                          const PrefixCheckpoint* transient = nullptr,
@@ -154,7 +203,11 @@ public:
                          const PrefixCheckpoint* second = nullptr);
 
 private:
-    std::array<const PrefixCheckpoint*, 2> pins_{};
+    std::array<std::weak_ptr<const PrefixCheckpoint>, 2> pins_{};
+    std::shared_ptr<PrefixCheckpoint> find_exact_shared(const std::vector<int32_t>& tokens) const;
+    bool reserve_impl(const PrefixCheckpoint& pending, uint64_t unallocated, Role role,
+                      uint32_t max_ckpts, uint64_t cap, const EvictCallback& on_evict,
+                      std::array<std::weak_ptr<const PrefixCheckpoint>, 2>* out_prev_pins);
     bool trim(uint32_t max_ckpts, uint64_t max_ram_bytes, const Protected& protect,
               const EvictCallback& on_evict, const PrefixCheckpoint* pending = nullptr);
 

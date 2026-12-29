@@ -90,7 +90,7 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     bool stop_{false};
-    bool send_failed_{false};
+    std::atomic<bool> send_failed_{false};
     std::thread worker_;
 };
 

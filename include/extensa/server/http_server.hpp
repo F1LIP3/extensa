@@ -1,10 +1,12 @@
 #pragma once
 
+#include "extensa/core/assert.hpp"
 #include "extensa/core/image_codec.hpp"
 #include "extensa/core/json.hpp"
 #include "extensa/server/engine_iface.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -55,6 +57,57 @@ inline bool is_result_dirty(const GenerationStatus& res) {
     if (res.stop_reason == StopReasonKind::Cancelled) return !res.decode_salvaged;
     return !res.client_alive;
 }
+
+// Explicit server power lifecycle replacing split sleeping/sleep_failed booleans.
+enum class ServerPowerState : uint8_t {
+    Active = 0,     // Engine awake and serving
+    Sleeping,       // GPU teardown confirmed; weights released until next inference request
+    Waking,         // Cold load (ensure_awake) in progress
+    SleepFailed,    // GPU teardown failed / unconfirmed; /health and /metrics return 503
+    Stopping,       // Server shutting down (terminal)
+};
+
+constexpr bool is_valid_power_transition(ServerPowerState from, ServerPowerState to) {
+    if (to == ServerPowerState::Stopping) return true;
+    switch (from) {
+        case ServerPowerState::Active:
+            return to == ServerPowerState::Active || to == ServerPowerState::Sleeping ||
+                   to == ServerPowerState::Waking || to == ServerPowerState::SleepFailed;
+        case ServerPowerState::Sleeping:
+            return to == ServerPowerState::Sleeping || to == ServerPowerState::Waking;
+        case ServerPowerState::Waking:
+            return to == ServerPowerState::Active || to == ServerPowerState::Sleeping ||
+                   to == ServerPowerState::SleepFailed;
+        case ServerPowerState::SleepFailed:
+            return to == ServerPowerState::Sleeping || to == ServerPowerState::Waking ||
+                   to == ServerPowerState::SleepFailed;
+        case ServerPowerState::Stopping:
+            return false;
+    }
+    return false;
+}
+
+class ServerPowerStateMachine {
+public:
+    explicit ServerPowerStateMachine(ServerPowerState initial = ServerPowerState::Active) noexcept
+        : state_(initial) {}
+
+    ServerPowerState state() const noexcept { return state_.load(std::memory_order_acquire); }
+    bool is_active() const noexcept { return state() == ServerPowerState::Active; }
+    bool is_sleeping() const noexcept { return state() == ServerPowerState::Sleeping; }
+    bool is_waking() const noexcept { return state() == ServerPowerState::Waking; }
+    bool is_sleep_failed() const noexcept { return state() == ServerPowerState::SleepFailed; }
+    bool is_stopping() const noexcept { return state() == ServerPowerState::Stopping; }
+
+    void transition(ServerPowerState next) noexcept {
+        const ServerPowerState cur = state_.load(std::memory_order_acquire);
+        EXTENSA_ASSERT_MSG(is_valid_power_transition(cur, next), "invalid ServerPowerState transition");
+        state_.store(next, std::memory_order_release);
+    }
+
+private:
+    std::atomic<ServerPowerState> state_{ServerPowerState::Active};
+};
 
 struct ServerConfig {
     std::string host{"127.0.0.1"};

@@ -1,4 +1,7 @@
 #include "test_common.hpp"
+#ifdef EXTENSA_MODEL_MISTRAL5
+#include "extensa/models/mistral5/engine.hpp"
+#endif
 #include <atomic>
 #include <condition_variable>
 #include <memory>
@@ -898,15 +901,106 @@ void test_idle_think_compaction(const extensa::tokenizer::TiktokenTokenizer& syn
         }
     }
 
-    // 2. Compile-time binding check: Qwen4Engine supports idle compact.
+    // 2. Compile-time binding check: Qwen4Engine & Mistral5Engine bind forward_token_and_sample_fn,
+    //    and ServeEngine::forward_token_and_sample dispatches fused vs fallback cleanly (zero global mutex).
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     {
         extensa::models::qwen4_moe::Qwen4Engine q4;
         const ServeEngine se = bind_serve_engine(&q4);
-        EXTENSA_ASSERT(se.decode_step_fn != nullptr);
+        EXTENSA_ASSERT(se.forward_token_and_sample_fn != nullptr);
+        EXTENSA_ASSERT(se.supports_fused_decode_step());
         EXTENSA_ASSERT(se.supports_idle_compact());
     }
 #endif
+#ifdef EXTENSA_MODEL_MISTRAL5
+    {
+        extensa::models::mistral5::Mistral5Engine m5;
+        const ServeEngine se = bind_serve_engine(&m5);
+        EXTENSA_ASSERT(se.forward_token_and_sample_fn != nullptr);
+        EXTENSA_ASSERT(se.supports_fused_decode_step());
+    }
+#endif
+    {
+        struct DispatchProbe {
+            int fused_calls{0};
+            int fwd_calls{0};
+            int sample_calls{0};
+        } probe;
+        ServeEngine fused_eng;
+        fused_eng.ctx = &probe;
+        fused_eng.forward_token_and_sample_fn = [](void* p, int32_t tok, const extensa::SamplingParams&,
+                                                   const std::vector<int32_t>&, int32_t& out, std::string&,
+                                                   const JsonGrammarRunner*, ToolChoiceRunner*) {
+            static_cast<DispatchProbe*>(p)->fused_calls++;
+            out = tok + 1;
+            return true;
+        };
+        fused_eng.forward_token_fn = [](void* p, int32_t, bool, std::string&) {
+            static_cast<DispatchProbe*>(p)->fwd_calls++;
+            return true;
+        };
+        fused_eng.sample_next_fn = [](void* p, const extensa::SamplingParams&, const std::vector<int32_t>&, int32_t& out,
+                                      std::string&, const JsonGrammarRunner*, ToolChoiceRunner*) {
+            static_cast<DispatchProbe*>(p)->sample_calls++;
+            out = 99;
+            return true;
+        };
+        int32_t next_tok = -1;
+        std::string derr;
+        EXTENSA_ASSERT(fused_eng.supports_fused_decode_step());
+        EXTENSA_ASSERT(fused_eng.forward_token_and_sample(41, extensa::SamplingParams{}, {}, next_tok, derr));
+        EXTENSA_ASSERT(next_tok == 42 && probe.fused_calls == 1 && probe.fwd_calls == 0 && probe.sample_calls == 0);
+
+        // Fallback path (e.g. standalone Vulkan backend with forward_token_and_sample_fn == nullptr).
+        fused_eng.forward_token_and_sample_fn = nullptr;
+        EXTENSA_ASSERT(!fused_eng.supports_fused_decode_step());
+        EXTENSA_ASSERT(fused_eng.forward_token_and_sample(41, extensa::SamplingParams{}, {}, next_tok, derr));
+        EXTENSA_ASSERT(next_tok == 99 && probe.fused_calls == 1 && probe.fwd_calls == 1 && probe.sample_calls == 1);
+    }
+
+    // 2b. Explicit ServerPowerState transition table & ServerPowerStateMachine invariants.
+    {
+        using S = ServerPowerState;
+        // Legal transitions
+        EXTENSA_ASSERT(is_valid_power_transition(S::Active, S::Active));
+        EXTENSA_ASSERT(is_valid_power_transition(S::Active, S::Sleeping));
+        EXTENSA_ASSERT(is_valid_power_transition(S::Active, S::Waking));
+        EXTENSA_ASSERT(is_valid_power_transition(S::Active, S::SleepFailed));
+        EXTENSA_ASSERT(is_valid_power_transition(S::Sleeping, S::Waking));
+        EXTENSA_ASSERT(is_valid_power_transition(S::Waking, S::Active));
+        EXTENSA_ASSERT(is_valid_power_transition(S::Waking, S::Sleeping));
+        EXTENSA_ASSERT(is_valid_power_transition(S::Waking, S::SleepFailed));
+        EXTENSA_ASSERT(is_valid_power_transition(S::SleepFailed, S::Sleeping));
+        EXTENSA_ASSERT(is_valid_power_transition(S::SleepFailed, S::Waking));
+        EXTENSA_ASSERT(is_valid_power_transition(S::Active, S::Stopping));
+        EXTENSA_ASSERT(is_valid_power_transition(S::Sleeping, S::Stopping));
+        EXTENSA_ASSERT(is_valid_power_transition(S::Waking, S::Stopping));
+        EXTENSA_ASSERT(is_valid_power_transition(S::SleepFailed, S::Stopping));
+        EXTENSA_ASSERT(is_valid_power_transition(S::Stopping, S::Stopping));
+
+        // Illegal transitions (skipping Waking, nested Waking, leaving terminal Stopping)
+        EXTENSA_ASSERT(!is_valid_power_transition(S::Sleeping, S::Active));
+        EXTENSA_ASSERT(!is_valid_power_transition(S::Sleeping, S::SleepFailed));
+        EXTENSA_ASSERT(!is_valid_power_transition(S::SleepFailed, S::Active));
+        EXTENSA_ASSERT(!is_valid_power_transition(S::Waking, S::Waking));
+        EXTENSA_ASSERT(!is_valid_power_transition(S::Stopping, S::Active));
+        EXTENSA_ASSERT(!is_valid_power_transition(S::Stopping, S::Sleeping));
+        EXTENSA_ASSERT(!is_valid_power_transition(S::Stopping, S::Waking));
+        EXTENSA_ASSERT(!is_valid_power_transition(S::Stopping, S::SleepFailed));
+
+        ServerPowerStateMachine pm(S::Sleeping);
+        EXTENSA_ASSERT(pm.is_sleeping() && !pm.is_active() && !pm.is_sleep_failed());
+        pm.transition(S::Waking);
+        EXTENSA_ASSERT(pm.is_waking() && !pm.is_sleeping());
+        pm.transition(S::Active);
+        EXTENSA_ASSERT(pm.is_active());
+        pm.transition(S::SleepFailed);
+        EXTENSA_ASSERT(pm.is_sleep_failed() && !pm.is_sleeping());
+        pm.transition(S::Sleeping);
+        EXTENSA_ASSERT(pm.is_sleeping());
+        pm.transition(S::Stopping);
+        EXTENSA_ASSERT(pm.is_stopping());
+    }
 
     // 3. End-to-end HTTP server loop tests: Turn-1 -> idle compact -> Turn-2 full cached_tokens,
     //    tool calls, skip cases, EXTENSA_IDLE_THINK_COMPACT=0, and mid-compaction preemption!

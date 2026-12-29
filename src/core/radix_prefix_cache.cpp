@@ -36,11 +36,53 @@ static uint64_t retained_bytes(const PrefixCheckpoint& pending, const PrefixChec
     return bytes;
 }
 
+void RadixPrefixCache::ReserveGuard::rollback() noexcept {
+    if (!active_ || !cache_) return;
+    for (size_t i = 0; i < saved_pins_.size(); ++i) {
+        if (!saved_pins_[i].expired()) {
+            cache_->pins_[i] = saved_pins_[i];
+        }
+    }
+    active_ = false;
+    cache_ = nullptr;
+}
+
+const PrefixCheckpoint* RadixPrefixCache::pinned(Role role) const {
+    if (role == Role::Optional) return nullptr;
+    const auto sp = pins_[static_cast<size_t>(role)].lock();
+    return sp.get();
+}
+
+std::shared_ptr<PrefixCheckpoint> RadixPrefixCache::find_exact_shared(const std::vector<int32_t>& tokens) const {
+    if (!root_ || tokens.empty()) return nullptr;
+    const Node* cur = root_.get();
+    size_t pos = 0;
+    while (pos < tokens.size()) {
+        const Node* next = nullptr;
+        for (const auto& ch : cur->children) {
+            if (!ch->edge.empty() && ch->edge[0] == tokens[pos]) {
+                next = ch.get();
+                break;
+            }
+        }
+        if (!next || pos + next->edge.size() > tokens.size()) return nullptr;
+        if (!std::equal(next->edge.begin(), next->edge.end(), tokens.begin() + static_cast<ptrdiff_t>(pos))) {
+            return nullptr;
+        }
+        pos += next->edge.size();
+        cur = next;
+    }
+    return cur->ckpt;
+}
+
 void RadixPrefixCache::protect(Role role, const PrefixCheckpoint* cp, uint64_t protect_cap) {
     if (role == Role::Optional || !cp) return;
+    const auto sp = find_exact_shared(cp->tokens);
+    if (!sp || sp.get() != cp) return;
     const size_t slot = static_cast<size_t>(role);
-    if (retained_bytes(*cp, pins_[1 - slot]) <= protect_cap) {
-        pins_[slot] = cp;
+    const auto other = pins_[1 - slot].lock();
+    if (retained_bytes(*cp, other.get()) <= protect_cap) {
+        pins_[slot] = sp;
     } else {
         std::fprintf(stderr, "[extensa] prefix-cache: cannot protect %s at %zu tokens within %.0f MiB\n",
                      role == Role::System ? "system" : "prompt", cp->tokens.size(),
@@ -48,23 +90,51 @@ void RadixPrefixCache::protect(Role role, const PrefixCheckpoint* cp, uint64_t p
     }
 }
 
-bool RadixPrefixCache::reserve(const PrefixCheckpoint& pending, uint64_t unallocated, Role role,
-                               uint32_t max_ckpts, uint64_t cap, const EvictCallback& on_evict) {
+bool RadixPrefixCache::reserve_impl(const PrefixCheckpoint& pending, uint64_t unallocated, Role role,
+                                    uint32_t max_ckpts, uint64_t cap, const EvictCallback& on_evict,
+                                    std::array<std::weak_ptr<const PrefixCheckpoint>, 2>* out_prev_pins) {
     if (!max_ckpts || unallocated > cap) return false;
-    auto keep = pins_;
+    const auto prev_pins = pins_;
+    auto keep = prev_pins;
+    if (keep[0].expired()) keep[0].reset();
+    if (keep[1].expired()) keep[1].reset();
+
     const uint64_t protect_cap = protect_cap_for(cap);
     if (role != Role::Optional) {
         const size_t slot = static_cast<size_t>(role);
+        const auto other = keep[1 - slot].lock();
         if (unallocated <= protect_cap &&
-            retained_bytes(pending, keep[1 - slot]) <= protect_cap - unallocated)
-            keep[slot] = nullptr;  // supersede only when the replacement fits the floor
+            retained_bytes(pending, other.get()) <= protect_cap - unallocated)
+            keep[slot].reset();  // supersede only when the replacement fits the floor
     }
-    const uint32_t retained = (keep[0] != nullptr) + (keep[1] && keep[1] != keep[0]);
-    if (retained >= max_ckpts || retained_bytes(pending, keep[0], keep[1]) > cap - unallocated)
+    const auto k0 = keep[0].lock();
+    const auto k1 = keep[1].lock();
+    const uint32_t retained = (k0 != nullptr) + (k1 != nullptr && k1 != k0);
+    if (retained >= max_ckpts || retained_bytes(pending, k0.get(), k1.get()) > cap - unallocated)
         return false;
     const uint64_t needed = retained_bytes(pending);
+    if (!trim(max_ckpts - 1, cap - unallocated - needed, {k0.get(), k1.get()}, on_evict, &pending)) {
+        return false;
+    }
+    if (out_prev_pins) *out_prev_pins = prev_pins;
     pins_ = keep;
-    return trim(max_ckpts - 1, cap - unallocated - needed, {keep[0], keep[1]}, on_evict, &pending);
+    return true;
+}
+
+bool RadixPrefixCache::reserve(const PrefixCheckpoint& pending, uint64_t unallocated, Role role,
+                               uint32_t max_ckpts, uint64_t cap, const EvictCallback& on_evict) {
+    return reserve_impl(pending, unallocated, role, max_ckpts, cap, on_evict, nullptr);
+}
+
+RadixPrefixCache::ReserveGuard RadixPrefixCache::reserve_transaction(const PrefixCheckpoint& pending,
+                                                                     uint64_t unallocated, Role role,
+                                                                     uint32_t max_ckpts, uint64_t cap,
+                                                                     const EvictCallback& on_evict) {
+    std::array<std::weak_ptr<const PrefixCheckpoint>, 2> prev_pins{};
+    if (!reserve_impl(pending, unallocated, role, max_ckpts, cap, on_evict, &prev_pins)) {
+        return ReserveGuard{};
+    }
+    return ReserveGuard{this, std::move(prev_pins)};
 }
 
 void RadixPrefixCache::clear() {
@@ -130,7 +200,8 @@ PrefixCheckpoint* RadixPrefixCache::find_exact(const std::vector<int32_t>& token
 PrefixCheckpoint* RadixPrefixCache::insert(std::unique_ptr<PrefixCheckpoint> cp) {
     if (!cp || cp->tokens.empty()) return nullptr;
     if (!root_) root_ = std::make_unique<Node>();
-    const auto& toks = cp->tokens;
+    std::shared_ptr<PrefixCheckpoint> sp(std::move(cp));
+    const auto& toks = sp->tokens;
     Node* cur = root_.get();
     size_t pos = 0;
 
@@ -145,7 +216,7 @@ PrefixCheckpoint* RadixPrefixCache::insert(std::unique_ptr<PrefixCheckpoint> cp)
         if (!matched) {
             auto leaf = std::make_unique<Node>();
             leaf->edge.assign(toks.begin() + static_cast<ptrdiff_t>(pos), toks.end());
-            leaf->ckpt = std::move(cp);
+            leaf->ckpt = std::move(sp);
             PrefixCheckpoint* ret = leaf->ckpt.get();
             cur->children.push_back(std::move(leaf));
             return ret;
@@ -174,19 +245,21 @@ PrefixCheckpoint* RadixPrefixCache::insert(std::unique_ptr<PrefixCheckpoint> cp)
 
         pos += lcp;
         if (pos == toks.size()) {
-            matched->ckpt = std::move(cp);
+            matched->ckpt = std::move(sp);
             return matched->ckpt.get();
         }
         auto new_leaf = std::make_unique<Node>();
         new_leaf->edge.assign(toks.begin() + static_cast<ptrdiff_t>(pos), toks.end());
-        new_leaf->ckpt = std::move(cp);
+        new_leaf->ckpt = std::move(sp);
         PrefixCheckpoint* ret = new_leaf->ckpt.get();
         matched->children.push_back(std::move(new_leaf));
         return ret;
     }
 
-    if (cur->ckpt && (cur->ckpt.get() == pins_[0] || cur->ckpt.get() == pins_[1])) return cur->ckpt.get();
-    cur->ckpt = std::move(cp);
+    const auto p0 = pins_[0].lock();
+    const auto p1 = pins_[1].lock();
+    if (cur->ckpt && (cur->ckpt == p0 || cur->ckpt == p1)) return cur->ckpt.get();
+    cur->ckpt = std::move(sp);
     return cur->ckpt.get();
 }
 
@@ -194,7 +267,9 @@ bool RadixPrefixCache::evict_to_budget(uint32_t max_ckpts, uint64_t max_ram_byte
                      const PrefixCheckpoint* transient,
                      const EvictCallback& on_evict,
                      const PrefixCheckpoint* second) {
-    return trim(max_ckpts, max_ram_bytes, {pins_[0], pins_[1], transient, second}, on_evict);
+    const auto p0 = pins_[0].lock();
+    const auto p1 = pins_[1].lock();
+    return trim(max_ckpts, max_ram_bytes, {p0.get(), p1.get(), transient, second}, on_evict);
 }
 
 bool RadixPrefixCache::trim(uint32_t max_ckpts, uint64_t max_ram_bytes, const Protected& protect,

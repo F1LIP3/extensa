@@ -141,8 +141,14 @@ struct ServeEngine {
                                       bool*){nullptr};
     bool (*forward_token_fn)(void*, int32_t, bool, std::string&){nullptr};
     // Optional fused forward and sample for non-speculative decode.
-    bool (*decode_step_fn)(void*, int32_t, const SamplingParams&, const std::vector<int32_t>&,
-                           int32_t&, std::string&, const JsonGrammarRunner*, ToolChoiceRunner*){nullptr};
+    bool (*forward_token_and_sample_fn)(void*,
+                                        int32_t,
+                                        const SamplingParams&,
+                                        const std::vector<int32_t>&,
+                                        int32_t&,
+                                        std::string&,
+                                        const JsonGrammarRunner*,
+                                        ToolChoiceRunner*){nullptr};
     bool (*sample_next_fn)(void*,
                            const SamplingParams&,
                            const std::vector<int32_t>&,
@@ -174,6 +180,7 @@ struct ServeEngine {
     int32_t current_pos() const { return current_pos_fn(ctx); }
     uint32_t active_expert_slots() const { return active_expert_slots_fn(ctx); }
     bool has_drafter() const { return has_drafter_fn && has_drafter_fn(ctx); }
+    bool supports_fused_decode_step() const { return forward_token_and_sample_fn != nullptr; }
     bool supports_vision() const { return prefill_multimodal_raw_fn != nullptr; }
     bool supports_idle_compact() const { return compact_prefix_fn != nullptr; }
     bool is_cuda_healthy() const { return is_cuda_healthy_fn ? is_cuda_healthy_fn(ctx) : true; }
@@ -227,6 +234,20 @@ struct ServeEngine {
 
     bool forward_token(int32_t token_id, bool compute_logits, std::string& err) {
         return forward_token_fn(ctx, token_id, compute_logits, err);
+    }
+
+    bool forward_token_and_sample(int32_t token_id,
+                                  const SamplingParams& params,
+                                  const std::vector<int32_t>& recent_tokens,
+                                  int32_t& out_token,
+                                  std::string& err,
+                                  const JsonGrammarRunner* grammar = nullptr,
+                                  ToolChoiceRunner* tool_choice = nullptr) {
+        if (forward_token_and_sample_fn) {
+            return forward_token_and_sample_fn(ctx, token_id, params, recent_tokens, out_token, err, grammar, tool_choice);
+        }
+        if (!forward_token(token_id, /*compute_logits=*/true, err)) return false;
+        return sample_next(params, recent_tokens, out_token, err, grammar, tool_choice);
     }
 
     bool sample_next(const SamplingParams& params,
@@ -331,8 +352,9 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
                            std::string& err, const JsonGrammarRunner* gram, ToolChoiceRunner* tc) {
         e.forward_token_and_sample(tok, sp, recent, tok, err, gram, tc);
     }) {
-        se.decode_step_fn = [](void* p, int32_t tok, const SamplingParams& sp, const std::vector<int32_t>& recent,
-                               int32_t& out_tok, std::string& err, const JsonGrammarRunner* gram, ToolChoiceRunner* tc) {
+        se.forward_token_and_sample_fn = [](void* p, int32_t tok, const SamplingParams& sp,
+                                            const std::vector<int32_t>& recent, int32_t& out_tok, std::string& err,
+                                            const JsonGrammarRunner* gram, ToolChoiceRunner* tc) {
             return static_cast<EngineT*>(p)->forward_token_and_sample(tok, sp, recent, out_tok, err, gram, tc);
         };
     }

@@ -461,6 +461,96 @@ void test_top3_radix_prefix_cache() {
         std::printf("[PASS] 100 radix branch/trim cycles under 384 MiB\n");
     }
 
+    // Transactional RadixPrefixCache::reserve_transaction() rollback & safe weak_ptr pins_
+    {
+        using Role = RadixPrefixCache::Role;
+        constexpr auto cap = RadixPrefixCache::kLowMemoryCap;
+        RadixPrefixCache ram;
+        auto shared = make_page(10, 64ull << 20);
+        auto* sys = ram.insert(make_cp({10, 11}, {shared}, 64));
+        ram.protect(Role::System, sys);
+        auto* p1 = ram.insert(make_cp({10, 11, 12}, {shared}, 64));
+        ram.protect(Role::Prompt, p1);
+        EXTENSA_ASSERT(ram.pinned(Role::System) == sys && ram.pinned(Role::Prompt) == p1);
+
+        // (a) Simulate D2H/NVMe failure after reserve_transaction(): prior prompt pin survives & is restored!
+        {
+            auto p2 = make_cp({10, 11, 13}, {shared}, 64);
+            auto guard = ram.reserve_transaction(*p2, 0, Role::Prompt, 8, cap);
+            EXTENSA_ASSERT(guard.ok());
+            EXTENSA_ASSERT(ram.pinned(Role::Prompt) == nullptr);
+            // Exit scope without guard.commit() -> rollback restores p1!
+        }
+        EXTENSA_ASSERT(ram.pinned(Role::System) == sys && ram.pinned(Role::Prompt) == p1);
+        // Verify restored pin actually protects p1 from eviction!
+        auto* extra = ram.insert(make_cp({10, 11, 99}, {shared}, 64));
+        EXTENSA_ASSERT(extra != nullptr);
+        EXTENSA_ASSERT(ram.evict_to_budget(2, cap));
+        EXTENSA_ASSERT(ram.find_exact({10, 11}) == sys && ram.find_exact({10, 11, 12}) == p1 &&
+                       ram.find_exact({10, 11, 99}) == nullptr);
+
+        // (b) Failed reserve_transaction() leaves pins_ untouched.
+        {
+            auto too_big = make_cp({99}, {}, 0);
+            auto guard = ram.reserve_transaction(*too_big, cap + 1, Role::Prompt, 8, cap);
+            EXTENSA_ASSERT(!guard.ok());
+        }
+        EXTENSA_ASSERT(ram.pinned(Role::System) == sys && ram.pinned(Role::Prompt) == p1);
+
+        // (c) Rollback when tight budget evicted the old prompt pin never creates a dangling pin!
+        {
+            auto p3 = make_cp({10, 11, 14}, {shared}, 64);
+            auto guard = ram.reserve_transaction(*p3, 0, Role::Prompt, 2, cap);
+            EXTENSA_ASSERT(guard.ok());
+            EXTENSA_ASSERT(ram.find_exact({10, 11, 12}) == nullptr);
+            // Exit without commit -> expired weak_ptr is NOT restored.
+        }
+        EXTENSA_ASSERT(ram.pinned(Role::System) == sys && ram.pinned(Role::Prompt) == nullptr);
+
+        // (d) Committed transaction retains the new pin after guard destruction.
+        PrefixCheckpoint* p4_ptr = nullptr;
+        {
+            auto p4 = make_cp({10, 11, 15}, {shared}, 64);
+            auto guard = ram.reserve_transaction(*p4, 0, Role::Prompt, 8, cap);
+            EXTENSA_ASSERT(guard.ok());
+            p4_ptr = ram.insert(std::move(p4));
+            ram.protect(Role::Prompt, p4_ptr);
+            guard.commit();
+        }
+        EXTENSA_ASSERT(ram.pinned(Role::Prompt) == p4_ptr);
+        std::printf("[PASS] radix_reserve_transaction (rollback, expired-pin safety, commit OK)\n");
+    }
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+    // ScopedBorrowedSlots RAII invariants
+    {
+        using Scoped = extensa::models::qwen4_moe::Qwen4Engine::ScopedBorrowedSlots;
+        uint32_t deferred = 0xFFFFFFFFu;
+        {
+            Scoped g(deferred, 2400u);
+            // Early exit without commit marks conservative uncertain boundary.
+        }
+        EXTENSA_ASSERT(deferred == 2400u);
+        {
+            Scoped g(deferred, 2500u);
+            // Lower existing uncertain boundary is preserved (min).
+        }
+        EXTENSA_ASSERT(deferred == 2400u);
+        {
+            Scoped g(deferred, 2200u);
+            g.commit_clean();
+        }
+        EXTENSA_ASSERT(deferred == 0xFFFFFFFFu);
+        {
+            Scoped g1(deferred, 2300u);
+            Scoped g2(std::move(g1));
+            g2.release_without_change();
+        }
+        EXTENSA_ASSERT(deferred == 0xFFFFFFFFu);
+        std::printf("[PASS] scoped_borrowed_slots_raii\n");
+    }
+#endif
+
     // Multimodal ImageSpanKey prefix-matching invariants (exact match, new image after prefix, straddle/hash mismatch)
     {
         const ImageSpanKey img1{100u, 768u, 0x1111ull, 0x2222ull};

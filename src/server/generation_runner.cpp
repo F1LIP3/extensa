@@ -116,8 +116,8 @@ public:
 
         const Phase phase = prefix.state().phase;
         const bool masked = phase != Phase::Thinking && engine_.sample_allowed_fn != nullptr;
-        if (phase == Phase::Thinking && engine_.decode_step_fn != nullptr) {
-            if (!engine_.decode_step_fn(engine_.ctx, prev, params_.sampling, generated, out, err, nullptr, nullptr)) {
+        if (phase == Phase::Thinking && engine_.supports_fused_decode_step()) {
+            if (!engine_.forward_token_and_sample(prev, params_.sampling, generated, out, err)) {
                 return false;
             }
         } else {
@@ -669,7 +669,6 @@ void run_generation(socket_t fd,
             res.stop_reason = StopReasonKind::Eos;
         } else if (emit_generated_tok(cur_tok)) {
             std::vector<int32_t> step_toks;
-            const auto decode_step = engine.decode_step_fn;
             while (generated.size() < max_tokens && res.client_alive) {
                 if (std::chrono::steady_clock::now() >= metrics.next_update) metrics.publish();
                 if (cancel_check.is_cancelled()) {
@@ -707,24 +706,10 @@ void run_generation(socket_t fd,
                         if (generated.size() >= max_tokens) break;
                     }
                     if (stop_now) break;
-                } else if (decode_step != nullptr) {
-                    if (!decode_step(engine.ctx, cur_tok, params.sampling, generated, cur_tok, res.err,
-                                     params.grammar_runner.get(), params.tool_choice_runner.get())) {
-                        res.stop_reason = StopReasonKind::Error;
-                        break;
-                    }
-                    if (cur_tok == eos_id || cur_tok == eot_id) {
-                        res.stop_reason = StopReasonKind::Eos;
-                        break;
-                    }
-                    if (!emit_generated_tok(cur_tok)) break;
                 } else {
-                    if (!engine.forward_token(cur_tok, /*compute_logits=*/true, res.err)) {
-                        res.stop_reason = StopReasonKind::Error;
-                        break;
-                    }
-                    if (!engine.sample_next(params.sampling, generated, cur_tok, res.err,
-                                            params.grammar_runner.get(), params.tool_choice_runner.get())) {
+                    if (!engine.forward_token_and_sample(cur_tok, params.sampling, generated, cur_tok, res.err,
+                                                         params.grammar_runner.get(),
+                                                         params.tool_choice_runner.get())) {
                         res.stop_reason = StopReasonKind::Error;
                         break;
                     }
@@ -870,8 +855,7 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                          const ServerConfig& cfg,
                          BoundedQueue<ParsedWorkItem>& gpu_queue,
                          Metrics& metrics,
-                         std::atomic<bool>& sleeping_flag,
-                         std::atomic<bool>& sleep_failed_flag,
+                         ServerPowerStateMachine& power_state,
                          void (*on_stopping)()) {
     using Clock = std::chrono::steady_clock;
     auto last_activity = Clock::now();
@@ -905,8 +889,7 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
         metrics.previous_evictions = 0;
         metrics.publish(/*sleep_failed=*/!asleep);
         engine_dirty = !asleep;
-        sleep_failed_flag.store(!asleep, std::memory_order_release);
-        sleeping_flag.store(asleep, std::memory_order_release);
+        power_state.transition(asleep ? ServerPowerState::Sleeping : ServerPowerState::SleepFailed);
         last_sleep_attempt = asleep ? Clock::time_point::min() : Clock::now();
         if (!asleep) {
             std::fprintf(stderr,
@@ -989,7 +972,7 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
         if (pop_st == BoundedQueue<ParsedWorkItem>::PopStatus::Timeout) {
             if (hooks.idle_maintenance) hooks.idle_maintenance();
             idle_work = hooks.idle_step && hooks.idle_step();
-            const bool retry_failed = sleep_failed_flag.load(std::memory_order_acquire);
+            const bool retry_failed = power_state.is_sleep_failed();
             // Without idle sleep (e.g. --lazy-start alone) a failed wake's unconfirmed teardown is
             // still retried, every kTeardownRetrySec, so partial GPU state is not held indefinitely.
             constexpr uint32_t kTeardownRetrySec = 30;
@@ -1040,7 +1023,7 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                 if (lent < bytes && hooks.is_awake && hooks.is_awake() && hooks.sleep_now && fall_asleep()) lent = bytes;
                 send_json_response(cfd, 200, "OK",
                                    "{\"lent_mib\":" + std::to_string(lent >> 20) + ",\"sleeping\":" +
-                                       (sleeping_flag.load(std::memory_order_acquire) ? "true" : "false") + "}",
+                                       (power_state.is_sleeping() ? "true" : "false") + "}",
                                    cfg.cors_origin);
             }
             compat::close_socket(cfd);
@@ -1065,12 +1048,15 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                 }
             }
             // Report not-sleeping while the (slow) cold load runs.
-            sleeping_flag.store(false, std::memory_order_release);
+            const bool had_sleep_failed = power_state.is_sleep_failed();
+            if (power_state.state() != ServerPowerState::Active || (hooks.is_awake && !hooks.is_awake())) {
+                power_state.transition(ServerPowerState::Waking);
+            }
             std::string wake_err;
             ServeEngine* eng = hooks.ensure_awake ? hooks.ensure_awake(wake_err) : nullptr;
             const bool connected = !wake_keepalive || wake_keepalive->finish();
             const bool awake = hooks.is_awake ? hooks.is_awake() : (eng != nullptr);
-            bool teardown_failed = sleep_failed_flag.load(std::memory_order_acquire);
+            bool teardown_failed = had_sleep_failed;
             if (!eng) {
                 // is_awake() is false both after a clean failed load and with
                 // teardown pending. The idempotent sleep hook confirms or retries reset.
@@ -1084,8 +1070,13 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
             // A cold load can take longer than --idle-sleep; restart the idle interval once awake.
             if (eng) last_activity = Clock::now();
             metrics.publish(teardown_failed);
-            sleep_failed_flag.store(teardown_failed, std::memory_order_release);
-            sleeping_flag.store(!awake && !teardown_failed, std::memory_order_release);
+            if (teardown_failed) {
+                power_state.transition(ServerPowerState::SleepFailed);
+            } else if (!awake) {
+                power_state.transition(ServerPowerState::Sleeping);
+            } else {
+                power_state.transition(ServerPowerState::Active);
+            }
             if (!connected) {
                 compat::close_socket(cfd);
                 continue;
@@ -1132,6 +1123,7 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
         compat::close_socket(cfd);
     }
 
+    power_state.transition(ServerPowerState::Stopping);
     if (on_stopping) on_stopping();
     return prepare_teardown();
 }

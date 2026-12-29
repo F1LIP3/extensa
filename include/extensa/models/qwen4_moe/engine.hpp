@@ -465,9 +465,54 @@ private:
     };
     int32_t live_lcp_{-1}, radix_lcp_{-1};
     void begin_prefix_lookup(const std::vector<int32_t>& ids, uint32_t hint);
+public:
+    // RAII guard for temporarily borrowed expert-cache slots ([uncertain_from .. active_expert_slots_)).
+    // Marks deferred_active_slots_ conservative on early exit unless committed clean or released.
+    class ScopedBorrowedSlots {
+    public:
+        ScopedBorrowedSlots() = default;
+        ScopedBorrowedSlots(uint32_t& deferred_active_slots, uint32_t uncertain_from) noexcept
+            : deferred_(&deferred_active_slots), uncertain_from_(uncertain_from) {}
+        ScopedBorrowedSlots(const ScopedBorrowedSlots&) = delete;
+        ScopedBorrowedSlots& operator=(const ScopedBorrowedSlots&) = delete;
+        ScopedBorrowedSlots(ScopedBorrowedSlots&& other) noexcept
+            : deferred_(other.deferred_), uncertain_from_(other.uncertain_from_) {
+            other.deferred_ = nullptr;
+        }
+        ScopedBorrowedSlots& operator=(ScopedBorrowedSlots&& other) noexcept {
+            if (this != &other) {
+                mark_uncertain();
+                deferred_ = other.deferred_;
+                uncertain_from_ = other.uncertain_from_;
+                other.deferred_ = nullptr;
+            }
+            return *this;
+        }
+        ~ScopedBorrowedSlots() { mark_uncertain(); }
+
+        void mark_uncertain() noexcept {
+            if (deferred_ != nullptr) {
+                *deferred_ = std::min(*deferred_, uncertain_from_);
+                deferred_ = nullptr;
+            }
+        }
+        void commit_clean() noexcept {
+            if (deferred_ != nullptr) {
+                *deferred_ = 0xFFFFFFFFu;
+                deferred_ = nullptr;
+            }
+        }
+        void release_without_change() noexcept { deferred_ = nullptr; }
+
+    private:
+        uint32_t* deferred_{nullptr};
+        uint32_t uncertain_from_{0xFFFFFFFFu};
+    };
+
+private:
     RadixPrefixCache radix_cache_;
-    std::vector<std::unique_ptr<PrefixCheckpoint>> multimodal_checkpoints_;
-    const PrefixCheckpoint* multimodal_prompt_{nullptr};
+    std::vector<std::shared_ptr<PrefixCheckpoint>> multimodal_checkpoints_;
+    std::weak_ptr<const PrefixCheckpoint> multimodal_prompt_;
     std::vector<VisionEmbCacheEntry> vision_emb_cache_;
     uint64_t vision_emb_lru_seq_{0};
     DiskPrefixCache disk_cache_;
