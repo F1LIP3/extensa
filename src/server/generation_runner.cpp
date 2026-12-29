@@ -2,6 +2,7 @@
 #include "extensa/core/json.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/core/runtime_config.hpp"
+#include "extensa/core/spec_rej_log.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/server/stop_filter.hpp"
 #include "generation_runner.hpp"
@@ -458,6 +459,10 @@ void run_generation(socket_t fd,
     generated.reserve(max_tokens);
     res.stop_reason = StopReasonKind::MaxTokens;
 
+    // Opt-in rejection-trace logging (EXTENSA_SPEC_LOG_PATH): reset this thread's round buffer so an
+    // aborted previous request can never leak rounds into this request's trace.
+    core::SpecRejLog::begin_request();
+
     const auto t_dec0 = std::chrono::steady_clock::now();
     const uint64_t spec_rounds_before = engine.stats().spec_rounds;
     const uint64_t spec_acc_before = engine.stats().spec_accepted;
@@ -804,6 +809,19 @@ void run_generation(socket_t fd,
     res.decode_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
     res.spec_rounds = engine.stats().spec_rounds - spec_rounds_before;
     res.spec_accepted = engine.stats().spec_accepted - spec_acc_before;
+
+    // Opt-in rejection-trace flush (EXTENSA_SPEC_LOG_PATH): ONE compact JSONL line per request, joining
+    // on params.req_id (the same chatcmpl-... id returned in the HTTP response). token_ids is the full
+    // sequence (effective prompt + generated) that anchor_pos indexes into.
+    if (core::SpecRejLog::enabled()) {
+        const auto& full_prompt = expanded_ids.empty() ? prompt_ids : expanded_ids;
+        std::vector<int32_t> token_ids;
+        token_ids.reserve(full_prompt.size() + generated.size());
+        token_ids.insert(token_ids.end(), full_prompt.begin(), full_prompt.end());
+        token_ids.insert(token_ids.end(), generated.begin(), generated.end());
+        core::SpecRejLog::flush_request(params.req_id, static_cast<uint32_t>(full_prompt.size()),
+                                        params.sampling.temperature, token_ids);
+    }
 
     // Prepare idle <think>-strip prefix compaction candidate when Qwen4 generated a non-empty
     // <think>...</think> block followed by visible output (and client history doesn't preserve thinking).

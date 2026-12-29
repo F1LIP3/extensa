@@ -10,6 +10,7 @@
 #include "extensa/server/engine_iface.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/tool_choice.hpp"
+#include "extensa/tokenizer/tiktoken_bpe.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -2092,5 +2093,59 @@ bool Qwen4Engine::fetch_ple_with_cache(const uint64_t row_ids[Qwen4A3BShape::kPl
     return true;
 }
 
+
+void Qwen4Engine::configure_suffix_cache_persistence(const std::string& path,
+                                                      uint64_t model_fingerprint) {
+    suffix_cache_path_ = path;
+    suffix_cache_save_interval_ = CrossRequestSuffixCache::env_save_interval();
+    suffix_cache_.set_model_fingerprint(model_fingerprint);
+    if (path.empty()) return;
+    std::string err;
+    if (suffix_cache_.load_from_file(path, err)) {
+        std::fprintf(stderr, "[extensa] suffix-cache: loaded %s (recorded=%llu proposals=%llu)\n",
+                     path.c_str(),
+                     static_cast<unsigned long long>(suffix_cache_.total_recorded()),
+                     static_cast<unsigned long long>(suffix_cache_.total_proposals()));
+    } else if (!err.empty() && err.find("does not exist") == std::string::npos) {
+        std::fprintf(stderr, "[extensa] suffix-cache: %s\n", err.c_str());
+    }
+}
+
+void Qwen4Engine::flush_suffix_cache() {
+    if (!seq_.suffix_req_buf.empty()) {
+        suffix_cache_.record_output(seq_.suffix_req_buf);
+        seq_.suffix_req_buf.clear();
+        seq_.suffix_req_last_pos = -1;
+    }
+    if (suffix_cache_path_.empty()) return;
+    if (!suffix_cache_.is_dirty()) return;
+    std::string err;
+    if (!suffix_cache_.save_to_file(suffix_cache_path_, err)) {
+        std::fprintf(stderr, "[extensa] suffix-cache: save warning: %s\n", err.c_str());
+    }
+}
+
+int64_t Qwen4Engine::seed_suffix_cache_from_dir(
+    const std::string& dir,
+    const extensa::tokenizer::TiktokenTokenizer& tokenizer) {
+    std::string err;
+    const int64_t n = seed_suffix_cache_from_directory(suffix_cache_, tokenizer, dir, err);
+    if (n < 0) {
+        std::fprintf(stderr, "[extensa] suffix-cache: seed warning: %s\n", err.c_str());
+        return n;
+    }
+    if (n > 0) {
+        std::fprintf(stderr, "[extensa] suffix-cache: seeded %lld files from %s\n",
+                     static_cast<long long>(n), dir.c_str());
+    }
+    return n;
+}
+
+void Qwen4Engine::note_suffix_cache_request_completed() {
+    if (suffix_cache_path_.empty()) return;
+    if (suffix_cache_.note_request_completed(suffix_cache_save_interval_)) {
+        flush_suffix_cache();
+    }
+}
 
 }  // namespace extensa::models::qwen4_moe

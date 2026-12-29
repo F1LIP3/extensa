@@ -177,7 +177,8 @@ bool topk_logprobs(const float* logits_dev,
                    const uint32_t* sp_count_dev = nullptr,
                    uint32_t total_vocab = 0,
                    float* out_lse_dev = nullptr,
-                   uint32_t row0_top_k = 0u);
+                   uint32_t row0_top_k = 0u,
+                   float output_multiplier = 1.0f);
 
 // GPU lazy rank-256 bilinear candidate path selector (1 block x 512 threads).
 bool lazy_select_candidate_path(const int32_t* cand_ids_dev,
@@ -319,7 +320,8 @@ bool df2_lmhead_bp_topk_lse(const ops::Q6Matrix& lm_head,
                             float* out_lp_dev,
                             float* out_lse_dev,
                             void* stream,
-                            std::string& err);
+                            std::string& err,
+                            float output_multiplier = 1.0f);
 
 }  // namespace dflash2_kernels
 

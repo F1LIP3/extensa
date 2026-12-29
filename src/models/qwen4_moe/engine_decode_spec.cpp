@@ -6,6 +6,7 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
 
 #include "extensa/core/assert.hpp"
+#include "extensa/core/spec_rej_log.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
@@ -18,6 +19,7 @@
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -213,6 +215,15 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
     V = max_V;
     has_rep_pen = (params.repetition_penalty != 1.0f);
     tree_spec_enabled = !constrained_active;
+    const bool use_stoch = (params.temperature > 0.0f);
+    spec_rel = spec_relaxed();
+    eff_k_cfg = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
+                    ? static_cast<uint32_t>(params.top_k)
+                    : 64u;
+    const bool request_draft_tree = shared_.drafter->config().tree_enabled && use_stoch &&
+        tree_spec_enabled && wait_think_end < 0 && !has_rep_pen && !spec_rel.enabled() &&
+        max_V >= 3u && eff_k_cfg <= DraftPosDist::kMaxK && d_verify_res_ && d_verify_draft_ids_;
+    const bool collect_sam_branch = tree_spec_enabled && (!use_stoch || request_draft_tree);
     if (grammar_active) {
         const uint32_t max_forced = std::min<uint32_t>({kMaxLogitsRows - 1u, max_new_tokens - 1u, rem_ctx - 1u});
         const auto forced = grammar->forced_draft_tokens(max_forced);
@@ -285,7 +296,7 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
             // Hybrid SAM + DFlash2 Dual-Branch: for 4-gram matches (or backed-off 5..7-gram matches on prose),
             // save SAM continuation as Branch B (capped to 3 tokens, trading low-value Branch A tail slots!).
             // also enabled at T > 0 as a 100% lossless deterministic Sequoia child branch!
-            if (!ngram_hit && !is_stoch_req && tree_spec_enabled && match_len >= 4u &&
+            if (!ngram_hit && collect_sam_branch && match_len >= 4u &&
                 i + 2u < n) {
                 const uint32_t avail = static_cast<uint32_t>(std::min<size_t>(3u, n - 1u - i));
                 for (uint32_t k = 0u; k < avail; ++k) {
@@ -335,8 +346,7 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
                                 ngram_hit = true;
                                 sam_skip_used = true;
                             }
-                        } else if (!ngram_hit && sam_alt_len == 0u && !is_stoch_req &&
-                                   tree_spec_enabled) {
+                        } else if (!ngram_hit && sam_alt_len == 0u && collect_sam_branch) {
                             const uint32_t avail = std::min<uint32_t>(sh_prop.count, 3u);
                             for (uint32_t k = 0u; k < avail; ++k) sam_alt_ids[sam_alt_len++] = shadow_cand[k];
                         }
@@ -385,7 +395,7 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
                         suffix_cache_used = true;
                     }
                 } else if (!ngram_hit && sam_alt_len == 0u && suffix_prop.count >= 2u &&
-                           !is_stoch_req && tree_spec_enabled) {
+                           collect_sam_branch) {
                     const uint32_t avail = std::min<uint32_t>(suffix_prop.count, 3u);
                     for (uint32_t k = 0u; k < avail; ++k) sam_alt_ids[sam_alt_len++] = suffix_cand[k];
                 }
@@ -393,15 +403,16 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
         }
     }
 
-    eff_k_cfg = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
-                                   ? static_cast<uint32_t>(params.top_k)
-                                   : 64u;
     // all_vram (every expert VRAM-resident, no SC6 outliers) on large Blackwell: flat dense/sparse decode graphs run
     // branching verify rounds at every context length with no graph break, so wider trees cost only GPU rows.
     // Never true on 8 GB hybrid GPUs (expert slots < kTotalExperts) or small GPUs (large_blackwell_decode()).
     large_all_vram_spec = (active_expert_slots_ >= S::kTotalExperts &&
                                       free_slot_cursor_ >= S::kTotalExperts && shared_.w->sc6_outlier_count == 0u &&
                                       ops::large_blackwell_decode());
+    if (shared_.drafter) {
+        shared_.drafter->set_experts_resident(active_expert_slots_ >= S::kTotalExperts &&
+                                              free_slot_cursor_ >= S::kTotalExperts && shared_.w->sc6_outlier_count == 0u);
+    }
     // Lossless stochastic multi-branch drafting (6-template DP + SpecTr-GBV verify): the drafter emits the tree in
     // node order (draft_ids[c - 1] / draft dists[c - 1] = node c), sized by its own cost DP, so V = tree.n_nodes.
 
@@ -437,15 +448,37 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
         // Parallel DFlash2 draft (produces B-1 = 7 draft proposals + calibrated token probabilities + pos-0 runner-up).
         // When temperature > 0, uses exact GPU stochastic draft sampling q(·; T, top_p, top_k, rep_penalty)
         // for lossless Leviathan-Chen / Block Verification rejection sampling!
-        const bool use_stoch = (params.temperature > 0.0f);
         const float fixed_mult = use_stoch ? 0.60f : 0.0f;
         const float eff_draft_top_p = use_stoch ? std::min(params.top_p, 0.90f) : 1.0f;
-        const uint32_t target_top_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
-                                          ? static_cast<uint32_t>(params.top_k)
-                                          : 64u;
         const float draft_t = use_stoch ? params.temperature : 0.0f;
         DraftTreeConfig draft_cfg{};
-        draft_cfg.tree_enabled = 0u;
+        if (request_draft_tree) {
+            const auto& cost = shared_.drafter->cost_model(true);
+            draft_cfg.max_nodes = std::min(max_V, TreeSpecDesc::kMaxNodes);
+            draft_cfg.draft_overhead_ms = cost.draft_overhead_ms;
+            draft_cfg.verify_fixed_ms = cost.verify_fixed_ms;
+            draft_cfg.verify_var_unit_ms = cost.verify_var_unit_ms;
+            const bool is_all_vram_tree = (active_expert_slots_ >= S::kTotalExperts &&
+                                           free_slot_cursor_ >= S::kTotalExperts && shared_.w->sc6_outlier_count == 0u);
+            draft_cfg.gpu_var_ms_per_tok = is_all_vram_tree ? 0.264f : 0.0f;
+            for (uint32_t j = 0u; j < TreeSpecDesc::kMaxNodes; ++j) {
+                draft_cfg.sigma[j] = cost.sigma[j];
+                if (cost.slot_obs[j] > 0u) {
+                    const float n = static_cast<float>(cost.slot_obs[j]);
+                    const float w = n / (n + 6.0f);
+                    const float ratio = std::clamp(cost.sigma[j] / std::max(cost.draft_p_ema[j], 0.15f), 0.45f, 1.75f);
+                    draft_cfg.slot_cal[j] = 1.0f + w * (ratio - 1.0f);
+                } else {
+                    draft_cfg.slot_cal[j] = 1.0f;
+                }
+            }
+            draft_cfg.sam_alt_len = (params.temperature <= 0.0f) ? sam_alt_len : 0u;
+            if (draft_cfg.sam_alt_len > 0u) {
+                std::copy_n(sam_alt_ids, draft_cfg.sam_alt_len, draft_cfg.sam_alt_ids);
+            }
+        } else {
+            draft_cfg.tree_enabled = 0u;
+        }
         // Pre-submit anchor_tok's 16 PLE rows right before DFlash2 draft (~1.35-1.45 ms GPU window):
         // hides 100% of anchor_tok's NVMe latency behind drafting, wakes NVMe/io-wq early, and
         // populates ple_cache_ so token 0 of verify_ids hits 100% in RAM inside forward_chunk().
@@ -472,7 +505,7 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
                              draft_t,
                              eff_draft_top_p,
                              params.seed,
-                             target_top_k,
+                             eff_k_cfg,
                              has_rep_pen ? params.repetition_penalty : 1.0f,
                              base_pen_on_gpu ? d_pen_ids_ : nullptr,
                              base_pen_on_gpu ? d_pen_counts_ : nullptr,
@@ -485,11 +518,12 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
                              &pos0_alt_prob,
                              /*beta_low_h_p1=*/0.75f,
                              /*beta_high_h_p1=*/0.85f,
-                             use_stoch ? &draft_cfg : nullptr,
-                             nullptr)) {
+                             request_draft_tree ? &draft_cfg : nullptr,
+                             request_draft_tree ? &drafted_tree : nullptr)) {
             return false;
         }
         has_stochastic_draft = use_stoch;
+        draft_tree_mode = request_draft_tree && gpu_stoch_used;
         round_draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
         stats_.prof_dflash_draft_ms += round_draft_ms;
         if (anchor_ple_submitted) {
@@ -555,7 +589,6 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
 
     // 2. Budget-Matched Speculative Tree:
     is_greedy = (params.temperature <= 0.0f && !has_rep_pen);
-    spec_rel = spec_relaxed();
     V_A = V;
     stoch_alt =
         (shared_.drafter != nullptr && has_stochastic_draft) ? shared_.drafter->last_stoch_alt() : DFlash2Drafter::StochAltBranch{};
@@ -1870,7 +1903,11 @@ bool Qwen4Engine::spec_phase_commit(SpecStepState& s, std::vector<int32_t>& out_
             // Feed skipped suffix-cache rounds cleanly into adaptive cooldown/momentum accounting.
             shared_.drafter->sam_skip(is_stoch_req).tick_dflash_round();
         } else if (!ngram_hit) {
-            if (win_branch == 1u && sam_alt_len > 0u && matched_drafts >= 2u) {
+            const bool sam_branch_won = s.draft_tree_mode
+                ? (active_tree.has_sam_branch() && active_tree.depth[win_leaf] > 0u &&
+                   active_tree.anc(win_leaf, 1u) + 1u == static_cast<uint32_t>(std::bit_width(active_tree.root_fork_mask)))
+                : (s.is_greedy && win_branch == 1u && sam_alt_len > 0u);
+            if (sam_branch_won && matched_drafts >= 2u) {
                 shared_.drafter->sam_skip(is_stoch_req).observe_branch_b_win(matched_drafts);
             } else {
                 shared_.drafter->sam_skip(is_stoch_req).tick_dflash_round();
@@ -1895,6 +1932,7 @@ bool Qwen4Engine::spec_phase_commit(SpecStepState& s, std::vector<int32_t>& out_
         suffix_cache_.record_output(seq_.suffix_req_buf);
         seq_.suffix_req_buf.clear();
         seq_.suffix_req_last_pos = -1;
+        note_suffix_cache_request_completed();
     }
 
     // Feed newly emitted tokens into dynamic draft supplement + online vocab widening hysteresis
@@ -1918,6 +1956,24 @@ bool Qwen4Engine::spec_phase_commit(SpecStepState& s, std::vector<int32_t>& out_
             }
         }
         shared_.drafter->add_supplement_tokens(out_tokens.data(), static_cast<uint32_t>(out_tokens.size()));
+    }
+
+    // Opt-in rejection-trace logging (EXTENSA_SPEC_LOG_PATH)
+    if (core::SpecRejLog::enabled()) {
+        EXTENSA_ASSERT_MSG(base_pos == static_cast<int32_t>(base_hist_size),
+                           "spec-log: anchor_pos must equal the pre-round history size (pos_ invariant)");
+        const bool ended_on_eos = stopped_on_draft_eos || bonus_tok == S::kEosTokenId || bonus_tok == S::kEotTokenId;
+        const uint32_t emitted_drafts = static_cast<uint32_t>(out_tokens.size()) - (stopped_on_draft_eos ? 0u : 1u);
+        const uint32_t logged_matched = std::min(matched_drafts, emitted_drafts);
+        const uint32_t logged_draft_len = V - 1u;
+        EXTENSA_ASSERT_MSG(logged_matched <= logged_draft_len, "spec-log: matched must not exceed draft_len");
+        EXTENSA_ASSERT_MSG(ended_on_eos || logged_matched + 1u == static_cast<uint32_t>(out_tokens.size()),
+                           "spec-log: non-terminal round must emit exactly matched drafts + one bonus token");
+        if (logged_draft_len >= 1u) {
+            const uint32_t used_suf = (ngram_hit || s.grammar_forced_tail_start < n_draft_verify) ? 1u : 0u;
+            core::SpecRejLog::record_round(base_pos, anchor_tok, logged_matched, logged_draft_len,
+                                           used_suf, ended_on_eos);
+        }
     }
 
     ++stats_.spec_rounds;

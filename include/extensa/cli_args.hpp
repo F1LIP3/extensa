@@ -69,6 +69,8 @@ struct CliOptions {
     std::string expert_store_path;
     std::string prefix_cache_dir;
     std::string prefix_cache_disk_mib;
+    std::string suffix_cache_path;
+    std::string suffix_seed_dir;
 };
 
 struct CliParseResult {

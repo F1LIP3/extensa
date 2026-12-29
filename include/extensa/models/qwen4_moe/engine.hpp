@@ -281,6 +281,13 @@ public:
         suffix_cache_.record_output(tokens, count);
     }
 
+    // --- Suffix cache disk persistence & repo seeding ---
+    void configure_suffix_cache_persistence(const std::string& path, uint64_t model_fingerprint);
+    void flush_suffix_cache();
+    int64_t seed_suffix_cache_from_dir(const std::string& dir,
+                                        const extensa::tokenizer::TiktokenTokenizer& tokenizer);
+    void note_suffix_cache_request_completed();
+
     // Pre-warm the Unified VRAM Expert Cache from a saved 40x256 hot-expert profile (.extensa-warm-cache.bin).
     // Returns false only on CUDA error (missing file returns true with *out_loaded = 0).
     bool load_warm_profile(const std::string& path, std::string& err, uint32_t* out_loaded = nullptr);
@@ -697,6 +704,8 @@ private:
     bool sam_min_explicit_{false};
     bool draft_vocab_explicit_{false};
     CrossRequestSuffixCache suffix_cache_{};
+    std::string suffix_cache_path_;
+    uint32_t suffix_cache_save_interval_{64u};
     bool vram_reclaim_{true};
     uint32_t decode_pcie_stage_slots_{0u};
     uint32_t promo_max_burst_{72u};

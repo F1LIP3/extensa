@@ -120,6 +120,46 @@ void test_stochastic_tree_distribution() {
         const float p_flat[4] = {0.35f, 0.15f, 0.10f, 0.05f};
         const TreeSpecDesc t_trim = select_optimal_tree_topology(cfg_moe, 1.40f, p_flat, 4u);
         EXTENSA_ASSERT(t_trim.n_nodes < 8u);
+
+        // Live per-slot draft_probs prevent V=3 collapse on confident 8 GB offload rounds
+        DraftTreeConfig cfg_5060{};
+        cfg_5060.max_nodes = 8u;
+        cfg_5060.min_nodes = 3u;
+        cfg_5060.tree_enabled = 1u;
+        cfg_5060.draft_overhead_ms = 1.05f;
+        cfg_5060.verify_fixed_ms = 28.0f;
+        cfg_5060.verify_var_unit_ms = 11.0f;
+        for (uint32_t j = 0u; j < 8u; ++j) cfg_5060.sigma[j] = 0.48f;
+        const float p_conf_root[4] = {0.95f, 0.03f, 0.01f, 0.01f};
+        const float slot_conf[7] = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f, 0.78f};
+        const TreeSpecDesc t_5060_conf =
+            select_optimal_tree_topology(cfg_5060, 0.22f, p_conf_root, 4u, 8u, slot_conf, 7u);
+        EXTENSA_ASSERT(t_5060_conf.is_linear() && t_5060_conf.n_nodes >= 5u);
+
+        // All-VRAM GPU-MoE slope (0.264 ms/tok) prevents V=8 bloat on uncertain 5090 turns
+        DraftTreeConfig cfg_5090{};
+        cfg_5090.max_nodes = 8u;
+        cfg_5090.min_nodes = 3u;
+        cfg_5090.tree_enabled = 1u;
+        cfg_5090.draft_overhead_ms = 0.42f;
+        cfg_5090.verify_fixed_ms = 4.50f;
+        cfg_5090.verify_var_unit_ms = 0.0f;
+        cfg_5090.gpu_var_ms_per_tok = 0.264f;
+        const float slot_uncert[7] = {0.36f, 0.30f, 0.25f, 0.20f, 0.18f, 0.15f, 0.12f};
+        const TreeSpecDesc t_5090_uncert =
+            select_optimal_tree_topology(cfg_5090, 1.75f, p_hi, 4u, 8u, slot_uncert, 7u);
+        EXTENSA_ASSERT(t_5090_uncert.n_nodes < 8u && t_5090_uncert.has_branch());
+
+        // Unclamped sibling_discount (0.72 vs 0.98) meaningfully favors branching on uncertain turns
+        DraftTreeConfig cfg_disc_lo = cfg_5090;
+        cfg_disc_lo.sibling_discount = 0.72f;
+        DraftTreeConfig cfg_disc_hi = cfg_5090;
+        cfg_disc_hi.sibling_discount = 0.98f;
+        const float p_mid[4] = {0.50f, 0.22f, 0.14f, 0.06f};
+        const float slot_mid[7] = {0.50f, 0.38f, 0.28f, 0.22f, 0.18f, 0.14f, 0.10f};
+        const TreeSpecDesc t_lo = select_optimal_tree_topology(cfg_disc_lo, 1.25f, p_mid, 4u, 8u, slot_mid, 7u);
+        const TreeSpecDesc t_hi_d = select_optimal_tree_topology(cfg_disc_hi, 1.25f, p_mid, 4u, 8u, slot_mid, 7u);
+        EXTENSA_ASSERT(t_lo.has_branch() || !t_hi_d.has_branch());
     }
 
     // 3. 60,000-draw Monte-Carlo Exact Joint TVD Verification (0% bias, < 3.5 sigma!)
@@ -928,6 +968,77 @@ void test_dflash2_bounds_cpu() {
     EXTENSA_ASSERT(err.find("unsupported drafter config parameters") != std::string::npos);
 
     std::printf("[PASS] dflash2_bounds_cpu (dynamic h_pinned layout non-overlapping 3 configs, selector_top_k=65 rejected)\n");
+}
+
+void test_dflash_passes_parsing() {
+    using extensa::models::qwen4_moe::parse_dflash_passes;
+    using extensa::models::qwen4_moe::resolve_dflash_passes;
+    EXTENSA_ASSERT(parse_dflash_passes(nullptr) == 0u);
+    EXTENSA_ASSERT(parse_dflash_passes("") == 0u);
+    EXTENSA_ASSERT(parse_dflash_passes("auto") == 0u);
+    EXTENSA_ASSERT(parse_dflash_passes("1") == 1u);
+    EXTENSA_ASSERT(parse_dflash_passes("2") == 2u);
+    EXTENSA_ASSERT(parse_dflash_passes("3") == 0u);
+    EXTENSA_ASSERT(parse_dflash_passes("2x") == 0u);
+    EXTENSA_ASSERT(resolve_dflash_passes(0u, false) == 1u);
+    EXTENSA_ASSERT(resolve_dflash_passes(0u, true) == 1u);
+    EXTENSA_ASSERT(resolve_dflash_passes(1u, false) == 1u);
+    EXTENSA_ASSERT(resolve_dflash_passes(2u, false) == 2u);
+    EXTENSA_ASSERT(resolve_dflash_passes(2u, true) == 2u);
+    std::printf("[PASS] dflash_passes_parsing (auto=1, 1/2 force, invalid fallback)\n");
+}
+
+void test_dflash2_checkpoint_config() {
+    using namespace extensa::models::qwen4_moe;
+    namespace fs = std::filesystem;
+    struct ScopedEnv {
+        std::string name;
+        bool had{false};
+        std::string prev;
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* cur = std::getenv(k)) { had = true; prev = cur; }
+            if (v) extensa::compat::set_env(k, v);
+            else extensa::compat::unset_env(k);
+        }
+        ~ScopedEnv() {
+            if (had) extensa::compat::set_env(name.c_str(), prev.c_str());
+            else extensa::compat::unset_env(name.c_str());
+        }
+    };
+    const extensa::tests::TempDir temp("extensa-dflash2-config");
+    const auto& dir = temp.path();
+    auto write_config = [&](const char* json) {
+        std::ofstream file(dir / "config.json");
+        file << json;
+        EXTENSA_ASSERT(file.good());
+    };
+
+    DFlash2Config cfg{};
+    std::string err;
+    const ScopedEnv tree("EXTENSA_DFLASH_TREE", nullptr);
+    const ScopedEnv mult("EXTENSA_DFLASH_OUTPUT_MULT", nullptr);
+    write_config(R"({"is_causal":false,"dflash_config":{"target_layer_ids":[19],"output_multiplier":1.25}})");
+    EXTENSA_ASSERT_MSG(load_dflash2_config(dir.string(), cfg, err), err.c_str());
+    EXTENSA_ASSERT(!cfg.is_causal && cfg.output_multiplier == 1.25f && !cfg.tree_enabled);
+    {
+        const ScopedEnv tree_off("EXTENSA_DFLASH_TREE", "0");
+        const ScopedEnv override_mult("EXTENSA_DFLASH_OUTPUT_MULT", "0.75");
+        EXTENSA_ASSERT_MSG(load_dflash2_config(dir.string(), cfg, err), err.c_str());
+        EXTENSA_ASSERT(!cfg.is_causal && cfg.output_multiplier == 0.75f && !cfg.tree_enabled);
+    }
+    {
+        const ScopedEnv tree_on("EXTENSA_DFLASH_TREE", "1");
+        const ScopedEnv invalid_mult("EXTENSA_DFLASH_OUTPUT_MULT", "0");
+        EXTENSA_ASSERT_MSG(load_dflash2_config(dir.string(), cfg, err), err.c_str());
+        EXTENSA_ASSERT(!cfg.is_causal && cfg.output_multiplier == 1.25f && cfg.tree_enabled);
+    }
+    write_config(R"({"dflash_config":{"target_layer_ids":[19]}})");
+    EXTENSA_ASSERT_MSG(load_dflash2_config(dir.string(), cfg, err), err.c_str());
+    EXTENSA_ASSERT(cfg.is_causal && cfg.output_multiplier == 1.0f && !cfg.tree_enabled);
+    write_config(R"({"dflash_config":{"target_layer_ids":[19],"output_multiplier":-1}})");
+    EXTENSA_ASSERT(!load_dflash2_config(dir.string(), cfg, err));
+    EXTENSA_ASSERT(err.find("output_multiplier") != std::string::npos);
+    std::printf("[PASS] dflash2_checkpoint_config (bidirectional, output multiplier, tree toggle)\n");
 }
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE

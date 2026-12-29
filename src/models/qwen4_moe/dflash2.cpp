@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace extensa::models::qwen4_moe {
@@ -34,6 +35,8 @@ inline float bf16_to_f32_host(uint16_t b) {
     std::memcpy(&f, &u, sizeof(f));
     return f;
 }
+
+}  // namespace
 
 bool load_dflash2_config(const std::string& dflash_dir, DFlash2Config& out, std::string& err) {
     const auto parsed = json::parse_file(dflash_dir + "/config.json");
@@ -72,6 +75,16 @@ bool load_dflash2_config(const std::string& dflash_dir, DFlash2Config& out, std:
     out.conv_group_size = u32(*dc, "conv_group_size", 16);
     out.selector_rank = u32(*dc, "selector_rank", 256);
     out.selector_top_k = u32(*dc, "selector_top_k", 16);
+    const auto* multiplier = dc->get("output_multiplier");
+    out.output_multiplier = static_cast<float>(multiplier ? multiplier->as_f64(1.0) : 1.0);
+    if ((multiplier && !multiplier->is_number()) ||
+        !std::isfinite(out.output_multiplier) || out.output_multiplier <= 0.0f) {
+        err = "dflash2: output_multiplier must be a finite positive float";
+        return false;
+    }
+    out.output_multiplier = env::parse_env_f32("EXTENSA_DFLASH_OUTPUT_MULT", out.output_multiplier,
+                                               std::numeric_limits<float>::min(), FLT_MAX, /*clamp=*/false);
+    out.tree_enabled = env::parse_env_bool("EXTENSA_DFLASH_TREE", false);
 
     out.target_layer_ids.clear();
     if (const auto* tl = dc->get("target_layer_ids"); tl && tl->is_array()) {
@@ -89,7 +102,15 @@ bool load_dflash2_config(const std::string& dflash_dir, DFlash2Config& out, std:
     return true;
 }
 
-}  // namespace
+uint32_t parse_dflash_passes(const char* value) {
+    const std::string v = value ? value : "";
+    return v == "1" ? 1u : (v == "2" ? 2u : 0u);
+}
+
+uint32_t resolve_dflash_passes(uint32_t mode, bool experts_resident) {
+    (void) experts_resident;
+    return (mode == 2u) ? 2u : 1u;
+}
 
 void dflash2_select_candidate_path_cpu(const int32_t* cand_ids,
                                        const float* cand_lp,
@@ -886,6 +907,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     shadow_sam_.reset();
 
     seq_.supp_bitset.assign((cfg_.vocab_size + 7u) / 8u, static_cast<uint8_t>(0));
+    passes_mode_ = parse_dflash_passes(extensa::env::parse_env_string("EXTENSA_DFLASH_PASSES").c_str());
     loaded_ = true;
     reset_supplement();
     load_sec_ = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -1490,7 +1512,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 if (!dflash2_kernels::df2_lmhead_bp_topk_lse(
                         target_w.lm_head, eff_vocab, d_supp_ids_, d_supp_count_, kMaxSuppTokens,
                         d_xn_f16, D1, k_cand, d_topk_scratch_, d_cand_ids_, d_cand_lp_,
-                        stochastic ? d_cand_lse_ : nullptr, stream, err)) {
+                        stochastic ? d_cand_lse_ : nullptr, stream, err, cfg_.output_multiplier)) {
                     return false;
                 }
             } else if (use_pruned) {
@@ -1506,7 +1528,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                                     d_sp_logits_, 0u, kMaxSuppTokens,
                                                     d_supp_ids_, d_supp_count_, cfg_.vocab_size,
                                                     stochastic ? d_cand_lse_ : nullptr,
-                                                    row0_k_cand)) {
+                                                    row0_k_cand, cfg_.output_multiplier)) {
                     return false;
                 }
             } else {
@@ -1515,7 +1537,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                                     d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err,
                                                     nullptr, 0u, 0u, nullptr, nullptr, 0u,
                                                     stochastic ? d_cand_lse_ : nullptr,
-                                                    row0_k_cand)) {
+                                                    row0_k_cand, cfg_.output_multiplier)) {
                     return false;
                 }
             }
@@ -1618,7 +1640,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         if (out_conf_exp) std::memcpy(out_conf_exp, h_out_conf_exp_, static_cast<size_t>(D1) * sizeof(float));
         if (out_pos0_alt_tok) *out_pos0_alt_tok = h_out_draft_[D1];
         if (out_pos0_alt_prob) *out_pos0_alt_prob = h_out_probs_[D1];
-        if (stochastic && D1 + 4u <= 16u) {
+        if (stochastic && D1 + 4u <= 16u && (!tree_cfg || !tree_cfg->tree_enabled)) {
             last_stoch_alt_.b0_tok = h_out_draft_[D1];
             last_stoch_alt_.b1_tok = h_out_draft_[D1 + 1u];
             last_stoch_alt_.h0 = h_out_probs_[D1];
@@ -1651,7 +1673,38 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                               out_draft, out_probs, out_conf, out_conf_exp);
         }
     }
-    return true;
+
+    // Pass 2 (iterative denoising): replace the MASK embeddings with Pass 1's predictions and rerun the
+    // drafter at the same positions. Tree drafts stay single-pass.
+    const bool linear_draft = (tree_cfg == nullptr || tree_cfg->tree_enabled == 0u);
+    if (in_refine_pass_ || !linear_draft || denoise_passes() < 2u) return true;
+
+    const uint16_t* mask_row = emb_table + static_cast<size_t>(cfg_.mask_token_id) * H;
+    for (uint32_t t = 1; t < B; ++t) {
+        const int32_t tok = out_draft[t - 1u];
+        const bool valid = tok >= 0 && static_cast<uint32_t>(tok) < cfg_.vocab_size;
+        std::memcpy(h_emb_ + static_cast<size_t>(t) * H,
+                    valid ? emb_table + static_cast<size_t>(tok) * H : mask_row, H * sizeof(uint16_t));
+    }
+    const uint64_t tail_bytes = static_cast<uint64_t>(D1) * H * sizeof(uint16_t);
+    if (!cuda_copy_h2d_async(d_emb_bf16_ + H, h_emb_ + H, tail_bytes, stream, err)) return false;
+
+    constexpr uint64_t kRefineSeedSalt = 0x9E3779B97F4A7C15ull;
+    in_refine_pass_ = true;
+    const bool ok = draft(anchor_tok, pos, target_w, d_logits_buf, stream, out_draft, err, out_probs, out_dists,
+                          draft_temp, draft_top_p, draft_seed ^ kRefineSeedSalt, target_top_k, rep_penalty,
+                          pen_ids_dev, pen_counts_dev, n_pen, beta_low_h, beta_high_h, fixed_mult,
+                          out_gpu_stoch_used, out_pos0_alt_tok, out_pos0_alt_prob, beta_low_h_p1, beta_high_h_p1,
+                          tree_cfg, out_tree, out_conf, out_conf_exp, top_p_p0_high_h);
+    in_refine_pass_ = false;
+    if (!ok) {
+        mask_init_emb_key_ = nullptr;
+        return false;
+    }
+    for (uint32_t t = 1; t < B; ++t) {
+        std::memcpy(h_emb_ + static_cast<size_t>(t) * H, mask_row, H * sizeof(uint16_t));
+    }
+    return cuda_copy_h2d_async(d_emb_bf16_ + H, h_emb_ + H, tail_bytes, stream, err);
 }
 
 bool DFlash2Drafter::copy_draft_dist_slot(uint32_t dst_slot,

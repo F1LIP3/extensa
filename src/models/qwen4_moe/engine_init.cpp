@@ -565,6 +565,8 @@ void Qwen4Engine::release() {
     // never races a thread, and a Qwen4Weights reused with direct_ple_explicit=true never keeps stale RAM mappings
     // (init() re-opens and re-probes them when the RAM-resident policy still applies).
     if (shared_.w != nullptr) shared_.w->ple.close_ram_mappings();
+    // Persist the cross-request suffix cache on clean shutdown / idle-sleep teardown.
+    flush_suffix_cache();
     shared_.w = nullptr;
     shared_.drafter = nullptr;
     seq_.engine_state = EngineState::Uninitialized;
@@ -631,6 +633,13 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     // prime it, but no-drafter + unscreened runs would otherwise keep the small HC grid on RTX 5090-class GPUs).
     ops::cache_decode_grid_hint();
     suffix_cache_.cache_env_setting();
+    {
+        const std::string env_path = CrossRequestSuffixCache::env_cache_path();
+        if (!env_path.empty()) {
+            suffix_cache_path_ = env_path;
+            suffix_cache_save_interval_ = CrossRequestSuffixCache::env_save_interval();
+        }
+    }
     (void) device_join_spin_us();
     (void) ops::moe_stream8_enabled();
     if (!cuda_event_create(dev_.ev_router, err)) return false;

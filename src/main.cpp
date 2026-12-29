@@ -10,6 +10,7 @@
 #include "extensa/core/safetensors.hpp"
 #include "extensa/core/sampling.hpp"
 #include "extensa/core/runtime_config.hpp"
+#include "extensa/core/spec_rej_log.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/kit/model_runner.hpp"
 #include "extensa/server/engine_iface.hpp"
@@ -364,7 +365,9 @@ int cmd_generate_qwen4(const std::string& model_dir,
                        bool json_object_mode,
                        const std::string& json_schema_file,
                        const extensa::ExpertStoreOptions& expert_store,
-                       const extensa::DiskPrefixCacheOptions& prefix_cache_opts) {
+                       const extensa::DiskPrefixCacheOptions& prefix_cache_opts,
+                       const std::string& suffix_cache_path,
+                       const std::string& suffix_seed_dir) {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
@@ -476,6 +479,29 @@ int cmd_generate_qwen4(const std::string& model_dir,
             std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
         }
     }
+    // Cross-request suffix cache: disk persistence + repo seeding.
+    {
+        const std::string sc_path = !suffix_cache_path.empty()
+            ? suffix_cache_path
+            : CrossRequestSuffixCache::env_cache_path();
+        const std::string sc_seed = !suffix_seed_dir.empty()
+            ? suffix_seed_dir
+            : CrossRequestSuffixCache::env_seed_dir();
+        if (!sc_path.empty() || !sc_seed.empty()) {
+            const bool dense_bf16 = extensa::env::parse_env_bool("EXTENSA_DENSE_BF16", false);
+            const uint32_t dense_pol_bits = dense_packing_fingerprint_bits(dev, dense_bf16);
+            const uint64_t model_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
+                                                                drafter ? dflash_dir : "", dense_bf16, dense_pol_bits);
+            if (!sc_path.empty()) {
+                eng.configure_suffix_cache_persistence(sc_path, model_fp);
+            } else {
+                eng.suffix_cache().set_model_fingerprint(model_fp);
+            }
+            if (!sc_seed.empty()) {
+                eng.seed_suffix_cache_from_dir(sc_seed, tok);
+            }
+        }
+    }
     const std::string warm_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Read, {}, lora_dir);
     uint32_t warm_loaded = 0;
     const auto t_warm0 = std::chrono::steady_clock::now();
@@ -495,13 +521,13 @@ int cmd_generate_qwen4(const std::string& model_dir,
     const auto t_pf0 = std::chrono::steady_clock::now();
     size_t prefill_tok_count = prompt_ids.size();
     uint32_t prefill_cached_toks = 0;
+    std::vector<int32_t> expanded_prompt_ids;
     if (!images.empty()) {
-        std::vector<int32_t> expanded_ids;
-        if (!eng.prefill_multimodal_cached(prompt_ids, images, expanded_ids, prefill_cached_toks, err)) {
+        if (!eng.prefill_multimodal_cached(prompt_ids, images, expanded_prompt_ids, prefill_cached_toks, err)) {
             std::fprintf(stderr, "multimodal prefill error: %s\n", err.c_str());
             return 1;
         }
-        prefill_tok_count = expanded_ids.size();
+        prefill_tok_count = expanded_prompt_ids.size();
     } else if (eng.disk_prefix_cache_enabled()) {
         if (!eng.prefill_cached(prompt_ids, prefill_cached_toks, err)) {
             std::fprintf(stderr, "prefill error: %s\n", err.c_str());
@@ -569,11 +595,21 @@ int cmd_generate_qwen4(const std::string& model_dir,
     }
 
     double dec_sec = 0.0;
+    extensa::core::SpecRejLog::begin_request();
     if (!kit::run_generate_loop(eng, tok, max_tokens, sp,
                                 Qwen4A3BShape::kEosTokenId, Qwen4A3BShape::kEotTokenId,
                                 grammar_runner.get(), generated, dec_sec, err)) {
         std::fprintf(stderr, "\ndecode error: %s\n", err.c_str());
         return 1;
+    }
+    if (extensa::core::SpecRejLog::enabled()) {
+        const auto& full_prompt = expanded_prompt_ids.empty() ? prompt_ids : expanded_prompt_ids;
+        std::vector<int32_t> token_ids;
+        token_ids.reserve(full_prompt.size() + generated.size());
+        token_ids.insert(token_ids.end(), full_prompt.begin(), full_prompt.end());
+        token_ids.insert(token_ids.end(), generated.begin(), generated.end());
+        extensa::core::SpecRejLog::flush_request("cli-generate", static_cast<uint32_t>(full_prompt.size()),
+                                                 sp.temperature, token_ids);
     }
     std::printf("\n");
     const auto ds = eng.stats();
@@ -671,6 +707,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
             std::fprintf(stderr, "[extensa] prefix-cache flush warning: %s\n", ferr.c_str());
         }
     }
+    eng.flush_suffix_cache();
     const auto save_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Write, {}, lora_dir);
     if (!save_path.empty()) {
         std::string serr;
@@ -803,7 +840,9 @@ int cmd_serve_qwen4(const std::string& model_dir,
                     uint32_t ple_cache_mb,
                     const extensa::ExpertStoreOptions& expert_store,
                     extensa::DiskPrefixCacheOptions prefix_cache_opts,
-                    bool prefix_cache_explicit) {
+                    bool prefix_cache_explicit,
+                    const std::string& suffix_cache_path,
+                    const std::string& suffix_seed_dir) {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
@@ -951,6 +990,28 @@ int cmd_serve_qwen4(const std::string& model_dir,
                 std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
             }
         }
+        // Cross-request suffix cache: disk persistence + repo seeding.
+        {
+            const std::string sc_path = !suffix_cache_path.empty()
+                ? suffix_cache_path
+                : CrossRequestSuffixCache::env_cache_path();
+            const std::string sc_seed = !suffix_seed_dir.empty()
+                ? suffix_seed_dir
+                : CrossRequestSuffixCache::env_seed_dir();
+            if (!sc_path.empty() || !sc_seed.empty()) {
+                const uint32_t dense_pol_bits = dense_packing_fingerprint_bits(dev, dense_bf16);
+                const uint64_t sc_model_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
+                                                                       next.drafter ? dflash_dir : "", dense_bf16, dense_pol_bits);
+                if (!sc_path.empty()) {
+                    next.engine->configure_suffix_cache_persistence(sc_path, sc_model_fp);
+                } else {
+                    next.engine->suffix_cache().set_model_fingerprint(sc_model_fp);
+                }
+                if (!sc_seed.empty()) {
+                    next.engine->seed_suffix_cache_from_dir(sc_seed, tok);
+                }
+            }
+        }
         const std::string warm_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Read, {}, lora_dir);
         uint32_t warm_loaded = 0;
         const auto t_warm0 = std::chrono::steady_clock::now();
@@ -1049,6 +1110,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                 std::fprintf(stderr, "[extensa] prefix-cache flush warning: %s\n", cerr.c_str());
             }
         }
+        bundle.engine->flush_suffix_cache();
         const auto save_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Write, {}, lora_dir);
         if (!save_path.empty()) {
             std::string serr;
@@ -1455,7 +1517,7 @@ int main(int argc, char** argv) {
                                       pretokenized_ids, opts.image_paths, opts.effort, opts.ctx_tokens, opts.q4_kv, opts.kv_mode_explicit,
                                       opts.max_tokens, opts.temperature, opts.top_p, opts.top_k, opts.rep_penalty, opts.seed, opts.direct_ple, opts.raw_prompt,
                                       opts.profile, opts.vram_headroom_mib, opts.vram_headroom_explicit, opts.ple_cache_mb, opts.json_object_mode, opts.json_schema_file,
-                                      expert_store, prefix_cache_opts);
+                                      expert_store, prefix_cache_opts, opts.suffix_cache_path, opts.suffix_seed_dir);
         }
         if (opts.cmd == "dump-logits") {
             if ((opts.prompt.empty() && pretokenized_ids.empty()) || opts.out_path.empty()) {
@@ -1472,7 +1534,7 @@ int main(int argc, char** argv) {
                                    opts.expert_profile, opts.host, opts.port,
                                    eff_name, opts.api_key_file, opts.cors_origin, opts.idle_sleep_sec, opts.lazy_start, opts.sse_keepalive_ms, serve_temp, opts.top_p, opts.top_k, opts.effort,
                                    opts.ctx_tokens, opts.q4_kv, opts.kv_mode_explicit, opts.direct_ple, opts.vram_headroom_mib, opts.vram_headroom_explicit, opts.ple_cache_mb,
-                                   expert_store, prefix_cache_opts, prefix_cache_explicit);
+                                   expert_store, prefix_cache_opts, prefix_cache_explicit, opts.suffix_cache_path, opts.suffix_seed_dir);
         }
 #else
         std::fprintf(stderr,

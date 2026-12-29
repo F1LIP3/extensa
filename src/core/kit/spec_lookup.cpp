@@ -1351,6 +1351,8 @@ void CrossRequestSuffixCache::clear() {
     total_recorded_ = 0ull;
     total_proposals_ = 0ull;
     total_accepted_ = 0ull;
+    dirty_ = false;
+    requests_since_save_ = 0u;
 }
 
 void CrossRequestSuffixCache::record_output(const int32_t* tokens, size_t count) {
@@ -1383,6 +1385,40 @@ void CrossRequestSuffixCache::record_output(const int32_t* tokens, size_t count)
         }
         ++pos_;
     }
+    dirty_ = true;
+}
+
+void CrossRequestSuffixCache::seed_tokens(const int32_t* tokens, size_t count) {
+    if (tokens == nullptr || count == 0u) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!is_enabled_unlocked()) return;
+    if (ring_.empty()) ring_.assign(kCapacity, kSentinel);
+    if (pos_ > 0ull && ring_[(pos_ - 1ull) & kMask] != kSentinel) {
+        ring_[pos_ & kMask] = kSentinel;
+        ++pos_;
+    }
+    size_t run_len = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        const int32_t tok = tokens[i];
+        if (tok < 0) {
+            ring_[pos_ & kMask] = kSentinel;
+            ++pos_;
+            run_len = 0u;
+            continue;
+        }
+        ring_[pos_ & kMask] = tok;
+        ++run_len;
+        ++total_recorded_;
+        if (i + 1u < count && tokens[i + 1u] >= 0) {
+            for (size_t w = 0u; w < kWindows.size(); ++w) {
+                const uint32_t len = kWindows[w];
+                if (run_len < len) continue;
+                tables_[w].insert(window_hash(tokens + i + 1u - len, len), pos_);
+            }
+        }
+        ++pos_;
+    }
+    dirty_ = true;
 }
 
 CrossRequestSuffixCache::Proposal CrossRequestSuffixCache::propose(const int32_t* context,

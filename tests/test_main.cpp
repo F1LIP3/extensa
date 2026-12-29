@@ -14,6 +14,7 @@ void test_tool_choice_runner();
 void test_anthropic_protocol();
 void test_gemini_protocol();
 void test_runtime_config_env();
+void test_spec_rej_log();
 void test_http_transport_helpers();
 void test_cpu_topology_physical_cores();
 void test_iouring_timeout_and_pread_fallback();
@@ -26,6 +27,12 @@ void test_sleeping_weights();
 void test_ple_cache_layout();
 namespace extensa::tests::nvfp4_scale { void test_release_memory_plans(); }
 void test_stochastic_tree_distribution();
+void test_suffix_cache_persistence_roundtrip();
+void test_suffix_cache_corrupt_and_wrong_model();
+void test_suffix_cache_repo_seeding();
+void test_suffix_cache_dirty_tracking();
+void test_dflash2_checkpoint_config();
+void test_dflash_passes_parsing();
 namespace extensa::tests { void test_short_prefill_hybrid_threshold(); }
 #endif
 void test_stop_sequence_filter_and_host_mem();
@@ -145,6 +152,7 @@ constexpr TestCase cases[] = {
     test_case<test_anthropic_protocol>("anthropic_protocol", TestDomain::Cpu),
     test_case<test_gemini_protocol>("gemini_protocol", TestDomain::Cpu),
     test_case<test_runtime_config_env>("runtime_config_env", TestDomain::Cpu),
+    test_case<test_spec_rej_log>("spec_rej_log", TestDomain::Cpu),
     test_case<test_http_transport_helpers>("http_transport_helpers", TestDomain::Cpu),
     test_case<test_cpu_topology_physical_cores>("cpu_topology_physical_cores", TestDomain::Cpu),
     test_case<test_iouring_timeout_and_pread_fallback>("iouring_timeout_and_pread_fallback", TestDomain::Cpu),
@@ -157,6 +165,12 @@ constexpr TestCase cases[] = {
     test_case<test_ple_cache_layout>("ple_cache_layout", TestDomain::Cpu),
     test_case<extensa::tests::nvfp4_scale::test_release_memory_plans>("release_memory_plans", TestDomain::Cpu),
     test_case<test_stochastic_tree_distribution>("stochastic_tree_distribution", TestDomain::Cpu),
+    test_case<test_suffix_cache_persistence_roundtrip>("suffix_cache_persistence_roundtrip", TestDomain::Cpu),
+    test_case<test_suffix_cache_corrupt_and_wrong_model>("suffix_cache_corrupt_and_wrong_model", TestDomain::Cpu),
+    test_case<test_suffix_cache_repo_seeding>("suffix_cache_repo_seeding", TestDomain::Cpu),
+    test_case<test_suffix_cache_dirty_tracking>("suffix_cache_dirty_tracking", TestDomain::Cpu),
+    test_case<test_dflash2_checkpoint_config>("dflash2_checkpoint_config", TestDomain::Cpu),
+    test_case<test_dflash_passes_parsing>("dflash_passes_parsing", TestDomain::Cpu),
     test_case<extensa::tests::test_short_prefill_hybrid_threshold>("short_prefill_hybrid_threshold", TestDomain::Cpu),
 #endif
     test_case<test_stop_sequence_filter_and_host_mem>("stop_sequence_filter_and_host_mem", TestDomain::Cpu),

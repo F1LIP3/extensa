@@ -39,8 +39,12 @@ struct DFlash2Config {
     uint32_t conv_group_size{16};
     uint32_t selector_rank{256};
     uint32_t selector_top_k{16};
+    float output_multiplier{1.0f};
+    bool tree_enabled{false};
     std::vector<uint32_t> target_layer_ids;
 };
+
+bool load_dflash2_config(const std::string& dflash_dir, DFlash2Config& out, std::string& err);
 
 struct DFlash2LayerWeights {
     ops::Nvfp4Matrix q;      // Four-over-Six NVFP4 [2048, 2048]
@@ -65,8 +69,16 @@ struct DFlash2LayerWeights {
 using ::extensa::kit::SamSkipController;
 using ::extensa::kit::SpecCostModel;
 
+// EXTENSA_DFLASH_PASSES: iterative denoising passes per draft. "1"/"2" force; anything else is auto (0).
+uint32_t parse_dflash_passes(const char* value);
+// Auto defaults to 1 everywhere (stock MASK-trained drafters regress on pass 2); EXTENSA_DFLASH_PASSES=2 is opt-in.
+uint32_t resolve_dflash_passes(uint32_t mode, bool experts_resident);
+
 class DFlash2Drafter {
 public:
+    void set_experts_resident(bool resident) { experts_resident_ = resident; }
+    uint32_t denoise_passes() const { return resolve_dflash_passes(passes_mode_, experts_resident_); }
+
     DFlash2Drafter() = default;
     ~DFlash2Drafter();
 
@@ -383,6 +395,9 @@ private:
     std::unique_ptr<tokenizer::TiktokenTokenizer> shadow_tok_;
     std::string shadow_tok_dir_;
     bool shadow_tok_tried_{false};
+    uint32_t passes_mode_{0};
+    bool experts_resident_{true};
+    bool in_refine_pass_{false};
 };
 
 

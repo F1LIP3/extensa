@@ -91,6 +91,7 @@ bool cli_flag_takes_value(std::string_view a) {
         "--rep-penalty", "--seed", "--host", "--port", "--model-name", "--api-key-file", "--cors-origin",
         "--idle-sleep", "--sse-keepalive-ms", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
         "--min-p", "--dense-mode", "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from", "--prefill-stride",
+        "--suffix-cache-path", "--suffix-seed-dir",
     };
     for (const auto f : kValueFlags) {
         if (a == f) return true;
@@ -191,6 +192,7 @@ std::string cli_usage() {
         "                      [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple|--direct-ple] [--raw] [--profile]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N] [--json-object | --json-schema PATH]\n"
         "                      [--expert-profile PATH] [--deterministic-promotions]\n"
+        "                      [--suffix-cache-path PATH] [--suffix-seed-dir DIR]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16] [--ple-cache-mb N] [--rows-from R] [--prefill-stride N]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
@@ -198,6 +200,7 @@ std::string cli_usage() {
         "                      [--lazy-start] [--sse-keepalive-ms N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4|fp8|bf16] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
+        "                      [--suffix-cache-path PATH] [--suffix-seed-dir DIR]\n"
         "  extensa doctor      Print system diagnostics for bug reports\n"
         "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME] [--api-key KEY] [--ctx N] [--config-path PATH])\n"
         "  extensa --help | --version\n"
@@ -418,6 +421,10 @@ CliParseResult parse_cli_args(int argc, const char* const* argv) {
             opts.prefix_cache_dir = argv[++i];
         } else if (a == "--prefix-cache-disk-mib" && i + 1 < argc) {
             opts.prefix_cache_disk_mib = argv[++i];
+        } else if (a == "--suffix-cache-path" && i + 1 < argc) {
+            opts.suffix_cache_path = argv[++i];
+        } else if (a == "--suffix-seed-dir" && i + 1 < argc) {
+            opts.suffix_seed_dir = argv[++i];
         } else if (a == "--dense-mode" && i + 1 < argc) {
             opts.dense_mode = argv[++i];
         } else if (a == "--min-p" && i + 1 < argc) {

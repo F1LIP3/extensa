@@ -167,7 +167,7 @@ struct alignas(8) TreeSpecDesc {
     uint8_t load_slot0_mask{0u};
     uint8_t load_slot1_mask{0u};
     uint8_t det_mask{0u};
-    uint8_t flags{0u};
+    uint8_t flags{0u};  // bit 0: active non-linear tree, bit 1: uses slot 1, bit 2: final root branch is SAM
     uint8_t parent[8]{};
     uint8_t depth[8]{};
     uint8_t child_mask[8]{};
@@ -187,6 +187,10 @@ struct alignas(8) TreeSpecDesc {
 
     EXTENSA_TREE_HD bool has_slot1() const {
         return (load_slot1_mask != 0u);
+    }
+
+    EXTENSA_TREE_HD bool has_sam_branch() const {
+        return (flags & 4u) != 0u;
     }
 
     EXTENSA_TREE_HD bool is_det(uint32_t node) const {
@@ -319,6 +323,8 @@ struct alignas(16) DraftTreeConfig {
     float sibling_discount{0.72f};
     float sigma[8]{0.70f, 0.65f, 0.60f, 0.55f, 0.50f, 0.45f, 0.40f, 0.35f};
     uint32_t min_nodes{3u};
+    float gpu_var_ms_per_tok{0.0f};
+    float slot_cal[8]{1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 };
 static_assert(sizeof(DraftTreeConfig) <= 256u, "DraftTreeConfig must fit in 256-byte pinned staging slot");
 
@@ -327,7 +333,9 @@ EXTENSA_TREE_HD TreeSpecDesc select_optimal_tree_topology(const DraftTreeConfig&
                                                           float H0,
                                                           const float* root_top_probs,
                                                           uint32_t root_top_cnt,
-                                                          uint32_t max_nodes_override = 0u) {
+                                                          uint32_t max_nodes_override = 0u,
+                                                          const float* slot_probs = nullptr,
+                                                          uint32_t slot_probs_cnt = 0u) {
     const uint32_t raw_max = (max_nodes_override > 0u && max_nodes_override < cfg.max_nodes)
                                  ? max_nodes_override
                                  : cfg.max_nodes;
@@ -339,8 +347,22 @@ EXTENSA_TREE_HD TreeSpecDesc select_optimal_tree_topology(const DraftTreeConfig&
         return TreeSpecDesc::make_linear(max_n);
     }
 
+    float cal_p[8]{};
+    const bool has_slot_p = (slot_probs != nullptr && slot_probs_cnt > 0u);
+    for (uint32_t d = 0u; d < 8u; ++d) {
+        if (has_slot_p && d < slot_probs_cnt) {
+            const float rp_d = fminf(0.99f, fmaxf(0.01f, slot_probs[d]));
+            const float sc_d = (cfg.slot_cal[d] > 0.0f) ? cfg.slot_cal[d] : 1.0f;
+            cal_p[d] = fminf(0.99f, fmaxf(0.02f, rp_d * sc_d));
+        } else {
+            cal_p[d] = fminf(0.95f, fmaxf(0.15f, cfg.sigma[d]));
+        }
+    }
+
     const float alpha_h0 = fminf(0.98f, fmaxf(0.22f, 1.0f - 0.16f * H0));
-    const float a0_base = fminf(0.98f, fmaxf(0.20f, 0.55f * alpha_h0 + 0.45f * cfg.sigma[0]));
+    const float a0_base = has_slot_p
+                              ? fminf(0.98f, fmaxf(0.20f, 0.70f * cal_p[0] + 0.30f * alpha_h0))
+                              : fminf(0.98f, fmaxf(0.20f, 0.55f * alpha_h0 + 0.45f * cfg.sigma[0]));
 
     float rp[4] = {0.50f, 0.20f, 0.10f, 0.06f};
     if (root_top_probs != nullptr && root_top_cnt > 0u) {
@@ -357,27 +379,25 @@ EXTENSA_TREE_HD TreeSpecDesc select_optimal_tree_topology(const DraftTreeConfig&
 
     float root_sib_cap[4]{};
     root_sib_cap[0] = a0_base;
-    float rem_mass = fmaxf(0.0f, 0.96f - root_sib_cap[0]);
-    float cum_rp = rp[0];
+    const float cal_ratio = fminf(0.85f, fmaxf(0.35f, a0_base / fmaxf(rp[0], 0.25f)));
+    static constexpr float kSibRankDecay[4] = {1.0f, 0.62f, 0.45f, 0.32f};
+    float rem_mass = fmaxf(0.0f, 0.85f - root_sib_cap[0]);
     for (uint32_t j = 1u; j < 4u; ++j) {
-        const float denom = fmaxf(0.15f, 1.0f - cum_rp);
-        const float frac = fminf(0.65f, (rp[j] / denom) * (1.0f + 0.15f * H0));
-        const float cap = rem_mass * frac;
-        root_sib_cap[j] = fminf(rem_mass, cap);
-        rem_mass = fmaxf(0.0f, rem_mass - root_sib_cap[j]);
-        cum_rp = fminf(0.99f, cum_rp + rp[j]);
+        const float cap = fminf(rem_mass, rp[j] * cal_ratio * kSibRankDecay[j]);
+        root_sib_cap[j] = cap;
+        rem_mass = fmaxf(0.0f, rem_mass - cap);
     }
 
     float cont_p[8]{};
     for (uint32_t d = 0u; d < 8u; ++d) {
-        const float s = (d < 8u) ? cfg.sigma[d] : 0.40f;
-        cont_p[d] = fminf(0.95f, fmaxf(0.15f, s));
+        cont_p[d] = cal_p[d];
     }
     const float d2_fork_gain = fminf(0.35f, fmaxf(0.03f, (1.0f - cont_p[1]) * (0.20f + 0.10f * H0)));
 
     const float fixed_ov = fmaxf(0.1f, cfg.draft_overhead_ms + cfg.verify_fixed_ms);
     const float var_unit = fmaxf(0.0f, cfg.verify_var_unit_ms);
-    const float sib_disc = fminf(1.0f, fmaxf(0.85f, cfg.sibling_discount));
+    const float gpu_slope = fmaxf(0.0f, cfg.gpu_var_ms_per_tok);
+    const float sib_disc = fminf(1.0f, fmaxf(0.50f, cfg.sibling_discount));
 
     auto eval_tree = [&](const TreeSpecDesc& t) -> float {
         float reach[8]{};
@@ -402,9 +422,15 @@ EXTENSA_TREE_HD TreeSpecDesc select_optimal_tree_topology(const DraftTreeConfig&
             exp_tok += reach[v];
             w_eff += (rank == 0u) ? 1.0f : sib_disc;
         }
-        const float gpu_lin = 0.015f * cfg.verify_fixed_ms * static_cast<float>(t.n_nodes > 2u ? (t.n_nodes - 2u) : 0u);
-        const float cpu_var = var_unit * powf(w_eff, 0.75f);
-        const float step_ms = fmaxf(0.1f, fixed_ov + gpu_lin + cpu_var);
+        float step_ms = 0.1f;
+        if (gpu_slope > 0.0f && var_unit < 0.05f) {
+            const float gpu_base = fmaxf(0.50f * cfg.verify_fixed_ms, cfg.verify_fixed_ms - 4.5f * gpu_slope);
+            step_ms = fmaxf(0.1f, cfg.draft_overhead_ms + gpu_base + gpu_slope * w_eff);
+        } else {
+            const float gpu_lin = 0.015f * cfg.verify_fixed_ms * static_cast<float>(t.n_nodes > 2u ? (t.n_nodes - 2u) : 0u);
+            const float cpu_var = var_unit * powf(w_eff, 0.75f);
+            step_ms = fmaxf(0.1f, fixed_ov + gpu_lin + cpu_var);
+        }
         return exp_tok / step_ms;
     };
 
@@ -420,13 +446,24 @@ EXTENSA_TREE_HD TreeSpecDesc select_optimal_tree_topology(const DraftTreeConfig&
         }
     }
 
-    if (H0 >= 1.15f && rp[0] < 0.62f && max_n >= 4u) {
+    if (H0 >= 0.95f && rp[0] < 0.68f && max_n >= 4u) {
+        const float branch_thresh = best_rate * 1.005f;
         const uint32_t v_lo = (min_n > 4u) ? min_n : 4u;
         for (uint32_t n = v_lo; n <= max_n; ++n) {
+            for (uint32_t vb = 1u; vb <= 2u; ++vb) {
+                if (n <= vb + 1u) continue;
+                const TreeSpecDesc cand = TreeSpecDesc::make_two_branch(n - vb, vb);
+                const float r = eval_tree(cand);
+                if (r > best_rate && r > branch_thresh) {
+                    best_rate = r;
+                    best = cand;
+                }
+            }
             for (uint32_t tpl = 1u; tpl < TreeSpecDesc::kNumTemplates; ++tpl) {
                 const TreeSpecDesc cand = TreeSpecDesc::make_template(tpl, n);
+                if (!cand.has_branch()) continue;
                 const float r = eval_tree(cand);
-                if (r > best_rate) {
+                if (r > best_rate && r > branch_thresh) {
                     best_rate = r;
                     best = cand;
                 }

@@ -65,7 +65,80 @@
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+static void test_dflash2_bidirectional_swa() {
+    using namespace extensa;
+    namespace D = models::qwen4_moe::dflash2_kernels;
+    constexpr uint32_t kT = 8, kKv = 2, kHead = 128, kWindow = 512, kCap = 576;
+    constexpr uint32_t kMaxQ = 16, kRingElems = kCap * kKv * kHead;
+    constexpr uint32_t kScratch = kT * kMaxQ * 130u * 16u;
+    std::string err;
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(4ull << 20, err), err.c_str());
+    auto* q = static_cast<float*>(arena.alloc(kT * kMaxQ * kHead * sizeof(float), 256));
+    auto* out = static_cast<float*>(arena.alloc(kT * kMaxQ * kHead * sizeof(float), 256));
+    auto* k = static_cast<uint16_t*>(arena.alloc(kRingElems * sizeof(uint16_t), 256));
+    auto* v = static_cast<uint16_t*>(arena.alloc(kRingElems * sizeof(uint16_t), 256));
+    auto* scales = static_cast<uint16_t*>(arena.alloc(kCap * kKv * sizeof(uint16_t), 256));
+    auto* scratch = static_cast<float*>(arena.alloc(kScratch * sizeof(float), 256));
+    auto* pos_dev = static_cast<int32_t*>(arena.alloc(sizeof(int32_t), 256));
+
+    const std::vector<float> q_zero(kT * kMaxQ * kHead, 0.0f);
+    const std::vector<uint16_t> k_zero(kRingElems, 0);
+    const std::vector<uint16_t> ones(kCap * kKv, ops::detail::f32_to_f16_scalar_rn(1.0f));
+    EXTENSA_ASSERT(cuda_copy_h2d(q, q_zero.data(), q_zero.size() * sizeof(float), err));
+    EXTENSA_ASSERT(cuda_copy_h2d(k, k_zero.data(), k_zero.size() * sizeof(uint16_t), err));
+    EXTENSA_ASSERT(cuda_copy_h2d(scales, ones.data(), ones.size() * sizeof(uint16_t), err));
+
+    void* stream = nullptr;
+    EXTENSA_ASSERT_MSG(cuda_stream_create(stream, err), err.c_str());
+    for (bool int8_ring : {false, true}) {
+        auto upload_v = [&]<class Elem>(Elem one) {
+            std::vector<Elem> values(kRingElems, 0);
+            for (size_t cell : {5u, 7u}) {
+                std::fill_n(values.data() + cell * kKv * kHead, kKv * kHead, one);
+            }
+            EXTENSA_ASSERT(cuda_copy_h2d(v, values.data(), values.size() * sizeof(Elem), err));
+        };
+        if (int8_ring) upload_v(int8_t{1});
+        else upload_v(extensa::tests::f32_to_bf16_rn(1.0f));
+
+        struct Dispatch { uint32_t heads; bool split; };
+        for (auto [heads, split] : {Dispatch{2, false}, Dispatch{8, false}, Dispatch{8, true}, Dispatch{16, true}}) {
+            EXTENSA_ASSERT_MSG(cuda_stream_begin_capture(stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(D::sliding_window_gqa(
+                q, k, v, out, kT, 0, kWindow, kCap, /*causal=*/false, heads, kKv, kHead, stream, err,
+                pos_dev, split ? scratch : nullptr, split ? kScratch : 0u,
+                int8_ring ? scales : nullptr, int8_ring ? scales : nullptr), err.c_str());
+            void* graph = nullptr;
+            EXTENSA_ASSERT_MSG(cuda_stream_end_capture_instantiate(stream, graph, err), err.c_str());
+            std::vector<float> actual(kT * heads * kHead);
+            for (const int32_t pos : {0, static_cast<int32_t>(kCap - 2u)}) {
+                EXTENSA_ASSERT(cuda_copy_h2d(pos_dev, &pos, sizeof(pos), err));
+                EXTENSA_ASSERT_MSG(cuda_graph_launch(graph, stream, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+                EXTENSA_ASSERT(cuda_copy_d2h(actual.data(), out, actual.size() * sizeof(float), err));
+                for (uint32_t t = 0; t < kT; ++t) {
+                    const uint32_t visible = (pos == 0) ? kT : kWindow + kT - t - 1u;
+                    const float expected = ((pos == 0) ? 2.0f : 1.0f) / static_cast<float>(visible);
+                    for (size_t i = 0; i < heads * kHead; ++i) {
+                        const float value = actual[t * heads * kHead + i];
+                        if (!(std::fabs(value - expected) < 1e-5f)) {
+                            std::fprintf(stderr, "SWA heads=%u split=%d int8=%d pos=%d row=%u got=%g expected=%g\n",
+                                         heads, split, int8_ring, pos, t, value, expected);
+                            EXTENSA_ASSERT(false);
+                        }
+                    }
+                }
+            }
+            cuda_graph_exec_destroy(graph);
+        }
+    }
+    cuda_stream_destroy(stream);
+    std::printf("[PASS] dflash2_bidirectional_swa (BF16 and INT8, four dispatches, graph replay across ring wrap)\n");
+}
+
 void test_stochastic_tree_gpu_parity() {
+    test_dflash2_bidirectional_swa();
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     namespace K = extensa::models::qwen4_moe::kernels;
@@ -244,8 +317,6 @@ void test_stochastic_tree_gpu_parity() {
         sp.beta_high_h = 0.85f;
         sp.beta_low_h_p1 = 0.75f;
         sp.beta_high_h_p1 = 0.85f;
-        // The SAM splice still requires bit 0 internally, even with only 16 candidates.
-        sp.flags = 3u;
 
         DraftTreeConfig tcfg{};
         tcfg.max_nodes = 8u;
@@ -294,7 +365,7 @@ void test_stochastic_tree_gpu_parity() {
                 EXTENSA_ASSERT(h_odists[c - 1u].count == 1u && h_odists[c - 1u].probs[0] == 1.0f);
             }
         }
-        EXTENSA_ASSERT(found_sam);
+        EXTENSA_ASSERT(found_sam && h_otree.has_sam_branch());
         // Siblings of any internal node must be pairwise distinct (without replacement)!
         for (uint32_t u = 0u; u < h_otree.n_nodes; ++u) {
             std::vector<int32_t> sib_toks;
@@ -307,6 +378,24 @@ void test_stochastic_tree_gpu_parity() {
                 }
             }
         }
+
+        // The fixed SAM branch survives even when it shares its first token with a sampled sibling.
+        sp.eff_k = 1u;
+        tcfg.min_nodes = 5u;
+        tcfg.sam_alt_ids[0] = 0;
+        EXTENSA_ASSERT(cuda_copy_h2d(d_sp, &sp, sizeof(sp), err));
+        EXTENSA_ASSERT(cuda_copy_h2d(d_tcfg, &tcfg, sizeof(tcfg), err));
+        EXTENSA_ASSERT_MSG(D::lazy_sample_candidate_path(
+            d_cids, d_clp, d_clse, d_sel, d_pred, d_succ, d_anchor, d_sp, nullptr, nullptr,
+            kNPos, kCand, kRank, kVoc, d_otoks, d_oprobs, d_odists, nullptr, err, d_tcfg, d_otree), err.c_str());
+        EXTENSA_ASSERT(cuda_copy_d2h(h_otoks, d_otoks, sizeof(h_otoks), err));
+        EXTENSA_ASSERT(cuda_copy_d2h(&h_otree, d_otree, sizeof(h_otree), err));
+        EXTENSA_ASSERT(h_otree.has_sam_branch() && h_otoks[0] == 0 && !h_otree.is_det(1u));
+        bool duplicate_sam_root = false;
+        for (uint32_t c = 2u; c < h_otree.n_nodes; ++c) {
+            duplicate_sam_root |= h_otree.parent[c] == 0u && h_otree.is_det(c) && h_otoks[c - 1u] == 0;
+        }
+        EXTENSA_ASSERT(duplicate_sam_root);
     }
 
     // 3. PLE (BOTH fuse_v2 gated AND standard) + path_packed commit parity across ALL 4 root->leaf paths of T3!

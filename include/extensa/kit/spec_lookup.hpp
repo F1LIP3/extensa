@@ -273,6 +273,12 @@ private:
 // Cross-request 4-way set-associative suffix ring cache (~2.25 MiB lazily allocated).
 // O(1) 4-way LRU lookup over windows 8 and 4, thread-safe, strictly lossless at T=0 and T>0.
 // Toggle via EXTENSA_SUFFIX_CACHE=1/0 (default 1).
+//
+// Disk persistence via EXTENSA_SUFFIX_CACHE_PATH / --suffix-cache-path (binary format
+// "EXSC0001" + version + model fingerprint + FNV64 checksum + ring contents; atomic
+// tmp+rename write; warn-and-start-empty on mismatch/corrupt, never crash).
+// Repo seeding via EXTENSA_SUFFIX_SEED_DIR / --suffix-seed-dir (scans source files,
+// skips .git/build/node_modules/target/binaries/>256 KiB, caps at 2 MiB / <250 ms).
 class CrossRequestSuffixCache {
 public:
     static constexpr std::array<uint32_t, 2> kWindows{8u, 4u};
@@ -302,6 +308,23 @@ public:
 
     static bool env_enabled() {
         return extensa::env::parse_env_bool("EXTENSA_SUFFIX_CACHE", true);
+    }
+
+    // Disk persistence path (EXTENSA_SUFFIX_CACHE_PATH or --suffix-cache-path). Empty = disabled.
+    static std::string env_cache_path() {
+        return extensa::env::parse_env_string("EXTENSA_SUFFIX_CACHE_PATH");
+    }
+
+    // Repo/workspace seeding directory (EXTENSA_SUFFIX_SEED_DIR or --suffix-seed-dir). Empty = disabled.
+    static std::string env_seed_dir() {
+        return extensa::env::parse_env_string("EXTENSA_SUFFIX_SEED_DIR");
+    }
+
+    // Periodic save interval: save when dirty after this many record_output calls (0 = only on
+    // explicit flush/shutdown). Default 64 requests, capped so disk I/O never stalls decode.
+    static uint32_t env_save_interval() {
+        return static_cast<uint32_t>(
+            extensa::env::parse_env_i64("EXTENSA_SUFFIX_CACHE_SAVE_INTERVAL", 64, 0, 100000, /*clamp=*/true));
     }
 
     static double expected_accepted_for(double p, size_t count) noexcept {
@@ -337,6 +360,43 @@ public:
     uint64_t total_proposals() const noexcept;
     uint64_t total_accepted() const noexcept;
 
+    // --- Disk persistence (implemented in suffix_cache_persist.cpp) ---
+    void set_model_fingerprint(uint64_t fingerprint) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        model_fingerprint_ = fingerprint;
+    }
+
+    uint64_t model_fingerprint() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return model_fingerprint_;
+    }
+
+    bool save_to_file(const std::string& path, std::string& err);
+    bool load_from_file(const std::string& path, std::string& err);
+
+    bool is_dirty() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return dirty_;
+    }
+
+    void mark_clean() noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        dirty_ = false;
+        requests_since_save_ = 0u;
+    }
+
+    bool note_request_completed(uint32_t save_interval) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!dirty_) return false;
+        ++requests_since_save_;
+        return save_interval > 0u && requests_since_save_ >= save_interval;
+    }
+
+    void seed_tokens(const int32_t* tokens, size_t count);
+    void seed_tokens(const std::vector<int32_t>& tokens) {
+        seed_tokens(tokens.data(), tokens.size());
+    }
+
 private:
     struct HistoryTable {
         struct Slot {
@@ -371,6 +431,18 @@ private:
     uint64_t total_recorded_{0ull};
     uint64_t total_proposals_{0ull};
     uint64_t total_accepted_{0ull};
+    uint64_t model_fingerprint_{0ull};
+    bool dirty_{false};
+    uint32_t requests_since_save_{0u};
 };
+
+// Scan `dir` for source files (skipping .git/build/node_modules/target, binary files, and
+// files > 256 KiB; capped at 2 MiB total / 4096 files / 250 ms wall-clock), tokenize them
+// with `tokenizer`, and feed the token IDs into `cache` via seed_tokens(). Returns the
+// number of files seeded, or -1 with `err` set on failure. Implemented in suffix_cache_persist.cpp.
+int64_t seed_suffix_cache_from_directory(CrossRequestSuffixCache& cache,
+                                          const extensa::tokenizer::TiktokenTokenizer& tokenizer,
+                                          const std::string& dir,
+                                          std::string& err);
 
 }  // namespace extensa::kit

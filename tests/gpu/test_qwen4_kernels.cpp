@@ -2487,28 +2487,50 @@ void test_serial_decode_kernels() {
             auto* d_count = static_cast<uint32_t*>(arena.alloc(sizeof(count), 256));
             EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_supp, supp, sizeof(supp), err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_count, &count, sizeof(count), err), err.c_str());
-            EXTENSA_ASSERT_MSG(dflash2_kernels::df2_lmhead_bp_topk_lse(
-                q6, eff, d_supp, d_count, count, d_half, B, DK, static_cast<float*>(d_scratch),
-                d_got_ids, d_got_vals, d_lse, nullptr, err), err.c_str());
-            EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_ids.data(), d_got_ids, B * DK * sizeof(int32_t), err), err.c_str());
-            EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_vals.data(), d_got_vals, B * DK * sizeof(float), err), err.c_str());
-            EXTENSA_ASSERT_MSG(cuda_copy_d2h(lse.data(), d_lse, B * sizeof(float), err), err.c_str());
+            constexpr float mult = 1.25f;
+            float supp_logits[B * count];
+            float prefix_logits[B * eff];
             for (uint32_t b = 0; b < B; ++b) {
-                const float* row = logits.data() + b * R;
-                int32_t ids[DK];
-                for (uint32_t i = 0; i < eff; ++i) ids[i] = static_cast<int32_t>(i);
-                ids[eff] = supp[1];
-                std::sort(ids, ids + DK, [&](int32_t a, int32_t b_id) {
-                    return row[a] == row[b_id] ? a < b_id : row[a] > row[b_id];
-                });
-                double sum = 0.0;
-                for (int32_t id : ids) sum += std::exp(static_cast<double>(row[id]) - row[ids[0]]);
-                EXTENSA_ASSERT(std::fabs(lse[b] - (row[ids[0]] + std::log(sum))) < 1e-4);
-                for (uint32_t k = 0; k < DK; ++k) {
-                    EXTENSA_ASSERT(got_ids[b * DK + k] == ids[k]);
-                    EXTENSA_ASSERT(got_vals[b * DK + k] == row[ids[k]] - lse[b]);
+                std::copy_n(logits.data() + b * R, eff, prefix_logits + b * eff);
+                for (uint32_t i = 0; i < count; ++i) supp_logits[b * count + i] = logits[b * R + supp[i]];
+            }
+            auto* d_prefix = static_cast<float*>(arena.alloc(sizeof(prefix_logits), 256));
+            auto* d_supp_logits = static_cast<float*>(arena.alloc(sizeof(supp_logits), 256));
+            EXTENSA_ASSERT(cuda_copy_h2d(d_prefix, prefix_logits, sizeof(prefix_logits), err));
+            EXTENSA_ASSERT(cuda_copy_h2d(d_supp_logits, supp_logits, sizeof(supp_logits), err));
+
+            for (bool fused : {false, true}) {
+                if (fused) {
+                    EXTENSA_ASSERT_MSG(dflash2_kernels::df2_lmhead_bp_topk_lse(
+                        q6, eff, d_supp, d_count, count, d_half, B, DK, static_cast<float*>(d_scratch),
+                        d_got_ids, d_got_vals, d_lse, nullptr, err, mult), err.c_str());
+                } else {
+                    EXTENSA_ASSERT_MSG(dflash2_kernels::topk_logprobs(
+                        d_prefix, B, eff, DK, static_cast<float*>(d_scratch), d_got_ids, d_got_vals,
+                        nullptr, err, d_supp_logits, 0u, count, d_supp, d_count, R, d_lse, 0u, mult), err.c_str());
+                }
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_ids.data(), d_got_ids, B * DK * sizeof(int32_t), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_vals.data(), d_got_vals, B * DK * sizeof(float), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(lse.data(), d_lse, B * sizeof(float), err), err.c_str());
+                for (uint32_t b = 0; b < B; ++b) {
+                    const float* row = logits.data() + b * R;
+                    int32_t ids[DK];
+                    for (uint32_t i = 0; i < eff; ++i) ids[i] = static_cast<int32_t>(i);
+                    ids[eff] = supp[1];
+                    std::sort(ids, ids + DK, [&](int32_t a, int32_t b_id) {
+                        return row[a] == row[b_id] ? a < b_id : row[a] > row[b_id];
+                    });
+                    double sum = 0.0;
+                    for (int32_t id : ids) sum += std::exp(static_cast<double>(row[id] * mult) - row[ids[0]] * mult);
+                    EXTENSA_ASSERT(std::fabs(lse[b] - (row[ids[0]] * mult + std::log(sum))) < 1e-4);
+                    for (uint32_t k = 0; k < DK; ++k) {
+                        EXTENSA_ASSERT(got_ids[b * DK + k] == ids[k]);
+                        const float expected = row[ids[k]] * mult - lse[b];
+                        EXTENSA_ASSERT(std::fabs(got_vals[b * DK + k] - expected) < 1e-5f);
+                    }
                 }
             }
+            std::printf("[PASS] dflash2_output_multiplier (generic and fused top-k/LSE with vocabulary supplement)\n");
             ops::q6_unregister_bitplane(q6.blocks);
         }
     }

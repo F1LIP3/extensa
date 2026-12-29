@@ -1432,6 +1432,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         // keeps per-round mask changes from spawning duplicate (otherwise identical) graph buckets.
         TreeSpecDesc tree_key = tree;
         tree_key.det_mask = 0u;
+        tree_key.flags &= 3u;  // SAM metadata affects verification, never target compute.
         std::memcpy(gkey.tree_bytes.data(), &tree_key, sizeof(TreeSpecDesc));
 
         if (all_vram_g) {

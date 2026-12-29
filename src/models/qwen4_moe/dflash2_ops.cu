@@ -1536,7 +1536,8 @@ __global__ void topk_chunk_kernel(const float* __restrict__ logits,
                                   uint32_t row0_top_k,
                                   uint32_t n_lo_chunks,
                                   uint32_t n_chunks,
-                                  float* __restrict__ scratch) {
+                                  float* __restrict__ scratch,
+                                  float output_multiplier) {
     const uint32_t chunk = blockIdx.x;
     const uint32_t row = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -1576,7 +1577,7 @@ __global__ void topk_chunk_kernel(const float* __restrict__ logits,
             const int32_t sid = sp_ids[i];
             valid = (sid >= static_cast<int32_t>(vocab) && static_cast<uint32_t>(sid) < total_vocab);
         }
-        const float v = valid ? src[i] : -FLT_MAX;
+        const float v = valid ? src[i] * output_multiplier : -FLT_MAX;
         s_x[i] = v;
         if (valid) mx = fmaxf(mx, v);
     }
@@ -2342,13 +2343,62 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                     }
                 }
             } else {
-                // C1 / Wave 2: Tree mode — select causal 5+2 tree (H0 > thresh) OR 6-template DP at root!
+                // C1 / Wave 2: Tree mode — select optimal linear / 2-branch / 6-template tree at root using
+                // strictly causal per-slot probabilities matching SpecCostModel::draft_p_ema's exact scale!
+                // (dflash2.cpp sets legacy_noncausal_probs (flag bit 2), so draft_p_ema tracks exp(cand_lp).)
                 if (cur_u == 0u) {
                     const uint32_t t4 = min(eff_k, 4u);
                     for (uint32_t i = 0u; i < 4u; ++i) s_top4_nom[i] = (i < t4) ? (probs_nom[i] * inv_nom) : 0.0f;
+                    const uint32_t sp_cnt = min(n_pos, 8u);
+                    for (uint32_t sp_i = 0u; sp_i < sp_cnt; ++sp_i) {
+                        s_dot_b1[sp_i] = expf(fminf(0.0f, cand_lp[static_cast<size_t>(sp_i) * cand_stride]));
+                    }
                     uint32_t max_nodes_clamped = min(tree_cfg_dev->max_nodes, min(n_pos + 1u, TreeSpecDesc::kMaxNodes));
                     if (max_nodes_clamped < 2u) max_nodes_clamped = 2u;
-                    s_tree = select_optimal_tree_topology(*tree_cfg_dev, H_p, s_top4_nom, t4, max_nodes_clamped);
+                    s_tree = select_optimal_tree_topology(*tree_cfg_dev, H_p, s_top4_nom, t4, max_nodes_clamped,
+                                                          s_dot_b1, sp_cnt);
+                    // Fix the topology before sampling any siblings. Conditional replacement
+                    // based on their sampled IDs would change the published proposal laws.
+                    const uint32_t sam_len = min(tree_cfg_dev->sam_alt_len, 3u);
+                    if (sam_len > 0u) {
+                        uint32_t b = s_tree.n_nodes;
+                        uint32_t take = min(sam_len, max_nodes_clamped - b);
+                        if (take == 0u && s_tree.root_fork_mask != 0u) {
+                            b = 31u - static_cast<uint32_t>(__clz(static_cast<uint32_t>(s_tree.root_fork_mask)));
+                            take = min(sam_len, s_tree.n_nodes - b);
+                        } else if (take == 0u && s_tree.n_nodes >= 4u) {
+                            take = min(sam_len, min(2u, s_tree.n_nodes - 3u));
+                            b -= take;
+                        }
+                        uint8_t parents[TreeSpecDesc::kMaxNodes]{};
+                        for (uint32_t i = 1u; i < b; ++i) parents[i] = s_tree.parent[i];
+                        uint8_t det_mask = 0u;
+                        uint32_t node = b;
+                        for (; node < b + take; ++node) {
+                            const int32_t tok = tree_cfg_dev->sam_alt_ids[node - b];
+                            if (tok < 0 || static_cast<uint32_t>(tok) >= vocab_size) break;
+                            parents[node] = (node == b) ? 0u : static_cast<uint8_t>(node - 1u);
+                            det_mask |= static_cast<uint8_t>(1u << node);
+                            s_node_tok[node] = tok;
+                            const uint32_t slot = node - 1u;
+                            out_tokens[slot] = tok;
+                            if (out_probs != nullptr) out_probs[slot] = 0.55f;
+                            if (out_conf != nullptr) out_conf[slot] = 1.0f;
+                            if (out_conf_exp != nullptr) out_conf_exp[slot] = 1.0f;
+                            if (out_dists != nullptr) {
+                                DraftPosDist& dist = out_dists[slot];
+                                dist.count = 1u;
+                                dist.raw_count = 0u;
+                                dist.entropy = 0.0f;
+                                dist.ids[0] = tok;
+                                dist.probs[0] = 1.0f;
+                            }
+                        }
+                        if (node > b) {
+                            s_tree = TreeSpecDesc::from_parents(node, parents, det_mask);
+                            s_tree.flags |= 4u;
+                        }
+                    }
                 }
 
                 // Collect stochastic children of cur_u in topological order (SMEM s_kids avoids local stack spill)
@@ -2358,86 +2408,101 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                     if ((km >> c) & 1u) s_kids[n_kids++] = c;
                 }
 
-                float* q_rem = s_q_rem;
-                for (uint32_t i = 0u; i < cut; ++i) q_rem[i] = probs[i];
-                float rem_sum = 1.0f;
+                // Track cumulative proposed probability mass q_cov[i] across siblings 0..k-1 so sibling k >= 1
+                // samples from the residual-matched proposal max(0.10*q_nom, q_nom - q_cov) over unused candidates
+                // instead of renormalizing sharpened 0.60x q_A! 100% exact lossless under SpecTr-GBV / Sequoia.
+                float* q_cov = s_q_rem;
+                for (uint32_t i = 0u; i < eff_k; ++i) q_cov[i] = 0.0f;
                 uint64_t used_mask = 0ull;
 
                 for (uint32_t k = 0u; k < n_kids; ++k) {
                     const uint32_t c = s_kids[k];
                     const uint32_t d_idx = c - 1u;
-                    if (rem_sum > 1e-7f) {
-                        const float inv_r = 1.0f / rem_sum;
-                        uint32_t dc = 0u;
-                        uint32_t* orig_map = s_orig_map;
-                        float* qk_probs = s_qk_probs;
-                        int32_t* qk_ids = s_qk_ids;
+                    uint32_t dc = 0u;
+                    uint32_t* orig_map = s_orig_map;
+                    float* qk_probs = s_qk_probs;
+                    int32_t* qk_ids = s_qk_ids;
+                    float qk_sum = 0.0f;
+                    if (k == 0u) {
                         for (uint32_t i = 0u; i < cut; ++i) {
-                            if (q_rem[i] > 0.0f) {
+                            if (probs[i] > 0.0f) {
                                 orig_map[dc] = i;
                                 qk_ids[dc] = dist_ids[i];
-                                qk_probs[dc] = q_rem[i] * inv_r;
+                                qk_probs[dc] = probs[i];
+                                qk_sum += probs[i];
                                 ++dc;
                             }
                         }
-                        if (dc > 0u) {
-                            if (out_dists != nullptr) {
-                                DraftPosDist& dist = out_dists[d_idx];
-                                dist.count = dc;
-                                dist.raw_count = (k == 0u) ? eff_k : 0u;
-                                dist.entropy = H_p;
-                                for (uint32_t i = 0u; i < dc; ++i) {
-                                    dist.ids[i] = qk_ids[i];
-                                    dist.probs[i] = qk_probs[i];
-                                }
-                                if (k == 0u) {
-                                    for (uint32_t i = 0u; i < eff_k; ++i) {
-                                        dist.raw_ids[i] = s_cid[i];
-                                        dist.raw_scores[i] = s_score[i];
-                                    }
-                                }
+                    } else {
+                        for (uint32_t i = 0u; i < eff_k; ++i) {
+                            const int32_t cid = s_cid[i];
+                            if (cid < 0 || (((used_mask >> i) & 1ull) != 0ull)) continue;
+                            const float pn = probs_nom[i] * inv_nom;
+                            const float diff = pn - q_cov[i];
+                            const float floor_w = 0.10f * pn;
+                            const float w = (diff > floor_w) ? diff : floor_w;
+                            if (w > 0.0f && dc < DraftPosDist::kMaxK) {
+                                orig_map[dc] = i;
+                                qk_ids[dc] = cid;
+                                qk_probs[dc] = w;
+                                qk_sum += w;
+                                ++dc;
                             }
-                            const uint32_t sample_pos =
-                                static_cast<uint32_t>(params->base_pos + 1 + static_cast<int32_t>(p));
-                            const uint32_t sub_seq = (k == 0u && c == p + 1u) ? 0u : c;
-                            float draw = ops::philox_u01(params->seed, sample_pos, ops::kPhiloxDraft, sub_seq);
-                            uint32_t pick = dc - 1u;
-                            for (uint32_t i = 0u; i < dc; ++i) {
-                                draw -= qk_probs[i];
-                                if (draw <= 0.0f) {
-                                    pick = i;
-                                    break;
-                                }
-                            }
-                            const int32_t chosen_id = qk_ids[pick];
-                            const uint32_t orig_i = orig_map[pick];
-                            s_node_tok[c] = chosen_id;
-                            out_tokens[d_idx] = chosen_id;
-                            if (out_probs != nullptr) {
-                                out_probs[d_idx] = !legacy_noncausal_probs
-                                                       ? alpha_hat
-                                                       : expf(fminf(0.0f, s_lp[min(orig_i, eff_k - 1u)]));
-                            }
-                            if (out_conf != nullptr) out_conf[d_idx] = qk_probs[pick];
-                            if (out_conf_exp != nullptr) {
-                                float q2 = 0.0f;
-                                for (uint32_t i = 0u; i < dc; ++i) q2 = fmaf(qk_probs[i], qk_probs[i], q2);
-                                out_conf_exp[d_idx] = q2;
-                            }
-                            rem_sum -= q_rem[orig_i];
-                            q_rem[orig_i] = 0.0f;
-                            for (uint32_t i = 0u; i < eff_k; ++i) {
-                                if (s_cid[i] == chosen_id) used_mask |= (1ull << i);
-                            }
-                            for (uint32_t i = 0u; i < cut; ++i) {
-                                if (dist_ids[i] == chosen_id && q_rem[i] > 0.0f) {
-                                    rem_sum -= q_rem[i];
-                                    q_rem[i] = 0.0f;
-                                }
-                            }
-                            if (rem_sum < 0.0f) rem_sum = 0.0f;
-                            continue;
                         }
+                    }
+                    if (dc > 0u && qk_sum > 1e-12f) {
+                        const float inv_qk = 1.0f / qk_sum;
+                        for (uint32_t i = 0u; i < dc; ++i) qk_probs[i] *= inv_qk;
+                        if (out_dists != nullptr) {
+                            DraftPosDist& dist = out_dists[d_idx];
+                            dist.count = dc;
+                            dist.raw_count = (k == 0u) ? eff_k : 0u;
+                            dist.entropy = H_p;
+                            for (uint32_t i = 0u; i < dc; ++i) {
+                                dist.ids[i] = qk_ids[i];
+                                dist.probs[i] = qk_probs[i];
+                            }
+                            if (k == 0u) {
+                                for (uint32_t i = 0u; i < eff_k; ++i) {
+                                    dist.raw_ids[i] = s_cid[i];
+                                    dist.raw_scores[i] = s_score[i];
+                                }
+                            }
+                        }
+                        const uint32_t sample_pos =
+                            static_cast<uint32_t>(params->base_pos + 1 + static_cast<int32_t>(p));
+                        const uint32_t sub_seq = (k == 0u && c == p + 1u) ? 0u : c;
+                        float draw = ops::philox_u01(params->seed, sample_pos, ops::kPhiloxDraft, sub_seq);
+                        uint32_t pick = dc - 1u;
+                        for (uint32_t i = 0u; i < dc; ++i) {
+                            draw -= qk_probs[i];
+                            if (draw <= 0.0f) {
+                                pick = i;
+                                break;
+                            }
+                        }
+                        const int32_t chosen_id = qk_ids[pick];
+                        const uint32_t orig_i = orig_map[pick];
+                        s_node_tok[c] = chosen_id;
+                        out_tokens[d_idx] = chosen_id;
+                        if (out_probs != nullptr) {
+                            out_probs[d_idx] = !legacy_noncausal_probs
+                                                   ? alpha_hat
+                                                   : expf(fminf(0.0f, s_lp[min(orig_i, eff_k - 1u)]));
+                        }
+                        if (out_conf != nullptr) out_conf[d_idx] = qk_probs[pick];
+                        if (out_conf_exp != nullptr) {
+                            float q2 = 0.0f;
+                            for (uint32_t i = 0u; i < dc; ++i) q2 = fmaf(qk_probs[i], qk_probs[i], q2);
+                            out_conf_exp[d_idx] = q2;
+                        }
+                        for (uint32_t i = 0u; i < dc; ++i) {
+                            q_cov[orig_map[i]] += qk_probs[i];
+                        }
+                        for (uint32_t i = 0u; i < eff_k; ++i) {
+                            if (s_cid[i] == chosen_id) used_mask |= (1ull << i);
+                        }
+                        continue;
                     }
                     // Without-replacement exhaustion fallback: deterministic unused candidate (100% lossless!)
                     int32_t fb_id = s_cid[0];
@@ -2464,11 +2529,10 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                     }
                 }
 
-                // At root, emit pos-0 runner-up alt token and optionally splice lossless deterministic Hybrid SAM branch!
                 if (cur_u == 0u) {
+                    const int32_t first_tok = s_node_tok[1];
                     int32_t alt_id = -1;
                     float alt_pr = 0.0f;
-                    const int32_t first_tok = (s_tree.n_nodes > 1u) ? s_node_tok[1] : -1;
                     for (uint32_t i = 0u; i < eff_k; ++i) {
                         if (s_cid[i] >= 0 && s_cid[i] != first_tok) {
                             alt_id = s_cid[i];
@@ -2478,73 +2542,6 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                     }
                     out_tokens[n_pos] = alt_id;
                     if (out_probs != nullptr) out_probs[n_pos] = alt_pr;
-
-                    const uint32_t max_n = min(tree_cfg_dev->max_nodes, min(n_pos + 1u, TreeSpecDesc::kMaxNodes));
-                    if (tree_cfg_dev->sam_alt_len >= 1u && tree_cfg_dev->sam_alt_ids[0] >= 0 && max_n >= 3u) {
-                        const int32_t s0 = tree_cfg_dev->sam_alt_ids[0];
-                        bool already_root = false;
-                        for (uint32_t c = 1u; c < s_tree.n_nodes; ++c) {
-                            if (s_tree.parent[c] == 0u && s_node_tok[c] == s0) {
-                                already_root = true;
-                                break;
-                            }
-                        }
-                        if (!already_root) {
-                            const uint32_t sam_len = min(tree_cfg_dev->sam_alt_len, 3u);
-                            uint8_t s_parents[TreeSpecDesc::kMaxNodes];
-                            for (uint32_t i = 0u; i < TreeSpecDesc::kMaxNodes; ++i) {
-                                s_parents[i] = (i < s_tree.n_nodes) ? s_tree.parent[i] : 0u;
-                            }
-                            uint8_t det_m = s_tree.det_mask;
-                            uint32_t b = s_tree.n_nodes;
-                            uint32_t take = 0u;
-                            if (s_tree.n_nodes < max_n) {
-                                b = s_tree.n_nodes;
-                                take = min(sam_len, max_n - s_tree.n_nodes);
-                            } else if (s_tree.root_fork_mask != 0u) {
-                                uint32_t last_rb = 1u;
-                                for (uint32_t c = 2u; c < s_tree.n_nodes; ++c) {
-                                    if (s_tree.parent[c] == 0u) last_rb = c;
-                                }
-                                if (last_rb >= 2u) {
-                                    b = last_rb;
-                                    take = min(sam_len, s_tree.n_nodes - b);
-                                }
-                            } else if (s_tree.n_nodes >= 4u) {
-                                take = min(sam_len, min(2u, s_tree.n_nodes - 3u));
-                                b = s_tree.n_nodes - take;
-                            }
-                            if (take > 0u && b >= 2u && b + take <= max_n) {
-                                det_m &= static_cast<uint8_t>((1u << b) - 1u);
-                                for (uint32_t k = 0u; k < take; ++k) {
-                                    const uint32_t node = b + k;
-                                    const int32_t sid = tree_cfg_dev->sam_alt_ids[k];
-                                    if (sid < 0) {
-                                        take = k;
-                                        break;
-                                    }
-                                    s_parents[node] = (k == 0u) ? 0u : static_cast<uint8_t>(node - 1u);
-                                    det_m |= static_cast<uint8_t>(1u << node);
-                                    s_node_tok[node] = sid;
-                                    out_tokens[node - 1u] = sid;
-                                    if (out_probs != nullptr) out_probs[node - 1u] = 0.55f;
-                                    if (out_conf != nullptr) out_conf[node - 1u] = 0.55f;
-                                    if (out_conf_exp != nullptr) out_conf_exp[node - 1u] = 0.55f;
-                                    if (out_dists != nullptr) {
-                                        DraftPosDist& dist = out_dists[node - 1u];
-                                        dist.count = 1u;
-                                        dist.raw_count = 0u;
-                                        dist.entropy = 0.0f;
-                                        dist.ids[0] = sid;
-                                        dist.probs[0] = 1.0f;
-                                    }
-                                }
-                                if (take > 0u) {
-                                    s_tree = TreeSpecDesc::from_parents(b + take, s_parents, det_m);
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -3041,7 +3038,8 @@ bool topk_logprobs(const float* logits_dev,
                    const uint32_t* sp_count_dev,
                    uint32_t total_vocab,
                    float* out_lse_dev,
-                   uint32_t row0_top_k) {
+                   uint32_t row0_top_k,
+                   float output_multiplier) {
     if (top_k == 0 || top_k > kTopkMaxK || row0_top_k > kTopkMaxK) {
         err = "topk_logprobs requires 1 <= top_k <= 64 and row0_top_k <= 64";
         return false;
@@ -3057,7 +3055,8 @@ bool topk_logprobs(const float* logits_dev,
     if (!::extensa::pdl_launch("topk_chunk", err, topk_chunk_kernel,
                                dim3(n_chunks, rows), dim3(256u), 0, cs,
                                logits_dev, vocab, max_valid_id, sp_logits_dev, sp_id_base, sp_count,
-                               sp_ids_dev, sp_count_dev, top_k, row0_top_k, n_lo_chunks, n_chunks, scratch_dev)) {
+                               sp_ids_dev, sp_count_dev, top_k, row0_top_k, n_lo_chunks, n_chunks, scratch_dev,
+                               output_multiplier)) {
         return false;
     }
     return ::extensa::pdl_launch("topk_merge", err, topk_merge_kernel,
@@ -4278,7 +4277,8 @@ df2_lmhead_bp_topk_lse_kernel(const uint8_t* __restrict__ blocks,
                               const uint16_t* __restrict__ x_f16,
                               uint32_t batch,
                               uint32_t cols,
-                              float* __restrict__ scratch) {
+                              float* __restrict__ scratch,
+                              float output_multiplier) {
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -4419,7 +4419,7 @@ df2_lmhead_bp_topk_lse_kernel(const uint8_t* __restrict__ blocks,
         const int32_t r_id = s_tid_buf[buf][hl];
         if (hb < batch && r_id >= 0) {
             const float val = (s_red[buf][0][hl][hb] + s_red[buf][1][hl][hb] +
-                               s_red[buf][2][hl][hb] + s_red[buf][3][hl][hb]) * s_tsc_buf[buf][hl];
+                               s_red[buf][2][hl][hb] + s_red[buf][3][hl][hb]) * s_tsc_buf[buf][hl] * output_multiplier;
             const float v_l2 = val * kLog2e;
             if (lse_sum == 0.0f) {
                 lse_max_l2 = v_l2;
@@ -4807,7 +4807,8 @@ bool df2_lmhead_bp_topk_lse(const ops::Q6Matrix& lm_head,
                             float* out_lp_dev,
                             float* out_lse_dev,
                             void* stream,
-                            std::string& err) {
+                            std::string& err,
+                            float output_multiplier) {
     if (batch == 0u || top_k == 0u) return true;
     if (batch > 8u || top_k > 16u || (lm_head.cols & 1023u) != 0u || lm_head.bf16_ref != nullptr) {
         err = "df2_lmhead_bp_topk_lse requires 1 <= batch <= 8, 1 <= top_k <= 16, cols % 1024 == 0, non-bf16_ref";
@@ -4822,7 +4823,8 @@ bool df2_lmhead_bp_topk_lse(const ops::Q6Matrix& lm_head,
         if (!::extensa::pdl_launch("df2_lmhead_bp_topk_lse", err, kernel,
                                    dim3(num_ctas), dim3(128u), 0, cs,
                                    lm_head.blocks, lm_head.row_scales, lm_head.rows, eff_vocab,
-                                   supp_ids_dev, supp_count_dev, max_supp, x_f16_dev, batch, lm_head.cols, scratch_dev)) {
+                                   supp_ids_dev, supp_count_dev, max_supp, x_f16_dev, batch, lm_head.cols,
+                                   scratch_dev, output_multiplier)) {
             return false;
         }
     } else {
@@ -4831,7 +4833,8 @@ bool df2_lmhead_bp_topk_lse(const ops::Q6Matrix& lm_head,
         if (!::extensa::pdl_launch("df2_lmhead_q6_topk_lse", err, kernel,
                                    dim3(num_ctas), dim3(128u), 0, cs,
                                    lm_head.blocks, lm_head.row_scales, lm_head.rows, eff_vocab,
-                                   supp_ids_dev, supp_count_dev, max_supp, x_f16_dev, batch, lm_head.cols, scratch_dev)) {
+                                   supp_ids_dev, supp_count_dev, max_supp, x_f16_dev, batch, lm_head.cols,
+                                   scratch_dev, output_multiplier)) {
             return false;
         }
     }
