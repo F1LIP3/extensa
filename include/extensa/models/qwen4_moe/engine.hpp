@@ -326,6 +326,7 @@ private:
                              uint32_t vision_emb_count = 0u,
                              const int32_t* d_mrope_pos3d_all = nullptr,
                              bool defer_restore = false);
+    struct PrefillChunk;
     // forward_prefill_gpu body; the public wrapper flushes deferred borrowed slots on every failed exit.
     bool forward_prefill_gpu_impl(const int32_t* token_ids,
                                   uint32_t batch,

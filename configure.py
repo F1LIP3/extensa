@@ -196,6 +196,9 @@ MODEL_SOURCES = {
             "src/models/qwen4_moe/engine_decode.cpp",
             "src/models/qwen4_moe/engine_decode_spec.cpp",
             "src/models/qwen4_moe/engine_prefill.cpp",
+            "src/models/qwen4_moe/engine_prefill_plan.cpp",
+            "src/models/qwen4_moe/engine_prefill_layers.cpp",
+            "src/models/qwen4_moe/engine_prefill_moe.cpp",
             "src/models/qwen4_moe/engine_prefill_cache.cpp",
         ],
         "cu": [
