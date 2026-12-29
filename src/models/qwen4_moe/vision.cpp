@@ -383,6 +383,8 @@ bool load_vision_config(const std::string& model_dir, VisionConfig& out, std::st
     return true;
 }
 
+// The Vulkan build has its own encoder, VkLayers::encode_image().
+#ifndef EXTENSA_NO_CUDA
 // ============================================================================
 // Qwen4VisionEncoder (On-Demand Host Loader + Borrowed/Transient GPU Forward)
 // ============================================================================
@@ -1098,5 +1100,7 @@ bool Qwen4VisionEncoder::encode_images(const std::vector<PreprocessedImage>& ima
     cleanup();
     return true;
 }
+
+#endif  // EXTENSA_NO_CUDA
 
 }  // namespace extensa::models::qwen4_moe
