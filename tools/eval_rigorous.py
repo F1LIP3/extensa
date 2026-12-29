@@ -291,7 +291,10 @@ def run_arm(
         "--effort", efforts[0], "--prefix-cache-disk-mib", "0",
     ]
     if args.warm_profile:
-        cmd += ["--warm-profile", args.warm_profile]
+        prof_copy = Path(args.log_dir) / f"profile_{target_name}_{arm_name.replace('/', '_')}.bin"
+        prof_copy.parent.mkdir(parents=True, exist_ok=True)
+        prof_copy.write_bytes(Path(args.warm_profile).read_bytes())
+        cmd += ["--expert-profile", str(prof_copy)]
     if lora_path:
         cmd += ["--lora", lora_path]
     if args.extra_args:
