@@ -714,7 +714,7 @@ bool PinnedArena::init(uint64_t capacity_bytes,
     const uint64_t mem_avail = pin_mem_available(eff_max_pin);
     const PartialPinPlan plan = compute_partial_pin_plan(capacity_bytes, mem_avail, eff_headroom, eff_slab, eff_max_pin);
 
-    // Stage 5A + Phase 3 zero-cliff partial 2 MiB THP pinning:
+    // Partial 2 MiB huge-page pinning avoids an all-or-nothing registration threshold:
     // On large host arenas (>= 4 MiB), allocate ONE contiguous 2 MiB THP-backed buffer and register either
     // the entire arena (when it fits) or as many contiguous 2 MiB-aligned slabs (default 512 MiB) as safely
     // fit leaving ~2.5 GiB OS headroom!

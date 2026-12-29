@@ -7,7 +7,7 @@
 
 namespace extensa {
 
-// Hardware-aware zero-flag startup defaults (Phase 11).
+// Hardware-aware zero-flag startup defaults.
 // Never overrides explicit user CLI flags or environment variables.
 struct AutoConfigPolicy {
     static constexpr uint64_t kLowVramThresholdBytes = 10ull << 30;       // <= 10 GiB VRAM

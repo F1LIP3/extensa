@@ -4,7 +4,7 @@
 //   sc6_pack_scales, pack_expert_slot_sc6, stamp_expert_{sc6_outlier,scale_flags}; owns spin/wait globals.
 // Targets: Linux/Windows x86-64 (optional WAITPKG/TPAUSE with portable pause fallback).
 
-#include "cpu_nvfp4_internal.hpp"
+#include "extensa/ops/detail/cpu_nvfp4_internal.hpp"
 #include "extensa/core/runtime_config.hpp"
 #include "extensa/core/win_compat.hpp"
 

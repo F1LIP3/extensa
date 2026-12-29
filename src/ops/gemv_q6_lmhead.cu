@@ -51,7 +51,7 @@ gemv_q6_lmhead_argmax_tile16_kernel(const uint8_t* __restrict__ blocks,
     const auto* blk_r0 = reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(r0_s) * nblk * 800ull);
     const auto* blk_r1 = reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(r1_s) * nblk * 800ull);
 
-    // PDL-v2 (W5A P7): x was produced by the preceding grid; weights are immutable.
+    // PDL-v2: x was produced by the preceding grid; weights are immutable.
     ::extensa::pdl_wait();
     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (uint32_t blk = 0; blk < nblk; ++blk) {
@@ -541,7 +541,7 @@ gemv_q6_lmhead_topk_finalize_kernel(const uint64_t* __restrict__ cta_topk,
 }
 
 // =============================================================================
-// Phase 9A: Zero-Extra-VRAM Split-Plane Q6_32 & Bit-Exact Screened lm_head
+// Zero-Extra-VRAM Split-Plane Q6_32 & Bit-Exact Screened lm_head
 // =============================================================================
 // Repacks Q6Block1024Pod (800 B/blk) in-place into two contiguous planes (EXACT same 800 B/blk!):
 //   Plane 0 (68%): rows * nblk * 544 B = Q6ScreenBlock1024Pod { uint2 hi4[64]; uint8_t gs[32]; }
@@ -1247,7 +1247,7 @@ gemv_q6_bp_lmhead_argmax_tile16_kernel(const Q6ScreenBlock1024Pod* __restrict__ 
     const Q6Lo2Block1024Pod* p1_r0 = p1_base + static_cast<size_t>(r0_s) * nblk;
     const Q6Lo2Block1024Pod* p1_r1 = p1_base + static_cast<size_t>(r1_s) * nblk;
 
-    // PDL-v2 (W5A P7): x was produced by the preceding grid; weights are immutable.
+    // PDL-v2: x was produced by the preceding grid; weights are immutable.
     ::extensa::pdl_wait();
     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (uint32_t blk = 0; blk < nblk; ++blk) {
@@ -1526,7 +1526,7 @@ gemv_q6_bp_lmhead_topk_persistent_kernel(const Q6ScreenBlock1024Pod* __restrict_
 // -----------------------------------------------------------------------------
 // Stage 0: Pre-convert x[B, cols] -> clamped FP16 x_f16 and per-32-group sum/abs_sum
 // Grid: batch, Block: 128 threads (4 warps, each warp handles 1 exact 32-element group/iter).
-// PDL-v2 (W5A F6): waits for the producer of x (HC read / gated mix), zeroes the screened
+// PDL-v2: waits for the producer of x (HC read / gated mix), zeroes the screened
 // rescore retirement counter, and triggers so pass1 can be scheduled early.
 // -----------------------------------------------------------------------------
 __global__ void q6_screen_prep_x_kernel(const float* __restrict__ x,
@@ -1567,7 +1567,7 @@ __global__ void q6_screen_prep_x_kernel(const float* __restrict__ x,
 }
 
 // -----------------------------------------------------------------------------
-// W5A F6 (B=1, cols <= 2048 selected on the host): prep_x fused INTO pass1 — one
+// For B=1 and cols <= 2048 (selected on the host), prep_x fused INTO pass1 — one
 // PDL-v2 launch replaces two. Each CTA stages the whole clamped-FP16 x slice +
 // per-32-group sum/abs bounds in SMEM ONCE before the row-step loop (single
 // barrier; Opus review item 8), so the global x_f16/x_gsum/x_gabs round trip
@@ -1834,7 +1834,7 @@ q6_screen_pass1_argmax_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_base,
     __shared__ float s_red_m[4][16][8];
 
     const bool use_smem_g = (ngrp <= 64u);
-    // PDL-v2 (W5A F6): x_f16/x_gsum/x_gabs were produced by the preceding prep_x grid.
+    // PDL-v2: x_f16/x_gsum/x_gabs were produced by the preceding prep_x grid.
     ::extensa::pdl_wait();
     if (use_smem_g) {
         const uint32_t tot = batch * ngrp;
@@ -2039,7 +2039,7 @@ q6_screen_pass1_argmax_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_base,
 }
 
 // -----------------------------------------------------------------------------
-// W5A F6: seed_merge + eval_seeds fused into ONE B x 128 PDL-v2 kernel.
+// seed_merge + eval_seeds fused into ONE B x 128 PDL-v2 kernel.
 // CTA b: (1) merges the per-CTA centre/lower-bound keys of batch element b into the
 // seed row + threshold (same max-reduction as q6_screen_argmax_seed_merge_kernel;
 // max is order-independent so 128 threads stay bit-exact vs the old 256-thread grid),
@@ -2183,7 +2183,7 @@ q6_screen_compact_survivors_kernel(const uint16_t* __restrict__ ub_f16,
                                    uint32_t* __restrict__ n_union_dev,
                                    uint32_t batch,
                                    uint32_t rows) {
-    // PDL-v2 (W5A F6): ub_f16 comes from pass1, thr_f32 from the fused seed-eval grid.
+    // PDL-v2: ub_f16 comes from pass1, thr_f32 from the fused seed-eval grid.
     ::extensa::pdl_wait();
     float thr[8];
 #pragma unroll
@@ -2220,16 +2220,15 @@ q6_screen_compact_survivors_kernel(const uint16_t* __restrict__ ub_f16,
 
 // -----------------------------------------------------------------------------
 // Stage 4A: Exact Pass 2 Survivor Rescore for Argmax (identical FP16-TC FP32 order!)
-// W5A F6: fused with the argmax finalize via a last-CTA retirement counter — the
+// fused with the argmax finalize via a last-CTA retirement counter — the
 // last CTA to retire reduces cta_best across all CTAs for every batch element and
 // writes out_ids (what gemv_q6_lmhead_argmax_finalize_kernel did as a separate
 // launch). The counter self-resets to 0 in the last CTA, so CUDA-graph replay is
 // 100% safe with no host-side re-initialization.
 // -----------------------------------------------------------------------------
-// Wave 5B review B3: legacy screened lm_head chain kernels, restored verbatim from 77dec51
-// (seed_merge + eval_seeds + rescore; W5A had replaced them with the fused chain). They run
-// ONLY when EXTENSA_W5_F6=0; the only addition to each body is the pdl_wait() required by
-// pdl_launch on sm_90+ (zero-op on sm_89).
+// The unfused screened chain launches seed merge, seed evaluation and rescore
+// separately. Each uses pdl_wait() to order reads after its producer when
+// launched with PDL on sm_90+. The wait is a no-op on sm_89.
 // -----------------------------------------------------------------------------
 __global__ void __launch_bounds__(256)
 q6_screen_argmax_seed_merge_kernel(const uint64_t* __restrict__ cta_best_c,
@@ -2237,8 +2236,7 @@ q6_screen_argmax_seed_merge_kernel(const uint64_t* __restrict__ cta_best_c,
                                    uint32_t num_ctas,
                                    int32_t* __restrict__ seed_ids,
                                    float* __restrict__ thr_f32) {
-    // Wave 5B review B3: restored verbatim from 77dec51; pdl_wait is the only
-    // addition (pdl_launch conversion) -- it orders this grid behind its producer.
+    // Wait for the producer grid before reading its output.
     ::extensa::pdl_wait();
     const uint32_t b = blockIdx.x;
     const uint32_t tid = threadIdx.x;
@@ -2291,8 +2289,7 @@ q6_screen_eval_seeds_argmax_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_b
                                    uint32_t batch,
                                    uint32_t rows,
                                    uint32_t cols) {
-    // Wave 5B review B3: restored verbatim from 77dec51; pdl_wait is the only
-    // addition (pdl_launch conversion) -- it orders this grid behind its producer.
+    // Wait for the producer grid before reading its output.
     ::extensa::pdl_wait();
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -2371,8 +2368,7 @@ q6_screen_rescore_argmax_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_base
                                 uint32_t batch,
                                 uint32_t rows,
                                 uint32_t cols) {
-    // Wave 5B review B3: restored verbatim from 77dec51; pdl_wait is the only
-    // addition (pdl_launch conversion) -- it orders this grid behind its producer.
+    // Wait for the producer grid before reading its output.
     ::extensa::pdl_wait();
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -2529,7 +2525,7 @@ q6_screen_rescore_finalize_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_ba
     const uint32_t col0 = 2u * c;
     const uint32_t col1 = 2u * c + 1u;
     const uint32_t nblk = cols >> 10;
-    // PDL-v2 (W5A F6): surv_ids/n_union come from the compact grid; x_f16 from prep/pass1.
+    // PDL-v2: surv_ids/n_union come from the compact grid; x_f16 from prep/pass1.
     ::extensa::pdl_wait();
     const uint32_t n_surv = *n_surv_dev;
     const uint32_t row_stride = gridDim.x * 16u;
@@ -2658,7 +2654,7 @@ q6_screen_rescore_finalize_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_ba
         }
     }
 
-    // --- W5A F6: last-CTA retirement + fused finalize (replaces the separate
+    // --- Last-CTA retirement + fused finalize (replaces the separate
     // gemv_q6_lmhead_argmax_finalize_kernel launch). The counter self-resets to 0
     // in the last CTA so CUDA-graph replay never needs host-side re-initialization.
     __syncthreads();
@@ -3738,8 +3734,8 @@ uint64_t gemv_q6_lmhead_screen_scratch_bytes(uint32_t rows, uint32_t cols, uint3
     total += a256(static_cast<uint64_t>(b) * k * sizeof(float));                 // seed_vals
     total += a256(8ull * sizeof(float));                                         // thr_f32
     total += a256(sizeof(uint32_t));                                             // n_union
-    total += a256(sizeof(uint32_t));                                             // done_ctr (W5A F6 fused chain; legacy chain leaves it unused)
-    total += a256(sizeof(uint32_t));                                             // W5A F6 rescore retirement counter (self-resetting)
+    total += a256(sizeof(uint32_t));                                             // done_ctr (used by the fused chain only)
+    total += a256(sizeof(uint32_t));                                             // Rescore retirement counter (self-resetting)
     total += a256(static_cast<uint64_t>(b) * rows * sizeof(uint16_t));           // ub_f16
     total += a256(static_cast<uint64_t>(rows) * sizeof(int32_t));                // union_surv_ids
     return total;
@@ -3782,8 +3778,8 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
     const auto* p1_base = reinterpret_cast<const Q6Lo2Block1024Pod*>(
         w.blocks + static_cast<size_t>(total_rows) * nblk * sizeof(Q6ScreenBlock1024Pod));
     const uint32_t compact_ctas = std::min((w.rows + 255u) / 256u, large_blackwell_decode() ? 680u : 520u);
-    // Wave 5B review B3: caller passes fused_chain (e.g. Qwen4 EXTENSA_W5_F6); on wider
-    // models (Mistral 5, cols > 2048) enable the PDL-v2 fused chain whenever pdl_v2_enabled().
+    // The caller can request the fused chain (Qwen4 uses EXTENSA_W5_F6).
+    // For wider models such as Mistral 5 (cols > 2048), use it whenever PDL v2 is enabled.
     const bool f6_chain = fused_chain || (w.cols > 2048u && pdl_v2_enabled());
 
     for (uint32_t off = 0u; off < batch; off += 8u) {
@@ -3810,16 +3806,15 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
         pos += a256(8ull * sizeof(float));
         auto* n_union = reinterpret_cast<uint32_t*>(base + pos);
         pos += a256(sizeof(uint32_t));
-        auto* done_ctr = reinterpret_cast<uint32_t*>(base + pos);  // W5A F6 self-resetting retirement counter
+        auto* done_ctr = reinterpret_cast<uint32_t*>(base + pos);  // Self-resetting retirement counter
         pos += a256(sizeof(uint32_t));
         auto* ub_f16 = reinterpret_cast<uint16_t*>(base + pos);
         const uint64_t ub_buf_bytes = a256(static_cast<uint64_t>(b) * w.rows * sizeof(uint16_t));
         pos += ub_buf_bytes;
         auto* union_surv_ids = reinterpret_cast<int32_t*>(base + pos);
 
-        // Wave 5B review B3: W5A fused chain (EXTENSA_W5_F6=1) vs the legacy 77dec51 chain.
         if (f6_chain) {
-            // W5A F6: PDL-v2 screened argmax. B=1 with cols <= 2048 fuses prep_x into pass1
+            // PDL-v2 screened argmax. B=1 with cols <= 2048 fuses prep_x into pass1
             // (4 launches total); larger cols or B>1 keeps prep_x as its own pdl_launch (5
             // launches). ::extensa::pdl_launch falls back to a plain <<<>>> launch on sm_89
             // portable / pre-sm_90 (0-op PDL).
@@ -3855,7 +3850,7 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
                                        cta_cand, done_ctr, out_b, b, w.rows, w.cols))
                 return false;
         } else {
-            // Legacy 77dec51 chain: prep_x, pass1, seed_merge, eval, compact, rescore, finalize.
+            // Unfused chain: prep_x, pass1, seed_merge, eval, compact, rescore, finalize.
             if (!::extensa::pdl_launch("q6_screen_prep_x", err, q6_screen_prep_x_kernel,
                                        dim3(b), dim3(128u), 0, cs,
                                        xb, x_f16, x_gsum, x_gabs, n_union, done_ctr, w.cols))

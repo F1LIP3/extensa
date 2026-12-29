@@ -1,5 +1,8 @@
 #include "test_common.hpp"
 #include "extensa/ops/tensor_views.hpp"
+#include "support/http_test_client.hpp"
+#include "support/scoped_env.hpp"
+#include "support/temp_dir.hpp"
 #ifdef EXTENSA_MODEL_MISTRAL5
 #include "extensa/models/mistral5/engine.hpp"
 #endif
@@ -11,6 +14,11 @@
 #ifndef _WIN32
 #include <sys/stat.h>
 #endif
+
+using extensa::tests::http_body_of;
+using extensa::tests::http_headers_of;
+using extensa::tests::send_loopback_http;
+using extensa::tests::TempDir;
 
 void test_mxfp8_shared_expert_gpu() {
     using namespace extensa;
@@ -601,48 +609,6 @@ std::vector<uint8_t> build_synthetic_png(uint32_t w,
 }
 #endif
 
-std::string send_loopback_http(uint16_t port, const std::string& raw_request) {
-    using namespace extensa::server;
-    EXTENSA_ASSERT(extensa::compat::ensure_sockets_initialized());
-    const socket_t fd = static_cast<socket_t>(::socket(AF_INET, SOCK_STREAM, 0));
-    EXTENSA_ASSERT(fd != kInvalidSocket);
-    extensa::compat::set_socket_timeout_ms(fd, SO_RCVTIMEO, 10000);
-    extensa::compat::set_socket_timeout_ms(fd, SO_SNDTIMEO, 10000);
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    EXTENSA_ASSERT(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
-    EXTENSA_ASSERT(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
-
-    size_t sent = 0;
-    while (sent < raw_request.size()) {
-        const auto n = extensa::compat::socket_send(fd, raw_request.data() + sent, raw_request.size() - sent);
-        EXTENSA_ASSERT(n > 0);
-        sent += static_cast<size_t>(n);
-    }
-
-    std::string resp;
-    char buf[4096];
-    for (;;) {
-        const auto n = extensa::compat::socket_recv(fd, buf, sizeof(buf));
-        if (n <= 0) break;
-        resp.append(buf, static_cast<size_t>(n));
-    }
-    extensa::compat::close_socket(fd);
-    return resp;
-}
-
-std::string http_body_of(const std::string& raw_resp) {
-    const size_t p = raw_resp.find("\r\n\r\n");
-    return (p == std::string::npos) ? std::string{} : raw_resp.substr(p + 4u);
-}
-
-std::string http_headers_of(const std::string& raw_resp) {
-    const size_t p = raw_resp.find("\r\n\r\n");
-    return (p == std::string::npos) ? raw_resp : raw_resp.substr(0, p);
-}
-
 struct MockServeState {
     uint32_t max_ctx{4096};
     int32_t cur_pos{0};
@@ -1197,12 +1163,13 @@ void test_idle_think_compaction(const extensa::tokenizer::TiktokenTokenizer& syn
                 EXTENSA_ASSERT(http_headers_of(send_loopback_http(port, areq)).find("200 OK") != std::string::npos);
             }
             // env toggle = 0 disables compaction
-            extensa::compat::set_env("EXTENSA_IDLE_THINK_COMPACT", "0");
-            mock.queue_tokens({'r', 267, 'a', 'n', 's', 261});
-            EXTENSA_ASSERT(http_headers_of(post_chat(
-                R"({"model":"m","max_tokens":16,"messages":[{"role":"user","content":"envoff"}]})"))
-                .find("200 OK") != std::string::npos);
-            extensa::compat::unset_env("EXTENSA_IDLE_THINK_COMPACT");
+            {
+                const extensa::tests::ScopedEnv compact("EXTENSA_IDLE_THINK_COMPACT", "0");
+                mock.queue_tokens({'r', 267, 'a', 'n', 's', 261});
+                EXTENSA_ASSERT(http_headers_of(post_chat(
+                    R"({"model":"m","max_tokens":16,"messages":[{"role":"user","content":"envoff"}]})"))
+                    .find("200 OK") != std::string::npos);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(40));
             EXTENSA_ASSERT(mock.compact_calls.load(std::memory_order_acquire) == before);
         }
@@ -1312,7 +1279,7 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
     // Valid chunk framing; every SSE event is either exactly ": keepalive" or event/data lines whose data is
     // complete JSON (or [DONE]). Returns the events in order; keepalives are reported as ":".
     auto parse_sse = [](const std::string& raw, const char* what) {
-        const std::string hdr = http_headers_of(raw);
+        const auto hdr = http_headers_of(raw);
         EXTENSA_ASSERT_MSG(hdr.find("HTTP/1.1 200 OK") == 0, what);
         EXTENSA_ASSERT_MSG(hdr.find("Content-Type: text/event-stream") != std::string::npos, what);
         std::string body;
@@ -1428,26 +1395,19 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
     for (const auto& pr : protos) {
         const int cancels_before = mock.prefill_cancels.load();
         mock.slow_prefill_ms = 10000;
-        const socket_t fd = static_cast<socket_t>(::socket(AF_INET, SOCK_STREAM, 0));
-        EXTENSA_ASSERT(fd != kInvalidSocket);
-        extensa::compat::set_socket_timeout_ms(fd, SO_RCVTIMEO, 5000);
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(port);
-        EXTENSA_ASSERT(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
-        EXTENSA_ASSERT(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
-        const std::string req = raw_request(pr);
-        EXTENSA_ASSERT(extensa::compat::socket_send(fd, req.data(), req.size()) ==
-                       static_cast<extensa::compat::ssize_t>(req.size()));
-        std::string got;
-        char buf[1024];
-        while (got.find(": keepalive") == std::string::npos) {
-            const auto n = extensa::compat::socket_recv(fd, buf, sizeof(buf));
-            EXTENSA_ASSERT_MSG(n > 0, pr.name);
-            got.append(buf, static_cast<size_t>(n));
+        std::chrono::steady_clock::time_point t0;
+        {
+            const extensa::tests::LoopbackHttpClient client(port, 5000);
+            client.send(raw_request(pr));
+            std::string got;
+            char buf[1024];
+            while (got.find(": keepalive") == std::string::npos) {
+                const auto n = client.read_some(buf, sizeof(buf));
+                EXTENSA_ASSERT_MSG(n > 0, pr.name);
+                got.append(buf, static_cast<size_t>(n));
+            }
+            t0 = std::chrono::steady_clock::now();
         }
-        const auto t0 = std::chrono::steady_clock::now();
-        extensa::compat::close_socket(fd);
         while (mock.prefill_cancels.load() == cancels_before &&
                std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -1469,10 +1429,8 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
 
 void test_track_a_security_and_protocols() {
     namespace fs = std::filesystem;
-    const fs::path tmp_root =
-        fs::temp_directory_path() / ("extensa-track-a-test-" + std::to_string(extensa::compat::current_pid()));
-    fs::remove_all(tmp_root);
-    fs::create_directories(tmp_root);
+    const TempDir temp("extensa-server-protocol-test");
+    const auto& tmp_root = temp.path();
 
     // -------------------------------------------------------------------------
     // 1. Image decoder hardening (PNG Kraft, 16-bit indexed, bombs, BMP/JPEG)
@@ -2129,16 +2087,16 @@ void test_track_a_security_and_protocols() {
             EXTENSA_ASSERT(gemini("/m:countTokens", "{}").find("INVALID_ARGUMENT") != std::string::npos);
         }
         auto metrics = [&]() {
-            return http_body_of(send_loopback_http(port,
-                "GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: key-one\r\nConnection: close\r\n\r\n"));
+            return std::string(http_body_of(send_loopback_http(port,
+                "GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: key-one\r\nConnection: close\r\n\r\n")));
         };
         auto chat = [&](bool stream, const std::string& input = "hello") {
             const std::string body = std::string(R"({"model":"m","max_tokens":32,"stream":)") +
                 (stream ? "true" : "false") + R"(,"messages":[{"role":"user","content":")" + input + R"("}]})";
-            return http_body_of(send_loopback_http(port,
+            return std::string(http_body_of(send_loopback_http(port,
                 "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: key-one\r\n"
                 "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
-                "\r\nConnection: close\r\n\r\n" + body));
+                "\r\nConnection: close\r\n\r\n" + body)));
         };
         {
             auto sleeping = extensa::json::parse(metrics());
@@ -2222,7 +2180,7 @@ void test_track_a_security_and_protocols() {
         {
             const std::string r = send_loopback_http(
                 port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\nConnection: close\r\n\r\n");
-            const std::string h = http_headers_of(r);
+            const auto h = http_headers_of(r);
             EXTENSA_ASSERT(h.find("200 OK") != std::string::npos);
             EXTENSA_ASSERT(h.find("X-Content-Type-Options: nosniff") != std::string::npos);
             EXTENSA_ASSERT(h.find("Access-Control-Allow-Origin") == std::string::npos);
@@ -2270,7 +2228,7 @@ void test_track_a_security_and_protocols() {
             const std::string r = send_loopback_http(port, req);
             EXTENSA_ASSERT(http_headers_of(r).find("200 OK") != std::string::npos);
             const auto j = extensa::json::parse(http_body_of(r));
-            EXTENSA_ASSERT_MSG(j.ok && j.value.is_object(), http_body_of(r).c_str());
+            EXTENSA_ASSERT_MSG(j.ok && j.value.is_object(), r.c_str());
             const auto* u = j.value.get("usage");
             EXTENSA_ASSERT(u != nullptr && u->get("cache_read_input_tokens")->as_i64() == 4);
             // Total prompt_tokens == mock.cur_pos - generated_tokens? No, prefill set cur_pos=prompt_tokens,
@@ -2295,7 +2253,7 @@ void test_track_a_security_and_protocols() {
                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
             const std::string r = send_loopback_http(port, req);
             EXTENSA_ASSERT(http_headers_of(r).find("200 OK") != std::string::npos);
-            const std::string b = http_body_of(r);
+            const auto b = http_body_of(r);
             EXTENSA_ASSERT(b.find("\"cache_read_input_tokens\":3") != std::string::npos);
             EXTENSA_ASSERT(b.find("\"type\":\"signature_delta\"") != std::string::npos);
             EXTENSA_ASSERT(b.find("event: message_stop") != std::string::npos);
@@ -2324,7 +2282,7 @@ void test_track_a_security_and_protocols() {
                 std::to_string(body_s.size()) + "\r\nConnection: close\r\n\r\n" + body_s;
             const std::string rs = send_loopback_http(port, req_s);
             EXTENSA_ASSERT(mock.reset_calls.load() > resets_before);
-            const std::string bs = http_body_of(rs);
+            const auto bs = http_body_of(rs);
             EXTENSA_ASSERT(bs.find("event: error") != std::string::npos);
             EXTENSA_ASSERT(bs.find("event: message_stop") == std::string::npos);
         }
@@ -2340,7 +2298,7 @@ void test_track_a_security_and_protocols() {
             const std::string r = send_loopback_http(port, req);
             EXTENSA_ASSERT(http_headers_of(r).find("200 OK") != std::string::npos);
             const auto j = extensa::json::parse(http_body_of(r));
-            EXTENSA_ASSERT_MSG(j.ok && j.value.is_object(), http_body_of(r).c_str());
+            EXTENSA_ASSERT_MSG(j.ok && j.value.is_object(), r.c_str());
             EXTENSA_ASSERT(j.value.get("object")->as_string() == "response");
             EXTENSA_ASSERT(j.value.get("status")->as_string() == "completed");
             EXTENSA_ASSERT(j.value.get("output_text")->as_string() == "ok!");
@@ -2352,7 +2310,7 @@ void test_track_a_security_and_protocols() {
                 "Content-Type: application/json\r\nContent-Length: " +
                 std::to_string(body_s.size()) + "\r\nConnection: close\r\n\r\n" + body_s;
             const std::string rs = send_loopback_http(port, req_s);
-            const std::string bs = http_body_of(rs);
+            const auto bs = http_body_of(rs);
             EXTENSA_ASSERT(bs.find("event: response.created") != std::string::npos);
             EXTENSA_ASSERT(bs.find("event: response.output_text.delta") != std::string::npos);
             EXTENSA_ASSERT(bs.find("event: response.completed") != std::string::npos);
@@ -2373,7 +2331,7 @@ void test_track_a_security_and_protocols() {
                 "Content-Type: application/json\r\nContent-Length: " +
                 std::to_string(body_fc.size()) + "\r\nConnection: close\r\n\r\n" + body_fc;
             const std::string rfc = send_loopback_http(port, req_fc);
-            const std::string bfc = http_body_of(rfc);
+            const auto bfc = http_body_of(rfc);
             EXTENSA_ASSERT(bfc.find("event: response.function_call_arguments.delta") != std::string::npos);
             EXTENSA_ASSERT(bfc.find("event: response.completed") != std::string::npos);
         }
@@ -2429,7 +2387,7 @@ void test_track_a_security_and_protocols() {
                     result = decoded;
                     EXTENSA_ASSERT(result.starts_with("data: ") && result.find("[DONE]") == std::string::npos);
                 }
-                EXTENSA_ASSERT_MSG(result.find(R"("functionCall":{"name":"ping","args":{"x":1})") != std::string::npos, result.c_str());
+                EXTENSA_ASSERT_MSG(result.find(R"("functionCall":{"name":"ping","args":{"x":1})") != std::string::npos, raw.c_str());
                 EXTENSA_ASSERT(result.find(R"("thought":true)") != std::string::npos);
                 EXTENSA_ASSERT(mock.used_tool_choice.load() && !mock.used_grammar.load());
             }
@@ -2522,8 +2480,8 @@ void test_track_a_security_and_protocols() {
             // localhost with decimal port 1..65535). Anything else, or a duplicate Host, is 403.
             {
                 auto get = [&](const std::string& headers) {
-                    return http_headers_of(send_loopback_http(cors_port,
-                        "GET /health HTTP/1.1\r\n" + headers + "Connection: close\r\n\r\n"));
+                    return std::string(http_headers_of(send_loopback_http(cors_port,
+                        "GET /health HTTP/1.1\r\n" + headers + "Connection: close\r\n\r\n")));
                 };
                 for (const char* h : {"", "Host: LoCaLhOsT:65535\r\n", "Host: 127.0.0.1\r\n"}) {
                     const std::string resp = get(h);
@@ -2619,7 +2577,7 @@ void test_track_a_security_and_protocols() {
             EXTENSA_ASSERT_MSG(http_headers_of(rh).find("503 Service Unavailable") != std::string::npos, rh.c_str());
             {
                 const auto jh = extensa::json::parse(http_body_of(rh));
-                EXTENSA_ASSERT_MSG(jh.ok && jh.value.is_object(), http_body_of(rh).c_str());
+                EXTENSA_ASSERT_MSG(jh.ok && jh.value.is_object(), rh.c_str());
                 EXTENSA_ASSERT(jh.value.get("status")->as_string() == "error");
                 EXTENSA_ASSERT(jh.value.get("sleeping")->as_bool() == false);
             }
@@ -2628,7 +2586,7 @@ void test_track_a_security_and_protocols() {
             EXTENSA_ASSERT_MSG(http_headers_of(rm).find("503 Service Unavailable") != std::string::npos, rm.c_str());
             {
                 const auto jm = extensa::json::parse(http_body_of(rm));
-                EXTENSA_ASSERT_MSG(jm.ok && jm.value.is_object(), http_body_of(rm).c_str());
+                EXTENSA_ASSERT_MSG(jm.ok && jm.value.is_object(), rm.c_str());
                 EXTENSA_ASSERT(jm.value.get("status")->as_string() == "error");
                 EXTENSA_ASSERT(jm.value.get("sleeping")->as_bool() == false);
             }
@@ -2675,7 +2633,7 @@ void test_track_a_security_and_protocols() {
             EXTENSA_ASSERT_MSG(http_headers_of(rh2).find("200 OK") != std::string::npos, rh2.c_str());
             {
                 const auto jh2 = extensa::json::parse(http_body_of(rh2));
-                EXTENSA_ASSERT_MSG(jh2.ok && jh2.value.is_object(), http_body_of(rh2).c_str());
+                EXTENSA_ASSERT_MSG(jh2.ok && jh2.value.is_object(), rh2.c_str());
                 EXTENSA_ASSERT(jh2.value.get("status")->as_string() == "ok");
                 EXTENSA_ASSERT(jh2.value.get("sleeping")->as_bool() == true);
             }
@@ -2684,7 +2642,7 @@ void test_track_a_security_and_protocols() {
             EXTENSA_ASSERT_MSG(http_headers_of(rm2).find("200 OK") != std::string::npos, rm2.c_str());
             {
                 const auto jm2 = extensa::json::parse(http_body_of(rm2));
-                EXTENSA_ASSERT_MSG(jm2.ok && jm2.value.is_object(), http_body_of(rm2).c_str());
+                EXTENSA_ASSERT_MSG(jm2.ok && jm2.value.is_object(), rm2.c_str());
                 EXTENSA_ASSERT(jm2.value.get("status")->as_string() == "sleeping");
             }
 
@@ -2764,7 +2722,7 @@ void test_track_a_security_and_protocols() {
                     wake_port, std::string("GET ") + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
                 EXTENSA_ASSERT_MSG(http_headers_of(r).find(want_status) != std::string::npos, r.c_str());
                 const auto j = extensa::json::parse(http_body_of(r));
-                EXTENSA_ASSERT_MSG(j.ok && j.value.is_object(), http_body_of(r).c_str());
+                EXTENSA_ASSERT_MSG(j.ok && j.value.is_object(), r.c_str());
                 EXTENSA_ASSERT_MSG(j.value.get("status")->as_string() == want_value, r.c_str());
                 if (want_field) {
                     EXTENSA_ASSERT_MSG(j.value.get(want_field) && j.value.get(want_field)->as_bool() == want_sleeping,
@@ -3012,7 +2970,6 @@ void test_track_a_security_and_protocols() {
     test_sse_prefill_keepalives(synth_tok);
     test_idle_think_compaction(synth_tok);
 
-    fs::remove_all(tmp_root);
     std::printf("[PASS] track_a_security_and_protocols (images, grammar, json, safetensors, bpe, http, disk-cache, loopback-server)\n");
 }
 

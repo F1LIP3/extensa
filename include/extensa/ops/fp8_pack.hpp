@@ -44,7 +44,7 @@ bool quantize_bf16_to_nvfp4_mse(const void* src_bf16_dev,
 
 // Per-row FP8-E4M3 tensor quantized on load from BF16.
 // Original value ≈ float(data[r, c]) * row_scales[r].
-// When nvfp4_gscales != nullptr (Phase 14A EXTENSA_HC_UP_NVFP4=1), `data` stores packed NVFP4 E2M1 [rows, cols/2],
+// When nvfp4_gscales != nullptr (EXTENSA_HC_UP_NVFP4=1), `data` stores packed NVFP4 E2M1 [rows, cols/2],
 // `nvfp4_gscales` stores [rows, cols/16] UE4M3 group scales, and `row_scales` stores [rows] NVFP4 row scales.
 struct Fp8Matrix {
     uint8_t* data{nullptr};          // [rows, cols] FP8 E4M3 (or NVFP4 [rows, cols/2], or Q6Block256 [rows, (cols/256)*200])
@@ -89,7 +89,7 @@ bool quantize_bf16_to_fp8_rowwise(const void* src_bf16_dev,
 // Block-32 OCP MXFP8-E4M3 tensor quantized on load from BF16.
 // Original value ≈ float(data[r, c]) * 2^(int(scales[r, c / 32]) - 127).
 // Memory: 33/32 = 1.03125 bytes/weight (FP8-E4M3 data + 1-byte UE8M0 scale per 32 K elements).
-// When nvfp4_rscales != nullptr (Phase 14A EXTENSA_SHARED_NVFP4=1), `data` stores packed NVFP4 E2M1 [rows, cols/2],
+// When nvfp4_rscales != nullptr (EXTENSA_SHARED_NVFP4=1), `data` stores packed NVFP4 E2M1 [rows, cols/2],
 // `scales` stores [rows, cols/16] UE4M3 group scales, and `nvfp4_rscales` stores [rows] F32 row scales.
 struct MxFp8Matrix {
     uint8_t* data{nullptr};       // [rows, cols] FP8 E4M3 (or NVFP4 [rows, cols/2] when nvfp4_rscales != nullptr)
@@ -127,7 +127,7 @@ struct Q6Matrix {
     uint32_t rows{0};
     uint32_t cols{0};
     uint16_t* bf16_ref{nullptr};     // optional unquantized BF16 reference (EXTENSA_DENSE_BF16=1 for KLD measurement)
-    uint8_t* nvfp4_gscales{nullptr}; // optional NVFP4 [rows, cols / 16] UE4M3 group scales (Phase 14A)
+    uint8_t* nvfp4_gscales{nullptr}; // optional NVFP4 [rows, cols / 16] UE4M3 group scales
     uint32_t bitplane_total_rows{0}; // >0 iff blocks was repacked in-place to hi4+lo2 bitplane layout
     uint32_t bitplane_epoch{0};      // monotonic repack epoch (lock-free invalidation without global mutex)
 

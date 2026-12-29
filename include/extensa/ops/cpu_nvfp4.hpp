@@ -134,7 +134,7 @@ bool cpu_supports_waitpkg();
 // Parse EXTENSA_CPU_SPIN_MODE env string (case-insensitive; unknown/null -> Auto).
 CpuSpinMode parse_cpu_spin_mode(const char* env_val);
 
-// Phase 12B: Low-power host polling helpers for CUDA stream/event sync (eliminates Core 0 103C
+// Low-power host polling helpers for CUDA stream/event sync (eliminates Core 0 103C
 // cudaDeviceScheduleSpin burn across GPU verify/draft waits without adding syscall/futex latency).
 // Enabled when WaitPkg (CPUID.07H.0:ECX[5]) is supported and EXTENSA_CPU_SPIN_MODE != legacy.
 bool cpu_low_power_cuda_wait_enabled();
@@ -399,7 +399,7 @@ private:
 #endif
     bool has_saved_affinity_{false};
 
-    // Stage 5A: Pad all hot atomics to separate 64B cache lines (zero cross-core false sharing!)
+    // Pad all hot atomics to separate 64B cache lines (zero cross-core false sharing!)
     alignas(64) std::atomic<bool> stop_{false};
     alignas(64) std::atomic<uint64_t> epoch_{0};
     alignas(64) std::atomic<uint32_t> done_count_{0};

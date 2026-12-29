@@ -4,7 +4,7 @@
 //   select_hybrid_active_threads,run_experts}, pin_thread_to_cpu, sc6_unpack_scales.
 // Targets: x86-64 hybrid & homogeneous CPUs (AVX2/F16C/AVX-VNNI with portable fallback).
 
-#include "cpu_nvfp4_internal.hpp"
+#include "extensa/ops/detail/cpu_nvfp4_internal.hpp"
 #include "extensa/core/runtime_config.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/core/assert.hpp"
@@ -945,7 +945,7 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
             }
         }
     } else if (job.stage == 58) {
-        // Phase 12C V2 + Wave 1 Decode Grouped Misses:
+        // Grouped decode for experts missing from the GPU cache:
         //  1) Active-token-only P-first x_quant (zero unused tokens, zero atomic contention)
         //  2) Unified zero-Port-5 interleaved VNNI/AVX2 dot + 16-wide F16C / load-verified 3-instr fast scales
         //  3) P-weighted static + dynamic steal tail (100% guided fine steal for num_unique <= 2)

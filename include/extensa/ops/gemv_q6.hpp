@@ -197,7 +197,7 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
                                void* stream,
                                std::string& err);
 
-// Zero-extra-VRAM split-plane Q6_32 bit-plane layout for Phase 9A bit-exact screened lm_head:
+// Zero-extra-VRAM split-plane Q6_32 bit-plane layout for bit-exact screened lm_head:
 // Repacks Q6Matrix.blocks IN-PLACE from Q6Block1024Pod (800 B/blk) into two contiguous planes (same 800 B/blk!):
 //   Plane 0 (68% of bytes): rows * (cols/1024) * 544 B = {hi4[64] (bits 5..2), gs[32]}
 //   Plane 1 (32% of bytes): rows * (cols/1024) * 256 B = {lo2_pair[32] (bits 1..0)}
@@ -208,7 +208,7 @@ bool q6_is_bitplane_hi4(const Q6Matrix& w);
 void q6_unregister_bitplane(const void* blocks_ptr);
 void q6_clear_bitplane_registry(bool free_device_mem = true);
 
-// Phase 9A bit-exact screened lm_head (always enabled for greedy T==0 on non-sm_61 bitplane matrices).
+// Bit-exact screened lm_head (always enabled for greedy T==0 on non-sm_61 bitplane matrices).
 bool screened_lmhead_enabled();
 
 // Runtime overrides for Blackwell sm_120a dense/MoE/lm_head optimizations (used by internal parity tests):
@@ -272,7 +272,7 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                                 float* inject_out_dev = nullptr,
                                 uint16_t* mixed_f16_dev = nullptr);
 
-// Wave 5B F1 (w5a-q6-fusions): Q6 hc.down Split-K GEMV fused with the residual + per-stream
+// Q6 hc.down Split-K GEMV fused with the residual + per-stream
 // RMSNorm prologue (gr_post_residual_rmsnorm) and the block_inject gate over the NEW residual.
 // ResMode 1 = PostAttn (block_out_dev), ResMode 2 = MoeCombine (routed_dev + sigmoid(moe_gate_dev) *
 // shared_dev, has_cpu_mask == 0 guaranteed by the caller). R_in_dev is read-only and R_out_dev is
@@ -302,7 +302,7 @@ bool hc_read_fused_q6_fp8_batch_with_residual(const Q6Matrix& down,
                                               const float* shared_dev = nullptr,
                                               const float* moe_gate_dev = nullptr);
 
-// Wave 5B F3 (w5a-q6-fusions): forward-fused GDN output RMSNorm * sigmoid(z) + gdn_out Q6 GEMV
+// forward-fused GDN output RMSNorm * sigmoid(z) + gdn_out Q6 GEMV
 // for B == 1 (1 launch instead of gdn_out_norm_gate_v2 + gemv_q6). attn_dev and z_dev must not
 // alias (the kernel preloads z[blk=0] before pdl_wait()); attn/z/gamma/y must be 16 B aligned and
 // head_dim == 128 (cols % 1024 == 0); otherwise fall back to the legacy pair.
@@ -315,7 +315,7 @@ bool gemv_q6_gdn_out_norm_gate_b1(const Q6Matrix& w,
                                   void* stream,
                                   std::string& err);
 
-// Wave 5B F6-PLE1 (w5a-q6-fusions): fused ple_dequant_fp8 (in-SMEM 2 KB raw FP8 dequant) +
+// fused ple_dequant_fp8 (in-SMEM 2 KB raw FP8 dequant) +
 // ple_key_proj [8192,2048] + ple_val_proj [2048,2048] Q6 GEMVs in ONE heterogeneous PDL-v2
 // launch (3 -> 1). cols must be 2048 and rows % 4 == 0 for both projections.
 bool gemv_q6_ple_key_val_fused(const Q6Matrix& key_w,

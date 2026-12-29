@@ -2,8 +2,8 @@
 // Siblings: gemv_q6_lmhead.cu (bitplane registry + lm_head); shared header: gemv_q6_internal.cuh.
 // Entry points: gemv_q6, gemv_q6_batch (B=1 large-Blackwell PDL-v2 row/warp kernels), gemv_q6_{gdn,qsa}_inputs_fused,
 //   gemv_q6_gather_batch, hc_read_fused_q6_fp8_batch (B=1 hc.up mix kernel),
-//   hc_read_fused_q6_fp8_batch_with_residual (F1 fused residual+RMSNorm prologue),
-//   gemv_q6_gdn_out_norm_gate_b1 (F3 fused GDN-out norm+gate+Q6 GEMV), gemv_q6_ple_key_val_fused (F6-PLE1),
+//   hc_read_fused_q6_fp8_batch_with_residual (fused residual+RMSNorm prologue),
+//   gemv_q6_gdn_out_norm_gate_b1 (fused GDN-out norm+gate+Q6 GEMV), gemv_q6_ple_key_val_fused,
 //   q6_fuse_inputs_{enabled,set_override}, pdl_v2_{enabled,set_override},
 //   q6_dp4a_{enabled,set_override,get_override} (EXTENSA_Q6_DP4A=0|1 q8_1 INT8-activation __dp4a path).
 // Targets: sm_75+ FP16/FP8-TC decode & batch<=8 (PDL v2 on sm_120a; sm_61 falls back to gemv_sm61.cu).
@@ -1919,7 +1919,7 @@ gemv_q6_tc_batch8_gather_kernel(const uint8_t* __restrict__ blocks,
 // =============================================================================
 static_assert(8u * 8u * 256u * sizeof(__half) == 32u * 1024u);
 
-// F1 residual prologue helpers: rn[i] = fma(bo_i, wg, R_i) over 16 consecutive columns,
+// Fused residual prologue helpers: rn[i] = fma(bo_i, wg, R_i) over 16 consecutive columns,
 // where bo is block_out (ResMode 1) or routed + sigmoid(sg) * shared (ResMode 2).
 // Sequential (non-unrolled) loads keep ptxas register pressure inside the <= 64 budget.
 template <int ResMode, bool PdlV2>
@@ -1951,7 +1951,7 @@ __device__ __forceinline__ void hc_res_rn16(const float* __restrict__ R_ptr,
     }
 }
 
-// F1: in-place xn[i] = rn[i] * inv_rms (* gamma[i] when gamma != nullptr), FP32.
+// in-place xn[i] = rn[i] * inv_rms (* gamma[i] when gamma != nullptr), FP32.
 __device__ __forceinline__ void hc_res_xn16(float (&rn)[16],
                                             float inv_rms,
                                             const float* __restrict__ gamma_ptr) {
@@ -1995,7 +1995,7 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    // F1 SMEM xn cache: batch == 1 uses the static 2 KB array; batch > 1 uses dynamic
+    // Shared-memory xn cache: batch == 1 uses the static 2 KB array; batch > 1 uses dynamic
     // SMEM (batch * 2 KB) handed out by the launcher. Only touched when ResMode != 0.
     __shared__ __half s_xn[1024];
     // B>1 stores uint4 into the dynamic xn cache: 16-byte alignment is required (the
@@ -2016,7 +2016,7 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
         uint4 pre_wb1 = make_uint4(0u, 0u, 0u, 0u);
         if constexpr (PdlV2) {
             if constexpr (ResMode != 0) {
-                // F1: preload the BF16 inject weights this thread consumes at chunk 0 in the
+                // preload the BF16 inject weights this thread consumes at chunk 0 in the
                 // warp-specific d0 layout (wr + warp*2048 + lane*64) BEFORE pdl_wait().
                 const uint4* wr4 = reinterpret_cast<const uint4*>(wr + warp * 2048u + lane * 64u);
                 pre_wb0 = *wr4;
@@ -2027,7 +2027,7 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
             ::extensa::pdl_wait();
         }
         if constexpr (ResMode != 0) {
-            // F1: inject is gated by the NEW residual xn_new. Warp w owns stream w
+            // inject is gated by the NEW residual xn_new. Warp w owns stream w
             // ("directly" = warp-local inv_rms, zero barriers, zero atomics). Two
             // streaming passes over R_in/block_out (pass 1: sum-of-squares, pass 2:
             // xn_new chunk dot with the BF16 inject row) keep per-thread registers flat.
@@ -2180,7 +2180,7 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
     if constexpr (PdlV2) ::extensa::pdl_wait();
 
     if constexpr (ResMode != 0) {
-        // ---- F1: fused residual + per-stream RMSNorm prologue (zero atomics, zero races) ----
+        // ---- Fused residual + per-stream RMSNorm prologue (zero atomics, zero races) ----
         // Each Q6 CTA owns 1024 cols = half of stream c = sk >> 1. All 4 warps cooperatively
         // stream the FULL 2048-col residual so every CTA derives inv_rms[b] itself; only the
         // designated writers (row_tile == 0, sk even) publish R_new / xn to global memory,
@@ -2339,14 +2339,14 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
 }
 
 // =============================================================================
-// F3: Forward-fused GDN output RMSNorm * sigmoid(z) + gdn_out Q6 GEMV (B == 1).
+// Forward-fused GDN output RMSNorm * sigmoid(z) + gdn_out Q6 GEMV (B == 1).
 // cols = 4096 = 4 x Q6Block1024 aligns exactly with 8 GDN value heads (8 x 128)
 // per K-block: each CTA (4 rows, 1 warp/row) normalizes its 4 blocks into a 4 KB
 // SMEM staging buffer (2 heads/warp, segmented 16-lane inv_rms) and runs the exact
 // gemv_q6_warp dot product from SMEM. NEVER cross-CTA atomics (Dead End #22).
 // =============================================================================
 
-// Exact gemv_q6_warp 4-nibble dot fragment (shared by the F3/F6 kernels).
+// Exact gemv_q6_warp 4-nibble dot fragment (shared by the fused GDN and PLE kernels).
 __device__ __forceinline__ float q6_warp_dot4(uint32_t lo_w, uint32_t hi_w, uint32_t j0,
                                               uint32_t hi_base, float4 xv) {
     const float q0 = static_cast<float>(static_cast<int>(((lo_w >> (j0 * 4u)) & 0xFu) | (((hi_w >> (hi_base + j0 * 2u)) & 3u) << 4)) - 32);
@@ -2356,7 +2356,7 @@ __device__ __forceinline__ float q6_warp_dot4(uint32_t lo_w, uint32_t hi_w, uint
     return fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
 }
 
-// F3: normalize one 1024-col K-block (8 heads, 2 per warp) into s_x. a_ptr/z_ptr are
+// normalize one 1024-col K-block (8 heads, 2 per warp) into s_x. a_ptr/z_ptr are
 // already offset to this block; zv0/zv1 carry the preloaded or freshly loaded z.
 __device__ __forceinline__ void gdn_b1_norm_blk(const float* __restrict__ a_ptr,
                                                 const float4 zv0,
@@ -2390,7 +2390,7 @@ __device__ __forceinline__ void gdn_b1_norm_blk(const float* __restrict__ a_ptr,
     s_x4[warp * 64u + lane * 2u + 1u] = o1;
 }
 
-// F3: exact Q6 dot product for one K-block reading activations from s_x.
+// exact Q6 dot product for one K-block reading activations from s_x.
 __device__ __forceinline__ float gdn_b1_dot_blk(uint2 hi01,
                                                 uint32_t gs_w,
                                                 uint2 lo0,
@@ -2555,7 +2555,7 @@ __global__ void gemv_q6_warp_pdl_kernel(const uint8_t* __restrict__ blocks,
 }
 
 // =============================================================================
-// F6-PLE1: heterogeneous PDL-v2 Q6 GEMV fusing ple_dequant_fp8 (2 KB raw FP8
+// heterogeneous PDL-v2 Q6 GEMV fusing ple_dequant_fp8 (2 KB raw FP8
 // PLE embedding dequantized in-SMEM to FP32 with the exact ple_dequant_fp8
 // math) + ple_key_proj [8192, 2048] + ple_val_proj [2048, 2048] (3 -> 1 launch).
 // =============================================================================
@@ -2591,7 +2591,7 @@ gemv_q6_ple_key_val_fused_kernel(const uint8_t* __restrict__ key_blocks,
     uint2 lo1 = row_blks[0].lo[p * 8u + 4u + c];
 
     ::extensa::pdl_wait();
-    // Wave 5B review 9c: ple_fp8 can be produced by a predecessor kernel on the same stream
+    // ple_fp8 can be produced by a predecessor kernel on the same stream
     // (the unfused path runs ple_dequant_fp8 before the projections), so the raw FP8 row is
     // read through the PDL-coherent pointer; a plain load would risk a stale L2 view.
     const uint8_t* ple_coh = pdl_coherent(ple_fp8);
@@ -2821,7 +2821,7 @@ hc_up_silu_mix_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
         }
         __syncthreads();
 
-        // P1: early trigger before the final global store epilogue. The dependent grid's
+        // early trigger before the final global store epilogue. The dependent grid's
         // pdl_wait() still blocks until this grid fully completes, so the epilogue stores
         // stay race-free; only launch latency is hidden.
         if constexpr (PdlV2) {
@@ -3107,10 +3107,9 @@ bool gemv_q6(const Q6Matrix& w, const float* x_dev, float* y_dev, void* stream, 
             }
         } else if (pdl_v2_enabled() && large_blackwell_decode()) {
             // PDL-v2 warp variant: blk=0 weights preloaded before griddepcontrol.wait.
-            // Intended for the 10x qsa_o B == 1 GEMV; per the Wave 5A spec it dispatches
-            // every non-bitplane B == 1 Q6 GEMV on large Blackwell. The kernel is
-            // numerically identical to gemv_q6_warp_kernel (same dot order and reduction),
-            // so this wider scope is accepted explicitly.
+            // This covers the ten qsa_o projections and all other non-bitplane
+            // single-token Q6 GEMVs on large Blackwell. It preserves the dot-product
+            // and reduction order of gemv_q6_warp_kernel.
             if (!::extensa::pdl_launch("gemv_q6_warp_pdl", err, gemv_q6_warp_pdl_kernel, grid, block, 0, cs,
                                        w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols)) {
                 return false;
@@ -3630,7 +3629,7 @@ void pdl_v2_set_override(int mode) {
     g_pdl_v2_override.store(mode, std::memory_order_relaxed);
 }
 
-// Wave 5B review 9d: read the current runtime override (-1 = auto/env) so tests can save and
+// read the current runtime override (-1 = auto/env) so tests can save and
 // restore it instead of blindly resetting to -1.
 int pdl_v2_get_override() {
     return g_pdl_v2_override.load(std::memory_order_relaxed);
@@ -3961,7 +3960,7 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     return true;
 }
 
-// F1: hc.down Split-K Q6 GEMV fused with the residual + per-stream RMSNorm prologue
+// hc.down Split-K Q6 GEMV fused with the residual + per-stream RMSNorm prologue
 // (gr_post_residual_rmsnorm) and the block_inject gate over the NEW residual.
 // ResMode 1 = PostAttn (block_out), ResMode 2 = MoeCombine (routed + sigmoid(sg)*shared,
 // has_cpu_mask == 0 guaranteed by the caller). R_in_dev is read-only and R_out_dev is
@@ -3996,7 +3995,7 @@ bool hc_read_fused_q6_fp8_batch_with_residual(const Q6Matrix& down,
         err = "hc_read_fused_q6_fp8_batch_with_residual: res_mode must be 1 or 2";
         return false;
     }
-    // Wave 5B review 9a: the ResMode 1/2 residual prologue gates block_out with the per-stream
+    // the ResMode 1/2 residual prologue gates block_out with the per-stream
     // inject scalar (wg = 2*sigmoid(inject_in/4)) and the tail inject CTAs (when block_inject
     // weights are present) read inject_in_dev unconditionally, so reject a null inject_in here
     // instead of faulting in the kernel. block_inject without inject_in is rejected as well.
@@ -4030,8 +4029,8 @@ bool hc_read_fused_q6_fp8_batch_with_residual(const Q6Matrix& down,
     }
     auto cs = static_cast<cudaStream_t>(stream);
     const uint32_t grid_down = 128u + ((block_inject_bf16 != nullptr && inject_out_dev != nullptr) ? 4u : 0u);
-    // F1 xn cache: batch == 1 uses the kernel's static 2 KB s_xn array (dyn = 0), so the
-    // B1 launch sits exactly inside the 5,248 B budget: 4,224 B user static (s_xn 2,048 +
+    // Shared-memory xn cache: batch == 1 uses the kernel's static 2 KB s_xn array (dyn = 0), so the
+    // batch-1 launch sits exactly inside the 5,248 B budget: 4,224 B user static (s_xn 2,048 +
     // full-tile s_red 2,048 + s_inj 128, per ptxas) + the 1,024 B per-CTA system reserve
     // (cuobjdump SHARED 5,248). batch > 1 instead pays batch * 2 KB of dynamic SMEM on
     // top of that (B8 = 16 KB dynamic), handed out by this launcher.
@@ -4091,7 +4090,7 @@ bool hc_read_fused_q6_fp8_batch_with_residual(const Q6Matrix& down,
     return true;
 }
 
-// F3: forward-fused GDN output RMSNorm * sigmoid(z) + gdn_out Q6 GEMV for B == 1
+// forward-fused GDN output RMSNorm * sigmoid(z) + gdn_out Q6 GEMV for B == 1
 // (1 launch instead of gdn_out_norm_gate_v2 + gemv_q6).
 bool gemv_q6_gdn_out_norm_gate_b1(const Q6Matrix& w,
                                   const float* attn_dev,
@@ -4118,7 +4117,7 @@ bool gemv_q6_gdn_out_norm_gate_b1(const Q6Matrix& w,
         err = "gemv_q6_gdn_out_norm_gate_b1: attn_dev and z_dev must not alias (pre-wait z preload would race)";
         return false;
     }
-    // Wave 5B review 9b: mirror the reference launcher's (launch_gdn_out_norm_gate) guards --
+    // mirror the reference launcher's (launch_gdn_out_norm_gate) guards --
     // head_dim == 128 (8 heads x 128 per K-block, guaranteed by cols % 1024 == 0 above) and
     // 16 B alignment for the float4 preload of attn/z/gamma and the float4 store of y.
     // Misaligned callers must fall back to the legacy gdn_out_norm_gate_v2 + gemv_q6 path.
@@ -4146,7 +4145,7 @@ bool gemv_q6_gdn_out_norm_gate_b1(const Q6Matrix& w,
     return true;
 }
 
-// F6-PLE1: fused ple_dequant_fp8 (2 KB raw FP8 PLE embedding dequantized in-SMEM to
+// fused ple_dequant_fp8 (2 KB raw FP8 PLE embedding dequantized in-SMEM to
 // FP32) + ple_key_proj [8192, 2048] + ple_val_proj [2048, 2048] Q6 GEMVs in a single
 // heterogeneous PDL-v2 launch (3 -> 1).
 bool gemv_q6_ple_key_val_fused(const Q6Matrix& key_w,

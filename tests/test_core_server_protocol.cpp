@@ -4,7 +4,11 @@
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "test_w2_sc6.hpp"
 #endif
-#include "../src/ops/cpu_nvfp4_internal.hpp"
+#include "extensa/ops/detail/cpu_nvfp4_internal.hpp"
+#include "support/http_test_client.hpp"
+#include "support/scoped_env.hpp"
+#include "support/temp_dir.hpp"
+
 #include <atomic>
 #include <condition_variable>
 #include <memory>
@@ -13,6 +17,9 @@
 #ifndef _WIN32
 #include <sys/stat.h>
 #endif
+
+using extensa::tests::ScopedEnv;
+using extensa::tests::TempDir;
 
 void test_tool_calling() {
     using namespace extensa::server;
@@ -723,15 +730,11 @@ void load_tekken(TiktokenTokenizer& tok) {
     }
     text += "]}";
 
-    std::random_device rd;
-    const auto dir = std::filesystem::temp_directory_path() /
-                     ("extensa-mistral-http-" + std::to_string(rd()) + "-" + std::to_string(rd()));
-    std::filesystem::create_directories(dir);
+    const TempDir temp("extensa-mistral-http");
+    const auto& dir = temp.path();
     std::ofstream(dir / "tekken.json", std::ios::binary) << text;
     std::string err;
     const bool ok = tok.load(dir.string(), err);
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
     EXTENSA_ASSERT_MSG(ok, err.c_str());
 }
 
@@ -802,34 +805,9 @@ ServeEngine bind(ScriptedEngine* st) {
 }
 
 std::string roundtrip(uint16_t port, const std::string& path, const std::string& body) {
-    EXTENSA_ASSERT(extensa::compat::ensure_sockets_initialized());
-    const socket_t fd = static_cast<socket_t>(::socket(AF_INET, SOCK_STREAM, 0));
-    EXTENSA_ASSERT(fd != kInvalidSocket);
-    extensa::compat::set_socket_timeout_ms(fd, SO_RCVTIMEO, 10000);
-    extensa::compat::set_socket_timeout_ms(fd, SO_SNDTIMEO, 10000);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    EXTENSA_ASSERT(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
-    EXTENSA_ASSERT(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
     const std::string req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n" +
                             "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
-    for (size_t sent = 0; sent < req.size();) {
-        const auto n = extensa::compat::socket_send(fd, req.data() + sent, req.size() - sent);
-        if (n < 0 && extensa::compat::socket_err_is_eintr(extensa::compat::socket_last_error())) continue;
-        EXTENSA_ASSERT(n > 0);
-        sent += static_cast<size_t>(n);
-    }
-    std::string resp;
-    char buf[4096];
-    for (;;) {
-        const auto n = extensa::compat::socket_recv(fd, buf, sizeof(buf));
-        if (n < 0 && extensa::compat::socket_err_is_eintr(extensa::compat::socket_last_error())) continue;
-        if (n <= 0) break;
-        resp.append(buf, static_cast<size_t>(n));
-    }
-    extensa::compat::close_socket(fd);
-    return resp;
+    return extensa::tests::send_loopback_http(port, req);
 }
 
 std::string str(const extensa::json::Value* v) { return v ? v->as_string_or("") : std::string{}; }
@@ -1847,17 +1825,6 @@ void test_p1_cpu_topology_physical_cores() {
         EXTENSA_ASSERT(parse_cpu_spin_mode("short") == CpuSpinMode::Short);
         EXTENSA_ASSERT(parse_cpu_spin_mode("unknown") == CpuSpinMode::Auto);
 
-        const char* prev_spin = std::getenv("EXTENSA_CPU_SPIN_MODE");
-        const std::string saved_spin = prev_spin ? std::string(prev_spin) : std::string();
-        const bool had_spin = (prev_spin != nullptr);
-        auto restore_spin = [&]() {
-            if (had_spin) {
-                extensa::compat::set_env("EXTENSA_CPU_SPIN_MODE", saved_spin.c_str());
-            } else {
-                extensa::compat::unset_env("EXTENSA_CPU_SPIN_MODE");
-            }
-        };
-
         auto pool_storage = std::make_unique<CpuNvfp4Pool>();
         auto& pool = *pool_storage;
         pool.init(0);
@@ -1882,24 +1849,26 @@ void test_p1_cpu_topology_physical_cores() {
         EXTENSA_ASSERT(pool.active_threads() == hw);
 
         // Verify all 4 EXTENSA_CPU_SPIN_MODE settings init, wake cleanly across idle gaps, and shutdown.
-        for (const auto& kv : {std::pair{"auto", CpuSpinMode::Auto},
-                               std::pair{"legacy", CpuSpinMode::Legacy},
-                               std::pair{"tpause", CpuSpinMode::Tpause},
-                               std::pair{"short", CpuSpinMode::Short}}) {
-            extensa::compat::set_env("EXTENSA_CPU_SPIN_MODE", kv.first);
-            pool.init(std::min<uint32_t>(4u, hw));
-            EXTENSA_ASSERT(pool.spin_mode() == kv.second);
-            const bool expect_lp = (kv.second != CpuSpinMode::Legacy) && cpu_supports_waitpkg();
-            EXTENSA_ASSERT(cpu_low_power_cuda_wait_enabled() == expect_lp);
-            if (expect_lp) {
-                cpu_low_power_cuda_wait_step(0u);
-                cpu_low_power_cuda_wait_step(32u);
-                cpu_low_power_cuda_wait_step(100u);
+        {
+            const ScopedEnv spin_mode("EXTENSA_CPU_SPIN_MODE");
+            for (const auto& kv : {std::pair{"auto", CpuSpinMode::Auto},
+                                   std::pair{"legacy", CpuSpinMode::Legacy},
+                                   std::pair{"tpause", CpuSpinMode::Tpause},
+                                   std::pair{"short", CpuSpinMode::Short}}) {
+                spin_mode.set(kv.first);
+                pool.init(std::min<uint32_t>(4u, hw));
+                EXTENSA_ASSERT(pool.spin_mode() == kv.second);
+                const bool expect_lp = (kv.second != CpuSpinMode::Legacy) && cpu_supports_waitpkg();
+                EXTENSA_ASSERT(cpu_low_power_cuda_wait_enabled() == expect_lp);
+                if (expect_lp) {
+                    cpu_low_power_cuda_wait_step(0u);
+                    cpu_low_power_cuda_wait_step(32u);
+                    cpu_low_power_cuda_wait_step(100u);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                pool.shutdown();
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            pool.shutdown();
         }
-        restore_spin();
         // Refresh cached low-power CUDA wait state back to restored env before subsequent GPU tests.
         pool.init(std::min<uint32_t>(4u, hw));
         pool.shutdown();
@@ -2162,10 +2131,8 @@ void test_p1_cpu_topology_physical_cores() {
 void test_p1_iouring_timeout_and_pread_fallback() {
     using namespace extensa;
 
-    const std::string tmp_path =
-        (std::filesystem::temp_directory_path() /
-         ("extensa-test-iouring-fallback-" + std::to_string(compat::current_pid()) + ".bin"))
-            .string();
+    const TempDir temp("extensa-test-iouring-fallback");
+    const std::string tmp_path = (temp.path() / "data.bin").string();
     constexpr size_t kFileBytes = 65536u;
     std::vector<uint8_t> ref(kFileBytes);
     for (size_t i = 0; i < kFileBytes; ++i) {
@@ -2177,17 +2144,6 @@ void test_p1_iouring_timeout_and_pread_fallback() {
         EXTENSA_ASSERT(std::fwrite(ref.data(), 1, ref.size(), f) == ref.size());
         std::fclose(f);
     }
-
-    const char* prev_env = std::getenv("EXTENSA_IOURING_TIMEOUT_MS");
-    const std::string saved_env = prev_env ? std::string(prev_env) : std::string();
-    const bool had_env = (prev_env != nullptr);
-    auto restore_env = [&]() {
-        if (had_env) {
-            compat::set_env("EXTENSA_IOURING_TIMEOUT_MS", saved_env.c_str());
-        } else {
-            compat::unset_env("EXTENSA_IOURING_TIMEOUT_MS");
-        }
-    };
 
     auto build_requests = [&](std::vector<IoReadReq>& reqs, std::vector<std::vector<uint8_t>>& bufs) {
         // 24 spans (> queue_depth=16) mixing aligned, unaligned, and 4 KiB-boundary-crossing reads
@@ -2216,9 +2172,9 @@ void test_p1_iouring_timeout_and_pread_fallback() {
     std::string err;
 
     // A. Happy path with configured env timeout
-    compat::set_env("EXTENSA_IOURING_TIMEOUT_MS", "5000");
     // Compare split reads with both the synchronous API and the original file.
     for (const bool direct : {false, true}) {
+        const ScopedEnv timeout("EXTENSA_IOURING_TIMEOUT_MS", "5000");
         std::vector<IoReadReq> reqs;
         std::vector<std::vector<uint8_t>> bufs;
         build_requests(reqs, bufs);
@@ -2265,6 +2221,7 @@ void test_p1_iouring_timeout_and_pread_fallback() {
     }
     std::printf("[PASS] iouring_split_batch (buffered, direct, fallback and cleanup)\n");
     {
+        const ScopedEnv timeout("EXTENSA_IOURING_TIMEOUT_MS", "5000");
         IoUringStore io;
         EXTENSA_ASSERT_MSG(io.init({tmp_path}, 16, /*use_direct_io=*/false, err), err.c_str());
         EXTENSA_ASSERT(io.timeout_ms() == 5000u);
@@ -2277,8 +2234,8 @@ void test_p1_iouring_timeout_and_pread_fallback() {
     }
 
     // B. Timeout -> pread() fallback (buffered) + subsequent calls stay on pread()
-    compat::set_env("EXTENSA_IOURING_TIMEOUT_MS", "0");
     {
+        const ScopedEnv timeout("EXTENSA_IOURING_TIMEOUT_MS", "0");
         IoUringStore io;
         EXTENSA_ASSERT_MSG(io.init({tmp_path}, 16, /*use_direct_io=*/false, err), err.c_str());
         EXTENSA_ASSERT(io.timeout_ms() == 0u);
@@ -2297,8 +2254,8 @@ void test_p1_iouring_timeout_and_pread_fallback() {
     }
 
     // C. Timeout -> pread() fallback (O_DIRECT if supported by temp dir, else buffered)
-    compat::set_env("EXTENSA_IOURING_TIMEOUT_MS", "0");
     {
+        const ScopedEnv timeout("EXTENSA_IOURING_TIMEOUT_MS", "0");
         IoUringStore io;
         EXTENSA_ASSERT_MSG(io.init({tmp_path}, 16, /*use_direct_io=*/true, err), err.c_str());
         std::vector<IoReadReq> reqs;
@@ -2311,8 +2268,8 @@ void test_p1_iouring_timeout_and_pread_fallback() {
 
 #ifndef _WIN32
     // D. Genuine stalled kernel CQE on an empty pipe times out in ~50 ms instead of hanging forever
-    compat::set_env("EXTENSA_IOURING_TIMEOUT_MS", "50");
     {
+        const ScopedEnv timeout("EXTENSA_IOURING_TIMEOUT_MS", "50");
         int pfd[2] = {-1, -1};
         EXTENSA_ASSERT(::pipe(pfd) == 0);
         const std::string fd_path = "/proc/self/fd/" + std::to_string(pfd[0]);
@@ -2340,14 +2297,10 @@ void test_p1_iouring_timeout_and_pread_fallback() {
     }
 #endif
 
-    restore_env();
 
     // E. Phase 14C: Large-batch (2,048 reads across 2 files) multi-ring IoUringStore parity (multi vs single, sorted + unsorted, buffered + direct)
     {
-        const auto tmp_path2 =
-            (std::filesystem::temp_directory_path() /
-             ("extensa-p14c-iouring-mt-file2-" + std::to_string(compat::current_pid()) + ".bin"))
-                .string();
+        const std::string tmp_path2 = (temp.path() / "second.bin").string();
         std::vector<uint8_t> ref2(kFileBytes);
         for (size_t i = 0; i < kFileBytes; ++i) {
             ref2[i] = static_cast<uint8_t>((i * 53u + 19u) & 0xFFu);
@@ -2359,9 +2312,6 @@ void test_p1_iouring_timeout_and_pread_fallback() {
             EXTENSA_ASSERT(ofs2.good());
         }
 
-        const char* prev_w = std::getenv("EXTENSA_IOURING_WORKERS");
-        const std::string saved_w = prev_w ? std::string(prev_w) : std::string();
-        const bool had_w = (prev_w != nullptr);
 
         constexpr size_t kLargeN = 2048u;
         std::vector<std::vector<uint8_t>> large_bufs(kLargeN);
@@ -2398,7 +2348,7 @@ void test_p1_iouring_timeout_and_pread_fallback() {
 
         for (bool try_direct : {false, true}) {
             for (const char* w_val : {"2", "1"}) {
-                compat::set_env("EXTENSA_IOURING_WORKERS", w_val);
+                const ScopedEnv workers("EXTENSA_IOURING_WORKERS", w_val);
                 IoUringStore io;
                 EXTENSA_ASSERT_MSG(io.init({tmp_path, tmp_path2}, 64u, try_direct, err), err.c_str());
                 // Exercise two consecutive large batches (verifies persistent MtPool reuse!) + sorted & unsorted
@@ -2410,26 +2360,14 @@ void test_p1_iouring_timeout_and_pread_fallback() {
                 }
             }
         }
-
-        if (had_w) {
-            compat::set_env("EXTENSA_IOURING_WORKERS", saved_w.c_str());
-        } else {
-            compat::unset_env("EXTENSA_IOURING_WORKERS");
-        }
-        std::error_code ec2;
-        std::filesystem::remove(tmp_path2, ec2);
     }
 
 #ifndef _WIN32
     // F. Multi-ring (MtPool) stalled pipe timeout must cancel+drain in-flight SQEs cleanly before
     // exiting worker rings and falling back to pread (no lingering kernel writes after return).
     {
-        const char* prev_w = std::getenv("EXTENSA_IOURING_WORKERS");
-        const std::string saved_w = prev_w ? std::string(prev_w) : std::string();
-        const bool had_w = (prev_w != nullptr);
-
-        compat::set_env("EXTENSA_IOURING_TIMEOUT_MS", "40");
-        compat::set_env("EXTENSA_IOURING_WORKERS", "2");
+        const ScopedEnv timeout("EXTENSA_IOURING_TIMEOUT_MS", "40");
+        const ScopedEnv workers("EXTENSA_IOURING_WORKERS", "2");
 
         int pfd[2] = {-1, -1};
         if (::pipe(pfd) == 0) {
@@ -2476,17 +2414,9 @@ void test_p1_iouring_timeout_and_pread_fallback() {
             ::close(pfd[0]);
             ::close(pfd[1]);
         }
-
-        restore_env();
-        if (had_w) {
-            compat::set_env("EXTENSA_IOURING_WORKERS", saved_w.c_str());
-        } else {
-            compat::unset_env("EXTENSA_IOURING_WORKERS");
-        }
     }
 #endif
 
-    std::filesystem::remove(tmp_path);
     std::printf("[PASS] p1_iouring_timeout_and_pread_fallback (happy path, 0ms fallback buffered+direct, 50ms stalled pipe, 2048-req multi-ring parity + MtPool cancel-and-drain)\n");
 }
 
@@ -2679,10 +2609,8 @@ static void test_ple_ram_resident_store() {
     using namespace extensa::models::qwen4_moe;
     using S = Qwen4A3BShape;
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / ("extensa-ple-ram-test-" + std::to_string(extensa::compat::current_pid()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
+    const TempDir temp("extensa-ple-ram-test");
+    const auto& dir = temp.path();
 
     constexpr uint64_t kRows = 32;  // rows per shard (4 KiB per shard)
     constexpr uint32_t kShardsPerFile = S::kPleNumShards / 2u;
@@ -2853,7 +2781,6 @@ static void test_ple_ram_resident_store() {
         ple.start_ram_warm();
 #endif
     }
-    fs::remove_all(dir, ec);
     std::printf("[PASS] ple_ram_resident_store (mmap + 4,096-page mincore/warmer verify, bit-exact vs io_uring, "
                 "pressure abort + retry, overflow-safe bounds, 10 cycles)\n");
 }
@@ -2891,7 +2818,8 @@ void test_platform_compat_and_async_store() {
     compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
     EXTENSA_ASSERT(mem_tot > 0 && mem_avail > 0);
 
-    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const TempDir temp("extensa-async-store-test");
+    const auto& tmp_dir = temp.path();
     uint64_t free_disk = 0;
     EXTENSA_ASSERT(compat::query_free_disk_bytes(tmp_dir.string().c_str(), free_disk));
     EXTENSA_ASSERT(free_disk > 0);
@@ -2907,8 +2835,7 @@ void test_platform_compat_and_async_store() {
     }
 
     // 3. IoUringStore (io_uring on Linux, IOCP on Windows): unaligned multi-read batch + EOF tail read
-    const auto tmp_file =
-        tmp_dir / ("extensa-async-store-test-" + std::to_string(compat::current_pid()) + ".bin");
+    const auto tmp_file = tmp_dir / "data.bin";
     constexpr uint32_t kSlotBytes = 816u * 4096u;
     constexpr size_t kFileBytes = 4096u + kSlotBytes + 333u;  // Deliberately non-sector-aligned EOF!
     std::vector<uint8_t> golden(kFileBytes);
@@ -2957,8 +2884,6 @@ void test_platform_compat_and_async_store() {
         compat::aligned_free_bytes(dst);
     }
 
-    std::error_code ec;
-    std::filesystem::remove(tmp_file, ec);
     std::printf("[PASS] platform_compat_and_async_store (aligned alloc, mem/disk, async batch+EOF parity)\n");
 }
 
@@ -3076,35 +3001,17 @@ void test_runtime_config_env() {
     EXTENSA_ASSERT(!parse_f32_value("inf").has_value());
     EXTENSA_ASSERT(parse_f32_value("0.5").value_or(0.0f) == 0.5f);
 
-    struct ScopedEnvVar {
-        std::string key;
-        bool had{false};
-        std::string prev;
-        ScopedEnvVar(const char* k, const char* v) : key(k) {
-            if (const char* old = std::getenv(k)) {
-                had = true;
-                prev = old;
-            }
-            if (v) compat::set_env(k, v);
-            else compat::unset_env(k);
-        }
-        ~ScopedEnvVar() {
-            if (had) compat::set_env(key.c_str(), prev.c_str());
-            else compat::unset_env(key.c_str());
-        }
-    };
-
     // Empty-string ("") must keep defaults (never clamp to 0 or turn default-ON features OFF).
     {
-        ScopedEnvVar g1("EXTENSA_PDL", "");
-        ScopedEnvVar g2("EXTENSA_SLEEP_RETAIN_RAM", "");
-        ScopedEnvVar g3("EXTENSA_VRAM_KV_PAGES", "");
-        ScopedEnvVar g4("EXTENSA_MAX_VRAM_SLOTS", "");
-        ScopedEnvVar g5("EXTENSA_PIN_MAX_MIB", "");
-        ScopedEnvVar g6("EXTENSA_DRAFT_VOCAB", "");
-        ScopedEnvVar g7("EXTENSA_PLE_CACHE_MB", "");
-        ScopedEnvVar g8("EXTENSA_DENSE_BF16", "");
-        ScopedEnvVar g9("EXTENSA_KV_NVME_SPILL", "");
+        const ScopedEnv g1("EXTENSA_PDL", "");
+        const ScopedEnv g2("EXTENSA_SLEEP_RETAIN_RAM", "");
+        const ScopedEnv g3("EXTENSA_VRAM_KV_PAGES", "");
+        const ScopedEnv g4("EXTENSA_MAX_VRAM_SLOTS", "");
+        const ScopedEnv g5("EXTENSA_PIN_MAX_MIB", "");
+        const ScopedEnv g6("EXTENSA_DRAFT_VOCAB", "");
+        const ScopedEnv g7("EXTENSA_PLE_CACHE_MB", "");
+        const ScopedEnv g8("EXTENSA_DENSE_BF16", "");
+        const ScopedEnv g9("EXTENSA_KV_NVME_SPILL", "");
         const RuntimeConfig cfg = RuntimeConfig::from_env();
         EXTENSA_ASSERT(cfg.pdl_enabled);
         EXTENSA_ASSERT(cfg.sleep_retain_ram);
@@ -3119,39 +3026,39 @@ void test_runtime_config_env() {
 
     // Unified multi-site parsers: EXTENSA_PCORE_SPIN_US ([0, 500]) & EXTENSA_IOURING_WORKERS ([1, 32]).
     {
-        ScopedEnvVar g1("EXTENSA_PCORE_SPIN_US", "9999");
+        const ScopedEnv g1("EXTENSA_PCORE_SPIN_US", "9999");
         EXTENSA_ASSERT(read_pcore_spin_us_env() == 500u);
     }
     {
-        ScopedEnvVar g1("EXTENSA_PCORE_SPIN_US", "-10");
+        const ScopedEnv g1("EXTENSA_PCORE_SPIN_US", "-10");
         EXTENSA_ASSERT(read_pcore_spin_us_env() == 0u);
     }
     {
-        ScopedEnvVar g1("EXTENSA_PCORE_SPIN_US", "garbage");
+        const ScopedEnv g1("EXTENSA_PCORE_SPIN_US", "garbage");
         EXTENSA_ASSERT(read_pcore_spin_us_env() == 35u);
     }
     {
-        ScopedEnvVar g1("EXTENSA_IOURING_WORKERS", "0");
+        const ScopedEnv g1("EXTENSA_IOURING_WORKERS", "0");
         EXTENSA_ASSERT(read_iouring_workers_env(6u) == 6u);
     }
     {
-        ScopedEnvVar g1("EXTENSA_IOURING_WORKERS", "abc");
+        const ScopedEnv g1("EXTENSA_IOURING_WORKERS", "abc");
         EXTENSA_ASSERT(read_iouring_workers_env(6u) == 6u);
     }
     {
-        ScopedEnvVar g1("EXTENSA_IOURING_WORKERS", "64");
+        const ScopedEnv g1("EXTENSA_IOURING_WORKERS", "64");
         EXTENSA_ASSERT(read_iouring_workers_env(6u) == 32u);
     }
 
     // Valid overrides & uniform boolean parsing ("off"/"false"/"true"/"on").
     {
-        ScopedEnvVar g1("EXTENSA_PDL", "off");
-        ScopedEnvVar g2("EXTENSA_KV_NVME_SPILL", "false");
-        ScopedEnvVar g3("EXTENSA_QSA_SUBPROFILE", "true");
-        ScopedEnvVar g4("EXTENSA_MOE_SUBPROFILE", "false");
-        ScopedEnvVar g5("EXTENSA_DRAFT_VOCAB", "32768");
-        ScopedEnvVar g6("EXTENSA_MAX_PREFILL_BATCH", "4096");
-        ScopedEnvVar g7("EXTENSA_PIN_MAX_MIB", "1024");
+        const ScopedEnv g1("EXTENSA_PDL", "off");
+        const ScopedEnv g2("EXTENSA_KV_NVME_SPILL", "false");
+        const ScopedEnv g3("EXTENSA_QSA_SUBPROFILE", "true");
+        const ScopedEnv g4("EXTENSA_MOE_SUBPROFILE", "false");
+        const ScopedEnv g5("EXTENSA_DRAFT_VOCAB", "32768");
+        const ScopedEnv g6("EXTENSA_MAX_PREFILL_BATCH", "4096");
+        const ScopedEnv g7("EXTENSA_PIN_MAX_MIB", "1024");
         const RuntimeConfig cfg = RuntimeConfig::from_env();
         EXTENSA_ASSERT(!cfg.pdl_enabled);
         EXTENSA_ASSERT(!cfg.kv_nvme_spill);

@@ -390,7 +390,7 @@ nvfp4_grouped_gate_up_stream8_kernel(const uint8_t* const* __restrict__ unique_s
         __syncthreads();
 
         if constexpr (PdlV2) {
-            // Wave 5A P6: early trigger — every warp has completed the final K-loop MMA
+            // early trigger — every warp has completed the final K-loop MMA
             // (this barrier synchronizes them), so signal the dependent launch BEFORE the
             // SwiGLU store epilogue: down_stream8's pre-pdl_wait() SMEM zeroing overlaps
             // our tail wave. Its pdl_wait() still blocks until this grid fully completes,
@@ -1962,13 +1962,13 @@ bool nvfp4_experts_topk(const uint8_t* const* slot_ptrs_dev,
 namespace {
 std::atomic<int> g_moe_stream8_override{-1};
 
-// Wave 5A P6: EXTENSA_PDL_EARLY_TRIGGER (default 1) moves nvfp4_grouped_gate_up_stream8's
+// EXTENSA_PDL_EARLY_TRIGGER (default 1) moves nvfp4_grouped_gate_up_stream8's
 // pdl_trigger() from after the SwiGLU global stores to immediately before the SwiGLU store
 // epilogue (right after the final K-loop MMA completes at its barrier), so that
 // nvfp4_grouped_down_stream8's pre-pdl_wait() s_ybuf zeroing overlaps gate_up's tail wave.
 // The dependent grid's pdl_wait() still blocks until gate_up fully completes, so the
 // epilogue stores remain race-free at either trigger position. =0 restores the legacy
-// post-store trigger position. Wave 5B: parsed ONCE by the shared
+// post-store trigger position. The option is parsed once by the shared
 // ::extensa::ops::pdl_early_trigger_enabled() helper (gemv_q6.cu / extensa/ops/gemv.hpp).
 
 bool is_ada_or_newer_gpu_cached() {

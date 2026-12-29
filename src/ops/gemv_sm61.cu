@@ -59,7 +59,7 @@ bool sm61_q8_scratch(std::unique_lock<std::mutex>& lock, uint8_t*& x_q8,
 }
 
 // ---------------------------------------------------------------------------
-// sm_61 B2: grouped NVFP4 MoE & draft GEMV via __dp4a on int8-unpacked E2M1.
+// sm_61: grouped NVFP4 MoE & draft GEMV via __dp4a on int8-unpacked E2M1.
 // Every E2M1 magnitude is a half-integer, so int8 code = 2x value in
 // {0,1,2,3,4,6,8,12} (two's-complement sign); the 0.5 folds into the scale
 // and both dot sides are signed -> ZERO-bias __dp4a.
@@ -526,7 +526,7 @@ nvfp4_grouped_down_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ unique
 }
 
 // ---------------------------------------------------------------------------
-// P4: register-tiled grouped Gate+Up+SwiGLU and Down for prefill (BM tokens x 64
+// register-tiled grouped Gate+Up+SwiGLU and Down for prefill (BM tokens x 64
 // rows x BK=32 cols). Same dp4a word math and per-16 scale fold as the TC_MAX
 // kernels; each weight tile is re-read once per BM tokens instead of once per 16
 // and the 4-row x 2-token accumulator grid gives independent dp4a chains.
@@ -2977,7 +2977,7 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
         }
     }
     const dim3 grid_gu(inter_size / 16u, num_unique);
-    // P4: prefill tiles (batch > 16, some expert with >= 16 routed tokens) run the register-tiled
+    // prefill tiles (batch > 16, some expert with >= 16 routed tokens) run the register-tiled
     // GEMM; decode, small waves, and callers without a host-known max count keep the TC_MAX kernels.
     const uint32_t eff_max_cnt = max_cnt;
     const bool use_tiled_moe = (batch > 16u) && (eff_max_cnt >= 16u) && ((hidden_size & 63u) == 0u) &&

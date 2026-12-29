@@ -2,7 +2,7 @@
 // Preserves existing user settings, writes atomically (temp + rename, 0600 on POSIX),
 // and redacts non-default API keys in dry-run previews.
 
-#include "setup_internal.hpp"
+#include "extensa/core/detail/setup_internal.hpp"
 #include "extensa/core/json.hpp"
 
 #include <algorithm>
@@ -412,7 +412,7 @@ SetupResult detail::run_json_agent_setup(const SetupOptions& opts, const fs::pat
                     return res;
                 }
                 removed = (env.erase("ANTHROPIC_BASE_URL") > 0) || removed;
-                // B4e + P2-6: only remove ANTHROPIC_AUTH_TOKEN / ANTHROPIC_MODEL if they match Extensa's values
+                // only remove ANTHROPIC_AUTH_TOKEN / ANTHROPIC_MODEL if they match Extensa's values
                 // (or --force is passed), so pre-existing/customized user values are preserved, and warn when kept.
                 std::string preserved;
                 if (const auto tok_it = env.find("ANTHROPIC_AUTH_TOKEN"); tok_it != env.end()) {
@@ -521,7 +521,7 @@ SetupResult detail::run_json_agent_setup(const SetupOptions& opts, const fs::pat
         return res;
     }
 
-    // P2-2: refuse to silently overwrite wrong-typed JSON containers (e.g. `"providers": [...]`, `"env": "x"`).
+    // refuse to silently overwrite wrong-typed JSON containers (e.g. `"providers": [...]`, `"env": "x"`).
     if (opts.mode == Mode::Apply) {
         if (opts.agent == "pi" || opts.agent == "omp") {
             if (const auto* provs = root.get("providers")) {
@@ -575,7 +575,7 @@ SetupResult detail::run_json_agent_setup(const SetupOptions& opts, const fs::pat
     }
 
     // Conflict protection on Apply: refuse to silently overwrite conflicting URLs, API keys,
-    // or customized model entries unless --force is given (P1-3, B4e).
+    // or customized model entries unless --force is given.
     if (opts.mode == Mode::Apply && !opts.force) {
         if (opts.agent == "pi" || opts.agent == "omp") {
             if (const auto* provs = root.get("providers"); provs && provs->is_object()) {
@@ -635,7 +635,7 @@ SetupResult detail::run_json_agent_setup(const SetupOptions& opts, const fs::pat
                         return res;
                     }
                 }
-                // B4e: refuse to silently overwrite pre-existing user ANTHROPIC_MODEL or ANTHROPIC_AUTH_TOKEN.
+                // refuse to silently overwrite pre-existing user ANTHROPIC_MODEL or ANTHROPIC_AUTH_TOKEN.
                 if (const auto* m = env->get("ANTHROPIC_MODEL")) {
                     const std::string cur = m->as_string_or("");
                     if (!cur.empty() && cur != opts.model_id) {

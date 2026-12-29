@@ -56,7 +56,7 @@ bool nvfp4_experts_topk(const uint8_t* const* slot_ptrs_dev,
                         float gate_softcap = 0.0f,
                         float up_softcap = 0.0f);
 
-// Phase 14A: Fused Blackwell NVFP4 Shared Expert (Gate+Up+SwiGLU + shared_expert_gate + x->FP16 + Down,
+// Fused Blackwell NVFP4 Shared Expert (Gate+Up+SwiGLU + shared_expert_gate + x->FP16 + Down,
 // optionally fusing `* sigmoid(gate_scalar[b])` into the Down store epilogue when apply_sigmoid_gate == true).
 // Handles 1 <= batch <= 16 in 2 kernel launches total (eliminates standalone f32->f16 conversion launch!).
 // Requires gate_w.cols % 64 == 0, gate_w.rows % 64 == 0, down_w.rows == gate_w.cols, down_w.cols == gate_w.rows.

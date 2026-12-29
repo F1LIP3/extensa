@@ -2,7 +2,7 @@
 // Preserves existing user settings, writes atomically (temp + rename, 0600 on POSIX),
 // and redacts non-default API keys in dry-run previews.
 
-#include "setup_internal.hpp"
+#include "extensa/core/detail/setup_internal.hpp"
 #include "extensa/core/json.hpp"
 
 #include <algorithm>
@@ -219,7 +219,7 @@ std::string join_lines(const std::vector<std::string>& lines) {
 }
 
 
-// B4c: Oh My Pi (omp 19.5+) reads ~/.omp/agent/models.yml. Manage a marked provider block under
+// Oh My Pi (omp 19.5+) reads ~/.omp/agent/models.yml. Manage a marked provider block under
 // `providers:` while preserving existing providers, comments, and conflict/duplicate protections.
 }  // namespace
 
@@ -265,7 +265,7 @@ SetupResult run_omp_yaml_setup(const SetupOptions& opts, const fs::path& target)
     const std::string begin_mark = "# >>> extensa-setup (" + opts.provider_id + ") >>>";
     const std::string end_mark = "# <<< extensa-setup (" + opts.provider_id + ") <<<";
 
-    // P2-1: enforce unique whole-line markers (matching Codex) so orphaned or duplicate markers
+    // enforce unique whole-line markers (matching Codex) so orphaned or duplicate markers
     // cannot delete user providers sitting between them.
     constexpr size_t kNpos = static_cast<size_t>(-1);
     size_t begin_idx = kNpos;
@@ -341,7 +341,7 @@ SetupResult run_omp_yaml_setup(const SetupOptions& opts, const fs::path& target)
             }
         }
     }
-    // P1: require any existing Extensa marker block to lie strictly inside the top-level `providers:`
+    // require any existing Extensa marker block to lie strictly inside the top-level `providers:`
     // mapping so marker erasure can never shift `providers_line` or emit duplicate roots.
     if (has_block && (providers_line == kNpos || begin_idx <= providers_line || end_idx >= providers_end)) {
         res.error = "Extensa marker block for provider '" + opts.provider_id + "' in " + res.target_path +
@@ -438,7 +438,7 @@ SetupResult run_omp_yaml_setup(const SetupOptions& opts, const fs::path& target)
         }
     }
 
-    // P2-1: extract any foreign provider entries accidentally placed inside Extensa's markers.
+    // extract any foreign provider entries accidentally placed inside Extensa's markers.
     auto extract_foreign_inside_omp_block = [&]() -> std::vector<std::string> {
         std::vector<std::string> foreign;
         if (!has_block) return foreign;

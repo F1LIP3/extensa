@@ -124,7 +124,7 @@ public:
     // with `*out_saved = false`. Unexpected filesystem/I/O errors return false with `err`.
     bool save(const PrefixCheckpoint& cp, std::string& err, bool* out_saved = nullptr);
 
-    // Phase 13A + v3: Stream a checkpoint directly from live engine KV pages to NVMe using 1 reusable page buffer,
+    // Stream a v3 checkpoint directly from live engine KV pages to NVMe using 1 reusable page buffer,
     // deduplicating completed 1,024-token pages in pages/*.kvpg with zero RAM doubling.
     bool save_streaming(const DiskCheckpointMeta& meta,
                         const PageProducerFn& producer,
@@ -158,7 +158,7 @@ public:
                              std::string& err,
                              uint64_t* out_file_bytes = nullptr);
 
-    // Phase 13A + v3: Stream the longest valid matching on-disk checkpoint directly into live KV pages
+    // Stream the longest valid matching v3 checkpoint directly into live KV pages
     // using 1 reusable page buffer (0 RAM doubling). Verifies manifest + per-page hashes before returning true.
     bool load_longest_prefix_streaming(const std::vector<int32_t>& prompt,
                                        bool allow_exact,
@@ -185,7 +185,7 @@ public:
                              bool delete_if_corrupt = true,
                              bool* out_transient_error = nullptr);
 
-    // A9 prompt protection. The latest eligible completed text prompt stays reusable for a replay that
+    // The latest eligible completed text prompt stays reusable for a replay that
     // drops generated reasoning, so LRU eviction and ancestor pruning skip it. `track_prompt` protects a
     // prompt that is already reusable (in RAM or on disk). `track_pending_prompt` protects a prompt whose
     // admission is still undecided without releasing the committed one; it is committed by a successful

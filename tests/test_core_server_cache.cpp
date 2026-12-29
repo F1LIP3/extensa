@@ -1,5 +1,8 @@
 #include "test_common.hpp"
-#include "../src/core/cache_paths.hpp"
+#include "extensa/core/detail/cache_paths.hpp"
+#include "support/scoped_env.hpp"
+#include "support/temp_dir.hpp"
+
 #include <atomic>
 #include <condition_variable>
 #include <memory>
@@ -7,6 +10,9 @@
 #ifndef _WIN32
 #include <sys/stat.h>
 #endif
+
+using extensa::tests::ScopedEnv;
+using extensa::tests::TempDir;
 
 void test_json() {
     const auto r = extensa::json::parse(
@@ -74,9 +80,8 @@ void test_expert_store_file_backed_arena() {
     namespace fs = std::filesystem;
     std::string err;
 
-    const fs::path dir = fs::temp_directory_path() / ("extensa-expert-store-test-" + std::to_string(compat::current_pid()));
-    fs::remove_all(dir);
-    fs::create_directories(dir);
+    const TempDir temp("extensa-expert-store-test");
+    const auto& dir = temp.path();
 
     // Two "shards" of pseudo-random bytes; each slot gathers unaligned ranges from both and keeps a zero tail.
     const uint64_t shard_bytes[2] = {3ull << 20, 2ull << 20};
@@ -200,7 +205,6 @@ void test_expert_store_file_backed_arena() {
     EXTENSA_ASSERT(opts.mode == ExpertStoreMode::Mmap && opts.path == "/tmp/x.bin");
     EXTENSA_ASSERT(!resolve_expert_store_options("bogus", "", opts, err));
 
-    fs::remove_all(dir);
     std::printf("[PASS] expert_store_file_backed_arena (%llu slots, build/validate/map/H2D parity)\n",
                 static_cast<unsigned long long>(spec.num_slots));
 #endif
@@ -575,37 +579,15 @@ void test_phase6_disk_prefix_cache() {
     namespace fs = std::filesystem;
     std::string err;
 
-    const fs::path root =
-        fs::temp_directory_path() / ("extensa-disk-prefix-cache-test-" + std::to_string(compat::current_pid()));
-    fs::remove_all(root);
-    fs::create_directories(root);
+    const TempDir temp("extensa-disk-prefix-cache-test");
+    const auto& root = temp.path();
 
     // 1. CLI / env option resolution (default off, env vars, CLI precedence, XDG default, invalid rejection)
     {
-        auto save_env = [](const char* name) -> std::pair<bool, std::string> {
-            const char* v = std::getenv(name);
-            return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string());
-        };
-        auto set_env = [](const char* name, const char* val) {
-#ifdef _WIN32
-            _putenv_s(name, val ? val : "");
-#else
-            if (val) {
-                ::setenv(name, val, 1);
-            } else {
-                ::unsetenv(name);
-            }
-#endif
-        };
-        const auto orig_mib = save_env("EXTENSA_PREFIX_CACHE_DISK_MIB");
-        const auto orig_dir = save_env("EXTENSA_PREFIX_CACHE_DIR");
-        const auto orig_mode = save_env("EXTENSA_PREFIX_CACHE_WRITE_MODE");
-        const auto orig_xdg = save_env("XDG_CACHE_HOME");
-
-        set_env("EXTENSA_PREFIX_CACHE_DISK_MIB", nullptr);
-        set_env("EXTENSA_PREFIX_CACHE_DIR", nullptr);
-        set_env("EXTENSA_PREFIX_CACHE_WRITE_MODE", nullptr);
-        set_env("XDG_CACHE_HOME", (root / "xdg-cache").string().c_str());
+        const ScopedEnv disk_mib("EXTENSA_PREFIX_CACHE_DISK_MIB", nullptr);
+        const ScopedEnv disk_dir("EXTENSA_PREFIX_CACHE_DIR", nullptr);
+        const ScopedEnv write_mode("EXTENSA_PREFIX_CACHE_WRITE_MODE", nullptr);
+        const ScopedEnv xdg_home("XDG_CACHE_HOME", (root / "xdg-cache").string().c_str());
 
         DiskPrefixCacheOptions opts;
         EXTENSA_ASSERT(resolve_prefix_cache_options("", "", opts, err));
@@ -615,25 +597,25 @@ void test_phase6_disk_prefix_cache() {
         EXTENSA_ASSERT(opts.write_mode == DiskPrefixCacheWriteMode::Lazy);
 
         // EXTENSA_PREFIX_CACHE_WRITE_MODE=lazy|eager|invalid
-        set_env("EXTENSA_PREFIX_CACHE_WRITE_MODE", "eager");
+        write_mode.set("eager");
         EXTENSA_ASSERT(resolve_prefix_cache_options("", "", opts, err));
         EXTENSA_ASSERT(opts.write_mode == DiskPrefixCacheWriteMode::Eager);
-        set_env("EXTENSA_PREFIX_CACHE_WRITE_MODE", "lazy");
+        write_mode.set("lazy");
         EXTENSA_ASSERT(resolve_prefix_cache_options("", "", opts, err));
         EXTENSA_ASSERT(opts.write_mode == DiskPrefixCacheWriteMode::Lazy);
-        set_env("EXTENSA_PREFIX_CACHE_WRITE_MODE", "invalid_mode");
+        write_mode.set("invalid_mode");
         EXTENSA_ASSERT(!resolve_prefix_cache_options("", "", opts, err) && !err.empty());
-        set_env("EXTENSA_PREFIX_CACHE_WRITE_MODE", nullptr);
+        write_mode.set(nullptr);
 
         // Env sets budget -> XDG default directory resolved
-        set_env("EXTENSA_PREFIX_CACHE_DISK_MIB", "2048");
+        disk_mib.set("2048");
         EXTENSA_ASSERT(resolve_prefix_cache_options("", "", opts, err));
         EXTENSA_ASSERT(opts.enabled() && opts.disk_budget_bytes == (2048ull << 20));
         EXTENSA_ASSERT(opts.dir.find("extensa") != std::string::npos &&
                        opts.dir.find("prefix-cache") != std::string::npos);
 
         // CLI overrides env (including disabling with "0")
-        set_env("EXTENSA_PREFIX_CACHE_DIR", (root / "env-dir").string().c_str());
+        disk_dir.set((root / "env-dir").string().c_str());
         EXTENSA_ASSERT(resolve_prefix_cache_options((root / "cli-dir").string(), "4096", opts, err));
         EXTENSA_ASSERT(opts.enabled() && opts.disk_budget_bytes == (4096ull << 20) &&
                        opts.dir == (root / "cli-dir").string());
@@ -646,10 +628,6 @@ void test_phase6_disk_prefix_cache() {
         EXTENSA_ASSERT(!resolve_prefix_cache_options("", "abc", opts, err) && !err.empty());
 
         // Restore original environment
-        set_env("EXTENSA_PREFIX_CACHE_DISK_MIB", orig_mib.first ? orig_mib.second.c_str() : nullptr);
-        set_env("EXTENSA_PREFIX_CACHE_DIR", orig_dir.first ? orig_dir.second.c_str() : nullptr);
-        set_env("EXTENSA_PREFIX_CACHE_WRITE_MODE", orig_mode.first ? orig_mode.second.c_str() : nullptr);
-        set_env("XDG_CACHE_HOME", orig_xdg.first ? orig_xdg.second.c_str() : nullptr);
     }
 
     // 2. FastHash64 streaming chunk-invariance + model fingerprint sensitivity
@@ -697,26 +675,10 @@ void test_phase6_disk_prefix_cache() {
         EXTENSA_ASSERT(fp_pol_hcup != fp_pol_both);
 #ifdef EXTENSA_MODEL_QWEN4_MOE
         {
-            auto set_env_var = [](const char* k, const char* v) {
-#ifdef _WIN32
-                _putenv_s(k, v ? v : "");
-#else
-                if (v) setenv(k, v, 1);
-                else unsetenv(k);
-#endif
-            };
-            auto save_env = [](const char* k) -> std::pair<bool, std::string> {
-                const char* v = std::getenv(k);
-                return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string());
-            };
-            const auto prev_sh = save_env("EXTENSA_SHARED_NVFP4");
-            const auto prev_hcup = save_env("EXTENSA_HC_UP_NVFP4");
-            const auto prev_vr = save_env("EXTENSA_VRAM_RECLAIM");
-            const auto prev_vrw = save_env("EXTENSA_VRAM_RECLAIM_WEIGHTS");
-            set_env_var("EXTENSA_SHARED_NVFP4", nullptr);
-            set_env_var("EXTENSA_HC_UP_NVFP4", nullptr);
-            set_env_var("EXTENSA_VRAM_RECLAIM", nullptr);
-            set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", nullptr);
+            const ScopedEnv shared_nvfp4("EXTENSA_SHARED_NVFP4", nullptr);
+            const ScopedEnv hc_up_nvfp4("EXTENSA_HC_UP_NVFP4", nullptr);
+            const ScopedEnv vram_reclaim("EXTENSA_VRAM_RECLAIM", nullptr);
+            const ScopedEnv vram_reclaim_weights("EXTENSA_VRAM_RECLAIM_WEIGHTS", nullptr);
 
             DeviceInfo d120{};
             d120.cc_major = 12;
@@ -731,7 +693,7 @@ void test_phase6_disk_prefix_cache() {
             const uint32_t b_bf16 = models::qwen4_moe::dense_packing_fingerprint_bits(d120, true);
             EXTENSA_ASSERT(b_def != b_bf16);
 
-            set_env_var("EXTENSA_SHARED_NVFP4", "1");
+            shared_nvfp4.set("1");
             const auto pol_sh = models::qwen4_moe::resolve_dense_nvfp4_policy(d120, false);
             EXTENSA_ASSERT(pol_sh.shared_nvfp4 && !pol_sh.hc_up_nvfp4);
             EXTENSA_ASSERT(!models::qwen4_moe::resolve_dense_nvfp4_policy(d61, false).any());
@@ -739,25 +701,20 @@ void test_phase6_disk_prefix_cache() {
             const uint32_t b_sh = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
             EXTENSA_ASSERT(b_sh != b_def);
 
-            set_env_var("EXTENSA_HC_UP_NVFP4", "1");
+            hc_up_nvfp4.set("1");
             const auto pol_both = models::qwen4_moe::resolve_dense_nvfp4_policy(d120, false);
             EXTENSA_ASSERT(pol_both.shared_nvfp4 && pol_both.hc_up_nvfp4);
             const uint32_t b_both = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
             EXTENSA_ASSERT(b_both != b_sh && b_both != b_def);
 
-            set_env_var("EXTENSA_VRAM_RECLAIM", "0");
+            vram_reclaim.set("0");
             const uint32_t b_norec = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
             EXTENSA_ASSERT(b_norec != b_both);
 
-            set_env_var("EXTENSA_VRAM_RECLAIM", "1");
-            set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", "1");
+            vram_reclaim.set("1");
+            vram_reclaim_weights.set("1");
             const uint32_t b_recw = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
             EXTENSA_ASSERT(b_recw != b_both);
-
-            set_env_var("EXTENSA_SHARED_NVFP4", prev_sh.first ? prev_sh.second.c_str() : nullptr);
-            set_env_var("EXTENSA_HC_UP_NVFP4", prev_hcup.first ? prev_hcup.second.c_str() : nullptr);
-            set_env_var("EXTENSA_VRAM_RECLAIM", prev_vr.first ? prev_vr.second.c_str() : nullptr);
-            set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", prev_vrw.first ? prev_vrw.second.c_str() : nullptr);
         }
 #endif
     }
@@ -1985,7 +1942,6 @@ void test_phase6_disk_prefix_cache() {
         }
     }
 
-    fs::remove_all(root);
     std::printf("[PASS] phase6_disk_prefix_cache (v3 dedup, lazy write-back, leaf flush, orphan GC, v1/v2 auto-purge, corrupt .kvpg recovery OK)\n");
 }
 
@@ -2160,7 +2116,8 @@ void test_phase11_auto_config() {
     {
         uint64_t avail = 0;
         EXTENSA_ASSERT(!query_free_disk_bytes_for_path("", avail));
-        const fs::path tmp = fs::temp_directory_path();
+        const TempDir temp("extensa-disk-space-test");
+        const auto& tmp = temp.path();
         EXTENSA_ASSERT(query_free_disk_bytes_for_path(tmp.string(), avail) && avail > 0);
         const fs::path nested = tmp / "extensa-nonexistent-cache-probe-xyz" / "prefix-cache";
         uint64_t avail_nested = 0;
@@ -2177,9 +2134,8 @@ void test_phase11_auto_config() {
 
         // 1. Direct-to-disk streaming DiskPrefixCache (>1.5 GiB bypass, 0 RAM doubling, bit-identical .ecpk, corruption guard)
         {
-            const fs::path cache_dir =
-                fs::temp_directory_path() / ("extensa-p13a-stream-cache-" + std::to_string(compat::current_pid()));
-            fs::remove_all(cache_dir);
+            const TempDir temp("extensa-p13a-stream-cache");
+            const auto& cache_dir = temp.path();
 
             constexpr uint64_t kPageBytes = 16384ull;
             constexpr uint32_t kNumPages = 12u;
@@ -2384,16 +2340,13 @@ void test_phase11_auto_config() {
             EXTENSA_ASSERT(dpc.corrupt_deleted_count() == 2u && !fs::exists(ecpk_path));
 
             dpc.close();
-            fs::remove_all(cache_dir);
             std::printf("[PASS] phase13a_streaming_disk_prefix_cache (0-RAM-doubling save/restore, bit-exact, 4GiB guard, corrupt delete)\n");
         }
 
         // 1b. Linear O(N) PCRE2_NO_UTF_CHECK + JIT tokenizer: valid UTF-8, invalid UTF-8 safety, and 500 KB speed check
         {
-            const fs::path tok_dir =
-                fs::temp_directory_path() / ("extensa-p13a-tok-test-" + std::to_string(compat::current_pid()));
-            fs::remove_all(tok_dir);
-            fs::create_directories(tok_dir);
+            const TempDir temp("extensa-p13a-tok-test");
+            const auto& tok_dir = temp.path();
 
             auto b64_enc = [](const std::string& raw) -> std::string {
                 static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -2468,7 +2421,6 @@ void test_phase11_auto_config() {
             EXTENSA_ASSERT(tok.decode(big_ids) == big);
             EXTENSA_ASSERT_MSG(encode_ms < 2000.0, "O(N^2) tokenizer regression detected");
 
-            fs::remove_all(tok_dir);
             std::printf("[PASS] phase13a_tokenizer_linear_utf8 (valid+invalid UTF-8 exact, 500KB -> %zu toks in %.1f ms)\n",
                         big_ids.size(), encode_ms);
         }
@@ -2532,20 +2484,12 @@ void test_phase11_auto_config() {
             EXTENSA_ASSERT(cap_128k == cap_1m);
 
             // 2c. NVMe cold-KV spill + demand single-layer LRU page-in bit-exactness + lazy d_idx_scores_ growth + 100% reset reclamation
-            const fs::path spill_dir =
-                fs::temp_directory_path() / ("extensa-p13a-nvme-spill-" + std::to_string(compat::current_pid()));
-            fs::remove_all(spill_dir);
-            compat::set_env("EXTENSA_KV_SPILL_DIR", spill_dir.string().c_str());
-            compat::set_env("EXTENSA_VRAM_KV_PAGES", "4");
-            compat::set_env("EXTENSA_KV_HOST_CAP_PAGES", "2");
-            compat::set_env("EXTENSA_KV_NVME_SPILL", "1");
-
-            auto restore_env = [&]() {
-                compat::unset_env("EXTENSA_KV_SPILL_DIR");
-                compat::unset_env("EXTENSA_VRAM_KV_PAGES");
-                compat::unset_env("EXTENSA_KV_HOST_CAP_PAGES");
-                compat::unset_env("EXTENSA_KV_NVME_SPILL");
-            };
+            const TempDir temp("extensa-p13a-nvme-spill");
+            const auto& spill_dir = temp.path();
+            const ScopedEnv spill_path("EXTENSA_KV_SPILL_DIR", spill_dir.string().c_str());
+            const ScopedEnv vram_pages("EXTENSA_VRAM_KV_PAGES", "4");
+            const ScopedEnv host_cap("EXTENSA_KV_HOST_CAP_PAGES", "2");
+            const ScopedEnv nvme_spill("EXTENSA_KV_NVME_SPILL", "1");
 
             {
                 Qwen4Engine eng;
@@ -2676,7 +2620,7 @@ void test_phase11_auto_config() {
             }
 
             // 2d. Also verify direct VRAM -> NVMe spill when EXTENSA_KV_HOST_CAP_PAGES=0 (restore/written mode)
-            compat::set_env("EXTENSA_KV_HOST_CAP_PAGES", "0");
+            host_cap.set("0");
             {
                 Qwen4Engine eng;
                 EXTENSA_ASSERT_MSG(eng.init(&synth_w, 1048576u, err, nullptr, 64, 1, /*q4_kv=*/true), err.c_str());
@@ -2690,7 +2634,7 @@ void test_phase11_auto_config() {
             // 2e. Defense-in-depth write-page guard: live prefill/decode (allow_spill_unwritten=false, pos_=0)
             // MUST NEVER spill any page >= pos_/1024 to NVMe or leave d_kv_page_ptrs_[p] == nullptr, even with cap=0 or 2!
             for (const char* cap_str : {"2", "0"}) {
-                compat::set_env("EXTENSA_KV_HOST_CAP_PAGES", cap_str);
+                host_cap.set(cap_str);
                 Qwen4Engine eng;
                 EXTENSA_ASSERT_MSG(eng.init(&synth_w, 1048576u, err, nullptr, 64, 1, /*q4_kv=*/true), err.c_str());
                 constexpr uint32_t kChunkPages = 16u;
@@ -2708,8 +2652,6 @@ void test_phase11_auto_config() {
                 EXTENSA_ASSERT(eng.free_host_kv_pool_pages() == 0u && eng.active_expert_slots() == kTestSlots);
             }
 
-            restore_env();
-            fs::remove_all(spill_dir);
             std::printf("[PASS] phase13a_elastic_1m_memory (1024-page table, 0 VRAM slot delta 128K vs 1M, NVMe spill/reload bit-exact, 100%% reset reclaim)\n");
         }
 #endif

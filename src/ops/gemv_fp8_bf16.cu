@@ -1797,7 +1797,7 @@ __global__ void gemv_bf16_f16in_batch_fallback_kernel(const uint16_t* __restrict
 
 
 // =============================================================================
-// Wave 5A F2: Fused BF16 Router GEMV + Top-8 Softmax + Device Route Plan.
+// Fused BF16 Router GEMV + Top-8 Softmax + Device Route Plan.
 // Replaces the 2-launch pair [ops::gemv_bf16_batch(router_gate, ...) (64 CTAs at B=1,
 // ZERO PDL) + dflash2_kernels::moe_router_top8_and_plan_batch (1 CTA)] with ONE
 // 256-CTA x 256-thread PDL launch:
@@ -2540,7 +2540,7 @@ bool gemv_bf16_batch(const uint16_t* w_bf16_dev,
     return true;
 }
 
-// Wave 5A F2: fused BF16 router GEMV + top-8 softmax + device route plan (1 <= batch <= 8).
+// fused BF16 router GEMV + top-8 softmax + device route plan (1 <= batch <= 8).
 // Replaces ops::gemv_bf16_batch(router_gate, ...) + dflash2_kernels::moe_router_top8_and_plan_batch(...)
 // with ONE 256-CTA x 256-thread PDL launch. `logits_out_dev` is the [batch, 256] FP32 logits
 // scratch (the same buffer gemv_bf16_batch would write). `done_cnt_dev` is a 4-byte device
@@ -2852,7 +2852,7 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
             };
             return (batch <= 8u) ? launch_tc(std::false_type{}) : launch_tc(std::true_type{});
         };
-        // PDL chaining is large-Blackwell only: hybrid / small GPUs (RTX 5060 Laptop) keep the pre-Wave-4 launches.
+        // PDL chaining is large-Blackwell only: hybrid / small GPUs (RTX 5060 Laptop) use the non-PDL launches.
         const bool use_pdl_v2 = pdl_v2_enabled() && large_blackwell_decode();
         if (!(use_pdl_v2 ? run(std::true_type{}) : run(std::false_type{}))) return false;
     }

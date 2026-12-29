@@ -10,7 +10,9 @@
 #include "extensa/ops/detail/fp16_scalar.hpp"
 #include "extensa/core/compiler.hpp"
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h>
 #elif defined(__x86_64__) || defined(__i386__)
@@ -18,14 +20,17 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <type_traits>
 
 namespace extensa::ops {
@@ -228,6 +233,9 @@ uint32_t read_pcore_spin_us_env();
 }  // namespace cpu_nvfp4_detail
 
 // Keep the microkernels visible to the pool's hot loops.
+// The expert-pool kernel translation units are built with AVX2. Keep the
+// intrinsic helpers out of baseline builds, where YMM values use a different ABI.
+#if defined(__AVX2__)
 namespace {
 using namespace cpu_nvfp4_detail;
 
@@ -349,7 +357,7 @@ inline const float* fp8_lut() {
     return lut.v;
 }
 
-// Stage 5A: Branchless 8-wide AVX2 UE4M3 -> FP32 scale decode (0 LUT loads, 100% bit-exact for all 128 UE4M3 codes!)
+// Branchless 8-wide AVX2 UE4M3 -> FP32 scale decode (0 LUT loads, 100% bit-exact for all 128 UE4M3 codes!)
 EXTENSA_FORCEINLINE __m256 decode_ue4m3_x8_from_m128i(__m128i raw8) {
     const __m256i u = _mm256_and_si256(_mm256_cvtepu8_epi32(raw8), _mm256_set1_epi32(0x7F));
     const __m256i norm_bits = _mm256_add_epi32(_mm256_slli_epi32(u, 20), _mm256_set1_epi32(120 << 23));
@@ -372,7 +380,7 @@ EXTENSA_FORCEINLINE __m256 decode_ue4m3_x8_interleaved_avx2(const uint8_t* EXTEN
     return decode_ue4m3_x8_from_m128i(inter);
 }
 
-// Phase 12C: 16-wide F16C UE4M3 -> FP16 -> FP32 scale decode (2 rows at once, 256/256 bit-exact incl. subnormals & NaN!).
+// 16-wide F16C UE4M3 -> FP16 -> FP32 scale decode (2 rows at once, 256/256 bit-exact incl. subnormals & NaN!).
 // Cuts per-row scale decode cost by ~45% on Skymont E-cores (+17% E-core DRAM throughput) & Lion Cove P-cores.
 EXTENSA_FORCEINLINE void decode_ue4m3_x16_interleaved_avx2(const uint8_t* EXTENSA_RESTRICT p0,
                                                            const uint8_t* EXTENSA_RESTRICT p1,
@@ -615,7 +623,7 @@ EXTENSA_FORCEINLINE __m256i dpbusd_vex_epi32(__m256i acc, __m256i u8, __m256i s8
 }
 #endif
 
-// Phase 12C: Unified zero-Port-5 interleaved 8-group dot (AVX-VNNI AND pure AVX2!).
+// Unified zero-Port-5 interleaved 8-group dot (AVX-VNNI AND pure AVX2!).
 // Eliminates vphaddd (3 uops) + vpermq (cross-lane shuffle) in BOTH VNNI and non-VNNI builds,
 // keeping Q8_16 quantization layout 100% invariant across compile-time and runtime VNNI dispatch.
 template <bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
@@ -644,14 +652,14 @@ EXTENSA_FORCEINLINE __m256i dot8_v2_interleaved(
     return _mm256_sub_epi32(dots8, bias8_perm);
 }
 
-// Always-interleaved group slot for Phase 12C V2 (both AVX-VNNI and pure AVX2).
+// Interleaved group slot shared by the AVX-VNNI and AVX2 dot products.
 EXTENSA_FORCEINLINE uint32_t group_slot_interleaved(uint32_t g, uint32_t total_groups) {
     const uint32_t base = g & ~7u;
     if (base + 8u > total_groups) return g;
     return base | ((g & 3u) << 1) | ((g >> 2) & 1u);
 }
 
-// Stage 5A: Fast 8-wide AVX2 SiLU(x) = x / (1 + exp(-x)) using degree-5 minimax exp2f (max err < 1e-6, ~20x faster than libm!)
+// Fast 8-wide AVX2 SiLU(x) = x / (1 + exp(-x)) using degree-5 minimax exp2f (max err < 1e-6, ~20x faster than libm!)
 EXTENSA_FORCEINLINE __m256 fast_silu_x8_avx2(__m256 x) {
     const __m256 neg_x = _mm256_sub_ps(_mm256_setzero_ps(), x);
     const __m256 clamped = _mm256_max_ps(_mm256_set1_ps(-87.0f), _mm256_min_ps(_mm256_set1_ps(87.0f), neg_x));
@@ -842,7 +850,7 @@ EXTENSA_FORCEINLINE __m128 hsum4_m256(__m256 a0, __m256 a1, __m256 a2, __m256 a3
     }
 }
 
-// Phase 12C V2 1-Row interleaved dot (handles arbitrary num_groups and linear tail when num_groups % 8 != 0)
+// 1-Row interleaved dot (handles arbitrary num_groups and linear tail when num_groups % 8 != 0)
 template <bool FastScales = false, bool Sc6 = false,
           bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline float nvfp4_row_dot_v2_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
@@ -899,7 +907,7 @@ inline float nvfp4_row_dot_v2_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
     return total;
 }
 
-// Phase 12C V2 4-Row ILP dot: 16-wide F16C scale decode + zero-Port-5 interleaved dot + software prefetch + hsum4!
+// 4-Row ILP dot: 16-wide F16C scale decode + zero-Port-5 interleaved dot + software prefetch + hsum4!
 template <bool FastScales = false, bool Sc6 = false,
           bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void nvfp4_row_dot4_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
@@ -971,7 +979,7 @@ inline void nvfp4_row_dot4_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uin
     }
 }
 
-// Phase 12C V2 2-Row x K-Token microkernel (K in {1,2,3,4}) with 16-wide F16C scale decode + interleaved dot!
+// 2-Row x K-Token microkernel (K in {1,2,3,4}) with 16-wide F16C scale decode + interleaved dot!
 template <uint32_t K, bool FastScales = false, bool Sc6 = false,
           bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void nvfp4_row_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
@@ -1078,7 +1086,7 @@ inline void nvfp4_row_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const u
     }
 }
 
-// Wave 1 1-Pass 1-Row x K-Token (K in {5,6,7,8}) V2 microkernel.
+// Single-pass 1-row x K-token microkernel (K in {5,6,7,8}).
 template <uint32_t K, bool FastScales = false, bool Sc6 = false,
           bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void nvfp4_row_dot1_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0,
@@ -1221,7 +1229,7 @@ inline void nvfp4_row_dot2_multi_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, con
     }
 }
 
-// Wave 3A-4 staged Stage 6 down_proj row prefetch (EXTENSA_CPU_DOWN_PF16=1, default on; 0 restores the legacy
+// Staged down_proj row prefetch (EXTENSA_CPU_DOWN_PF16=1, default on; 0 restores the legacy
 // 4..8-row L1-only prefetch). Each `step`-row iteration issues an L2 (_MM_HINT_T1) far prefetch for rows
 // [row+12, row+12+step) and an L1 (_MM_HINT_T0) near prefetch for rows [row+4, row+4+step), covering every 64B
 // line of the row data and its scale bytes. Windows are clamped to r1: no row at or past r1 is ever touched.
@@ -1263,7 +1271,7 @@ inline void prefetch_down_staged(const uint8_t* d_base, const uint8_t* s_base, u
                               sc_stride);
 }
 
-// Phase 12C specialized Stage 6 down_proj for inter_size == 512 (ng == 32, 256B/row, 4 rows = 1 KB contiguous):
+// Specialized down_proj microkernel for inter_size == 512 (ng == 32, 256B/row, 4 rows = 1 KB contiguous):
 // Hoists constants across [r0, r1), fully unrolls g = 0,8,16,24, prefetches 8 rows ahead (16-row staged L2/L1
 // lookahead when pf16), uses hsum4 + FMADD!
 template <bool FastScales = false, bool Sc6 = false,
@@ -1343,7 +1351,7 @@ inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
     }
 }
 
-// Phase 12C specialized Stage 6 down_proj for cnt == 2, inter_size == 512 (4 rows x 2 tokens = 8 YMM accs, zero spills!).
+// Specialized down_proj microkernel for cnt == 2, inter_size == 512 (4 rows x 2 tokens = 8 YMM accs, zero spills!).
 template <bool FastScales = false, bool Sc6 = false,
           bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
@@ -1608,7 +1616,7 @@ inline float nvfp4_row_dot_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
     return total;
 }
 
-// Stage 5A: Templated Zero-Spill 2-Row x K-Token (K in {1,2,3,4}) 8-group 256-bit AVX-VNNI / AVX2 microkernel!
+// Templated Zero-Spill 2-Row x K-Token (K in {1,2,3,4}) 8-group 256-bit AVX-VNNI / AVX2 microkernel!
 // Holds all 2*K <= 8 YMM accumulators strictly in registers (zero stack spills!), unpacks weights ONCE per K tokens!
 template <uint32_t K, bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
@@ -1712,7 +1720,7 @@ inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint
     }
 }
 
-// Stage 57 V2 pre-unpack (2 rows at once with 16-wide F16C / fast scale decode + zero-Port-5 interleaved dot!)
+// Pre-unpack two rows per expert with 16-wide F16C scale decode for the zero-Port-5 interleaved dot.
 template <bool FastScales = false, bool Sc6 = false>
 inline void unpack_nvfp4_row2_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0_data,
                                       const uint8_t* EXTENSA_RESTRICT w0_scales,
@@ -1933,4 +1941,5 @@ inline void nvfp4_gate_up_dot_avx2(const uint8_t* EXTENSA_RESTRICT g_data,
 }
 
 }  // namespace
+#endif  // defined(__AVX2__)
 }  // namespace extensa::ops

@@ -360,7 +360,7 @@ legacy_reconstruct_row_slots_kernel(const uint8_t* const* __restrict__ unique_sl
 }
 
 // =============================================================================
-// Path B1: Unified FP16-TC W4A16 Grouped MoE Kernels (B = 1..32)
+// Unified FP16-TC W4A16 Grouped MoE Kernels (B = 1..32)
 //   - W1 + fused Clamped ReLU^2 -> inter_f16 (0% dead lanes on L=768, 1536)
 //   - W2 -> partial_f32 (0% dead lanes on I=4096, 7168; zero atomicAdd)
 //   - Requires latent_dim % 64 == 0 and expert_hidden_dim % 64 == 0.

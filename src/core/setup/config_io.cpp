@@ -2,7 +2,7 @@
 // Preserves existing user settings, writes atomically (temp + rename, 0600 on POSIX),
 // and redacts non-default API keys in dry-run previews.
 
-#include "setup_internal.hpp"
+#include "extensa/core/detail/setup_internal.hpp"
 #include "extensa/core/win_compat.hpp"
 
 #include <algorithm>

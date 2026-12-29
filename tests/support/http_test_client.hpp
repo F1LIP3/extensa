@@ -3,6 +3,7 @@
 #include "extensa/core/win_net.hpp"
 #include "extensa/core/assert.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -33,8 +34,18 @@ public:
     void send(std::string_view request) const {
         while (!request.empty()) {
             const auto sent = compat::socket_send(fd_, request.data(), request.size());
+            if (sent < 0 && compat::socket_err_is_eintr(compat::socket_last_error())) continue;
             EXTENSA_ASSERT(sent > 0);
             request.remove_prefix(static_cast<size_t>(sent));
+        }
+    }
+
+    compat::ssize_t read_some(char* buffer, size_t capacity) const {
+        for (;;) {
+            const auto received = compat::socket_recv(fd_, buffer, capacity);
+            if (received >= 0 || !compat::socket_err_is_eintr(compat::socket_last_error())) {
+                return received;
+            }
         }
     }
 
@@ -43,7 +54,7 @@ public:
         std::string response;
         char chunk[4096];
         for (;;) {
-            const auto received = compat::socket_recv(fd_, chunk, sizeof(chunk));
+            const auto received = read_some(chunk, sizeof(chunk));
             EXTENSA_ASSERT(received >= 0);
             if (received == 0) return response;
             response.append(chunk, static_cast<size_t>(received));

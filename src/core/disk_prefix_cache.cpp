@@ -1,6 +1,6 @@
 #include "extensa/core/disk_prefix_cache.hpp"
 
-#include "cache_paths.hpp"
+#include "extensa/core/detail/cache_paths.hpp"
 #include "disk_prefix_prefetch.hpp"
 #include "extensa/core/os_compat.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
@@ -893,7 +893,7 @@ bool DiskPrefixCache::save(const PrefixCheckpoint& cp, std::string& err, bool* o
     uint64_t bytes_to_write_now = 0;
     if (!checked_add_u64(needed_manifest_bytes, new_page_bytes, bytes_to_write_now)) return true;
 
-    // A9: never evict unrelated entries for a save that cannot fit beside the protected prompt anyway.
+    // never evict unrelated entries for a save that cannot fit beside the protected prompt anyway.
     uint64_t floor_total = 0;
     if (!checked_add_u64(retained_floor_bytes(pinned_existing_keys, target_path), bytes_to_write_now, floor_total) ||
         floor_total > opts_.disk_budget_bytes) {
@@ -1170,7 +1170,7 @@ bool DiskPrefixCache::save_streaming(const DiskCheckpointMeta& meta,
     };
     StreamPinGuard guard{this, {}, true};
 
-    // A9: pages are hashed only while streaming, so estimate the final footprint before evicting anything.
+    // pages are hashed only while streaming, so estimate the final footprint before evicting anything.
     // KV pages are positional: assume C shares only the full pages of a protected prompt's token prefix.
     uint32_t shared_hint = 0;
     for (const auto& e : entries_) {

@@ -6,7 +6,7 @@ using namespace detail;
 namespace {
 
 // =============================================================================
-// Phase 14A: Fused Blackwell NVFP4 Shared Expert (Gate + Up + SwiGLU + Gate-Scalar + x->FP16 + Down)
+// Fused Blackwell NVFP4 Shared Expert (Gate + Up + SwiGLU + Gate-Scalar + x->FP16 + Down)
 // =============================================================================
 // Kernel 1:
 //   - Blocks 0..n_gu_blocks-1 (256 threads = 8 warps):
@@ -552,7 +552,7 @@ shared_down_nvfp4_f16in_tc_kernel(const uint8_t* __restrict__ w_data,
 }
 
 // =============================================================================
-// Phase 14A / Wave 3D: 64-CTA 2-tile NVFP4 hc.up + silu(x/4) + pre_gated_mix + fused mixed_f16
+// 64-CTA 2-tile NVFP4 hc.up + silu(x/4) + pre_gated_mix + fused mixed_f16
 // =============================================================================
 // - 2-stage register tile pipeline: tile 0 preloaded BEFORE pdl_wait() & s_lo reduce; tile 1 preloaded BEFORE tile 0 MMAs!
 // - Vectorized float4 (LDG.128) + STS.64 s_lo Split-K reduction (4 iters/thread, 2x less L2 traffic than 128-CTA)!

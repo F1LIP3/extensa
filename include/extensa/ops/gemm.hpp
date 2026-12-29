@@ -116,7 +116,7 @@ public:
                                void* stream,
                                std::string& err);
 
-    // Phase 7A: Blackwell / Ada FP8-E4M3 Tensor Core dense prefill via cublasLt.
+    // Blackwell / Ada FP8-E4M3 Tensor Core dense prefill via cublasLt.
     // Q6_32 -> FP8-E4M3 scales (q * gs) from [-7936, +7936] into [-448, +448]; pass kQ6Fp8Alpha
     // with w.row_scales as w_row_scales_dev to recover exact unscaled product.
     static constexpr float kQ6Fp8Alpha = (31.0f * 256.0f) / 448.0f;
@@ -136,7 +136,7 @@ public:
                                      uint32_t cols,
                                      void* stream,
                                      std::string& err);
-    // Phase 7C: Single-pass F32 -> (FP8 + per-row scale) AND BF16 (keeps GDN 512-tok super-tile L2-hot!).
+    // Single-pass F32 -> (FP8 + per-row scale) AND BF16 (keeps GDN 512-tok super-tile L2-hot!).
     bool quantize_f32_to_fp8_and_bf16(const float* src_f32,
                                       uint8_t* dst_fp8,
                                       float* dst_row_scales,

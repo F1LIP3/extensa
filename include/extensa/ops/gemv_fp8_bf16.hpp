@@ -55,7 +55,7 @@ inline uint64_t draft_lmhead_scratch_floats(uint32_t batch) {
 
 bool pdl_v2_enabled();
 void pdl_v2_set_override(int mode);
-// Wave 5B review 9d: current runtime override (-1 = auto/env); tests save/restore with this.
+// current runtime override (-1 = auto/env); tests save/restore with this.
 int pdl_v2_get_override();
 
 // Convert `n` contiguous FP32 values to IEEE FP16 on device.
@@ -128,7 +128,7 @@ bool gemv_bf16_pair_batch(const uint16_t* w_a_bf16_dev,
                           void* stream,
                           std::string& err);
 
-// Wave 5B F2 (w5a-router-moe-pdl): fused BF16 router GEMV + top-8 softmax + device route plan
+// fused BF16 router GEMV + top-8 softmax + device route plan
 // (replaces gemv_bf16_batch + moe_router_top8_and_plan_batch for the BF16 lw.router_gate path).
 // BF16 fused router is supported ONLY for 1 <= batch <= 8; the Q6 router (router_gate_q6) and
 // wider batches stay on the legacy gemv path. Writes ids/weights in the standard separate layout

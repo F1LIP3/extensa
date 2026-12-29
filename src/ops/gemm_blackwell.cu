@@ -135,7 +135,7 @@ bool discard_l2_buffer(void* ptr, size_t bytes, void* stream, std::string& err) 
 }
 
 // =============================================================================
-// Wave 2 Blackwell sm_120a Prefill Accelerators:
+// Blackwell sm_120a Prefill Accelerators:
 //   1. Basalt-style BM=128, BD=32 Full-Rate QMMA.SF Fused hc.up Prefill (T_hc=512)
 //   2. Compute-Bound 1-Term mxf4nvf4 Grouped MoE Prefill (TM=128 Exact Tile Table)
 //   3. Compute-Bound Full-Rate QMMA.SF Dense Prefill GEMM (BM=128, BN=128, BK=64)

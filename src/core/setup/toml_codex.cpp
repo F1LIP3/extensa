@@ -2,7 +2,7 @@
 // Preserves existing user settings, writes atomically (temp + rename, 0600 on POSIX),
 // and redacts non-default API keys in dry-run previews.
 
-#include "setup_internal.hpp"
+#include "extensa/core/detail/setup_internal.hpp"
 #include "extensa/core/json.hpp"
 
 #include <algorithm>
@@ -427,7 +427,7 @@ TomlProviderConflict check_toml_model_provider_conflict(const std::string& conte
                     return TomlProviderConflict::DuplicateProvider;
                 }
                 const std::string_view rhs = trim_ascii_ws(code.substr(eq_pos + 1));
-                // P1-2: in TOML, a root-level inline `model_providers = { ... }` (or any non-table
+                // in TOML, a root-level inline `model_providers = { ... }` (or any non-table
                 // assignment to `model_providers`) cannot be extended by `[model_providers.<name>]`.
                 if (full.size() == 1 && full[0] == "model_providers") {
                     return TomlProviderConflict::InlineModelProviders;
@@ -534,7 +534,7 @@ bool parse_codex_block(const std::string& existing,
     found = true;
     fields = extract_codex_block_fields(lines, begin_idx, end_idx, provider_id);
 
-    // P1-1: preserve foreign tables (e.g. `[mcp_servers.*]` or `[projects.*]`) that Codex
+    // preserve foreign tables (e.g. `[mcp_servers.*]` or `[projects.*]`) that Codex
     // inserted before our EOF end marker, while tracking provider subtables
     // (`[model_providers.<id>.*]`) separately so --apply keeps them under the new parent
     // table and --uninstall drops them cleanly without leaving an orphan subtable.
@@ -703,7 +703,7 @@ SetupResult run_codex_setup(const SetupOptions& opts, const fs::path& target) {
         return res;
     }
 
-    // B4a + P1-2: refuse unmanaged [model_providers.<provider>] or root-level inline `model_providers = { ... }`.
+    // refuse unmanaged [model_providers.<provider>] or root-level inline `model_providers = { ... }`.
     const TomlProviderConflict conflict = check_toml_model_provider_conflict(stripped, opts.provider_id);
     if (conflict == TomlProviderConflict::InlineModelProviders) {
         res.error = "existing inline 'model_providers = { ... }' table in " + res.target_path +
@@ -716,13 +716,13 @@ SetupResult run_codex_setup(const SetupOptions& opts, const fs::path& target) {
                     " (remove it manually or use --provider <name> to avoid invalid duplicate TOML)";
         return res;
     }
-    // B4b: refuse to overwrite a managed block pointing to a different URL unless --force is given.
+    // refuse to overwrite a managed block pointing to a different URL unless --force is given.
     if (found && !opts.force && !fields.base_url.empty() && fields.base_url != oai_url) {
         res.error = "provider '" + opts.provider_id + "' already points to '" + fields.base_url +
                     "' in " + res.target_path + " (pass --force to overwrite or use --provider <name>)";
         return res;
     }
-    // P1: refuse automatic transfer of saved provider subtables (e.g. `http_headers` with credentials)
+    // refuse automatic transfer of saved provider subtables (e.g. `http_headers` with credentials)
     // whenever the saved `base_url` is missing/unparseable or changes origin (even under `--force`).
     if (found && !own_subtables.empty()) {
         const std::string saved_orig = url_origin(fields.base_url);

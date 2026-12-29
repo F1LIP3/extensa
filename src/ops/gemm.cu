@@ -2488,7 +2488,7 @@ bool BlasContext::gemm_fp8_impl(const uint8_t* w_fp8_dev,
     if (batch == 0u || rows == 0u || cols == 0u) return true;
     auto cs = static_cast<cudaStream_t>(stream);
 
-    // Phase 14A: Transparent cached NVFP4 -> FP8 unpack for NVFP4-backed Fp8Matrix weights (e.g. hc.up in prefill).
+    // Transparent cached NVFP4 -> FP8 unpack for NVFP4-backed Fp8Matrix weights (e.g. hc.up in prefill).
     // Dequantizes ONCE per weight matrix across all prefill tiles (~6 us for 2 MiB hc.up, zero overhead when disabled!).
     if (fp8_nvfp4_has_any()) {
         Fp8Nvfp4Desc desc{};

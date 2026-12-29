@@ -610,7 +610,7 @@ bool hc_read_fused_q6_fp8_batch_sm61(const Q6Matrix& down,
                                      const uint16_t* block_inject_bf16,
                                      float* inject_out_dev);
 
-// Phase 14A: Composable NVFP4 hc.up kernel launcher (called by hc_read_fused_q6_fp8_batch).
+// Composable NVFP4 hc.up kernel launcher (called by hc_read_fused_q6_fp8_batch).
 bool launch_hc_up_silu_mix_4sk_nvfp4(const Nvfp4Matrix& up,
                                      const float* partial_dev,
                                      const float* xn_dev,
