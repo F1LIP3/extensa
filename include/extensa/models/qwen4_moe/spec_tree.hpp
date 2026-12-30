@@ -8,9 +8,11 @@ namespace extensa::models::qwen4_moe {
 using ::extensa::kit::DraftTreeConfig;
 using ::extensa::kit::ShadowViewSam;
 using ::extensa::kit::SpecRelaxedConfig;
+using ::extensa::kit::StochBetaController;
 using ::extensa::kit::TreeSpecDesc;
 using ::extensa::kit::TreeVerifyHostResult;
 using ::extensa::kit::causal_trim_tau;
+using ::extensa::kit::choose_greedy_alt_branch_width;
 using ::extensa::kit::choose_stoch_alt_branch_width;
 using ::extensa::kit::compute_causal_trim_window;
 using ::extensa::kit::diff_reapply_prefix;

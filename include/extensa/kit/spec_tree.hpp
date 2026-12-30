@@ -95,9 +95,9 @@ inline uint32_t choose_stoch_alt_branch_width(uint32_t V_chosen,
                                               const uint32_t* slot_obs,
                                               uint32_t max_slots,
                                               bool has_b1,
-                                              float tree_margin = 0.045f) {
+                                              float tree_margin = 0.015f) {
     if (V_chosen < 4u || V_chosen > 8u) return 0u;
-    if (h0 < 0.90f || top1_nom0 >= 0.72f) return 0u;
+    if (h0 < 0.70f || top1_nom0 >= 0.78f) return 0u;
 
     const float alpha_h0 = fminf(0.96f, fmaxf(0.22f, 1.0f - 0.16f * h0));
     const float s0 = (sigma != nullptr && slot_obs != nullptr && max_slots > 0u && slot_obs[0] >= 4u)
@@ -133,6 +133,68 @@ inline uint32_t choose_stoch_alt_branch_width(uint32_t V_chosen,
     return 0u;
 }
 
+// Zero-extra-V budget-matched break-even decision for lossless T=0.0 2-branch greedy tree (6+1 / 5+2 / 4+3).
+// Trades V_B tail slots from Branch A for V_B Markov continuation tokens off pos-0's runner-up strictly inside
+// V_chosen <= 8 (V_A = V_chosen - V_B, max 3 branch_split graph keys).
+inline uint32_t choose_greedy_alt_branch_width(uint32_t V_chosen,
+                                               float p0_sel,
+                                               float p2_sel,
+                                               const float* b_cont_sel,
+                                               uint32_t avail_b,
+                                               const float* sigma,
+                                               const uint32_t* slot_obs,
+                                               uint32_t max_slots,
+                                               float tree_margin = 0.025f) {
+    if (V_chosen < 4u || V_chosen > 8u || avail_b == 0u) return 0u;
+    if (p0_sel >= 0.84f || p2_sel < 0.08f) return 0u;
+
+    const float p0_c = fminf(0.98f, fmaxf(0.10f, p0_sel));
+    const float s0 = (sigma != nullptr && slot_obs != nullptr && max_slots > 0u && slot_obs[0] >= 4u)
+                         ? fminf(0.98f, fmaxf(0.10f, 0.75f * p0_c + 0.25f * sigma[0]))
+                         : p0_c;
+    const uint32_t n_drafts = V_chosen - 1u;
+    float reach[8]{};
+    reach[0] = s0;
+    float s_slot[8]{};
+    s_slot[0] = s0;
+    for (uint32_t j = 1u; j < n_drafts; ++j) {
+        const float sj = (sigma != nullptr && slot_obs != nullptr && j < max_slots && slot_obs[j] >= 4u)
+                             ? fminf(0.96f, fmaxf(0.15f, sigma[j]))
+                             : fminf(0.85f, fmaxf(0.20f, s0 * 0.95f));
+        s_slot[j] = sj;
+        reach[j] = reach[j - 1u] * sj;
+    }
+
+    const float g0 = fminf(fmaxf(0.0f, 1.0f - s0), 0.90f * fminf(0.95f, fmaxf(0.0f, p2_sel)));
+    const float net_1 = g0 - reach[n_drafts - 1u];
+
+    float g1 = 0.0f;
+    float net_2 = -1.0f;
+    if (avail_b >= 2u && V_chosen >= 6u && n_drafts >= 5u) {
+        const float b1_p = (b_cont_sel != nullptr && b_cont_sel[0] > 0.0f)
+                               ? fminf(0.92f, fmaxf(0.15f, 0.65f * b_cont_sel[0] + 0.35f * s_slot[1]))
+                               : fminf(0.85f, fmaxf(0.20f, s_slot[1] * 0.90f));
+        g1 = g0 * b1_p * 0.92f;
+        net_2 = (g0 + g1) - (reach[n_drafts - 2u] + reach[n_drafts - 1u]);
+    }
+
+    float net_3 = -1.0f;
+    if (avail_b >= 3u && V_chosen >= 8u && n_drafts >= 7u && g1 > 0.0f) {
+        const float b2_p = (b_cont_sel != nullptr && b_cont_sel[1] > 0.0f)
+                               ? fminf(0.92f, fmaxf(0.15f, 0.65f * b_cont_sel[1] + 0.35f * s_slot[2]))
+                               : fminf(0.85f, fmaxf(0.20f, s_slot[2] * 0.90f));
+        const float g2 = g1 * b2_p * 0.92f;
+        net_3 = (g0 + g1 + g2) - (reach[n_drafts - 3u] + reach[n_drafts - 2u] + reach[n_drafts - 1u]);
+    }
+
+    uint32_t best_vb = 0u;
+    float best_net = tree_margin;
+    if (net_1 > best_net) { best_net = net_1; best_vb = 1u; }
+    if (net_2 > best_net) { best_net = net_2; best_vb = 2u; }
+    if (net_3 > best_net) { best_net = net_3; best_vb = 3u; }
+    return best_vb;
+}
+
 uint32_t compute_causal_trim_window(const float* conf,
                                     const float* conf_expected,
                                     uint32_t max_V,
@@ -153,6 +215,90 @@ SpecRelaxedConfig spec_relaxed_from_env();
 inline constexpr uint32_t kStochBetaGridSize = 7u;
 inline constexpr float kStochBetaGrid[kStochBetaGridSize] = {
     0.55f, 0.65f, 0.75f, 0.85f, 0.95f, 1.05f, 1.15f
+};
+
+// Strictly causal online EMA controller adapting T>0 draft temperature multipliers (beta) from the
+// 7-warp counterfactual overlap telemetry (ov_grid / ov_grid_p1) already computed by verify_accept_stochastic_kernel.
+// Preserves 100% lossless rejection sampling (depends strictly on prior rounds).
+struct StochBetaController {
+    struct Stratum {
+        float ov_ema[kStochBetaGridSize]{};
+        uint32_t obs{0u};
+        float beta{0.80f};
+        float default_beta{0.80f};
+
+        void reset(float def_b) {
+            default_beta = def_b;
+            beta = def_b;
+            obs = 0u;
+            for (uint32_t m = 0u; m < kStochBetaGridSize; ++m) ov_ema[m] = 0.0f;
+        }
+
+        void observe(const float* ov) {
+            if (ov == nullptr) return;
+            const float alpha = (obs < 8u) ? (1.0f / static_cast<float>(obs + 1u)) : 0.10f;
+            for (uint32_t m = 0u; m < kStochBetaGridSize; ++m) {
+                const float v = fminf(1.0f, fmaxf(0.0f, ov[m]));
+                ov_ema[m] = (obs == 0u) ? v : ((1.0f - alpha) * ov_ema[m] + alpha * v);
+            }
+            ++obs;
+            if (obs < 2u) return;
+
+            uint32_t best_m = 0u;
+            float best_ov = ov_ema[0];
+            for (uint32_t m = 1u; m < kStochBetaGridSize; ++m) {
+                if (ov_ema[m] > best_ov) {
+                    best_ov = ov_ema[m];
+                    best_m = m;
+                }
+            }
+            // Local parabolic refinement around best_m for smooth interpolation between grid points.
+            float target_b = kStochBetaGrid[best_m];
+            if (best_m > 0u && best_m + 1u < kStochBetaGridSize) {
+                const float y_l = ov_ema[best_m - 1u];
+                const float y_c = ov_ema[best_m];
+                const float y_r = ov_ema[best_m + 1u];
+                const float denom = y_l - 2.0f * y_c + y_r;
+                if (denom < -1e-6f) {
+                    const float delta = fminf(0.5f, fmaxf(-0.5f, 0.5f * (y_l - y_r) / denom));
+                    target_b += delta * 0.10f;
+                }
+            }
+            target_b = fminf(kStochBetaGrid[kStochBetaGridSize - 1u], fmaxf(kStochBetaGrid[0], target_b));
+            beta = fminf(1.15f, fmaxf(0.55f, 0.70f * beta + 0.30f * target_b));
+        }
+    };
+
+    Stratum p0_lo{};
+    Stratum p0_hi{};
+    Stratum p1_lo{};
+    Stratum p1_hi{};
+
+    StochBetaController() { reset(); }
+
+    void reset() {
+        p0_lo.reset(0.75f);
+        p0_hi.reset(0.85f);
+        p1_lo.reset(0.75f);
+        p1_hi.reset(0.85f);
+    }
+
+    void observe_round(bool has_p0, float h0, const float* ov0,
+                       bool has_p1, float h1, const float* ov1) {
+        if (has_p0 && ov0 != nullptr) {
+            if (h0 < 1.2f) p0_lo.observe(ov0);
+            else p0_hi.observe(ov0);
+        }
+        if (has_p1 && ov1 != nullptr) {
+            if (h1 < 1.2f) p1_lo.observe(ov1);
+            else p1_hi.observe(ov1);
+        }
+    }
+
+    float beta_low_h() const { return p0_lo.beta; }
+    float beta_high_h() const { return p0_hi.beta; }
+    float beta_low_h_p1() const { return p1_lo.beta; }
+    float beta_high_h_p1() const { return p1_hi.beta; }
 };
 
 // Compact 64-byte by-value V<=8 speculative tree descriptor passed directly to CUDA kernels.

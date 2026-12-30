@@ -190,9 +190,20 @@ public:
         float b1_prob{0.0f};
     };
 
+    struct GreedyAltBranch {
+        int32_t toks[3]{-1, -1, -1};
+        float probs[3]{0.0f, 0.0f, 0.0f};
+        float sel_probs[3]{0.0f, 0.0f, 0.0f};
+        float p0_sel{1.0f};
+    };
+
     const DraftPosDist* draft_dists_dev() const { return d_draft_dists_; }
     const TreeSpecDesc* last_tree_dev() const { return d_out_tree_; }
     const StochAltBranch& last_stoch_alt() const { return last_stoch_alt_; }
+    const GreedyAltBranch& last_greedy_alt() const { return last_greedy_alt_; }
+    StochBetaController& stoch_beta() { return stoch_beta_; }
+    const StochBetaController& stoch_beta() const { return stoch_beta_; }
+    float fixed_mult_override() const { return fixed_mult_override_; }
     bool copy_draft_dist_slot(uint32_t dst_slot, uint32_t src_slot, uint32_t count, void* stream, std::string& err);
 
     ShadowViewSam& shadow_sam() { return shadow_sam_; }
@@ -387,7 +398,10 @@ private:
     SpecCostModel cost_model_stoch_{};
     SamSkipController sam_skip_greedy_{};
     SamSkipController sam_skip_stoch_{};
+    StochBetaController stoch_beta_{};
+    float fixed_mult_override_{0.0f};
     StochAltBranch last_stoch_alt_{};
+    GreedyAltBranch last_greedy_alt_{};
 
     // Shadow-View SAM + non-owning/lazy tokenizer
     ShadowViewSam shadow_sam_{};
@@ -435,6 +449,23 @@ DFlash2PinnedLayout compute_dflash2_pinned_layout(uint32_t block_size,
                                                   uint32_t hidden_size,
                                                   uint32_t selector_rank,
                                                   uint32_t max_supp_tokens = DFlash2Drafter::kMaxSuppTokens);
+
+// Checked dynamic runtime VRAM arena sizing for DFlash2Drafter (scales cleanly with NT >= 6/7).
+struct DFlash2RuntimeLayout {
+    uint32_t ring_cap{0};
+    uint64_t ring_plane_bytes{0};
+    uint64_t scale_plane_bytes{0};
+    uint64_t ring_bytes{0};
+    uint64_t taps_bytes{0};
+    uint64_t used_bytes{0};
+    uint64_t cap_bytes{0};
+};
+
+// Resolve whether DFlash2 uses an INT8 KV ring vs BF16 KV ring (+5.16 MiB).
+// Explicit EXTENSA_DFLASH_KV_INT8 (0/1) wins; auto uses BF16 on >=12 GiB GPUs and follows vram_reclaim on <=8 GiB.
+bool resolve_df2_kv_int8(int env_override, bool vram_reclaim, uint64_t total_vram_bytes);
+
+DFlash2RuntimeLayout compute_dflash2_runtime_layout(const DFlash2Config& cfg, bool kv_ring_int8);
 
 // Pulls device-produced stochastic DraftPosDist rows D2H before CPU verification fallback so
 // host rejection sampling uses the true draft distribution q(·) instead of zeroed host memory.
