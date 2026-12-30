@@ -14,8 +14,6 @@ Override the model directory with EXTENSA_MODEL_DIR and tag with EXTENSA_TAG.
 The coding preset adds the Extensa LoRA and matched DFlash2 drafter.
 Override the coding adapter with EXTENSA_LORA_REPO.
 Override the base and drafter with EXTENSA_BASE_REPO and EXTENSA_DRAFT_REPO.
-The published coding preset is used by default; set EXTENSA_LORA_REPO to
-harness-hub/Qwen4-35B-A3B-pi-adapted to use the fallback adapter.
 --binary-only (or EXTENSA_SKIP_WEIGHTS=1) installs only the binary.
 Weights download with `hf` (huggingface_hub) when present, else with plain curl,
 so no Python is needed. Set HF_TOKEN for gated repositories.

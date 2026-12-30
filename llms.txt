@@ -1,33 +1,36 @@
 # Extensa
 
-> Native C++20 + CUDA inference engine running Qwen4-35B-A3B from about 44 GB of raw Hugging Face safetensors on disk, with zero Python at runtime.
+> Local AI coding stack for Qwen4-35B-A3B (`v1.0.0`, Apache-2.0) — native C++20/CUDA engine, 45 MiB coding LoRA, and 7-tap quantization-aware speculative drafter built together as one system. Runs directly from ~44 GB of raw Hugging Face safetensors with zero Python at runtime, serving OpenAI and Anthropic APIs. Support for NemoChonk Nano is underway on `main`.
+
+## Verified `v1.0.0` Performance (Lossless `--spec-relaxed` Off, `INT4 KV`)
+- RTX 5090 (32 GB, `131K` ctx): `1,481` avg / `1,542 tok/s` peak code editing · `825–892 tok/s` coding from scratch · `631–690 tok/s` general chat · `29,482` avg / `29,641 tok/s` peak 15.7K cold prefill · `reproduce_v1.sh` KLD PASS (`0.01966`, `0 / 0 MiB` idle-sleep).
+- RTX 5060 Laptop (8 GB, `7.3 GB` VRAM, `131K` ctx): `391` avg / `432 tok/s` peak code editing · `235–243 tok/s` coding from scratch · `154` avg / `208 tok/s` peak general chat (`1M` ctx) · `5,947` avg / `5,973 tok/s` peak 15.7K cold prefill · `reproduce_v1.sh` KLD PASS (`0.02131`, `0 / 0 MiB` idle-sleep).
 
 ## Supported Hardware & OS
 - GPUs: NVIDIA Blackwell (`sm_120a`), Ada/Ampere (`sm_89`/`sm_86`), Turing (`sm_75`), Pascal (`sm_61` via `__dp4a`, CUDA 12.x); >= 8 GB VRAM (>= 24 GB holds all experts in VRAM).
 - OS: Linux x86_64 (`io_uring`, `AVX2`+`FMA`+`F16C`, auto `AVX-VNNI`) and Windows x64 (native MSVC + Ninja + IOCP).
-- Host RAM: 32 GB recommended for 8–16 GB GPUs; `--expert-store mmap` fallback on 16 GB Linux hosts.
+- Host RAM: 32 GB recommended for 8–16 GB GPUs; `--expert-store mmap` fallback on `<30 GB` RAM Linux hosts (16 GB min).
 
-## Model Checkpoints (Raw Hugging Face Safetensors, v1.0.0 Coding Stack)
+## Model Checkpoints (Raw Hugging Face Safetensors, v1.0.0 Stack)
 - Target (~44 GB raw safetensors on disk, `~/.local/share/extensa/base`): `RadixArk/Qwen4-35B-A3B-NVFP4`
-- Coding LoRA (`v05`, 40 full-attention pairs, `13.1 MiB` BF16, 0 MiB persistent VRAM, `~/.local/share/extensa/lora`): `dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA` (fallback: `EXTENSA_LORA_REPO=harness-hub/Qwen4-35B-A3B-pi-adapted`)
-- Matched Drafter (`B=8` NVFP4 4/6 QAT, 81 BF16 tensors, `~/.local/share/extensa/dflash2-b8`): `dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2`
+- Extensa Drafter (7-tap `[11, 19, 23, 27, 31, 35, 39]`, `B=8` NVFP4 4/6 QAT, 81 BF16 tensors, `769.71 MiB`, `167.7 MiB` VRAM on 8 GB / `415.3 MiB` on `>=12 GB`, `~/.local/share/extensa/dflash2-b8`): `dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2`
+- Extensa Coding LoRA (160 pairs: 40 full-attention `r=32, alpha=64` + 120 shared-expert `r=16, alpha=32`, `45.05 MiB` FP32, merges into BF16 weights on load for `0 MiB` extra persistent VRAM, `~/.local/share/extensa/lora`): `dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA`
 
 ## Install & Build
 - Prebuilt Linux binaries (`sm_86`, `sm_89`, `sm_120a`): https://github.com/dialectmaterial/extensa/releases/latest
-- Zero-Python Linux install: `bash install.sh --preset coding` (uses `hf` when present, else plain `curl`; `--binary-only` skips weights)
+- Zero-Python Linux install: `curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.0.0/install.sh | bash -s -- --preset coding` (uses `hf` when present, else plain `curl`; `--binary-only` skips weights)
 - From source (Linux needs `ninja`, `liburing`, `pcre2`, CUDA): `python3 configure.py --models=qwen4_moe && ninja`
-- Models: `qwen4_moe` is the sole model target; `--models=...` selects sources at configure time, with no virtual dispatch in the token loop.
+- Models: `qwen4_moe` is the sole model target in `v1.0.0`; `--models=...` selects sources at configure time, with no virtual dispatch in the token loop.
 - CLI probes: `./build/extensa --help`, `./build/extensa --version`, and `./build/extensa doctor`
 
 ## Serve & Connect Coding Agents
-- One-command coding preset launcher: `./build/extensa up --harness all --dry-run`, then `./build/extensa up --harness claude-code --port 8087`
-- Manual server startup: `./build/extensa serve ~/.local/share/extensa/base --lora ~/.local/share/extensa/lora --dflash ~/.local/share/extensa/dflash2-b8 --ctx 131072 --lazy-start --idle-sleep 300`
-  - Binds `http://127.0.0.1:8087`, advertises model `qwen4-35b-a3b`, auto-selects `--kv-mode int4` on <= 10 GiB GPUs at `--ctx >= 32768`.
+- Server startup: `~/.local/bin/extensa serve ~/.local/share/extensa/base --ctx 131072 --lazy-start --idle-sleep 300 --lora ~/.local/share/extensa/lora --dflash ~/.local/share/extensa/dflash2-b8` (omit `--lora` for base model alone; add `--expert-store mmap` on `<30 GB` RAM Linux hosts)
+  - Binds `http://127.0.0.1:8087`, advertises model `qwen4-35b-a3b`, auto-selects `--kv-mode int4` on `<= 10 GiB` GPUs at `--ctx >= 32768` (else `int8`).
 - Wire coding agents automatically (dry-run default, atomic `0600` writes, refuses to overwrite conflicting non-Extensa URLs unless `--force`):
-  - `./build/extensa setup --list`
-  - `./build/extensa setup <pi|omp|claude-code|codex|opencode> --ctx 131072` (preview)
-  - `./build/extensa setup <pi|omp|claude-code|codex|opencode> --ctx 131072 --apply`
-  - `./build/extensa setup <agent> --check` | `--uninstall`
+  - `~/.local/bin/extensa setup --list`
+  - `~/.local/bin/extensa setup <pi|omp|claude-code|codex|opencode> --ctx 131072` (preview)
+  - `~/.local/bin/extensa setup <pi|omp|claude-code|codex|opencode> --ctx 131072 --apply`
+  - `~/.local/bin/extensa setup <agent> --check` | `--uninstall`
 
 ## HTTP API Endpoints
 - OpenAI: `POST /v1/chat/completions` (SSE, `<think>`, streaming tools, JSON Schema grammar), `POST /v1/responses`, `GET /v1/models`
@@ -36,7 +39,7 @@
 
 ## Verification & Documentation
 - Unit tests: `./build/extensa-test` (`--cpu-only` for GPU-less CI)
-- Independent local GPU verification (zero Python deps): `./scripts/reproduce_v1.sh --bin ./extensa --model ~/.local/share/extensa/base --dflash ~/.local/share/extensa/dflash2-b8 --lora ~/.local/share/extensa/lora` (`--dry-run` previews exact commands)
+- Independent local GPU verification (`python3` used for Track 3 KLD scoring, or pass `--skip-kld`): `./scripts/reproduce_v1.sh --model ~/.local/share/extensa/base --lora ~/.local/share/extensa/lora --dflash ~/.local/share/extensa/dflash2-b8 --kv-mode int4 --ctx 131072` (`--dry-run` previews exact commands)
 - CI: Linux CUDA 12.8 `sm_89`, CUDA 13.1 `sm_120a`, ASan/UBSan, and Vulkan iGPU compile coverage; 3 Windows MSVC configs. No GPU CI runner.
 - Benchmarks & KLD: `scripts/reproduce_v1.sh`, `tools/verify_v1.py`, `tools/bench_suite.py`, `tools/bench_ab.py`, `tools/eval_kld.py`, `tools/lora_eval_gate.py`, `tools/suites/chat_6prompt.json`
-- Docs: `README.md`, `README.v1.0.0.md`, `AGENTS.md`, `docs/STABILITY.md`, `docs/WINDOWS.md`, `docs/ENV.md`, `docs/HISTORY.md`, `docs/SM61_DP4A_REPORT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE` (Apache-2.0)
+- Docs: `README.md`, `AGENTS.md`, `docs/STABILITY.md`, `docs/WINDOWS.md`, `docs/ENV.md`, `docs/HISTORY.md`, `docs/SM61_DP4A_REPORT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE` (Apache-2.0)

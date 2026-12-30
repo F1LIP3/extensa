@@ -9,6 +9,21 @@ This file holds the chronological milestone log and the detailed architecture no
 - "Bit-exact" or "`0.00e+00`" means zero measured divergence from the path it replaces. Only such claims use that wording.
 - Earlier versions of the README quoted `12–16×`, `~165×` and `~189×` speedups over `llama.cpp`. Those were ratios against reference figures (`10–15 tok/s` decode, `~30 tok/s` prefill for `Q4_K_XL`), not controlled same-run comparisons, and the large ratios applied only to cold prefill. They are kept below only where they are part of the historical record, with that qualification.
 
+## `v1.0.0` — three-component local AI coding stack for Qwen4-35B-A3B
+
+Shipped the first stable `v1.0.0` release (Apache-2.0) — **Extensa Engine**, **Extensa Coding LoRA**, and **Extensa Drafter** trained, tuned, and verified together for `Qwen4-35B-A3B` (`RadixArk/Qwen4-35B-A3B-NVFP4`):
+
+- **Engine (`dialectmaterial/extensa` `v1.0.0`):**
+  - Full-Blackwell all-VRAM decode and verify kernel tracks (whole-step CUDA graphs, 4-CTA QSA prefill, SC6 lossless 6-bit expert scales, Layer-39 tap capture for 7-tap DFlash2, VRAM-aware KV ring precision, adaptive greedy 2-branch split inside `V<=8`, and `>= 28 GiB` all-VRAM buffered PLE while preserving `0 MiB` VRAM under `--lazy-start`).
+  - Frozen `v1.0.0` CLI, HTTP API (OpenAI `/v1/chat/completions`, `/v1/responses`, `/v1/models`; Anthropic `/v1/messages`, `/v1/messages/count_tokens`; `/metrics`; `/health`), and `<= 0.025` KLD contract in [`docs/STABILITY.md`](STABILITY.md).
+  - Prebuilt Linux x86_64 release tarballs for `sm_86` (RTX 30), `sm_89` (RTX 40), and `sm_120a` (RTX 50) with SHA-256 verification and GitHub build-provenance attestations; zero-Python `install.sh --preset coding` with `<30 GB` RAM `--expert-store mmap` auto-selection; updated `extensa up` checkpoint validation for the 160-pair LoRA and 7-tap drafter.
+- **Companion checkpoints (published Apache-2.0 on Hugging Face):**
+  - **Extensa Coding LoRA** (`dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA`): 160-pair PEFT adapter (40 full-attention `r=32, alpha=64` + 120 shared-expert `r=16, alpha=32`, `45.05 MiB` FP32) trained from scratch via RFT; merges into BF16 dense weights on load with `0 MiB` extra persistent VRAM, cutting 30-turn coding-agent cap failures (`7/60 → 0/60` same-build, `16/180 → 1/120` pooled) and median solve time (`82.3 s → 64.3 s`, `−22%`) with Pass@1 unchanged (`71.7%` base vs `70.0%` 2-seed LoRA).
+  - **Extensa Drafter** (`dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2`): 7-tap (`[11, 19, 23, 27, 31, 35, 39]`) `B=8` NVFP4 4/6 QAT DFlash2 drafter (`81` BF16 tensors, `769.71 MiB`; `167.7 MiB` VRAM on 8 GB / `415.3 MiB` on `>= 12 GB`), verified losslessly (`--spec-relaxed` off).
+- **Verified `v1.0.0` dual-GPU receipts (local CUDA 13.5 source builds; `INT4 KV`, `131K` ctx, lossless):**
+  - **RTX 5090 (32 GB):** Code editing `1,481.2` avg / `1,542.1 tok/s` peak (`T=0.0`, `1,447.8` avg / `1,477.9` peak `T=0.7`), coding from scratch `825–892 tok/s`, general chat `631–690 tok/s`, 15.7K cold prefill `29,482` avg / `29,641 tok/s` peak; `reproduce_v1.sh` `416.83 → 759.63 tok/s` (`1.82×` greedy) / `706.41 tok/s` (`T=0.7`), KLD **PASS** `0.01966` (`p95 0.0911`, `max 1.1423`, `top-5 99.94%`, `3,321` rows vs BF16-dense + NVFP4-MoE + INT8 KV gold), `22,792 MiB` peak, `0 / 0 MiB` lazy-start / idle-sleep (`~2 s` wake).
+  - **RTX 5060 Laptop (8 GB):** Code editing `390.6` avg / `432.3 tok/s` peak (`T=0.0`, `394.0` avg / `411.3` peak `T=0.7`), coding from scratch `235–243 tok/s`, general chat `153.6` avg / `208.3 tok/s` peak (`1M` ctx), 15.7K cold prefill `5,947` avg / `5,973 tok/s` peak (`7,318–7,320 MiB` peak VRAM); `reproduce_v1.sh` `85.37 → 232.67 tok/s` (`2.73×` greedy) / `254.36 tok/s` (`T=0.7`), KLD **PASS** `0.02131` (`p95 0.0965`, `max 1.6330`, `top-5 100.0%`), `0 / 0 MiB` lazy-start / idle-sleep (`~4 s` wake).
+
 ## `v0.8.1` → `v0.8.2` — idle-sleep prompt persistence, P-1 capabilities, SSE keepalives, XDG warm profiles & CLI hardening
 
 Shipped changes:

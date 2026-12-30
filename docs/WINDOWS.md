@@ -24,7 +24,7 @@ Open an **x64 Native Tools Command Prompt for VS 2022** (from the Start Menu) an
 ```bat
 C:\vcpkg\vcpkg.exe install pcre2:x64-windows-static
 
-git clone https://github.com/dialectmaterial/extensa.git
+git clone --branch v1.0.0 https://github.com/dialectmaterial/extensa.git
 cd extensa
 python configure.py --models=qwen4_moe --static --pcre2-dir C:\vcpkg\installed\x64-windows-static
 ninja
@@ -43,27 +43,30 @@ build\extensa-test.exe --cpu-only
 
 ## 2. Download weights
 
-Pull the raw Hugging Face safetensors directly onto your local NVMe SSD (no GGUF conversion needed; `--dflash` is optional but gives a large decode speedup):
+Pull the raw Hugging Face safetensors directly onto your local NVMe SSD (no GGUF conversion needed; `--dflash` gives a large lossless decode speedup, and `--lora` is optional):
 
 ```bat
-hf download RadixArk/Qwen4-35B-A3B-NVFP4   --local-dir C:\models\qwen4-nvfp4
-hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir C:\models\qwen4-dflash2
+hf download RadixArk/Qwen4-35B-A3B-NVFP4                  --local-dir C:\models\qwen4-nvfp4
+hf download dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2 --local-dir C:\models\qwen4-dflash2
+hf download dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA    --local-dir C:\models\qwen4-lora
 ```
 
 ## 3. Run Extensa
 
-Start the local OpenAI + Anthropic API server:
+Start the local OpenAI + Anthropic API server (omit `--lora` to run the base model alone):
 
 ```bat
 build\extensa.exe serve C:\models\qwen4-nvfp4 ^
+  --lora C:\models\qwen4-lora ^
   --dflash C:\models\qwen4-dflash2 ^
-  --ctx 131072 --idle-sleep 300
+  --ctx 131072 --lazy-start --idle-sleep 300
 ```
 
 Or run a one-shot generation test:
 
 ```bat
 build\extensa.exe generate C:\models\qwen4-nvfp4 ^
+  --lora C:\models\qwen4-lora ^
   --dflash C:\models\qwen4-dflash2 ^
   --prompt "Write a C++20 lock-free ring buffer." --effort low --temp 0.0 --max-tokens 256
 ```
