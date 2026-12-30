@@ -175,6 +175,90 @@ PrefixCheckpoint* RadixPrefixCache::find_longest_prefix(const std::vector<int32_
     return best;
 }
 
+PrefixCheckpoint* RadixPrefixCache::find_longest_prefix_valid(const std::vector<int32_t>& prompt,
+                                                              bool allow_exact,
+                                                              uint64_t active_kv_epoch,
+                                                              int32_t live_kv_valid_pos) {
+    if (!root_ || prompt.empty()) return nullptr;
+    Node* cur = root_.get();
+    size_t pos = 0;
+    PrefixCheckpoint* best = nullptr;
+    while (pos < prompt.size()) {
+        Node* next = nullptr;
+        for (auto& ch : cur->children) {
+            if (!ch->edge.empty() && ch->edge[0] == prompt[pos]) {
+                next = ch.get();
+                break;
+            }
+        }
+        if (!next) break;
+        if (pos + next->edge.size() > prompt.size()) break;
+        if (!std::equal(next->edge.begin(), next->edge.end(), prompt.begin() + static_cast<ptrdiff_t>(pos))) {
+            break;
+        }
+        pos += next->edge.size();
+        cur = next;
+        if (cur->ckpt && (pos < prompt.size() || (allow_exact && pos == prompt.size()))) {
+            const bool usable = !cur->ckpt->state_only_live_kv ||
+                                (cur->ckpt->live_kv_epoch == active_kv_epoch &&
+                                 cur->ckpt->pos <= live_kv_valid_pos);
+            if (usable) {
+                best = cur->ckpt.get();
+                cur->ckpt->last_used_seq = ++lru_seq_;
+            }
+        }
+    }
+    return best;
+}
+
+size_t RadixPrefixCache::invalidate_state_only_for_epoch(uint64_t stale_epoch, bool all_epochs) {
+    if (!root_) return 0u;
+    size_t removed = 0u;
+    std::function<void(Node*)> walk = [&](Node* n) {
+        if (!n) return;
+        if (n->ckpt && n->ckpt->state_only_live_kv && (all_epochs || n->ckpt->live_kv_epoch == stale_epoch)) {
+            n->ckpt.reset();
+            ++removed;
+        }
+        for (auto& ch : n->children) walk(ch.get());
+    };
+    walk(root_.get());
+    if (removed > 0u) prune_empty(root_.get());
+    return removed;
+}
+
+uint32_t RadixPrefixCache::count_state_only_anchors() const {
+    if (!root_) return 0u;
+    uint32_t count = 0u;
+    std::function<void(const Node*)> walk = [&](const Node* n) {
+        if (!n) return;
+        if (n->ckpt && n->ckpt->state_only_live_kv) ++count;
+        for (const auto& ch : n->children) walk(ch.get());
+    };
+    walk(root_.get());
+    return count;
+}
+
+bool RadixPrefixCache::evict_oldest_state_only_anchor() {
+    if (!root_) return false;
+    Node* oldest = nullptr;
+    uint64_t oldest_seq = UINT64_MAX;
+    std::function<void(Node*)> walk = [&](Node* n) {
+        if (!n) return;
+        if (n->ckpt && n->ckpt->state_only_live_kv && n->ckpt->last_used_seq < oldest_seq) {
+            oldest_seq = n->ckpt->last_used_seq;
+            oldest = n;
+        }
+        for (auto& ch : n->children) walk(ch.get());
+    };
+    walk(root_.get());
+    if (!oldest) return false;
+    oldest->ckpt.reset();
+    ++evictions_;
+    prune_empty(root_.get());
+    return true;
+}
+
 PrefixCheckpoint* RadixPrefixCache::find_exact(const std::vector<int32_t>& tokens) {
     if (!root_ || tokens.empty()) return nullptr;
     Node* cur = root_.get();
@@ -281,13 +365,37 @@ bool RadixPrefixCache::trim(uint32_t max_ckpts, uint64_t max_ram_bytes, const Pr
         collect_stats(root_.get(), st, pages);
         if (st.checkpoints <= max_ckpts && st.unique_ram_bytes <= max_ram_bytes) return true;
 
-        Node* best_leaf = nullptr;
-        uint64_t best_leaf_seq = UINT64_MAX;
-        Node* best_any = nullptr;
-        uint64_t best_any_seq = UINT64_MAX;
+        bool has_special_role = false;
+        collect_roles_present(root_.get(), has_special_role);
 
-        find_victim(root_.get(), protect, best_leaf, best_leaf_seq, best_any, best_any_seq);
-        Node* victim = best_leaf ? best_leaf : best_any;
+        Node* victim = nullptr;
+        if (!has_special_role) {
+            Node* best_leaf = nullptr;
+            uint64_t best_leaf_seq = UINT64_MAX;
+            Node* best_any = nullptr;
+            uint64_t best_any_seq = UINT64_MAX;
+            find_victim(root_.get(), protect, best_leaf, best_leaf_seq, best_any, best_any_seq);
+            victim = best_leaf ? best_leaf : best_any;
+        } else {
+            std::array<const PrefixCheckpoint*, kFreshTurnAnchorKeep> fresh_anchors{};
+            collect_fresh_turn_anchors(root_.get(), fresh_anchors);
+
+            Node* t0 = nullptr;
+            Node* t1 = nullptr;
+            Node* t2 = nullptr;
+            Node* t3 = nullptr;
+            Node* t4 = nullptr;
+            Node* t5 = nullptr;
+            uint64_t s0 = UINT64_MAX;
+            uint64_t s1 = UINT64_MAX;
+            uint64_t s2 = UINT64_MAX;
+            uint64_t s3 = UINT64_MAX;
+            uint64_t s4 = UINT64_MAX;
+            uint64_t s5 = UINT64_MAX;
+            find_victim_tiered(root_.get(), protect, fresh_anchors,
+                               t0, s0, t1, s1, t2, s2, t3, s3, t4, s4, t5, s5);
+            victim = t0 ? t0 : (t1 ? t1 : (t2 ? t2 : (t3 ? t3 : (t4 ? t4 : t5))));
+        }
         if (!victim) return false;
         if (on_evict && victim->ckpt) {
             const bool victim_is_leaf = !has_descendant_ckpt(victim);
@@ -344,13 +452,148 @@ bool RadixPrefixCache::has_descendant_ckpt(const Node* n) {
     return false;
 }
 
+bool RadixPrefixCache::has_descendant_materialized_ckpt(const Node* n) {
+    if (!n) return false;
+    for (const auto& ch : n->children) {
+        if ((ch->ckpt && !ch->ckpt->state_only_live_kv) || has_descendant_materialized_ckpt(ch.get())) return true;
+    }
+    return false;
+}
+
 void RadixPrefixCache::collect_leaves(const Node* n, std::vector<const PrefixCheckpoint*>& out) {
     if (!n) return;
-    if (n->ckpt && !has_descendant_ckpt(n)) {
+    if (n->ckpt && !n->ckpt->state_only_live_kv && !has_descendant_materialized_ckpt(n)) {
         out.push_back(n->ckpt.get());
     }
     for (const auto& ch : n->children) {
         collect_leaves(ch.get(), out);
+    }
+}
+
+void RadixPrefixCache::collect_roles_present(const Node* n, bool& has_special_role) {
+    if (!n || has_special_role) return;
+    if (n->ckpt && n->ckpt->pin_role != CheckpointPinRole::Normal) {
+        has_special_role = true;
+        return;
+    }
+    for (const auto& ch : n->children) {
+        collect_roles_present(ch.get(), has_special_role);
+        if (has_special_role) return;
+    }
+}
+
+void RadixPrefixCache::collect_fresh_turn_anchors(
+    const Node* n,
+    std::array<const PrefixCheckpoint*, kFreshTurnAnchorKeep>& out) {
+    if (!n) return;
+    if (n->ckpt && n->ckpt->pin_role == CheckpointPinRole::TurnAnchor) {
+        const PrefixCheckpoint* cand = n->ckpt.get();
+        // Maintain top-k descending by last_used_seq (tie-break by longer token sequence).
+        size_t worst = kFreshTurnAnchorKeep;
+        for (size_t i = 0; i < kFreshTurnAnchorKeep; ++i) {
+            if (out[i] == nullptr) {
+                worst = i;
+                break;
+            }
+            if (worst == kFreshTurnAnchorKeep ||
+                out[i]->last_used_seq < out[worst]->last_used_seq ||
+                (out[i]->last_used_seq == out[worst]->last_used_seq &&
+                 out[i]->tokens.size() < out[worst]->tokens.size())) {
+                worst = i;
+            }
+        }
+        if (worst < kFreshTurnAnchorKeep) {
+            if (out[worst] == nullptr ||
+                cand->last_used_seq > out[worst]->last_used_seq ||
+                (cand->last_used_seq == out[worst]->last_used_seq &&
+                 cand->tokens.size() > out[worst]->tokens.size())) {
+                out[worst] = cand;
+            }
+        }
+    }
+    for (const auto& ch : n->children) {
+        collect_fresh_turn_anchors(ch.get(), out);
+    }
+}
+
+void RadixPrefixCache::find_victim_tiered(
+    Node* n,
+    const Protected& protect,
+    const std::array<const PrefixCheckpoint*, kFreshTurnAnchorKeep>& fresh_anchors,
+    Node*& best_tier0_chain,
+    uint64_t& best_tier0_seq,
+    Node*& best_tier1_leaf,
+    uint64_t& best_tier1_seq,
+    Node*& best_tier2_old_anchor,
+    uint64_t& best_tier2_seq,
+    Node*& best_tier3_fork_or_other,
+    uint64_t& best_tier3_seq,
+    Node*& best_tier4_fresh_anchor,
+    uint64_t& best_tier4_seq,
+    Node*& best_tier5_root,
+    uint64_t& best_tier5_seq) {
+    if (!n) return;
+    if (n->ckpt && std::find(protect.begin(), protect.end(), n->ckpt.get()) == protect.end()) {
+        const uint64_t seq = n->ckpt->last_used_seq;
+        const bool is_leaf = !has_descendant_ckpt(n);
+        const bool is_branch_fork = (n->children.size() > 1u);
+        const CheckpointPinRole role = n->ckpt->pin_role;
+        const bool is_fresh_anchor =
+            (role == CheckpointPinRole::TurnAnchor) &&
+            (std::find(fresh_anchors.begin(), fresh_anchors.end(), n->ckpt.get()) != fresh_anchors.end());
+
+        // Assign exact LIFO-safe eviction tier:
+        // Tier 0: superseded middle single-child chain nodes (Normal, non-leaf, non-fork)
+        // Tier 1: cold Normal leaves
+        // Tier 2: stale TurnAnchors beyond top-3 freshest
+        // Tier 3: Fork checkpoints / branch-point Normal ancestors
+        // Tier 4: top-3 freshest TurnAnchors (only under hard memory emergency)
+        // Tier 5: Root checkpoint (absolute last resort if single cap exceeded)
+        if (role == CheckpointPinRole::Root) {
+            if (seq < best_tier5_seq) {
+                best_tier5_seq = seq;
+                best_tier5_root = n;
+            }
+        } else if (is_fresh_anchor) {
+            if (seq < best_tier4_seq) {
+                best_tier4_seq = seq;
+                best_tier4_fresh_anchor = n;
+            }
+        } else if (role == CheckpointPinRole::TurnAnchor) {
+            if (seq < best_tier2_seq) {
+                best_tier2_seq = seq;
+                best_tier2_old_anchor = n;
+            }
+        } else if (role == CheckpointPinRole::Fork || is_branch_fork) {
+            if (seq < best_tier3_seq) {
+                best_tier3_seq = seq;
+                best_tier3_fork_or_other = n;
+            }
+        } else if (!is_leaf && n->children.size() == 1u) {
+            if (seq < best_tier0_seq) {
+                best_tier0_seq = seq;
+                best_tier0_chain = n;
+            }
+        } else if (is_leaf) {
+            if (seq < best_tier1_seq) {
+                best_tier1_seq = seq;
+                best_tier1_leaf = n;
+            }
+        } else {
+            if (seq < best_tier3_seq) {
+                best_tier3_seq = seq;
+                best_tier3_fork_or_other = n;
+            }
+        }
+    }
+    for (auto& ch : n->children) {
+        find_victim_tiered(ch.get(), protect, fresh_anchors,
+                           best_tier0_chain, best_tier0_seq,
+                           best_tier1_leaf, best_tier1_seq,
+                           best_tier2_old_anchor, best_tier2_seq,
+                           best_tier3_fork_or_other, best_tier3_seq,
+                           best_tier4_fresh_anchor, best_tier4_seq,
+                           best_tier5_root, best_tier5_seq);
     }
 }
 

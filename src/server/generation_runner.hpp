@@ -7,6 +7,7 @@
 #include "extensa/server/mistral_protocol.hpp"
 #include "extensa/server/tool_calling.hpp"
 #include "extensa/server/tool_choice.hpp"
+#include "extensa/server/tool_json_canon.hpp"
 #include "http_codec.hpp"
 
 #include <atomic>
@@ -124,6 +125,8 @@ struct Metrics {
 
 struct GenerationParams {
     std::string req_id;
+    std::string protocol{"openai"};
+    TurnContinuationTracker* continuation_tracker{nullptr};
     std::vector<tokenizer::ChatMessage> messages;
     std::vector<RawImagePayload> images;
     tokenizer::ChatOptions chat_opts;
@@ -177,6 +180,7 @@ struct GenerationResult : GenerationStatus {
     std::string matched_stop_sequence;
     bool has_matched_stop{false};
     bool prompt_invalid{false};
+    ContinuationKind continuation_kind{ContinuationKind::None};
     std::string err;
     std::optional<PendingThinkCompact> pending_compact;
 };
@@ -204,7 +208,8 @@ void handle_gemini_count(socket_t fd, const std::string& body, const tokenizer::
                          const ServerConfig& cfg);
 void handle_gemini(InferenceSocket fd, const HttpRequest& req, bool stream, ServeEngine& engine,
                    const tokenizer::TiktokenTokenizer& tok, const ServerConfig& cfg, bool& dirty,
-                   Metrics& metrics, std::optional<PendingThinkCompact>& pending);
+                   Metrics& metrics, std::optional<PendingThinkCompact>& pending,
+                   TurnContinuationTracker* tracker = nullptr);
 
 void handle_anthropic_count_tokens(socket_t fd,
                                    const std::string& body,
@@ -217,7 +222,8 @@ void handle_anthropic_messages(InferenceSocket fd,
                                const ServerConfig& cfg,
                                bool& out_engine_dirty,
                                Metrics& metrics,
-                               std::optional<PendingThinkCompact>& out_pending_compact);
+                               std::optional<PendingThinkCompact>& out_pending_compact,
+                               TurnContinuationTracker* tracker = nullptr);
 
 // GPU owner loop: drains gpu_queue, manages idle compaction, idle sleep/teardown retry, /v1/memory,
 // cold wake keepalives, and protocol handler dispatch. Runs `on_stopping` before final teardown.

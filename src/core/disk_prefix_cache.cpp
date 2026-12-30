@@ -288,6 +288,12 @@ bool DiskPrefixCache::write_page_file_atomic(const PageKey& key, const uint8_t* 
         err = "kvpg fdatasync failed: " + errno_str();
         return false;
     }
+#ifdef __linux__
+    // Drop clean written pages from Linux page cache so lazy NVMe flushes never push kswapd on 32 GB hosts.
+    if (key.bytes >= (1ull << 20)) {
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+#endif
     if (::close(fd) != 0) {
         ::unlink(tmp_path.c_str());
         err = "kvpg close failed: " + errno_str();
