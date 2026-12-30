@@ -42,6 +42,15 @@ struct CpuMxfp4Pool::AlignedScratch {
 namespace {
 
 constexpr uint32_t kMaxPoolThreads = 16u;
+constexpr uint32_t kMaxTasksPerExpert = 1024u;
+
+inline void cpu_pause() noexcept {
+#if EXTENSA_CPU_MXFP4_X86
+    _mm_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
 
 inline uint32_t ctz64_scalar(uint64_t x) noexcept {
 #if defined(_MSC_VER)
@@ -357,11 +366,16 @@ void reduce_add_scalar(float* dst, const float* const* srcs, uint32_t n_srcs, si
     }
 }
 
+void accum_add_scalar(float* dst, const float* src, size_t n_floats) {
+    for (size_t i = 0u; i < n_floats; ++i) dst[i] += src[i];
+}
+
 constexpr KernelOps kOpsScalar{
     &run_task_one_scalar,
     &run_task_batch_scalar,
     &run_raw_one_scalar,
     &reduce_add_scalar,
+    &accum_add_scalar,
 };
 
 inline const KernelOps& select_ops(CpuMxfp4Isa isa) noexcept {
@@ -1093,11 +1107,7 @@ void CpuMxfp4Pool::set_warm_list(const uint8_t* const* compact_records, uint32_t
 void CpuMxfp4Pool::clear_warm_list() {
     warm_count_.store(0u, std::memory_order_seq_cst);
     while (warm_active_.load(std::memory_order_seq_cst) != 0u) {
-#if EXTENSA_CPU_MXFP4_X86
-        _mm_pause();
-#else
-        std::this_thread::yield();
-#endif
+        cpu_pause();
     }
 }
 
@@ -1166,7 +1176,7 @@ void CpuMxfp4Pool::worker_loop(uint32_t tid) {
             if (hot_us > 0ull) {
                 const uint64_t deadline = cpu_nvfp4_detail::read_tsc_fast() + hot_us * tpu;
                 while (cpu_nvfp4_detail::read_tsc_fast() < deadline) {
-                    _mm_pause();
+                    cpu_pause();
                     cur = epoch_.load(std::memory_order_acquire);
                     if (cur != seen) break;
                 }
@@ -1197,6 +1207,36 @@ void CpuMxfp4Pool::worker_loop(uint32_t tid) {
     }
 }
 
+void CpuMxfp4Pool::reduce_expert_partials(uint32_t e_idx) {
+    const KernelOps& ops = select_ops(isa_);
+    const uint32_t tpe = tasks_per_expert_;
+    EXTENSA_ASSERT(tpe > 0u && tpe <= kMaxTasksPerExpert);
+    const float* srcs[kMaxTasksPerExpert];
+
+    if (job_kind_ == JobKind::CompactWeighted) {
+        const uint32_t r = e_idx % kPartialRing;
+        const size_t ring_base = static_cast<size_t>(r) * tpe * batch_;
+        for (uint32_t b = 0u; b < batch_; ++b) {
+            const size_t pair_idx = static_cast<size_t>(e_idx) * batch_ + b;
+            for (uint32_t u = 0u; u < tpe; ++u) {
+                srcs[u] = task_partials_.data() + (ring_base + static_cast<size_t>(u) * batch_ + b) * latent_dim_;
+            }
+            ops.reduce_add(expert_outputs_.data() + pair_idx * latent_dim_, srcs, tpe, latent_dim_);
+        }
+    } else if (job_kind_ == JobKind::CompactGrouped) {
+        const uint32_t p_base = job_u_partial_base_[e_idx];
+        const uint32_t cnt = job_u_cnt_[e_idx];
+        const size_t exp_base = static_cast<size_t>(p_base) * tpe;
+        for (uint32_t k = 0u; k < cnt; ++k) {
+            const uint32_t out_slot = p_base + k;
+            for (uint32_t u = 0u; u < tpe; ++u) {
+                srcs[u] = task_partials_.data() + (exp_base + static_cast<size_t>(u) * cnt + k) * latent_dim_;
+            }
+            ops.reduce_add(expert_outputs_.data() + static_cast<size_t>(out_slot) * latent_dim_, srcs, tpe, latent_dim_);
+        }
+    }
+}
+
 void CpuMxfp4Pool::execute_tasks(uint32_t tid) {
     const KernelOps& ops = select_ops(isa_);
     TaskScratch& scratch = scratch_pool_[tid].scratch;
@@ -1204,8 +1244,6 @@ void CpuMxfp4Pool::execute_tasks(uint32_t tid) {
     const uint32_t tpe = tasks_per_expert_;
     const uint32_t total = total_tasks_;
     const bool is_ecore = (num_pcores_ > 0u) && (tid >= num_pcores_);
-    float* w_out = use_worker_acc_ ? (worker_outputs_.data() + static_cast<size_t>(tid) * worker_out_stride_) : nullptr;
-    bool w_zeroed = false;
 
     auto next_w1_range = [&](uint32_t next_t, const uint8_t*& p0, const uint8_t*& pe) noexcept {
         p0 = nullptr;
@@ -1231,33 +1269,27 @@ void CpuMxfp4Pool::execute_tasks(uint32_t tid) {
         }
         const uint32_t t = next_task_.fetch_add(1u, std::memory_order_relaxed);
         if (t >= total) break;
-        if (w_out && !w_zeroed) {
-            std::memset(w_out, 0, static_cast<size_t>(batch_) * latent_dim_ * sizeof(float));
-            scratch_pool_[tid].touched = true;
-            w_zeroed = true;
-        }
 
         const uint32_t e_idx = t / tpe;
         const uint32_t u = t % tpe;
 
         if (job_kind_ == JobKind::CompactWeighted) {
+            const uint32_t r = e_idx % kPartialRing;
+            while (ring_ready_[r].load(std::memory_order_acquire) < e_idx) {
+                cpu_pause();
+            }
             const uint8_t* rec = job_experts_[e_idx];
             const float w = job_weights_[e_idx];
             const uint8_t* pf_cur = nullptr;
             const uint8_t* pf_end = nullptr;
             next_w1_range(t + 1u, pf_cur, pf_end);
+            const size_t task_base = (static_cast<size_t>(r) * tpe + u) * batch_;
+            float* task_out = task_partials_.data() + task_base * latent_dim_;
+            std::memset(task_out, 0, static_cast<size_t>(batch_) * latent_dim_ * sizeof(float));
 
             if (batch_ == 1u) {
                 const XQuantView xq{input_, input_q8_.data(), input_scale_.data(), input_corr_.data()};
-                if (w_out) {
-                    ops.run_task_one(scratch, xq, rec, u, w, w_out, tanh_clamp_scale_, exact_w1_, pf_cur, pf_end);
-                } else {
-                    const size_t slot = static_cast<size_t>(e_idx) * tpe + u;
-                    float* p_out = task_partials_.data() + slot * latent_dim_;
-                    std::memset(p_out, 0, static_cast<size_t>(latent_dim_) * sizeof(float));
-                    ops.run_task_one(scratch, xq, rec, u, w, p_out, tanh_clamp_scale_, exact_w1_, pf_cur, pf_end);
-                    task_dirty_[slot] = 1u;
-                }
+                ops.run_task_one(scratch, xq, rec, u, w, task_out, tanh_clamp_scale_, exact_w1_, pf_cur, pf_end);
             } else {
                 for (uint32_t b0 = 0u; b0 < batch_; b0 += kMaxStackBatch) {
                     const uint32_t nb = std::min<uint32_t>(kMaxStackBatch, batch_ - b0);
@@ -1273,20 +1305,16 @@ void CpuMxfp4Pool::execute_tasks(uint32_t tid) {
                             input_corr_.data() + static_cast<size_t>(b) * nb1,
                         };
                         ws[i] = w;
-                        if (w_out) {
-                            outs[i] = w_out + static_cast<size_t>(b) * latent_dim_;
-                        } else {
-                            const size_t slot = (static_cast<size_t>(b) * count_ + e_idx) * tpe + u;
-                            float* p_out = task_partials_.data() + slot * latent_dim_;
-                            std::memset(p_out, 0, static_cast<size_t>(latent_dim_) * sizeof(float));
-                            outs[i] = p_out;
-                            task_dirty_[slot] = 1u;
-                        }
+                        outs[i] = task_out + static_cast<size_t>(b) * latent_dim_;
                     }
                     ops.run_task_batch(scratch, xqs, ws, nb, rec, u, outs, tanh_clamp_scale_, exact_w1_,
                                        (b0 + nb >= batch_) ? pf_cur : nullptr,
                                        (b0 + nb >= batch_) ? pf_end : nullptr);
                 }
+            }
+            if (edone_[e_idx].fetch_add(1u, std::memory_order_acq_rel) + 1u == tpe) {
+                reduce_expert_partials(e_idx);
+                ring_ready_[r].store(e_idx + kPartialRing, std::memory_order_release);
             }
         } else if (job_kind_ == JobKind::CompactGrouped) {
             const uint8_t* rec = job_experts_[e_idx];
@@ -1295,35 +1323,35 @@ void CpuMxfp4Pool::execute_tasks(uint32_t tid) {
             const uint8_t* pf_cur = nullptr;
             const uint8_t* pf_end = nullptr;
             next_w1_range(t + 1u, pf_cur, pf_end);
-
-            for (uint32_t c0 = 0u; c0 < cnt; c0 += kMaxStackBatch) {
-                const uint32_t nc = std::min<uint32_t>(kMaxStackBatch, cnt - c0);
-                XQuantView xqs[kMaxStackBatch];
-                float ws[kMaxStackBatch];
-                float* outs[kMaxStackBatch];
-                for (uint32_t i = 0u; i < nc; ++i) {
-                    const uint32_t p_idx = off + c0 + i;
-                    const uint32_t tok = job_pair_tok_[p_idx];
-                    xqs[i] = XQuantView{
-                        input_ + static_cast<size_t>(tok) * latent_dim_,
-                        input_q8_.data() + static_cast<size_t>(tok) * latent_dim_,
-                        input_scale_.data() + static_cast<size_t>(tok) * nb1,
-                        input_corr_.data() + static_cast<size_t>(tok) * nb1,
-                    };
-                    ws[i] = job_pair_w_[p_idx];
-                    if (w_out) {
-                        outs[i] = w_out + static_cast<size_t>(tok) * latent_dim_;
-                    } else {
-                        const size_t slot = static_cast<size_t>(p_idx) * tpe + u;
-                        float* p_out = task_partials_.data() + slot * latent_dim_;
-                        std::memset(p_out, 0, static_cast<size_t>(latent_dim_) * sizeof(float));
-                        outs[i] = p_out;
-                        task_dirty_[slot] = 1u;
+            if (cnt > 0u) {
+                const uint32_t p_base = job_u_partial_base_[e_idx];
+                const size_t task_base = static_cast<size_t>(p_base) * tpe + static_cast<size_t>(u) * cnt;
+                float* task_out = task_partials_.data() + task_base * latent_dim_;
+                std::memset(task_out, 0, static_cast<size_t>(cnt) * latent_dim_ * sizeof(float));
+                for (uint32_t c0 = 0u; c0 < cnt; c0 += kMaxStackBatch) {
+                    const uint32_t nc = std::min<uint32_t>(kMaxStackBatch, cnt - c0);
+                    XQuantView xqs[kMaxStackBatch];
+                    float ws[kMaxStackBatch];
+                    float* outs[kMaxStackBatch];
+                    for (uint32_t i = 0u; i < nc; ++i) {
+                        const uint32_t p_idx = off + c0 + i;
+                        const uint32_t tok = job_pair_tok_[p_idx];
+                        xqs[i] = XQuantView{
+                            input_ + static_cast<size_t>(tok) * latent_dim_,
+                            input_q8_.data() + static_cast<size_t>(tok) * latent_dim_,
+                            input_scale_.data() + static_cast<size_t>(tok) * nb1,
+                            input_corr_.data() + static_cast<size_t>(tok) * nb1,
+                        };
+                        ws[i] = job_pair_w_[p_idx];
+                        outs[i] = task_out + static_cast<size_t>(c0 + i) * latent_dim_;
                     }
+                    ops.run_task_batch(scratch, xqs, ws, nc, rec, u, outs, tanh_clamp_scale_, exact_w1_,
+                                       (c0 + nc >= cnt) ? pf_cur : nullptr,
+                                       (c0 + nc >= cnt) ? pf_end : nullptr);
                 }
-                ops.run_task_batch(scratch, xqs, ws, nc, rec, u, outs, tanh_clamp_scale_, exact_w1_,
-                                   (c0 + nc >= cnt) ? pf_cur : nullptr,
-                                   (c0 + nc >= cnt) ? pf_end : nullptr);
+            }
+            if (edone_[e_idx].fetch_add(1u, std::memory_order_acq_rel) + 1u == tpe) {
+                reduce_expert_partials(e_idx);
             }
         } else if (job_kind_ == JobKind::RawWeighted) {
             const uint8_t* raw_slot = job_experts_[e_idx];
@@ -1347,37 +1375,39 @@ void CpuMxfp4Pool::execute_tasks(uint32_t tid) {
 }
 
 void CpuMxfp4Pool::reduce_job_outputs() {
+    const KernelOps& ops = select_ops(isa_);
     const size_t total_out = static_cast<size_t>(batch_) * latent_dim_;
-    if (use_worker_acc_) {
-        EXTENSA_ASSERT(total_threads_ <= kMaxPoolThreads);
-        const float* active_srcs[kMaxPoolThreads];
-        uint32_t n_active = 0u;
-        for (uint32_t tid = 0u; tid < total_threads_; ++tid) {
-            if (scratch_pool_[tid].touched) {
-                active_srcs[n_active++] = worker_outputs_.data() + static_cast<size_t>(tid) * worker_out_stride_;
-                scratch_pool_[tid].touched = false;
-            }
-        }
-        select_ops(isa_).reduce_add(output_, active_srcs, n_active, total_out);
-        return;
-    }
-
     std::memset(output_, 0, total_out * sizeof(float));
-    const uint32_t tpe = tasks_per_expert_;
 
+    // Level 2 of canonical two-level reduction: sum per-expert outputs in exact canonical order
+    // so 1T == NT, sync == async, and B=1 == B=2..32 grouped verify are 0-ULP bit-exact!
+    if (job_kind_ == JobKind::CompactWeighted) {
+        for (uint32_t e = 0u; e < count_; ++e) {
+            for (uint32_t b = 0u; b < batch_; ++b) {
+                const size_t pair_idx = static_cast<size_t>(e) * batch_ + b;
+                ops.accum_add(output_ + static_cast<size_t>(b) * latent_dim_,
+                              expert_outputs_.data() + pair_idx * latent_dim_, latent_dim_);
+            }
+        }
+        return;
+    }
     if (job_kind_ == JobKind::CompactGrouped) {
-        for (uint32_t p = 0u; p < total_pairs_; ++p) {
-            float* dst = output_ + static_cast<size_t>(job_pair_tok_[p]) * latent_dim_;
-            const size_t base_slot = static_cast<size_t>(p) * tpe;
-            for (uint32_t u = 0u; u < tpe; ++u) {
-                if (!task_dirty_[base_slot + u]) continue;
-                const float* src = task_partials_.data() + (base_slot + u) * latent_dim_;
-                for (uint32_t o = 0u; o < latent_dim_; ++o) dst[o] += src[o];
+        for (uint32_t e = 0u; e < count_; ++e) {
+            const uint32_t off = job_u_off_[e];
+            const uint32_t p_base = job_u_partial_base_[e];
+            const uint32_t cnt = job_u_cnt_[e];
+            for (uint32_t k = 0u; k < cnt; ++k) {
+                const uint32_t p = off + k;
+                const uint32_t out_slot = p_base + k;
+                ops.accum_add(output_ + static_cast<size_t>(job_pair_tok_[p]) * latent_dim_,
+                              expert_outputs_.data() + static_cast<size_t>(out_slot) * latent_dim_, latent_dim_);
             }
         }
         return;
     }
 
+    // RawWeighted path (keep FP64 accumulation for Scalar reference parity tests).
+    const uint32_t tpe = tasks_per_expert_;
     for (uint32_t b = 0u; b < batch_; ++b) {
         float* dst = output_ + static_cast<size_t>(b) * latent_dim_;
         const size_t b_base = static_cast<size_t>(b) * count_ * tpe;
@@ -1392,30 +1422,36 @@ void CpuMxfp4Pool::reduce_job_outputs() {
         } else {
             for (size_t s = 0u; s < static_cast<size_t>(count_) * tpe; ++s) {
                 if (!task_dirty_[b_base + s]) continue;
-                const float* src = task_partials_.data() + (b_base + s) * latent_dim_;
-                for (uint32_t o = 0u; o < latent_dim_; ++o) dst[o] += src[o];
+                ops.accum_add(dst, task_partials_.data() + (b_base + s) * latent_dim_, latent_dim_);
             }
         }
     }
 }
 
 void CpuMxfp4Pool::dispatch_job(bool sync_on_caller) {
-    // Use ultra-fast L1-hot per-worker accumulation (`42 KiB` total at B=1 vs `192 KiB..24 MiB`!)
-    // for compact SIMD jobs; use deterministic per-task partials for RawWeighted (bit-exact sync/async tests).
-    use_worker_acc_ = (job_kind_ != JobKind::RawWeighted);
-    if (use_worker_acc_) {
-        const size_t total_out = static_cast<size_t>(batch_) * latent_dim_;
-        worker_out_stride_ = (total_out + 15u) & ~size_t{15u};
-        const size_t need = static_cast<size_t>(total_threads_) * worker_out_stride_;
-        if (worker_outputs_.size() < need) worker_outputs_.resize(need);
-        for (uint32_t tid = 0u; tid < total_threads_; ++tid) {
-            scratch_pool_[tid].touched = false;
-        }
+    const size_t num_pairs =
+        (job_kind_ == JobKind::CompactGrouped) ? static_cast<size_t>(total_pairs_)
+                                               : (static_cast<size_t>(batch_) * count_);
+    if (job_kind_ == JobKind::CompactWeighted) {
+        const size_t ring_experts = std::min<size_t>(count_, kPartialRing);
+        total_partial_slots_ = ring_experts * batch_ * tasks_per_expert_;
     } else {
-        total_partial_slots_ = static_cast<size_t>(batch_) * count_ * tasks_per_expert_;
-        const size_t need_floats = total_partial_slots_ * latent_dim_;
-        if (task_partials_.size() < need_floats) task_partials_.resize(need_floats);
+        total_partial_slots_ = num_pairs * tasks_per_expert_;
+    }
+    const size_t need_floats = total_partial_slots_ * latent_dim_;
+    if (task_partials_.size() < need_floats) task_partials_.resize(need_floats);
+    if (job_kind_ == JobKind::RawWeighted) {
         task_dirty_.assign(total_partial_slots_, 0u);
+    } else {
+        const size_t need_exp_out = num_pairs * latent_dim_;
+        if (expert_outputs_.size() < need_exp_out) expert_outputs_.resize(need_exp_out);
+        EXTENSA_ASSERT(count_ <= kCpuMxfp4MaxGroupedExperts);
+        for (uint32_t e = 0u; e < count_; ++e) {
+            edone_[e].store(0u, std::memory_order_relaxed);
+        }
+        for (uint32_t r = 0u; r < kPartialRing; ++r) {
+            ring_ready_[r].store(r, std::memory_order_relaxed);
+        }
     }
 
     next_task_.store(0u, std::memory_order_relaxed);
@@ -1458,7 +1494,7 @@ void CpuMxfp4Pool::wait() {
                                           static_cast<uint64_t>(pcore_spin_us_) * tpu;
                 while (done_workers_.load(std::memory_order_acquire) < expected &&
                        cpu_nvfp4_detail::read_tsc_fast() < deadline) {
-                    _mm_pause();
+                    cpu_pause();
                 }
             }
             while (done_workers_.load(std::memory_order_acquire) < expected) {
@@ -1467,7 +1503,7 @@ void CpuMxfp4Pool::wait() {
             }
         } else {
             while (done_workers_.load(std::memory_order_acquire) < expected) {
-                _mm_pause();
+                cpu_pause();
             }
         }
     }
@@ -1584,6 +1620,12 @@ void CpuMxfp4Pool::submit_compact_impl(const uint8_t* const* compact_records,
     }
     for (uint32_t i = 0u; i < count; ++i) {
         if (!compact_records[i]) throw std::invalid_argument("compact MXFP4 null record pointer");
+        CompactMxfp4Header hdr{};
+        std::memcpy(&hdr, compact_records[i], sizeof(hdr));
+        if (hdr.magic != kCompactMxfp4Magic || hdr.version != kCompactMxfp4Version ||
+            hdr.latent_dim != latent_dim || hdr.inter_dim != inter_dim) {
+            throw std::invalid_argument("compact MXFP4 record header mismatch");
+        }
     }
     ensure_initialized();
     prepare_inputs(x_batch, nullptr, batch, latent_dim);
@@ -1632,14 +1674,22 @@ void CpuMxfp4Pool::submit_grouped_compact_impl(const uint8_t* const* unique_reco
     if (!unique_records || !unique_off || !unique_cnt || !pair_tok || !pair_w || !x_batch || !y_batch) {
         throw std::invalid_argument("grouped compact MXFP4 null pointer argument");
     }
+    uint64_t max_pair_end64 = 0ull;
     for (uint32_t u = 0u; u < num_unique; ++u) {
         if (!unique_records[u]) throw std::invalid_argument("grouped compact MXFP4 null record pointer");
+        CompactMxfp4Header hdr{};
+        std::memcpy(&hdr, unique_records[u], sizeof(hdr));
+        if (hdr.magic != kCompactMxfp4Magic || hdr.version != kCompactMxfp4Version ||
+            hdr.latent_dim != latent_dim || hdr.inter_dim != inter_dim) {
+            throw std::invalid_argument("grouped compact MXFP4 record header mismatch");
+        }
+        const uint64_t end64 = static_cast<uint64_t>(unique_off[u]) + static_cast<uint64_t>(unique_cnt[u]);
+        if (end64 > static_cast<uint64_t>(UINT32_MAX)) {
+            throw std::invalid_argument("grouped compact MXFP4 unique_off + unique_cnt overflow");
+        }
+        if (end64 > max_pair_end64) max_pair_end64 = end64;
     }
-
-    uint32_t max_pair_end = 0u;
-    for (uint32_t u = 0u; u < num_unique; ++u) {
-        max_pair_end = std::max(max_pair_end, unique_off[u] + unique_cnt[u]);
-    }
+    const uint32_t max_pair_end = static_cast<uint32_t>(max_pair_end64);
     for (uint32_t p = 0u; p < max_pair_end; ++p) {
         if (pair_tok[p] >= batch) {
             throw std::invalid_argument("grouped compact MXFP4 pair_tok out of range");
@@ -1653,9 +1703,18 @@ void CpuMxfp4Pool::submit_grouped_compact_impl(const uint8_t* const* unique_reco
     job_experts_.assign(unique_records, unique_records + num_unique);
     job_u_off_.assign(unique_off, unique_off + num_unique);
     job_u_cnt_.assign(unique_cnt, unique_cnt + num_unique);
+    job_u_partial_base_.resize(num_unique);
+    uint64_t sum_pairs64 = 0ull;
+    for (uint32_t u = 0u; u < num_unique; ++u) {
+        job_u_partial_base_[u] = static_cast<uint32_t>(sum_pairs64);
+        sum_pairs64 += static_cast<uint64_t>(unique_cnt[u]);
+        if (sum_pairs64 > static_cast<uint64_t>(UINT32_MAX)) {
+            throw std::invalid_argument("grouped compact MXFP4 total pair count overflow");
+        }
+    }
     job_pair_tok_.assign(pair_tok, pair_tok + max_pair_end);
     job_pair_w_.assign(pair_w, pair_w + max_pair_end);
-    total_pairs_ = max_pair_end;
+    total_pairs_ = static_cast<uint32_t>(sum_pairs64);
     output_ = y_batch;
     count_ = num_unique;
     batch_ = batch;

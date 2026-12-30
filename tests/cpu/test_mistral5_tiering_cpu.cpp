@@ -233,10 +233,10 @@ void test_compact_codec_roundtrip() {
 // 2. All-ISA Compact Kernel Parity + Fused Multi-Token W2 (`hm_all`) Parity
 // ---------------------------------------------------------------------------
 void test_compact_isa_and_grouped_verify_parity() {
-    const uint32_t L = 128u, H = 256u, E = 4u, B = 6u;
+    const uint32_t L = 128u, H = 256u, E = 6u, B = 6u;
     std::vector<std::vector<uint8_t>> raws(E), comps(E);
     std::vector<const uint8_t*> comp_ptrs(E);
-    std::vector<float> weights{0.4f, -0.7f, 1.25f, 0.35f};
+    std::vector<float> weights{0.4f, -0.7f, 1.25f, 0.35f, -0.45f, 0.9f};
 
     for (uint32_t e = 0u; e < E; ++e) {
         raws[e] = make_raw_expert(L, H, 1000u + e, 11u * e, true, e == 0u);
@@ -263,15 +263,13 @@ void test_compact_isa_and_grouped_verify_parity() {
         }
     }
 
-    // Build a realistic deduplicated grouped verify schedule across B=6 tokens:
-    //   expert 0 -> tokens {0, 2, 5}
-    //   expert 1 -> tokens {0, 1, 2, 3, 4}
-    //   expert 2 -> tokens {1, 3, 5}
-    //   expert 3 -> tokens {4}
-    const std::vector<uint32_t> u_off{0u, 3u, 8u, 11u};
-    const std::vector<uint32_t> u_cnt{3u, 5u, 3u, 1u};
-    const std::vector<uint32_t> pair_tok{0u, 2u, 5u,  0u, 1u, 2u, 3u, 4u,  1u, 3u, 5u,  4u};
-    const std::vector<float>    pair_w  {0.5f, 0.8f, 0.3f,  1.1f, 0.4f, -0.6f, 0.9f, 0.2f,  0.7f, 1.3f, -0.5f,  0.6f};
+    // Build a realistic deduplicated grouped verify schedule across B=6 tokens (E=6 > kPartialRing=4):
+    //   expert 0 -> tokens {0, 2, 5}, expert 1 -> {0..4}, expert 2 -> {1, 3, 5},
+    //   expert 3 -> {4}, expert 4 -> {0, 3, 5}, expert 5 -> {1, 2, 4}
+    const std::vector<uint32_t> u_off{0u, 3u, 8u, 11u, 12u, 15u};
+    const std::vector<uint32_t> u_cnt{3u, 5u, 3u, 1u, 3u, 3u};
+    const std::vector<uint32_t> pair_tok{0u, 2u, 5u,  0u, 1u, 2u, 3u, 4u,  1u, 3u, 5u,  4u,  0u, 3u, 5u,  1u, 2u, 4u};
+    const std::vector<float>    pair_w  {0.5f, 0.8f, 0.3f,  1.1f, 0.4f, -0.6f, 0.9f, 0.2f,  0.7f, 1.3f, -0.5f,  0.6f,  -0.3f, 0.85f, 0.4f,  0.95f, -0.25f, 0.7f};
 
     for (CpuMxfp4Isa isa : {CpuMxfp4Isa::Scalar, CpuMxfp4Isa::Avx2Fma,
                             CpuMxfp4Isa::AvxVnni, CpuMxfp4Isa::Avx512Vnni}) {
@@ -292,25 +290,38 @@ void test_compact_isa_and_grouped_verify_parity() {
         std::cout << "[compact-parity] isa=" << cpu_mxfp4_isa_name(isa)
                   << " B=" << B << " cosine=" << std::setprecision(7) << cos << "\n";
         require(cos > 0.9995, "compact kernel cosine parity below 0.9995");
-        auto max_rel_f32 = [](const std::vector<float>& a, const std::vector<float>& b) {
-            double md = 0.0, mm = 0.0;
+        auto bit_exact_f32 = [](const std::vector<float>& a, const std::vector<float>& b) {
+            if (a.size() != b.size()) return false;
             for (size_t i = 0u; i < a.size(); ++i) {
-                md = std::max(md, static_cast<double>(std::fabs(a[i] - b[i])));
-                mm = std::max(mm, static_cast<double>(std::fabs(b[i])));
+                if (std::bit_cast<uint32_t>(a[i]) != std::bit_cast<uint32_t>(b[i])) return false;
             }
-            return (mm > 0.0) ? (md / mm) : md;
+            return true;
         };
-        require(max_rel_f32(y1, y4_sync) < 1e-6, "1T vs 4T compact output diverged > 1e-6!");
-        require(max_rel_f32(y4_sync, y4_async) < 1e-6, "4T sync vs async compact output diverged > 1e-6!");
+        // Strict 0-ULP determinism: 1T == 4T, sync == async, and B=1 == B=6!
+        require(bit_exact_f32(y1, y4_sync), "1T vs 4T compact output not 0-ULP bit-exact!");
+        require(bit_exact_f32(y4_sync, y4_async), "4T sync vs async compact output not 0-ULP bit-exact!");
+        for (uint32_t b = 0u; b < B; ++b) {
+            std::vector<float> yb(L);
+            p1.compute_compact(comp_ptrs.data(), weights.data(), E,
+                               x_batch.data() + static_cast<size_t>(b) * L, yb.data(), 1u, L, H);
+            for (uint32_t o = 0u; o < L; ++o) {
+                require(std::bit_cast<uint32_t>(yb[o]) ==
+                        std::bit_cast<uint32_t>(y4_sync[static_cast<size_t>(b) * L + o]),
+                        "compact B=1 vs B=6 not 0-ULP bit-exact!");
+            }
+        }
 
-        // 2) Fused multi-token W2 (`hm_all`) grouped verify parity vs individual B=1 calls!
-        std::vector<float> yg_sync(B * L), yg_async(B * L);
+        // 2) Fused multi-token W2 (`hm_all`) grouped verify 0-ULP parity vs individual B=1 calls!
+        std::vector<float> yg_1t(B * L), yg_sync(B * L), yg_async(B * L);
+        p1.compute_grouped_compact(comp_ptrs.data(), u_off.data(), u_cnt.data(), E,
+                                   pair_tok.data(), pair_w.data(), x_batch.data(), yg_1t.data(), B, L, H);
         p4.compute_grouped_compact(comp_ptrs.data(), u_off.data(), u_cnt.data(), E,
                                    pair_tok.data(), pair_w.data(), x_batch.data(), yg_sync.data(), B, L, H);
         p4.submit_grouped_compact(comp_ptrs.data(), u_off.data(), u_cnt.data(), E,
                                   pair_tok.data(), pair_w.data(), x_batch.data(), yg_async.data(), B, L, H);
         p4.wait();
-        require(max_rel_f32(yg_sync, yg_async) < 1e-6, "grouped compact sync vs async diverged > 1e-6!");
+        require(bit_exact_f32(yg_1t, yg_sync), "grouped compact 1T vs 4T not 0-ULP bit-exact!");
+        require(bit_exact_f32(yg_sync, yg_async), "grouped compact sync vs async not 0-ULP bit-exact!");
 
         // Reference: evaluate each (expert, token) pair individually with B=1 on p1 and sum!
         std::vector<float> ref_grouped(B * L, 0.0f);
@@ -327,15 +338,13 @@ void test_compact_isa_and_grouped_verify_parity() {
                 }
             }
         }
-        double max_diff = 0.0, max_mag = 0.0;
+        uint32_t bit_diffs = 0u;
         for (size_t i = 0u; i < ref_grouped.size(); ++i) {
-            max_diff = std::max(max_diff, static_cast<double>(std::fabs(yg_sync[i] - ref_grouped[i])));
-            max_mag = std::max(max_mag, static_cast<double>(std::fabs(ref_grouped[i])));
+            if (std::bit_cast<uint32_t>(yg_sync[i]) != std::bit_cast<uint32_t>(ref_grouped[i])) ++bit_diffs;
         }
-        const double rel = (max_mag > 0.0) ? (max_diff / max_mag) : max_diff;
         std::cout << "[grouped-hm_all] isa=" << cpu_mxfp4_isa_name(isa)
-                  << " max_rel_vs_B1=" << std::scientific << rel << std::fixed << "\n";
-        require(rel < 1e-5, "fused hm_all grouped verify diverges from B=1 reference!");
+                  << " bit_diffs_vs_B1=" << bit_diffs << " (0-ULP exact)\n";
+        require(bit_diffs == 0u, "fused hm_all grouped verify is not 0-ULP bit-exact vs B=1 reference!");
     }
 }
 
@@ -691,6 +700,162 @@ void test_exclusive_tier_manager_and_cold_io() {
         }
         std::cout << "[arena-reclaim] PASS (small_cls=" << small_cls << " -> big_cls=" << big_cls
                   << ", ram_evicts=" << smgr.stats().ram_evictions << ")\n";
+
+        // F) Remainder-slot locked-batch regression: 2 full unlocked class-0 chunks + 1-slot
+        //    class-15 remainder chunk. Admitting a 2-expert class-15 batch {g1, g2} in the SAME
+        //    round must drain an unlocked class-0 chunk for g2 rather than evicting locked g1!
+        const uint64_t one_big_chunk = (max_rec + 4095ull) & ~4095ull;
+        TierManagerConfig rem_cfg = starve_cfg;
+        rem_cfg.ram_budget_bytes = chunk_sz * 2ull + one_big_chunk;
+        rem_cfg.ram_chunk_bytes = chunk_sz;
+        rem_cfg.victim_lock_rounds = 4u;
+        ExpertTierManager rmgr;
+        require(rmgr.init(rem_cfg, err), "rem mgr init failed: " + err);
+        // Write a tiny shard containing two class-15 experts (gids 18 and 19) for fetch_and_admit_cold_misses.
+        const auto rem_shard = std::filesystem::temp_directory_path() /
+                               ("extensa_test_rem_batch_" + std::to_string(extensa::compat::current_pid()) + ".bin");
+        struct RemCleanup {
+            std::filesystem::path p;
+            ~RemCleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+        } rem_guard{rem_shard};
+        ExpertShardLoc loc18{}, loc19{};
+        {
+            const size_t w1b = static_cast<size_t>(Hs) * (Ls / 2u);
+            const size_t w1sb = static_cast<size_t>(Hs) * (Ls / 32u);
+            const size_t w2b = static_cast<size_t>(Ls) * (Hs / 2u);
+            const size_t w2sb = static_cast<size_t>(Ls) * (Hs / 32u);
+            std::ofstream os(rem_shard, std::ios::binary | std::ios::trunc);
+            uint64_t cur = 0ull;
+            auto write_exp = [&](ExpertShardLoc& loc) {
+                loc.w1_nib   = TensorSpan{0u, cur, static_cast<uint32_t>(w1b)};  cur += w1b;
+                loc.w1_scale = TensorSpan{0u, cur, static_cast<uint32_t>(w1sb)}; cur += w1sb;
+                loc.w2_nib   = TensorSpan{0u, cur, static_cast<uint32_t>(w2b)};  cur += w2b;
+                loc.w2_scale = TensorSpan{0u, cur, static_cast<uint32_t>(w2sb)}; cur += w2sb;
+                os.write(reinterpret_cast<const char*>(big_raw.data()), static_cast<std::streamsize>(big_raw.size()));
+            };
+            write_exp(loc18);
+            write_exp(loc19);
+        }
+        SafetensorsColdReader rem_reader;
+        require(rem_reader.init({rem_shard.string()}, 24u, Ls, Hs, 4u, false, err), "rem_reader init: " + err);
+        rem_reader.register_expert(18u, loc18);
+        rem_reader.register_expert(19u, loc19);
+        // Fill the 2 class-0 chunks in round 1 (unlocked by round 20).
+        rmgr.begin_round(1u);
+        uint32_t filled_small = 0u;
+        while (rmgr.ram_arena().allocated_bytes() < chunk_sz * 2ull && filled_small < 16u) {
+            require(rmgr.admit_compact_to_ram(filled_small, small_comp.data(), small_len) != CompactRamArena::kInvalidSlot,
+                    "rem small fill failed");
+            ++filled_small;
+        }
+        // Fill remaining free slots in the 2 class-0 chunks so both chunks are 100% full.
+        while (filled_small < 16u && rmgr.ram_arena().allocated_bytes() == chunk_sz * 2ull) {
+            const uint32_t h = rmgr.admit_compact_to_ram(filled_small, small_comp.data(), small_len);
+            if (h == CompactRamArena::kInvalidSlot) break;
+            if (rmgr.ram_arena().allocated_bytes() > chunk_sz * 2ull) {
+                // Shouldn't happen since budget leaves only one_big_chunk, which fits 1+ small slots if grew.
+                break;
+            }
+            ++filled_small;
+        }
+        // In round 20 (all round-1 small experts unlocked!), admit a 2-expert class-15 batch {18, 19}.
+        rmgr.begin_round(20u);
+        const uint32_t batch_big[2] = {18u, 19u};
+        std::vector<uint32_t> batch_handles;
+        require(rmgr.fetch_and_admit_cold_misses(rem_reader, batch_big, 2u, batch_handles, err),
+                "2-expert class-15 batch against 1-slot remainder failed: " + err);
+        require(batch_handles.size() == 2u &&
+                rmgr.tier_of(18u) == ExpertTier::Ram && rmgr.tier_of(19u) == ExpertTier::Ram &&
+                rmgr.ram_record_ptr(18u) != nullptr && rmgr.ram_record_ptr(19u) != nullptr,
+                "both class-15 batch experts must remain resident in RAM!");
+        require(rmgr.verify_invariants(err), "post-remainder-batch invariants failed: " + err);
+        rem_reader.close();
+        std::cout << "[arena-rem-batch] PASS (2-expert class-15 batch preserved over 1-slot remainder)\n";
+    }
+
+    // G) Real Mistral 5 Nano SafeTensorsArchive key-schema regression (`layers.<idx>.experts.<e>.*`,
+    //    `mtp_layers.0.experts.<e>.*`, NO `feed_forward.` prefix!).
+    {
+        const uint32_t La = 64u, Ha = 128u;
+        const size_t w1b = static_cast<size_t>(Ha) * (La / 2u);
+        const size_t w1sb = static_cast<size_t>(Ha) * (La / 32u);
+        const size_t w2b = static_cast<size_t>(La) * (Ha / 2u);
+        const size_t w2sb = static_cast<size_t>(La) * (Ha / 32u);
+        const auto st_dir = std::filesystem::temp_directory_path() /
+                            ("extensa_test_m5_st_" + std::to_string(extensa::compat::current_pid()));
+        std::filesystem::create_directories(st_dir);
+        struct DirCleanup {
+            std::filesystem::path d;
+            ~DirCleanup() { std::error_code ec; std::filesystem::remove_all(d, ec); }
+        } dir_guard{st_dir};
+
+        const std::vector<uint32_t> moe_layers{3u, 5u};
+        const uint32_t E_l = 2u;
+        const uint32_t total_g = 3u * E_l;  // 2 trunk layers + 1 MTP layer
+        std::vector<std::vector<uint8_t>> raws(total_g);
+        std::string hdr_json = "{";
+        uint64_t off = 0ull;
+        bool first = true;
+        auto add_t = [&](const std::string& name, const char* dtype, uint64_t r0, uint64_t r1, size_t nbytes) {
+            if (!first) hdr_json += ",";
+            first = false;
+            hdr_json += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[" +
+                        std::to_string(r0) + "," + std::to_string(r1) + "],\"data_offsets\":[" +
+                        std::to_string(off) + "," + std::to_string(off + nbytes) + "]}";
+            off += nbytes;
+        };
+        for (uint32_t ord = 0u; ord < 3u; ++ord) {
+            const std::string lp = (ord < 2u)
+                                       ? ("layers." + std::to_string(moe_layers[ord]) + ".experts.")
+                                       : "mtp_layers.0.experts.";
+            for (uint32_t e = 0u; e < E_l; ++e) {
+                const uint32_t g = ord * E_l + e;
+                raws[g] = make_raw_expert(La, Ha, 7700u + g, 3u, true, false);
+                const std::string ep = lp + std::to_string(e) + ".";
+                add_t(ep + "w1.weight",       "U8", Ha, La / 2u,  w1b);
+                add_t(ep + "w1.weight_scale", "U8", Ha, La / 32u, w1sb);
+                add_t(ep + "w2.weight",       "U8", La, Ha / 2u,  w2b);
+                add_t(ep + "w2.weight_scale", "U8", La, Ha / 32u, w2sb);
+            }
+        }
+        hdr_json += "}";
+        const auto st_file = st_dir / "model.safetensors";
+        {
+            std::ofstream os(st_file, std::ios::binary | std::ios::trunc);
+            const uint64_t hlen = static_cast<uint64_t>(hdr_json.size());
+            os.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+            os.write(hdr_json.data(), static_cast<std::streamsize>(hdr_json.size()));
+            for (uint32_t g = 0u; g < total_g; ++g) {
+                os.write(reinterpret_cast<const char*>(raws[g].data()),
+                         static_cast<std::streamsize>(raws[g].size()));
+            }
+        }
+
+        extensa::SafeTensorsArchive archive;
+        require(archive.open(st_dir.string(), err), "SafeTensorsArchive::open failed: " + err);
+        SafetensorsColdReader st_reader;
+        require(st_reader.init({st_file.string()}, total_g, La, Ha, 64u, true, err),
+                "st_reader init (qdepth clamp check) failed: " + err);
+        const uint32_t indexed = st_reader.index_mistral5_archive(archive, 2u, E_l, moe_layers, true, err);
+        require(indexed == total_g, "index_mistral5_archive indexed " + std::to_string(indexed) + " != " + std::to_string(total_g) + ": " + err);
+        // Fetch both a trunk expert and the final MTP expert (flush against unpadded EOF) and verify lossless decode!
+        const uint32_t fetch_gids[2] = {1u, total_g - 1u};
+        std::vector<uint8_t> c0(compact_mxfp4_max_bytes(La, Ha)), c1(compact_mxfp4_max_bytes(La, Ha));
+        uint8_t* dsts[2] = {c0.data(), c1.data()};
+        size_t lens[2] = {0u, 0u};
+        require(st_reader.fetch_and_compact_batch(fetch_gids, 2u, dsts, c0.size(), lens, err),
+                "archive-indexed fetch failed: " + err);
+        for (int k = 0; k < 2; ++k) {
+            require(compact_mxfp4_validate(dsts[k], lens[k]), "archive-indexed compact record invalid");
+            std::vector<uint8_t> dec(raws[fetch_gids[k]].size());
+            require(compact_mxfp4_decode_canonical(dsts[k], dec.data(), dec.size()), "archive decode failed");
+            std::vector<float> xv(La, 0.25f);
+            const auto g0 = fp64_eval_expert(raws[fetch_gids[k]].data(), xv.data(), La, Ha, 16.0f);
+            const auto g1 = fp64_eval_expert(dec.data(), xv.data(), La, Ha, 16.0f);
+            for (uint32_t o = 0u; o < La; ++o) require(g0[o] == g1[o], "archive round-trip mismatch");
+        }
+        st_reader.close();
+        std::cout << "[m5-archive-index] PASS (indexed=" << indexed << "/" << total_g << " trunk+MTP)\n";
     }
 
     reader.close();

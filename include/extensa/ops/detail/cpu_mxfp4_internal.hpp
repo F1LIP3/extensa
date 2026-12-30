@@ -220,11 +220,14 @@ struct KernelOps {
                         float clamp_scale,
                         bool exact_w1);
 
-    // Vectorized multi-worker output reduction: dst[i] = sum_{s=0..n_srcs-1} srcs[s][i].
+    // Vectorized multi-source reduction: dst[i] = sum_{s=0..n_srcs-1} srcs[s][i] (left-to-right).
     void (*reduce_add)(float* dst,
                        const float* const* srcs,
                        uint32_t n_srcs,
                        size_t n_floats);
+
+    // Vectorized in-place accumulation: dst[i] += src[i].
+    void (*accum_add)(float* dst, const float* src, size_t n_floats);
 };
 
 const KernelOps& kernel_ops_scalar();

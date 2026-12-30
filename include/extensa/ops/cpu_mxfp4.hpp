@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -235,6 +236,7 @@ private:
     void ensure_initialized();
     void worker_loop(uint32_t tid);
     void execute_tasks(uint32_t tid);
+    void reduce_expert_partials(uint32_t e_idx);
     void reduce_job_outputs();
     void touch_warm_list_step(uint32_t tid, uint64_t seen_epoch);
     void dispatch_job(bool sync_on_caller);
@@ -298,19 +300,21 @@ private:
     std::vector<float> job_weights_;
     std::vector<uint32_t> job_u_off_;
     std::vector<uint32_t> job_u_cnt_;
+    std::vector<uint32_t> job_u_partial_base_;
     std::vector<uint32_t> job_pair_tok_;
     std::vector<float> job_pair_w_;
     std::vector<float> owned_input_;
     std::vector<int8_t> input_q8_;
     std::vector<float> input_scale_;
     std::vector<int32_t> input_corr_;
-    std::vector<float> worker_outputs_;  // L1-hot per-worker accumulators [total_threads_ * worker_out_stride_]
-    size_t worker_out_stride_{0u};
-    std::vector<float> task_partials_;   // Deterministic per-task partials (used when bit-exact task-order requested)
+    std::vector<float> task_partials_;   // Canonical deterministic per-task partials (0-ULP 1T==NT & B=1==B=2..32)
+    std::vector<float> expert_outputs_;  // Parallel lock-free `edone_` per-expert/pair reduced outputs
     std::vector<uint8_t> task_dirty_;
     size_t total_partial_slots_{0u};
     uint32_t total_pairs_{0u};
-    bool use_worker_acc_{true};
+    static constexpr uint32_t kPartialRing = 4u;
+    std::array<std::atomic<uint32_t>, kCpuMxfp4MaxGroupedExperts> edone_{};
+    std::array<std::atomic<uint32_t>, kPartialRing> ring_ready_{};
     std::thread::id init_thread_id_{};
     bool has_saved_affinity_{false};
 #ifndef _WIN32

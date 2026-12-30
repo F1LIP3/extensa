@@ -347,8 +347,6 @@ inline void w2_pass_zmm(float* acc, float* out, const float* s2, float weight,
                         const uint8_t* const* cols, const float* hv, uint32_t latent_dim) noexcept {
     const __m512 tbl = _mm512_load_ps(kE2m1F32.data());
     const __m512 wv = _mm512_set1_ps(weight);
-    __m512 th[N];
-    for (int n = 0; n < N; ++n) th[n] = _mm512_mul_ps(tbl, _mm512_set1_ps(hv[n]));
     const uint32_t n_chunks = latent_dim >> 5;
     for (uint32_t c = 0u; c < n_chunks; ++c) {
         const uint32_t base = 32u * c;
@@ -361,10 +359,13 @@ inline void w2_pass_zmm(float* acc, float* out, const float* s2, float weight,
             hi = _mm512_load_ps(acc + base + 16u);
         }
         for (int n = 0; n < N; ++n) {
+            const __m512 hvn = _mm512_set1_ps(hv[n]);
             const __m512i ix = _mm512_cvtepu8_epi32(
                 _mm_loadu_si128(reinterpret_cast<const __m128i*>(cols[n] + 16u * c)));
-            lo = _mm512_add_ps(lo, _mm512_permutexvar_ps(ix, th[n]));
-            hi = _mm512_add_ps(hi, _mm512_permutexvar_ps(_mm512_srli_epi32(ix, 4), th[n]));
+            const __m512 w_lo = _mm512_permutexvar_ps(ix, tbl);
+            const __m512 w_hi = _mm512_permutexvar_ps(_mm512_srli_epi32(ix, 4), tbl);
+            lo = _mm512_fmadd_ps(w_lo, hvn, lo);
+            hi = _mm512_fmadd_ps(w_hi, hvn, hi);
         }
         if constexpr (Last) {
             const __m512 sc_lo = _mm512_mul_ps(_mm512_load_ps(s2 + base), wv);
@@ -560,6 +561,14 @@ inline void reduce_add_avx512(float* dst, const float* const* srcs, uint32_t n_s
             dst[i] = sum;
         }
     }
+}
+
+inline void accum_add_avx512(float* dst, const float* src, size_t n_floats) {
+    const size_t n_vec = n_floats & ~size_t{15u};
+    for (size_t i = 0u; i < n_vec; i += 16u) {
+        _mm512_storeu_ps(dst + i, _mm512_add_ps(_mm512_loadu_ps(dst + i), _mm512_loadu_ps(src + i)));
+    }
+    for (size_t i = n_vec; i < n_floats; ++i) dst[i] += src[i];
 }
 
 void run_task_one_avx512(TaskScratch& scratch, const XQuantView& xq, const uint8_t* rec,
@@ -861,6 +870,7 @@ constexpr KernelOps kOpsAvx512{
     &run_task_batch_avx512,
     &run_raw_one_avx512,
     &reduce_add_avx512,
+    &accum_add_avx512,
 };
 
 }  // namespace

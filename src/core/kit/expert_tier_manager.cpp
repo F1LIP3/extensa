@@ -416,7 +416,10 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
     part_stride_[3] = align_up_sz(w2_sc_bytes + 2u * kAlign, kAlign);
     scratch_per_expert_ = part_stride_[0] + part_stride_[1] + part_stride_[2] + part_stride_[3];
 
-    const uint32_t qdepth = std::max<uint32_t>(32u, max_batch_experts * 4u);
+    // Cap per-call batch at 31 experts (qdepth <= 124 < 128) to stay on IoUringStore's
+    // COOP_TASKRUN ring and avoid triggering MtPool's DEFER_TASKRUN (DEAD_ENDS #34).
+    const uint32_t eff_batch = std::min<uint32_t>(max_batch_experts, 31u);
+    const uint32_t qdepth = std::clamp<uint32_t>(eff_batch * 4u, 32u, 124u);
     if (!store_.init(shard_paths, qdepth, use_direct_io, err)) {
         if (use_direct_io) {
             // Filesystem (e.g., tmpfs in unit tests) may reject O_DIRECT; retry buffered transparently.
@@ -427,7 +430,7 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
         }
     }
 
-    const size_t total_scratch = scratch_per_expert_ * max_batch_experts;
+    const size_t total_scratch = scratch_per_expert_ * eff_batch;
     aligned_scratch_ = static_cast<uint8_t*>(extensa::compat::aligned_alloc_bytes(kAlign, total_scratch));
     if (!aligned_scratch_) {
         store_.close();
@@ -481,12 +484,12 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
 #endif
 
     locs_.assign(total_experts, ExpertShardLoc{});
-    io_reqs_.reserve(static_cast<size_t>(max_batch_experts) * 4u);
-    eof_reqs_.reserve(static_cast<size_t>(max_batch_experts) * 4u);
-    part_ptrs_.reserve(static_cast<size_t>(max_batch_experts) * 4u);
+    io_reqs_.reserve(static_cast<size_t>(eff_batch) * 4u);
+    eof_reqs_.reserve(static_cast<size_t>(eff_batch) * 4u);
+    part_ptrs_.reserve(static_cast<size_t>(eff_batch) * 4u);
     latent_dim_ = latent_dim;
     inter_dim_ = inter_dim;
-    max_batch_ = max_batch_experts;
+    max_batch_ = eff_batch;
     open_ = true;
     return true;
 }
@@ -593,8 +596,8 @@ uint32_t SafetensorsColdReader::index_mistral5_archive(const SafeTensorsArchive&
     for (uint32_t ord = 0u; ord < total_layers; ++ord) {
         const bool is_mtp = (ord >= num_moe_layers);
         const std::string layer_prefix =
-            is_mtp ? "mtp_layers.0.feed_forward.experts."
-                   : ("layers." + std::to_string(moe_layer_indices[ord]) + ".feed_forward.experts.");
+            is_mtp ? "mtp_layers.0.experts."
+                   : ("layers." + std::to_string(moe_layer_indices[ord]) + ".experts.");
         for (uint32_t e = 0u; e < experts_per_layer; ++e) {
             const uint32_t gid = ord * experts_per_layer + e;
             if (gid >= locs_.size()) continue;
@@ -1166,12 +1169,12 @@ bool ExpertTierManager::evict_specific_ram_gid(uint32_t victim_gid) {
     return true;
 }
 
-bool ExpertTierManager::evict_one_ram_victim(uint32_t min_class) {
+bool ExpertTierManager::evict_one_ram_victim(uint32_t min_class, bool allow_locked_fallback) {
     if (ram_resident_gids_.empty()) return false;
     const size_t n = ram_resident_gids_.size();
     const size_t sample_step = (n > 64u) ? (n / 64u) : 1u;
 
-    auto find_victim = [&](size_t step) -> size_t {
+    auto find_victim = [&](size_t step, bool allow_locked) -> size_t {
         size_t best_pos = n;
         float best_score = 1e38f;
         size_t fallback_pos = n;
@@ -1194,13 +1197,19 @@ bool ExpertTierManager::evict_one_ram_victim(uint32_t min_class) {
                 best_pos = pos;
             }
         }
-        return (best_pos < n) ? best_pos : fallback_pos;
+        return (best_pos < n) ? best_pos : (allow_locked ? fallback_pos : n);
     };
 
-    size_t victim_pos = find_victim(sample_step);
-    // If strided sample missed rare high-class residents, do a full scan so we never fail to evict >= min_class.
+    // First try unlocked victims (strided sample, then full scan if needed) before touching locked slots.
+    size_t victim_pos = find_victim(sample_step, false);
     if (victim_pos >= n && sample_step > 1u) {
-        victim_pos = find_victim(1u);
+        victim_pos = find_victim(1u, false);
+    }
+    if (victim_pos >= n && allow_locked_fallback) {
+        victim_pos = find_victim(sample_step, true);
+        if (victim_pos >= n && sample_step > 1u) {
+            victim_pos = find_victim(1u, true);
+        }
     }
     if (victim_pos >= n) return false;
     return evict_specific_ram_gid(ram_resident_gids_[victim_pos]);
@@ -1216,18 +1225,17 @@ uint32_t ExpertTierManager::admit_compact_to_ram(uint32_t gid, const uint8_t* co
 
     uint32_t handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
     if (handle == CompactRamArena::kInvalidSlot) {
-        // Case 1: At least one chunk already exists in classes >= base_cls (just currently full).
-        // Evicting a single victim from classes >= base_cls immediately frees a compatible slot!
+        // Case 1: Prefer evicting an UNLOCKED victim from classes >= base_cls (avoids evicting
+        // an active current-batch resident when unlocked smaller-class chunks can be drained!).
         if (ram_arena_.has_capacity_in_or_above(base_cls)) {
-            if (evict_one_ram_victim(base_cls)) {
+            if (evict_one_ram_victim(base_cls, /*allow_locked_fallback=*/false)) {
                 handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
             }
         }
     }
     if (handle == CompactRamArena::kInvalidSlot) {
-        // Case 2: All arena budget is currently committed to smaller-class chunks (< base_cls).
-        // Drain whole smaller-class chunk(s) and reclaim their backing memory so `base_cls` can grow
-        // without size-class starvation or deadlock!
+        // Case 2: Drain whole smaller-class chunk(s) (< base_cls, preferring unlocked chunks)
+        // and reclaim their backing memory so `base_cls` can grow without starvation/deadlock.
         const uint64_t need_bytes = ram_arena_.min_chunk_bytes_for_class(base_cls);
         if (ram_arena_.budget_bytes() >= need_bytes) {
             while (ram_arena_.allocated_bytes() + need_bytes > ram_arena_.budget_bytes()) {
@@ -1248,6 +1256,15 @@ uint32_t ExpertTierManager::admit_compact_to_ram(uint32_t gid, const uint8_t* co
                 if (post_deficit > 0ull) ram_arena_.reclaim_empty_chunks(post_deficit);
             }
             handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
+        }
+    }
+    if (handle == CompactRamArena::kInvalidSlot) {
+        // Case 3: Last resort when no smaller-class chunks remain — allow evicting a locked
+        // resident in classes >= base_cls.
+        if (ram_arena_.has_capacity_in_or_above(base_cls)) {
+            if (evict_one_ram_victim(base_cls, /*allow_locked_fallback=*/true)) {
+                handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
+            }
         }
     }
     if (handle == CompactRamArena::kInvalidSlot) return CompactRamArena::kInvalidSlot;

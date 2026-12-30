@@ -10,6 +10,7 @@ constexpr KernelOps kOpsAvx2{
     &run_task_batch_avx2_impl<false>,
     &run_raw_one_avx2_impl<false>,
     &reduce_add_avx2,
+    &accum_add_avx2,
 };
 }  // namespace
 

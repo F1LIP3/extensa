@@ -475,9 +475,6 @@ inline void w2_pass_avx2(float* acc,
     const __m256i m_sgn_lo = _mm256_set1_epi32(0x08);
     const __m256i m_sgn_hi = _mm256_set1_epi32(0x80);
     const __m256 wv = _mm256_set1_ps(weight);
-    __m256 th[N];
-    for (int n = 0; n < N; ++n) th[n] = _mm256_mul_ps(t_mag, _mm256_set1_ps(hv[n]));
-
     const uint32_t n_chunks = latent_dim >> 5;
     for (uint32_t c = 0u; c < n_chunks; ++c) {
         const uint32_t base = 32u * c;
@@ -495,18 +492,23 @@ inline void w2_pass_avx2(float* acc,
         }
         for (int n = 0; n < N; ++n) {
             const uint8_t* cp = cols[n] + 16u * c;
+            const __m256 hvn = _mm256_set1_ps(hv[n]);
             const __m256i ix0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(cp)));
             const __m256i ix1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(cp + 8u)));
 
-            const __m256i s0 = _mm256_slli_epi32(_mm256_and_si256(ix0, m_sgn_lo), 28);
-            const __m256i s1 = _mm256_slli_epi32(_mm256_and_si256(ix1, m_sgn_lo), 28);
-            const __m256i s2v = _mm256_slli_epi32(_mm256_and_si256(ix0, m_sgn_hi), 24);
-            const __m256i s3v = _mm256_slli_epi32(_mm256_and_si256(ix1, m_sgn_hi), 24);
+            const __m256 w0 = _mm256_xor_ps(_mm256_permutevar8x32_ps(t_mag, ix0),
+                                            _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(ix0, m_sgn_lo), 28)));
+            const __m256 w1 = _mm256_xor_ps(_mm256_permutevar8x32_ps(t_mag, ix1),
+                                            _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(ix1, m_sgn_lo), 28)));
+            const __m256 w2 = _mm256_xor_ps(_mm256_permutevar8x32_ps(t_mag, _mm256_srli_epi32(ix0, 4)),
+                                            _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(ix0, m_sgn_hi), 24)));
+            const __m256 w3 = _mm256_xor_ps(_mm256_permutevar8x32_ps(t_mag, _mm256_srli_epi32(ix1, 4)),
+                                            _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(ix1, m_sgn_hi), 24)));
 
-            a0 = _mm256_add_ps(a0, _mm256_xor_ps(_mm256_permutevar8x32_ps(th[n], ix0), _mm256_castsi256_ps(s0)));
-            a1 = _mm256_add_ps(a1, _mm256_xor_ps(_mm256_permutevar8x32_ps(th[n], ix1), _mm256_castsi256_ps(s1)));
-            a2 = _mm256_add_ps(a2, _mm256_xor_ps(_mm256_permutevar8x32_ps(th[n], _mm256_srli_epi32(ix0, 4)), _mm256_castsi256_ps(s2v)));
-            a3 = _mm256_add_ps(a3, _mm256_xor_ps(_mm256_permutevar8x32_ps(th[n], _mm256_srli_epi32(ix1, 4)), _mm256_castsi256_ps(s3v)));
+            a0 = _mm256_fmadd_ps(w0, hvn, a0);
+            a1 = _mm256_fmadd_ps(w1, hvn, a1);
+            a2 = _mm256_fmadd_ps(w2, hvn, a2);
+            a3 = _mm256_fmadd_ps(w3, hvn, a3);
         }
         if constexpr (Last) {
             const __m256 sc0 = _mm256_mul_ps(_mm256_load_ps(s2 + base), wv);
@@ -810,6 +812,14 @@ inline void reduce_add_avx2(float* dst, const float* const* srcs, uint32_t n_src
             dst[i] = sum;
         }
     }
+}
+
+inline void accum_add_avx2(float* dst, const float* src, size_t n_floats) {
+    const size_t n_vec = n_floats & ~size_t{7u};
+    for (size_t i = 0u; i < n_vec; i += 8u) {
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_loadu_ps(src + i)));
+    }
+    for (size_t i = n_vec; i < n_floats; ++i) dst[i] += src[i];
 }
 
 template <bool UseVnni>

@@ -469,7 +469,7 @@ public:
     bool verify_invariants(std::string& err) const;
 
 private:
-    bool evict_one_ram_victim(uint32_t min_class = 0u);
+    bool evict_one_ram_victim(uint32_t min_class = 0u, bool allow_locked_fallback = true);
     bool evict_specific_ram_gid(uint32_t victim_gid);
     void bump_lrfu(uint32_t gid) noexcept;
 
