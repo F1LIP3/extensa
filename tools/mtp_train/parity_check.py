@@ -49,23 +49,25 @@ EXTMTP_HEADER_SIZE = struct.calcsize(EXTMTP_HEADER_FMT)
 assert EXTMTP_HEADER_SIZE == 64
 
 
-def read_extmtp_shard(path: str | Path, max_tokens: int | None = None) -> dict[str, Any]:
-    """Read an Extensa EXTMTP01 binary hidden-state shard into tensors."""
+def open_extmtp_memmap(path: str | Path, max_tokens: int | None = None) -> tuple[dict[str, Any], np.memmap]:
+    """Open an Extensa EXTMTP01 binary shard via zero-copy read-only numpy memmap.
+
+    Avoids loading 64+ GB hidden-state shards into host RAM (critical on 60 GiB hosts).
+    """
     path = Path(path)
     with path.open("rb") as f:
         hdr_bytes = f.read(EXTMTP_HEADER_SIZE)
         if len(hdr_bytes) != EXTMTP_HEADER_SIZE:
             raise ValueError(f"{path}: truncated EXTMTP01 header")
-        magic, version, dim, top_k, vocab, flags, _, num_tokens, *_ = struct.unpack(EXTMTP_HEADER_FMT, hdr_bytes)
-        if magic != EXTMTP_MAGIC or version != 1:
-            raise ValueError(f"{path}: bad EXTMTP01 magic/version ({magic!r}, v{version})")
-        rec_bytes = 8 + 2 * dim + 8 * top_k
-        file_size = path.stat().st_size
-        avail = (file_size - EXTMTP_HEADER_SIZE) // rec_bytes
-        n = min(num_tokens if num_tokens > 0 else avail, avail)
-        if max_tokens is not None:
-            n = min(n, max_tokens)
-        raw = f.read(n * rec_bytes)
+    magic, version, dim, top_k, vocab, flags, _, num_tokens, *_ = struct.unpack(EXTMTP_HEADER_FMT, hdr_bytes)
+    if magic != EXTMTP_MAGIC or version != 1:
+        raise ValueError(f"{path}: bad EXTMTP01 magic/version ({magic!r}, v{version})")
+    rec_bytes = 8 + 2 * dim + 8 * top_k
+    file_size = path.stat().st_size
+    avail = (file_size - EXTMTP_HEADER_SIZE) // rec_bytes
+    n = min(num_tokens if num_tokens > 0 else avail, avail)
+    if max_tokens is not None:
+        n = min(n, max_tokens)
 
     dtype = np.dtype(
         [
@@ -76,20 +78,29 @@ def read_extmtp_shard(path: str | Path, max_tokens: int | None = None) -> dict[s
             ("topk_logits", "<f4", (top_k,)),
         ]
     )
-    arr = np.frombuffer(raw, dtype=dtype, count=n)
-    h_u16 = torch.from_numpy(arr["h_bf16"].copy())
-    h_bf16 = h_u16.view(torch.bfloat16)
-    return {
+    mm = np.memmap(path, dtype=dtype, mode="r", offset=EXTMTP_HEADER_SIZE, shape=(n,))
+    meta = {
         "hidden_dim": dim,
         "top_k": top_k,
         "vocab_size": vocab,
         "flags": flags,
         "num_tokens": n,
-        "token_ids": torch.from_numpy(arr["token_id"].copy()),
-        "seq_pos": torch.from_numpy(arr["seq_pos"].astype(np.int64)),
+    }
+    return meta, mm
+
+
+def read_extmtp_shard(path: str | Path, max_tokens: int | None = None) -> dict[str, Any]:
+    """Read an Extensa EXTMTP01 binary hidden-state shard into tensors."""
+    meta, arr = open_extmtp_memmap(path, max_tokens=max_tokens)
+    h_u16 = torch.from_numpy(np.array(arr["h_bf16"], copy=True))
+    h_bf16 = h_u16.view(torch.bfloat16)
+    return {
+        **meta,
+        "token_ids": torch.from_numpy(np.array(arr["token_id"], copy=True)),
+        "seq_pos": torch.from_numpy(np.array(arr["seq_pos"], dtype=np.int64, copy=True)),
         "h_last": h_bf16,
-        "topk_ids": torch.from_numpy(arr["topk_ids"].copy()),
-        "topk_logits": torch.from_numpy(arr["topk_logits"].copy()),
+        "topk_ids": torch.from_numpy(np.array(arr["topk_ids"], copy=True)),
+        "topk_logits": torch.from_numpy(np.array(arr["topk_logits"], copy=True)),
     }
 
 

@@ -719,7 +719,7 @@ class Mistral5MTPDraftModel(nn.Module):
         targets: torch.Tensor,
         topk_ids: torch.Tensor | None = None,
         topk_logits: torch.Tensor | None = None,
-        chunk_size: int = 2048,
+        chunk_size: int = 1024,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         losses, preds = [], []
         use_kl = self.kl_weight > 0.0 and topk_ids is not None and topk_logits is not None

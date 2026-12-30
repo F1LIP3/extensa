@@ -28,6 +28,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch.utils.data import DataLoader, Dataset, DistributedSampler
@@ -42,7 +43,7 @@ from tools.mtp_train.mistral5_mtp_layer import (
     Mistral5MTPDraftModel,
     register_mistral5_mtp_in_speculators,
 )
-from tools.mtp_train.parity_check import read_extmtp_shard
+from tools.mtp_train.parity_check import open_extmtp_memmap, read_extmtp_shard
 
 
 def split_extmtp_into_documents(shard: dict[str, Any], min_len: int = 8) -> list[dict[str, torch.Tensor]]:
@@ -72,7 +73,11 @@ def split_extmtp_into_documents(shard: dict[str, Any], min_len: int = 8) -> list
 
 
 class ExtMtpPackedDataset(Dataset):
-    """Packs EXTMTP01 documents into fixed-length `[1, seq_len]` batches for `speculators` Trainer."""
+    """Packs EXTMTP01 documents into fixed-length `[1, seq_len]` batches via lazy memmap slicing.
+
+    Holds only lightweight `(shard_idx, start_row, end_row)` index spans in RAM (<50 MB even for
+    a 64 GB / 10M-token EXTMTP01 shard) and opens per-worker read-only `np.memmap` views on demand.
+    """
 
     def __init__(
         self,
@@ -85,37 +90,51 @@ class ExtMtpPackedDataset(Dataset):
     ) -> None:
         self.max_seq_len = max_seq_len
         self.include_topk = include_topk
-        docs: list[dict[str, torch.Tensor]] = []
+        self.shard_paths = [Path(sp) for sp in sorted(shard_paths)]
+        self._memmaps: dict[int, np.memmap] = {}
         self.hidden_dim = 0
         self.top_k = 0
-        for sp in sorted(shard_paths):
-            shard = read_extmtp_shard(sp)
-            self.hidden_dim = shard["hidden_dim"]
-            self.top_k = shard["top_k"]
-            docs.extend(split_extmtp_into_documents(shard, min_len=min_doc_len))
-        if not docs:
+
+        # Scan only the 4-byte seq_pos field per token to build document-aligned index chunks.
+        chunks: list[tuple[int, int, int]] = []
+        for shard_idx, sp in enumerate(self.shard_paths):
+            meta, mm = open_extmtp_memmap(sp)
+            self.hidden_dim = int(meta["hidden_dim"])
+            self.top_k = int(meta["top_k"])
+            n = int(meta["num_tokens"])
+            if n == 0:
+                continue
+            starts = np.flatnonzero(mm["seq_pos"] == 0).tolist()
+            if not starts or starts[0] != 0:
+                starts = [0] + starts
+            starts.append(n)
+            for a, b in zip(starts[:-1], starts[1:], strict=True):
+                if b - a < min_doc_len:
+                    continue
+                for s in range(a, b, max_seq_len):
+                    e = min(s + max_seq_len, b)
+                    if e - s < min_doc_len:
+                        continue
+                    chunks.append((shard_idx, s, e))
+            del mm  # Do not keep open mmap handles across DataLoader worker forks.
+
+        if not chunks:
             raise ValueError(f"No valid documents (min_len={min_doc_len}) found in {shard_paths}")
 
-        # Chunk overly long docs into <= max_seq_len slices before packing
-        chunks: list[dict[str, torch.Tensor]] = []
-        for doc in docs:
-            L = doc["input_ids"].shape[0]
-            for s in range(0, L, max_seq_len):
-                e = min(s + max_seq_len, L)
-                if e - s < min_doc_len:
-                    continue
-                chunks.append({k: v[s:e] for k, v in doc.items()})
-
         n_val = max(1, int(len(chunks) * val_fraction)) if len(chunks) > 1 and val_fraction > 0 else 0
-        selected = chunks[:-n_val] if (split == "train" and n_val > 0) else (chunks[-n_val:] if split == "val" and n_val > 0 else chunks)
+        selected = (
+            chunks[:-n_val]
+            if (split == "train" and n_val > 0)
+            else (chunks[-n_val:] if split == "val" and n_val > 0 else chunks)
+        )
         self.packs = self._pack_chunks(selected)
 
-    def _pack_chunks(self, chunks: list[dict[str, torch.Tensor]]) -> list[list[dict[str, torch.Tensor]]]:
-        packs: list[list[dict[str, torch.Tensor]]] = []
-        cur: list[dict[str, torch.Tensor]] = []
+    def _pack_chunks(self, chunks: list[tuple[int, int, int]]) -> list[list[tuple[int, int, int]]]:
+        packs: list[list[tuple[int, int, int]]] = []
+        cur: list[tuple[int, int, int]] = []
         cur_len = 0
         for ch in chunks:
-            cl = ch["input_ids"].shape[0]
+            cl = ch[2] - ch[1]
             if cur and cur_len + cl > self.max_seq_len:
                 packs.append(cur)
                 cur = []
@@ -125,6 +144,13 @@ class ExtMtpPackedDataset(Dataset):
         if cur:
             packs.append(cur)
         return packs
+
+    def _get_memmap(self, shard_idx: int) -> np.memmap:
+        mm = self._memmaps.get(shard_idx)
+        if mm is None:
+            _, mm = open_extmtp_memmap(self.shard_paths[shard_idx])
+            self._memmaps[shard_idx] = mm
+        return mm
 
     def __len__(self) -> int:
         return len(self.packs)
@@ -140,16 +166,17 @@ class ExtMtpPackedDataset(Dataset):
         topk_logits = torch.zeros(1, L, self.top_k, dtype=torch.float32) if self.include_topk and self.top_k > 0 else None
 
         off = 0
-        for doc_idx, ch in enumerate(self.packs[idx]):
-            n = min(ch["input_ids"].shape[0], L - off)
-            input_ids[0, off : off + n] = ch["input_ids"][:n]
-            hidden_states[0, off : off + n] = ch["hidden_states"][:n]
+        for doc_idx, (shard_idx, s, e) in enumerate(self.packs[idx]):
+            n = min(e - s, L - off)
+            sl = self._get_memmap(shard_idx)[s : s + n]
+            input_ids[0, off : off + n] = torch.from_numpy(np.array(sl["token_id"], dtype=np.int64, copy=True))
+            hidden_states[0, off : off + n] = torch.from_numpy(np.array(sl["h_bf16"], copy=True)).view(torch.bfloat16)
             document_ids[0, off : off + n] = doc_idx
             position_ids[0, off : off + n] = torch.arange(n, dtype=torch.long)
             loss_mask[0, off : off + n] = True
             if topk_ids is not None and topk_logits is not None:
-                topk_ids[0, off : off + n] = ch["topk_ids"][:n]
-                topk_logits[0, off : off + n] = ch["topk_logits"][:n]
+                topk_ids[0, off : off + n] = torch.from_numpy(np.array(sl["topk_ids"], copy=True))
+                topk_logits[0, off : off + n] = torch.from_numpy(np.array(sl["topk_logits"], copy=True))
             off += n
             if off >= L:
                 break

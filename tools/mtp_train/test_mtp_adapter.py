@@ -297,8 +297,14 @@ class TestMistral5MtpAdapter(unittest.TestCase):
 
             ds = ExtMtpPackedDataset([shard_path], max_seq_len=32, include_topk=True, min_doc_len=4, val_fraction=0.0)
             self.assertEqual(len(ds), 1)
+            self.assertEqual(ds._memmaps, {})  # memmaps stay closed after __init__ (fork-safe)
             batch = ds[0]
             self.assertEqual(tuple(batch["input_ids"].shape), (1, 32))
+            self.assertTrue(torch.equal(batch["input_ids"][0, :12], doc0.long()))
+            self.assertTrue(torch.equal(batch["input_ids"][0, 12:22], doc1.long()))
+            self.assertTrue(torch.equal(batch["hidden_states"][0, :22], shard["h_last"]))
+            self.assertTrue(torch.equal(batch["topk_ids"][0, :22], shard["topk_ids"]))
+            self.assertTrue(torch.equal(batch["topk_logits"][0, :22], shard["topk_logits"]))
             self.assertTrue(torch.equal(batch["document_ids"][0, :12], torch.zeros(12, dtype=torch.long)))
             self.assertTrue(torch.equal(batch["document_ids"][0, 12:22], torch.ones(10, dtype=torch.long)))
             self.assertTrue(torch.equal(batch["document_ids"][0, 22:], torch.full((10,), -1, dtype=torch.long)))
