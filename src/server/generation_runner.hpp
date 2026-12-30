@@ -122,7 +122,18 @@ struct Metrics {
     void publish(bool sleep_failed = false);
 };
 
+struct SampleTrace {
+    bool include_prompt{false};
+    std::vector<int32_t> prompt;
+    std::vector<std::pair<int32_t, double>> samples;
+    // Reuse the host row and sampling workspace across decode steps.
+    std::vector<float> logits;
+    std::vector<int32_t> candidates;
+    std::vector<double> mass;
+};
+
 struct GenerationParams {
+    SampleTrace* trace{nullptr};
     std::string req_id;
     std::vector<tokenizer::ChatMessage> messages;
     std::vector<RawImagePayload> images;

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <ctime>
@@ -17,6 +18,19 @@
 #include <vector>
 
 namespace extensa::server {
+
+std::string sampled_token_json(int32_t id, double logprob, std::string_view piece) {
+    char value[64];
+    const auto end = std::to_chars(value, value + sizeof(value), logprob).ptr;
+    std::string item = "{\"token_id\":" + std::to_string(id) +
+                       ",\"logprob\":" + std::string(value, end) +
+                       ",\"token\":\"" + json_escape(sanitize_utf8_for_json(piece)) + "\",\"bytes\":[";
+    for (size_t j = 0; j < piece.size(); ++j) {
+        if (j) item += ',';
+        item += std::to_string(static_cast<unsigned char>(piece[j]));
+    }
+    return item + "],\"top_logprobs\":[]}";
+}
 
 namespace {
 
@@ -597,6 +611,25 @@ void handle_chat_completions(InferenceSocket fd,
         }
     }
 
+    std::optional<SampleTrace> trace;
+    if (const auto* lp = root.get("logprobs"); lp && !lp->is_null()) {
+        if (!lp->is_bool() || (lp->as_bool() && (stream || gen.grammar_runner ||
+                gen.mistral_tool_prefix || gen.tool_choice_runner))) {
+            send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
+                                "logprobs requires a boolean and non-streaming, unconstrained sampling",
+                                cfg.cors_origin);
+            return;
+        }
+        if (lp->as_bool()) {
+            gen.trace = &trace.emplace();
+            const auto* prompt = root.get("return_prompt_token_ids");
+            trace->include_prompt = prompt && prompt->as_bool();
+            // Budget forcing inserts unsampled tokens with no behavior probability.
+            gen.max_thinking_tokens = 0;
+            gen.thinking_answer_reserve = 0;
+        }
+    }
+
     const int64_t created = static_cast<int64_t>(std::time(nullptr));
     const uint64_t seq_no = next_request_seq();
     gen.req_id = "chatcmpl-extensa-" + std::to_string(created) + "-" + std::to_string(seq_no);
@@ -736,13 +769,31 @@ void handle_chat_completions(InferenceSocket fd,
         }
         msg_json += "}";
 
-        const std::string resp =
+        if (trace) {
+            msg_json += ",\"logprobs\":{\"content\":[";
+            for (size_t i = 0; i < trace->samples.size(); ++i) {
+                if (i) msg_json += ',';
+                const auto [id, lp] = trace->samples[i];
+                msg_json += sampled_token_json(id, lp, tok.decode_token(id));
+            }
+            msg_json += "]}";
+        }
+        std::string resp =
             "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion\",\"created\":" +
             std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
             "\",\"system_fingerprint\":\"" + sys_fp +
             "\",\"choices\":[{\"index\":0,\"message\":" + msg_json +
             ",\"finish_reason\":\"" + finish_reason +
             "\"}],\"usage\":" + usage_json + "}";
+        if (trace && trace->include_prompt) {
+            resp.pop_back();
+            resp += ",\"prompt_token_ids\":[";
+            for (size_t i = 0; i < trace->prompt.size(); ++i) {
+                if (i) resp += ',';
+                resp += std::to_string(trace->prompt[i]);
+            }
+            resp += "]}";
+        }
         send_json_response(fd, 200, "OK", resp, cfg.cors_origin);
     }
 }

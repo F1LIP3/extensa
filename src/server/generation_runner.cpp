@@ -9,11 +9,20 @@
 #include "http_codec.hpp"
 #include "openai_handlers.hpp"
 
+#ifdef EXTENSA_MODEL_MISTRAL5
+#include "extensa/models/mistral5/engine.hpp"
+#endif
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "extensa/models/qwen4_moe/engine.hpp"
+#endif
+
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -22,7 +31,68 @@
 
 namespace extensa::server {
 
+// Sample and score from the very same distribution, including any truncation.
+// Unfiltered rollout requests avoid sorting the vocabulary.
+std::pair<int32_t, double> sample_with_logprob(std::vector<float>& logits, const SamplingParams& sp,
+                                              const std::vector<int32_t>& history, int32_t blocked,
+                                              std::vector<int32_t>& ids, std::vector<double>& mass) {
+    if (sp.repetition_penalty != 1.0f) {
+        for (int32_t id : history) {
+            float& v = logits[id];
+            v = v < 0 ? v * sp.repetition_penalty : v / sp.repetition_penalty;
+        }
+    }
+    ids.clear();
+    ids.reserve(logits.size());
+    for (int32_t i = 0; i < static_cast<int32_t>(logits.size()); ++i) {
+        if (i != blocked && std::isfinite(logits[i])) ids.push_back(i);
+    }
+    if (ids.empty()) return {-1, 0};
+    auto better = [&](int32_t a, int32_t b) {
+        return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+    };
+    const int32_t best = *std::min_element(ids.begin(), ids.end(), better);
+    if (sp.temperature <= 0) return {best, 0};
+    if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < ids.size()) {
+        std::nth_element(ids.begin(), ids.begin() + sp.top_k, ids.end(), better);
+        ids.resize(sp.top_k);
+    }
+    if (sp.top_p < 1) std::sort(ids.begin(), ids.end(), better);
+    const double peak = logits[best];
+    auto shifted = [&](int32_t i) { return (logits[i] - peak) / sp.temperature; };
+    mass.clear();
+    mass.reserve(ids.size());
+    double total = 0;
+    for (int32_t i : ids) mass.push_back(total += std::exp(shifted(i)));
+    if (sp.top_p < 1) total = *std::lower_bound(mass.begin(), mass.end(), sp.top_p * total);
+    std::mt19937_64 rng(sp.seed + history.size());
+    const double draw = std::min(std::generate_canonical<double, 53>(rng) * total, std::nextafter(total, 0.0));
+    const auto id = ids[std::upper_bound(mass.begin(), mass.end(), draw) - mass.begin()];
+    return {id, shifted(id) - std::log(total)};
+}
+
 namespace {
+
+// Match the actual typed binder callback, never a user-controlled model name.
+using CopyLogits = bool (*)(void*, std::vector<float>&, std::string&);
+template <class Engine>
+CopyLogits logits_for(const ServeEngine& engine) {
+    if (engine.sample_allowed_fn != bind_serve_engine<Engine>(nullptr).sample_allowed_fn) return nullptr;
+    return [](void* ctx, std::vector<float>& row, std::string& err) {
+        return static_cast<Engine*>(ctx)->copy_logits_to_host(row, err);
+    };
+}
+
+CopyLogits resolve_logits(const ServeEngine& engine) {
+#ifdef EXTENSA_MODEL_MISTRAL5
+    if (auto fn = logits_for<models::mistral5::Mistral5Engine>(engine)) return fn;
+#endif
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+    if (auto fn = logits_for<models::qwen4_moe::Qwen4Engine>(engine)) return fn;
+#endif
+    (void) engine;
+    return nullptr;
+}
 
 // Single-pass O(T) prefix hint extraction directly from encode_chat turn boundaries
 // (eliminates O(T^2) repeated full-history re-tokenization and supports Anthropic cache_control breakpoints).
@@ -311,6 +381,12 @@ void run_generation(socket_t fd,
                     GenerationResult& res,
                     Metrics& metrics) {
     res = GenerationResult{};
+    const auto copy_logits = params.trace ? resolve_logits(engine) : nullptr;
+    if (params.trace && !copy_logits) {
+        res.prompt_invalid = true;
+        res.err = "logprobs unavailable for this engine";
+        return;
+    }
 
     std::vector<uint32_t> turn_bounds;
     std::vector<uint32_t> priority_bounds;
@@ -454,6 +530,10 @@ void run_generation(socket_t fd,
         return;
     }
 
+    if (params.trace) {
+        params.trace->samples.reserve(max_tokens);
+        if (params.trace->include_prompt) params.trace->prompt = expanded_ids.empty() ? prompt_ids : expanded_ids;
+    }
     const int32_t eos_id = tok.eos_token_id();
     const int32_t eot_id = tok.eot_token_id();
     const tokenizer::ChatFormatSpec& fmt = tok.chat_format();
@@ -702,6 +782,21 @@ void run_generation(socket_t fd,
         return tekken ? mistral_parser->in_reasoning() : (in_think && !in_tool);
     };
 
+    auto sample_traced = [&](int32_t& out) {
+        auto& trace = *params.trace;
+        if (!copy_logits(engine.ctx, trace.logits, res.err)) return false;
+        const int32_t blocked = generated.empty() && tekken && thinking_off ? think_start_id : -1;
+        const auto sample = sample_with_logprob(trace.logits, params.sampling, generated, blocked,
+                                                 trace.candidates, trace.mass);
+        if (sample.first < 0) {
+            res.err = "no finite logits";
+            return false;
+        }
+        trace.samples.push_back(sample);
+        out = sample.first;
+        return true;
+    };
+
     // First token after prefill.
     auto sample_first_tok = [&](int32_t& out) -> bool {
         if (params.mistral_tool_prefix && params.mistral_tool_prefix->is_constraining()) {
@@ -751,7 +846,7 @@ void run_generation(socket_t fd,
 
     if (max_tokens > 0 && !cancel_check.is_cancelled()) {
         int32_t cur_tok = -1;
-        if (!sample_first_tok(cur_tok)) {
+        if (!(params.trace ? sample_traced(cur_tok) : sample_first_tok(cur_tok))) {
             res.stop_reason = StopReasonKind::Error;
         } else if (cur_tok == eos_id || cur_tok == eot_id) {
             res.stop_reason = StopReasonKind::Eos;
@@ -849,7 +944,7 @@ void run_generation(socket_t fd,
                     if (!emit_generated_tok(cur_tok)) break;
                     if (think_wrap_waiting && is_currently_thinking()) ++think_wrap_wait_tokens;
                     complete_round = true;
-                } else if (engine.has_drafter() && !think_wrap_waiting) {
+                } else if (!params.trace && engine.has_drafter() && !think_wrap_waiting) {
                     uint32_t spec_rem = max_tokens - static_cast<uint32_t>(generated.size());
                     if (budget_forcing_active && !think_budget_enforced && is_currently_thinking()) {
                         uint32_t dist = spec_rem;
@@ -885,7 +980,12 @@ void run_generation(socket_t fd,
                     if (stop_now) break;
                     complete_round = !step_toks.empty();
                 } else {
-                    if (!engine.forward_token_and_sample(cur_tok, params.sampling, generated, cur_tok, res.err,
+                    if (params.trace) {
+                        if (!engine.forward_token(cur_tok, true, res.err) || !sample_traced(cur_tok)) {
+                            res.stop_reason = StopReasonKind::Error;
+                            break;
+                        }
+                    } else if (!engine.forward_token_and_sample(cur_tok, params.sampling, generated, cur_tok, res.err,
                                                          params.grammar_runner.get(),
                                                          params.tool_choice_runner.get())) {
                         res.stop_reason = StopReasonKind::Error;
@@ -975,7 +1075,7 @@ void run_generation(socket_t fd,
         }
     }
 
-    res.completion_tokens = static_cast<uint32_t>(generated.size());
+    res.completion_tokens = static_cast<uint32_t>(params.trace ? params.trace->samples.size() : generated.size());
     res.decode_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
     res.spec_rounds = engine.stats().spec_rounds - spec_rounds_before;
     res.spec_accepted = engine.stats().spec_accepted - spec_acc_before;
