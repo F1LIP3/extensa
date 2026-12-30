@@ -1,20 +1,20 @@
-"""Local RunPod controller. Default is offline. Live mode needs a prebuilt image
-with this checkout on PYTHONPATH, rsync, SSH, the account public key and a driver.
-
-Driver API in addition to gdp_parity_gate: prepare(path) fills an absent cache
-and writes .complete last. encoding_pairs() yields (served_ids, training_ids).
-attach(model, plan) returns (PEFT model, optimizer). loss(model) returns one
-scalar training loss. train(model, optimizer, plan, output_path, sync) must call
-sync() after regenerating data and closing each checkpoint, and handle SIGTERM
-by saving and returning. The controller relays only output_path to Electra.
+"""Offline by default. Live mode needs a warm volume (/workspace/model/.complete,
+input/{native,smoke,tasks}.jsonl), a prebuilt image with the integrated checkout
+as working directory, runpodctl and SSH. --evaluator is a trusted executable
+on the pod taking MODEL ADAPTER OUTPUT_DIR and producing coding.jsonl, aime.json,
+bfcl.json and canary.args. canary.args holds one measured full_ship gate argument
+or value per line and must carry --canary-24-passed-per-seed with one non-negative
+integer count per seed (>= 2 seeds), --tamper-count, --invalid-tool-base and
+--invalid-tool-cand; any other token aborts the verdict step with exit 2.
 """
-
 import argparse
 import json
 import math
+import re
 import shlex
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -23,6 +23,7 @@ from pathlib import Path
 if __package__:
     from .runpod_h200_runner import gql, load_runpod_api_key
 else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from runpod_h200_runner import gql, load_runpod_api_key
 
 TIERS = {
@@ -39,6 +40,15 @@ STATUS = """query($podId: String!) {
 }"""
 TERMINATE = "mutation($input: PodTerminateInput!) { podTerminate(input: $input) }"
 
+# Allowlist for the measured gate arguments the pod-side evaluator may append to
+# the eval_ship_gate_v2 verdict command (canary.args). Flags are limited to the
+# fail-closed hygiene and per-seed canary counts the full_ship gate requires;
+# values are non-negative integers only, so a pod-side file cannot inject extra
+# CLI flags, paths or shell metacharacters. Keep in sync with the bash regex
+# interpolated into render_script below.
+MEASURED_ARG_PATTERN = r"^(--canary-[a-z0-9-]+|--tamper-count|--invalid-tool-[a-z]+|[0-9]+)$"
+MEASURED_ARG = re.compile(MEASURED_ARG_PATTERN)
+
 
 def plan(
     tier="tier2",
@@ -46,18 +56,20 @@ def plan(
     network_volume_id=None,
     minutes=95,
     max_hourly=None,
-    driver="extensa_training",
+    evaluator="/workspace/input/evaluate",
     allow_gdp="auto",
+    hf_secret=False,
 ):
     gpu, count, cpus = TIERS[tier]
     if max_hourly is None:
         max_hourly = {"tier1b": 7, "tier2": 12, "tier3": 40}[tier]
     hard = minutes * 60
     soft = hard - 900
-    if soft <= 180 or not math.isfinite(max_hourly) or not 0 < max_hourly <= 90:
-        raise ValueError("need >18 minutes and positive hourly ceiling <= $90")
-    # Reserve ten seconds of the smoke allowance for log recovery and termination.
-    smoke = min(180, math.floor(1800 / max_hourly)) - 10
+    phases = {"boot": 600, "model": 900, "smoke": 180}
+    if soft <= sum(phases.values()) or not math.isfinite(max_hourly) or not 0 < max_hourly <= 90:
+        raise ValueError("need >43 minutes and positive hourly ceiling <= $90")
+    # Legacy GraphQL minVcpuCount is sent conservatively as the pod total.
+    # Do not silently divide it by gpuCount or relax the runtime pod floor.
     spec = {
         "name": "extensa-lora-" + uuid.uuid4().hex,
         "gpuTypeId": gpu,
@@ -71,70 +83,95 @@ def plan(
         "supportPublicIp": True,
         "volumeMountPath": "/workspace",
     }
+    if hf_secret:
+        spec["env"] = [{"key": "HF_TOKEN", "value": "{{ RUNPOD_SECRET_hf }}"}]
     if network_volume_id:
         spec["networkVolumeId"] = network_volume_id
     else:
         spec["volumeInGb"] = 220
+    commands = pipeline(allow_gdp, evaluator)
     return {
         "payload": {"query": DEPLOY, "variables": {"input": spec}},
         "preflight": ACCOUNT,
         "max_hourly": max_hourly,
-        "smoke": smoke,
+        **phases,
+        "phase_caps_usd": {key: math.ceil(max_hourly * seconds / 36) / 100 for key, seconds in phases.items()},
+        "argv": commands,
         "soft": soft,
         "hard": hard,
-        "command": render_script(cpus, count, driver, allow_gdp),
+        "command": render_script(cpus, count, commands),
     }
 
 
-def render_script(cpus, count, driver, allow_gdp):
+def pipeline(allow_gdp, evaluator):
+    from tools.lora_train.gdp_parity_gate import ADAPTER_SPEC
+
+    root = "tools/lora_train/"
+    model = "/workspace/model"
+    inputs = "/workspace/input/"
+    ranks = ["--rank", str(ADAPTER_SPEC["r"]), "--alpha", str(ADAPTER_SPEC["lora_alpha"])]
+    def cli(script, *args):
+        return ["python", "-u", root + script + ".py", *args]
+
+    return [
+        cli("gdp_parity_gate", "--model", model, "--allow-gdp", allow_gdp,
+            "--smoke-record", inputs + "smoke.jsonl", "--plan-out", "adapter-plan.json"),
+        cli("run_unsloth_sft", "--model", model, "--dataset", inputs + "native.jsonl",
+            "--out-dir", "stage-a", *ranks),
+        cli("batched_rollout_engine", "--backend", "live", "--model", "stage-a/unsloth_raw",
+            "--tasks", inputs + "tasks.jsonl", "--output", "rollouts", "--max-tokens", "32768",
+            "--lora-scale", "1.0"),
+        cli("run_rlvr_round", "--round-id", "1", "--model", model, "--rollouts-dir", "rollouts",
+            "--init-adapter", "stage-a/unsloth_raw", "--init-lora-scale", "1.0", "--out-dir", "round-1", *ranks),
+        [evaluator, model, "round-1/extensa_lora", "eval"],
+        cli("eval_ship_gate_v2", "--gate", "full_ship", "--scale", "1.0",
+            "--coding-results", "eval/coding.jsonl", "--aime", "eval/aime.json",
+            "--bfcl", "eval/bfcl.json", "--json-out", "eval/verdict.json"),
+    ]
+
+
+def render_script(cpus, count, commands):
+    def render(argv):
+        if argv[0] == "python":
+            return 'python -u "$REPO"/' + shlex.join(argv[2:])
+        return shlex.join(argv)
+
+    gdp, sft, rollout, rlvr, evaluate, verdict = map(render, commands)
     return f"""set -euo pipefail
+command -v runpodctl >/dev/null
+nohup bash -c 'sleep "$HARD"; runpodctl remove pod "$RUNPOD_POD_ID"' </dev/null >/tmp/extensa-guard.log 2>&1 &
+echo EXTENSA_BOOT_OK
 test "$RUNPOD_CPU_COUNT" -ge {cpus}
 test "$(nproc)" -ge {cpus}
 test "$RUNPOD_GPU_COUNT" -eq {count}
-export UNSLOTH_ALLOW_CUDNN_SDPA_D256=0
-export HF_HOME=/workspace/hf
+export UNSLOTH_ALLOW_CUDNN_SDPA_D256=0 UNSLOTH_MXFP4_KEEP_PACKED=1
+export HF_HOME=/workspace/hf REPO="$PWD" PYTHONPATH="$PWD"
+test -f /workspace/model/.complete
+test -x {shlex.quote(commands[4][0])}
+for f in /workspace/input/{{smoke,native,tasks}}.jsonl; do test -s "$f"; done
 mkdir -p "/workspace/results/$RUNPOD_POD_ID"
-exec timeout --signal=TERM --kill-after=890s "$SOFT_SECONDS" python -u - <<'PYTHON'
-import importlib, os
-from pathlib import Path
-import torch
-from tools.lora_train.gdp_parity_gate import gate
-
-torch.backends.cuda.enable_cudnn_sdp(False)
-driver = importlib.import_module({driver!r})
-path = Path("/workspace/model")
-out = Path("/workspace/results") / os.environ["RUNPOD_POD_ID"]
-if not (path / ".complete").is_file():
-    driver.prepare(path)
-if not (path / ".complete").is_file():
-    raise RuntimeError("incomplete model cache")
-model, read = driver.load(path)
-seen = 0
-for served, training in driver.encoding_pairs():
-    if not len(served) or list(served) != list(training):
-        raise ValueError("G-ENC mismatch")
-    seen += 1
-if not seen:
-    raise ValueError("empty G-ENC")
-plan = gate(model, read, getattr(driver, "forward_pair", None), {allow_gdp!r})
-print("G-GDP", len(plan.config["target_modules"]), plan.reason)
-model, optimizer = driver.attach(model, plan)
-hooks = plan.install(model, optimizer)
-torch.backends.cuda.enable_cudnn_sdp(False)
-optimizer.zero_grad(set_to_none=True)
-loss = driver.loss(model)
-if not torch.isfinite(loss).all():
-    raise ValueError("G-NAN loss")
-loss.backward()
-params = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
-if not params:
-    raise ValueError("G-NAN missing gradients")
-torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
-optimizer.step()
-optimizer.zero_grad(set_to_none=True)
-print("EXTENSA_SMOKE_OK", flush=True)
-driver.train(model, optimizer, plan, out, lambda: print("EXTENSA_SYNC", flush=True))
-PYTHON
+cd "/workspace/results/$RUNPOD_POD_ID"
+export EXTENSA_ADAPTER_PLAN="$PWD/adapter-plan.json"
+exec timeout --signal=TERM --kill-after=840s "$SOFT_SECONDS" bash -seuo pipefail <<'RUN'
+{gdp}
+echo EXTENSA_SMOKE_OK
+GDP_ARGS=()
+if python -c 'import json,sys; sys.exit(0 if json.load(open("adapter-plan.json"))["layouts"] else 1)'; then
+    GDP_ARGS=(--allow-gdp --gdp-branch "$(python -c 'import json; print(json.load(open("adapter-plan.json"))["layouts"][0]["branch"])')")
+fi
+{sft} "${{GDP_ARGS[@]}}"
+echo EXTENSA_SYNC
+{rollout}
+echo EXTENSA_SYNC
+{rlvr} "${{GDP_ARGS[@]}}"
+echo EXTENSA_SYNC
+{evaluate}
+mapfile -t measured <eval/canary.args
+for arg in "${{measured[@]}}"; do
+    [[ "$arg" =~ {MEASURED_ARG_PATTERN} ]] || exit 2
+done
+{verdict} "${{measured[@]}}"
+RUN
 """
 
 
@@ -142,20 +179,57 @@ def active(account):
     return {p["id"] for p in account["activePods"] if p["desiredStatus"] != "TERMINATED"}
 
 
-def terminate(api, pod_id):
-    for attempt in range(3):
+LEDGER = Path.home() / ".local/state/extensa/orphan-pods.jsonl"
+API_ERRORS = (OSError, RuntimeError, ValueError, LookupError, TypeError)
+
+
+def retries():
+    """Always give eventual consistency at least three minutes, even with fast failures."""
+    elapsed, delay = 0, 1
+    yield
+    while elapsed < 180:
+        wait = min(delay, 180 - elapsed)
+        time.sleep(wait)
+        elapsed += wait
+        delay = min(30, delay * 2)
+        yield
+
+
+def orphan(name, pod_id):
+    command = ("runpodctl remove pod " + shlex.quote(pod_id) if pod_id
+               else f"runpodctl get pod  # find {name}, then runpodctl remove pod <ID>")
+    print(f"URGENT: possible billed pod {name}. Run {command}", file=sys.stderr)
+    LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    with LEDGER.open("a") as out:
+        print(json.dumps({"name": name, "pod_id": pod_id}), file=out)
+    raise RuntimeError(f"unverified termination, see {LEDGER}")
+
+
+def terminate(api, pod_id, name=None):
+    for _ in retries():
         try:
             api(TERMINATE, {"input": {"podId": pod_id}})
-        except (OSError, RuntimeError, ValueError, LookupError, TypeError):
-            pass
+        except API_ERRORS:
+            pass  # The reply may have been lost. Verify independently.
         try:
             if pod_id not in active(api(ACCOUNT, {})["myself"]):
                 return
-        except (OSError, RuntimeError, ValueError, LookupError, TypeError):
-            pass
-        if attempt != 2:
-            time.sleep(1)
-    raise RuntimeError(f"unverified termination of {pod_id}")
+        except API_ERRORS:
+            continue
+    orphan(name, pod_id)
+
+
+def reconcile(api, name):
+    for _ in retries():
+        try:
+            pods = api(ACCOUNT, {})["myself"]["activePods"]
+            matches = [p for p in pods if p["name"] == name]
+        except API_ERRORS:
+            continue
+        if len(matches) == 1:
+            terminate(api, matches[0]["id"], name)
+            return
+    orphan(name, None)
 
 
 def sync(directory, pod_id, ssh=None, logs_only=False):
@@ -174,7 +248,7 @@ def sync(directory, pod_id, ssh=None, logs_only=False):
         )
     source = str(directory / "run.log") if logs_only else str(directory) + "/"
     subprocess.run(
-        ["rsync", "-rt", "--mkpath", source, f"electra:extensa-runs/{pod_id}/"],
+        ["rsync", "-rt", "--mkpath", "--exclude=/known_hosts", source, f"electra:extensa-runs/{pod_id}/"],
         check=True,
         timeout=6 if logs_only else None,
     )
@@ -193,12 +267,15 @@ def run_remote(api, pod_id, job, start, directory):
         "-oBatchMode=yes",
         "-oConnectTimeout=5",
         "-oStrictHostKeyChecking=accept-new",
+        f"-oUserKnownHostsFile={directory / 'known_hosts'}",
         "-p",
         str(port["publicPort"]),
         "root@" + port["ip"],
     ]
+    while subprocess.run([*ssh, "true"], timeout=10, check=False).returncode:
+        time.sleep(3)
     remaining = int(start + job["soft"] - time.monotonic())
-    command = [*ssh, f"SOFT_SECONDS={remaining} bash -s"]
+    command = [*ssh, f"HARD={remaining + 900} SOFT_SECONDS={remaining} bash -s"]
     with (directory / "run.log").open("w", buffering=1) as log:
         proc = subprocess.Popen(
             command,
@@ -208,26 +285,37 @@ def run_remote(api, pod_id, job, start, directory):
             text=True,
             errors="replace",
         )
-        ready = False
+        phase = "boot"
         try:
             proc.stdin.write(job["command"])
             proc.stdin.close()
             for line in proc.stdout:
                 log.write(line)
-                if line.strip() == "EXTENSA_SMOKE_OK" and not ready:
-                    ready = True
+                event = line.strip()
+                if phase == "boot" and event == "EXTENSA_BOOT_OK":
+                    phase = "model"
+                    signal.setitimer(signal.ITIMER_REAL, job[phase])
+                elif phase == "model" and event == "EXTENSA_MODEL_READY":
+                    phase = "smoke"
+                    signal.setitimer(signal.ITIMER_REAL, job[phase])
+                elif phase == "smoke" and event == "EXTENSA_SMOKE_OK":
+                    phase = "train"
                     signal.setitimer(signal.ITIMER_REAL, max(0.001, start + job["hard"] - time.monotonic()))
-                elif line.strip() == "EXTENSA_SYNC" and ready:
+                elif event == "EXTENSA_SYNC" and phase == "train":
                     sync(directory, pod_id, ssh)
             status = proc.wait()
-            if ready:
+            if phase == "train":
                 sync(directory, pod_id, ssh)
-            if not ready or status not in (0, 124):
+            if phase != "train" or status not in (0, 124):
                 raise RuntimeError(f"pod command failed ({status})")
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+
+
+class NoCapacity(RuntimeError):
+    """Explicit placement rejection, no pod was created."""
 
 
 def launch(job, api, runner=run_remote):
@@ -236,6 +324,8 @@ def launch(job, api, runner=run_remote):
     if active(account) or not math.isfinite(balance) or balance < job["max_hourly"] * job["hard"] / 3600 + 2:
         raise RuntimeError("active pods or insufficient balance")
     payload = job["payload"]
+    spec = payload["variables"]["input"]
+    name = spec["name"]
 
     def abort(*_):
         raise TimeoutError("interrupted or guard deadline reached")
@@ -244,23 +334,21 @@ def launch(job, api, runner=run_remote):
     previous_term = signal.signal(signal.SIGTERM, abort)
     try:
         pod = api(payload["query"], payload["variables"])["podFindAndDeployOnDemand"]
+        if pod is None:
+            raise NoCapacity(f"No capacity for {spec['gpuCount']} GPUs with {spec['minVcpuCount']} total vCPUs")
         pod_id = pod["id"]
         if not pod_id:
             raise RuntimeError("empty deployment id")
+    except NoCapacity:
+        raise
     except BaseException:
-        # Never retry a create mutation. Reconcile only the unique name we submitted.
-        name = payload["variables"]["input"]["name"]
-        for attempt in range(3):
-            try:
-                pods = api(ACCOUNT, {})["myself"]["activePods"]
-            except (OSError, RuntimeError, ValueError, LookupError, TypeError):
-                pods = []
-            matches = [p for p in pods if p["name"] == name]
-            if len(matches) == 1:
-                terminate(api, matches[0]["id"])
-                break
-            if attempt < 2:
-                time.sleep(1)
+        # Never retry a create mutation, even when the response is lost.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        previous_int = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            reconcile(api, name)
+        finally:
+            signal.signal(signal.SIGINT, previous_int)
         raise
     finally:
         signal.signal(signal.SIGTERM, previous_term)
@@ -273,9 +361,9 @@ def launch(job, api, runner=run_remote):
             raise RuntimeError("insufficient vCPU allocation")
         if not 0 < float(pod["costPerHr"]) <= job["max_hourly"]:
             raise RuntimeError("hourly ceiling exceeded")
-        remaining = start + job["smoke"] - time.monotonic()
+        remaining = start + job["boot"] - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("deployment exhausted smoke budget")
+            raise TimeoutError("deployment exhausted boot budget")
         signal.setitimer(signal.ITIMER_REAL, remaining)
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -291,7 +379,7 @@ def launch(job, api, runner=run_remote):
         try:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, signal.SIG_IGN)
-            terminate(api, pod_id)
+            terminate(api, pod_id, name)
         finally:
             for sig, handler in old.items():
                 signal.signal(sig, handler)
@@ -302,7 +390,8 @@ def main():
     parser.add_argument("--tier", choices=TIERS, default="tier2")
     parser.add_argument("--network-volume-id")
     parser.add_argument("--image")
-    parser.add_argument("--driver", default="extensa_training")
+    parser.add_argument("--evaluator", default="/workspace/input/evaluate")
+    parser.add_argument("--hf-secret", action="store_true", help="inject RunPod secret reference hf")
     parser.add_argument("--minutes", type=int, default=95)
     parser.add_argument("--max-hourly", type=float)
     parser.add_argument("--allow-gdp", choices=("on", "off", "auto"), default="auto")
@@ -310,16 +399,17 @@ def main():
     modes.add_argument("--dry-run", action="store_true")
     modes.add_argument("--execute", action="store_true")
     args = parser.parse_args()
-    if args.execute and not args.image:
-        parser.error("--execute requires a prebuilt --image")
+    if args.execute and (not args.image or not args.network_volume_id):
+        parser.error("--execute requires a prebuilt --image and warm --network-volume-id")
     job = plan(
         args.tier,
         args.image or "extensa-training:local",
         args.network_volume_id,
         args.minutes,
         args.max_hourly,
-        args.driver,
+        args.evaluator,
         args.allow_gdp,
+        args.hf_secret,
     )
     if not args.execute:
         print(json.dumps(job, indent=2))
@@ -328,8 +418,11 @@ def main():
 
     def api(query, variables):
         try:
-            return gql(key, query, variables, timeout_s=6)
-        except (OSError, RuntimeError, ValueError, LookupError, TypeError):
+            return gql(key, query, variables, timeout_s=90 if query == DEPLOY else 10)
+        except API_ERRORS as exc:
+            if query == DEPLOY and any(msg in str(exc).lower() for msg in
+                                        ("no capacity", "no instances", "no longer available", "no available pods")):
+                raise NoCapacity("No capacity for requested GPU and total vCPU floor. Try another location.") from None
             raise RuntimeError("RunPod request failed") from None
 
     launch(job, api)

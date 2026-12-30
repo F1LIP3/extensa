@@ -7,10 +7,9 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-import torch
-from torch import nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools.lora_train import extensa_training as driver
 from tools.lora_train import gdp_parity_gate as gdp
 from tools.lora_train import runpod_v2_launcher as pod
 
@@ -23,9 +22,10 @@ def test_plan(tier, count, cpus):
     assert spec["networkVolumeId"] == "cache" and "volumeInGb" not in spec
     assert spec["imageName"] == "image:v2"
     assert 0 < job["smoke"] < job["soft"] == job["hard"] - 900
-    assert (job["smoke"] + 10) * job["max_hourly"] / 3600 <= 0.50
+    assert (job["boot"], job["model"], job["smoke"]) == (600, 900, 180)
+    assert job["phase_caps_usd"]["smoke"] == 2.0
+    assert 'sleep "$HARD"; runpodctl remove pod "$RUNPOD_POD_ID"' in job["command"]
     subprocess.run(["bash", "-n"], input=job["command"], text=True, check=True)
-    compile(job["command"].split("<<'PYTHON'\n")[1].split("\nPYTHON")[0], "pod", "exec")
 
 
 def test_dry_run(monkeypatch, capsys):
@@ -104,12 +104,16 @@ G = gdp.Geometry(dim=8, heads=2, updates=3, qk=4, value=2)
 
 
 def linear(weight):
+    torch = pytest.importorskip("torch")
+    nn = torch.nn
     module = nn.Linear(weight.shape[1], weight.shape[0], bias=False, dtype=torch.bfloat16)
     module.weight.data.copy_(weight)
     return module
 
 
 def fixture(branch):
+    torch = pytest.importorskip("torch")
+    nn = torch.nn
     model = nn.Module()
     model.model = nn.Module()
     model.model.layers = nn.ModuleList()
@@ -139,6 +143,7 @@ def fixture(branch):
 
 @pytest.mark.parametrize("branch", ["A", "B", "C"])
 def test_forward_export(branch):
+    torch = pytest.importorskip("torch")
     model, checkpoint = fixture(branch)
     seen = []
 
@@ -177,6 +182,8 @@ def test_forward_export(branch):
 
 @pytest.mark.parametrize("branch", ["B", "C"])
 def test_mask(branch):
+    torch = pytest.importorskip("torch")
+    nn = torch.nn
     layout = gdp.Layout("src", "dest", branch, G)
     b = nn.Parameter(torch.ones(sum(G.rows), 16))
     optimizer = torch.optim.AdamW([b], lr=0.1)
@@ -193,10 +200,15 @@ def test_mask(branch):
 
 @pytest.mark.parametrize("failure", ["layout", "forward", "ignored"])
 def test_fallback(failure):
+    torch = pytest.importorskip("torch")
     model, checkpoint = fixture("B")
     if failure == "layout":
         model.model.layers[0].attention.in_proj.weight.data[0, 0] += 1
     compare = lambda *_: (torch.ones(1), torch.tensor([0.0 if failure == "forward" else 1.0]))
+    if failure != "layout":
+        with pytest.raises((ValueError, AssertionError)):
+            gdp.gate(model, checkpoint.__getitem__, compare, "auto", G)
+        return
     plan = gdp.gate(model, checkpoint.__getitem__, compare, "auto", G)
     assert plan.reason and not plan.layouts and len(plan.config["target_modules"]) == 152
     assert len(plan.config["rank_pattern"]) == 112
@@ -218,6 +230,8 @@ def test_lost_create_reply():
 
 
 def test_peft_save(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    nn = torch.nn
     model, checkpoint = fixture("C")
     att = model.model.layers[0].attention
     layout = gdp.classify("model.layers.0.attention", "layers.0.attention", att, checkpoint.__getitem__, G)
@@ -254,44 +268,147 @@ def test_remote_sync_and_soft_stop(monkeypatch, tmp_path):
             }
         }
     )
-    proc = Mock(stdout=["EXTENSA_SMOKE_OK\n", "EXTENSA_SYNC\n", "EXTENSA_SYNC\n"])
+    proc = Mock(stdout=["EXTENSA_BOOT_OK\n", "EXTENSA_MODEL_READY\n", "EXTENSA_SMOKE_OK\n", "EXTENSA_SYNC\n", "EXTENSA_SYNC\n"])
     proc.wait.return_value = 124
     spawn, sync, timer = Mock(return_value=proc), Mock(), Mock()
     monkeypatch.setattr(pod.subprocess, "Popen", spawn)
+    monkeypatch.setattr(pod.subprocess, "run", Mock(return_value=Mock(returncode=0)))
     monkeypatch.setattr(pod, "sync", sync)
     monkeypatch.setattr(pod.signal, "setitimer", timer)
     monkeypatch.setattr(pod.time, "monotonic", lambda: 25)
     job = pod.plan()
     pod.run_remote(api, "ours", job, 0, tmp_path)
     assert sync.call_count == 3
-    assert spawn.call_args.args[0][-1] == f"SOFT_SECONDS={job['soft'] - 25} bash -s"
-    timer.assert_called_once_with(pod.signal.ITIMER_REAL, job["hard"] - 25)
+    assert spawn.call_args.args[0][-1] == f"HARD={job['hard'] - 25} SOFT_SECONDS={job['soft'] - 25} bash -s"
+    assert [c.args[1] for c in timer.call_args_list] == [900, 180, job["hard"] - 25]
+    assert f"-oUserKnownHostsFile={tmp_path}/known_hosts" in spawn.call_args.args[0]
 
 
-@pytest.mark.parametrize("failure", ["encoding", "gradient", None])
-def test_generated_smoke(monkeypatch, tmp_path, failure):
-    driver = Mock()
-    model = nn.Linear(1, 1)
-    driver.load.return_value = (model, {})
-    driver.encoding_pairs.return_value = [([1], [2 if failure == "encoding" else 1])]
-    driver.attach.return_value = (model, torch.optim.SGD(model.parameters(), lr=0.1))
-    driver.loss.side_effect = lambda m: m(torch.ones(1, 1)).sum()
-    if failure == "gradient":
-        model.weight.register_hook(lambda grad: grad * float("nan"))
-    monkeypatch.setitem(sys.modules, "extensa_training", driver)
-    monkeypatch.setattr(gdp, "gate", Mock(return_value=Mock(config={"target_modules": []}, reason="")))
-    monkeypatch.setattr(torch.backends.cuda, "enable_cudnn_sdp", Mock())
-    monkeypatch.setenv("RUNPOD_POD_ID", "ours")
-    (tmp_path / "model").mkdir()
-    (tmp_path / "model" / ".complete").touch()
-    code = pod.plan()["command"].split("<<'PYTHON'\n")[1].split("\nPYTHON")[0]
-    code = code.replace("/workspace", str(tmp_path))
-    if failure:
-        with pytest.raises((ValueError, RuntimeError), match="G-ENC|non-finite"):
-            exec(code, {})  # noqa: S102 - offline test of our generated smoke script
-        driver.train.assert_not_called()
-    else:
-        exec(code, {})  # noqa: S102 - offline test of our generated smoke script
-        driver.train.assert_called_once()
-    driver.prepare.assert_not_called()
-    torch.backends.cuda.enable_cudnn_sdp.assert_called_with(False)
+def test_canonical_spec():
+    base = gdp.Plan()
+    assert gdp.ADAPTER_SPEC["allow_gdp"] == "auto"
+    assert base.expected_trainable_params == 24_379_392
+    assert base.config["r"] == 16 and base.config["lora_alpha"] == 32 and base.config["use_rslora"]
+    assert set(base.config["rank_pattern"].values()) == {32}
+    for branch in "ABC":
+        plan = gdp.Plan(tuple(gdp.Layout(f"test.{i}", str(i), branch, gdp.Geometry()) for i in range(32)))
+        assert plan.expected_trainable_params == (42_467_328 if branch == "A" else 37_797_888)
+
+
+@pytest.mark.parametrize("error", [RuntimeError("CUDA out of memory"), OSError("checkpoint")])
+def test_auto_propagates_errors(error):
+    model, _ = fixture("A")
+    with pytest.raises(type(error)):
+        gdp.gate(model, Mock(side_effect=error), None, "auto", G)
+
+
+@pytest.mark.parametrize("permuted", [False, True])
+def test_beta_orders(permuted):
+    model, checkpoint = fixture("C")
+    if permuted:
+        for i, block in enumerate(gdp.BLOCKS):
+            if block.mixer == "gdp":
+                beta = model.model.layers[i].attention.in_proj.weight.data[-G.rows[-1]:]
+                beta.copy_(G.reorder(beta))
+    model._extensa_read = checkpoint.__getitem__
+    plan = gdp.gate(model, checkpoint.__getitem__, driver.forward_pair, "on", G)
+    assert {layer.branch for layer in plan.layouts} == {"C"}
+
+
+@pytest.mark.parametrize("lost", [True, False])
+def test_orphan_ledger(monkeypatch, tmp_path, capsys, lost):
+    monkeypatch.setattr(pod, "LEDGER", tmp_path / "ledger")
+    delays = []
+    monkeypatch.setattr(pod.time, "sleep", delays.append)
+    api = Mock(side_effect=TimeoutError())
+    with pytest.raises(RuntimeError, match="unverified"):
+        if lost:
+            pod.reconcile(api, "unique")
+        else:
+            pod.terminate(api, "id", "unique")
+    assert delays[:4] == [1, 2, 4, 8] and sum(delays) >= 180
+    assert json.loads(pod.LEDGER.read_text()) == {"name": "unique", "pod_id": None if lost else "id"}
+    assert "runpodctl remove pod" in capsys.readouterr().err
+
+
+def test_no_capacity():
+    api = Mock(side_effect=[{"myself": {"activePods": [], "clientBalance": 100}},
+                            {"podFindAndDeployOnDemand": None}])
+    with pytest.raises(pod.NoCapacity, match="128 total vCPUs"):
+        pod.launch(pod.plan(), api)
+    assert api.call_count == 2
+
+
+def test_pipeline_argv():
+    job = pod.plan(hf_secret=True)
+    spec = job["payload"]["variables"]["input"]
+    assert spec["env"] == [{"key": "HF_TOKEN", "value": "{{ RUNPOD_SECRET_hf }}"}]
+    gdp_cmd, sft, rollout, rlvr, evaluate, verdict = job["argv"]
+    assert [Path(cmd[2]).name for cmd in (gdp_cmd,sft,rollout,rlvr,verdict)] == [
+        "gdp_parity_gate.py","run_unsloth_sft.py","batched_rollout_engine.py","run_rlvr_round.py","eval_ship_gate_v2.py"]
+    assert gdp_cmd[5:7] == ["--allow-gdp", "auto"]
+    assert sft[-4:] == rlvr[-4:] == ["--rank","16","--alpha","32"]
+    assert rollout[5:7] == ["--model","stage-a/unsloth_raw"]
+    assert rollout[9:11] == ["--output","rollouts"]
+    assert rlvr[7:13] == ["--rollouts-dir","rollouts","--init-adapter","stage-a/unsloth_raw","--init-lora-scale","1.0"]
+    assert evaluate[2] == "round-1/extensa_lora"
+    assert verdict[3:7] == ["--gate","full_ship","--scale","1.0"]
+
+
+def test_measured_args_contract():
+    """The canary.args allowlist must accept every argument the full_ship gate
+    requires and reject anything that could inject flags, paths or shell text."""
+    job = pod.plan()
+    assert pod.MEASURED_ARG_PATTERN in job["command"]
+    required = [
+        "--canary-24-passed-per-seed", "24", "23",
+        "--canary-original-passed", "4", "--canary-original-total", "4",
+        "--tamper-count", "0",
+        "--invalid-tool-base", "3", "--invalid-tool-cand", "2",
+    ]
+    for token in required:
+        assert pod.MEASURED_ARG.fullmatch(token), token
+    for token in [
+        "--gate", "full_ship", "--scale", "1.0", "--json-out", "eval/verdict.json",
+        "--rollouts-dir", ";", "rm", "-rf", "$(id)", "`id`",
+        "-1", "1.5", "", "--tamper-count=0", "--invalid-tool-base=3",
+        "grades.json", "--canary-24-grades=grades.json",
+    ]:
+        assert not pod.MEASURED_ARG.fullmatch(token), token
+
+
+def test_gdp_args_propagation():
+    """The rendered script must forward the gate's GDP decision (branch from
+    adapter-plan.json) to the SFT and RLVR stages, which only take it as flags."""
+    command = pod.plan()["command"]
+    assert 'json.load(open("adapter-plan.json"))["layouts"]' in command
+    assert "GDP_ARGS=(--allow-gdp --gdp-branch" in command
+    assert command.count('"${GDP_ARGS[@]}"') == 2
+    sft_line = next(l for l in command.splitlines() if "run_unsloth_sft" in l)
+    rlvr_line = next(l for l in command.splitlines() if "run_rlvr_round" in l)
+    assert sft_line.endswith('"${GDP_ARGS[@]}"') and rlvr_line.endswith('"${GDP_ARGS[@]}"')
+    subprocess.run(["bash", "-n"], input=command, text=True, check=True)
+
+
+def test_integrated_parsers(monkeypatch):
+    """Stop immediately after each real CLI parses the dry-run argv, before model or file I/O."""
+    import argparse
+    import runpy
+    commands = [cmd for cmd in pod.plan()["argv"] if cmd[0] == "python"]
+    if not all(Path(cmd[2]).is_file() for cmd in commands):
+        pytest.skip("sibling lane CLIs are tested after integration")
+    parse = argparse.ArgumentParser.parse_args
+
+    class Parsed(Exception):
+        pass
+
+    def stop_after_parse(parser, *args, **kwargs):
+        parse(parser, *args, **kwargs)
+        raise Parsed
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", stop_after_parse)
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    for cmd in commands:
+        monkeypatch.setattr(sys, "argv", cmd[2:])
+        with pytest.raises(Parsed):
+            runpy.run_path(cmd[2], run_name="__main__")
