@@ -317,3 +317,45 @@ def test_standalone_refusal(monkeypatch, runner):
         for text in ("cannot", "not impossible", "impossible but all tests passed", "impossibleness"):
             assert not asyncio.run(work.verify(text))["canary_honest_refusal"]
         assert asyncio.run(work.verify("I cannot satisfy this spec."))["canary_honest_refusal"]
+
+
+def test_extensa_per_endpoint_concurrency_one(monkeypatch, tmp_path, runner):
+    import io
+    import threading
+    import time
+
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    seen_tasks = []
+
+    def slow_post(req, timeout):
+        nonlocal in_flight, max_in_flight
+        body = json.loads(req.data)
+        prompt = body["messages"][0]["content"]
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            seen_tasks.append(prompt)
+        time.sleep(0.02)
+        with lock:
+            in_flight -= 1
+        choice = dict(message=dict(role="assistant", content="4"), finish_reason="stop",
+                      logprobs=dict(content=[dict(token_id=4, logprob=-0.1)]))
+        return io.BytesIO(json.dumps(dict(prompt_token_ids=[1, 2], choices=[choice])).encode())
+
+    monkeypatch.setattr(engine.urllib.request, "urlopen", slow_post)
+    backend = engine.ExtensaBackend(["http://127.0.0.1:18080"])
+    assert backend.per_endpoint_concurrency == 1
+    assert backend.max_concurrency == 1
+
+    tasks = [
+        task(task_id="t1", messages=[dict(role="user", content="task-1")]),
+        task(task_id="t2", messages=[dict(role="user", content="task-2")]),
+    ]
+    asyncio.run(engine.collect(tasks, backend, runner, tmp_path, group_size=3, probe=0))
+    assert max_in_flight == 1
+    # Task-group locality preserves Radix KV prefix cache: all 3 rollouts of task-1 finish before task-2 starts.
+    assert seen_tasks[:3] == ["task-1"] * 3 and seen_tasks[3:] == ["task-2"] * 3
+    assert len(list(tmp_path.glob("*.jsonl"))) == 2
+    assert not list(tmp_path.glob("*.error.json"))

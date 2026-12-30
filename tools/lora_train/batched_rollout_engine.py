@@ -165,14 +165,27 @@ class LiveBackend:
 
 
 class ExtensaBackend:
-    def __init__(self, endpoints, max_tokens=DEFAULT_MAX_TOKENS):
-        self.urls = itertools.cycle(endpoints)
+    def __init__(self, endpoints, max_tokens=DEFAULT_MAX_TOKENS, per_endpoint_concurrency=1):
+        if per_endpoint_concurrency < 1:
+            raise ValueError("per_endpoint_concurrency must be >= 1")
+        self.endpoints = list(endpoints)
+        if not self.endpoints:
+            raise ValueError("endpoints must be non-empty")
+        self.per_endpoint_concurrency = int(per_endpoint_concurrency)
+        self.max_concurrency = len(self.endpoints) * self.per_endpoint_concurrency
+        self._endpoint_sems = [
+            (url, asyncio.Semaphore(self.per_endpoint_concurrency)) for url in self.endpoints
+        ]
+        self._rr = 0
         self.max_tokens = max_tokens
-        self.slots = asyncio.Semaphore(len(endpoints) * 3)
+        self.slots = asyncio.Semaphore(self.max_concurrency)
 
     async def sample(self, request):
-        async with self.slots:
-            return await asyncio.to_thread(self._post, next(self.urls), request)
+        idx = self._rr % len(self._endpoint_sems)
+        self._rr += 1
+        url, ep_sem = self._endpoint_sems[idx]
+        async with self.slots, ep_sem:
+            return await asyncio.to_thread(self._post, url, request)
 
     def _post(self, url, request):
         payload = dict(request, stream=False, logprobs=True, return_prompt_token_ids=True,
@@ -284,7 +297,10 @@ async def collect(tasks, backend, runner, output, group_size=8, probe=4, max_tur
     output.mkdir(parents=True, exist_ok=True)
     if len({str(t["task_id"]) for t in tasks}) != len(tasks):
         raise ValueError("duplicate task_id")
-    slots = asyncio.Semaphore(max(64, runner.workers))
+    max_active = getattr(backend, "max_concurrency", None)
+    slots = asyncio.Semaphore(max_active if max_active is not None else max(64, runner.workers))
+    ep_list = getattr(backend, "endpoints", None)
+    group_slots = asyncio.Semaphore(len(ep_list)) if ep_list else None
 
     async def one(task):
         async with slots:
@@ -296,21 +312,31 @@ async def collect(tasks, backend, runner, output, group_size=8, probe=4, max_tur
             return
         error_path = path.with_suffix(".error.json")
         n = min(probe or group_size, group_size)
-        rows = []
-        for count in (n, group_size - n):
-            batch = await asyncio.gather(*(one(task) for _ in range(count)), return_exceptions=True)
-            errors = [dict(index=len(rows) + i, type=type(exc).__name__, message=str(exc))
-                      for i, exc in enumerate(batch) if isinstance(exc, BaseException)]
-            if errors:
-                # A partial group biases the advantage baseline. Retry the whole task on resume.
-                await asyncio.to_thread(checkpoint, error_path,
-                                        [dict(task_id=str(task["task_id"]), errors=errors)])
-                return
-            rows.extend(batch)
-            if len({row["verified_pass"] for row in rows}) == 1:
-                break
-        await asyncio.to_thread(checkpoint, path, rows)
-        error_path.unlink(missing_ok=True)
+
+        async def _run_group():
+            rows = []
+            for count in (n, group_size - n):
+                if count <= 0:
+                    continue
+                batch = await asyncio.gather(*(one(task) for _ in range(count)), return_exceptions=True)
+                errors = [dict(index=len(rows) + i, type=type(exc).__name__, message=str(exc))
+                          for i, exc in enumerate(batch) if isinstance(exc, BaseException)]
+                if errors:
+                    # A partial group biases the advantage baseline. Retry the whole task on resume.
+                    await asyncio.to_thread(checkpoint, error_path,
+                                            [dict(task_id=str(task["task_id"]), errors=errors)])
+                    return
+                rows.extend(batch)
+                if len({row["verified_pass"] for row in rows}) == 1:
+                    break
+            await asyncio.to_thread(checkpoint, path, rows)
+            error_path.unlink(missing_ok=True)
+
+        if group_slots is not None:
+            async with group_slots:
+                await _run_group()
+        else:
+            await _run_group()
 
     await asyncio.gather(*(group(task) for task in tasks))
 
@@ -322,6 +348,8 @@ def main():
     parser.add_argument("--backend", choices=("live", "extensa"), default="live")
     parser.add_argument("--model")
     parser.add_argument("--endpoints", nargs="+")
+    parser.add_argument("--per-endpoint-concurrency", type=int, default=1,
+                        help="Max concurrent requests per Extensa endpoint (default: 1 for B=1 serve)")
     parser.add_argument("--workers", type=int)
     add_toolchain_options(parser)
     parser.add_argument("--rollout-wall", type=float, default=1800)
@@ -333,7 +361,8 @@ def main():
     parser.add_argument("--lora-scale", type=float, default=1.0, help="scale already applied to weights")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    if min(args.batch_size, args.group_size, args.max_tokens, args.max_turns, args.workers or 1) < 1:
+    if min(args.batch_size, args.group_size, args.max_tokens, args.max_turns,
+           args.per_endpoint_concurrency, args.workers or 1) < 1:
         parser.error("limits must be positive")
     tasks = [] if not args.tasks else [json.loads(line) for line in args.tasks.read_text().splitlines()]
     if args.dry_run:
@@ -346,7 +375,8 @@ def main():
         if not args.endpoints:
             parser.error("provide --endpoints")
         endpoints = [url for item in args.endpoints for url in item.split(",")]
-        backend = ExtensaBackend(endpoints, args.max_tokens)
+        backend = ExtensaBackend(endpoints, args.max_tokens,
+                                 per_endpoint_concurrency=args.per_endpoint_concurrency)
     else:
         if not args.model:
             parser.error("provide --model or pass live weights via LiveBackend")

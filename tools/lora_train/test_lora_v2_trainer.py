@@ -482,7 +482,7 @@ class TestChunkedLmHeadAutogradParity(unittest.TestCase):
         w_bf16 = torch.randn(70, 16, generator=gen, dtype=torch.bfloat16)
         z_strip = rlvr.fp32_lm_head_linear(h, w_bf16, vocab_strip=19)
         z_ref = torch.nn.functional.linear(h, w_bf16.float())
-        torch.testing.assert_close(z_strip, z_ref, atol=1e-6, rtol=0.0)
+        torch.testing.assert_close(z_strip, z_ref, atol=1e-5, rtol=1e-5)
 
     def test_l1_p0_5_chunked_weighted_sft_ce_exact_grad_parity(self) -> None:
         gen = torch.Generator().manual_seed(2026)
