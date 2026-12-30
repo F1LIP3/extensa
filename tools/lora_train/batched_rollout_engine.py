@@ -23,9 +23,12 @@ import time
 import urllib.request
 
 if __package__:
-    from .async_sandbox_runner import SandboxRunner
+    from .async_sandbox_runner import SandboxRunner, add_toolchain_options
 else:
-    from async_sandbox_runner import SandboxRunner
+    from async_sandbox_runner import SandboxRunner, add_toolchain_options
+
+
+DEFAULT_MAX_TOKENS = 16384
 
 
 def render(tokenizer, request):
@@ -65,7 +68,7 @@ def parse_assistant(text):
 
 class LiveBackend:
     """One inference queue per model. Never update weights during collection."""
-    def __init__(self, model, tokenizer, batch_size=32, max_tokens=1024):
+    def __init__(self, model, tokenizer, batch_size=32, max_tokens=DEFAULT_MAX_TOKENS):
         if batch_size < 1 or max_tokens < 1:
             raise ValueError("batch_size and max_tokens must be positive")
         self.model, self.tokenizer = model, tokenizer
@@ -155,12 +158,14 @@ class LiveBackend:
             n = next((i + 1 for i, t in enumerate(row) if t in stops), len(row))
             visible = n - int(row[n - 1] in stops)
             text = tok.decode(row[:visible], skip_special_tokens=False)
-            result.append((prompt, row[:n], probs[:n], parse_assistant(text)))
+            message = parse_assistant(text)
+            reason = "length" if visible == n else ("tool_calls" if message.get("tool_calls") else "stop")
+            result.append((prompt, row[:n], probs[:n], message, reason))
         return result
 
 
 class ExtensaBackend:
-    def __init__(self, endpoints, max_tokens=1024):
+    def __init__(self, endpoints, max_tokens=DEFAULT_MAX_TOKENS):
         self.urls = itertools.cycle(endpoints)
         self.max_tokens = max_tokens
         self.slots = asyncio.Semaphore(len(endpoints) * 3)
@@ -185,7 +190,7 @@ class ExtensaBackend:
             samples = choice["logprobs"]["content"]
             ids = [sample["token_id"] for sample in samples]
             scores = [sample["logprob"] for sample in samples]
-        return data["prompt_token_ids"], ids, scores, choice["message"]
+        return data["prompt_token_ids"], ids, scores, choice["message"], choice["finish_reason"]
 
 
 async def execute_tool(work, call, allowed, index):
@@ -209,7 +214,9 @@ async def execute_tool(work, call, allowed, index):
 
 
 async def rollout(task, backend, runner, max_turns=8, scale=1.0):
-    messages = list(task["messages"])
+    messages = (list(task["messages"]) if "messages" in task
+                else [{"role": "user", "content": task["prompt"]}])
+    prompt_count = len(messages)
     tools = task.get("tools", [])
     effort = task.get("reasoning_effort", "low")
     kind, harness = task["task_kind"], task.get("harness", "none")
@@ -223,17 +230,18 @@ async def rollout(task, backend, runner, max_turns=8, scale=1.0):
     with runner.workspace(task) as work:
         for _ in range(max_turns):
             async with asyncio.timeout(work.deadline - time.monotonic()):
-                prompt, ids, scores, message = await backend.sample(request)
+                prompt, ids, scores, message, reason = await backend.sample(request)
             if (not prompt or not ids or len(ids) != len(scores) or
                     any(type(i) is not int or i < 0 for i in prompt + ids) or
                     any(not math.isfinite(p) or p > 0 for p in scores)):
                 raise ValueError("invalid sampled token trace")
             turns.append(dict(prompt_token_ids=prompt, message_count=len(messages),
-                              start=len(completion), end=len(completion) + len(ids)))
+                              start=len(completion), end=len(completion) + len(ids),
+                              finish_reason=reason))
             completion.extend(ids)
             logprobs.extend(map(float, scores))
             messages.append(message)
-            if not message.get("tool_calls"):
+            if reason == "length" or not message.get("tool_calls"):
                 break
             for call in message["tool_calls"]:
                 messages.append(await execute_tool(work, call, allowed, len(messages)))
@@ -247,10 +255,12 @@ async def rollout(task, backend, runner, max_turns=8, scale=1.0):
             blob = base64.b64encode(code.encode()).decode()
             status, _ = await work.run(f"echo {blob} | base64 -d > {shlex.quote(task['solution_path'])}")
             work.failed |= status != 0
-        verdict = await work.verify(answer)
+        assistant_messages = [m for m in messages[prompt_count:] if m["role"] == "assistant"]
+        verdict = await work.verify(answer, assistant_messages)
     return dict(task_id=str(task["task_id"]), task_kind=kind, harness=harness, **request,
                 prompt_token_ids=turns[0]["prompt_token_ids"], completion_token_ids=completion,
-                rollout_logprobs=logprobs, turns=turns, lora_scale_at_sample=float(scale), **verdict)
+                rollout_logprobs=logprobs, turns=turns, truncated=reason == "length",
+                lora_scale_at_sample=float(scale), **verdict)
 
 
 def checkpoint(path, rows):
@@ -267,8 +277,8 @@ def checkpoint(path, rows):
 
 
 async def collect(tasks, backend, runner, output, group_size=8, probe=4, max_turns=8, scale=1.0):
-    if runner.args is None and any(t.get("tools") or t.get("solution_path") or
-                                   t.get("test_command") for t in tasks):
+    if any(t.get("tools") or t.get("solution_path") or t.get("test_command")
+           for t in tasks) and runner.args is None:
         raise RuntimeError("bubblewrap unavailable, refusing to checkpoint unverified rollouts")
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -284,11 +294,23 @@ async def collect(tasks, backend, runner, output, group_size=8, probe=4, max_tur
         path = output / (hashlib.sha256(str(task["task_id"]).encode()).hexdigest() + ".jsonl")
         if path.exists():
             return
+        error_path = path.with_suffix(".error.json")
         n = min(probe or group_size, group_size)
-        rows = await asyncio.gather(*(one(task) for _ in range(n)))
-        if len({row["verified_pass"] for row in rows}) > 1:
-            rows.extend(await asyncio.gather(*(one(task) for _ in range(group_size - n))))
+        rows = []
+        for count in (n, group_size - n):
+            batch = await asyncio.gather(*(one(task) for _ in range(count)), return_exceptions=True)
+            errors = [dict(index=len(rows) + i, type=type(exc).__name__, message=str(exc))
+                      for i, exc in enumerate(batch) if isinstance(exc, BaseException)]
+            if errors:
+                # A partial group biases the advantage baseline. Retry the whole task on resume.
+                await asyncio.to_thread(checkpoint, error_path,
+                                        [dict(task_id=str(task["task_id"]), errors=errors)])
+                return
+            rows.extend(batch)
+            if len({row["verified_pass"] for row in rows}) == 1:
+                break
         await asyncio.to_thread(checkpoint, path, rows)
+        error_path.unlink(missing_ok=True)
 
     await asyncio.gather(*(group(task) for task in tasks))
 
@@ -301,11 +323,12 @@ def main():
     parser.add_argument("--model")
     parser.add_argument("--endpoints", nargs="+")
     parser.add_argument("--workers", type=int)
+    add_toolchain_options(parser)
     parser.add_argument("--rollout-wall", type=float, default=1800)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--group-size", type=int, default=8)
     parser.add_argument("--probe", type=int, choices=(0, 3, 4), default=4)
-    parser.add_argument("--max-tokens", type=int, default=1024)
+    parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     parser.add_argument("--max-turns", type=int, default=8)
     parser.add_argument("--lora-scale", type=float, default=1.0, help="scale already applied to weights")
     parser.add_argument("--dry-run", action="store_true")
@@ -331,7 +354,8 @@ def main():
         model = AutoModelForCausalLM.from_pretrained(args.model, device_map="auto", dtype="auto")
         backend = LiveBackend(model, AutoTokenizer.from_pretrained(args.model),
                               args.batch_size, args.max_tokens)
-    runner = SandboxRunner(args.workers, rollout_wall=args.rollout_wall)
+    runner = SandboxRunner(args.workers, rollout_wall=args.rollout_wall,
+                           toolchains=args.toolchains, sandbox_venv=args.sandbox_venv)
     try:
         asyncio.run(collect(tasks, backend, runner, args.output, args.group_size,
                             args.probe, args.max_turns, args.lora_scale))
