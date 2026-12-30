@@ -14,8 +14,8 @@ import tempfile
 import types
 import unicodedata
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from lora_v05.schemas import SYSTEM_PROMPTS, get_tool_schemas, normalize_tool_call
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from schemas import SYSTEM_PROMPTS, get_tool_schemas, normalize_tool_call
 
 LICENSES = {"Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "CC0-1.0", "0BSD"}
 

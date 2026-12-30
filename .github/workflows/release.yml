@@ -122,13 +122,15 @@ jobs:
           EOF
           fi
           cat >> "$readme" <<'EOF'
-          hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./model
-          hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./dflash2
-          ./extensa serve ./model --dflash ./dflash2 --ctx 131072 --idle-sleep 300
-          # Optional: add --lora DIR to serve a LoRA adapter you have downloaded.
+          hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./base
+          hf download dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2 --local-dir ./dflash2-b8
+          # Optional coding-agent LoRA (0 MiB extra persistent VRAM):
+          hf download dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA --local-dir ./lora
+          ./extensa serve ./base --lora ./lora --dflash ./dflash2-b8 --ctx 131072 --lazy-start --idle-sleep 300
+          # Omit --lora ./lora to run with the base model alone. On <30 GB RAM Linux hosts, add --expert-store mmap.
 
-          # In a second terminal in the unpacked directory, preview Pi setup.
-          ./extensa setup pi
+          # In a second terminal in the unpacked directory, preview coding-agent setup (pi, omp, claude-code, codex, opencode).
+          ./extensa setup claude-code --ctx 131072
           EOF
           tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - "$PACKAGE" |
             gzip -n > "$PACKAGE.tar.gz"
@@ -147,6 +149,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       # actions/download-artifact v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
@@ -169,5 +173,11 @@ jobs:
           case "$GITHUB_REF_NAME" in *-*) prerelease=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Extensa $GITHUB_REF_NAME" "${prerelease[@]}" \
-            --notes 'Linux x86_64 builds (Ubuntu 24.04, glibc 2.39 or newer). All require an x86_64 CPU with AVX2/FMA/F16C, liburing, PCRE2 and a dynamically linked CUDA runtime plus cuBLAS. sm_86 for RTX 30 / Ampere and sm_89 for RTX 40 / Ada (CUDA 12.8 runtime and cuBLAS, driver 570+). sm_120a: NVIDIA RTX 50 / consumer Blackwell only (CUDA 13.1 runtime and cuBLAS, driver 580+). Verify with sha256sum -c and see README-RELEASE.txt inside each archive, which also downloads the DFlash2 drafter.' \
+            --notes 'Linux x86_64 builds (Ubuntu 24.04, glibc 2.39 or newer). All require an x86_64 CPU with AVX2/FMA/F16C, liburing, PCRE2 and a dynamically linked CUDA runtime plus cuBLAS. sm_86 for RTX 30 / Ampere and sm_89 for RTX 40 / Ada (CUDA 12.8 runtime and cuBLAS, driver 570+). sm_120a: NVIDIA RTX 50 / consumer Blackwell only (CUDA 13.1 runtime and cuBLAS, driver 580+). Verify with sha256sum -c and see README-RELEASE.txt inside each archive, which also downloads the Extensa DFlash2 drafter and optional Coding LoRA.' \
             "${files[@]}"
+
+      # actions/attest-build-provenance v4.2.2
+      - name: Attest build provenance for release archives
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: 'extensa-linux-x86_64-sm_*.tar.gz'

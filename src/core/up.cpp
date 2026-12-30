@@ -5,6 +5,7 @@
 #include "extensa/core/safetensors.hpp"
 
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -30,6 +31,15 @@ bool check_checkpoint(const fs::path& dir, std::string& error) {
     error = "invalid " + config.filename().string();
     if (!cfg.ok || !cfg.value.is_object()) return false;
     const auto& root = cfg.value;
+    auto exact_i64 = [](const json::Value* v, int64_t expected) {
+        if (!v) return false;
+        if (v->is_int()) return v->as_i64() == expected;
+        if (v->is_double()) {
+            const double d = v->as_f64();
+            return std::isfinite(d) && std::floor(d) == d && static_cast<int64_t>(d) == expected;
+        }
+        return false;
+    };
     if (base) {
         error = "expected Qwen4 MoE NVFP4 base";
         const auto* quant = root.get("quantization_config");
@@ -62,27 +72,38 @@ bool check_checkpoint(const fs::path& dir, std::string& error) {
             if (!require(dir / file)) return false;
         }
     } else if (adapter) {
-        error = "expected v05 LoRA (r=32, alpha=64)";
+        error = "expected Extensa LoRA (r=32, alpha=64)";
         if (!root.get("peft_type") || root.get("peft_type")->as_string_or("") != "LORA" ||
-            !root.get("r") || root.get("r")->as_i64() != 32 ||
-            !root.get("lora_alpha") || root.get("lora_alpha")->as_i64() != 64 ||
+            !exact_i64(root.get("r"), 32) ||
+            !exact_i64(root.get("lora_alpha"), 64) ||
             !require(dir / "adapter_model.safetensors")) return false;
     } else {
         const auto* dc = root.get("dflash_config");
         const auto* block = dc ? dc->get("block_size") : nullptr;
         if (!block) block = root.get("block_size");
-        error = "expected matched DFlash2 B=8 with taps 19,23,27,31,35";
+        error = "expected matched DFlash2 B=8 with taps 11,19,23,27,31,35,39 (or 19,23,27,31,35)";
         const auto* layers = dc ? dc->get("target_layer_ids") : nullptr;
-        if (!layers || !layers->is_array() || layers->as_array().size() != 5) return false;
-        for (int i = 0; i < 5; ++i) {
-            if (layers->as_array()[i].as_i64() != 19 + 4 * i) return false;
-        }
-        if (!dc || !block || block->as_i64() != 8 || !require(dir / "model.safetensors")) return false;
+        if (!layers || !layers->is_array()) return false;
+        const auto& arr = layers->as_array();
+        static constexpr int64_t kTaps7[7] = {11, 19, 23, 27, 31, 35, 39};
+        static constexpr int64_t kTaps5[5] = {19, 23, 27, 31, 35};
+        auto match_taps = [&](const int64_t* expected, size_t count) {
+            if (arr.size() != count) return false;
+            for (size_t i = 0; i < count; ++i) {
+                if (!exact_i64(&arr[i], expected[i])) return false;
+            }
+            return true;
+        };
+        if (!match_taps(kTaps7, 7) && !match_taps(kTaps5, 5)) return false;
+        if (!dc || !exact_i64(block, 8) || !require(dir / "model.safetensors")) return false;
     }
     SafeTensorsArchive archive;
     if (!archive.open(dir.string(), error)) return false;
     error = "unexpected tensor count";
-    return base ? !archive.tensors().empty() : archive.tensors().size() == (adapter ? 80u : 81u);
+    const size_t n_tensors = archive.tensors().size();
+    if (base) return n_tensors > 0u;
+    if (adapter) return n_tensors == 320u || n_tensors == 80u;
+    return n_tensors == 81u;
 }
 }  // namespace
 
@@ -134,7 +155,7 @@ int prepare_up(int argc, char** argv, unsigned (*vram_mib)(), unsigned ram_mib, 
     const std::string url = "http://127.0.0.1:" + std::to_string(port);
     const bool ready = mib >= 7680;
     if (!ready) std::fprintf(stderr, "up: need an 8 GiB or larger GPU. Showing laptop plan only.\n");
-    std::fprintf(stderr, "%s %s | %s (%u MiB) | NVFP4 + v05 + DFlash2 B=8 | ctx %u | KV %s\n"
+    std::fprintf(stderr, "%s %s | %s (%u MiB) | NVFP4 + LoRA + DFlash2 B=8 | ctx %u | KV %s\n"
                  "Lazy start | idle sleep 300s | test after READY: curl -fsS %s/health\n",
                  dry ? "Preview" : "Starting", url.c_str(), laptop ? "laptop" : "desktop",
                  mib, ctx, laptop ? "int4" : "int8", url.c_str());
@@ -152,7 +173,7 @@ int prepare_up(int argc, char** argv, unsigned (*vram_mib)(), unsigned ram_mib, 
                          (root / part).string().c_str(), error.c_str(), part);
         }
     }
-    if (missing) std::fprintf(stderr, "Fetch from the source checkout. Unpublished/gated releases require access or local files.\n");
+    if (missing) std::fprintf(stderr, "Fetch from the source checkout (or run install.sh --preset coding).\n");
     SetupOptions opts;
     opts.validate_preview = true;
     opts.base_url = url;

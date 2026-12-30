@@ -34,7 +34,7 @@ jobs:
 
       - name: Check release artifact privacy
         run: |
-          python3 -B tools/check_hf_privacy.py README.v1.0.0.md docs/launch-v1.0.0/hf docs/launch-v1.0.0/posts
+          python3 -B tools/check_hf_privacy.py README.md NOTICE llms.txt install.sh docs .github/workflows/release.yml
 
       - name: Check EXTENSA_* env docs
         run: |

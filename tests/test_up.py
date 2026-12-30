@@ -45,10 +45,10 @@ int main(int argc, char **argv) {
                               env=dict(os.environ, HOME=str(self.home), TEST_MIB=str(mib),
                                        EXTENSA_EXPERT_STORE="", EXTENSA_MODEL_DIR=str(self.models)))
 
-    def fixtures(self):
-        for part, count in (("base", 1), ("lora", 80), ("dflash2-b8", 81)):
+    def fixtures(self, lora_tensors=320, dflash_taps=(11, 19, 23, 27, 31, 35, 39)):
+        for part, count in (("base", 1), ("lora", lora_tensors), ("dflash2-b8", 81)):
             path = self.models / part
-            path.mkdir(parents=True)
+            path.mkdir(parents=True, exist_ok=True)
             prefix = "adapter_" if part == "lora" else ""
             header = json.dumps({str(i): dict(shape=[1], dtype="BF16", data_offsets=[2*i, 2*i+2])
                                  for i in range(count)}).encode()
@@ -56,8 +56,10 @@ int main(int argc, char **argv) {
                                                                header + bytes(2*count))
             (path / (prefix + "config.json")).write_text(json.dumps(
                 dict(r=32, lora_alpha=64, peft_type="LORA", model_type="qwen4_moe",
+                     rank_pattern={"mlp.shared_expert.gate_proj": 16},
+                     alpha_pattern={"mlp.shared_expert.gate_proj": 32},
                      quantization_config=dict(quantized_layers={"x": dict(quant_algo="NVFP4")}),
-                     dflash_config=dict(block_size=8, target_layer_ids=[19, 23, 27, 31, 35]))))
+                     dflash_config=dict(block_size=8, target_layer_ids=list(dflash_taps)))))
         base = self.models / "base"
         for name in ("tokenizer_config.json", "tiktoken.model"):
             (base / name).write_text("{}")
@@ -99,7 +101,37 @@ int main(int argc, char **argv) {
         self.assertIn("--spec-window 8 --ctx 32768 --kv-mode int4 --port 9009 --lazy-start --idle-sleep 300", live.stdout)
         self.assertIn("--expert-store mmap", live.stdout)
         self.assertIn("127.0.0.1:9009/v1", (self.home / ".pi/agent/models.json").read_text())
-        (self.models / "dflash2-b8/config.json").write_text('{"dflash_config":{"block_size":16}}')
+        (self.models / "dflash2-b8/config.json").write_text('{"dflash_config":{"block_size":16,"target_layer_ids":[11,19,23,27,31,35,39]}}')
+        self.assertEqual(self.up("--dry-run").returncode, 1)
+
+    def test_checkpoint_variants(self):
+        # Legacy 5-tap drafter + 80-tensor attention-only LoRA remain accepted.
+        self.fixtures(lora_tensors=80, dflash_taps=(19, 23, 27, 31, 35))
+        legacy = self.up("--dry-run")
+        self.assertEqual(legacy.returncode, 0, legacy.stderr)
+        self.assertIn("NVFP4 + LoRA + DFlash2 B=8", legacy.stderr)
+        # Wrong drafter taps rejected.
+        self.fixtures(lora_tensors=320, dflash_taps=(19, 23, 27, 31, 36))
+        self.assertEqual(self.up("--dry-run").returncode, 1)
+        # Unexpected LoRA tensor count rejected.
+        self.fixtures(lora_tensors=160, dflash_taps=(11, 19, 23, 27, 31, 35, 39))
+        self.assertEqual(self.up("--dry-run").returncode, 1)
+        # Non-integer floats must not truncate to valid ints.
+        self.fixtures()
+        (self.models / "lora/adapter_config.json").write_text('{"peft_type":"LORA","r":32.5,"lora_alpha":64}')
+        self.assertEqual(self.up("--dry-run").returncode, 1)
+        self.fixtures()
+        (self.models / "lora/adapter_config.json").write_text('{"peft_type":"LORA","r":32,"lora_alpha":64.5}')
+        self.assertEqual(self.up("--dry-run").returncode, 1)
+        self.fixtures()
+        (self.models / "dflash2-b8/config.json").write_text(
+            '{"dflash_config":{"block_size":8.5,"target_layer_ids":[11,19,23,27,31,35,39]}}'
+        )
+        self.assertEqual(self.up("--dry-run").returncode, 1)
+        self.fixtures()
+        (self.models / "dflash2-b8/config.json").write_text(
+            '{"dflash_config":{"block_size":8,"target_layer_ids":[11.5,19,23,27,31,35,39]}}'
+        )
         self.assertEqual(self.up("--dry-run").returncode, 1)
 
 

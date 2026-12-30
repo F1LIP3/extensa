@@ -312,7 +312,7 @@ class TestCheckHfPrivacy(unittest.TestCase):
                 encoding="utf-8",
             )
             (tmp / "notes.md").write_text(
-                "Contact dev@example.org or check /Users/alice/work and 192.168.68.10\n",
+                "Contact dev@example.org or check /Users/alice/work and 10.0.0.1\n",
                 encoding="utf-8",
             )
             header_obj = {"__metadata__": {"src": "/home/fixture-user/run1"}}
@@ -364,14 +364,19 @@ class TestCheckHfPrivacy(unittest.TestCase):
 
     def test_release_docs_are_clean_and_stale_cards_are_removed(self) -> None:
         targets = [
-            REPO_ROOT / "README.v1.0.0.md",
-            REPO_ROOT / "docs" / "launch-v1.0.0" / "hf",
-            REPO_ROOT / "docs" / "launch-v1.0.0" / "posts",
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "NOTICE",
+            REPO_ROOT / "llms.txt",
+            REPO_ROOT / "install.sh",
+            REPO_ROOT / "docs",
+            REPO_ROOT / ".github" / "workflows" / "release.yml",
         ]
         for target in targets:
             count, findings = check_hf_privacy.scan_path(target)
             self.assertGreater(count, 0)
             self.assertEqual(findings, [], f"unexpected privacy findings in {target}: {findings}")
+        self.assertFalse((REPO_ROOT / "README.v1.0.0.md").exists())
+        self.assertFalse((REPO_ROOT / "docs" / "launch-v1.0.0").exists())
         self.assertFalse((REPO_ROOT / "docs" / "v1.0.0-README-draft.md").exists())
         self.assertFalse((REPO_ROOT / "docs" / "hf-cards" / "extensa-coding-lora-README.md").exists())
         self.assertFalse((REPO_ROOT / "docs" / "hf-cards" / "extensa-dflash2-README.md").exists())

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Extensa v1.0.0 independent verification script (zero external dependencies).
+# Extensa v1.0.0 independent verification script (inference is zero-Python;
+# Track 3 KLD scoring uses python3 stdlib or NumPy, or pass --skip-kld).
 # Reproduces on your own NVIDIA GPU:
 #   1. Plain B=1 decode throughput (no drafter, cold prompt)
 #   2. Lossless DFlash2 speculative decode speed (T=0.0 greedy + T=0.7 sampled, --spec-relaxed OFF)
@@ -47,9 +48,9 @@ usage() {
     cat <<'HELP'
 Usage: ./scripts/reproduce_v1.sh --model <model_dir> [options]
 
-Reproduces Extensa v1.0.0 claims on your local NVIDIA GPU without Python
-dependencies: plain decode, lossless DFlash2 speedup, KLD vs BF16-dense +
-INT8 KV gold (EXTENSA_DENSE_BF16=1 on Qwen4-35B-A3B-NVFP4)
+Reproduces Extensa v1.0.0 claims on your local NVIDIA GPU: plain decode,
+lossless DFlash2 speedup, KLD vs BF16-dense + INT8 KV gold (EXTENSA_DENSE_BF16=1
+on Qwen4-35B-A3B-NVFP4; uses python3 stdlib or NumPy, or pass --skip-kld)
 and 0 MiB sleep/wake VRAM release.
 
 Required (unless --dry-run):
@@ -497,7 +498,7 @@ PYEOF
         return $?
     fi
 
-    # Zero-Python fallback: verify exact dump alignment and report files for offline eval.
+    # Without python3, numeric KLD cannot be verified; never report a false PASS.
     local sg sc
     sg=$(wc -c < "$gold")
     sc=$(wc -c < "$cand")
@@ -505,9 +506,9 @@ PYEOF
         printf '{"error":"dump size mismatch","gold_bytes":%s,"cand_bytes":%s}\n' "$sg" "$sc"
         return 1
     fi
-    printf '{"rows":%d,"gold_bytes":%s,"cand_bytes":%s,"note":"python3 not installed; run tools/eval_kld.py on saved dumps"}\n' \
+    printf '{"error":"python3 required for KLD scoring (install python3 or pass --skip-kld)","rows":%d,"gold_bytes":%s,"cand_bytes":%s}\n' \
         "$(( sg / 993280 ))" "$sg" "$sc"
-    return 0
+    return 2
 }
 
 # Prepare workdir and deterministic prompts.
@@ -691,25 +692,32 @@ OVERALL_FAIL=0
 
 if (( ! SKIP_KLD )); then
     note "=== Track 3: KLD Fidelity vs BF16-dense + INT8 KV Gold (gate <= ${KLD_LIMIT}) ==="
-    note "dumping BF16-dense + INT8 KV gold logits (EXTENSA_DENSE_BF16=1 on Qwen4-35B-A3B-NVFP4) from: $KLD_INPUT"
-    note "Both gold and candidate use the optional --lora adapter when supplied; this measures the engine quantization delta, not LoRA policy KL."
-    EXTENSA_DENSE_BF16=1 "${CMD_KLD_GOLD[@]}" 2> "$WORK_DIR/track3_gold.stderr"
-    note "dumping candidate logits (--kv-mode ${KV_MODE})..."
-    "${CMD_KLD_CAND[@]}" 2> "$WORK_DIR/track3_cand.stderr"
-
-    if KLD_JSON=$(evaluate_kld "$WORK_DIR/gold.f32" "$WORK_DIR/cand.f32"); then
-        KLD_STATUS="PASS"
-    else
-        KLD_STATUS="FAIL"
+    if ! command -v python3 >/dev/null 2>&1; then
+        KLD_STATUS="UNVERIFIED (python3 required)"
+        KLD_JSON='{"error":"python3 required for KLD scoring; install python3 or pass --skip-kld"}'
         OVERALL_FAIL=1
+        note "KLD result ($KLD_STATUS): $KLD_JSON"
+    else
+        note "dumping BF16-dense + INT8 KV gold logits (EXTENSA_DENSE_BF16=1 on Qwen4-35B-A3B-NVFP4) from: $KLD_INPUT"
+        note "Both gold and candidate use the optional --lora adapter when supplied; this measures the engine quantization delta, not LoRA policy KL."
+        EXTENSA_DENSE_BF16=1 "${CMD_KLD_GOLD[@]}" 2> "$WORK_DIR/track3_gold.stderr"
+        note "dumping candidate logits (--kv-mode ${KV_MODE})..."
+        "${CMD_KLD_CAND[@]}" 2> "$WORK_DIR/track3_cand.stderr"
+
+        if KLD_JSON=$(evaluate_kld "$WORK_DIR/gold.f32" "$WORK_DIR/cand.f32"); then
+            KLD_STATUS="PASS"
+        else
+            KLD_STATUS="FAIL"
+            OVERALL_FAIL=1
+        fi
+        KLD_MEAN=$(json_number kld)
+        KLD_P95=$(json_number p95)
+        KLD_MAX=$(json_number max)
+        [[ -n "$KLD_MEAN" ]] || KLD_MEAN="n/a"
+        [[ -n "$KLD_P95" ]] || KLD_P95="n/a"
+        [[ -n "$KLD_MAX" ]] || KLD_MAX="n/a"
+        note "KLD result ($KLD_STATUS): $KLD_JSON"
     fi
-    KLD_MEAN=$(json_number kld)
-    KLD_P95=$(json_number p95)
-    KLD_MAX=$(json_number max)
-    [[ -n "$KLD_MEAN" ]] || KLD_MEAN="n/a"
-    [[ -n "$KLD_P95" ]] || KLD_P95="n/a"
-    [[ -n "$KLD_MAX" ]] || KLD_MAX="n/a"
-    note "KLD result ($KLD_STATUS): $KLD_JSON"
 else
     note "=== Track 3: KLD Fidelity SKIPPED (--skip-kld) ==="
 fi

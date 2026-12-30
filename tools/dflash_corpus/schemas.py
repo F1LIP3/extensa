@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Multi-harness tool schema adapters for Extensa v05 rollouts and evaluation.
+"""Multi-harness tool schema adapters for Extensa agentic corpus building.
 
-Wraps the same underlying sandbox executor behind three coding-agent schemas
-plus a plain non-tool anchor schema so v05 never overfits Pi 1.10.0:
-  - pi          (75% of agentic tasks): read, write, edit, bash
-  - claude_code (12.5% of agentic tasks): Read, Write, Edit, Bash
-  - codex       (12.5% of agentic tasks): shell, apply_patch
-  - plain       (anchor tasks): no tools, direct code/math completion
+Normalizes three coding-agent schemas plus a plain non-tool schema:
+  - pi          : read, write, edit, bash
+  - claude_code : Read, Write, Edit, Bash
+  - codex       : shell, apply_patch
+  - plain       : no tools, direct code/math completion
 
 All schemas normalize to canonical sandbox actions:
   {"op": "read"|"write"|"edit"|"bash"|"patch", ...}
