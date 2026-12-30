@@ -76,7 +76,7 @@ public:
 
     // Allocate a slot in the smallest class `c` with `class_bytes[c] >= record_bytes`,
     // copy `record_bytes` from `src_compact`, and record `owner_gid`.
-    // Returns encoded handle `(class_idx << 24) | local_idx`, or `kInvalidSlot` if budget full.
+    // Returns encoded handle `(class_idx << 28) | (chunk_idx << 14) | slot_idx`, or `kInvalidSlot` if full.
     uint32_t allocate_and_copy(const uint8_t* src_compact, size_t record_bytes, uint32_t owner_gid);
 
     // Free a previously allocated handle so its slot can be reused in O(1).
@@ -103,27 +103,43 @@ public:
     size_t class_slot_bytes(uint32_t cls) const noexcept {
         return (cls < kNumClasses) ? class_bytes_[cls] : 0u;
     }
+    uint32_t class_for_bytes(size_t record_bytes) const noexcept { return choose_class(record_bytes); }
+    static uint32_t handle_size_class(uint32_t h) noexcept {
+        return (h == kInvalidSlot) ? kNumClasses : handle_class(h);
+    }
+    size_t min_chunk_bytes_for_class(uint32_t cls) const noexcept;
+    bool has_capacity_in_or_above(uint32_t min_cls) const noexcept;
+    uint64_t reclaim_empty_chunks(uint64_t min_bytes_needed = UINT64_MAX) noexcept;
+    bool pick_drain_chunk(uint32_t max_cls_exclusive,
+                          std::vector<uint32_t>& out_resident_gids,
+                          std::span<const uint32_t> gid_last_hit_round = {},
+                          uint32_t current_round = 0u,
+                          uint32_t lock_rounds = 0u) const;
 
 private:
+    static constexpr uint32_t kMaxChunksPerClass = 16382u;
+    static constexpr uint32_t kMaxSlotsPerChunk = 16383u;
+
     struct Chunk {
         uint8_t* base{nullptr};
         size_t bytes{0u};
         uint32_t slots{0u};
+        uint32_t live_slots{0u};
+        std::vector<uint32_t> free_slots;
+        std::vector<uint32_t> owners;
+        std::vector<uint32_t> payload_bytes;
     };
 
     struct SizeClass {
         std::vector<Chunk> chunks;
-        std::vector<uint32_t> free_slots;
-        std::vector<uint32_t> owners;
-        std::vector<uint32_t> payload_bytes;
-        uint32_t total_slots{0u};
     };
 
-    static constexpr uint32_t pack_handle(uint32_t cls, uint32_t local) noexcept {
-        return (cls << 24) | (local & 0x00FFFFFFu);
+    static constexpr uint32_t pack_handle(uint32_t cls, uint32_t chunk_idx, uint32_t slot) noexcept {
+        return ((cls & 0xFu) << 28) | ((chunk_idx & 0x3FFFu) << 14) | (slot & 0x3FFFu);
     }
-    static constexpr uint32_t handle_class(uint32_t h) noexcept { return h >> 24; }
-    static constexpr uint32_t handle_local(uint32_t h) noexcept { return h & 0x00FFFFFFu; }
+    static constexpr uint32_t handle_class(uint32_t h) noexcept { return h >> 28; }
+    static constexpr uint32_t handle_chunk(uint32_t h) noexcept { return (h >> 14) & 0x3FFFu; }
+    static constexpr uint32_t handle_slot(uint32_t h) noexcept { return h & 0x3FFFu; }
 
     uint32_t choose_class(size_t record_bytes) const noexcept;
     bool grow_class(uint32_t cls);
@@ -192,8 +208,22 @@ public:
 
 private:
     static constexpr size_t kAlign = 4096u;
+    struct EofReadReq {
+        uint32_t shard_index;
+        uint64_t offset;
+        uint32_t nbytes;
+        uint8_t* dst;
+    };
+    bool read_eof_span_buffered(uint32_t shard_idx, uint64_t offset, uint32_t nbytes,
+                                uint8_t* dst, std::string& err);
 
     IoUringStore store_;
+    std::vector<uint64_t> shard_sizes_;
+#ifdef _WIN32
+    std::vector<void*> buffered_handles_;
+#else
+    std::vector<int> buffered_fds_;
+#endif
     std::vector<ExpertShardLoc> locs_;
     uint32_t latent_dim_{0u};
     uint32_t inter_dim_{0u};
@@ -201,6 +231,10 @@ private:
     uint8_t* aligned_scratch_{nullptr};
     size_t scratch_per_expert_{0u};
     size_t part_stride_[4]{};
+    size_t part_expected_bytes_[4]{};
+    std::vector<IoReadReq> io_reqs_;
+    std::vector<EofReadReq> eof_reqs_;
+    std::vector<const uint8_t*> part_ptrs_;
     bool open_{false};
     uint64_t bytes_read_{0ull};
     uint64_t experts_read_{0ull};
@@ -412,6 +446,10 @@ public:
     // Commit one completed post-ingest refill item into its VRAM slot (releasing its RAM handle if from_ram).
     bool commit_post_ingest_refill(const PostIngestRefillItem& item);
 
+    // Explicitly conclude the post-ingest refill phase (clears vacated_vram_count_ even on partial
+    // refill so idle-tail promotions immediately resume to populate any remaining empty VRAM slots).
+    void finish_post_ingest_refill() noexcept;
+
     // Accessors & strict invariant checker.
     ExpertTier tier_of(uint32_t gid) const noexcept { return tier_[gid]; }
     int32_t vram_slot_of(uint32_t gid) const noexcept { return vram_slot_[gid]; }
@@ -431,7 +469,8 @@ public:
     bool verify_invariants(std::string& err) const;
 
 private:
-    bool evict_one_ram_victim();
+    bool evict_one_ram_victim(uint32_t min_class = 0u);
+    bool evict_specific_ram_gid(uint32_t victim_gid);
     void bump_lrfu(uint32_t gid) noexcept;
 
     TierManagerConfig cfg_{};
@@ -458,9 +497,21 @@ private:
     std::vector<int32_t> gid_to_ram_pos_;
     std::vector<uint32_t> gid_last_hit_round_;
 
-    // Reusable scratch for on-the-fly compact encoding & cold fetch.
+    // Reusable scratch for on-the-fly compact encoding, cold fetch, drain & promotions (zero hot-path malloc!).
+    struct PromoCand {
+        uint32_t gid;
+        float score;
+    };
     std::vector<uint8_t> encode_buf_;
     std::vector<std::vector<uint8_t>> batch_encode_bufs_;
+    std::vector<uint32_t> drain_gids_;
+    std::vector<uint32_t> miss_unique_gids_;
+    std::vector<uint32_t> miss_map_idx_;
+    std::vector<uint8_t*> miss_dst_ptrs_;
+    std::vector<size_t> miss_enc_bytes_;
+    std::vector<PromoCand> promo_cands_;
+    std::vector<uint32_t> promo_empty_slots_;
+    std::vector<uint32_t> promo_popped_victims_;
 
     // 3-Tier prefill vacation state (`SlotLender(vacate_drop=true)`).
     uint32_t vacated_vram_count_{0u};

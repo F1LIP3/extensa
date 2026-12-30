@@ -236,7 +236,7 @@ private:
     void worker_loop(uint32_t tid);
     void execute_tasks(uint32_t tid);
     void reduce_job_outputs();
-    void touch_warm_list_step(uint32_t tid);
+    void touch_warm_list_step(uint32_t tid, uint64_t seen_epoch);
     void dispatch_job(bool sync_on_caller);
     void prepare_inputs(const float* x_batch, const uint16_t* x_batch_bf16,
                         uint32_t batch, uint32_t latent_dim);
@@ -343,9 +343,10 @@ private:
 
     // Lock-free WarmList (next-layer L3 pre-warming while spinning).
     static constexpr uint32_t kMaxWarmRecords = 16u;
-    const uint8_t* warm_ptrs_[kMaxWarmRecords]{};
+    std::atomic<const uint8_t*> warm_ptrs_[kMaxWarmRecords]{};
     std::atomic<uint32_t> warm_count_{0u};
     std::atomic<uint64_t> warm_gen_{0ull};
+    alignas(64) std::atomic<uint32_t> warm_active_{0u};
 };
 
 }  // namespace extensa::ops

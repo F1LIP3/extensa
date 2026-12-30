@@ -3,6 +3,7 @@
 // HotEmbeddingCache (192 MiB pread + POSIX_FADV_DONTNEED), and ExpertTierManager (B7 LRFU + SlotLender).
 
 #include "extensa/kit/expert_tier_manager.hpp"
+#include "extensa/core/assert.hpp"
 #include "extensa/core/win_compat.hpp"
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #else
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -95,10 +97,6 @@ void CompactRamArena::release() {
             ch.base = nullptr;
         }
         sc.chunks.clear();
-        sc.free_slots.clear();
-        sc.owners.clear();
-        sc.payload_bytes.clear();
-        sc.total_slots = 0u;
     }
     allocated_bytes_ = 0ull;
     live_payload_bytes_ = 0ull;
@@ -113,53 +111,143 @@ uint32_t CompactRamArena::choose_class(size_t record_bytes) const noexcept {
     return kNumClasses;
 }
 
+size_t CompactRamArena::min_chunk_bytes_for_class(uint32_t cls) const noexcept {
+    if (cls >= kNumClasses) return 0u;
+    return align_up_sz(class_bytes_[cls], 4096u);
+}
+
+bool CompactRamArena::has_capacity_in_or_above(uint32_t min_cls) const noexcept {
+    for (uint32_t c = min_cls; c < kNumClasses; ++c) {
+        for (const Chunk& ch : classes_[c].chunks) {
+            if (ch.base != nullptr && ch.slots > 0u) return true;
+        }
+    }
+    return false;
+}
+
+uint64_t CompactRamArena::reclaim_empty_chunks(uint64_t min_bytes_needed) noexcept {
+    uint64_t freed = 0ull;
+    for (uint32_t c = 0u; c < kNumClasses; ++c) {
+        for (Chunk& ch : classes_[c].chunks) {
+            if (ch.base != nullptr && ch.live_slots == 0u) {
+                extensa::compat::aligned_free_bytes(ch.base);
+                const uint64_t bytes = ch.bytes;
+                EXTENSA_ASSERT(allocated_bytes_ >= bytes);
+                allocated_bytes_ -= bytes;
+                freed += bytes;
+                ch = Chunk{};
+                if (freed >= min_bytes_needed) return freed;
+            }
+        }
+    }
+    return freed;
+}
+
+bool CompactRamArena::pick_drain_chunk(uint32_t max_cls_exclusive,
+                                       std::vector<uint32_t>& out_resident_gids,
+                                       std::span<const uint32_t> gid_last_hit_round,
+                                       uint32_t current_round,
+                                       uint32_t lock_rounds) const {
+    out_resident_gids.clear();
+    const uint32_t limit = std::min(max_cls_exclusive, kNumClasses);
+    uint32_t best_cls = kNumClasses;
+    size_t best_chunk = 0u;
+    uint32_t best_locked = UINT32_MAX;
+    uint32_t best_live = UINT32_MAX;
+
+    // Prefer chunks with the fewest victim-locked residents first (never draining an active
+    // current-round batch before older chunks), then fewest total live residents.
+    for (uint32_t c = 0u; c < limit; ++c) {
+        const auto& chunks = classes_[c].chunks;
+        for (size_t ci = 0u; ci < chunks.size(); ++ci) {
+            const Chunk& ch = chunks[ci];
+            if (ch.base == nullptr || ch.live_slots == 0u) continue;
+            uint32_t locked = 0u;
+            if (!gid_last_hit_round.empty()) {
+                for (uint32_t owner : ch.owners) {
+                    if (owner != kInvalidSlot && owner < gid_last_hit_round.size() &&
+                        is_slot_victim_locked(gid_last_hit_round[owner], current_round, lock_rounds)) {
+                        ++locked;
+                    }
+                }
+            }
+            if (locked < best_locked || (locked == best_locked && ch.live_slots < best_live)) {
+                best_locked = locked;
+                best_live = ch.live_slots;
+                best_cls = c;
+                best_chunk = ci;
+            }
+        }
+    }
+    if (best_cls >= limit) return false;
+
+    const Chunk& ch = classes_[best_cls].chunks[best_chunk];
+    out_resident_gids.reserve(ch.live_slots);
+    for (uint32_t owner : ch.owners) {
+        if (owner != kInvalidSlot) out_resident_gids.push_back(owner);
+    }
+    return !out_resident_gids.empty();
+}
+
 bool CompactRamArena::grow_class(uint32_t cls) {
     if (cls >= kNumClasses) return false;
     const size_t stride = class_bytes_[cls];
-    if (stride == 0u || allocated_bytes_ >= budget_bytes_) return false;
-    const uint64_t rem = budget_bytes_ - allocated_bytes_;
-    if (rem < stride) return false;
+    const size_t min_bytes = min_chunk_bytes_for_class(cls);
+    if (stride == 0u || min_bytes == 0u) return false;
 
-    const uint64_t want_bytes = std::min<uint64_t>(rem, std::max<uint64_t>(chunk_bytes_, stride));
-    const uint32_t n_slots = static_cast<uint32_t>(want_bytes / stride);
+    // Reclaim any empty chunks from other classes before declaring budget full!
+    if (allocated_bytes_ + min_bytes > budget_bytes_) {
+        const uint64_t deficit = (allocated_bytes_ + min_bytes) - budget_bytes_;
+        reclaim_empty_chunks(deficit);
+    }
+    if (allocated_bytes_ + min_bytes > budget_bytes_) return false;
+
+    const uint64_t rem = budget_bytes_ - allocated_bytes_;
+    const uint64_t want_bytes = std::min<uint64_t>(rem, std::max<uint64_t>(chunk_bytes_, min_bytes));
+    uint32_t n_slots = static_cast<uint32_t>(std::min<uint64_t>(want_bytes / stride, kMaxSlotsPerChunk));
     if (n_slots == 0u) return false;
 
-    const size_t alloc_bytes = align_up_sz(static_cast<size_t>(n_slots) * stride, 4096u);
+    size_t alloc_bytes = align_up_sz(static_cast<size_t>(n_slots) * stride, 4096u);
     if (allocated_bytes_ + alloc_bytes > budget_bytes_) {
-        const uint32_t fit_slots = static_cast<uint32_t>((rem & ~4095ull) / stride);
-        if (fit_slots == 0u) return false;
-        const size_t fit_bytes = align_up_sz(static_cast<size_t>(fit_slots) * stride, 4096u);
-        if (allocated_bytes_ + fit_bytes > budget_bytes_) return false;
-        void* mem = extensa::compat::aligned_alloc_bytes(4096u, fit_bytes);
-        if (!mem) return false;
-        extensa::compat::advise_hugepage(mem, fit_bytes);
-        SizeClass& sc = classes_[cls];
-        const uint32_t base_idx = sc.total_slots;
-        sc.chunks.push_back(Chunk{static_cast<uint8_t*>(mem), fit_bytes, fit_slots});
-        sc.total_slots += fit_slots;
-        sc.owners.resize(sc.total_slots, kInvalidSlot);
-        sc.payload_bytes.resize(sc.total_slots, 0u);
-        sc.free_slots.reserve(sc.free_slots.size() + fit_slots);
-        for (uint32_t i = fit_slots; i > 0u; --i) {
-            sc.free_slots.push_back(base_idx + (i - 1u));
+        const uint64_t rem_4k = rem & ~4095ull;
+        n_slots = static_cast<uint32_t>(std::min<uint64_t>(rem_4k / stride, kMaxSlotsPerChunk));
+        if (n_slots == 0u) return false;
+        alloc_bytes = align_up_sz(static_cast<size_t>(n_slots) * stride, 4096u);
+        if (allocated_bytes_ + alloc_bytes > budget_bytes_) return false;
+    }
+
+    SizeClass& sc = classes_[cls];
+    uint32_t reuse_idx = kMaxChunksPerClass;
+    for (uint32_t ci = 0u; ci < static_cast<uint32_t>(sc.chunks.size()); ++ci) {
+        if (sc.chunks[ci].base == nullptr) {
+            reuse_idx = ci;
+            break;
         }
-        allocated_bytes_ += fit_bytes;
-        return true;
+    }
+    if (reuse_idx == kMaxChunksPerClass && sc.chunks.size() >= kMaxChunksPerClass) {
+        return false;
     }
 
     void* mem = extensa::compat::aligned_alloc_bytes(4096u, alloc_bytes);
     if (!mem) return false;
     extensa::compat::advise_hugepage(mem, alloc_bytes);
 
-    SizeClass& sc = classes_[cls];
-    const uint32_t base_idx = sc.total_slots;
-    sc.chunks.push_back(Chunk{static_cast<uint8_t*>(mem), alloc_bytes, n_slots});
-    sc.total_slots += n_slots;
-    sc.owners.resize(sc.total_slots, kInvalidSlot);
-    sc.payload_bytes.resize(sc.total_slots, 0u);
-    sc.free_slots.reserve(sc.free_slots.size() + n_slots);
+    Chunk ch{};
+    ch.base = static_cast<uint8_t*>(mem);
+    ch.bytes = alloc_bytes;
+    ch.slots = n_slots;
+    ch.live_slots = 0u;
+    ch.owners.assign(n_slots, kInvalidSlot);
+    ch.payload_bytes.assign(n_slots, 0u);
+    ch.free_slots.reserve(n_slots);
     for (uint32_t i = n_slots; i > 0u; --i) {
-        sc.free_slots.push_back(base_idx + (i - 1u));
+        ch.free_slots.push_back(i - 1u);
+    }
+
+    if (reuse_idx < sc.chunks.size()) {
+        sc.chunks[reuse_idx] = std::move(ch);
+    } else {
+        sc.chunks.push_back(std::move(ch));
     }
     allocated_bytes_ += alloc_bytes;
     return true;
@@ -170,67 +258,81 @@ uint32_t CompactRamArena::allocate_and_copy(const uint8_t* src_compact, size_t r
     const uint32_t base_cls = choose_class(record_bytes);
     if (base_cls >= kNumClasses) return kInvalidSlot;
 
+    auto find_free_chunk = [&](uint32_t cls) -> uint32_t {
+        const auto& chunks = classes_[cls].chunks;
+        for (uint32_t ci = 0u; ci < static_cast<uint32_t>(chunks.size()); ++ci) {
+            if (chunks[ci].base != nullptr && !chunks[ci].free_slots.empty()) return ci;
+        }
+        return kMaxChunksPerClass;
+    };
+
     // 1. Prefer an existing free slot in `base_cls`.
     uint32_t chosen_cls = base_cls;
-    if (classes_[chosen_cls].free_slots.empty()) {
-        // 2. Try growing `base_cls` if budget allows.
-        if (!grow_class(chosen_cls)) {
-            // 3. Fallback: borrow a free slot from the next larger class that already has space.
-            chosen_cls = kNumClasses;
-            for (uint32_t c = base_cls + 1u; c < kNumClasses; ++c) {
-                if (!classes_[c].free_slots.empty()) {
-                    chosen_cls = c;
-                    break;
-                }
-            }
-            if (chosen_cls >= kNumClasses) return kInvalidSlot;
+    uint32_t chosen_chunk = find_free_chunk(chosen_cls);
+    if (chosen_chunk == kMaxChunksPerClass) {
+        // 2. Try growing `base_cls` (reclaiming empty chunks from other classes automatically if needed).
+        if (grow_class(chosen_cls)) {
+            chosen_chunk = find_free_chunk(chosen_cls);
         }
     }
+    if (chosen_chunk == kMaxChunksPerClass) {
+        // 3. Fallback: borrow a free slot from the next larger class that already has space.
+        for (uint32_t c = base_cls + 1u; c < kNumClasses; ++c) {
+            const uint32_t ci = find_free_chunk(c);
+            if (ci != kMaxChunksPerClass) {
+                chosen_cls = c;
+                chosen_chunk = ci;
+                break;
+            }
+        }
+    }
+    if (chosen_chunk == kMaxChunksPerClass) return kInvalidSlot;
 
-    SizeClass& sc = classes_[chosen_cls];
-    const uint32_t local = sc.free_slots.back();
-    sc.free_slots.pop_back();
-    sc.owners[local] = owner_gid;
-    sc.payload_bytes[local] = static_cast<uint32_t>(record_bytes);
+    Chunk& ch = classes_[chosen_cls].chunks[chosen_chunk];
+    const uint32_t slot = ch.free_slots.back();
+    ch.free_slots.pop_back();
+    ch.owners[slot] = owner_gid;
+    ch.payload_bytes[slot] = static_cast<uint32_t>(record_bytes);
+    ++ch.live_slots;
 
-    const uint32_t handle = pack_handle(chosen_cls, local);
-    uint8_t* dst = record_ptr_mut(handle);
+    EXTENSA_ASSERT(chosen_cls < kNumClasses && chosen_chunk < kMaxChunksPerClass && slot < kMaxSlotsPerChunk);
+    EXTENSA_ASSERT(record_bytes <= class_bytes_[chosen_cls]);
+    uint8_t* dst = ch.base + static_cast<size_t>(slot) * class_bytes_[chosen_cls];
     std::memcpy(dst, src_compact, record_bytes);
     live_payload_bytes_ += record_bytes;
     ++live_count_;
+    const uint32_t handle = pack_handle(chosen_cls, chosen_chunk, slot);
+    EXTENSA_ASSERT(handle != kInvalidSlot);
     return handle;
 }
 
 void CompactRamArena::free_slot(uint32_t handle) noexcept {
     if (handle == kInvalidSlot) return;
     const uint32_t cls = handle_class(handle);
-    const uint32_t local = handle_local(handle);
-    if (cls >= kNumClasses) return;
-    SizeClass& sc = classes_[cls];
-    if (local >= sc.total_slots || sc.owners[local] == kInvalidSlot) return;
+    const uint32_t ci = handle_chunk(handle);
+    const uint32_t slot = handle_slot(handle);
+    if (cls >= kNumClasses || ci >= classes_[cls].chunks.size()) return;
+    Chunk& ch = classes_[cls].chunks[ci];
+    if (!ch.base || slot >= ch.slots || ch.owners[slot] == kInvalidSlot) return;
 
-    live_payload_bytes_ -= sc.payload_bytes[local];
-    sc.owners[local] = kInvalidSlot;
-    sc.payload_bytes[local] = 0u;
-    sc.free_slots.push_back(local);
+    EXTENSA_ASSERT(ch.live_slots > 0u && live_count_ > 0u && ch.free_slots.size() < ch.slots);
+    live_payload_bytes_ -= ch.payload_bytes[slot];
+    ch.owners[slot] = kInvalidSlot;
+    ch.payload_bytes[slot] = 0u;
+    ch.free_slots.push_back(slot);
+    --ch.live_slots;
     --live_count_;
 }
 
 const uint8_t* CompactRamArena::record_ptr(uint32_t handle) const noexcept {
     if (handle == kInvalidSlot) return nullptr;
     const uint32_t cls = handle_class(handle);
-    uint32_t local = handle_local(handle);
-    if (cls >= kNumClasses) return nullptr;
-    const SizeClass& sc = classes_[cls];
-    if (local >= sc.total_slots) return nullptr;
-    const size_t stride = class_bytes_[cls];
-    for (const Chunk& ch : sc.chunks) {
-        if (local < ch.slots) {
-            return ch.base + static_cast<size_t>(local) * stride;
-        }
-        local -= ch.slots;
-    }
-    return nullptr;
+    const uint32_t ci = handle_chunk(handle);
+    const uint32_t slot = handle_slot(handle);
+    if (cls >= kNumClasses || ci >= classes_[cls].chunks.size()) return nullptr;
+    const Chunk& ch = classes_[cls].chunks[ci];
+    if (!ch.base || slot >= ch.slots) return nullptr;
+    return ch.base + static_cast<size_t>(slot) * class_bytes_[cls];
 }
 
 uint8_t* CompactRamArena::record_ptr_mut(uint32_t handle) noexcept {
@@ -240,9 +342,12 @@ uint8_t* CompactRamArena::record_ptr_mut(uint32_t handle) noexcept {
 uint32_t CompactRamArena::record_owner(uint32_t handle) const noexcept {
     if (handle == kInvalidSlot) return kInvalidSlot;
     const uint32_t cls = handle_class(handle);
-    const uint32_t local = handle_local(handle);
-    if (cls >= kNumClasses || local >= classes_[cls].total_slots) return kInvalidSlot;
-    return classes_[cls].owners[local];
+    const uint32_t ci = handle_chunk(handle);
+    const uint32_t slot = handle_slot(handle);
+    if (cls >= kNumClasses || ci >= classes_[cls].chunks.size()) return kInvalidSlot;
+    const Chunk& ch = classes_[cls].chunks[ci];
+    if (!ch.base || slot >= ch.slots) return kInvalidSlot;
+    return ch.owners[slot];
 }
 
 size_t CompactRamArena::slot_capacity_bytes(uint32_t handle) const noexcept {
@@ -253,7 +358,11 @@ size_t CompactRamArena::slot_capacity_bytes(uint32_t handle) const noexcept {
 
 bool CompactRamArena::expand_to_canonical(uint32_t handle, uint8_t* dst_canonical, size_t dst_capacity) const {
     const uint8_t* rec = record_ptr(handle);
-    if (!rec) return false;
+    const size_t cap = slot_capacity_bytes(handle);
+    if (!rec || cap < sizeof(extensa::ops::CompactMxfp4Header)) return false;
+    extensa::ops::CompactMxfp4Header hdr{};
+    std::memcpy(&hdr, rec, sizeof(hdr));
+    if (hdr.total_bytes > cap) return false;
     return extensa::ops::compact_mxfp4_decode_canonical(rec, dst_canonical, dst_capacity);
 }
 
@@ -294,6 +403,11 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
     const size_t w2_bytes = static_cast<size_t>(latent_dim) * (inter_dim / 2u);
     const size_t w2_sc_bytes = static_cast<size_t>(latent_dim) * (inter_dim / 32u);
 
+    part_expected_bytes_[0] = w1_bytes;
+    part_expected_bytes_[1] = w1_sc_bytes;
+    part_expected_bytes_[2] = w2_bytes;
+    part_expected_bytes_[3] = w2_sc_bytes;
+
     // Every part buffer reserves +8192 B (head alignment <= 4095 B + tail rounding <= 4095 B)
     // so arbitrary unaligned safetensors offsets always issue 4 KiB-aligned O_DIRECT DMA!
     part_stride_[0] = align_up_sz(w1_bytes + 2u * kAlign, kAlign);
@@ -321,7 +435,55 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
         return false;
     }
 
+    // Open buffered file descriptors/handles & stat exact byte sizes so tensors ending near an
+    // unpadded non-4K-multiple `.safetensors` EOF never trigger O_DIRECT short reads.
+    shard_sizes_.assign(shard_paths.size(), 0ull);
+#ifdef _WIN32
+    buffered_handles_.assign(shard_paths.size(), nullptr);
+    for (size_t s = 0u; s < shard_paths.size(); ++s) {
+        HANDLE h = ::CreateFileA(shard_paths[s].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            err = "SafetensorsColdReader: failed to open buffered handle for " + shard_paths[s];
+            close();
+            return false;
+        }
+        LARGE_INTEGER fsz{};
+        if (!::GetFileSizeEx(h, &fsz) || fsz.QuadPart < 0) {
+            ::CloseHandle(h);
+            err = "SafetensorsColdReader: GetFileSizeEx failed for " + shard_paths[s];
+            close();
+            return false;
+        }
+        buffered_handles_[s] = h;
+        shard_sizes_[s] = static_cast<uint64_t>(fsz.QuadPart);
+    }
+#else
+    buffered_fds_.assign(shard_paths.size(), -1);
+    for (size_t s = 0u; s < shard_paths.size(); ++s) {
+        const int fd = ::open(shard_paths[s].c_str(), O_RDONLY);
+        if (fd < 0) {
+            err = "SafetensorsColdReader: failed to open buffered fd for " + shard_paths[s] +
+                  ": " + std::strerror(errno);
+            close();
+            return false;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+            ::close(fd);
+            err = "SafetensorsColdReader: fstat failed for " + shard_paths[s];
+            close();
+            return false;
+        }
+        buffered_fds_[s] = fd;
+        shard_sizes_[s] = static_cast<uint64_t>(st.st_size);
+    }
+#endif
+
     locs_.assign(total_experts, ExpertShardLoc{});
+    io_reqs_.reserve(static_cast<size_t>(max_batch_experts) * 4u);
+    eof_reqs_.reserve(static_cast<size_t>(max_batch_experts) * 4u);
+    part_ptrs_.reserve(static_cast<size_t>(max_batch_experts) * 4u);
     latent_dim_ = latent_dim;
     inter_dim_ = inter_dim;
     max_batch_ = max_batch_experts;
@@ -331,10 +493,76 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
 
 void SafetensorsColdReader::close() {
     store_.close();
+#ifdef _WIN32
+    for (void* h : buffered_handles_) {
+        if (h != nullptr) ::CloseHandle(static_cast<HANDLE>(h));
+    }
+    buffered_handles_.clear();
+#else
+    for (int fd : buffered_fds_) {
+        if (fd >= 0) ::close(fd);
+    }
+    buffered_fds_.clear();
+#endif
+    shard_sizes_.clear();
     extensa::compat::aligned_free_bytes(aligned_scratch_);
     aligned_scratch_ = nullptr;
     locs_.clear();
+    io_reqs_.clear();
+    eof_reqs_.clear();
+    part_ptrs_.clear();
     open_ = false;
+}
+
+bool SafetensorsColdReader::read_eof_span_buffered(uint32_t shard_idx, uint64_t offset, uint32_t nbytes,
+                                                   uint8_t* dst, std::string& err) {
+#ifdef _WIN32
+    if (shard_idx >= buffered_handles_.size() || buffered_handles_[shard_idx] == nullptr) {
+        err = "SafetensorsColdReader: invalid buffered shard handle";
+        return false;
+    }
+    HANDLE h = static_cast<HANDLE>(buffered_handles_[shard_idx]);
+    size_t done = 0u;
+    while (done < nbytes) {
+        const uint64_t cur_off = offset + done;
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(cur_off & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>(cur_off >> 32);
+        DWORD got = 0;
+        if (!::ReadFile(h, dst + done, static_cast<DWORD>(nbytes - done), &got, &ov) || got == 0) {
+            err = "SafetensorsColdReader: buffered EOF ReadFile failed";
+            return false;
+        }
+        done += got;
+    }
+    return true;
+#else
+    if (shard_idx >= buffered_fds_.size() || buffered_fds_[shard_idx] < 0) {
+        err = "SafetensorsColdReader: invalid buffered shard fd";
+        return false;
+    }
+    const int fd = buffered_fds_[shard_idx];
+    size_t done = 0u;
+    while (done < nbytes) {
+        const ssize_t r = ::pread(fd, dst + done, nbytes - done, static_cast<off_t>(offset + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            err = std::string("SafetensorsColdReader: buffered EOF pread failed: ") + std::strerror(errno);
+            return false;
+        }
+        if (r == 0) {
+            err = "SafetensorsColdReader: unexpected EOF on buffered read";
+            return false;
+        }
+        done += static_cast<size_t>(r);
+    }
+#if defined(POSIX_FADV_DONTNEED)
+    (void) ::posix_fadvise(fd, static_cast<off_t>(align_down_u64(offset, kAlign)),
+                           static_cast<off_t>(align_up_u64(nbytes + (offset & (kAlign - 1ull)), kAlign)),
+                           POSIX_FADV_DONTNEED);
+#endif
+    return true;
+#endif
 }
 
 void SafetensorsColdReader::register_expert(uint32_t gid, const ExpertShardLoc& loc) {
@@ -356,6 +584,10 @@ uint32_t SafetensorsColdReader::index_mistral5_archive(const SafeTensorsArchive&
         return true;
     };
 
+    if (moe_layer_indices.size() < num_moe_layers) {
+        err = "SafetensorsColdReader::index_mistral5_archive: moe_layer_indices shorter than num_moe_layers";
+        return 0u;
+    }
     uint32_t indexed = 0u;
     const uint32_t total_layers = num_moe_layers + (include_mtp ? 1u : 0u);
     for (uint32_t ord = 0u; ord < total_layers; ++ord) {
@@ -399,14 +631,12 @@ bool SafetensorsColdReader::fetch_and_compact_batch(const uint32_t* gids,
     }
 
     uint32_t done = 0u;
-    std::vector<IoReadReq> reqs;
-    std::vector<const uint8_t*> part_ptrs;
 
     while (done < count) {
         const uint32_t chunk = std::min<uint32_t>(max_batch_, count - done);
-        reqs.clear();
-        reqs.reserve(chunk * 4u);
-        part_ptrs.resize(chunk * 4u);
+        io_reqs_.clear();
+        eof_reqs_.clear();
+        part_ptrs_.resize(static_cast<size_t>(chunk) * 4u);
 
         for (uint32_t i = 0u; i < chunk; ++i) {
             const uint32_t gid = gids[done + i];
@@ -419,32 +649,56 @@ bool SafetensorsColdReader::fetch_and_compact_batch(const uint32_t* gids,
             uint8_t* base = aligned_scratch_ + static_cast<size_t>(i) * scratch_per_expert_;
             size_t part_off = 0u;
             for (int p = 0; p < 4; ++p) {
+                const uint32_t shard_idx = spans[p].shard_index;
                 const uint64_t raw_off = spans[p].file_offset;
+                const uint32_t nbytes = spans[p].nbytes;
+                if (nbytes != part_expected_bytes_[p]) {
+                    err = "SafetensorsColdReader: unexpected tensor span byte size for gid " + std::to_string(gid);
+                    return false;
+                }
+                if (shard_idx >= shard_sizes_.size() || nbytes > shard_sizes_[shard_idx] ||
+                    raw_off > shard_sizes_[shard_idx] - nbytes) {
+                    err = "SafetensorsColdReader: tensor span exceeds shard EOF for gid " + std::to_string(gid);
+                    return false;
+                }
                 const uint64_t aligned_off = align_down_u64(raw_off, kAlign);
                 const size_t head_skip = static_cast<size_t>(raw_off - aligned_off);
-                const uint64_t aligned_end = align_up_u64(raw_off + spans[p].nbytes, kAlign);
-                const uint32_t read_len = static_cast<uint32_t>(aligned_end - aligned_off);
+                const uint64_t aligned_end = align_up_u64(raw_off + nbytes, kAlign);
                 uint8_t* dst = base + part_off;
+                EXTENSA_ASSERT(head_skip + nbytes <= part_stride_[p]);
                 part_off += part_stride_[p];
 
-                IoReadReq r{};
-                r.file_index = spans[p].shard_index;
-                r.file_offset = aligned_off;
-                r.nbytes = read_len;
-                r.dst = dst;
-                reqs.push_back(r);
-                part_ptrs[i * 4u + p] = dst + head_skip;
-                bytes_read_ += read_len;
+                if (aligned_end <= shard_sizes_[shard_idx]) {
+                    const uint32_t read_len = static_cast<uint32_t>(aligned_end - aligned_off);
+                    EXTENSA_ASSERT(read_len <= part_stride_[p]);
+                    IoReadReq r{};
+                    r.file_index = shard_idx;
+                    r.file_offset = aligned_off;
+                    r.nbytes = read_len;
+                    r.dst = dst;
+                    io_reqs_.push_back(r);
+                    part_ptrs_[i * 4u + p] = dst + head_skip;
+                    bytes_read_ += read_len;
+                } else {
+                    // Span lies within final unpadded <4 KiB tail of shard: use buffered pread/ReadFile
+                    // instead of O_DIRECT past EOF (avoids short io_uring read on real HF safetensors!).
+                    eof_reqs_.push_back(EofReadReq{shard_idx, raw_off, nbytes, dst});
+                    part_ptrs_[i * 4u + p] = dst;
+                    bytes_read_ += nbytes;
+                }
             }
         }
 
-        // Submit all 4*chunk SQEs in ONE batched io_uring / IOCP call!
-        if (!store_.read_batch(reqs.data(), reqs.size(), err)) return false;
+        // Submit all 4K-aligned SQEs in ONE batched io_uring / IOCP call, then finish any unpadded EOF tail spans.
+        if (!io_reqs_.empty() && !store_.read_batch(io_reqs_.data(), io_reqs_.size(), err)) return false;
+        for (const EofReadReq& er : eof_reqs_) {
+            if (!read_eof_span_buffered(er.shard_index, er.offset, er.nbytes, er.dst, err)) return false;
+        }
 
         for (uint32_t i = 0u; i < chunk; ++i) {
             const size_t enc = extensa::ops::compact_mxfp4_encode_parts(
-                part_ptrs[i * 4u + 0u], part_ptrs[i * 4u + 1u],
-                part_ptrs[i * 4u + 2u], part_ptrs[i * 4u + 3u],
+                part_ptrs_[i * 4u + 0u], part_ptrs_[i * 4u + 1u],
+                part_ptrs_[i * 4u + 2u], part_ptrs_[i * 4u + 3u],
                 latent_dim_, inter_dim_,
                 out_compact_ptrs[done + i], out_buf_capacity);
             if (enc == 0u) {
@@ -546,14 +800,21 @@ bool HotEmbeddingCache::read_row_from_disk(uint32_t token_id, uint16_t* dst_bf16
     const size_t row_bytes = static_cast<size_t>(dim_) * sizeof(uint16_t);
     const uint64_t off = file_offset_ + static_cast<uint64_t>(token_id) * row_bytes;
 #ifdef _WIN32
-    OVERLAPPED ov{};
-    ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFull);
-    ov.OffsetHigh = static_cast<DWORD>(off >> 32);
-    DWORD got = 0;
-    if (!::ReadFile(static_cast<HANDLE>(file_handle_), dst_bf16, static_cast<DWORD>(row_bytes), &got, &ov) ||
-        got != static_cast<DWORD>(row_bytes)) {
-        err = "HotEmbeddingCache: ReadFile failed for token " + std::to_string(token_id);
-        return false;
+    size_t done = 0u;
+    uint8_t* out = reinterpret_cast<uint8_t*>(dst_bf16);
+    HANDLE h = static_cast<HANDLE>(file_handle_);
+    while (done < row_bytes) {
+        const uint64_t cur_off = off + done;
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(cur_off & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>(cur_off >> 32);
+        DWORD got = 0;
+        if (!::ReadFile(h, out + done, static_cast<DWORD>(row_bytes - done), &got, &ov) || got == 0) {
+            err = "HotEmbeddingCache: ReadFile failed for token " + std::to_string(token_id) +
+                  ": " + extensa::compat::win32_error_string(::GetLastError());
+            return false;
+        }
+        done += got;
     }
 #else
     size_t done = 0u;
@@ -571,8 +832,13 @@ bool HotEmbeddingCache::read_row_from_disk(uint32_t token_id, uint16_t* dst_bf16
         }
         done += static_cast<size_t>(n);
     }
-    // Keep OS page cache clean so cold embedding rows never steal RAM from CompactRamArena!
-    (void) ::posix_fadvise(fd_, static_cast<off_t>(off), static_cast<off_t>(row_bytes), POSIX_FADV_DONTNEED);
+#if defined(POSIX_FADV_DONTNEED)
+    // Drop aligned 4 KiB pages covering this row so cold embeddings never bloat the OS page cache!
+    constexpr uint64_t kPage = 4096ull;
+    const uint64_t page_off = align_down_u64(off, kPage);
+    const uint64_t page_len = align_up_u64(row_bytes + (off & (kPage - 1ull)), kPage);
+    (void) ::posix_fadvise(fd_, static_cast<off_t>(page_off), static_cast<off_t>(page_len), POSIX_FADV_DONTNEED);
+#endif
 #endif
     stats_.bytes_read += row_bytes;
     return true;
@@ -736,6 +1002,9 @@ bool ExpertTierManager::init(const TierManagerConfig& cfg, std::string& err) {
 
     const size_t max_rec = extensa::ops::compact_mxfp4_max_bytes(cfg.latent_dim, cfg.inter_dim);
     encode_buf_.resize(max_rec);
+    promo_cands_.reserve(total_experts_);
+    promo_empty_slots_.reserve(std::max(cfg.steady_promote_moves, cfg.burst_promote_moves));
+    promo_popped_victims_.reserve(std::max(cfg.steady_promote_moves, cfg.burst_promote_moves));
     vacated_vram_count_ = 0u;
     vacated_prior_gids_.clear();
     stats_ = TierStats{};
@@ -774,7 +1043,8 @@ bool ExpertTierManager::bind_initial_vram(uint32_t gid, uint32_t vram_slot, bool
     vram_pinned_[gid] = pinned ? 1u : 0u;
     ++vram_resident_;
     if (!pinned) {
-        vram_policy_.on_admit(vram_slot, gid, current_round_);
+        vram_policy_.touch_slot_round(vram_slot, current_round_);
+        vram_policy_.push(vram_slot, vram_slot_to_gid_, vram_policy_.expert_lrfu);
     }
     return true;
 }
@@ -878,45 +1148,62 @@ void ExpertTierManager::classify_layer_picks(uint32_t layer,
     }
 }
 
-bool ExpertTierManager::evict_one_ram_victim() {
-    if (ram_resident_gids_.empty()) return false;
-    // Sample up to 64 candidates (or all if small) to find lowest-LRFU unlocked RAM victim in O(1) amortized.
-    const size_t n = ram_resident_gids_.size();
-    const size_t sample_step = (n > 64u) ? (n / 64u) : 1u;
-    size_t best_pos = n;
-    float best_score = 1e38f;
-    size_t fallback_pos = 0u;
-    float fallback_score = 1e38f;
-
-    for (size_t pos = 0u; pos < n; pos += sample_step) {
-        const uint32_t g = ram_resident_gids_[pos];
-        const float sc = vram_policy_.expert_lrfu[g];
-        if (sc < fallback_score) {
-            fallback_score = sc;
-            fallback_pos = pos;
-        }
-        if (is_slot_victim_locked(gid_last_hit_round_[g], current_round_, cfg_.victim_lock_rounds)) {
-            continue;
-        }
-        if (sc < best_score) {
-            best_score = sc;
-            best_pos = pos;
-        }
-    }
-    const size_t victim_pos = (best_pos < n) ? best_pos : fallback_pos;
-    const uint32_t victim_gid = ram_resident_gids_[victim_pos];
+bool ExpertTierManager::evict_specific_ram_gid(uint32_t victim_gid) {
+    if (victim_gid >= total_experts_ || tier_[victim_gid] != ExpertTier::Ram) return false;
+    const int32_t rpos = gid_to_ram_pos_[victim_gid];
+    if (rpos < 0 || static_cast<size_t>(rpos) >= ram_resident_gids_.size()) return false;
 
     ram_arena_.free_slot(ram_handle_[victim_gid]);
     ram_handle_[victim_gid] = CompactRamArena::kInvalidSlot;
     tier_[victim_gid] = ExpertTier::Ssd;
 
     const uint32_t last_gid = ram_resident_gids_.back();
-    ram_resident_gids_[victim_pos] = last_gid;
-    gid_to_ram_pos_[last_gid] = static_cast<int32_t>(victim_pos);
+    ram_resident_gids_[static_cast<size_t>(rpos)] = last_gid;
+    gid_to_ram_pos_[last_gid] = rpos;
     ram_resident_gids_.pop_back();
     gid_to_ram_pos_[victim_gid] = -1;
     ++stats_.ram_evictions;
     return true;
+}
+
+bool ExpertTierManager::evict_one_ram_victim(uint32_t min_class) {
+    if (ram_resident_gids_.empty()) return false;
+    const size_t n = ram_resident_gids_.size();
+    const size_t sample_step = (n > 64u) ? (n / 64u) : 1u;
+
+    auto find_victim = [&](size_t step) -> size_t {
+        size_t best_pos = n;
+        float best_score = 1e38f;
+        size_t fallback_pos = n;
+        float fallback_score = 1e38f;
+        for (size_t pos = 0u; pos < n; pos += step) {
+            const uint32_t g = ram_resident_gids_[pos];
+            if (min_class > 0u && CompactRamArena::handle_size_class(ram_handle_[g]) < min_class) {
+                continue;
+            }
+            const float sc = vram_policy_.expert_lrfu[g];
+            if (sc < fallback_score) {
+                fallback_score = sc;
+                fallback_pos = pos;
+            }
+            if (is_slot_victim_locked(gid_last_hit_round_[g], current_round_, cfg_.victim_lock_rounds)) {
+                continue;
+            }
+            if (sc < best_score) {
+                best_score = sc;
+                best_pos = pos;
+            }
+        }
+        return (best_pos < n) ? best_pos : fallback_pos;
+    };
+
+    size_t victim_pos = find_victim(sample_step);
+    // If strided sample missed rare high-class residents, do a full scan so we never fail to evict >= min_class.
+    if (victim_pos >= n && sample_step > 1u) {
+        victim_pos = find_victim(1u);
+    }
+    if (victim_pos >= n) return false;
+    return evict_specific_ram_gid(ram_resident_gids_[victim_pos]);
 }
 
 uint32_t ExpertTierManager::admit_compact_to_ram(uint32_t gid, const uint8_t* compact_rec, size_t compact_bytes) {
@@ -924,11 +1211,44 @@ uint32_t ExpertTierManager::admit_compact_to_ram(uint32_t gid, const uint8_t* co
     if (tier_[gid] == ExpertTier::Ram) return ram_handle_[gid];
     if (tier_[gid] == ExpertTier::Vram) return CompactRamArena::kInvalidSlot;  // Exclusive invariant!
 
+    const uint32_t base_cls = ram_arena_.class_for_bytes(compact_bytes);
+    if (base_cls >= CompactRamArena::kNumClasses) return CompactRamArena::kInvalidSlot;
+
     uint32_t handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
-    // Evict lowest-LRFU RAM residents if arena is full (try up to 4 victims across size classes).
-    for (int tries = 0; handle == CompactRamArena::kInvalidSlot && tries < 8; ++tries) {
-        if (!evict_one_ram_victim()) break;
-        handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
+    if (handle == CompactRamArena::kInvalidSlot) {
+        // Case 1: At least one chunk already exists in classes >= base_cls (just currently full).
+        // Evicting a single victim from classes >= base_cls immediately frees a compatible slot!
+        if (ram_arena_.has_capacity_in_or_above(base_cls)) {
+            if (evict_one_ram_victim(base_cls)) {
+                handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
+            }
+        }
+    }
+    if (handle == CompactRamArena::kInvalidSlot) {
+        // Case 2: All arena budget is currently committed to smaller-class chunks (< base_cls).
+        // Drain whole smaller-class chunk(s) and reclaim their backing memory so `base_cls` can grow
+        // without size-class starvation or deadlock!
+        const uint64_t need_bytes = ram_arena_.min_chunk_bytes_for_class(base_cls);
+        if (ram_arena_.budget_bytes() >= need_bytes) {
+            while (ram_arena_.allocated_bytes() + need_bytes > ram_arena_.budget_bytes()) {
+                const uint64_t deficit = (ram_arena_.allocated_bytes() + need_bytes) - ram_arena_.budget_bytes();
+                ram_arena_.reclaim_empty_chunks(deficit);
+                if (ram_arena_.allocated_bytes() + need_bytes <= ram_arena_.budget_bytes()) break;
+                if (!ram_arena_.pick_drain_chunk(base_cls, drain_gids_,
+                                                 gid_last_hit_round_, current_round_, cfg_.victim_lock_rounds)) {
+                    break;
+                }
+                for (uint32_t dg : drain_gids_) {
+                    evict_specific_ram_gid(dg);
+                }
+                const uint64_t post_deficit =
+                    (ram_arena_.allocated_bytes() + need_bytes > ram_arena_.budget_bytes())
+                        ? ((ram_arena_.allocated_bytes() + need_bytes) - ram_arena_.budget_bytes())
+                        : 0ull;
+                if (post_deficit > 0ull) ram_arena_.reclaim_empty_chunks(post_deficit);
+            }
+            handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
+        }
     }
     if (handle == CompactRamArena::kInvalidSlot) return CompactRamArena::kInvalidSlot;
 
@@ -948,63 +1268,67 @@ bool ExpertTierManager::fetch_and_admit_cold_misses(SafetensorsColdReader& cold_
     if (count == 0u) return true;
 
     // Deduplicate cold SSD gids in this batch so each missing expert is fetched ONCE.
-    std::vector<uint32_t> unique_gids;
-    std::vector<uint32_t> map_idx(count, 0u);
-    unique_gids.reserve(count);
+    miss_unique_gids_.clear();
+    miss_map_idx_.assign(count, 0u);
     for (uint32_t i = 0u; i < count; ++i) {
         const uint32_t g = miss_gids[i];
         if (g >= total_experts_) {
             err = "ExpertTierManager::fetch_and_admit_cold_misses: gid out of range";
             return false;
         }
+        gid_last_hit_round_[g] = current_round_;
         if (tier_[g] == ExpertTier::Ram) {
-            out_ram_handles[i] = ram_handle_[g];
-            map_idx[i] = UINT32_MAX;
+            miss_map_idx_[i] = UINT32_MAX;
             continue;
         }
-        uint32_t u = static_cast<uint32_t>(unique_gids.size());
-        for (uint32_t j = 0u; j < unique_gids.size(); ++j) {
-            if (unique_gids[j] == g) {
+        uint32_t u = static_cast<uint32_t>(miss_unique_gids_.size());
+        for (uint32_t j = 0u; j < miss_unique_gids_.size(); ++j) {
+            if (miss_unique_gids_[j] == g) {
                 u = j;
                 break;
             }
         }
-        if (u == unique_gids.size()) unique_gids.push_back(g);
-        map_idx[i] = u;
+        if (u == miss_unique_gids_.size()) miss_unique_gids_.push_back(g);
+        miss_map_idx_[i] = u;
     }
 
-    if (unique_gids.empty()) return true;
+    if (!miss_unique_gids_.empty()) {
+        const size_t max_rec = extensa::ops::compact_mxfp4_max_bytes(cfg_.latent_dim, cfg_.inter_dim);
+        if (batch_encode_bufs_.size() < miss_unique_gids_.size()) {
+            batch_encode_bufs_.resize(miss_unique_gids_.size());
+        }
+        miss_dst_ptrs_.resize(miss_unique_gids_.size());
+        for (size_t i = 0u; i < miss_unique_gids_.size(); ++i) {
+            if (batch_encode_bufs_[i].size() < max_rec) batch_encode_bufs_[i].resize(max_rec);
+            miss_dst_ptrs_[i] = batch_encode_bufs_[i].data();
+        }
+        miss_enc_bytes_.assign(miss_unique_gids_.size(), 0u);
 
-    const size_t max_rec = extensa::ops::compact_mxfp4_max_bytes(cfg_.latent_dim, cfg_.inter_dim);
-    if (batch_encode_bufs_.size() < unique_gids.size()) {
-        batch_encode_bufs_.resize(unique_gids.size());
-    }
-    std::vector<uint8_t*> dst_ptrs(unique_gids.size());
-    for (size_t i = 0u; i < unique_gids.size(); ++i) {
-        if (batch_encode_bufs_[i].size() < max_rec) batch_encode_bufs_[i].resize(max_rec);
-        dst_ptrs[i] = batch_encode_bufs_[i].data();
-    }
-    std::vector<size_t> enc_bytes(unique_gids.size(), 0u);
-
-    const uint64_t bytes_before = cold_reader.total_bytes_read();
-    if (!cold_reader.fetch_and_compact_batch(unique_gids.data(), static_cast<uint32_t>(unique_gids.size()),
-                                             dst_ptrs.data(), max_rec, enc_bytes.data(), err)) {
-        return false;
-    }
-    stats_.ssd_bytes_read += (cold_reader.total_bytes_read() - bytes_before);
-
-    std::vector<uint32_t> unique_handles(unique_gids.size(), CompactRamArena::kInvalidSlot);
-    for (size_t i = 0u; i < unique_gids.size(); ++i) {
-        unique_handles[i] = admit_compact_to_ram(unique_gids[i], dst_ptrs[i], enc_bytes[i]);
-        if (unique_handles[i] == CompactRamArena::kInvalidSlot) {
-            err = "ExpertTierManager: failed to admit cold miss into CompactRamArena";
+        const uint64_t bytes_before = cold_reader.total_bytes_read();
+        if (!cold_reader.fetch_and_compact_batch(miss_unique_gids_.data(),
+                                                 static_cast<uint32_t>(miss_unique_gids_.size()),
+                                                 miss_dst_ptrs_.data(), max_rec, miss_enc_bytes_.data(), err)) {
             return false;
         }
-    }
-    for (uint32_t i = 0u; i < count; ++i) {
-        if (map_idx[i] != UINT32_MAX) {
-            out_ram_handles[i] = unique_handles[map_idx[i]];
+        stats_.ssd_bytes_read += (cold_reader.total_bytes_read() - bytes_before);
+
+        for (size_t i = 0u; i < miss_unique_gids_.size(); ++i) {
+            const uint32_t h = admit_compact_to_ram(miss_unique_gids_[i], miss_dst_ptrs_[i], miss_enc_bytes_[i]);
+            if (h == CompactRamArena::kInvalidSlot) {
+                err = "ExpertTierManager: failed to admit cold miss into CompactRamArena";
+                return false;
+            }
         }
+    }
+    // Populate live RAM handles after the whole batch lands so chunk reclamation during admission
+    // can never leave a stale or reclaimed handle in out_ram_handles.
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t g = miss_gids[i];
+        if (tier_[g] != ExpertTier::Ram || ram_handle_[g] == CompactRamArena::kInvalidSlot) {
+            err = "ExpertTierManager: RAM arena too small to keep concurrent cold-miss batch resident";
+            return false;
+        }
+        out_ram_handles[i] = ram_handle_[g];
     }
     return true;
 }
@@ -1018,48 +1342,44 @@ void ExpertTierManager::plan_tail_promotions(uint32_t ssd_loads_this_round, std:
                                 : cfg_.steady_promote_moves;
     if (budget == 0u) return;
 
-    // Pick top-`budget` hottest RAM residents (partial selection).
-    struct Cand {
-        uint32_t gid;
-        float score;
-    };
-    std::vector<Cand> cands;
-    cands.reserve(ram_resident_gids_.size());
+    // Pick top-`budget` hottest RAM residents (partial selection, zero hot-path allocations).
+    promo_cands_.clear();
     for (uint32_t g : ram_resident_gids_) {
         const float sc = vram_policy_.expert_lrfu[g];
-        if (sc > 0.0f) cands.push_back(Cand{g, sc});
+        if (sc > 0.0f) promo_cands_.push_back(PromoCand{g, sc});
     }
-    if (cands.empty()) return;
-    const size_t k = std::min<size_t>(budget, cands.size());
-    std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(),
-                      [](const Cand& a, const Cand& b) { return a.score > b.score; });
+    if (promo_cands_.empty()) return;
+    const size_t k = std::min<size_t>(budget, promo_cands_.size());
+    std::partial_sort(promo_cands_.begin(), promo_cands_.begin() + static_cast<std::ptrdiff_t>(k),
+                      promo_cands_.end(),
+                      [](const PromoCand& a, const PromoCand& b) { return a.score > b.score; });
 
     // Check empty VRAM slots first, then lowest-LRFU unlocked VRAM victims with hysteresis.
-    std::vector<uint32_t> empty_slots;
-    for (uint32_t s = 0u; s < cfg_.vram_slots && empty_slots.size() < k; ++s) {
-        if (vram_slot_to_gid_[s] < 0) empty_slots.push_back(s);
+    promo_empty_slots_.clear();
+    for (uint32_t s = 0u; s < cfg_.vram_slots && promo_empty_slots_.size() < k; ++s) {
+        if (vram_slot_to_gid_[s] < 0) promo_empty_slots_.push_back(s);
     }
 
-    std::vector<uint32_t> popped_victims;
+    promo_popped_victims_.clear();
     for (size_t i = 0u; i < k; ++i) {
-        const uint32_t pgid = cands[i].gid;
-        if (!empty_slots.empty()) {
-            const uint32_t slot = empty_slots.back();
-            empty_slots.pop_back();
+        const uint32_t pgid = promo_cands_[i].gid;
+        if (!promo_empty_slots_.empty()) {
+            const uint32_t slot = promo_empty_slots_.back();
+            promo_empty_slots_.pop_back();
             out_moves.push_back(PromotionMove{pgid, slot, -1, ram_handle_[pgid], false});
             continue;
         }
         const int32_t victim_slot = vram_policy_.pop_victim_with_lock(
-            cands[i].score, current_round_, cfg_.promote_hysteresis,
+            promo_cands_[i].score, current_round_, cfg_.promote_hysteresis,
             vram_slot_to_gid_, vram_policy_.expert_lrfu);
         if (victim_slot < 0) break;
-        popped_victims.push_back(static_cast<uint32_t>(victim_slot));
+        promo_popped_victims_.push_back(static_cast<uint32_t>(victim_slot));
         const int32_t ev_gid = vram_slot_to_gid_[static_cast<size_t>(victim_slot)];
         out_moves.push_back(PromotionMove{
             pgid, static_cast<uint32_t>(victim_slot), ev_gid, ram_handle_[pgid], !demote_to_ssd_});
     }
     // Restore popped victim slots back to the heap until commit_promotion() actually commits the swap!
-    for (uint32_t vs : popped_victims) {
+    for (uint32_t vs : promo_popped_victims_) {
         vram_policy_.push(vs, vram_slot_to_gid_, vram_policy_.expert_lrfu);
     }
 }
@@ -1069,6 +1389,8 @@ bool ExpertTierManager::commit_promotion(const PromotionMove& move,
                                          size_t evicted_compact_bytes) {
     if (move.promote_gid >= total_experts_ || move.vram_slot >= cfg_.vram_slots) return false;
     if (tier_[move.promote_gid] != ExpertTier::Ram) return false;
+    const int32_t cur_ev = vram_slot_to_gid_[move.vram_slot];
+    if (cur_ev >= 0 && vram_pinned_[static_cast<uint32_t>(cur_ev)]) return false;
 
     // 1. Remove promoted expert from CompactRamArena FIRST (frees space if evict_gid returns to RAM!).
     const uint32_t old_handle = ram_handle_[move.promote_gid];
@@ -1084,7 +1406,6 @@ bool ExpertTierManager::commit_promotion(const PromotionMove& move,
     }
 
     // 2. Evict existing occupant of `move.vram_slot` (if any).
-    const int32_t cur_ev = vram_slot_to_gid_[move.vram_slot];
     if (cur_ev >= 0) {
         const uint32_t ev_gid = static_cast<uint32_t>(cur_ev);
         vram_policy_.remove(move.vram_slot, vram_slot_to_gid_, vram_policy_.expert_lrfu);
@@ -1110,7 +1431,8 @@ bool ExpertTierManager::commit_promotion(const PromotionMove& move,
     vram_slot_[move.promote_gid] = static_cast<int32_t>(move.vram_slot);
     vram_slot_to_gid_[move.vram_slot] = static_cast<int32_t>(move.promote_gid);
     ++vram_resident_;
-    vram_policy_.on_admit(move.vram_slot, move.promote_gid, current_round_);
+    vram_policy_.touch_slot_round(move.vram_slot, current_round_);
+    vram_policy_.push(move.vram_slot, vram_slot_to_gid_, vram_policy_.expert_lrfu);
     ++stats_.vram_promotions;
     return true;
 }
@@ -1171,6 +1493,7 @@ void ExpertTierManager::plan_post_ingest_refill(std::span<const uint32_t> prompt
     uint32_t ssd_used = 0u;
     // Pass 1: assign top-ranked experts respecting `max_ssd_reads` cap (so TTFT stays fast!).
     for (const Ranked& r : pool) {
+        while (slot < vacated_vram_count_ && vram_slot_to_gid_[slot] >= 0) ++slot;
         if (slot >= vacated_vram_count_) break;
         if (!r.in_ram) {
             if (ssd_used >= max_ssd_reads) continue;
@@ -1203,11 +1526,14 @@ bool ExpertTierManager::commit_post_ingest_refill(const PostIngestRefillItem& it
     vram_slot_[item.gid] = static_cast<int32_t>(item.vram_slot);
     vram_slot_to_gid_[item.vram_slot] = static_cast<int32_t>(item.gid);
     ++vram_resident_;
-    vram_policy_.on_admit(item.vram_slot, item.gid, current_round_);
-    if (vacated_vram_count_ > 0u && item.vram_slot + 1u >= vacated_vram_count_) {
-        vacated_vram_count_ = 0u;
-    }
+    vram_policy_.touch_slot_round(item.vram_slot, current_round_);
+    vram_policy_.push(item.vram_slot, vram_slot_to_gid_, vram_policy_.expert_lrfu);
     return true;
+}
+
+void ExpertTierManager::finish_post_ingest_refill() noexcept {
+    vacated_vram_count_ = 0u;
+    vacated_prior_gids_.clear();
 }
 
 bool ExpertTierManager::verify_invariants(std::string& err) const {
@@ -1254,6 +1580,43 @@ bool ExpertTierManager::verify_invariants(std::string& err) const {
     if (cnt_vram != vram_resident_ || cnt_ram != ram_arena_.live_count() || cnt_ram != ram_resident_gids_.size()) {
         err = "invariant fail: resident counters disagree";
         return false;
+    }
+    if (ram_arena_.allocated_bytes() > ram_arena_.budget_bytes()) {
+        err = "invariant fail: CompactRamArena allocated_bytes exceeds budget_bytes";
+        return false;
+    }
+    // Verify LRFU min-heap bijection & heap ordering across all unpinned resident VRAM slots.
+    uint32_t expected_heap_slots = 0u;
+    for (uint32_t s = 0u; s < cfg_.vram_slots; ++s) {
+        const int32_t g = vram_slot_to_gid_[s];
+        const int32_t hpos = vram_policy_.slot_heap_pos[s];
+        const bool should_be_in_heap = (g >= 0 && vram_pinned_[static_cast<uint32_t>(g)] == 0u);
+        if (should_be_in_heap) {
+            ++expected_heap_slots;
+            if (hpos < 0 || static_cast<size_t>(hpos) >= vram_policy_.heap_slot.size() ||
+                vram_policy_.heap_slot[static_cast<size_t>(hpos)] != s) {
+                err = "invariant fail: VRAM LRFU heap position mismatch for slot " + std::to_string(s);
+                return false;
+            }
+        } else if (hpos >= 0) {
+            err = "invariant fail: empty or pinned VRAM slot present in LRFU heap: " + std::to_string(s);
+            return false;
+        }
+    }
+    if (vram_policy_.heap_slot.size() != expected_heap_slots) {
+        err = "invariant fail: VRAM LRFU heap size mismatch";
+        return false;
+    }
+    for (size_t i = 1u; i < vram_policy_.heap_slot.size(); ++i) {
+        const size_t p = (i - 1u) >> 1;
+        const int32_t gc = vram_slot_to_gid_[vram_policy_.heap_slot[i]];
+        const int32_t gp = vram_slot_to_gid_[vram_policy_.heap_slot[p]];
+        const float kc = (gc >= 0) ? vram_policy_.expert_lrfu[static_cast<size_t>(gc)] : -1.0f;
+        const float kp = (gp >= 0) ? vram_policy_.expert_lrfu[static_cast<size_t>(gp)] : -1.0f;
+        if (kp > kc) {
+            err = "invariant fail: VRAM LRFU min-heap order violated";
+            return false;
+        }
     }
     return true;
 }

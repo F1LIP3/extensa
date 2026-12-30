@@ -1,7 +1,8 @@
 // Comprehensive CPU tests for Mistral 5 3-Tier ExpertTierManager, CompactRamArena (MXC2),
 // SafetensorsColdReader (4-SQE io_uring O_DIRECT), HotEmbeddingCache (192 MiB), and
-// SOTA CpuMxfp4Pool compact + fused multi-token W2 (`hm_all`) kernels + Yoga microbench receipt.
+// SOTA CpuMxfp4Pool compact + fused multi-token W2 (`hm_all`) kernels + CPU microbench receipt.
 
+#include "extensa/core/win_compat.hpp"
 #include "extensa/kit/expert_tier_manager.hpp"
 #include "extensa/ops/cpu_mxfp4.hpp"
 
@@ -347,7 +348,12 @@ void test_hot_embedding_cache() {
     const uint32_t max_rows = 32u;
     const uint64_t prefix_off = 512ull;  // Unaligned safetensors header offset
 
-    const auto tmp_path = std::filesystem::temp_directory_path() / "extensa_test_hot_emb.bin";
+    const auto tmp_path = std::filesystem::temp_directory_path() /
+                          ("extensa_test_hot_emb_" + std::to_string(extensa::compat::current_pid()) + ".bin");
+    struct FileCleanup {
+        std::filesystem::path p;
+        ~FileCleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } tmp_guard{tmp_path};
     std::vector<uint16_t> gold_bf16(static_cast<size_t>(vocab) * dim);
     for (uint32_t r = 0u; r < vocab; ++r) {
         for (uint32_t c = 0u; c < dim; ++c) {
@@ -427,7 +433,12 @@ void test_exclusive_tier_manager_and_cold_io() {
     const size_t w2_b = static_cast<size_t>(L) * (H / 2u);
     const size_t w2s_b = static_cast<size_t>(L) * (H / 32u);
 
-    const auto shard_path = std::filesystem::temp_directory_path() / "extensa_test_shard_4sqe.bin";
+    const auto shard_path = std::filesystem::temp_directory_path() /
+                            ("extensa_test_shard_4sqe_" + std::to_string(extensa::compat::current_pid()) + ".bin");
+    struct ShardCleanup {
+        std::filesystem::path p;
+        ~ShardCleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } shard_guard{shard_path};
     std::vector<std::vector<uint8_t>> raw_experts(total_exp);
     std::vector<ExpertShardLoc> locs(total_exp);
     {
@@ -444,23 +455,47 @@ void test_exclusive_tier_manager_and_cold_io() {
             locs[g].w2_nib   = TensorSpan{0u, cursor, static_cast<uint32_t>(w2_b)};   cursor += w2_b;
             locs[g].w2_scale = TensorSpan{0u, cursor, static_cast<uint32_t>(w2s_b)};  cursor += w2s_b;
             os.write(reinterpret_cast<const char*>(base), static_cast<std::streamsize>(raw_bytes));
-            // Add 137-byte irregular gap between experts!
-            std::array<uint8_t, 137> gap{};
-            os.write(reinterpret_cast<const char*>(gap.data()), static_cast<std::streamsize>(gap.size()));
-            cursor += gap.size();
-        }
-        // Pad file end to 4 KiB boundary (required for O_DIRECT EOF alignment on real filesystems).
-        const uint64_t tail = ((cursor + 4095ull) & ~4095ull) - cursor;
-        if (tail > 0ull) {
-            std::vector<uint8_t> z(tail, 0u);
-            os.write(reinterpret_cast<const char*>(z.data()), static_cast<std::streamsize>(z.size()));
+            // Add 137-byte irregular gap between experts EXCEPT after the final expert, so the final
+            // expert's `w2_scale` ends flush against a real unpadded non-4K-multiple EOF!
+            if (g + 1u < total_exp) {
+                std::array<uint8_t, 137> gap{};
+                os.write(reinterpret_cast<const char*>(gap.data()), static_cast<std::streamsize>(gap.size()));
+                cursor += gap.size();
+            }
         }
     }
+    require((std::filesystem::file_size(shard_path) % 4096ull) != 0ull,
+            "synthetic shard must be unpadded non-4K-multiple to test real HF safetensors EOF!");
 
     SafetensorsColdReader reader;
     std::string err;
     require(reader.init({shard_path.string()}, total_exp, L, H, 8u, true, err), "ColdReader init: " + err);
     for (uint32_t g = 0u; g < total_exp; ++g) reader.register_expert(g, locs[g]);
+
+    // Explicitly read the final expert (`total_exp - 1`) sitting flush against the unpadded non-4K EOF!
+    {
+        const uint32_t last_gid = total_exp - 1u;
+        std::vector<uint8_t> eof_buf(compact_mxfp4_max_bytes(L, H), 0u);
+        uint8_t* dst_p = eof_buf.data();
+        size_t enc_len = 0u;
+        require(reader.fetch_and_compact_batch(&last_gid, 1u, &dst_p, eof_buf.size(), &enc_len, err),
+                "unpadded EOF expert fetch failed: " + err);
+        require(enc_len > 0u && compact_mxfp4_validate(eof_buf.data(), enc_len),
+                "unpadded EOF compact record invalid");
+        std::vector<uint8_t> decoded_eof(raw_bytes, 0u);
+        require(compact_mxfp4_decode_canonical(eof_buf.data(), decoded_eof.data(), decoded_eof.size()),
+                "unpadded EOF decode failed");
+        // Verify lossless round-trip parity vs original raw expert on unpadded EOF!
+        std::vector<float> x_eof(L);
+        std::mt19937 rng_eof(4242u);
+        std::normal_distribution<float> nd_eof(0.0f, 1.0f);
+        for (float& v : x_eof) v = nd_eof(rng_eof);
+        const auto g_raw = fp64_eval_expert(raw_experts[last_gid].data(), x_eof.data(), L, H, 16.0f);
+        const auto g_dec = fp64_eval_expert(decoded_eof.data(), x_eof.data(), L, H, 16.0f);
+        double max_eof_diff = 0.0;
+        for (uint32_t o = 0u; o < L; ++o) max_eof_diff = std::max(max_eof_diff, std::fabs(g_raw[o] - g_dec[o]));
+        require(max_eof_diff == 0.0, "unpadded EOF expert did not round-trip losslessly!");
+    }
 
     TierManagerConfig cfg{};
     cfg.geom.num_layers = num_layers;
@@ -549,7 +584,114 @@ void test_exclusive_tier_manager_and_cold_io() {
         require(mgr.commit_post_ingest_refill(item), "commit_post_ingest_refill failed");
     }
     require(ssd_refills <= max_ssd_refill, "post-ingest refill exceeded SSD read cap!");
+    // Partial refill regression test: vacate 6 slots when only 1 SSD read is allowed and fewer than 6
+    // total candidates can be filled -> finish_post_ingest_refill() MUST clear vacated_vram_count_ so
+    // idle-tail promotions immediately fire again!
+    mgr.finish_post_ingest_refill();
+    require(mgr.vacated_vram_count() == 0u, "finish_post_ingest_refill did not clear vacated_vram_count_");
     require(mgr.verify_invariants(err), "post-refill invariants failed: " + err);
+
+    // D) Explicit partial-refill -> promotion recovery test!
+    {
+        const uint32_t vac2 = mgr.vacate_vram_prefix(vram_slots, true);
+        require(vac2 == vram_slots && mgr.vacated_vram_count() == vram_slots, "second vacate failed");
+        std::vector<uint32_t> empty_hits(total_exp, 0u);
+        std::vector<PostIngestRefillItem> partial_plan;
+        // Request max_ssd_reads = 0 and commit at most 2 items (< vram_slots = 6) to force a partial refill!
+        mgr.plan_post_ingest_refill(empty_hits, 0u, partial_plan);
+        const size_t commit_n = std::min<size_t>(partial_plan.size(), 2u);
+        for (size_t i = 0u; i < commit_n; ++i) {
+            require(mgr.commit_post_ingest_refill(partial_plan[i]), "partial commit_post_ingest_refill failed");
+        }
+        // Before finish_post_ingest_refill(), promotions stay suppressed.
+        mgr.plan_tail_promotions(0u, moves);
+        require(moves.empty(), "promotions should stay suppressed until finish_post_ingest_refill()");
+        // After finish_post_ingest_refill(), promotions immediately resume into remaining empty VRAM slots!
+        mgr.finish_post_ingest_refill();
+        require(mgr.vacated_vram_count() == 0u, "partial finish_post_ingest_refill failed");
+        if (mgr.ram_resident_count() > 0u) {
+            mgr.plan_tail_promotions(0u, moves);
+            require(!moves.empty(), "promotions stayed dead after partial post-ingest refill!");
+            for (const auto& mv : moves) {
+                require(mgr.commit_promotion(mv), "post-partial-refill promotion commit failed");
+            }
+        }
+        require(mgr.verify_invariants(err), "post-partial-refill invariants failed: " + err);
+    }
+
+    // E) Size-class starvation / deadlock regression test:
+    //    Fill 100% of a tight CompactRamArena budget with small compact records (many dead units,
+    //    low-entropy scales -> class 0), then admit worst-case full-live w=8 (class 15) experts
+    //    verifying BOTH empty-chunk reclamation (0 chunks in class 15) AND class-filtered eviction
+    //    (full class-15 chunk alongside class-0 chunks) with all invariants intact!
+    {
+        const uint32_t Ls = 256u, Hs = 512u;
+        const size_t raw_s = cpu_mxfp4_expert_slot_bytes(Ls, Hs);
+        const size_t max_rec = compact_mxfp4_max_bytes(Ls, Hs);
+        const uint64_t chunk_sz = ((max_rec + 4095ull) & ~4095ull) * 2ull;
+        TierManagerConfig starve_cfg{};
+        starve_cfg.geom.num_layers = 1u;
+        starve_cfg.geom.experts_per_layer = 24u;
+        starve_cfg.geom.top_k = 4u;
+        starve_cfg.geom.slot_bytes = raw_s;
+        starve_cfg.latent_dim = Ls;
+        starve_cfg.inter_dim = Hs;
+        starve_cfg.vram_slots = 0u;
+        // Budget = exactly 2 chunks -> filling with small class-0 records exhausts 100% of budget in class 0!
+        starve_cfg.ram_budget_bytes = chunk_sz * 2ull;
+        starve_cfg.ram_chunk_bytes = chunk_sz;
+
+        ExpertTierManager smgr;
+        require(smgr.init(starve_cfg, err), "starve mgr init failed: " + err);
+
+        // Build small records (50% dead units + low-entropy scales -> class 0).
+        std::vector<uint8_t> small_raw = make_raw_expert(Ls, Hs, 9001u, Hs / 2u, true, false);
+        std::vector<uint8_t> small_comp(max_rec);
+        const size_t small_len = compact_mxfp4_encode(small_raw.data(), Ls, Hs, small_comp.data(), small_comp.size());
+        require(small_len > 0u, "small encode failed");
+        const uint32_t small_cls = smgr.ram_arena().class_for_bytes(small_len);
+
+        // Build worst-case full-live w=8 record (0 dead units + >16 distinct scales in every unit -> class 15).
+        std::vector<uint8_t> big_raw = make_raw_expert(Ls, Hs, 9002u, 0u, false, false);
+        {
+            const size_t w1b = static_cast<size_t>(Hs) * (Ls / 2u);
+            const size_t w1sb = static_cast<size_t>(Hs) * (Ls / 32u);
+            const size_t w2b = static_cast<size_t>(Ls) * (Hs / 2u);
+            const size_t w2sb = static_cast<size_t>(Ls) * (Hs / 32u);
+            // Ensure all W2 columns live (non-zero magnitude) and >= 20 distinct scales in every scale unit!
+            std::memset(big_raw.data() + w1b + w1sb, 0x11u, w2b);
+            for (size_t i = 0u; i < w1sb; ++i) big_raw[w1b + i] = static_cast<uint8_t>(100u + (i % 24u));
+            for (size_t i = 0u; i < w2sb; ++i) big_raw[w1b + w1sb + w2b + i] = static_cast<uint8_t>(100u + (i % 24u));
+        }
+        std::vector<uint8_t> big_comp(max_rec);
+        const size_t big_len = compact_mxfp4_encode(big_raw.data(), Ls, Hs, big_comp.data(), big_comp.size());
+        require(big_len > 0u, "big encode failed");
+        const uint32_t big_cls = smgr.ram_arena().class_for_bytes(big_len);
+        require(small_cls == 0u && big_cls == CompactRamArena::kNumClasses - 1u,
+                "expected class 0 -> class 15 span for starvation test");
+
+        // Fill 100% of budget with small records so class 15 has ZERO chunks allocated!
+        for (uint32_t g = 0u; g < 16u; ++g) {
+            smgr.begin_round(g + 1u);
+            const uint32_t h = smgr.admit_compact_to_ram(g, small_comp.data(), small_len);
+            require(h != CompactRamArena::kInvalidSlot, "failed to fill arena with small records");
+        }
+        require(!smgr.ram_arena().has_capacity_in_or_above(big_cls),
+                "expected 0 chunks in class 15 before starvation stress");
+        // Admit 4 consecutive class-15 experts -> first triggers chunk drain+reclaim, later ones trigger
+        // class-filtered victim eviction (>= class 15) without ever failing!
+        for (uint32_t g = 18u; g < 22u; ++g) {
+            smgr.begin_round(g + 10u);
+            const uint32_t big_h = smgr.admit_compact_to_ram(g, big_comp.data(), big_len);
+            require(big_h != CompactRamArena::kInvalidSlot,
+                    "size-class starvation deadlock admitting class-15 expert " + std::to_string(g));
+            require(smgr.tier_of(g) == ExpertTier::Ram && smgr.ram_record_ptr(g) != nullptr,
+                    "admitted class-15 expert missing");
+            require(smgr.verify_invariants(err), "post-starvation invariants failed: " + err);
+        }
+        std::cout << "[arena-reclaim] PASS (small_cls=" << small_cls << " -> big_cls=" << big_cls
+                  << ", ram_evicts=" << smgr.stats().ram_evictions << ")\n";
+    }
 
     reader.close();
     std::filesystem::remove(shard_path);
@@ -612,6 +754,21 @@ void run_mxfp4_compact_microbench() {
 
     std::vector<float> x_batch(8u * L, 0.5f);
     std::vector<float> y_batch(8u * L, 0.0f);
+
+    // Verify WarmList publish -> active spin touch -> quiesced clear_warm_list() -> buffer free (UAF-free).
+    {
+        std::vector<std::vector<uint8_t>> ephemeral(4);
+        std::vector<const uint8_t*> ep_ptrs(4);
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            ephemeral[i] = comp_storage[i];
+            ep_ptrs[i] = ephemeral[i].data();
+        }
+        for (int iter = 0; iter < 8; ++iter) {
+            pool.set_warm_list(ep_ptrs.data(), 4u);
+            pool.compute_compact(comp_ptrs.data(), weights.data(), 1u, x_batch.data(), y_batch.data(), 1u, L, H);
+            pool.clear_warm_list();
+        }
+    }
 
     // Warm up pool & caches once before cold-streaming rounds.
     for (int w = 0; w < 3; ++w) {

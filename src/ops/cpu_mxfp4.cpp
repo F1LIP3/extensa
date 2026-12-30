@@ -7,6 +7,7 @@
 #include "extensa/ops/cpu_mxfp4.hpp"
 #include "extensa/ops/detail/cpu_mxfp4_internal.hpp"
 #include "extensa/ops/detail/cpu_nvfp4_internal.hpp"
+#include "extensa/core/assert.hpp"
 #include "extensa/core/runtime_config.hpp"
 #include "extensa/core/win_compat.hpp"
 
@@ -757,7 +758,7 @@ bool compact_mxfp4_validate(const uint8_t* compact_record, size_t buffer_bytes) 
         (hdr.latent_dim % 32u) != 0u || (hdr.inter_dim % 64u) != 0u) {
         return false;
     }
-    if ((hdr.latent_dim >> 5) > kMaxLatentBlocks) return false;
+    if (hdr.inter_dim > 65535u || (hdr.latent_dim >> 5) > kMaxLatentBlocks) return false;
     if (hdr.total_bytes > buffer_bytes || (hdr.total_bytes & 63u) != 0u) return false;
     if (static_cast<uint32_t>(hdr.n_live) + static_cast<uint32_t>(hdr.n_dead) != hdr.inter_dim) return false;
 
@@ -766,6 +767,10 @@ bool compact_mxfp4_validate(const uint8_t* compact_record, size_t buffer_bytes) 
     const uint32_t v2 = hdr.latent_dim >> 4;
     const size_t col_stride = hdr.latent_dim >> 1;
 
+    if (hdr.mask_off < sizeof(CompactMxfp4Header) || hdr.prefix_off < sizeof(CompactMxfp4Header) ||
+        hdr.soff_off < sizeof(CompactMxfp4Header)) {
+        return false;
+    }
     if (static_cast<size_t>(hdr.mask_off) + static_cast<size_t>(n_tasks) * 8u > hdr.w1_off) return false;
     if (static_cast<size_t>(hdr.prefix_off) + static_cast<size_t>(n_tasks + 1u) * 2u > hdr.w1_off) return false;
     if (static_cast<size_t>(hdr.soff_off) + static_cast<size_t>(n_tasks + 1u) * 4u > hdr.w1_off) return false;
@@ -963,6 +968,7 @@ void CpuMxfp4Pool::init(uint32_t num_threads, CpuMxfp4Isa isa) {
                                         ? std::min(auto_threads, kMaxPoolThreads)
                                         : std::clamp(num_threads, 1u, std::min(hw, kMaxPoolThreads));
     total_threads_ = std::max<uint32_t>(1u, target_threads);
+    EXTENSA_ASSERT(total_threads_ <= kMaxPoolThreads);
     num_pcores_ = (topo.p_core_count > 0u && topo.p_core_count < total_threads_) ? topo.p_core_count : 0u;
     tail_guard_ = (num_pcores_ > 0u) ? 4u : 0u;
 
@@ -1010,6 +1016,10 @@ void CpuMxfp4Pool::init(uint32_t num_threads, CpuMxfp4Isa isa) {
     sleeping_.store(0u, std::memory_order_relaxed);
     pending_ = false;
     warm_count_.store(0u, std::memory_order_relaxed);
+    warm_active_.store(0u, std::memory_order_relaxed);
+    for (uint32_t i = 0u; i < kMaxWarmRecords; ++i) {
+        warm_ptrs_[i].store(nullptr, std::memory_order_relaxed);
+    }
 
     // Worker 0 is the caller thread; spawn background workers 1..total_threads_-1.
     if (total_threads_ > 1u) {
@@ -1022,6 +1032,7 @@ void CpuMxfp4Pool::init(uint32_t num_threads, CpuMxfp4Isa isa) {
 
 void CpuMxfp4Pool::shutdown() {
     if (pending_) wait();
+    clear_warm_list();
     if (!workers_.empty()) {
         stop_.store(true, std::memory_order_release);
         {
@@ -1063,26 +1074,49 @@ void CpuMxfp4Pool::ensure_initialized() {
 }
 
 void CpuMxfp4Pool::set_warm_list(const uint8_t* const* compact_records, uint32_t count) {
-    const uint32_t n = std::min(count, kMaxWarmRecords);
-    for (uint32_t i = 0u; i < n; ++i) warm_ptrs_[i] = compact_records[i];
-    warm_count_.store(n, std::memory_order_release);
-    warm_gen_.fetch_add(1ull, std::memory_order_release);
+    // Quiesce any active spinning warm-list readers before updating pointers so old buffers
+    // can never be read concurrently with pointer replacement or chunk reclamation.
+    clear_warm_list();
+    const uint32_t n = compact_records ? std::min(count, kMaxWarmRecords) : 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        warm_ptrs_[i].store(compact_records[i], std::memory_order_release);
+    }
+    for (uint32_t i = n; i < kMaxWarmRecords; ++i) {
+        warm_ptrs_[i].store(nullptr, std::memory_order_release);
+    }
+    warm_count_.store(n, std::memory_order_seq_cst);
+    if (n > 0u) {
+        warm_gen_.fetch_add(1ull, std::memory_order_release);
+    }
 }
 
 void CpuMxfp4Pool::clear_warm_list() {
-    warm_count_.store(0u, std::memory_order_release);
+    warm_count_.store(0u, std::memory_order_seq_cst);
+    while (warm_active_.load(std::memory_order_seq_cst) != 0u) {
+#if EXTENSA_CPU_MXFP4_X86
+        _mm_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
 }
 
-void CpuMxfp4Pool::touch_warm_list_step(uint32_t tid) {
-    const uint32_t n = warm_count_.load(std::memory_order_acquire);
+void CpuMxfp4Pool::touch_warm_list_step(uint32_t tid, uint64_t seen_epoch) {
+    warm_active_.fetch_add(1u, std::memory_order_seq_cst);
+    struct ActiveGuard {
+        std::atomic<uint32_t>& counter;
+        ~ActiveGuard() { counter.fetch_sub(1u, std::memory_order_release); }
+    } guard{warm_active_};
+
+    const uint32_t n = warm_count_.load(std::memory_order_seq_cst);
     if (n == 0u || total_threads_ <= 1u) return;
     // Partition predicted records' W1 streams across spinning workers to pull lines into L3.
     const uint32_t rec_idx = tid % n;
-    const uint8_t* rec = warm_ptrs_[rec_idx];
+    const uint8_t* rec = warm_ptrs_[rec_idx].load(std::memory_order_acquire);
     if (!rec) return;
     CompactMxfp4Header hdr{};
     std::memcpy(&hdr, rec, sizeof(hdr));
-    if (hdr.magic != kCompactMxfp4Magic || hdr.w2_off <= hdr.w1_off) return;
+    if (hdr.magic != kCompactMxfp4Magic || hdr.w2_off <= hdr.w1_off || hdr.w2_off > hdr.total_bytes) return;
     const size_t w1_len = hdr.w2_off - hdr.w1_off;
     const uint32_t sharers = std::max<uint32_t>(1u, (total_threads_ + n - 1u) / n);
     const uint32_t part = tid / n;
@@ -1090,7 +1124,15 @@ void CpuMxfp4Pool::touch_warm_list_step(uint32_t tid) {
     const size_t end = (w1_len * (part + 1u)) / sharers;
     uint32_t acc = 0u;
     const volatile uint8_t* p = rec + hdr.w1_off;
+    size_t step_cnt = 0u;
     for (size_t off = start; off < end; off += 64u) {
+        if ((step_cnt++ & 15u) == 0u) {
+            if (warm_count_.load(std::memory_order_relaxed) == 0u ||
+                epoch_.load(std::memory_order_relaxed) != seen_epoch ||
+                stop_.load(std::memory_order_relaxed)) {
+                break;
+            }
+        }
         acc ^= p[off];
     }
     if (scratch_pool_ && tid < scratch_count_) {
@@ -1113,7 +1155,7 @@ void CpuMxfp4Pool::worker_loop(uint32_t tid) {
             const uint64_t wg = warm_gen_.load(std::memory_order_acquire);
             if (wg != seen_warm && warm_count_.load(std::memory_order_relaxed) > 0u) {
                 seen_warm = wg;
-                touch_warm_list_step(tid);
+                touch_warm_list_step(tid, seen);
                 cur = epoch_.load(std::memory_order_acquire);
             }
         }
@@ -1307,6 +1349,7 @@ void CpuMxfp4Pool::execute_tasks(uint32_t tid) {
 void CpuMxfp4Pool::reduce_job_outputs() {
     const size_t total_out = static_cast<size_t>(batch_) * latent_dim_;
     if (use_worker_acc_) {
+        EXTENSA_ASSERT(total_threads_ <= kMaxPoolThreads);
         const float* active_srcs[kMaxPoolThreads];
         uint32_t n_active = 0u;
         for (uint32_t tid = 0u; tid < total_threads_; ++tid) {
@@ -1523,8 +1566,9 @@ void CpuMxfp4Pool::submit_compact_impl(const uint8_t* const* compact_records,
                                        float tanh_clamp_scale,
                                        bool sync_on_caller) {
     if (pending_) wait();
-    if (latent_dim == 0u || inter_dim == 0u || (latent_dim % 32u) != 0u || (inter_dim % 64u) != 0u) {
-        throw std::invalid_argument("compact MXFP4 requires latent % 32 == 0 and inter % 64 == 0");
+    if (latent_dim == 0u || inter_dim == 0u || (latent_dim % 32u) != 0u || (inter_dim % 64u) != 0u ||
+        (latent_dim >> 5) > kMaxLatentBlocks || inter_dim > 65535u) {
+        throw std::invalid_argument("compact MXFP4 requires latent % 32 == 0 (<=4096) and inter % 64 == 0 (<=65535)");
     }
     if (count > kCpuMxfp4MaxGroupedExperts) {
         throw std::invalid_argument("compact MXFP4 expert count exceeds kCpuMxfp4MaxGroupedExperts");
@@ -1537,6 +1581,9 @@ void CpuMxfp4Pool::submit_compact_impl(const uint8_t* const* compact_records,
     }
     if (!compact_records || !weights || !x_batch || !y_batch) {
         throw std::invalid_argument("compact MXFP4 null pointer argument");
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (!compact_records[i]) throw std::invalid_argument("compact MXFP4 null record pointer");
     }
     ensure_initialized();
     prepare_inputs(x_batch, nullptr, batch, latent_dim);
@@ -1569,8 +1616,9 @@ void CpuMxfp4Pool::submit_grouped_compact_impl(const uint8_t* const* unique_reco
                                                float tanh_clamp_scale,
                                                bool sync_on_caller) {
     if (pending_) wait();
-    if (latent_dim == 0u || inter_dim == 0u || (latent_dim % 32u) != 0u || (inter_dim % 64u) != 0u) {
-        throw std::invalid_argument("grouped compact MXFP4 requires latent % 32 == 0 and inter % 64 == 0");
+    if (latent_dim == 0u || inter_dim == 0u || (latent_dim % 32u) != 0u || (inter_dim % 64u) != 0u ||
+        (latent_dim >> 5) > kMaxLatentBlocks || inter_dim > 65535u) {
+        throw std::invalid_argument("grouped compact MXFP4 requires latent % 32 == 0 (<=4096) and inter % 64 == 0 (<=65535)");
     }
     if (batch > kCpuMxfp4MaxVerifyBatch || num_unique > kCpuMxfp4MaxGroupedExperts) {
         throw std::invalid_argument("grouped compact MXFP4 exceeds batch or unique expert limits");
@@ -1583,6 +1631,9 @@ void CpuMxfp4Pool::submit_grouped_compact_impl(const uint8_t* const* unique_reco
     }
     if (!unique_records || !unique_off || !unique_cnt || !pair_tok || !pair_w || !x_batch || !y_batch) {
         throw std::invalid_argument("grouped compact MXFP4 null pointer argument");
+    }
+    for (uint32_t u = 0u; u < num_unique; ++u) {
+        if (!unique_records[u]) throw std::invalid_argument("grouped compact MXFP4 null record pointer");
     }
 
     uint32_t max_pair_end = 0u;

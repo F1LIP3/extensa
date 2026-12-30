@@ -748,7 +748,7 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
             elif src == "src/ops/cpu_mxfp4_avxvnni.cpp":
                 lines.append("  cxxflags = $cxxflags -mavx2 -mfma -mf16c -mavxvnni")
             elif src == "src/ops/cpu_mxfp4_avx512.cpp":
-                lines.append("  cxxflags = $cxxflags -mavx512f -mavx512bw -mavx512vl -mavx512vbmi -mavx512vnni")
+                lines.append("  cxxflags = $cxxflags -mavx512f -mavx512bw -mavx512vl -mavx512vnni")
     for src in cu_sources:
         obj = f"build/obj/{src}.o"
         lines.append(f"build {obj}: cu {src}")

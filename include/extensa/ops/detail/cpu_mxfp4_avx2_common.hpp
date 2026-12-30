@@ -7,6 +7,8 @@
 
 #include "extensa/ops/detail/cpu_mxfp4_internal.hpp"
 
+#include <algorithm>
+
 #if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
 #include <immintrin.h>
 #if defined(_MSC_VER)
