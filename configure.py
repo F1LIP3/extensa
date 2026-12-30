@@ -3,6 +3,7 @@
 import argparse
 import glob
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -61,6 +62,7 @@ CORE_CXX = [
     "src/core/kit/spec_tree.cpp",
     "src/core/kit/cuda_graph_manager.cpp",
     "src/core/kit/moe_cache.cpp",
+    "src/core/kit/expert_tier_manager.cpp",
     "src/tokenizer/tiktoken_bpe.cpp",
     "src/server/json_grammar.cpp",
     *HTTP_SERVER_CXX,
@@ -109,6 +111,9 @@ OPS_GROUPS = {
     "mxfp4_moe": {
         "cxx": [
             "src/ops/cpu_mxfp4.cpp",
+            "src/ops/cpu_mxfp4_avx2.cpp",
+            "src/ops/cpu_mxfp4_avxvnni.cpp",
+            "src/ops/cpu_mxfp4_avx512.cpp",
         ],
         "cu": [
             "src/ops/gemv_moe_mxfp4.cu",
@@ -152,6 +157,7 @@ TEST_CXX_BY_MODEL = {
         "tests/cpu/test_m5_suffix_cache.cpp",
         "tests/cpu/test_mistral5_config_weights.cpp",
         "tests/cpu/test_mistral5_cpu_mxfp4.cpp",
+        "tests/cpu/test_mistral5_tiering_cpu.cpp",
         "tests/cpu/test_mistral5_lookup_drafter.cpp",
         "tests/cpu/test_mistral5_mtp_fast_draft.cpp",
         "tests/cpu/test_mistral5_mtp_lora.cpp",
@@ -588,6 +594,8 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, exper
         app_lib_objs.append(obj)
         test_lib_objs.append(obj)
         lines.append(f"build {obj}: cxx {src}")
+        if src == "src/ops/cpu_mxfp4_avx512.cpp":
+            lines.append("  cxxflags = $cxxflags /arch:AVX512")
     for src in cu_sources:
         obj = f"build/obj/{src}.obj"
         lines.append(f"build {obj}: cu {src}")
@@ -727,12 +735,20 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
 
     app_lib_objs = []
     test_lib_objs = []
+    is_x86 = platform.machine().lower() in ("x86_64", "amd64")
     sm61_stub_needed = (args.cuda_arch != "61") and ("src/ops/gemv_sm61.cu" in cu_sources)
     for src in cxx_sources:
         obj = f"build/obj/{src}.o"
         app_lib_objs.append(obj)
         test_lib_objs.append(obj)
         lines.append(f"build {obj}: cxx {src}")
+        if is_x86:
+            if src == "src/ops/cpu_mxfp4_avx2.cpp":
+                lines.append("  cxxflags = $cxxflags -mavx2 -mfma -mf16c")
+            elif src == "src/ops/cpu_mxfp4_avxvnni.cpp":
+                lines.append("  cxxflags = $cxxflags -mavx2 -mfma -mf16c -mavxvnni")
+            elif src == "src/ops/cpu_mxfp4_avx512.cpp":
+                lines.append("  cxxflags = $cxxflags -mavx512f -mavx512bw -mavx512vl -mavx512vbmi -mavx512vnni")
     for src in cu_sources:
         obj = f"build/obj/{src}.o"
         lines.append(f"build {obj}: cu {src}")
