@@ -29,40 +29,21 @@ bool Mistral5Engine::linear(const Matrix& w, const float* x, float* y, uint32_t 
             return gpu::gemv_q6_dp4a_prequant(w.q6, *x_q8, y, 1u, s, err);
         return gpu::gemv_q6(w.q6, x, y, s, err);
     }
-    // A verify window must use the same FP32 activations and reductions as decode.
+    // A verify window must preserve bit-identical FP32 outputs vs B=1 decode across B=2..32:
+    // Mistral 5's BF16 wide residual (1 ULP = 3.9e-3) turns even ~2e-7 TC rounding drift into
+    // discrete BF16 ULP flips that avalanche across 72 layers x 32 steps on free-form text.
+    // SMEM-staged gemv_q6_batch_exact & gemv_bf16_batch_exact are bit-identical to B=1 decode.
     if (verifying_) {
-        if (n <= 4u) {
-            // Small verify window (B in [2..4]): exact decode-parity batch kernels.
-            if (w.bf)
-                return gpu::gemv_bf16_batch_exact(w.bf, x, y, n, w.rows, w.cols, s, err);
-            if (w.q6.blocks) {
-                if (x_q8 && x_q8->q && !gpu::q6_is_bitplane(w.q6) && gpu::q6_dp4a_enabled())
-                    return gpu::gemv_q6_dp4a_prequant(w.q6, *x_q8, y, n, s, err);
-                return gpu::gemv_q6_batch_exact(w.q6, x, y, n, s, err);
-            }
-            // This batch kernel runs the single-row arithmetic for each row. Small wide matrices use another one.
-            if (w.mx.data && !(w.rows <= 512 && w.cols >= 2048))
-                return gpu::gemv_mxfp8_batch(w.mx, x, y, n, s, err);
-        } else if (n <= kMaxWindow) {
-            // Single-pass B=5..32 Tensor-Core verify GEMM with paired 2xFP16/2xBF16 activations
-            // (matches FP32 decode parity and covers B=8 DFlash2 + B=32 lookup in 1x weight read).
-            if (w.bf)
-                return gpu::gemv_bf16_verify_tc_b32(w.bf, x, y, n, w.rows, w.cols, s, err);
-            if (w.q6.blocks) {
-                if (n <= 8u && x_q8 && x_q8->q && !gpu::q6_is_bitplane(w.q6) && gpu::q6_dp4a_enabled())
-                    return gpu::gemv_q6_dp4a_prequant(w.q6, *x_q8, y, n, s, err);
-                return gpu::gemv_q6_verify_tc_b32(w.q6, x, y, n, s, err);
-            }
-            if (w.mx.data && !(w.rows <= 512 && w.cols >= 2048))
-                return gpu::gemv_mxfp8_batch(w.mx, x, y, n, s, err);
-        } else {
-            if (w.bf)
-                return gpu::gemv_bf16_batch_exact(w.bf, x, y, n, w.rows, w.cols, s, err);
-            if (w.q6.blocks)
-                return gpu::gemv_q6_batch_exact(w.q6, x, y, n, s, err);
-            if (w.mx.data && !(w.rows <= 512 && w.cols >= 2048))
-                return gpu::gemv_mxfp8_batch(w.mx, x, y, n, s, err);
+        if (w.bf)
+            return gpu::gemv_bf16_batch_exact(w.bf, x, y, n, w.rows, w.cols, s, err);
+        if (w.q6.blocks) {
+            if (n <= 8u && x_q8 && x_q8->q && !gpu::q6_is_bitplane(w.q6) && gpu::q6_dp4a_enabled())
+                return gpu::gemv_q6_dp4a_prequant(w.q6, *x_q8, y, n, s, err);
+            return gpu::gemv_q6_batch_exact(w.q6, x, y, n, s, err);
         }
+        // This batch kernel runs the single-row arithmetic for each row. Small wide matrices use another one.
+        if (w.mx.data && !(w.rows <= 512 && w.cols >= 2048))
+            return gpu::gemv_mxfp8_batch(w.mx, x, y, n, s, err);
         for (uint32_t row = 0; row < n; ++row)
             if (!linear(w, x + size_t(row) * w.cols, y + size_t(row) * w.rows, 1, err, stream))
                 return false;

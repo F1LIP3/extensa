@@ -116,6 +116,13 @@ __global__ void gemv_q6_warp_kernel(const uint8_t* __restrict__ blocks,
 }
 
 // Helper: unpack 4 Q6 weights (exact signed integers in [-32, +31] as FP32) once for reuse across B rows.
+__device__ __forceinline__ float q6_u6_to_f32_exact(uint32_t u6) {
+    // 0x4B000000 = 2^23 (8388608.0f): exact integer spacing 1.0f in IEEE-754 binary32.
+    // ORing u6 in [0..63] yields exact 8388608.0f + u6; subtracting 8388640.0f yields
+    // bit-exact signed (int(u6) - 32) with zero I2F ops.
+    return __uint_as_float(0x4B000000u | u6) - 8388640.0f;
+}
+
 __device__ __forceinline__ void q6_unpack4_f32(uint32_t lo_w,
                                                uint32_t hi_w,
                                                uint32_t j0,
@@ -124,32 +131,39 @@ __device__ __forceinline__ void q6_unpack4_f32(uint32_t lo_w,
                                                float& q1,
                                                float& q2,
                                                float& q3) {
-    q0 = static_cast<float>(static_cast<int>(((lo_w >> (j0 * 4u)) & 0xFu) | (((hi_w >> (hi_base + j0 * 2u)) & 3u) << 4)) - 32);
-    q1 = static_cast<float>(static_cast<int>(((lo_w >> (16u + j0 * 4u)) & 0xFu) | (((hi_w >> (16u + hi_base + j0 * 2u)) & 3u) << 4)) - 32);
-    q2 = static_cast<float>(static_cast<int>(((lo_w >> ((j0 + 1u) * 4u)) & 0xFu) | (((hi_w >> (hi_base + (j0 + 1u) * 2u)) & 3u) << 4)) - 32);
-    q3 = static_cast<float>(static_cast<int>(((lo_w >> (16u + (j0 + 1u) * 4u)) & 0xFu) | (((hi_w >> (16u + hi_base + (j0 + 1u) * 2u)) & 3u) << 4)) - 32);
+    q0 = q6_u6_to_f32_exact(((lo_w >> (j0 * 4u)) & 0xFu) | (((hi_w >> (hi_base + j0 * 2u)) & 3u) << 4));
+    q1 = q6_u6_to_f32_exact(((lo_w >> (16u + j0 * 4u)) & 0xFu) | (((hi_w >> (16u + hi_base + j0 * 2u)) & 3u) << 4));
+    q2 = q6_u6_to_f32_exact(((lo_w >> ((j0 + 1u) * 4u)) & 0xFu) | (((hi_w >> (hi_base + (j0 + 1u) * 2u)) & 3u) << 4));
+    q3 = q6_u6_to_f32_exact(((lo_w >> (16u + (j0 + 1u) * 4u)) & 0xFu) | (((hi_w >> (16u + hi_base + (j0 + 1u) * 2u)) & 3u) << 4));
 }
 
 // Bit-exact FP32 batched Q6Block1024 GEMV for 2 <= B <= 8 (B=1 stays on untouched gemv_q6_warp_kernel):
-// Reads Q6 weights ONCE across B verify rows, unpacks 4 weights at a time (~40-46 regs, 0 spills),
-// and preserves BIT-IDENTICAL FP32 dot4 parenthesization (((dot4_0 + dot4_1) + dot4_2) + dot4_3),
-// group scaling fmaf(d, gs, acc), warp_sum tree, and final row_scale multiply vs gemv_q6_warp_kernel.
-template <int B>
-__global__ void __launch_bounds__(128)
+// Cooperatively stages each K=512 half of x[0..B-1] into bank-conflict-free SMEM s_x[B][4][32]
+// (4..16 KiB, shared across WARPS output rows/CTA, 100% coalesced LDG.128 / LDS.128, 0 spills),
+// reads Q6 weights ONCE across B verify rows, and preserves BIT-IDENTICAL FP32 dot4 parenthesization
+// (((dot4_0 + dot4_1) + dot4_2) + dot4_3), group scaling fmaf(d, gs, acc), warp_sum tree,
+// and final row_scale multiply vs gemv_q6_warp_kernel.
+template <int B, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32, (WARPS == 8) ? 2 : 4)
 gemv_q6_warp_batch_exact_kernel(const uint8_t* __restrict__ blocks,
                                 const float* __restrict__ r_scales,
                                 const float* __restrict__ x,
                                 float* __restrict__ y,
                                 uint32_t rows,
                                 uint32_t cols) {
-    const uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
-    if (row >= rows) return;
-    const uint32_t lane = threadIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row = blockIdx.x * static_cast<uint32_t>(WARPS) + warp;
+    const bool row_ok = (row < rows);
     const uint32_t nblk = cols >> 10;
     const uint32_t x4_stride = cols >> 2;
-    const auto* row_blks = reinterpret_cast<const Q6Block1024Pod*>(
-        blocks + static_cast<size_t>(row) * nblk * 800ull);
+    const auto* row_blks = row_ok
+        ? reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(row) * nblk * 800ull)
+        : nullptr;
     const float4* x4 = reinterpret_cast<const float4*>(x);
+
+    __shared__ __align__(16) float4 s_x[B][4][32];
 
     float acc[B];
 #pragma unroll
@@ -157,16 +171,34 @@ gemv_q6_warp_batch_exact_kernel(const uint8_t* __restrict__ blocks,
 
     const uint32_t p = lane >> 2;  // 0..7
     const uint32_t c = lane & 3u;  // 0..3
+    constexpr uint32_t kThreads = static_cast<uint32_t>(WARPS * 32);
+    constexpr uint32_t kTotHalf = static_cast<uint32_t>(B * 128);
 
     for (uint32_t blk = 0; blk < nblk; ++blk) {
-        const Q6Block1024Pod* bp = row_blks + blk;
-        const uint2 hi01 = bp->hi_pair[lane];
-        const uint32_t gs_w = reinterpret_cast<const uint32_t*>(bp->gs)[p];
-        const uint32_t xb0 = (blk * 64u + p * 8u + c) * 4u;
+        uint2 hi01 = make_uint2(0u, 0u);
+        uint32_t gs_w = 0u;
+        uint2 lo0 = make_uint2(0u, 0u);
+        uint2 lo1 = make_uint2(0u, 0u);
+        if (row_ok) {
+            const Q6Block1024Pod* bp = row_blks + blk;
+            hi01 = bp->hi_pair[lane];
+            gs_w = reinterpret_cast<const uint32_t*>(bp->gs)[p];
+            lo0 = bp->lo[p * 8u + c];
+            lo1 = bp->lo[p * 8u + 4u + c];
+        }
 
-        // Even K=64 sub-tile (lo0, hi01.x, gs0)
-        {
-            const uint2 lo0 = bp->lo[p * 8u + c];
+        // Even K=64 sub-tiles (half 0): cooperative coalesced load into bank-conflict-free SMEM.
+        for (uint32_t idx = tid; idx < kTotHalf; idx += kThreads) {
+            const uint32_t tb = idx >> 7;
+            const uint32_t pe = (idx >> 4) & 7u;
+            const uint32_t ce = (idx >> 2) & 3u;
+            const uint32_t ve = idx & 3u;
+            const uint32_t src_off = (blk << 8) + (pe << 5) + (ce << 2) + ve;
+            s_x[tb][ve][(pe << 2) | ce] = __ldg(x4 + static_cast<size_t>(tb) * x4_stride + src_off);
+        }
+        __syncthreads();
+
+        if (row_ok) {
             const float gs0 = ue4m3_to_f32(static_cast<uint8_t>((gs_w >> ((c >> 1) * 8u)) & 0xFFu));
             float d0[B];
             float q0, q1, q2, q3;
@@ -174,77 +206,90 @@ gemv_q6_warp_batch_exact_kernel(const uint8_t* __restrict__ blocks,
             q6_unpack4_f32(lo0.x, hi01.x, 0u, 0u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < B; ++b) {
-                const float4 xv = x4[static_cast<uint32_t>(b) * x4_stride + xb0 + 0u];
+                const float4 xv = s_x[b][0][lane];
                 d0[b] = fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
             }
             q6_unpack4_f32(lo0.x, hi01.x, 2u, 0u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < B; ++b) {
-                const float4 xv = x4[static_cast<uint32_t>(b) * x4_stride + xb0 + 1u];
+                const float4 xv = s_x[b][1][lane];
                 d0[b] = d0[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
             }
             q6_unpack4_f32(lo0.y, hi01.x, 0u, 8u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < B; ++b) {
-                const float4 xv = x4[static_cast<uint32_t>(b) * x4_stride + xb0 + 2u];
+                const float4 xv = s_x[b][2][lane];
                 d0[b] = d0[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
             }
             q6_unpack4_f32(lo0.y, hi01.x, 2u, 8u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < B; ++b) {
-                const float4 xv = x4[static_cast<uint32_t>(b) * x4_stride + xb0 + 3u];
+                const float4 xv = s_x[b][3][lane];
                 d0[b] = d0[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
                 acc[b] = fmaf(d0[b], gs0, acc[b]);
             }
         }
+        __syncthreads();
 
-        // Odd K=64 sub-tile (lo1, hi01.y, gs1)
-        {
-            const uint2 lo1 = bp->lo[p * 8u + 4u + c];
+        // Odd K=64 sub-tiles (half 1): +16 float4 offset.
+        for (uint32_t idx = tid; idx < kTotHalf; idx += kThreads) {
+            const uint32_t tb = idx >> 7;
+            const uint32_t pe = (idx >> 4) & 7u;
+            const uint32_t ce = (idx >> 2) & 3u;
+            const uint32_t ve = idx & 3u;
+            const uint32_t src_off = (blk << 8) + (pe << 5) + 16u + (ce << 2) + ve;
+            s_x[tb][ve][(pe << 2) | ce] = __ldg(x4 + static_cast<size_t>(tb) * x4_stride + src_off);
+        }
+        __syncthreads();
+
+        if (row_ok) {
             const float gs1 = ue4m3_to_f32(static_cast<uint8_t>((gs_w >> ((2u + (c >> 1)) * 8u)) & 0xFFu));
-            const uint32_t xb1 = xb0 + 16u;
             float d1[B];
             float q0, q1, q2, q3;
 
             q6_unpack4_f32(lo1.x, hi01.y, 0u, 0u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < B; ++b) {
-                const float4 xv = x4[static_cast<uint32_t>(b) * x4_stride + xb1 + 0u];
+                const float4 xv = s_x[b][0][lane];
                 d1[b] = fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
             }
             q6_unpack4_f32(lo1.x, hi01.y, 2u, 0u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < B; ++b) {
-                const float4 xv = x4[static_cast<uint32_t>(b) * x4_stride + xb1 + 1u];
+                const float4 xv = s_x[b][1][lane];
                 d1[b] = d1[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
             }
             q6_unpack4_f32(lo1.y, hi01.y, 0u, 8u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < B; ++b) {
-                const float4 xv = x4[static_cast<uint32_t>(b) * x4_stride + xb1 + 2u];
+                const float4 xv = s_x[b][2][lane];
                 d1[b] = d1[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
             }
             q6_unpack4_f32(lo1.y, hi01.y, 2u, 8u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < B; ++b) {
-                const float4 xv = x4[static_cast<uint32_t>(b) * x4_stride + xb1 + 3u];
+                const float4 xv = s_x[b][3][lane];
                 d1[b] = d1[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
                 acc[b] = fmaf(d1[b], gs1, acc[b]);
             }
         }
+        if (blk + 1u < nblk) __syncthreads();
     }
 
-    const float rsc = (lane == 0u) ? r_scales[row] : 0.0f;
+    if (row_ok) {
+        const float rsc = (lane == 0u) ? r_scales[row] : 0.0f;
 #pragma unroll
-    for (int b = 0; b < B; ++b) {
-        const float sum = warp_sum(acc[b]);
-        if (lane == 0u) y[static_cast<size_t>(b) * rows + row] = sum * rsc;
+        for (int b = 0; b < B; ++b) {
+            const float sum = warp_sum(acc[b]);
+            if (lane == 0u) y[static_cast<size_t>(b) * rows + row] = sum * rsc;
+        }
     }
 }
 
 // L2-interleaved single-launch multi-tile exact Q6 GEMV for B >= 9 (e.g., B=9..32 lookup windows):
-// Adjacent CTAs share the same 4 weight rows in L2 across 8-token tiles with zero inner-loop branches.
-__global__ void __launch_bounds__(128)
+// Adjacent CTAs share the same WARPS weight rows in L2 across 8-token tiles with SMEM-staged x.
+template <int WARPS>
+__global__ void __launch_bounds__(WARPS * 32, (WARPS == 8) ? 2 : 4)
 gemv_q6_warp_batch_exact_tiled_kernel(const uint8_t* __restrict__ blocks,
                                       const float* __restrict__ r_scales,
                                       const float* __restrict__ x,
@@ -255,30 +300,53 @@ gemv_q6_warp_batch_exact_tiled_kernel(const uint8_t* __restrict__ blocks,
                                       uint32_t n_tiles) {
     const uint32_t tile = blockIdx.x % n_tiles;
     const uint32_t row_blk = blockIdx.x / n_tiles;
-    const uint32_t row = row_blk * blockDim.y + threadIdx.y;
-    if (row >= rows) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row = row_blk * static_cast<uint32_t>(WARPS) + warp;
+    const bool row_ok = (row < rows);
 
     const uint32_t b0 = tile * 8u;
     const uint32_t b_cnt = min(8u, batch - b0);
-    const uint32_t lane = threadIdx.x;
     const uint32_t nblk = cols >> 10;
     const uint32_t x4_stride = cols >> 2;
-    const auto* row_blks = reinterpret_cast<const Q6Block1024Pod*>(
-        blocks + static_cast<size_t>(row) * nblk * 800ull);
+    const auto* row_blks = row_ok
+        ? reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(row) * nblk * 800ull)
+        : nullptr;
     const float4* x4 = reinterpret_cast<const float4*>(x) + static_cast<size_t>(b0) * x4_stride;
+
+    __shared__ __align__(16) float4 s_x[8][4][32];
 
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const uint32_t p = lane >> 2;
     const uint32_t c = lane & 3u;
+    constexpr uint32_t kThreads = static_cast<uint32_t>(WARPS * 32);
+    const uint32_t tot_h = b_cnt << 7;
 
     for (uint32_t blk = 0; blk < nblk; ++blk) {
-        const Q6Block1024Pod* bp = row_blks + blk;
-        const uint2 hi01 = bp->hi_pair[lane];
-        const uint32_t gs_w = reinterpret_cast<const uint32_t*>(bp->gs)[p];
-        const uint32_t xb0 = (blk * 64u + p * 8u + c) * 4u;
+        uint2 hi01 = make_uint2(0u, 0u);
+        uint32_t gs_w = 0u;
+        uint2 lo0 = make_uint2(0u, 0u);
+        uint2 lo1 = make_uint2(0u, 0u);
+        if (row_ok) {
+            const Q6Block1024Pod* bp = row_blks + blk;
+            hi01 = bp->hi_pair[lane];
+            gs_w = reinterpret_cast<const uint32_t*>(bp->gs)[p];
+            lo0 = bp->lo[p * 8u + c];
+            lo1 = bp->lo[p * 8u + 4u + c];
+        }
 
-        {
-            const uint2 lo0 = bp->lo[p * 8u + c];
+        for (uint32_t idx = tid; idx < tot_h; idx += kThreads) {
+            const uint32_t tb = idx >> 7;
+            const uint32_t pe = (idx >> 4) & 7u;
+            const uint32_t ce = (idx >> 2) & 3u;
+            const uint32_t ve = idx & 3u;
+            const uint32_t src_off = (blk << 8) + (pe << 5) + (ce << 2) + ve;
+            s_x[tb][ve][(pe << 2) | ce] = __ldg(x4 + static_cast<size_t>(tb) * x4_stride + src_off);
+        }
+        __syncthreads();
+
+        if (row_ok) {
             const float gs0 = ue4m3_to_f32(static_cast<uint8_t>((gs_w >> ((c >> 1) * 8u)) & 0xFFu));
             float d0[8];
             float q0, q1, q2, q3;
@@ -286,79 +354,99 @@ gemv_q6_warp_batch_exact_tiled_kernel(const uint8_t* __restrict__ blocks,
             q6_unpack4_f32(lo0.x, hi01.x, 0u, 0u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < 8; ++b) {
-                const uint32_t be = (static_cast<uint32_t>(b) < b_cnt) ? static_cast<uint32_t>(b) : 0u;
-                const float4 xv = x4[be * x4_stride + xb0 + 0u];
-                d0[b] = fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+                if (static_cast<uint32_t>(b) < b_cnt) {
+                    const float4 xv = s_x[b][0][lane];
+                    d0[b] = fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+                }
             }
             q6_unpack4_f32(lo0.x, hi01.x, 2u, 0u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < 8; ++b) {
-                const uint32_t be = (static_cast<uint32_t>(b) < b_cnt) ? static_cast<uint32_t>(b) : 0u;
-                const float4 xv = x4[be * x4_stride + xb0 + 1u];
-                d0[b] = d0[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+                if (static_cast<uint32_t>(b) < b_cnt) {
+                    const float4 xv = s_x[b][1][lane];
+                    d0[b] = d0[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+                }
             }
             q6_unpack4_f32(lo0.y, hi01.x, 0u, 8u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < 8; ++b) {
-                const uint32_t be = (static_cast<uint32_t>(b) < b_cnt) ? static_cast<uint32_t>(b) : 0u;
-                const float4 xv = x4[be * x4_stride + xb0 + 2u];
-                d0[b] = d0[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+                if (static_cast<uint32_t>(b) < b_cnt) {
+                    const float4 xv = s_x[b][2][lane];
+                    d0[b] = d0[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+                }
             }
             q6_unpack4_f32(lo0.y, hi01.x, 2u, 8u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < 8; ++b) {
-                const uint32_t be = (static_cast<uint32_t>(b) < b_cnt) ? static_cast<uint32_t>(b) : 0u;
-                const float4 xv = x4[be * x4_stride + xb0 + 3u];
-                d0[b] = d0[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
-                acc[b] = fmaf(d0[b], gs0, acc[b]);
+                if (static_cast<uint32_t>(b) < b_cnt) {
+                    const float4 xv = s_x[b][3][lane];
+                    d0[b] = d0[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+                    acc[b] = fmaf(d0[b], gs0, acc[b]);
+                }
             }
         }
+        __syncthreads();
 
-        {
-            const uint2 lo1 = bp->lo[p * 8u + 4u + c];
+        for (uint32_t idx = tid; idx < tot_h; idx += kThreads) {
+            const uint32_t tb = idx >> 7;
+            const uint32_t pe = (idx >> 4) & 7u;
+            const uint32_t ce = (idx >> 2) & 3u;
+            const uint32_t ve = idx & 3u;
+            const uint32_t src_off = (blk << 8) + (pe << 5) + 16u + (ce << 2) + ve;
+            s_x[tb][ve][(pe << 2) | ce] = __ldg(x4 + static_cast<size_t>(tb) * x4_stride + src_off);
+        }
+        __syncthreads();
+
+        if (row_ok) {
             const float gs1 = ue4m3_to_f32(static_cast<uint8_t>((gs_w >> ((2u + (c >> 1)) * 8u)) & 0xFFu));
-            const uint32_t xb1 = xb0 + 16u;
             float d1[8];
             float q0, q1, q2, q3;
 
             q6_unpack4_f32(lo1.x, hi01.y, 0u, 0u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < 8; ++b) {
-                const uint32_t be = (static_cast<uint32_t>(b) < b_cnt) ? static_cast<uint32_t>(b) : 0u;
-                const float4 xv = x4[be * x4_stride + xb1 + 0u];
-                d1[b] = fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+                if (static_cast<uint32_t>(b) < b_cnt) {
+                    const float4 xv = s_x[b][0][lane];
+                    d1[b] = fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+                }
             }
             q6_unpack4_f32(lo1.x, hi01.y, 2u, 0u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < 8; ++b) {
-                const uint32_t be = (static_cast<uint32_t>(b) < b_cnt) ? static_cast<uint32_t>(b) : 0u;
-                const float4 xv = x4[be * x4_stride + xb1 + 1u];
-                d1[b] = d1[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+                if (static_cast<uint32_t>(b) < b_cnt) {
+                    const float4 xv = s_x[b][1][lane];
+                    d1[b] = d1[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+                }
             }
             q6_unpack4_f32(lo1.y, hi01.y, 0u, 8u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < 8; ++b) {
-                const uint32_t be = (static_cast<uint32_t>(b) < b_cnt) ? static_cast<uint32_t>(b) : 0u;
-                const float4 xv = x4[be * x4_stride + xb1 + 2u];
-                d1[b] = d1[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+                if (static_cast<uint32_t>(b) < b_cnt) {
+                    const float4 xv = s_x[b][2][lane];
+                    d1[b] = d1[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+                }
             }
             q6_unpack4_f32(lo1.y, hi01.y, 2u, 8u, q0, q1, q2, q3);
 #pragma unroll
             for (int b = 0; b < 8; ++b) {
-                const uint32_t be = (static_cast<uint32_t>(b) < b_cnt) ? static_cast<uint32_t>(b) : 0u;
-                const float4 xv = x4[be * x4_stride + xb1 + 3u];
-                d1[b] = d1[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
-                acc[b] = fmaf(d1[b], gs1, acc[b]);
+                if (static_cast<uint32_t>(b) < b_cnt) {
+                    const float4 xv = s_x[b][3][lane];
+                    d1[b] = d1[b] + fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+                    acc[b] = fmaf(d1[b], gs1, acc[b]);
+                }
             }
         }
+        if (blk + 1u < nblk) __syncthreads();
     }
 
-    const float rsc = (lane == 0u) ? r_scales[row] : 0.0f;
+    if (row_ok) {
+        const float rsc = (lane == 0u) ? r_scales[row] : 0.0f;
 #pragma unroll
-    for (int b = 0; b < 8; ++b) {
-        if (static_cast<uint32_t>(b) < b_cnt) {
-            const float sum = warp_sum(acc[b]);
-            if (lane == 0u) y[static_cast<size_t>(b0 + static_cast<uint32_t>(b)) * rows + row] = sum * rsc;
+        for (int b = 0; b < 8; ++b) {
+            if (static_cast<uint32_t>(b) < b_cnt) {
+                const float sum = warp_sum(acc[b]);
+                if (lane == 0u) y[static_cast<size_t>(b0 + static_cast<uint32_t>(b)) * rows + row] = sum * rsc;
+            }
         }
     }
 }
@@ -2882,41 +2970,50 @@ bool gemv_q6_batch_exact(const Q6Matrix& w,
             }
         }
     }
-    switch (batch) {
-        case 2u:
-            gemv_q6_warp_batch_exact_kernel<2><<<dim3(row_blks), block, 0, cs>>>(
-                w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols);
-            break;
-        case 3u:
-            gemv_q6_warp_batch_exact_kernel<3><<<dim3(row_blks), block, 0, cs>>>(
-                w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols);
-            break;
-        case 4u:
-            gemv_q6_warp_batch_exact_kernel<4><<<dim3(row_blks), block, 0, cs>>>(
-                w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols);
-            break;
-        case 5u:
-            gemv_q6_warp_batch_exact_kernel<5><<<dim3(row_blks), block, 0, cs>>>(
-                w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols);
-            break;
-        case 6u:
-            gemv_q6_warp_batch_exact_kernel<6><<<dim3(row_blks), block, 0, cs>>>(
-                w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols);
-            break;
-        case 7u:
-            gemv_q6_warp_batch_exact_kernel<7><<<dim3(row_blks), block, 0, cs>>>(
-                w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols);
-            break;
-        case 8u:
-            gemv_q6_warp_batch_exact_kernel<8><<<dim3(row_blks), block, 0, cs>>>(
-                w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols);
-            break;
-        default: {
-            const uint32_t n_tiles = (batch + 7u) >> 3;
-            gemv_q6_warp_batch_exact_tiled_kernel<<<dim3(row_blks * n_tiles), block, 0, cs>>>(
-                w.blocks, w.row_scales, x_dev, y_dev, batch, w.rows, w.cols, n_tiles);
-            break;
+    auto launch_exact = [&]<int WARPS>() {
+        const uint32_t rblks = (w.rows + static_cast<uint32_t>(WARPS) - 1u) / static_cast<uint32_t>(WARPS);
+        const dim3 blk_1d(static_cast<uint32_t>(WARPS * 32));
+        switch (batch) {
+            case 2u:
+                gemv_q6_warp_batch_exact_kernel<2, WARPS><<<dim3(rblks), blk_1d, 0, cs>>>(
+                    w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+                break;
+            case 3u:
+                gemv_q6_warp_batch_exact_kernel<3, WARPS><<<dim3(rblks), blk_1d, 0, cs>>>(
+                    w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+                break;
+            case 4u:
+                gemv_q6_warp_batch_exact_kernel<4, WARPS><<<dim3(rblks), blk_1d, 0, cs>>>(
+                    w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+                break;
+            case 5u:
+                gemv_q6_warp_batch_exact_kernel<5, WARPS><<<dim3(rblks), blk_1d, 0, cs>>>(
+                    w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+                break;
+            case 6u:
+                gemv_q6_warp_batch_exact_kernel<6, WARPS><<<dim3(rblks), blk_1d, 0, cs>>>(
+                    w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+                break;
+            case 7u:
+                gemv_q6_warp_batch_exact_kernel<7, WARPS><<<dim3(rblks), blk_1d, 0, cs>>>(
+                    w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+                break;
+            case 8u:
+                gemv_q6_warp_batch_exact_kernel<8, WARPS><<<dim3(rblks), blk_1d, 0, cs>>>(
+                    w.blocks, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+                break;
+            default: {
+                const uint32_t n_tiles = (batch + 7u) >> 3;
+                gemv_q6_warp_batch_exact_tiled_kernel<WARPS><<<dim3(rblks * n_tiles), blk_1d, 0, cs>>>(
+                    w.blocks, w.row_scales, x_dev, y_dev, batch, w.rows, w.cols, n_tiles);
+                break;
+            }
         }
+    };
+    if (w.rows >= 2048u) {
+        launch_exact.template operator()<8>();
+    } else {
+        launch_exact.template operator()<4>();
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
