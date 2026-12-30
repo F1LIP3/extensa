@@ -403,11 +403,21 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         // When temperature > 0, uses exact GPU stochastic draft sampling q(·; T, top_p, top_k, rep_penalty)
         // for lossless Leviathan-Chen / Block Verification rejection sampling!
         const bool use_stoch = (params.temperature > 0.0f);
-        // Wave 5A: draft shaping knobs are env-tunable (EXTENSA_DRAFT_TEMP_SCALE / EXTENSA_DRAFT_TOP_P)
-        // but ONLY on all_vram large-Blackwell; hybrid / RTX 5060 keep the historical 0.60 / 0.90
-        // shaping constants bit-identically even when the env vars are set.
-        const float fixed_mult = draft_shaping_fixed_mult(use_stoch, large_all_vram_spec, draft_scale_);
-        const float eff_draft_top_p = draft_shaping_eff_top_p(params.top_p, use_stoch, large_all_vram_spec, draft_top_p_);
+        // Adaptive beta (default, EXTENSA_DFLASH_FIXED_MULT=0) learns per-stratum draft temperature scaling
+        // from the 7-warp counterfactual overlap telemetry (ov_grid / ov_grid_p1); setting EXTENSA_DFLASH_FIXED_MULT
+        // (e.g. 0.60) overrides it for A/B comparison. Wave 5A: on all_vram large-Blackwell an explicitly set
+        // EXTENSA_DRAFT_TEMP_SCALE / EXTENSA_DRAFT_TOP_P keeps its fixed shaping (ignored on hybrid / RTX 5060).
+        const float fixed_mult_ov = drafter_->fixed_mult_override();
+        float fixed_mult = 0.0f;
+        float eff_draft_top_p = use_stoch ? params.top_p : 1.0f;
+        if (use_stoch && fixed_mult_ov > 0.0f) {
+            fixed_mult = fixed_mult_ov;
+            if (fixed_mult <= 0.65f) eff_draft_top_p = std::min(params.top_p, 0.90f);
+        } else if (use_stoch && large_all_vram_spec && draft_shaping_explicit_) {
+            fixed_mult = draft_shaping_fixed_mult(use_stoch, large_all_vram_spec, draft_scale_);
+            eff_draft_top_p = draft_shaping_eff_top_p(params.top_p, use_stoch, large_all_vram_spec, draft_top_p_);
+        }
+        const auto& sbeta = drafter_->stoch_beta();
         const uint32_t target_top_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
                                           ? static_cast<uint32_t>(params.top_k)
                                           : 64u;
@@ -458,14 +468,14 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                              base_pen_on_gpu ? d_pen_ids_ : nullptr,
                              base_pen_on_gpu ? d_pen_counts_ : nullptr,
                              base_pen_on_gpu ? static_cast<uint32_t>(base_pen_ids.size()) : 0u,
-                             /*beta_low_h=*/0.75f,
-                             /*beta_high_h=*/0.85f,
+                             /*beta_low_h=*/sbeta.beta_low_h(),
+                             /*beta_high_h=*/sbeta.beta_high_h(),
                              fixed_mult,
                              &gpu_stoch_used,
                              &pos0_alt_tok,
                              &pos0_alt_prob,
-                             /*beta_low_h_p1=*/0.75f,
-                             /*beta_high_h_p1=*/0.85f,
+                             /*beta_low_h_p1=*/sbeta.beta_low_h_p1(),
+                             /*beta_high_h_p1=*/sbeta.beta_high_h_p1(),
                              use_stoch ? &draft_cfg : nullptr,
                              nullptr,
                              draft_conf,
@@ -592,7 +602,43 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 for (uint32_t k = 0u; k < cap_b; ++k) branch_b_ids[k] = sam_alt_ids[k];
                 V_B = cap_b;
             }
-        } else if (pos0_alt_tok >= 0 && pos0_alt_tok != draft_ids[0] &&
+        } else if (is_greedy && !ReAnchorState::enabled() && pos0_alt_tok >= 0 && pos0_alt_tok != draft_ids[0] &&
+                   pos0_alt_tok != S::kEosTokenId && pos0_alt_tok != S::kEotTokenId &&
+                   V >= 4u && V <= TreeSpecDesc::kMaxNodes) {
+            // Budget-matched T=0.0 adaptive 2-branch greedy tree (6+1 / 5+2 / 4+3 strictly inside SpecCostModel V<=8):
+            // trades low-survival Branch A tail slots for Markov continuations off pos-0's runner-up using exact
+            // selector posteriors (max 3 branch_split graph keys; 100% lossless exact target argmax verify).
+            // Opt-in ReAnchor (EXTENSA_DFLASH_REANCHOR=1) keeps the legacy SAM/ReAnchor Branch B path below.
+            const auto& galt = drafter_->last_greedy_alt();
+            const bool galt_ok = (galt.toks[0] == pos0_alt_tok && galt.sel_probs[0] > 0.0f);
+            uint32_t avail_b = 0u;
+            const uint32_t max_b = std::min<uint32_t>(3u, max_new_tokens - 1u);
+            if (galt_ok) {
+                for (uint32_t k = 0u; k < max_b; ++k) {
+                    const int32_t bt = galt.toks[k];
+                    if (bt < 0 || bt == S::kEosTokenId || bt == S::kEotTokenId) break;
+                    ++avail_b;
+                }
+            } else {
+                avail_b = 1u;
+            }
+            const auto& cm_g = drafter_->cost_model(false);
+            const float p0_sel = galt_ok ? galt.p0_sel : draft_probs[0];
+            const float p2_sel = galt_ok ? galt.sel_probs[0] : pos0_alt_prob;
+            const float b_cont_sel[2] = {galt.sel_probs[1], galt.sel_probs[2]};
+            const uint32_t chosen_vb = choose_greedy_alt_branch_width(
+                V, p0_sel, p2_sel, b_cont_sel, avail_b,
+                cm_g.sigma, cm_g.slot_obs, SpecCostModel::kMaxSlots);
+            if (chosen_vb > 0u && chosen_vb <= avail_b && V > chosen_vb + 1u) {
+                V_A = V - chosen_vb;
+                V_B = chosen_vb;
+                if (galt_ok) {
+                    for (uint32_t k = 0u; k < V_B; ++k) branch_b_ids[k] = galt.toks[k];
+                } else {
+                    branch_b_ids[0] = pos0_alt_tok;
+                }
+            }
+        } else if (ReAnchorState::enabled() && pos0_alt_tok >= 0 && pos0_alt_tok != draft_ids[0] &&
                    pos0_alt_tok != S::kEosTokenId && pos0_alt_tok != S::kEotTokenId &&
                    max_total_V >= 4u) {
             // all_vram large Blackwell: branching rounds stay inside the flat graph at every context, so a 2nd
@@ -1863,6 +1909,11 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 static_cast<float>(round_verify_ms),
                 static_cast<float>(round_cpu_ms),
                 update_acc);
+            if (has_stochastic_draft && use_gpu_accept_ran && h_verify_res_ != nullptr && !constrained_active) {
+                drafter_->stoch_beta().observe_round(
+                    h_verify_res_->has_ov_grid != 0u, h_verify_res_->pos0_entropy, h_verify_res_->ov_grid,
+                    h_verify_res_->has_ov_grid_p1 != 0u, h_verify_res_->pos1_entropy, h_verify_res_->ov_grid_p1);
+            }
         }
         const bool is_stoch_req = (params.temperature > 0.0f);
         if (sam_skip_used) {
@@ -1910,7 +1961,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 ++draft_oov_rej_;
             }
             if (draft_oov_rounds_ >= 24u) {
-                if (draft_oov_rej_ >= 10u) {
+                if (draft_oov_rej_ >= 3u) {
                     const uint32_t next_lim = (cur_lim < 81920u) ? 81920u : 0u;
                     drafter_->set_draft_vocab_limit(next_lim);
                 }

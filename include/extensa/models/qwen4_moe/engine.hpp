@@ -912,6 +912,7 @@ private:
     int adaptive_v_mode_{0};
     float draft_scale_{0.6f};
     float draft_top_p_{0.9f};
+    bool draft_shaping_explicit_{false};
     float trim_override_{0.0f};
     bool sam_skip_on_{true};
     uint32_t sam_min_match_{5};

@@ -632,6 +632,47 @@ void test_track_bc_stoch_tree_tvd_cpu() {
             EXTENSA_ASSERT(choose_stoch_alt_branch_width(8u, 0.50f, 0.04f, 0.82f, sig_hi, obs_full, 7u, true) == 0u);
             EXTENSA_ASSERT(choose_stoch_alt_branch_width(4u, 2.50f, 0.28f, 0.25f, sig_lo, obs_full, 7u, true) == 1u);
             EXTENSA_ASSERT(choose_stoch_alt_branch_width(6u, 2.50f, 0.28f, 0.25f, sig_lo, obs_full, 7u, true) == 2u);
+            // Relaxed T>0 2-branch gate fires on medium-uncertainty rounds (h0=0.75, top1=0.74) when tail is weak
+            EXTENSA_ASSERT(choose_stoch_alt_branch_width(8u, 0.75f, 0.22f, 0.74f, sig_lo, obs_full, 7u, true) >= 1u);
+
+            // T=0.0 budget-matched greedy 2-branch selector (6+1 / 5+2 / 4+3 strictly inside V<=8)
+            {
+                const float b_cont[2] = {0.72f, 0.68f};
+                // Confident round (p0_sel=0.92): stay pure linear V=8
+                EXTENSA_ASSERT(choose_greedy_alt_branch_width(8u, 0.92f, 0.05f, b_cont, 3u, sig_hi, obs_full, 7u) == 0u);
+                // Medium round (p0_sel=0.70, p2_sel=0.18, sig_mid=0.70 -> S7~0.082): picks 6+1 (V_B=1) or 5+2
+                const float sig_mid[7] = {0.70f, 0.70f, 0.70f, 0.70f, 0.70f, 0.70f, 0.70f};
+                const uint32_t vb_med = choose_greedy_alt_branch_width(8u, 0.70f, 0.18f, b_cont, 3u, sig_mid, obs_full, 7u);
+                EXTENSA_ASSERT(vb_med >= 1u && vb_med <= 2u);
+                // Hard decision point (p0_sel=0.45, p2_sel=0.30, weak tail): picks 5+2 or 4+3
+                const float sig_dec[7] = {0.55f, 0.63f, 0.63f, 0.63f, 0.63f, 0.63f, 0.63f};
+                const uint32_t vb_dec = choose_greedy_alt_branch_width(8u, 0.45f, 0.30f, b_cont, 3u, sig_dec, obs_full, 7u);
+                EXTENSA_ASSERT(vb_dec >= 2u && vb_dec <= 3u);
+                // Respects avail_b cap and V<6 / V<8 width bounds
+                EXTENSA_ASSERT(choose_greedy_alt_branch_width(5u, 0.45f, 0.30f, b_cont, 3u, sig_dec, obs_full, 7u) == 1u);
+                EXTENSA_ASSERT(choose_greedy_alt_branch_width(7u, 0.45f, 0.30f, b_cont, 3u, sig_dec, obs_full, 7u) <= 2u);
+                EXTENSA_ASSERT(choose_greedy_alt_branch_width(8u, 0.45f, 0.30f, b_cont, 1u, sig_dec, obs_full, 7u) == 1u);
+            }
+
+            // StochBetaController: smooth causal EMA over 7-warp ov_grid[0..6] converges toward peak beta
+            {
+                StochBetaController ctrl;
+                EXTENSA_ASSERT(std::fabs(ctrl.beta_low_h() - 0.75f) < 1e-5f);
+                EXTENSA_ASSERT(std::fabs(ctrl.beta_high_h() - 0.85f) < 1e-5f);
+                const float ov_peak_095[7] = {0.55f, 0.62f, 0.70f, 0.78f, 0.84f, 0.80f, 0.73f};
+                const float ov_peak_065[7] = {0.72f, 0.81f, 0.76f, 0.69f, 0.61f, 0.55f, 0.50f};
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    ctrl.observe_round(true, 1.50f, ov_peak_095, true, 0.60f, ov_peak_065);
+                }
+                EXTENSA_ASSERT(ctrl.beta_high_h() > 0.90f && ctrl.beta_high_h() <= 1.05f);
+                EXTENSA_ASSERT(ctrl.beta_low_h_p1() < 0.70f && ctrl.beta_low_h_p1() >= 0.55f);
+                // Untouched strata stay at defaults
+                EXTENSA_ASSERT(std::fabs(ctrl.beta_low_h() - 0.75f) < 1e-5f);
+                EXTENSA_ASSERT(std::fabs(ctrl.beta_high_h_p1() - 0.85f) < 1e-5f);
+                ctrl.reset();
+                EXTENSA_ASSERT(std::fabs(ctrl.beta_high_h() - 0.85f) < 1e-5f);
+                EXTENSA_ASSERT(std::fabs(ctrl.beta_low_h_p1() - 0.75f) < 1e-5f);
+            }
 
             // 8-token vocab with realistic T=0.7 creative target p_0 and 0.60x over-sharpened draft q_A
             constexpr uint32_t kV8 = 8u;

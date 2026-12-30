@@ -34,6 +34,11 @@ float draft_shaping_top_p() {
     }
     return 0.9f;
 }
+bool draft_shaping_env_explicit() {
+    const char* s = std::getenv("EXTENSA_DRAFT_TEMP_SCALE");
+    const char* p = std::getenv("EXTENSA_DRAFT_TOP_P");
+    return (s != nullptr && s[0] != '\0') || (p != nullptr && p[0] != '\0');
+}
 // Wave 5A: the env shaping overrides apply ONLY on all_vram large-Blackwell; hybrid / RTX 5060
 // keep the historical 0.60 / 0.90 shaping constants bit-identically even when the env vars are set.
 float draft_shaping_fixed_mult(bool use_stoch, bool all_vram, float scale) {

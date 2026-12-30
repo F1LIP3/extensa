@@ -2611,8 +2611,8 @@ dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
             }
             out_tokens[p] = best_id;
             if (out_probs != nullptr) out_probs[p] = expf(fminf(0.0f, best_lp));
+            float z = 0.0f;
             if (out_conf != nullptr || out_conf_exp != nullptr) {
-                float z = 0.0f;
                 for (uint32_t c = 0u; c < top_k; ++c) z += expf(s_score[c] - best_score);
                 const float p_max = (z > 0.0f) ? (1.0f / z) : 1.0f;
                 if (out_conf != nullptr) out_conf[p] = p_max;
@@ -2622,6 +2622,9 @@ dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
                 out_tokens[n_pos] = second_id;
                 if (out_probs != nullptr) {
                     out_probs[n_pos] = (second_id >= 0) ? expf(fminf(0.0f, second_lp)) : 0.0f;
+                }
+                if (out_conf != nullptr) {
+                    out_conf[n_pos] = (second_id >= 0 && z > 0.0f) ? (expf(second_score - best_score) / z) : 0.0f;
                 }
                 s_alt_prev = second_id;
             }
@@ -2636,16 +2639,26 @@ dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
         }
     }
 
-    // Phase 10B (opt-in): Walk up to `alt_cont_steps` (<= 2) Markov Branch-B steps starting from pos-0 runner-up!
+    // Phase 10B: Walk up to `alt_cont_steps` (<= 2) Markov Branch-B steps starting from pos-0 runner-up!
     const uint32_t max_alt = (alt_cont_steps > 2u) ? 2u : alt_cont_steps;
     int32_t alt_prev = s_alt_prev;
-    if (max_alt > 0u && alt_prev >= 0 && n_pos + 1u + max_alt <= 16u) {
+    if (max_alt > 0u && n_pos + 1u + max_alt <= 16u) {
+        if (alt_prev < 0) {
+            if (tid == 0u) {
+                for (uint32_t s = 0u; s < max_alt; ++s) {
+                    out_tokens[n_pos + 1u + s] = -1;
+                    if (out_probs != nullptr) out_probs[n_pos + 1u + s] = 0.0f;
+                    if (out_conf != nullptr) out_conf[n_pos + 1u + s] = 0.0f;
+                }
+            }
+        } else {
         for (uint32_t s = 0u; s < max_alt; ++s) {
             const uint32_t p = 1u + s;
             if (p >= n_pos) {
                 if (tid == 0u) {
                     out_tokens[n_pos + 1u + s] = -1;
                     if (out_probs != nullptr) out_probs[n_pos + 1u + s] = 0.0f;
+                    if (out_conf != nullptr) out_conf[n_pos + 1u + s] = 0.0f;
                 }
                 break;
             }
@@ -2686,10 +2699,16 @@ dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
                 }
                 out_tokens[n_pos + 1u + s] = best_id;
                 if (out_probs != nullptr) out_probs[n_pos + 1u + s] = expf(fminf(0.0f, best_lp));
+                if (out_conf != nullptr) {
+                    float z_alt = 0.0f;
+                    for (uint32_t c = 0u; c < top_k; ++c) z_alt += expf(s_score[c] - best_score);
+                    out_conf[n_pos + 1u + s] = (z_alt > 0.0f) ? (1.0f / z_alt) : 1.0f;
+                }
                 s_alt_prev = best_id;
             }
             __syncthreads();
             alt_prev = s_alt_prev;
+        }
         }
     }
     ::extensa::pdl_trigger();
@@ -3172,7 +3191,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                     s_alt0_tok = b0_id;
                     s_alt_cut = qb_cnt;
                     s_run_b1 = (can_prefetch && b0_id >= 0 && n_pos >= 2u && n_pos + 4u <= 16u &&
-                                H_p >= 0.85f && top1_nom < 0.75f)
+                                H_p >= 0.70f && top1_nom < 0.78f)
                                    ? 1u
                                    : 0u;
                     if (n_pos + 4u <= 16u) {

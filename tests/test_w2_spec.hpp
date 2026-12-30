@@ -468,6 +468,13 @@ inline void test_w5a_adaptive_v() {
         // Greedy (use_stoch=false): no shaping at all.
         EXTENSA_ASSERT(draft_shaping_fixed_mult(false, true) == 0.0f);
         EXTENSA_ASSERT(draft_shaping_eff_top_p(0.95f, false, true) == 1.0f);
+        // Explicit shaping env keeps fixed Wave 5A shaping on all_vram instead of adaptive beta.
+        EXTENSA_ASSERT(draft_shaping_env_explicit());
+    }
+    {
+        const W5aEnvGuard ts("EXTENSA_DRAFT_TEMP_SCALE", nullptr);
+        const W5aEnvGuard tp("EXTENSA_DRAFT_TOP_P", nullptr);
+        EXTENSA_ASSERT(!draft_shaping_env_explicit());
     }
 
     // ---- 8 GB hybrid invariance: mode 1 env + !all_vram == bit-identical legacy (mode 0) ----

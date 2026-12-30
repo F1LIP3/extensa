@@ -620,6 +620,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     adaptive_v_mode_ = SpecCostModel::adaptive_v_mode();
     draft_scale_ = draft_shaping_scale();
     draft_top_p_ = draft_shaping_top_p();
+    draft_shaping_explicit_ = draft_shaping_env_explicit();
     trim_override_ = all_vram_trim_override();
     (void) ReAnchorState::enabled();
     sam_skip_on_ = SamSkipController::env_enabled();
