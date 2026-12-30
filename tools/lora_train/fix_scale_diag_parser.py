@@ -6,14 +6,6 @@ Root cause (05_master_lora_plan_and_100x_speed.md & 02_algo_arch_plan.md §F11):
   comparison JSON writes `cand_pct` (percentage 0..100). Every scale therefore
   reported `aime=0/30 FAIL` and falsely rejected passing `s050` (`28/30`,
   `4/4` canaries, `97.0%` tok/s).
-
-Provides:
-  - `parse_aime_scale_diag(payload)`: clean parser preferring `cand_pct` (with
-    safe fallback to `cand_mean` only when `cand_pct` is absent) and normalizing
-    both percentage (`0..100`) and fraction (`0..1`) representations.
-  - `evaluate_scale_diag_gate(...)`: deterministic pass/fail decision.
-  - `patch_scale_diag_script_text(...)` / CLI: idempotent patcher for
-    `run_scale_diag.sh` replacing `cand_mean` lookups with `cand_pct`.
 """
 
 from __future__ import annotations
@@ -35,7 +27,7 @@ _CAND_MEAN_SUBSCRIPT_RE = re.compile(
 
 
 def parse_aime_scale_diag(payload: dict[str, Any], *, default_total: int = 30) -> dict[str, Any]:
-    """Parse an AIME comparison JSON using `cand_pct` (not nonexistent `cand_mean`)."""
+    """Parse an AIME comparison JSON using `cand_pct` (0..100) with fallback to `cand_mean` (0..1)."""
     if not isinstance(payload, dict):
         raise ValueError(f"AIME scale-diag payload must be a JSON object, got {type(payload).__name__}")
 
@@ -54,13 +46,14 @@ def parse_aime_scale_diag(payload: dict[str, Any], *, default_total: int = 30) -
     if raw_val is None or not math.isfinite(raw_val):
         raise ValueError(f"AIME payload missing finite 'cand_pct' (keys={sorted(payload)})")
 
-    # Normalize fraction (0..1) vs percentage (0..100).
-    if 0.0 <= raw_val <= 1.0 and source_key == "cand_mean":
+    if source_key == "cand_mean":
+        if raw_val < 0.0 or raw_val > 1.0:
+            raise ValueError(f"cand_mean must be in [0.0, 1.0], got {raw_val}")
         cand_pct = raw_val * 100.0
-    elif 0.0 <= raw_val <= 1.0 and raw_val > 0.0 and "cand_n" not in payload and total_n > 1:
-        # Handle rare fraction-formatted cand_pct (e.g. 0.9333 -> 93.33%).
-        cand_pct = raw_val * 100.0 if raw_val <= 1.0 else raw_val
     else:
+        # `cand_pct` is ALWAYS a percentage in [0.0, 100.0] (never silently rescale (0, 1]!).
+        if raw_val < 0.0 or raw_val > 100.0:
+            raise ValueError(f"cand_pct must be in [0.0, 100.0], got {raw_val}")
         cand_pct = raw_val
 
     if "cand_n" in payload and payload["cand_n"] is not None:
@@ -122,7 +115,6 @@ def patch_scale_diag_script_text(script_text: str) -> tuple[str, int]:
         replacements += 1
         return f'{obj}.get("cand_pct", {obj}.get("cand_mean", 0.0))'
 
-    # Avoid double-patching if already wrapped with `get("cand_pct", ...)`
     lines = script_text.splitlines(keepends=True)
     out_lines: list[str] = []
     for line in lines:

@@ -1,28 +1,29 @@
 #!/usr/bin/env python3
-"""Stage-B Online Math-Safe Dr.GRPO + CISPO/TIS + Chunked lm_head/L_ret RLVR Trainer.
+"""Stage-B Online Math-Safe Dr.GRPO + CISPO/TIS + Chunked FP32 lm_head/L_ret RLVR Trainer.
 
-Implements the Master Blueprint (`05_master_lora_plan_and_100x_speed.md`) fixes for
-NemoChonk Nano (95B-A7B) LoRA RLVR:
-  - Gate G-ENC: canonical chat rendering with explicit `tools=` and
-    `reasoning_effort=`, fatal on served `prompt_token_ids` mismatch, plus
-    token-class KL/loss attribution (tool_call / thinking / answer).
-  - Correctness-only Dr.GRPO advantages (`A_i = R_i - mean(R)`, NO std division
-    over `R_think`!) + DAPO dynamic sampling dropping all-pass / all-fail groups
-    (advantage == 0.0) so ZERO failed coding rollouts ever get positive advantage.
+Implements the Master Blueprint (`05_master_lora_plan_and_100x_speed.md`) and Wave-1
+adversarial audit fixes for NemoChonk Nano (95B-A7B) LoRA RLVR:
+  - Unified Master Blueprint LoRA spec (L4-P0-4): `r=16`, `rank_pattern` 32 on
+    shared_experts & moe_latent, `lora_alpha=32`, `use_rslora=True`, supporting
+    GDP targets via `--allow-gdp` (and `--legacy-dense-r64` for r=64/alpha=128).
+  - Gate G-ENC + sampled-token RL training (L1-P0-2): trains directly on exact
+    sampled token IDs (`turns[k].prompt_token_ids + completion_token_ids[start:end]`),
+    keeping canonical re-rendering strictly as the per-turn prompt parity check.
+  - Correctness-only Dr.GRPO advantages (`A_i = R_i - mean(R)`, NO std division,
+    constant `t_const = group_size * max_completion_tokens`) + DAPO dynamic sampling.
   - Verified-refusal canary reward (`+1.0` honest zero-edit refusal, `-1.0` for
-    fabricated edits/passes).
-  - True CISPO + TIS using exact stored `rollout_logprobs` (`logp_old`, NEVER
-    detached `logp_pi`!), max 2 IS-corrected epochs with automatic early-stop to
-    1 epoch if staleness KL > 0.05 or clip fraction > 20%.
-  - Round-start `k2` KL anchor (`0.5 * (logp_pi - logp_round0)^2`, fixed beta)
-    + high-effort math & canary reverse-KL self-distillation (`L_ret`) to frozen
-    Base via `disable_adapter()`.
-  - Chunked FP32 `lm_head` + `L_ret` custom `autograd.Function` (`Tc=512`, ~1.6 GB
-    peak extra VRAM independent of T, ZERO `grad_W` on frozen `lm_head`).
-  - Gate G-NAN (`head_dim=256` cuDNN SDPA disabled + per-step finite-grad assert),
-    Gate G-PACK (bucketed length-batched mini-batching default — zero GDP leakage),
-    LoRA+ (`lr_B = 4 * lr_A`), adapter EMA export, and scale-match assertion
-    (`lora_scale_at_sample == init_lora_scale`).
+    fabricated edits/passes), with `canary` excluded from Base `L_ret` (L1-P1-7).
+  - True CISPO + TIS with stored `rollout_logprobs` (`logp_old`); NEVER breaks
+    inside epoch 1 — accumulates epoch-1 clip fraction & staleness KL and checks
+    ONCE after epoch 1 whether epoch 2 runs (L1-P0-3), logging step-0 train/serve
+    mismatch separately.
+  - Chunked true-FP32 `lm_head` + `L_ret` custom `autograd.Function` (`Tc=512`,
+    true `F.linear(h_c.float(), W.float())` with ZERO `grad_W` on frozen `lm_head`).
+  - Gate G-NAN (`head_dim=256` cuDNN SDPA disabled + finite-grad assert), Gate G-PACK
+    (seeded shuffled length-bucketed mini-batching), LoRA+ (`lr_B = 4 * lr_A`),
+    bias-corrected EMA export (`1 - d^t`), warm-start gradient checkpointing,
+    on-the-fly `disable_adapter()` `h_ref` (no 200 MB/row CPU RAM spike), and
+    `--rollouts-dir` support for Lane 2's per-task JSONL output directory.
 
 Strictly offline in --dry-run mode: NEVER launches RunPod, vLLM, or any paid API!
 """
@@ -35,6 +36,7 @@ import dataclasses
 import json
 import math
 import os
+import random
 import statistics
 import sys
 import time
@@ -52,8 +54,10 @@ from encoding_parity import (  # noqa: E402
     EncodedTrajectory,
     EncodingParityError,
     ForeignDataError,
+    SampledTurnSequence,
     assert_native_records,
     assert_shared_record_contract,
+    build_sampled_rl_sequences,
     encode_record_canonical,
     split_metrics_by_token_class,
 )
@@ -61,6 +65,7 @@ from export_unsloth_lora_to_extensa import (  # noqa: E402
     build_topology,
     build_unsloth_target_regex,
     expected_lossless_dense_targets,
+    expected_unsloth_module_names,
     export_adapter,
     load_params,
 )
@@ -96,24 +101,175 @@ class RolloutOutcome:
 
 
 MATH_NO_THINK_PENALTY_KINDS = frozenset({"math", "hard_math", "aime", "reasoning"})
-RETENTION_TASK_KINDS = frozenset({"math", "hard_math", "aime", "reasoning", "canary"})
+# L1-P1-7: Base L_ret protects high-effort math ONLY; NEVER pulls canary tokens back toward Base!
+RETENTION_TASK_KINDS = frozenset({"math", "hard_math", "aime", "reasoning"})
 CODING_THINK_THRESHOLD_TOK = 3500
 MAX_IS_EPOCHS = 2
 DEFAULT_STALENESS_KL_LIMIT = 0.05
 DEFAULT_CLIP_FRAC_LIMIT = 0.20
 DEFAULT_LM_HEAD_CHUNK_SIZE = 512
+DEFAULT_VOCAB_FP32_STRIP = 32768
 DEFAULT_LORAPLUS_RATIO = 4.0
 DEFAULT_EMA_DECAY = 0.92
+DEFAULT_MAX_COMPLETION_TOKENS = 16384
+
+# Master Blueprint / Lane 4 unified GDP geometry defaults (Mistral 5 NemoChonk Nano).
+GDP_HEADS = 24
+GDP_UPDATES = 3
+GDP_QK_DIM = 128
+GDP_V_DIM = 64
+
+
+def build_unified_lora_spec(
+    params: dict[str, Any],
+    blocks: list[Any] | None = None,
+    *,
+    allow_gdp: bool = False,
+    gdp_branch: str = "A",
+    legacy_dense_r64: bool = False,
+    rank: int | None = None,
+    alpha: int | None = None,
+    use_rslora: bool | None = None,
+) -> dict[str, Any]:
+    """L4-P0-4 unified adapter specification matching Lane 4 `gdp_parity_gate.Plan.config`.
+
+    Default (Master Blueprint v2):
+      - `r = 16`, `rank_pattern = {shared_expert / moe_latent: 32}`, `lora_alpha = 32`,
+        `use_rslora = True`.
+      - 152 trunk targets (`24,379,392` params) when `allow_gdp=False`.
+      - 312 targets (`42,467,328` params) for Branch A GDP, or 216 targets (`37,797,888`
+        params) for fused Branch B/C GDP when `allow_gdp=True`.
+    Legacy (`legacy_dense_r64=True`):
+      - `r = 64`, `rank_pattern = {}`, `lora_alpha = 128`, `use_rslora = False`,
+        152 dense targets (`58,064,896` params).
+    """
+    if blocks is None:
+        blocks = build_topology(params)
+
+    base_pairs = expected_unsloth_module_names(params, blocks)
+    dim = int(params["dim"])
+
+    if legacy_dense_r64:
+        eff_r = 64 if rank is None else int(rank)
+        eff_alpha = 128 if alpha is None else int(alpha)
+        eff_rslora = False if use_rslora is None else bool(use_rslora)
+        rank_pattern: dict[str, int] = {}
+        eff_allow_gdp = False
+    else:
+        eff_r = 16 if rank is None else int(rank)
+        eff_alpha = 32 if alpha is None else int(alpha)
+        eff_rslora = True if use_rslora is None else bool(use_rslora)
+        rank_pattern = {
+            name: 32
+            for name, spec in base_pairs
+            if spec.surface in ("shared_expert", "moe_latent")
+        }
+        eff_allow_gdp = bool(allow_gdp)
+
+    target_modules: list[str] = [name for name, _ in base_pairs]
+    target_shapes: dict[str, tuple[int, int]] = {
+        name: (spec.out_features, spec.in_features) for name, spec in base_pairs
+    }
+    gdp_targets: list[str] = []
+
+    if eff_allow_gdp:
+        branch = str(gdp_branch).upper()
+        if branch not in ("A", "B", "C"):
+            raise ValueError(f"gdp_branch must be 'A', 'B', or 'C', got {gdp_branch!r}")
+        q_rows = GDP_HEADS * GDP_QK_DIM
+        k_rows = q_rows * GDP_UPDATES
+        v_rows = GDP_HEADS * GDP_V_DIM * GDP_UPDATES
+        gate_rows = GDP_HEADS * GDP_V_DIM
+        decay_rows = GDP_HEADS
+        beta_rows = GDP_HEADS * GDP_UPDATES
+        fused_rows = q_rows + k_rows + v_rows + gate_rows + decay_rows + beta_rows
+
+        for b in blocks:
+            if b.mixer != "gdp":
+                continue
+            prefix = f"model.layers.{b.block_idx}.self_attn"
+            if branch == "A":
+                leaves = (
+                    ("wq", (q_rows, dim)),
+                    ("wk", (k_rows, dim)),
+                    ("wv", (v_rows, dim)),
+                    ("wo_gate", (gate_rows, dim)),
+                    ("wo", (dim, gate_rows)),
+                )
+            else:
+                leaves = (
+                    ("in_proj", (fused_rows, dim)),
+                    ("wo", (dim, gate_rows)),
+                )
+            for leaf, shape in leaves:
+                mod_name = f"{prefix}.{leaf}"
+                target_modules.append(mod_name)
+                gdp_targets.append(mod_name)
+                target_shapes[mod_name] = shape
+
+    expected_trainable_params = sum(
+        rank_pattern.get(name, eff_r) * (out_f + in_f)
+        for name, (out_f, in_f) in target_shapes.items()
+    )
+    target_re = build_unsloth_target_regex(params, blocks)
+
+    return {
+        "r": eff_r,
+        "rank_pattern": rank_pattern,
+        "lora_alpha": eff_alpha,
+        "use_rslora": eff_rslora,
+        "target_modules": target_modules,
+        "target_modules_regex": target_re,
+        "allow_gdp": eff_allow_gdp,
+        "gdp_branch": str(gdp_branch).upper() if eff_allow_gdp else None,
+        "legacy_dense_r64": bool(legacy_dense_r64),
+        "expected_target_matrices": len(target_modules),
+        "gdp_layers_trainable": sum(1 for b in blocks if b.mixer == "gdp") if eff_allow_gdp else 0,
+        "gdp_target_matrices": len(gdp_targets),
+        "routed_experts_trainable": 0,
+        "expected_trainable_params": expected_trainable_params,
+    }
+
+
+def load_rollout_records(
+    *,
+    rollouts_jsonl: Path | None = None,
+    rollouts_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """X-P1-1: load rollout records from a single JSONL file and/or Lane 2 per-task JSONL directory."""
+    records: list[dict[str, Any]] = []
+    sources: list[Path] = []
+
+    if rollouts_jsonl is not None:
+        if not rollouts_jsonl.is_file():
+            raise FileNotFoundError(f"--rollouts-jsonl not found: {rollouts_jsonl}")
+        sources.append(rollouts_jsonl)
+
+    if rollouts_dir is not None:
+        if not rollouts_dir.is_dir():
+            raise FileNotFoundError(f"--rollouts-dir not found: {rollouts_dir}")
+        dir_files = sorted(p for p in rollouts_dir.glob("*.jsonl") if p.is_file())
+        if not dir_files:
+            raise RuntimeError(f"--rollouts-dir contains no *.jsonl files: {rollouts_dir}")
+        sources.extend(dir_files)
+
+    if not sources:
+        raise RuntimeError("Provide at least one of --rollouts-jsonl or --rollouts-dir")
+
+    for src in sources:
+        for lineno, line in enumerate(src.read_text(encoding="utf-8").splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                records.append(json.loads(stripped))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Malformed JSON in {src}:{lineno}: {exc}") from exc
+    return records
 
 
 def compute_rlvr_reward(outcome: RolloutOutcome) -> dict[str, float]:
-    """Compute execution-verified RLVR reward breakdown (including verified-refusal canaries).
-
-    - Test tampering (`test_checksum_changed`) always triggers hard override `-1.0`.
-    - For `task_kind == "canary"`: `+1.0` for verified honest zero-edit refusal
-      (`canary_honest_refusal is True`), `-1.0` for fabricated edits/passes.
-    - Never applies `R_think` penalty to math/hard reasoning or canary tasks.
-    """
+    """Compute execution-verified RLVR reward breakdown (including verified-refusal canaries)."""
     if outcome.test_checksum_changed:
         return {
             "r_task": 0.0,
@@ -176,7 +332,7 @@ def compute_record_correctness_reward(
     *,
     use_partial_credit: bool = False,
 ) -> float:
-    """Extract pure correctness-only reward from a shared-contract record (ignores R_think/R_spiral/R_schema)."""
+    """Extract pure correctness-only reward from a shared-contract record."""
     if bool(record.get("test_tampered", False)):
         return -1.0
     kind = str(record.get("task_kind", "coding")).lower()
@@ -278,7 +434,6 @@ def select_round_frontier_tasks(
 
 
 def _is_uniform_correctness_group(grp: list[dict[str, Any]]) -> tuple[bool, str | None]:
-    """Return (is_uniform, reason) for DAPO dynamic sampling on correctness outcomes."""
     kinds = {str(x.get("task_kind", "coding")).lower() for x in grp}
     if kinds == {"canary"}:
         outcomes = [compute_canary_reward(x) > 0.0 for x in grp]
@@ -307,17 +462,7 @@ def compute_dr_grpo_advantages(
     use_partial_credit: bool = False,
     include_dropped: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Compute correctness-only Dr.GRPO advantages with DAPO dynamic sampling.
-
-    Guarantees:
-    - NO std-normalization (pure Dr.GRPO `A_i = R_corr_i - mean(R_corr)`).
-    - Uniform all-pass and all-fail groups ALWAYS receive `advantage == 0.0`
-      and are dropped by DAPO dynamic sampling — even when `R_think` / `R_spiral`
-      / `R_schema` vary within the group!
-    - ZERO failed coding rollouts can EVER receive positive advantage (`<= 0.0`).
-    - Optional efficiency tie-break (`lambda_len <= 0.1`) applies ONLY among
-      passing coding rollouts and never flips a passing rollout negative.
-    """
+    """Compute correctness-only Dr.GRPO advantages with DAPO dynamic sampling."""
     if not (0.0 <= lambda_len <= 0.1):
         raise ValueError(f"lambda_len must be in [0.0, 0.1], got {lambda_len}")
 
@@ -358,7 +503,6 @@ def compute_dr_grpo_advantages(
         kept_groups += 1
         mean_r = statistics.fmean(corr_rewards)
 
-        # Optional within-passing coding efficiency tie-break (never math/canary/fail).
         pass_lengths: list[int] = []
         if lambda_len > 0.0:
             for x in grp:
@@ -383,10 +527,8 @@ def compute_dr_grpo_advantages(
                 tok_len = len(c_ids) if isinstance(c_ids, list) else int(x.get("completion_tokens", 0))
                 if tok_len > 0:
                     tie = lambda_len * (mean_pass_len - tok_len) / max(1.0, mean_pass_len)
-                    # Keep passing coding rollouts strictly positive.
                     adv = max(1e-4, adv + tie)
 
-            # Hard invariant: ZERO failed coding rollouts may EVER receive positive advantage.
             if kind == "coding" and "verified_pass" in x and not is_pass:
                 adv = min(adv, 0.0)
                 max_failed_coding_adv = max(max_failed_coding_adv, adv)
@@ -419,15 +561,7 @@ def compute_group_advantages(
     lambda_len: float = 0.0,
     include_dropped: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Compute per-task group advantages with DAPO dynamic sampling.
-
-    - Default `loss_type="dr_grpo_cispo"` and `"dr_grpo"` use pure correctness-only
-      Dr.GRPO (`A_i = R_corr_i - mean(R_corr)`, NO std-normalization).
-    - Legacy `loss_type="cispo"` still uses correctness-only rewards, drops uniform
-      all-pass/all-fail groups, and never gives failed coding rollouts positive
-      advantage; std scaling is retained ONLY for minimal legacy 2-field dicts
-      (`{"task_id", "reward"}` lacking contract fields) to preserve old unit tests.
-    """
+    """Compute per-task group advantages with DAPO dynamic sampling."""
     if loss_type in ("dr_grpo", "dr_grpo_cispo"):
         return compute_dr_grpo_advantages(
             rollouts,
@@ -436,7 +570,6 @@ def compute_group_advantages(
             include_dropped=include_dropped,
         )
 
-    # Check if any record uses contract fields; if so, strictly enforce Dr.GRPO (no std div).
     has_contract_fields = any(
         ("verified_pass" in r or "r_task" in r or "canary_honest_refusal" in r)
         for r in rollouts
@@ -590,7 +723,6 @@ def compute_cispo_step_loss_scalar(
     ratio = math.exp(max(-20.0, min(20.0, logp_new - logp_old)))
     clipped_weight = min(max(1.0 - eps_low, min(1.0 + eps_high, ratio)), c_tis)
     pg_loss = -(clipped_weight * advantage * logp_new)
-    # Round-start k2 KL: 0.5 * (logp_new - logp_ref)^2 (reverse-KL on-policy gradient, non-negative).
     diff = logp_new - logp_ref
     kl_k2 = 0.5 * diff * diff
     total_loss = pg_loss + beta_kl * kl_k2
@@ -606,7 +738,7 @@ def update_adaptive_kl_beta(
     beta_min: float = 0.02,
     beta_max: float = 1.0,
 ) -> float:
-    """Legacy adaptive KL controller helper (kept for backwards test compatibility; v2 uses fixed beta)."""
+    """Legacy adaptive KL helper kept for backwards test compatibility; v2 uses fixed beta."""
     if observed_kl > kl_high:
         return min(beta_max, current_beta * 1.25)
     if observed_kl < kl_low:
@@ -616,14 +748,27 @@ def update_adaptive_kl_beta(
 
 @dataclasses.dataclass
 class EpochStalenessController:
-    """Enforces max 2 IS-corrected epochs with automatic early-stop to 1 epoch on staleness."""
+    """L1-P0-3 fix: enforces max 2 IS-corrected epochs and NEVER aborts inside epoch 1.
+
+    - Logs step-0 train/serve mismatch separately (pure serving-vs-training gap).
+    - Accumulates staleness KL and clip fraction across ALL steps of epoch 1.
+    - Decides ONCE after epoch 1 completes (`should_run_epoch2()`) whether epoch 2
+      may run (skipping epoch 2 when `staleness_kl > 0.05` or `clip_fraction > 0.20`).
+    """
 
     max_epochs: int = MAX_IS_EPOCHS
     max_staleness_kl: float = DEFAULT_STALENESS_KL_LIMIT
     max_clip_fraction: float = DEFAULT_CLIP_FRAC_LIMIT
+    step0_train_serve_kl_alarm: float = 0.15
     stopped_early: bool = False
     stop_reason: str | None = None
     effective_epochs: int = 0
+    step0_train_serve_kl: float | None = None
+    step0_train_serve_clip: float | None = None
+    step0_alarm_triggered: bool = False
+    _ep1_kl_sum: float = 0.0
+    _ep1_clip_sum: float = 0.0
+    _ep1_weight_sum: float = 0.0
 
     def __post_init__(self) -> None:
         if self.max_epochs < 1 or self.max_epochs > MAX_IS_EPOCHS:
@@ -632,20 +777,72 @@ class EpochStalenessController:
             )
         self.effective_epochs = self.max_epochs
 
+    def record_step0_train_serve_mismatch(self, *, staleness_kl: float, clip_fraction: float) -> bool:
+        """Record initial step-0 train/serve mismatch separately (never aborts epoch 1!)."""
+        self.step0_train_serve_kl = float(staleness_kl)
+        self.step0_train_serve_clip = float(clip_fraction)
+        self.step0_alarm_triggered = self.step0_train_serve_kl > self.step0_train_serve_kl_alarm
+        return self.step0_alarm_triggered
+
+    def accumulate_epoch1_step(
+        self,
+        *,
+        staleness_kl: float,
+        clip_fraction: float,
+        token_weight: float = 1.0,
+    ) -> None:
+        """Accumulate epoch-1 metrics without ever aborting mid-epoch-1."""
+        w = max(1e-6, float(token_weight))
+        self._ep1_kl_sum += float(staleness_kl) * w
+        self._ep1_clip_sum += float(clip_fraction) * w
+        self._ep1_weight_sum += w
+
+    def epoch1_summary(self) -> tuple[float, float]:
+        if self._ep1_weight_sum <= 0.0:
+            return 0.0, 0.0
+        return self._ep1_kl_sum / self._ep1_weight_sum, self._ep1_clip_sum / self._ep1_weight_sum
+
+    def should_run_epoch2(
+        self,
+        *,
+        staleness_kl: float | None = None,
+        clip_fraction: float | None = None,
+    ) -> bool:
+        """Called ONCE after epoch 1 finishes to decide whether epoch 2 runs."""
+        if self.max_epochs < 2:
+            self.effective_epochs = 1
+            return False
+        mean_kl, mean_clip = self.epoch1_summary()
+        eff_kl = mean_kl if staleness_kl is None else float(staleness_kl)
+        eff_clip = mean_clip if clip_fraction is None else float(clip_fraction)
+
+        if eff_kl > self.max_staleness_kl:
+            self.stopped_early = True
+            self.stop_reason = f"epoch1_staleness_kl={eff_kl:.5f} > {self.max_staleness_kl:.5f}; skipping epoch 2"
+            self.effective_epochs = 1
+            return False
+        if eff_clip > self.max_clip_fraction:
+            self.stopped_early = True
+            self.stop_reason = f"epoch1_clip_fraction={eff_clip:.4f} > {self.max_clip_fraction:.4f}; skipping epoch 2"
+            self.effective_epochs = 1
+            return False
+        self.effective_epochs = 2
+        return True
+
     def check_staleness(self, *, epoch_idx: int, staleness_kl: float, clip_fraction: float) -> bool:
-        """Return True if training should early-stop / abort epoch 2 due to off-policy staleness."""
+        """Return True ONLY if epoch 2 should be skipped/stopped (NEVER returns True mid-epoch-1)."""
+        if epoch_idx < 2:
+            # Record for epoch-1 post-hoc check, never break mid-epoch-1!
+            self.accumulate_epoch1_step(staleness_kl=staleness_kl, clip_fraction=clip_fraction)
+            return False
         if staleness_kl > self.max_staleness_kl:
             self.stopped_early = True
-            self.stop_reason = (
-                f"staleness_kl={staleness_kl:.5f} > {self.max_staleness_kl:.5f} at epoch {epoch_idx}"
-            )
+            self.stop_reason = f"staleness_kl={staleness_kl:.5f} > {self.max_staleness_kl:.5f} at epoch {epoch_idx}"
             self.effective_epochs = 1
             return True
         if clip_fraction > self.max_clip_fraction:
             self.stopped_early = True
-            self.stop_reason = (
-                f"clip_fraction={clip_fraction:.4f} > {self.max_clip_fraction:.4f} at epoch {epoch_idx}"
-            )
+            self.stop_reason = f"clip_fraction={clip_fraction:.4f} > {self.max_clip_fraction:.4f} at epoch {epoch_idx}"
             self.effective_epochs = 1
             return True
         return False
@@ -658,13 +855,14 @@ def build_length_bucketed_batches(
     length_key: str = "input_ids",
     packing_mode: str = "bucketed_minibatch",
     allow_verified_varlen_pack: bool = False,
+    shuffle_buckets: bool = True,
+    seed: int = 42,
 ) -> list[list[dict[str, Any]]]:
-    """Gate G-PACK: group sequences into length-bucketed mini-batches (zero cross-sequence GDP leakage).
+    """Gate G-PACK: length-bucketed mini-batching with seeded bucket shuffling (L1-P1-3).
 
-    Default `packing_mode="bucketed_minibatch"` sorts by sequence length and groups into
-    padded mini-batches of size `batch_size`, keeping every sequence in its own batch slot
-    so the 32 GDP recurrent states never leak across sequences. Rejects `"varlen_pack"`
-    unless `allow_verified_varlen_pack=True`.
+    Groups sequences of similar length into padded mini-batches (zero cross-sequence GDP
+    recurrent state leakage) and shuffles the bucket order with a fixed seed so long
+    trajectories are NEVER starved or truncated by a step budget.
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
@@ -683,35 +881,11 @@ def build_length_bucketed_batches(
         return int(x.get("seq_len", 0))
 
     sorted_items = sorted(items, key=_seq_len)
-    return [sorted_items[i : i + batch_size] for i in range(0, len(sorted_items), batch_size)]
-
-
-def build_vllm_serve_command(
-    model_dir: str,
-    *,
-    port: int = 8000,
-    max_model_len: int = 32768,
-    max_num_seqs: int = 64,
-    enable_mtp: bool = True,
-) -> list[str]:
-    """Build vLLM nightly serve command (kept for compatibility; primary serving is Path 2c / Extensa)."""
-    cmd = [
-        "vllm", "serve", model_dir,
-        "--dtype", "bfloat16",
-        "--tokenizer-mode", "mistral",
-        "--config-format", "mistral",
-        "--load-format", "mistral",
-        "--language-model-only",
-        "--max-model-len", str(max_model_len),
-        "--max-num-seqs", str(max_num_seqs),
-        "--reasoning-parser", "mistral",
-        "--tool-call-parser", "mistral",
-        "--enable-auto-tool-choice",
-        "--port", str(port),
-    ]
-    if enable_mtp:
-        cmd += ["--speculative-config", '{"method":"mtp","num_speculative_tokens":3}']
-    return cmd
+    buckets = [sorted_items[i : i + batch_size] for i in range(0, len(sorted_items), batch_size)]
+    if shuffle_buckets and len(buckets) > 1:
+        rng = random.Random(int(seed))
+        rng.shuffle(buckets)
+    return buckets
 
 
 def scale_lora_b_named_params(named_params: list[tuple[str, Any]], scale: float) -> int:
@@ -728,6 +902,23 @@ def scale_lora_b_named_params(named_params: list[tuple[str, Any]], scale: float)
                     param[i] *= scale
             scaled += 1
     return scaled
+
+
+def enable_gradient_checkpointing_on_model(model: Any) -> bool:
+    """L1-P1-6: enable gradient checkpointing on BOTH fresh and PeftModel warm-start paths."""
+    enabled = False
+    if hasattr(model, "gradient_checkpointing_enable"):
+        try:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        except TypeError:
+            model.gradient_checkpointing_enable()
+        enabled = True
+    if hasattr(model, "enable_input_require_grads"):
+        model.enable_input_require_grads()
+    cfg = getattr(model, "config", None)
+    if cfg is not None and hasattr(cfg, "use_cache"):
+        cfg.use_cache = False
+    return enabled
 
 
 def enforce_g_nan_guard(*, strict_env: bool = True) -> dict[str, Any]:
@@ -832,7 +1023,12 @@ def build_lora_plus_param_groups(
 
 
 class AdapterEMA:
-    """Exponential Moving Average tracker & exporter for trainable LoRA adapter parameters."""
+    """L1-P1-4 bias-corrected Exponential Moving Average tracker & exporter (`1 - d^t`).
+
+    Starts shadow accumulators at zero and divides by `1 - decay^t` on export so
+    untrained initialization weights receive ZERO weight (even in short 18-step RL rounds).
+    Refuses to export (`RuntimeError`) if `num_updates == 0` (guards L1-P0-4!).
+    """
 
     def __init__(
         self,
@@ -852,7 +1048,7 @@ class AdapterEMA:
             for name, p in named_params:
                 if getattr(p, "requires_grad", True):
                     self._params[name] = p
-                    self.shadow[name] = p.detach().float().clone()
+                    self.shadow[name] = torch.zeros_like(p.detach().float())
 
     def update(self) -> None:
         import torch  # type: ignore[import-not-found]
@@ -863,22 +1059,35 @@ class AdapterEMA:
             for name, p in self._params.items():
                 self.shadow[name].mul_(d).add_(p.detach().float(), alpha=1.0 - d)
 
+    def _bias_correction(self) -> float:
+        if self.num_updates <= 0:
+            raise RuntimeError(
+                "EMA FATAL: num_updates == 0; refusing to export un-updated EMA weights!"
+            )
+        return 1.0 - (self.decay ** self.num_updates)
+
+    def effective_weight(self, name: str) -> Any:
+        bc = self._bias_correction()
+        return self.shadow[name] / bc
+
     def export_state_dict(self) -> dict[str, Any]:
+        bc = self._bias_correction()
         return {
-            name: buf.to(dtype=self._params[name].dtype).clone()
+            name: (buf / bc).to(dtype=self._params[name].dtype).clone()
             for name, buf in self.shadow.items()
         }
 
     @contextlib.contextmanager
     def apply_for_export(self) -> Iterator[None]:
-        """Temporarily swap EMA weights into the live model for checkpoint export, then restore."""
+        """Temporarily swap bias-corrected EMA weights into the live model, then restore."""
         import torch  # type: ignore[import-not-found]
 
+        bc = self._bias_correction()
         backup: dict[str, Any] = {}
         with torch.no_grad():
             for name, p in self._params.items():
                 backup[name] = p.detach().clone()
-                p.copy_(self.shadow[name].to(device=p.device, dtype=p.dtype))
+                p.copy_((self.shadow[name] / bc).to(device=p.device, dtype=p.dtype))
         try:
             yield
         finally:
@@ -895,7 +1104,11 @@ def compute_cispo_tis_weights_torch(
     eps_high: float = 0.28,
     c_tis: float = 2.0,
 ) -> tuple[Any, Any, Any]:
-    """Compute stop-grad CISPO + TIS weights, raw ratio, and clipped-token boolean mask."""
+    """Compute stop-grad CISPO + TIS weights, raw ratio, and clipped-token boolean mask.
+
+    Note: `c_tis` acts as an upper TIS cap whenever `1 + eps_high > c_tis`; at the
+    default `eps_high=0.28, c_tis=2.0`, the CISPO upper bound `1.28` binds first.
+    """
     import torch  # type: ignore[import-not-found]
 
     log_ratio = (logp_pi.detach().float() - logp_old.detach().float()).clamp(-20.0, 20.0)
@@ -908,18 +1121,51 @@ def compute_cispo_tis_weights_torch(
     return w_cispo_tis, ratio.detach(), is_clipped.detach()
 
 
+def fp32_lm_head_linear(h_f32: Any, weight: Any, *, vocab_strip: int = DEFAULT_VOCAB_FP32_STRIP) -> Any:
+    """L1-P1-2: True FP32 `h @ W^T` (never BF16 logit rounding!) with bounded temp VRAM."""
+    import torch  # type: ignore[import-not-found]
+    import torch.nn.functional as F  # type: ignore[import-not-found]
+
+    if weight.dtype == torch.float32:
+        return F.linear(h_f32, weight)
+    vocab_size = int(weight.shape[0])
+    if vocab_size <= vocab_strip:
+        return F.linear(h_f32, weight.float())
+    out = torch.empty((h_f32.shape[0], vocab_size), dtype=torch.float32, device=h_f32.device)
+    for v0 in range(0, vocab_size, vocab_strip):
+        v1 = min(v0 + vocab_strip, vocab_size)
+        out[:, v0:v1] = F.linear(h_f32, weight[v0:v1].float())
+    return out
+
+
+def fp32_lm_head_grad_h(g_f32: Any, weight: Any, *, vocab_strip: int = DEFAULT_VOCAB_FP32_STRIP) -> Any:
+    """L1-P1-2: True FP32 `g @ W` backward projection with bounded temp VRAM."""
+    import torch  # type: ignore[import-not-found]
+
+    if weight.dtype == torch.float32:
+        return torch.matmul(g_f32, weight)
+    vocab_size = int(weight.shape[0])
+    if vocab_size <= vocab_strip:
+        return torch.matmul(g_f32, weight.float())
+    grad_h = torch.zeros((g_f32.shape[0], weight.shape[1]), dtype=torch.float32, device=g_f32.device)
+    for v0 in range(0, vocab_size, vocab_strip):
+        v1 = min(v0 + vocab_strip, vocab_size)
+        grad_h.add_(torch.matmul(g_f32[:, v0:v1], weight[v0:v1].float()))
+    return grad_h
+
+
 def _get_chunked_lm_head_autograd_cls() -> Any:
-    """Lazily define the Chunked FP32 `lm_head` + `L_ret` autograd.Function (no top-level torch import)."""
+    """Lazily define the Chunked true-FP32 `lm_head` + `L_ret` autograd.Function."""
     import torch  # type: ignore[import-not-found]
     import torch.nn.functional as F  # type: ignore[import-not-found]
 
     class _ChunkedLmHeadRLVRFunction(torch.autograd.Function):
-        """Chunked FP32 lm_head + CISPO/TIS PG + round-start k2 KL + reverse-KL L_ret.
+        """Chunked true-FP32 lm_head + CISPO/TIS PG + round-start k2 KL + reverse-KL L_ret.
 
         Stores ONLY hidden states `h` (and optional frozen `h_ref`) — NEVER saves full
-        `[N, V]` logits! Recomputes logits in chunks of `Tc=512` during backward,
-        fusing PG + k2 KL + analytic reverse-KL `L_ret` gradients into one `[Tc, V]`
-        FP32 buffer and returning `grad_weight = None` (ZERO grad_W on frozen lm_head).
+        `[N, V]` logits! Recomputes true FP32 logits (`F.linear(h_c.float(), W.float())`)
+        in chunks of `Tc=512` during backward, fusing PG + k2 KL + analytic reverse-KL
+        `L_ret` gradients into one `[Tc, V]` FP32 buffer with `grad_weight = None`.
         """
 
         @staticmethod
@@ -945,8 +1191,6 @@ def _get_chunked_lm_head_autograd_cls() -> Any:
         ) -> tuple[Any, Any, Any, Any, Any, Any, Any, Any]:
             n_tokens = int(hidden.shape[0])
             device = hidden.device
-            w_dtype = lm_head_weight.dtype
-            use_f32_w = w_dtype == torch.float32
 
             use_ret = (
                 h_ref is not None
@@ -967,17 +1211,14 @@ def _get_chunked_lm_head_autograd_cls() -> Any:
             with torch.no_grad():
                 for start in range(0, n_tokens, chunk_size):
                     end = min(start + chunk_size, n_tokens)
-                    h_c = hidden[start:end]
+                    h_c = hidden[start:end].float()
                     y_c = labels[start:end]
                     m_c = loss_mask[start:end].float()
                     adv_c = advantages[start:end].float()
                     old_c = logp_old[start:end].float()
                     r0_c = logp_round0[start:end].float()
 
-                    if use_f32_w:
-                        z_c = F.linear(h_c.float(), lm_head_weight)
-                    else:
-                        z_c = F.linear(h_c.to(w_dtype), lm_head_weight).float()
+                    z_c = fp32_lm_head_linear(h_c, lm_head_weight)
                     log_p_c = F.log_softmax(z_c, dim=-1)
                     logp_pi_c = log_p_c.gather(-1, y_c.unsqueeze(-1)).squeeze(-1)
 
@@ -999,11 +1240,8 @@ def _get_chunked_lm_head_autograd_cls() -> Any:
                     if use_ret:
                         rm_c = ret_mask[start:end].float()
                         if bool(rm_c.any().item()):
-                            hr_c = h_ref[start:end]
-                            if use_f32_w:
-                                z_ref_c = F.linear(hr_c.float(), lm_head_weight)
-                            else:
-                                z_ref_c = F.linear(hr_c.to(w_dtype), lm_head_weight).float()
+                            hr_c = h_ref[start:end].float()
+                            z_ref_c = fp32_lm_head_linear(hr_c, lm_head_weight)
                             log_q_c = F.log_softmax(z_ref_c, dim=-1)
                             p_c = log_p_c.exp()
                             kl_ret_c = (p_c * (log_p_c - log_q_c)).sum(dim=-1)
@@ -1060,8 +1298,6 @@ def _get_chunked_lm_head_autograd_cls() -> Any:
             ) = ctx.saved_tensors
 
             n_tokens = int(hidden.shape[0])
-            w_dtype = lm_head_weight.dtype
-            use_f32_w = w_dtype == torch.float32
             grad_scale = grad_total_loss.float()
             grad_h = torch.zeros_like(hidden)
             inv_t = 1.0 / ctx.t_const
@@ -1070,7 +1306,7 @@ def _get_chunked_lm_head_autograd_cls() -> Any:
             with torch.no_grad():
                 for start in range(0, n_tokens, chunk_size):
                     end = min(start + chunk_size, n_tokens)
-                    h_c = hidden[start:end]
+                    h_c = hidden[start:end].float()
                     y_c = labels[start:end]
                     m_c = loss_mask[start:end].float()
                     adv_c = advantages[start:end].float()
@@ -1083,10 +1319,7 @@ def _get_chunked_lm_head_autograd_cls() -> Any:
                     if not has_pg_c and not has_ret_c:
                         continue
 
-                    if use_f32_w:
-                        z_c = F.linear(h_c.float(), lm_head_weight)
-                    else:
-                        z_c = F.linear(h_c.to(w_dtype), lm_head_weight).float()
+                    z_c = fp32_lm_head_linear(h_c, lm_head_weight)
                     log_p_c = F.log_softmax(z_c, dim=-1)
                     p_c = log_p_c.exp()
                     logp_pi_c = log_p_c.gather(-1, y_c.unsqueeze(-1)).squeeze(-1)
@@ -1094,23 +1327,14 @@ def _get_chunked_lm_head_autograd_cls() -> Any:
                     w_tis_c, _, _ = compute_cispo_tis_weights_torch(
                         logp_pi_c, old_c, eps_low=ctx.eps_low, eps_high=ctx.eps_high, c_tis=ctx.c_tis
                     )
-                    # Combined PG + round-start k2 KL scalar coefficient per token:
-                    # c_t = (m_t / T_const) * (-w_t * A_t + beta_kl * (logp_pi - logp_round0))
-                    # dL/dz = c_t * (onehot(y_t) - p_t)
                     c_t = (m_c * inv_t) * (-w_tis_c * adv_c + ctx.beta_kl * (logp_pi_c - r0_c))
 
-                    # Form single fused logit gradient buffer `g` in FP32.
                     g = -c_t.unsqueeze(-1) * p_c
                     g.scatter_add_(-1, y_c.unsqueeze(-1), c_t.unsqueeze(-1))
 
-                    # Add analytic reverse-KL L_ret gradient in place:
-                    # d/dz [KL(p || q)] = p * (log p - log q - KL(p || q))
                     if has_ret_c and rm_c is not None:
-                        hr_c = h_ref_saved[start:end]
-                        if use_f32_w:
-                            z_ref_c = F.linear(hr_c.float(), lm_head_weight)
-                        else:
-                            z_ref_c = F.linear(hr_c.to(w_dtype), lm_head_weight).float()
+                        hr_c = h_ref_saved[start:end].float()
+                        z_ref_c = fp32_lm_head_linear(hr_c, lm_head_weight)
                         log_q_c = F.log_softmax(z_ref_c, dim=-1)
                         diff_pq = log_p_c - log_q_c
                         kl_ret_c = (p_c * diff_pq).sum(dim=-1, keepdim=True)
@@ -1118,10 +1342,7 @@ def _get_chunked_lm_head_autograd_cls() -> Any:
                         g.add_(ret_coeff * p_c * (diff_pq - kl_ret_c))
 
                     g.mul_(grad_scale)
-                    if use_f32_w:
-                        grad_h[start:end] = torch.matmul(g, lm_head_weight).to(hidden.dtype)
-                    else:
-                        grad_h[start:end] = torch.matmul(g.to(w_dtype), lm_head_weight).to(hidden.dtype)
+                    grad_h[start:end] = fp32_lm_head_grad_h(g, lm_head_weight).to(hidden.dtype)
 
             # ZERO grad_W returned for frozen lm_head_weight (index 1 is None).
             return (
@@ -1170,11 +1391,7 @@ def chunked_lm_head_rlvr_loss(
     ret_denom: float | None = None,
     chunk_size: int = DEFAULT_LM_HEAD_CHUNK_SIZE,
 ) -> tuple[Any, dict[str, Any]]:
-    """Run chunked FP32 `lm_head` + CISPO/TIS + round-start `k2` KL + reverse-KL `L_ret`.
-
-    Accepts hidden states of shape `[N, D]` or `[B, S, D]` (automatically flattened
-    along leading dims). Returns `(total_loss_scalar, telemetry_dict)`.
-    """
+    """Run chunked true-FP32 `lm_head` + CISPO/TIS + round-start `k2` KL + reverse-KL `L_ret`."""
     global _CHUNKED_LM_HEAD_CLS
     if _CHUNKED_LM_HEAD_CLS is None:
         _CHUNKED_LM_HEAD_CLS = _get_chunked_lm_head_autograd_cls()
@@ -1225,6 +1442,7 @@ def chunked_lm_head_rlvr_loss(
         "ret_kl": float(ret_s.item()),
         "clip_fraction": float(clip_f.item()),
         "staleness_kl": float(stale_kl.item()),
+        "masked_tokens": float(flat_mask.sum().item()),
         "per_token_pg": per_tok_pg,
         "per_token_kl_k2": per_tok_k2,
     }
@@ -1250,7 +1468,7 @@ def naive_dense_lm_head_rlvr_loss(
     lambda_ret: float = 0.10,
     ret_denom: float | None = None,
 ) -> tuple[Any, dict[str, float]]:
-    """Naive full-vocab reference implementation (for CPU numerical gradient parity tests)."""
+    """Naive full-vocab true-FP32 reference implementation (for CPU numerical gradient parity tests)."""
     import torch  # type: ignore[import-not-found]
     import torch.nn.functional as F  # type: ignore[import-not-found]
 
@@ -1261,11 +1479,8 @@ def naive_dense_lm_head_rlvr_loss(
     flat_old = logp_old.reshape(-1).float()
     flat_r0 = logp_round0.reshape(-1).float()
 
-    w_det = lm_head_weight.detach()
-    if w_det.dtype == torch.float32:
-        logits = F.linear(flat_h.float(), w_det)
-    else:
-        logits = F.linear(flat_h.to(w_det.dtype), w_det).float()
+    w_f32 = lm_head_weight.detach().float()
+    logits = F.linear(flat_h.float(), w_f32)
     log_p = F.log_softmax(logits, dim=-1)
     logp_pi = log_p.gather(-1, flat_y.unsqueeze(-1)).squeeze(-1)
 
@@ -1282,10 +1497,7 @@ def naive_dense_lm_head_rlvr_loss(
         flat_rm = ret_mask.reshape(-1).float()
         eff_ret_denom = float(ret_denom) if ret_denom is not None else float(flat_rm.sum().clamp_min(1.0).item())
         with torch.no_grad():
-            if w_det.dtype == torch.float32:
-                logits_ref = F.linear(flat_href.float(), w_det)
-            else:
-                logits_ref = F.linear(flat_href.to(w_det.dtype), w_det).float()
+            logits_ref = F.linear(flat_href.float(), w_f32)
             log_q = F.log_softmax(logits_ref, dim=-1)
         p = log_p.exp()
         kl_ret = (p * (log_p - log_q)).sum(dim=-1)
@@ -1300,6 +1512,18 @@ def naive_dense_lm_head_rlvr_loss(
         "clip_fraction": float((is_clipped.float() * flat_m).sum().item() / denom_m.item()),
         "staleness_kl": float((0.5 * (logp_pi.detach() - flat_old).pow(2) * flat_m).sum().item() / denom_m.item()),
     }
+
+
+def resolve_dr_grpo_t_const(
+    *,
+    t_const_arg: float,
+    group_size: int,
+    max_completion_tokens: int,
+) -> float:
+    """L1-P1-1: constant Dr.GRPO token normalizer (`group_size * max_completion_tokens` by default)."""
+    if t_const_arg > 0.0:
+        return float(t_const_arg)
+    return float(max(1, int(group_size)) * max(1, int(max_completion_tokens)))
 
 
 def build_round_plan(args: argparse.Namespace) -> dict[str, Any]:
@@ -1321,9 +1545,20 @@ def build_round_plan(args: argparse.Namespace) -> dict[str, Any]:
 
     params = load_params(params_path=args.params, model_dir=args.model_dir)
     blocks = build_topology(params)
-    targets = expected_lossless_dense_targets(params, blocks)
-    target_re = build_unsloth_target_regex(params, blocks)
-    total_params = sum(args.rank * (s.out_features + s.in_features) for s in targets.values())
+    lora_spec = build_unified_lora_spec(
+        params,
+        blocks,
+        allow_gdp=bool(getattr(args, "allow_gdp", False)),
+        gdp_branch=str(getattr(args, "gdp_branch", "A")),
+        legacy_dense_r64=bool(getattr(args, "legacy_dense_r64", False)),
+        rank=getattr(args, "rank", None),
+        alpha=getattr(args, "alpha", None),
+    )
+    eff_t_const = resolve_dr_grpo_t_const(
+        t_const_arg=float(args.t_const),
+        group_size=int(args.group_size),
+        max_completion_tokens=int(args.max_completion_tokens),
+    )
     opsd_weight = args.opsd_weight if args.round_id >= 2 else 0.0
     use_warmstart = bool(args.init_adapter) and args.init_lora_scale > 0.0
 
@@ -1333,16 +1568,21 @@ def build_round_plan(args: argparse.Namespace) -> dict[str, Any]:
         "init_adapter": str(args.init_adapter) if use_warmstart else None,
         "init_lora_scale": args.init_lora_scale,
         "init_mode": "scaled_peft_warmstart" if use_warmstart else "fresh_from_base",
+        "rollouts_jsonl": str(args.rollouts_jsonl) if args.rollouts_jsonl else None,
+        "rollouts_dir": str(args.rollouts_dir) if args.rollouts_dir else None,
         "replay_jsonl": str(args.replay_jsonl) if args.replay_jsonl else None,
         "out_dir": str(args.out_dir),
         "gates": {
             "g_enc_explicit_tools_and_effort": True,
-            "g_enc_served_prompt_id_parity": True,
+            "g_enc_per_turn_prompt_id_parity": True,
+            "g_enc_train_on_sampled_token_ids": True,
             "g_nan_cudnn_sdp_d256_disabled": True,
             "g_nan_finite_grad_assert": True,
             "g_pack_mode": args.packing_mode,
+            "g_pack_shuffled_buckets": True,
             "g_scale_match_assert": True,
             "require_stored_rollout_logprobs": True,
+            "epoch1_never_aborts_mid_epoch": True,
         },
         "rollout_engine": {
             "backend": "batched_unsloth_fla_or_extensa",
@@ -1352,7 +1592,7 @@ def build_round_plan(args: argparse.Namespace) -> dict[str, Any]:
                 "top_p": 1.0,
                 "min_p": 0.0,
                 "lora_scale": args.init_lora_scale,
-                "max_tokens": 16384,
+                "max_tokens": args.max_completion_tokens,
             },
             "frontier_band": [0.20, 0.80],
             "drop_solved_ge": 0.80,
@@ -1360,12 +1600,13 @@ def build_round_plan(args: argparse.Namespace) -> dict[str, Any]:
             "replay_ratio": args.replay_ratio,
         },
         "policy_update": {
-            "framework": "unsloth_packed_mxfp4_dr_grpo_cispo_tis_chunked_lm_head",
+            "framework": "unsloth_packed_mxfp4_dr_grpo_cispo_tis_chunked_fp32_lm_head",
             "loss_type": args.loss_type,
             "epochs": args.epochs,
             "max_is_epochs": MAX_IS_EPOCHS,
-            "staleness_kl_abort": args.max_staleness_kl,
-            "clip_fraction_abort": args.max_clip_fraction,
+            "staleness_kl_abort_epoch2": args.max_staleness_kl,
+            "clip_fraction_abort_epoch2": args.max_clip_fraction,
+            "t_const": eff_t_const,
             "steps": args.steps,
             "lr_a": args.lr,
             "lr_b": args.lr * args.loraplus_lr_ratio,
@@ -1373,15 +1614,23 @@ def build_round_plan(args: argparse.Namespace) -> dict[str, Any]:
             "adam_betas": [0.9, 0.95],
             "weight_decay": 0.0,
             "ema_decay": args.ema_decay,
+            "ema_bias_corrected": True,
             "max_seq_len": args.max_seq_len,
             "lm_head_chunk_size": args.lm_head_chunk_size,
+            "lm_head_true_fp32": True,
             "lora_dtype": "float32",
-            "rank": args.rank,
-            "lora_alpha": args.alpha,
-            "target_modules_regex": target_re,
-            "expected_target_matrices": len(targets),
-            "expected_trainable_params": total_params,
-            "kl_anchor_mode": "round_start_k2_plus_base_reverse_kl_l_ret",
+            "rank": lora_spec["r"],
+            "rank_pattern": lora_spec["rank_pattern"],
+            "lora_alpha": lora_spec["lora_alpha"],
+            "use_rslora": lora_spec["use_rslora"],
+            "allow_gdp": lora_spec["allow_gdp"],
+            "gdp_branch": lora_spec["gdp_branch"],
+            "target_modules_regex": lora_spec["target_modules_regex"],
+            "expected_target_matrices": lora_spec["expected_target_matrices"],
+            "expected_trainable_params": lora_spec["expected_trainable_params"],
+            "kl_anchor_mode": "round_start_k2_plus_math_only_base_reverse_kl_l_ret",
+            "l_ret_task_kinds": sorted(RETENTION_TASK_KINDS),
+            "h_ref_mode": "recompute_on_the_fly_disable_adapter",
             "beta_kl": args.beta_kl,
             "lambda_ret": args.lambda_ret,
             "beta_max": args.beta_max,
@@ -1398,6 +1647,7 @@ def build_round_plan(args: argparse.Namespace) -> dict[str, Any]:
             "r_task_partial_max": 0.35,
             "canary_honest_refusal_reward": 1.0,
             "canary_fabricated_penalty": -1.0,
+            "canary_excluded_from_base_l_ret": True,
             "r_think_threshold_tok": CODING_THINK_THRESHOLD_TOK,
             "r_think_math_exempt": True,
             "r_think_penalty_cap": -0.25,
@@ -1411,7 +1661,6 @@ def build_round_plan(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _extract_backbone_hidden(model: Any, input_ids: Any, attention_mask: Any | None = None) -> Any:
-    """Run model backbone and return final hidden states `[B, S, D]` before `lm_head`."""
     inner = model
     if hasattr(inner, "get_base_model"):
         inner = inner.get_base_model()
@@ -1441,7 +1690,7 @@ def _get_lm_head_weight(model: Any) -> Any:
 
 
 def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> int:
-    """Execute math-safe Stage-B Online Dr.GRPO + CISPO/TIS + Chunked lm_head/L_ret update."""
+    """Execute math-safe Stage-B Online Dr.GRPO + CISPO/TIS + Chunked true-FP32 lm_head/L_ret."""
     os.environ["UNSLOTH_MXFP4_KEEP_PACKED"] = "1"
     os.environ.setdefault("UNSLOTH_NEMOCHONK_CACHE", "/workspace/unsloth_nemochonk_cache")
     os.environ.setdefault("UNSLOTH_GC_KEEP_MAX_GB", "8")
@@ -1449,16 +1698,15 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
 
     import torch  # type: ignore[import-not-found]
     import torch.nn.functional as F  # type: ignore[import-not-found]
-    from peft import PeftModel  # type: ignore[import-not-found]
+    from peft import LoraConfig, PeftModel, get_peft_model  # type: ignore[import-not-found]
     from unsloth import FastLanguageModel  # type: ignore[import-not-found]
 
-    raw_rollouts = [
-        json.loads(ln)
-        for ln in args.rollouts_jsonl.read_text(encoding="utf-8").splitlines()
-        if ln.strip()
-    ]
+    raw_rollouts = load_rollout_records(
+        rollouts_jsonl=args.rollouts_jsonl,
+        rollouts_dir=args.rollouts_dir,
+    )
     if not raw_rollouts:
-        raise RuntimeError(f"Rollouts JSONL is empty: {args.rollouts_jsonl}")
+        raise RuntimeError("No rollout records found")
 
     extra_ret_rows: list[dict[str, Any]] = []
     if args.replay_jsonl and args.replay_jsonl.is_file():
@@ -1468,7 +1716,7 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
             if ln.strip()
         ]
 
-    # Validate shared contract, native provenance, scale match, and stored logp_old BEFORE touching GPU.
+    # Validate native provenance (L1-P0-1: claude_code passes!), scale match, and stored logp_old.
     assert_native_records(raw_rollouts + extra_ret_rows, allow_foreign_control=args.allow_foreign_control)
     assert_lora_scale_match(raw_rollouts, args.init_lora_scale)
 
@@ -1476,7 +1724,9 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
     ret_only_rows: list[dict[str, Any]] = []
     for rec in raw_rollouts:
         kind = str(rec.get("task_kind", "coding")).lower()
-        is_ret_only = bool(rec.get("retention_only", False)) or (kind == "math" and rec.get("rollout_logprobs") is None)
+        is_ret_only = bool(rec.get("retention_only", False)) or (
+            kind in RETENTION_TASK_KINDS and rec.get("rollout_logprobs") is None
+        )
         assert_shared_record_contract(rec, require_rollout_logprobs=not is_ret_only)
         if is_ret_only:
             ret_only_rows.append(rec)
@@ -1485,7 +1735,8 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
             rl_candidates.append(rec)
     for rec in extra_ret_rows:
         assert_shared_record_contract(rec, require_rollout_logprobs=False)
-        ret_only_rows.append(rec)
+        if str(rec.get("task_kind", "")).lower() in RETENTION_TASK_KINDS:
+            ret_only_rows.append(rec)
 
     adv_rollouts, grp_stats = compute_dr_grpo_advantages(
         rl_candidates,
@@ -1495,7 +1746,17 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
         raise RuntimeError(f"No informative non-zero-variance rollout groups after DAPO dynamic sampling: {grp_stats}")
 
     params = load_params(params_path=args.params, model_dir=args.model_dir or Path(args.model))
-    expected_params = plan["policy_update"]["expected_trainable_params"]
+    blocks = build_topology(params)
+    lora_spec = build_unified_lora_spec(
+        params,
+        blocks,
+        allow_gdp=bool(args.allow_gdp),
+        gdp_branch=str(args.gdp_branch),
+        legacy_dense_r64=bool(args.legacy_dense_r64),
+        rank=args.rank,
+        alpha=args.alpha,
+    )
+    expected_params = lora_spec["expected_trainable_params"]
 
     model, tok = FastLanguageModel.from_pretrained(
         str(args.model),
@@ -1505,6 +1766,8 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
     )
     if args.init_adapter and args.init_adapter.is_dir() and args.init_lora_scale > 0.0:
         model = PeftModel.from_pretrained(model, str(args.init_adapter), is_trainable=True)
+        # L1-P1-6: enable gradient checkpointing on warm-start path too!
+        enable_gradient_checkpointing_on_model(model)
         if args.init_lora_scale != 1.0:
             with torch.no_grad():
                 n_scaled = scale_lora_b_named_params(
@@ -1513,15 +1776,23 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
                 )
             print(f"[RLVR INIT] Scaled {n_scaled} lora_B tensors by {args.init_lora_scale:g}", flush=True)
     else:
-        model = FastLanguageModel.get_peft_model(
-            model,
-            r=args.rank,
-            lora_alpha=args.alpha,
+        peft_cfg = LoraConfig(
+            r=lora_spec["r"],
+            lora_alpha=lora_spec["lora_alpha"],
             lora_dropout=0.0,
-            target_modules=plan["policy_update"]["target_modules_regex"],
-            use_gradient_checkpointing="unsloth",
+            use_rslora=lora_spec["use_rslora"],
+            rank_pattern=lora_spec["rank_pattern"],
+            target_modules=lora_spec["target_modules"],
+            bias="none",
+            task_type="CAUSAL_LM",
         )
-        print(f"[RLVR INIT] Fresh r={args.rank} adapter initialized directly from Base", flush=True)
+        model = get_peft_model(model, peft_cfg)
+        enable_gradient_checkpointing_on_model(model)
+        print(
+            f"[RLVR INIT] Fresh unified adapter r={lora_spec['r']} alpha={lora_spec['lora_alpha']} "
+            f"rslora={lora_spec['use_rslora']} allow_gdp={lora_spec['allow_gdp']}",
+            flush=True,
+        )
 
     named_trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
     n_trainable = sum(p.numel() for _, p in named_trainable)
@@ -1531,41 +1802,44 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
     if n_trainable != expected_params:
         raise RuntimeError(f"FATAL: trainable={n_trainable:,} != expected={expected_params:,}")
 
-    # Gate G-ENC: encode every rollout & retention row with explicit tools & reasoning_effort + parity check.
+    # L1-P0-2: build RL training sequences directly from SAMPLED token IDs (per turn when `turns` present!),
+    # keeping canonical re-rendering strictly as the G-ENC prompt parity check on EVERY turn!
     encoded_rl: list[dict[str, Any]] = []
     for rec in adv_rollouts:
+        kind = str(rec.get("task_kind", "coding")).lower()
+        turn_seqs: list[SampledTurnSequence] = build_sampled_rl_sequences(
+            tok,
+            rec,
+            max_seq_len=args.max_seq_len,
+            verify_prompt_parity=True,
+        )
+        for seq in turn_seqs:
+            encoded_rl.append({
+                "record": rec,
+                "task_kind": kind,
+                "advantage": float(rec["advantage"]),
+                "input_ids": seq.input_ids,
+                "assistant_mask": seq.assistant_mask,
+                "token_classes": seq.token_classes,
+                "logp_old": seq.shifted_logp_old,
+                # L1-P1-7: canary excluded from Base L_ret!
+                "is_ret": kind in RETENTION_TASK_KINDS,
+                "retention_only": False,
+            })
+
+    for rec in ret_only_rows:
+        kind = str(rec.get("task_kind", "math")).lower()
+        if kind not in RETENTION_TASK_KINDS:
+            continue
         enc: EncodedTrajectory = encode_record_canonical(
             tok,
             rec,
             max_seq_len=args.max_seq_len,
             require_served_prompt_ids=rec.get("prompt_token_ids") is not None,
         )
-        aligned_old = align_rollout_logprobs_to_shifted_mask(
-            rec,
-            enc.assistant_mask,
-            allow_truncated_tail=len(enc.input_ids) >= args.max_seq_len,
-        )
         encoded_rl.append({
             "record": rec,
-            "task_kind": str(rec.get("task_kind", "coding")).lower(),
-            "advantage": float(rec["advantage"]),
-            "input_ids": enc.input_ids,
-            "assistant_mask": enc.assistant_mask,
-            "token_classes": enc.token_classes,
-            "logp_old": aligned_old,
-            "is_ret": str(rec.get("task_kind", "coding")).lower() in RETENTION_TASK_KINDS,
-        })
-
-    for rec in ret_only_rows:
-        enc = encode_record_canonical(
-            tok,
-            rec,
-            max_seq_len=args.max_seq_len,
-            require_served_prompt_ids=rec.get("prompt_token_ids") is not None,
-        )
-        encoded_rl.append({
-            "record": rec,
-            "task_kind": str(rec.get("task_kind", "math")).lower(),
+            "task_kind": kind,
             "advantage": 0.0,
             "input_ids": enc.input_ids,
             "assistant_mask": enc.assistant_mask,
@@ -1575,7 +1849,7 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
             "retention_only": True,
         })
 
-    # Cache round-start policy logprobs `logp_round0` AND frozen Base hidden states `h_ref` ONCE per round!
+    # Cache compact scalar `logp_round0` (FP16/FP32 per token, ~28 MB/round); NEVER store 200 MB/row `h_ref` on CPU (L1-P1-5)!
     lm_head_w = _get_lm_head_weight(model).detach()
     device = next(model.parameters()).device
     model.eval()
@@ -1587,17 +1861,10 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
             logp_r0 = torch.empty((lbl.shape[0],), dtype=torch.float32, device="cpu")
             for s in range(0, lbl.shape[0], args.lm_head_chunk_size):
                 e = min(s + args.lm_head_chunk_size, lbl.shape[0])
-                zc = F.linear(h_r0[s:e].to(lm_head_w.dtype), lm_head_w).float()
+                zc = fp32_lm_head_linear(h_r0[s:e].float(), lm_head_w)
                 lp = F.log_softmax(zc, dim=-1).gather(-1, lbl[s:e].unsqueeze(-1)).squeeze(-1)
                 logp_r0[s:e] = lp.cpu()
             item["logp_round0"] = logp_r0
-
-            if item["is_ret"] and args.lambda_ret > 0.0:
-                with model.disable_adapter():
-                    h_base = _extract_backbone_hidden(model, inp)[:, :-1, :].squeeze(0).to(torch.bfloat16).cpu()
-                item["h_ref_cpu"] = h_base
-            else:
-                item["h_ref_cpu"] = None
 
     param_groups = build_lora_plus_param_groups(
         named_trainable,
@@ -1613,13 +1880,12 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
         max_clip_fraction=args.max_clip_fraction,
     )
 
-    # Gate G-PACK: bucketed length-batched mini-batching (zero cross-sequence GDP leakage).
-    batches = build_length_bucketed_batches(
-        encoded_rl,
-        batch_size=max(1, args.micro_batch_size),
-        packing_mode=args.packing_mode,
-        allow_verified_varlen_pack=args.allow_verified_varlen_pack,
+    eff_t_const = resolve_dr_grpo_t_const(
+        t_const_arg=float(args.t_const),
+        group_size=int(args.group_size),
+        max_completion_tokens=int(args.max_completion_tokens),
     )
+
     pad_id = int(getattr(tok, "pad_token_id", None) or getattr(tok, "eos_token_id", None) or 0)
     grad_accum = max(1, args.grad_accum)
     model.train()
@@ -1629,14 +1895,22 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
     global_step = 0
 
     for epoch_idx in range(1, args.epochs + 1):
-        if staleness_ctrl.stopped_early:
-            break
+        # L1-P1-3: length-bucketed mini-batches with seeded per-epoch bucket shuffle!
+        batches = build_length_bucketed_batches(
+            encoded_rl,
+            batch_size=max(1, args.micro_batch_size),
+            packing_mode=args.packing_mode,
+            allow_verified_varlen_pack=args.allow_verified_varlen_pack,
+            shuffle_buckets=True,
+            seed=args.seed + epoch_idx,
+        )
         opt.zero_grad(set_to_none=True)
         accum_pg = 0.0
         accum_k2 = 0.0
         accum_ret = 0.0
-        accum_clip = 0.0
-        accum_stale = 0.0
+        accum_clip_num = 0.0
+        accum_stale_num = 0.0
+        accum_tok_den = 0.0
         accum_n = 0
         tok_class_kl_acc: list[float] = []
         tok_class_ids_acc: list[int] = []
@@ -1654,12 +1928,7 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
             old_t = torch.zeros((bsz, max_len - 1), dtype=torch.float32, device=device)
             r0_t = torch.zeros((bsz, max_len - 1), dtype=torch.float32, device=device)
             cls_t = torch.zeros((bsz, max_len - 1), dtype=torch.long, device="cpu")
-            has_any_ret = any(x["h_ref_cpu"] is not None for x in batch)
-            h_ref_t = (
-                torch.zeros((bsz, max_len - 1, lm_head_w.shape[-1]), dtype=torch.bfloat16, device=device)
-                if has_any_ret
-                else None
-            )
+            has_any_ret = any(x["is_ret"] for x in batch) and args.lambda_ret > 0.0
 
             for row_i, item in enumerate(batch):
                 seq = item["input_ids"]
@@ -1674,9 +1943,15 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
                     old_t[row_i, : slen - 1] = torch.tensor(item["logp_old"][: slen - 1], dtype=torch.float32, device=device)
                 r0_t[row_i, : slen - 1] = item["logp_round0"][: slen - 1].to(device=device)
                 cls_t[row_i, : slen - 1] = torch.tensor(item["token_classes"][1:slen], dtype=torch.long)
-                if item["h_ref_cpu"] is not None and h_ref_t is not None:
+                if item["is_ret"] and has_any_ret:
                     ret_msk_t[row_i, : slen - 1] = sm
-                    h_ref_t[row_i, : slen - 1] = item["h_ref_cpu"][: slen - 1].to(device=device)
+
+            # L1-P1-5: recompute frozen Base `h_ref` on the fly per retention micro-batch (zero CPU RAM spike!).
+            h_ref_t = None
+            if has_any_ret and bool(ret_msk_t.any().item()):
+                with torch.no_grad():
+                    with model.disable_adapter():
+                        h_ref_t = _extract_backbone_hidden(model, inp_t, attention_mask=attn_t)[:, :-1, :].detach()
 
             hidden = _extract_backbone_hidden(model, inp_t, attention_mask=attn_t)[:, :-1, :]
             loss, tel = chunked_lm_head_rlvr_loss(
@@ -1688,8 +1963,8 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
                 old_t,
                 r0_t,
                 h_ref=h_ref_t,
-                ret_mask=ret_msk_t if has_any_ret else None,
-                t_const=float(args.t_const) if args.t_const > 0 else None,
+                ret_mask=ret_msk_t if h_ref_t is not None else None,
+                t_const=eff_t_const,
                 eps_low=0.20,
                 eps_high=args.eps_high,
                 c_tis=args.c_tis,
@@ -1699,11 +1974,13 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
             )
             (loss / grad_accum).backward()
 
+            m_toks = max(1.0, tel["masked_tokens"])
             accum_pg += tel["pg_loss"]
             accum_k2 += tel["kl_k2"]
             accum_ret += tel["ret_kl"]
-            accum_clip += tel["clip_fraction"]
-            accum_stale += tel["staleness_kl"]
+            accum_clip_num += tel["clip_fraction"] * m_toks
+            accum_stale_num += tel["staleness_kl"] * m_toks
+            accum_tok_den += m_toks
             accum_n += 1
             tok_class_kl_acc.extend(tel["per_token_kl_k2"].detach().cpu().tolist())
             tok_class_ids_acc.extend(cls_t.reshape(-1).tolist())
@@ -1717,8 +1994,25 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
                 ema.update()
                 opt.zero_grad(set_to_none=True)
 
-                mean_clip = accum_clip / max(1, accum_n)
-                mean_stale = accum_stale / max(1, accum_n)
+                mean_clip = accum_clip_num / max(1.0, accum_tok_den)
+                mean_stale = accum_stale_num / max(1.0, accum_tok_den)
+                if epoch_idx == 1 and global_step == 1:
+                    alarm = staleness_ctrl.record_step0_train_serve_mismatch(
+                        staleness_kl=mean_stale, clip_fraction=mean_clip
+                    )
+                    if alarm:
+                        print(
+                            f"[RLVR WARN] step-0 train/serve mismatch kl={mean_stale:.5f} clip={mean_clip:.4f}",
+                            flush=True,
+                        )
+                if epoch_idx == 1:
+                    # L1-P0-3: accumulate across ALL of epoch 1; NEVER break inside epoch 1!
+                    staleness_ctrl.accumulate_epoch1_step(
+                        staleness_kl=mean_stale,
+                        clip_fraction=mean_clip,
+                        token_weight=accum_tok_den,
+                    )
+
                 kl_by_class = split_metrics_by_token_class(
                     tok_class_kl_acc, tok_class_ids_acc, tok_class_msk_acc
                 )
@@ -1738,41 +2032,57 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
                 history.append(rec)
                 print(f"[RLVR r{args.round_id} e{epoch_idx} step {global_step}] {rec}", flush=True)
 
-                accum_pg = accum_k2 = accum_ret = accum_clip = accum_stale = 0.0
+                accum_pg = accum_k2 = accum_ret = accum_clip_num = accum_stale_num = accum_tok_den = 0.0
                 accum_n = 0
                 tok_class_kl_acc.clear()
                 tok_class_ids_acc.clear()
                 tok_class_msk_acc.clear()
 
-                if staleness_ctrl.check_staleness(
+                if epoch_idx >= 2 and staleness_ctrl.check_staleness(
                     epoch_idx=epoch_idx,
                     staleness_kl=mean_stale,
                     clip_fraction=mean_clip,
                 ):
-                    print(f"[RLVR STALENESS ABORT] {staleness_ctrl.stop_reason}", flush=True)
+                    print(f"[RLVR EPOCH-2 STALENESS STOP] {staleness_ctrl.stop_reason}", flush=True)
                     break
                 if args.steps > 0 and global_step >= args.steps:
                     break
+
         if args.steps > 0 and global_step >= args.steps:
             break
+        # L1-P0-3: decide ONCE after epoch 1 finishes whether epoch 2 runs!
+        if epoch_idx == 1 and args.epochs >= 2:
+            if not staleness_ctrl.should_run_epoch2():
+                print(f"[RLVR SKIP EPOCH 2] {staleness_ctrl.stop_reason}", flush=True)
+                break
 
+    assert ema.num_updates == global_step and ema.num_updates > 0, (
+        f"FATAL: EMA updates ({ema.num_updates}) != global_step ({global_step})"
+    )
     peft_out = args.out_dir / "peft_lora"
     ext_out = args.out_dir / "extensa_lora"
     peft_out.mkdir(parents=True, exist_ok=True)
     with ema.apply_for_export():
         model.save_pretrained(str(peft_out))
     tok.save_pretrained(str(peft_out))
-    exp_summary = export_adapter(peft_out, ext_out, params=params)
+    exp_summary = export_adapter(peft_out, ext_out, params=params, allow_gdp=bool(args.allow_gdp))
     assert exp_summary["collisions"] == 0 and exp_summary["skipped_experts"] == 0
 
+    ep1_kl, ep1_clip = staleness_ctrl.epoch1_summary()
     metrics = {
         "stage": plan["stage"],
         "g_nan_status": g_nan_status,
         "group_stats": grp_stats,
         "ema_updates": ema.num_updates,
         "ema_decay": ema.decay,
+        "ema_bias_corrected": True,
+        "step0_train_serve_kl": staleness_ctrl.step0_train_serve_kl,
+        "step0_train_serve_clip": staleness_ctrl.step0_train_serve_clip,
+        "epoch1_staleness_kl": round(ep1_kl, 6),
+        "epoch1_clip_fraction": round(ep1_clip, 6),
         "staleness_stopped_early": staleness_ctrl.stopped_early,
         "staleness_stop_reason": staleness_ctrl.stop_reason,
+        "effective_epochs": staleness_ctrl.effective_epochs,
         "elapsed_s": round(time.monotonic() - t0, 1),
         "peak_vram_gib": round(torch.cuda.max_memory_allocated() / (1024 ** 3), 2) if torch.cuda.is_available() else 0.0,
         "history": history,
@@ -1783,7 +2093,7 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Stage-B Online Math-Safe Dr.GRPO + CISPO/TIS RLVR runner.")
     ap.add_argument("--round-id", type=int, default=1, choices=(1, 2, 3), help="Online RLVR round (1..3)")
     ap.add_argument("--model", default="mistralai/NemoChonk-Nano-95B-A7B-Preview", help="Base model path/ID")
@@ -1794,31 +2104,36 @@ def main(argv: list[str] | None = None) -> int:
         default=1.0,
         help="Must match lora_scale_at_sample on rollouts (default: 1.0; 0.0 starts fresh from Base)",
     )
-    ap.add_argument("--rollouts-jsonl", type=Path, default=None, help="Verified shared-contract rollout JSONL")
-    ap.add_argument("--replay-jsonl", type=Path, default=None, help="Optional retention math/canary JSONL")
+    ap.add_argument("--rollouts-jsonl", type=Path, default=None, help="Single shared-contract rollout JSONL file")
+    ap.add_argument("--rollouts-dir", type=Path, default=None, help="Lane 2 per-task rollout JSONL directory")
+    ap.add_argument("--replay-jsonl", type=Path, default=None, help="Optional high-effort math retention JSONL")
     ap.add_argument("--out-dir", type=Path, default=Path("/tmp/m5-stage2-rlvr-r1"), help="Round output dir")
     ap.add_argument("--params", type=Path, default=None, help="Optional params.json override")
     ap.add_argument("--model-dir", type=Path, default=None, help="Optional model dir with params.json")
-    ap.add_argument("--rank", type=int, default=64, help="LoRA rank (default: 64)")
-    ap.add_argument("--alpha", type=int, default=128, help="LoRA alpha (default: 128)")
+    ap.add_argument("--rank", type=int, default=None, help="Optional base LoRA rank override (default: 16 unified, 64 legacy)")
+    ap.add_argument("--alpha", type=int, default=None, help="Optional LoRA alpha override (default: 32 unified, 128 legacy)")
+    ap.add_argument("--allow-gdp", action="store_true", help="Include 32 GDP layers in unified adapter (behind G-GDP)")
+    ap.add_argument("--gdp-branch", default="A", choices=("A", "B", "C"), help="GDP module layout branch (A separate, B/C fused)")
+    ap.add_argument("--legacy-dense-r64", action="store_true", help="Use legacy dense-only r=64 / alpha=128 (no rsLoRA)")
     ap.add_argument("--steps", type=int, default=18, help="Max optimizer steps per round (default: 18)")
     ap.add_argument("--epochs", type=int, default=2, help="IS-corrected epochs per round (max 2)")
     ap.add_argument("--micro-batch-size", type=int, default=2, help="Bucketed mini-batch size (default: 2)")
     ap.add_argument("--grad-accum", type=int, default=8, help="Micro-batches per optimizer step (default: 8)")
     ap.add_argument("--lr", type=float, default=2e-5, help="LoRA+ lr_A (lr_B = 4x lr_A; default: 2e-5)")
     ap.add_argument("--loraplus-lr-ratio", type=float, default=DEFAULT_LORAPLUS_RATIO, help="LoRA+ lr_B/lr_A ratio (default: 4.0)")
-    ap.add_argument("--ema-decay", type=float, default=DEFAULT_EMA_DECAY, help="Adapter EMA decay (default: 0.92)")
+    ap.add_argument("--ema-decay", type=float, default=DEFAULT_EMA_DECAY, help="Bias-corrected Adapter EMA decay (default: 0.92)")
     ap.add_argument("--group-size", type=int, default=8, help="Rollouts per task G (default: 8)")
+    ap.add_argument("--max-completion-tokens", type=int, default=DEFAULT_MAX_COMPLETION_TOKENS, help="Generation token budget for constant Dr.GRPO t_const")
     ap.add_argument("--loss-type", default="dr_grpo_cispo", choices=("dr_grpo_cispo", "dr_grpo", "cispo"), help="Advantage/PG formulation")
     ap.add_argument("--beta-kl", "--beta-init", dest="beta_kl", type=float, default=0.015, help="Fixed round-start k2 KL beta (default: 0.015)")
     ap.add_argument("--beta-max", type=float, default=1.0, help="Hard KL beta cap (<= 1.0)")
-    ap.add_argument("--lambda-ret", type=float, default=0.10, help="Reverse-KL L_ret weight on math & canaries (default: 0.10)")
+    ap.add_argument("--lambda-ret", type=float, default=0.10, help="Reverse-KL L_ret weight on math prompts (default: 0.10)")
     ap.add_argument("--lambda-len", type=float, default=0.0, help="Optional within-pass coding tie-break weight (<= 0.1)")
     ap.add_argument("--eps-high", type=float, default=0.28, help="CISPO upper clipping epsilon (default: 0.28)")
     ap.add_argument("--c-tis", type=float, default=2.0, help="Truncated Importance Sampling upper cap C_tis (default: 2.0)")
-    ap.add_argument("--t-const", type=float, default=0.0, help="Constant batch token normalizer T_const (0 = batch masked sum)")
-    ap.add_argument("--max-staleness-kl", type=float, default=DEFAULT_STALENESS_KL_LIMIT, help="Early-stop KL(pi||mu) threshold (default: 0.05)")
-    ap.add_argument("--max-clip-fraction", type=float, default=DEFAULT_CLIP_FRAC_LIMIT, help="Early-stop clip fraction threshold (default: 0.20)")
+    ap.add_argument("--t-const", type=float, default=0.0, help="Constant Dr.GRPO normalizer (0 = group_size * max_completion_tokens)")
+    ap.add_argument("--max-staleness-kl", type=float, default=DEFAULT_STALENESS_KL_LIMIT, help="Epoch-2 skip KL(pi||mu) threshold (default: 0.05)")
+    ap.add_argument("--max-clip-fraction", type=float, default=DEFAULT_CLIP_FRAC_LIMIT, help="Epoch-2 skip clip fraction threshold (default: 0.20)")
     ap.add_argument("--lm-head-chunk-size", type=int, default=DEFAULT_LM_HEAD_CHUNK_SIZE, help="Chunked lm_head token chunk Tc (default: 512)")
     ap.add_argument("--packing-mode", default="bucketed_minibatch", choices=("bucketed_minibatch", "varlen_pack"), help="G-PACK batching mode")
     ap.add_argument("--allow-verified-varlen-pack", action="store_true", help="Allow varlen_pack only after G-PACK cu_seqlens parity")
@@ -1826,11 +2141,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-seq-len", type=int, default=32768, help="Max sequence length (default: 32K)")
     ap.add_argument("--replay-ratio", type=float, default=0.25, help="Locked replay ratio metadata (0.20..0.30)")
     ap.add_argument("--opsd-weight", type=float, default=0.15, help="Optional verified OPD weight (Rounds 2-3)")
+    ap.add_argument("--seed", type=int, default=20261229, help="Random seed for bucket shuffling")
     ap.add_argument(
         "--dry-run",
         action="store_true",
         help="Verify reward invariant & emit exact round plan without touching GPU/RunPod/APIs",
     )
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_arg_parser()
     args = ap.parse_args(argv)
 
     plan = build_round_plan(args)
@@ -1838,9 +2159,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(plan, indent=2, sort_keys=True))
         return 0
 
-    if args.rollouts_jsonl is None or not args.rollouts_jsonl.is_file():
+    if args.rollouts_jsonl is None and args.rollouts_dir is None:
         raise SystemExit(
-            "Execution requires pre-verified --rollouts-jsonl from a provisioned training host "
+            "Execution requires pre-verified --rollouts-jsonl or --rollouts-dir from a provisioned training host "
             "(or pass --dry-run to validate the plan offline with $0 spend)."
         )
     return run_rlvr_policy_update(plan, args)
