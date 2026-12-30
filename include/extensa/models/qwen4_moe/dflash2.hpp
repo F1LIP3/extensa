@@ -1068,6 +1068,22 @@ DFlash2PinnedLayout compute_dflash2_pinned_layout(uint32_t block_size,
                                                   uint32_t selector_rank,
                                                   uint32_t max_supp_tokens = DFlash2Drafter::kMaxSuppTokens);
 
+// Checked dynamic runtime VRAM arena sizing for DFlash2Drafter (scales cleanly with NT >= 6/7).
+struct DFlash2RuntimeLayout {
+    uint32_t ring_cap{0};
+    uint64_t ring_plane_bytes{0};
+    uint64_t scale_plane_bytes{0};
+    uint64_t ring_bytes{0};
+    uint64_t taps_bytes{0};
+    uint64_t used_bytes{0};
+    uint64_t cap_bytes{0};
+};
+
+DFlash2RuntimeLayout compute_dflash2_runtime_layout(const DFlash2Config& cfg, bool kv_ring_int8);
+
+// Parses and validates <dflash_dir>/config.json (target_layer_ids, block_size, selector bounds).
+bool load_dflash2_config(const std::string& dflash_dir, DFlash2Config& out, std::string& err);
+
 // Pulls device-produced stochastic DraftPosDist rows D2H before CPU verification fallback so
 // host rejection sampling uses the true draft distribution q(·) instead of zeroed host memory.
 bool pull_gpu_draft_dists_for_host_fallback(DraftPosDist* host_out,

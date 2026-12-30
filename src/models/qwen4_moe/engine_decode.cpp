@@ -1048,22 +1048,28 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
             attn_xn_ready = false;
         }
         prof_end(stats_.prof_hc_ms);
-
-        if (drafter_ && l + 1u == S::kNumLayers) {
-            const int slot = drafter_->tap_slot(l);
-            if (slot >= 0) {
-                if (!drafter_->record_tap(d_R_, 1, static_cast<uint32_t>(slot), stream_, err)) return false;
-            }
-        }
     }
 
+    // SGLang capture_final_mix parity: target_layer_id == num_layers - 1 (layer 39) taps
+    // final_hc_mixer(R) (the 2048-dim vector entering lm_head), not raw tap_mean_4stream(R).
+    bool final_mixed_ready = false;
     if (drafter_) {
+        const int slot39 = drafter_->tap_slot(S::kNumLayers - 1u);
+        if (slot39 >= 0) {
+            prof_start();
+            if (!run_hyper_conn_read(w_->final_hc_mixer, /*has_inject=*/false, err, attn_xn_ready)) return false;
+            prof_end(stats_.prof_hc_ms);
+            final_mixed_ready = true;
+            if (!drafter_->record_tap_mixed(d_mixed_, 1, static_cast<uint32_t>(slot39), stream_, err)) return false;
+        }
         if (!drafter_->commit(1, pos_, stream_, err)) return false;
     }
 
     if (compute_logits) {
         prof_start();
-        if (!run_hyper_conn_read(w_->final_hc_mixer, /*has_inject=*/false, err, attn_xn_ready)) return false;
+        if (!final_mixed_ready) {
+            if (!run_hyper_conn_read(w_->final_hc_mixer, /*has_inject=*/false, err, attn_xn_ready)) return false;
+        }
         if (!ops::gemv_q6(w_->lm_head, d_mixed_, d_logits_, stream_, err)) return false;
         prof_end(stats_.prof_lm_head_ms);
     }
@@ -3206,6 +3212,15 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         (void) greedy_verify;
         prof_start();
         if (!run_hyper_conn_read_batch(w_->final_hc_mixer, batch, /*has_inject=*/false, rerr, final_xn_ready)) return false;
+        // SGLang capture_final_mix parity: layer 39 taps final_hc_mixer(R) entering lm_head.
+        if (drafter_) {
+            const int slot39 = drafter_->tap_slot(S::kNumLayers - 1u);
+            if (slot39 >= 0) {
+                if (!drafter_->record_tap_mixed(d_b_mixed_, batch, static_cast<uint32_t>(slot39), stream_, rerr)) {
+                    return false;
+                }
+            }
+        }
         const bool can_screen = (ops::screened_lmhead_enabled() && ops::q6_is_bitplane(w_->lm_head) &&
                                  w_->lm_head.bf16_ref == nullptr && d_logits_ != nullptr && drafter_ != nullptr);
         if (verify_argmax_out_dev != nullptr && batch <= kMaxVerifyWindow) {
@@ -3437,12 +3452,6 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                             next_gamma, next_gamma ? d_b_xn_ : nullptr,
                             S::kHiddenSize, S::kHcCount, eps, batch, stream_, rerr)) {
                         return false;
-                    }
-                }
-                if (drafter_ && l + 1u == S::kNumLayers) {
-                    const int slot = drafter_->tap_slot(l);
-                    if (slot >= 0) {
-                        if (!drafter_->record_tap(d_b_R_, batch, static_cast<uint32_t>(slot), stream_, rerr)) return false;
                     }
                 }
                 return true;
@@ -3989,14 +3998,6 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             attn_inject_ready = false;
         }
         prof_end(stats_.prof_hc_ms);
-
-        // Fallback tap if target_layer_ids includes the final layer
-        if (drafter_ && l + 1u == S::kNumLayers) {
-            const int slot = drafter_->tap_slot(l);
-            if (slot >= 0) {
-                if (!drafter_->record_tap(d_b_R_, batch, static_cast<uint32_t>(slot), stream_, err)) return false;
-            }
-        }
     }
 
     if (verify_mode) {
@@ -4010,6 +4011,19 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         if (!flush_round_promotions(err)) return false;
     } else {
         if (drafter_) {
+            const int slot39 = drafter_->tap_slot(S::kNumLayers - 1u);
+            if (slot39 >= 0) {
+                if (last_logits_in_graph && batch == 1u) {
+                    // Graph tail already ran final_hc_mixer into d_mixed_ for B=1 decode.
+                    if (!drafter_->record_tap_mixed(d_mixed_, 1u, static_cast<uint32_t>(slot39), stream_, err))
+                        return false;
+                } else {
+                    if (!run_hyper_conn_read_batch(w_->final_hc_mixer, batch, /*has_inject=*/false, err, attn_xn_ready))
+                        return false;
+                    if (!drafter_->record_tap_mixed(d_b_mixed_, batch, static_cast<uint32_t>(slot39), stream_, err))
+                        return false;
+                }
+            }
             if (!drafter_->commit(batch, base_pos, stream_, err)) return false;
         }
         if (dump_sink != nullptr && !dump_scored_pairs.empty()) {

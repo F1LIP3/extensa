@@ -2656,9 +2656,11 @@ dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
             const uint32_t p = 1u + s;
             if (p >= n_pos) {
                 if (tid == 0u) {
-                    out_tokens[n_pos + 1u + s] = -1;
-                    if (out_probs != nullptr) out_probs[n_pos + 1u + s] = 0.0f;
-                    if (out_conf != nullptr) out_conf[n_pos + 1u + s] = 0.0f;
+                    for (uint32_t rem = s; rem < max_alt; ++rem) {
+                        out_tokens[n_pos + 1u + rem] = -1;
+                        if (out_probs != nullptr) out_probs[n_pos + 1u + rem] = 0.0f;
+                        if (out_conf != nullptr) out_conf[n_pos + 1u + rem] = 0.0f;
+                    }
                 }
                 break;
             }

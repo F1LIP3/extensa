@@ -3994,13 +3994,20 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
         }
         pf_add(tm0, pf_moe_ms);
 
-        // Fallback tap if target_layer_ids includes final layer
+        // SGLang capture_final_mix parity: when target_layer_ids includes layer 39, run final_hc_mixer
+        // over all batch rows into d_m_mixed and record all keep_taps rows into d_m_taps.
         if (drafter_ && l + 1u == S::kNumLayers && keep_taps > 0) {
             const int slot = drafter_->tap_slot(l);
             if (slot >= 0) {
-                // Only needed if a custom drafter taps layer 39 (Qwen4-DFlash2 taps 19,23,27,31,35)
-                if (!drafter_->record_tap(d_m_R + static_cast<size_t>(tap_start) * S::kHcStreamDim,
-                                          std::min<uint32_t>(keep_taps, 32u), static_cast<uint32_t>(slot), stream_, err))
+                EXTENSA_ASSERT(!pending_mlp_post_res);
+                const auto thc = pf_t0();
+                if (!run_hc_tiled(w_->final_hc_mixer, /*has_inject=*/false, /*post_res_from_block_out=*/false,
+                                  /*mixed_bf16_out=*/nullptr, /*mixed_fp8_out=*/nullptr, /*mixed_scales_out=*/nullptr,
+                                  /*write_mixed_f32=*/true))
+                    return fail();
+                pf_add(thc, pf_hc_ms);
+                if (!drafter_->record_tap_mixed_to(d_m_mixed + static_cast<size_t>(tap_start) * S::kHiddenSize,
+                                                   d_m_taps, keep_taps, static_cast<uint32_t>(slot), stream_, err))
                     return fail();
             }
         }
