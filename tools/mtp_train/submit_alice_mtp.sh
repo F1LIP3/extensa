@@ -67,6 +67,7 @@ if [ "${SKIP_PARITY:-0}" != "1" ]; then
     "${PY}" "${REPO_DIR}/tools/mtp_train/parity_check.py" \
         --model-dir "${MODEL_DIR}" \
         --extmtp "${FIRST_SHARD}" \
+        --device cuda \
         --steps 256 \
         --max-depth 3 \
         --min-cos 0.9999 \

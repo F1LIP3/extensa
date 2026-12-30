@@ -54,10 +54,16 @@ def quant_e4m3_block(x: torch.Tensor, block: int, floor: float = 0.0) -> tuple[t
     return payload, scale
 
 
+_E2M1_MAGS_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
 def dequant_mxfp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """OCP MXFP4: E2M1 (low nibble first) and UE8M0 scale (255 -> NaN)."""
     nibbles = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2)
-    mags = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=packed.device, dtype=torch.float32)
+    mags = _E2M1_MAGS_CACHE.get(packed.device)
+    if mags is None:
+        mags = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=packed.device, dtype=torch.float32)
+        _E2M1_MAGS_CACHE[packed.device] = mags
     vals = mags[(nibbles & 7).long()]
     vals = torch.where(nibbles >= 8, -vals, vals)
     exp = scale.int()
@@ -217,22 +223,27 @@ class Mistral5MtpLayer(nn.Module):
         self.register_buffer("experts_w1_scale", torch.full((n_exp, hid, lat // 32), 127, dtype=torch.uint8))
         self.register_buffer("experts_w2_weight", torch.zeros(n_exp, lat, hid // 2, dtype=torch.uint8))
         self.register_buffer("experts_w2_scale", torch.full((n_exp, lat, hid // 32), 127, dtype=torch.uint8))
-        self._predequant_w1: torch.Tensor | None = None
-        self._predequant_w2: torch.Tensor | None = None
+        self.register_buffer("_predequant_w1", None, persistent=False)
+        self.register_buffer("_predequant_w2", None, persistent=False)
 
     def predequantize_experts(self, dtype: torch.dtype = torch.bfloat16) -> None:
-        """Optionally unpack all frozen MXFP4 experts once into read-only BF16 (~6.0 GiB)."""
+        """Optionally unpack all frozen MXFP4 experts once into read-only BF16 (~6.0 GiB).
+
+        Registered as non-persistent buffers so `.to(device)` automatically moves them
+        with the module across CPU/CUDA.
+        """
         with torch.no_grad():
             n_exp = self.config.num_experts
+            dev = self.experts_w1_weight.device
             w1 = torch.empty(n_exp, self.config.expert_hidden_dim, self.config.expert_latent_dim,
-                             dtype=dtype, device=self.experts_w1_weight.device)
+                             dtype=dtype, device=dev)
             w2 = torch.empty(n_exp, self.config.expert_latent_dim, self.config.expert_hidden_dim,
-                             dtype=dtype, device=self.experts_w2_weight.device)
+                             dtype=dtype, device=dev)
             for e in range(n_exp):
                 w1[e] = dequant_mxfp4(self.experts_w1_weight[e], self.experts_w1_scale[e]).to(dtype)
                 w2[e] = dequant_mxfp4(self.experts_w2_weight[e], self.experts_w2_scale[e]).to(dtype)
-            self._predequant_w1 = w1
-            self._predequant_w2 = w2
+            self.register_buffer("_predequant_w1", w1, persistent=False)
+            self.register_buffer("_predequant_w2", w2, persistent=False)
 
     def router_parameters(self) -> list[nn.Parameter]:
         return [self.gate.weight, self.router_biases]
@@ -361,7 +372,12 @@ class Mistral5MtpLayer(nn.Module):
         v_exp = v_all.to(q.dtype).expand(bsz, n_heads, kv_len, hd)
         scale = hd ** -0.5
         if self.config._attn_implementation == "sdpa" and q.device.type == "cuda":
-            context = F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=allow_4d, scale=scale)
+            # Zero-sync NaN guard: padded rows (doc == -1) have all-False masks; unmask col 0
+            # (never contributes to loss because step_mask excludes doc == -1).
+            has_any = allow_4d.any(dim=-1, keepdim=True)
+            allow_sdpa = allow_4d.clone()
+            allow_sdpa[..., 0:1] = allow_sdpa[..., 0:1] | (~has_any)
+            context = F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=allow_sdpa, scale=scale)
         else:
             attn_logits = torch.matmul(q.float(), k_exp.float().transpose(-2, -1)) * scale
             attn_logits = attn_logits.masked_fill(~allow_4d, float("-inf"))
@@ -438,6 +454,7 @@ class Mistral5MtpLayer(nn.Module):
         self,
         model_dir: str | Path,
         dtype: torch.dtype = torch.bfloat16,
+        defer_predequant: bool = False,
     ) -> None:
         """Load exact MTP dense + frozen MXFP4 expert weights from Mistral 5 safetensors."""
         from safetensors import safe_open
@@ -501,7 +518,7 @@ class Mistral5MtpLayer(nn.Module):
                     self.experts_w2_weight[e].copy_(get(stem + "w2.weight"))
                     self.experts_w2_scale[e].copy_(get(stem + "w2.weight_scale"))
 
-        if self.config.predequant_experts:
+        if self.config.predequant_experts and not defer_predequant:
             self.predequantize_experts(dtype=dtype)
 
     def export_checkpoint_state_dict(self) -> dict[str, torch.Tensor]:
@@ -635,6 +652,7 @@ class Mistral5MTPDraftModel(nn.Module):
         kl_weight: float = 0.5,
         kl_temp: float = 0.7,
         dtype: torch.dtype = torch.bfloat16,
+        defer_predequant: bool = False,
     ) -> "Mistral5MTPDraftModel":
         """Fast meta-init + direct BF16 load avoiding 9.6 GiB FP32 RNG init of vocab tables."""
         with torch.device("meta"):
@@ -649,18 +667,19 @@ class Mistral5MTPDraftModel(nn.Module):
         model.lm_head.to(dtype=dtype)
         model.mtp_layer.to(dtype=dtype)
         model.mtp_layer.router_biases.data = model.mtp_layer.router_biases.data.float()
-        model.load_from_mistral5_checkpoint(model_dir, dtype=dtype)
+        model.load_from_mistral5_checkpoint(model_dir, dtype=dtype, defer_predequant=defer_predequant)
         return model
 
     def load_from_mistral5_checkpoint(
         self,
         model_dir: str | Path,
         dtype: torch.dtype = torch.bfloat16,
+        defer_predequant: bool = False,
     ) -> None:
         """Load MTP layer weights plus frozen `tok_embeddings.weight` and `output.weight`."""
         from safetensors import safe_open
 
-        self.mtp_layer.load_from_mistral5_checkpoint(model_dir, dtype=dtype)
+        self.mtp_layer.load_from_mistral5_checkpoint(model_dir, dtype=dtype, defer_predequant=defer_predequant)
         model_dir = Path(model_dir)
         with ExitStack() as stack:
             handles: dict[str, Any] = {}

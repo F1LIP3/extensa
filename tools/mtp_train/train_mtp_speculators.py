@@ -241,6 +241,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         kl_weight=args.kl_weight,
         kl_temp=args.kl_temp,
         dtype=torch.bfloat16,
+        defer_predequant=True,
     )
 
     # Keep trainable MTP dense weights in FP32 master copy while frozen tables stay BF16/uint8.
@@ -323,6 +324,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             if not torch.cuda.is_available():
                 self.local_rank = device  # type: ignore[assignment]
             self.model.to(device)
+            if args.predequant_experts:
+                # Unpack frozen MXFP4 experts in-place on the target device (~0.3s on GPU, zero 6 GiB PCIe copy).
+                self.model.mtp_layer.predequantize_experts(dtype=torch.bfloat16)
             if self.is_distributed and dist.get_world_size() > 1:
                 self.model = torch.nn.parallel.DistributedDataParallel(
                     self.model,

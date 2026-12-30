@@ -200,6 +200,18 @@ class TestMistral5MtpAdapter(unittest.TestCase):
             self.assertEqual(res_packed["top1_pct"], 100.0)
 
             layer.predequantize_experts(dtype=torch.float32)
+            # Verify _predequant_w1/_predequant_w2 are registered non-persistent buffers that follow .to()
+            self.assertIn("_predequant_w1", dict(layer.named_buffers()))
+            self.assertIn("_predequant_w2", dict(layer.named_buffers()))
+            self.assertNotIn("_predequant_w1", layer.state_dict())
+            self.assertNotIn("_predequant_w2", layer.state_dict())
+            moved = layer.to(device="meta")
+            self.assertEqual(moved._predequant_w1.device.type, "meta")
+            self.assertEqual(moved._predequant_w2.device.type, "meta")
+            # Re-instantiate on CPU for numerical parity check
+            layer = Mistral5MtpLayer(cfg)
+            layer.load_from_mistral5_checkpoint(mdir, dtype=torch.float32)
+            layer.predequantize_experts(dtype=torch.float32)
             res_pre = run_parity_gate(layer, embed_w, lm_w, toks, h_last, steps=256, max_depth=3)
             self.assertTrue(res_pre["passed"], res_pre)
             self.assertGreaterEqual(res_pre["min_cos"], 0.99999)
@@ -387,6 +399,7 @@ class TestMistral5MtpAdapter(unittest.TestCase):
                         "--router-freeze-epochs", "0.5",
                         "--num-workers", "0",
                         "--val-fraction", "0.2",
+                        "--predequant-experts",
                     ]
                 )
                 summary = run_training(args)
