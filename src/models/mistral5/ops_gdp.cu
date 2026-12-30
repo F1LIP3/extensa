@@ -727,12 +727,12 @@ __global__ __launch_bounds__(256, 2) void gdp_wy_prep_kernel(
             s_G[r] = g_acc;
         }
         const float G_last = (nb > 0u) ? s_G[nb - 1u] : 0.0f;
-        rec.exp_Glast = expf(G_last);
+        rec.exp_Glast = gdp_exp_accurate(G_last);
         rec.nb = nb;
         for (uint32_t r = 0u; r < kWyChunkTok; ++r) {
             if (r < nb) {
-                rec.exp_G[r] = expf(s_G[r]);
-                rec.exp_Glast_m_G[r] = expf(G_last - s_G[r]);
+                rec.exp_G[r] = gdp_exp_accurate(s_G[r]);
+                rec.exp_Glast_m_G[r] = gdp_exp_accurate(G_last - s_G[r]);
             } else {
                 s_G[r] = G_last;
                 rec.exp_G[r] = 0.0f;
@@ -805,7 +805,7 @@ __global__ __launch_bounds__(256, 2) void gdp_wy_prep_kernel(
                 const float4 kj = *reinterpret_cast<const float4*>(&u.qk.K[j][d]);
                 dot += dot4(ki, kj);
             }
-            const float decay = expf(s_G[i / kGdpNh] - s_G[j / kGdpNh]);
+            const float decay = gdp_exp_accurate(s_G[i / kGdpNh] - s_G[j / kGdpNh]);
             val = s_beta[i] * decay * dot;
         }
         s_A[i][j] = val;
@@ -823,7 +823,7 @@ __global__ __launch_bounds__(256, 2) void gdp_wy_prep_kernel(
                 const float4 ks = *reinterpret_cast<const float4*>(&u.qk.K[s][d]);
                 dot += dot4(qr, ks);
             }
-            val = expf(s_G[r] - s_G[s / kGdpNh]) * dot;
+            val = gdp_exp_accurate(s_G[r] - s_G[s / kGdpNh]) * dot;
         }
         rec.P[idx] = val;
     }
@@ -1414,11 +1414,11 @@ __global__ __launch_bounds__(128, 4) void gdp_wy_prep_v2_kernel(
         const float G_last = __shfl_sync(0xffffffffu, g_val, (nb > 0u) ? static_cast<int>(nb - 1u) : 0);
         if (lane < 16) {
             sm.s_G[lane] = (lane < static_cast<int>(nb)) ? g_val : G_last;
-            sm.s_exp_G[lane] = (lane < static_cast<int>(nb)) ? expf(g_val) : 0.0f;
-            sm.s_exp_Glast_m_G[lane] = (lane < static_cast<int>(nb)) ? expf(G_last - g_val) : 0.0f;
+            sm.s_exp_G[lane] = (lane < static_cast<int>(nb)) ? gdp_exp_accurate(g_val) : 0.0f;
+            sm.s_exp_Glast_m_G[lane] = (lane < static_cast<int>(nb)) ? gdp_exp_accurate(G_last - g_val) : 0.0f;
         }
         if (lane == 0) {
-            sm.s_exp_Glast = (nb > 0u) ? expf(G_last) : 1.0f;
+            sm.s_exp_Glast = (nb > 0u) ? gdp_exp_accurate(G_last) : 1.0f;
         }
     }
     // Warps 1..2 (tid 32..79): compute beta[0..47] = sigmoid(b).
@@ -1490,7 +1490,7 @@ __global__ __launch_bounds__(128, 4) void gdp_wy_prep_v2_kernel(
         const int r_hi = r_lo + 8;
         auto eval_A = [&](int r, int c, float dot) -> float {
             if (r < static_cast<int>(ns) && c < r) {
-                return sm.s_beta[r] * expf(sm.s_G[r / 3] - sm.s_G[c / 3]) * dot;
+                return sm.s_beta[r] * gdp_exp_accurate(sm.s_G[r / 3] - sm.s_G[c / 3]) * dot;
             }
             return 0.0f;
         };
@@ -1515,7 +1515,7 @@ __global__ __launch_bounds__(128, 4) void gdp_wy_prep_v2_kernel(
         const int r_hi = grp + 8;
         auto eval_P = [&](int r, int c, float dot) -> float {
             if (r < static_cast<int>(nb) && c <= r * 3 + 2) {
-                const float v = kGdpInvSqrtDk * expf(sm.s_G[r] - sm.s_G[c / 3]) * dot;
+                const float v = kGdpInvSqrtDk * gdp_exp_accurate(sm.s_G[r] - sm.s_G[c / 3]) * dot;
                 p_max_loc = fmaxf(p_max_loc, fabsf(v));
                 return v;
             }

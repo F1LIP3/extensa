@@ -3246,6 +3246,10 @@ bool gemv_q6_256_batch_exact(const Q6_256Matrix& w,
         err = "gemv_q6_256_batch_exact requires 16-byte aligned x_dev";
         return false;
     }
+    if ((reinterpret_cast<uintptr_t>(w.blocks) & 3u) != 0u) {
+        err = "gemv_q6_256_batch_exact requires 4-byte aligned w.blocks";
+        return false;
+    }
     auto cs = static_cast<cudaStream_t>(stream);
     auto launch_exact = [&]<int WARPS>() {
         const uint32_t rblks = (w.rows + static_cast<uint32_t>(WARPS) - 1u) / static_cast<uint32_t>(WARPS);

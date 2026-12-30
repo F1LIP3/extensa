@@ -1184,23 +1184,18 @@ wide_res_fused_scalar_kernel(WideWriteDualReadParams p, float inv_dim) {
     auto emit_rht128_scalar = [&](float y_val, uint32_t d, bool active, float* dst) {
         const uint32_t local = tid & 127u;
         const uint32_t half128 = tid & 128u;
-        s_rht[tid] = active ? (y_val * ::extensa::ops::rht128_sign(d)) : 0.0f;
+        float v = active ? (y_val * ::extensa::ops::rht128_sign(d)) : 0.0f;
+        s_rht[tid] = v;
         __syncthreads();
+        for (uint32_t step = 1u; step < 128u; step <<= 1) {
+            const float peer = s_rht[half128 + (local ^ step)];
+            v = (local & step) ? (peer - v) : (v + peer);
+            __syncthreads();
+            s_rht[tid] = v;
+            __syncthreads();
+        }
         if (active) {
-            float v = s_rht[tid];
-            for (uint32_t step = 1u; step < 128u; step <<= 1) {
-                const float peer = s_rht[half128 + (local ^ step)];
-                v = (local & step) ? (peer - v) : (v + peer);
-                __syncthreads();
-                s_rht[tid] = v;
-                __syncthreads();
-            }
             dst[d_tok_base + d] = v * ::extensa::ops::kRht128InvSqrt;
-        } else {
-            for (uint32_t step = 1u; step < 128u; step <<= 1) {
-                __syncthreads();
-                __syncthreads();
-            }
         }
     };
     for (uint32_t c = 0u; c < n_chunks; ++c) {

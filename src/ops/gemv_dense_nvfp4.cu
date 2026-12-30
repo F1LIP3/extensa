@@ -1066,6 +1066,11 @@ bool rht128_rotate_f32(const float* x_dev,
         err = "rht128_rotate_f32 requires non-null pointers and cols % 128 == 0";
         return false;
     }
+    if (((reinterpret_cast<uintptr_t>(x_dev) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(y_dev) & 15u) != 0u)) {
+        err = "rht128_rotate_f32 requires 16-byte aligned x_dev and y_dev";
+        return false;
+    }
     const uint32_t n_chunks = cols >> 7;
     const dim3 grid((n_chunks + 7u) >> 3, batch);
     return ::extensa::pdl_launch("rht128_rotate_f32", err, rht128_rotate_f32_kernel,
@@ -1083,6 +1088,14 @@ bool gemv_nvfp4_batch_exact(const Nvfp4Matrix& w,
     if ((w.cols & 15u) != 0u || w.data == nullptr || w.group_scales == nullptr ||
         w.row_scales == nullptr || x_dev == nullptr || y_dev == nullptr) {
         err = "gemv_nvfp4_batch_exact requires non-null pointers and cols % 16 == 0";
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(x_dev) & 15u) != 0u) {
+        err = "gemv_nvfp4_batch_exact requires 16-byte aligned x_dev";
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(w.data) & 7u) != 0u) {
+        err = "gemv_nvfp4_batch_exact requires 8-byte aligned w.data";
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);

@@ -342,11 +342,7 @@ bf16_to_nvfp4_46_rht128_kernel(const __nv_bfloat16* __restrict__ src,
         gamax = fmaxf(gamax, __shfl_xor_sync(0xFFFFFFFFu, gamax, 2, 32));
 
         const uint32_t g = (ch << 3) + sub;
-        if (gamax == 0.0f) {
-            if (slane == 0u) row_gs[g] = 0u;
-            *reinterpret_cast<uint16_t*>(row_data + (g << 3) + (slane << 1)) = 0u;
-            continue;
-        }
+        const bool is_zero = (gamax == 0.0f);
 
         const __nv_fp8_e4m3 s6_q(fminf(__fdiv_rn(gamax, 6.0f), kFp8E4M3Max));
         const __nv_fp8_e4m3 s4_q(fminf(__fdiv_rn(gamax, 4.0f), kFp8E4M3Max));
@@ -383,10 +379,12 @@ bf16_to_nvfp4_46_rht128_kernel(const __nv_bfloat16* __restrict__ src,
         mse4 += __shfl_xor_sync(0xFFFFFFFFu, mse4, 2, 32);
 
         const bool use4 = (s4 > 0.0f) && (mse4 < mse6);
-        if (slane == 0u) row_gs[g] = use4 ? s4_q.__x : s6_q.__x;
+        if (slane == 0u) row_gs[g] = is_zero ? 0u : (use4 ? s4_q.__x : s6_q.__x);
         const uint8_t b0 = use4 ? static_cast<uint8_t>(n4_0 | (n4_1 << 4)) : static_cast<uint8_t>(n6_0 | (n6_1 << 4));
         const uint8_t b1 = use4 ? static_cast<uint8_t>(n4_2 | (n4_3 << 4)) : static_cast<uint8_t>(n6_2 | (n6_3 << 4));
-        const uint16_t packed = static_cast<uint16_t>(b0) | (static_cast<uint16_t>(b1) << 8);
+        const uint16_t packed = is_zero
+            ? 0u
+            : static_cast<uint16_t>(static_cast<uint16_t>(b0) | (static_cast<uint16_t>(b1) << 8));
         *reinterpret_cast<uint16_t*>(row_data + (g << 3) + (slane << 1)) = packed;
     }
 }
@@ -737,6 +735,16 @@ bool quantize_bf16_to_nvfp4_46_rht128(const void* src_bf16_dev,
     if (rows == 0u || cols == 0u) return true;
     if ((cols & 127u) != 0u) {
         err = "quantize_bf16_to_nvfp4_46_rht128 requires cols % 128 == 0";
+        return false;
+    }
+    if (src_bf16_dev == nullptr || dst_data_dev == nullptr || dst_group_scales_dev == nullptr ||
+        dst_row_scales_dev == nullptr) {
+        err = "quantize_bf16_to_nvfp4_46_rht128: null pointer";
+        return false;
+    }
+    if (((reinterpret_cast<uintptr_t>(src_bf16_dev) & 7u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(dst_data_dev) & 1u) != 0u)) {
+        err = "quantize_bf16_to_nvfp4_46_rht128 requires 8-byte aligned src and 2-byte aligned dst_data";
         return false;
     }
     bf16_to_nvfp4_46_rht128_kernel<<<rows, 256u>>>(

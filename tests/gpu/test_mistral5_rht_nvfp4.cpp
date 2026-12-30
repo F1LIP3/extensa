@@ -136,9 +136,9 @@ void check_rht128_rotate_gpu() {
     std::printf("[rht_nvfp4] PASS rht128_rotate_f32 (max_err=%g)\n", max_err);
 }
 
-void check_wide_res_fused_rht128_gpu(uint32_t dim, uint32_t batch) {
+void check_wide_res_fused_rht128_gpu(uint32_t dim, uint32_t batch, bool force_scalar = false) {
     constexpr uint32_t kStreams = 3u;
-    std::mt19937 rng(202u + dim + batch);
+    std::mt19937 rng(202u + dim + batch + (force_scalar ? 999u : 0u));
     std::normal_distribution<float> dist(0.0f, 0.7f);
 
     std::vector<uint16_t> h_H(batch * kStreams * dim);
@@ -156,9 +156,12 @@ void check_wide_res_fused_rht128_gpu(uint32_t dim, uint32_t batch) {
 
     uint16_t *d_H_fused = nullptr, *d_H_ref = nullptr, *d_delta = nullptr;
     float *d_g1 = nullptr, *d_g2 = nullptr, *d_wl = nullptr, *d_ret = nullptr, *d_r1 = nullptr, *d_r2 = nullptr;
-    float *d_o1_f = nullptr, *d_o2_f = nullptr, *d_o1_rht = nullptr, *d_o2_rht = nullptr;
+    float *d_o1_f = nullptr, *d_o2_f = nullptr;
+    float *d_o1_rht_alloc = nullptr, *d_o2_rht_alloc = nullptr;
     float *d_o1_ref = nullptr, *d_o2_ref = nullptr, *d_o1_rht_ref = nullptr, *d_o2_rht_ref = nullptr;
 
+    const size_t n = static_cast<size_t>(batch) * dim;
+    const size_t rht_pad = force_scalar ? 1u : 0u;
     CHECK_CUDA(cudaMalloc(&d_H_fused, h_H.size() * sizeof(uint16_t)));
     CHECK_CUDA(cudaMalloc(&d_H_ref, h_H.size() * sizeof(uint16_t)));
     CHECK_CUDA(cudaMalloc(&d_delta, h_delta.size() * sizeof(uint16_t)));
@@ -168,14 +171,24 @@ void check_wide_res_fused_rht128_gpu(uint32_t dim, uint32_t batch) {
     CHECK_CUDA(cudaMalloc(&d_ret, kStreams * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&d_r1, kStreams * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&d_r2, kStreams * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&d_o1_f, batch * dim * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&d_o2_f, batch * dim * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&d_o1_rht, batch * dim * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&d_o2_rht, batch * dim * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&d_o1_ref, batch * dim * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&d_o2_ref, batch * dim * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&d_o1_rht_ref, batch * dim * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&d_o2_rht_ref, batch * dim * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_o1_f, n * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_o2_f, n * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_o1_rht_alloc, (n + rht_pad) * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_o2_rht_alloc, (n + rht_pad) * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_o1_ref, n * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_o2_ref, n * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_o1_rht_ref, n * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_o2_rht_ref, n * sizeof(float)));
+
+    // Misalign out1/out2_rht128_f32 by +4 bytes when force_scalar=true to guarantee
+    // dispatch to wide_res_fused_scalar_kernel (tests dim % 256 == 128 half-active barrier path).
+    float* d_o1_rht = d_o1_rht_alloc + rht_pad;
+    float* d_o2_rht = d_o2_rht_alloc + rht_pad;
+    if (force_scalar) {
+        CHECK_COND(((reinterpret_cast<uintptr_t>(d_o1_rht) & 15u) != 0u) &&
+                       ((reinterpret_cast<uintptr_t>(d_o2_rht) & 15u) != 0u),
+                   "expected 4B-misaligned RHT buffers for scalar fallback");
+    }
 
     CHECK_CUDA(cudaMemcpy(d_H_fused, h_H.data(), h_H.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(d_H_ref, h_H.data(), h_H.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
@@ -217,7 +230,6 @@ void check_wide_res_fused_rht128_gpu(uint32_t dim, uint32_t batch) {
     CHECK_OK(ops::rht128_rotate_f32(d_o2_ref, d_o2_rht_ref, batch, dim, nullptr, err));
     CHECK_CUDA(cudaDeviceSynchronize());
 
-    const size_t n = static_cast<size_t>(batch) * dim;
     std::vector<float> o1_f(n), o2_f(n), o1_r(n), o2_r(n), o1_rht(n), o2_rht(n), o1_rht_ref(n), o2_rht_ref(n);
     CHECK_CUDA(cudaMemcpy(o1_f.data(), d_o1_f, n * sizeof(float), cudaMemcpyDeviceToHost));
     CHECK_CUDA(cudaMemcpy(o2_f.data(), d_o2_f, n * sizeof(float), cudaMemcpyDeviceToHost));
@@ -228,15 +240,43 @@ void check_wide_res_fused_rht128_gpu(uint32_t dim, uint32_t batch) {
     CHECK_CUDA(cudaMemcpy(o1_rht_ref.data(), d_o1_rht_ref, n * sizeof(float), cudaMemcpyDeviceToHost));
     CHECK_CUDA(cudaMemcpy(o2_rht_ref.data(), d_o2_rht_ref, n * sizeof(float), cudaMemcpyDeviceToHost));
 
-    CHECK_COND(count_bit_diffs(o1_f.data(), o1_r.data(), n) == 0, "wide_res out1_f32 bit drift");
-    CHECK_COND(count_bit_diffs(o2_f.data(), o2_r.data(), n) == 0, "wide_res out2_f32 bit drift");
+    if (!force_scalar) {
+        CHECK_COND(count_bit_diffs(o1_f.data(), o1_r.data(), n) == 0, "wide_res out1_f32 bit drift");
+        CHECK_COND(count_bit_diffs(o2_f.data(), o2_r.data(), n) == 0, "wide_res out2_f32 bit drift");
+    } else {
+        float max_f1 = 0.0f, max_f2 = 0.0f;
+        for (size_t i = 0; i < n; ++i) {
+            CHECK_COND(std::isfinite(o1_f[i]) && std::isfinite(o2_f[i]), "non-finite scalar wide_res output");
+            max_f1 = std::fmax(max_f1, std::fabs(o1_f[i] - o1_r[i]));
+            max_f2 = std::fmax(max_f2, std::fabs(o2_f[i] - o2_r[i]));
+        }
+        CHECK_COND(max_f1 < 1e-5f && max_f2 < 1e-5f,
+                   "wide_res scalar out mismatch dim=%u B=%u: f1=%g f2=%g", dim, batch, max_f1, max_f2);
+        std::vector<float> host_rht1(n), host_rht2(n);
+        for (uint32_t b = 0u; b < batch; ++b) {
+            ops::rht128_rotate_host(o1_f.data() + static_cast<size_t>(b) * dim,
+                                    host_rht1.data() + static_cast<size_t>(b) * dim, dim);
+            ops::rht128_rotate_host(o2_f.data() + static_cast<size_t>(b) * dim,
+                                    host_rht2.data() + static_cast<size_t>(b) * dim, dim);
+        }
+        float max_h1 = 0.0f, max_h2 = 0.0f;
+        for (size_t i = 0; i < n; ++i) {
+            max_h1 = std::fmax(max_h1, std::fabs(o1_rht[i] - host_rht1[i]));
+            max_h2 = std::fmax(max_h2, std::fabs(o2_rht[i] - host_rht2[i]));
+        }
+        CHECK_COND(max_h1 < 1e-4f && max_h2 < 1e-4f,
+                   "wide_res scalar rht128 vs host mismatch dim=%u B=%u: h1=%g h2=%g", dim, batch, max_h1, max_h2);
+    }
+
     float max_d1 = 0.0f, max_d2 = 0.0f;
     for (size_t i = 0; i < n; ++i) {
+        CHECK_COND(std::isfinite(o1_rht[i]) && std::isfinite(o2_rht[i]), "non-finite wide_res rht128 output");
         max_d1 = std::fmax(max_d1, std::fabs(o1_rht[i] - o1_rht_ref[i]));
         max_d2 = std::fmax(max_d2, std::fabs(o2_rht[i] - o2_rht_ref[i]));
     }
     CHECK_COND(max_d1 < 1e-4f && max_d2 < 1e-4f,
-               "wide_res fused rht128 mismatch dim=%u B=%u: d1=%g d2=%g", dim, batch, max_d1, max_d2);
+               "wide_res fused rht128 mismatch dim=%u B=%u scalar=%d: d1=%g d2=%g",
+               dim, batch, force_scalar ? 1 : 0, max_d1, max_d2);
 
     CHECK_CUDA(cudaFree(d_H_fused));
     CHECK_CUDA(cudaFree(d_H_ref));
@@ -249,13 +289,14 @@ void check_wide_res_fused_rht128_gpu(uint32_t dim, uint32_t batch) {
     CHECK_CUDA(cudaFree(d_r2));
     CHECK_CUDA(cudaFree(d_o1_f));
     CHECK_CUDA(cudaFree(d_o2_f));
-    CHECK_CUDA(cudaFree(d_o1_rht));
-    CHECK_CUDA(cudaFree(d_o2_rht));
+    CHECK_CUDA(cudaFree(d_o1_rht_alloc));
+    CHECK_CUDA(cudaFree(d_o2_rht_alloc));
     CHECK_CUDA(cudaFree(d_o1_ref));
     CHECK_CUDA(cudaFree(d_o2_ref));
     CHECK_CUDA(cudaFree(d_o1_rht_ref));
     CHECK_CUDA(cudaFree(d_o2_rht_ref));
-    std::printf("[rht_nvfp4] PASS wide_res fused rht128 dim=%u B=%u (d1=%g d2=%g)\n", dim, batch, max_d1, max_d2);
+    std::printf("[rht_nvfp4] PASS wide_res fused rht128 dim=%u B=%u%s (d1=%g d2=%g)\n",
+                dim, batch, force_scalar ? " [scalar]" : "", max_d1, max_d2);
 }
 
 void check_nvfp4_rht128_gemv_exact_gpu(uint32_t rows, uint32_t cols) {
@@ -349,6 +390,270 @@ void check_nvfp4_rht128_gemv_exact_gpu(uint32_t rows, uint32_t cols) {
     CHECK_CUDA(cudaFree(d_y_batch));
     std::printf("[rht_nvfp4] PASS gemv_nvfp4_batch_exact RHT-128 [%u x %u] cos=%.6f (0-ULP B=1..32)\n",
                 rows, cols, cos0);
+}
+
+// Regression test for warp-divergent zero-group sub-warps in bf16_to_nvfp4_46_rht128_kernel.
+// Synthesizes exact integer BF16 pre-rotation rows whose forward RHT-128 output has exact 0.0f
+// in selected 16-element sub-warps while sibling sub-warps in the same 32-lane warp are non-zero.
+void check_nvfp4_rht128_zero_group_subwarp_gpu() {
+    constexpr uint32_t kRows = 8u;
+    constexpr uint32_t kCols = 256u;
+    constexpr uint32_t kGroups = kCols >> 4;  // 16 groups (2 chunks x 8 sub-warps)
+    constexpr uint32_t kB = 4u;
+
+    std::vector<float> target_rot(static_cast<size_t>(kRows) * kCols, 0.0f);
+    std::vector<uint8_t> expect_zero(static_cast<size_t>(kRows) * kGroups, 1u);
+
+    auto set_rot = [&](uint32_t r, uint32_t c, float v) {
+        target_rot[static_cast<size_t>(r) * kCols + c] = v;
+        if (v != 0.0f) expect_zero[static_cast<size_t>(r) * kGroups + (c >> 4)] = 0u;
+    };
+
+    // Row 0: chunk 0 has only sub-warp 1 non-zero (7 sibling sub-warps zero); chunk 1 all zero.
+    set_rot(0u, 16u + 0u, 2.0f);
+    set_rot(0u, 16u + 3u, -3.0f);
+    set_rot(0u, 16u + 9u, 1.0f);
+
+    // Row 1: chunk 0 has ONLY sub-warp 3 zero while 7 sibling sub-warps are non-zero;
+    //        chunk 1 has ONLY sub-warp 0 zero while 7 sibling sub-warps are non-zero.
+    for (uint32_t sub = 0u; sub < 8u; ++sub) {
+        if (sub != 3u) {
+            set_rot(1u, sub * 16u + (sub & 3u), (sub & 1u) ? -2.0f : 3.0f);
+            set_rot(1u, sub * 16u + 7u, 1.0f);
+        }
+        if (sub != 0u) {
+            set_rot(1u, 128u + sub * 16u + 2u, (sub & 1u) ? 4.0f : -3.0f);
+        }
+    }
+
+    // Row 2: alternating zero/non-zero sub-warps (even zero in chunk 0, odd zero in chunk 1).
+    for (uint32_t sub = 0u; sub < 8u; ++sub) {
+        if ((sub & 1u) == 1u) {
+            set_rot(2u, sub * 16u + 0u, 1.0f);
+            set_rot(2u, sub * 16u + 4u, -3.0f);
+            set_rot(2u, sub * 16u + 8u, 5.0f);
+            set_rot(2u, sub * 16u + 12u, -2.0f);
+        } else {
+            set_rot(2u, 128u + sub * 16u + 1u, -4.0f);
+            set_rot(2u, 128u + sub * 16u + 6u, 2.0f);
+            set_rot(2u, 128u + sub * 16u + 11u, 1.0f);
+            set_rot(2u, 128u + sub * 16u + 15u, -3.0f);
+        }
+    }
+
+    // Row 3: all-zero row (rmax == 0.0f).
+
+    // Rows 4..7: rotating pair of zero sub-warps in chunk 0 + single zero sub-warp in chunk 1.
+    for (uint32_t r = 4u; r < kRows; ++r) {
+        const uint32_t z0 = r - 4u;
+        const uint32_t z1 = z0 + 4u;
+        const uint32_t z2 = 7u - z0;
+        for (uint32_t sub = 0u; sub < 8u; ++sub) {
+            if (sub != z0 && sub != z1) {
+                set_rot(r, sub * 16u + 1u, 3.0f);
+                set_rot(r, sub * 16u + 10u, -1.0f);
+            }
+            if (sub != z2) {
+                set_rot(r, 128u + sub * 16u + 5u, -2.0f);
+                set_rot(r, 128u + sub * 16u + 13u, 2.0f);
+            }
+        }
+    }
+
+    // Inverse-transform each 128-element chunk with unnormalized H_128 * target * diag(s).
+    // Because L1(target_chunk) <= 44 <= 128, every entry is an exact integer in [-44, 44],
+    // which is bit-exact in BF16 so forward RHT-128 yields bit-exact 0.0f on every zero sub-warp.
+    std::vector<uint16_t> h_w_bf16(static_cast<size_t>(kRows) * kCols);
+    std::vector<float> h_w_f32(static_cast<size_t>(kRows) * kCols);
+    for (uint32_t r = 0u; r < kRows; ++r) {
+        for (uint32_t base = 0u; base < kCols; base += 128u) {
+            float buf[128];
+            for (uint32_t i = 0u; i < 128u; ++i) {
+                buf[i] = target_rot[static_cast<size_t>(r) * kCols + base + i];
+            }
+            for (uint32_t step = 1u; step < 128u; step <<= 1) {
+                for (uint32_t i = 0u; i < 128u; i += (step << 1)) {
+                    for (uint32_t j = 0u; j < step; ++j) {
+                        const float a = buf[i + j];
+                        const float b = buf[i + j + step];
+                        buf[i + j] = a + b;
+                        buf[i + j + step] = a - b;
+                    }
+                }
+            }
+            for (uint32_t i = 0u; i < 128u; ++i) {
+                const float w = buf[i] * ops::rht128_sign(base + i);
+                const uint16_t b = host_f32_to_bf16(w);
+                const float wf = host_bf16_to_f32(b);
+                CHECK_COND(wf == w, "synthesized weight not exact in BF16: w=%g wf=%g", w, wf);
+                h_w_bf16[static_cast<size_t>(r) * kCols + base + i] = b;
+                h_w_f32[static_cast<size_t>(r) * kCols + base + i] = wf;
+            }
+        }
+
+        // Verify on host that forward RHT-128 produces exact 0.0f on intended zero sub-warps.
+        std::vector<float> rot_check(kCols);
+        ops::rht128_rotate_host(h_w_f32.data() + static_cast<size_t>(r) * kCols, rot_check.data(), kCols);
+        for (uint32_t g = 0u; g < kGroups; ++g) {
+            float gmax = 0.0f;
+            for (uint32_t k = 0u; k < 16u; ++k) {
+                gmax = std::fmax(gmax, std::fabs(rot_check[g * 16u + k]));
+            }
+            if (expect_zero[r * kGroups + g]) {
+                CHECK_COND(gmax == 0.0f, "host RHT-128 expected exact 0.0f in row=%u group=%u, got %g", r, g, gmax);
+            } else {
+                CHECK_COND(gmax > 0.0f, "host RHT-128 expected non-zero in row=%u group=%u", r, g);
+            }
+        }
+    }
+
+    std::mt19937 rng(307u);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    std::vector<float> h_x(static_cast<size_t>(kB) * kCols);
+    for (float& v : h_x) v = dist(rng);
+
+    std::vector<float> h_ref(static_cast<size_t>(kB) * kRows, 0.0f);
+    for (uint32_t b = 0u; b < kB; ++b) {
+        for (uint32_t r = 0u; r < kRows; ++r) {
+            double acc = 0.0;
+            for (uint32_t c = 0u; c < kCols; ++c) {
+                acc += static_cast<double>(h_w_f32[static_cast<size_t>(r) * kCols + c]) *
+                       static_cast<double>(h_x[static_cast<size_t>(b) * kCols + c]);
+            }
+            h_ref[static_cast<size_t>(b) * kRows + r] = static_cast<float>(acc);
+        }
+    }
+
+    ops::Nvfp4Matrix mat{};
+    mat.rows = kRows;
+    mat.cols = kCols;
+    uint16_t* d_w_bf16 = nullptr;
+    float *d_x = nullptr, *d_xr = nullptr, *d_y1 = nullptr, *d_yb = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_w_bf16, h_w_bf16.size() * sizeof(uint16_t)));
+    CHECK_CUDA(cudaMalloc(&mat.data, mat.data_bytes()));
+    CHECK_CUDA(cudaMalloc(&mat.group_scales, mat.group_scale_bytes()));
+    CHECK_CUDA(cudaMalloc(&mat.row_scales, mat.row_scale_bytes()));
+    CHECK_CUDA(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_xr, h_x.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_y1, h_ref.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_yb, h_ref.size() * sizeof(float)));
+
+    CHECK_CUDA(cudaMemcpy(d_w_bf16, h_w_bf16.data(), h_w_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    std::string err;
+    CHECK_OK(ops::quantize_bf16_to_nvfp4_46_rht128(d_w_bf16, mat.data, mat.group_scales, mat.row_scales,
+                                                   kRows, kCols, err));
+    CHECK_OK(ops::rht128_rotate_f32(d_x, d_xr, kB, kCols, nullptr, err));
+    for (uint32_t b = 0u; b < kB; ++b) {
+        CHECK_OK(ops::gemv_nvfp4_batch_exact(mat, d_xr + static_cast<size_t>(b) * kCols,
+                                             d_y1 + static_cast<size_t>(b) * kRows, 1u, nullptr, err));
+    }
+    CHECK_OK(ops::gemv_nvfp4_batch_exact(mat, d_xr, d_yb, kB, nullptr, err));
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<uint8_t> h_data(mat.data_bytes());
+    std::vector<uint8_t> h_gs(mat.group_scale_bytes());
+    std::vector<float> h_rs(kRows);
+    std::vector<float> h_y1(h_ref.size()), h_yb(h_ref.size());
+    CHECK_CUDA(cudaMemcpy(h_data.data(), mat.data, h_data.size(), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_gs.data(), mat.group_scales, h_gs.size(), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_rs.data(), mat.row_scales, h_rs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_y1.data(), d_y1, h_y1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_yb.data(), d_yb, h_yb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    CHECK_COND(h_rs[3] == 1.0f, "all-zero row expected rscale=1.0, got %g", h_rs[3]);
+    for (uint32_t r = 0u; r < kRows; ++r) {
+        for (uint32_t g = 0u; g < kGroups; ++g) {
+            const size_t gidx = static_cast<size_t>(r) * kGroups + g;
+            if (expect_zero[gidx]) {
+                CHECK_COND(h_gs[gidx] == 0u, "zero sub-warp row=%u g=%u expected gs=0, got %u", r, g, h_gs[gidx]);
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    const uint8_t byte = h_data[gidx * 8u + k];
+                    CHECK_COND(byte == 0u, "zero sub-warp row=%u g=%u byte=%u expected 0, got 0x%02x",
+                               r, g, k, byte);
+                }
+            } else {
+                CHECK_COND(h_gs[gidx] != 0u, "non-zero sub-warp row=%u g=%u got unexpected gs=0", r, g);
+            }
+        }
+    }
+
+    CHECK_COND(count_bit_diffs(h_yb.data(), h_y1.data(), h_ref.size()) == 0,
+               "zero-group RHT-128 NVFP4 GEMV B=4 vs B=1 had bit diffs");
+    for (uint32_t b = 0u; b < kB; ++b) {
+        CHECK_COND(h_yb[static_cast<size_t>(b) * kRows + 3u] == 0.0f,
+                   "all-zero row produced non-zero GEMV output=%g", h_yb[static_cast<size_t>(b) * kRows + 3u]);
+    }
+    const double cos = cosine_similarity(h_yb, h_ref);
+    CHECK_COND(cos >= 0.995, "zero-group RHT-128 NVFP4 GEMV low cosine=%g", cos);
+
+    CHECK_CUDA(cudaFree(d_w_bf16));
+    CHECK_CUDA(cudaFree(mat.data));
+    CHECK_CUDA(cudaFree(mat.group_scales));
+    CHECK_CUDA(cudaFree(mat.row_scales));
+    CHECK_CUDA(cudaFree(d_x));
+    CHECK_CUDA(cudaFree(d_xr));
+    CHECK_CUDA(cudaFree(d_y1));
+    CHECK_CUDA(cudaFree(d_yb));
+    std::printf("[rht_nvfp4] PASS nvfp4_rht128 zero-group sub-warp regression (cos=%.6f, 0-ULP B=1..4)\n", cos);
+}
+
+void check_alignment_validation_gpu() {
+    float *d_f32 = nullptr, *d_f32_out = nullptr;
+    uint8_t* d_u8 = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_f32, 512u * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_f32_out, 512u * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_u8, 4096u));
+
+    std::string err;
+    CHECK_COND(!ops::rht128_rotate_f32(d_f32 + 1, d_f32_out, 1u, 128u, nullptr, err) && !err.empty(),
+               "rht128_rotate_f32 must reject misaligned x_dev");
+    err.clear();
+    CHECK_COND(!ops::rht128_rotate_f32(d_f32, d_f32_out + 1, 1u, 128u, nullptr, err) && !err.empty(),
+               "rht128_rotate_f32 must reject misaligned y_dev");
+
+    ops::Nvfp4Matrix nv{};
+    nv.rows = 16u;
+    nv.cols = 128u;
+    nv.data = d_u8;
+    nv.group_scales = d_u8 + 2048u;
+    nv.row_scales = d_f32_out;
+    err.clear();
+    CHECK_COND(!ops::gemv_nvfp4_batch_exact(nv, d_f32 + 1, d_f32_out, 1u, nullptr, err) && !err.empty(),
+               "gemv_nvfp4_batch_exact must reject misaligned x_dev");
+    nv.data = d_u8 + 4u;
+    err.clear();
+    CHECK_COND(!ops::gemv_nvfp4_batch_exact(nv, d_f32, d_f32_out, 1u, nullptr, err) && !err.empty(),
+               "gemv_nvfp4_batch_exact must reject misaligned w.data");
+
+    ops::Q6_256Matrix q6{};
+    q6.rows = 8u;
+    q6.cols = 256u;
+    q6.blocks = d_u8;
+    q6.row_scales = d_f32_out;
+    err.clear();
+    CHECK_COND(!ops::gemv_q6_256_batch_exact(q6, d_f32 + 1, d_f32_out, 1u, nullptr, err) && !err.empty(),
+               "gemv_q6_256_batch_exact must reject misaligned x_dev");
+    q6.blocks = d_u8 + 2u;
+    err.clear();
+    CHECK_COND(!ops::gemv_q6_256_batch_exact(q6, d_f32, d_f32_out, 1u, nullptr, err) && !err.empty(),
+               "gemv_q6_256_batch_exact must reject misaligned w.blocks");
+
+    err.clear();
+    CHECK_COND(!ops::quantize_bf16_to_nvfp4_46_rht128(d_u8 + 2u, d_u8, d_u8 + 2048u, d_f32_out, 1u, 128u, err) &&
+                   !err.empty(),
+               "quantize_bf16_to_nvfp4_46_rht128 must reject misaligned src");
+    err.clear();
+    CHECK_COND(!ops::quantize_bf16_to_nvfp4_46_rht128(d_u8, d_u8 + 1u, d_u8 + 2048u, d_f32_out, 1u, 128u, err) &&
+                   !err.empty(),
+               "quantize_bf16_to_nvfp4_46_rht128 must reject misaligned dst_data");
+
+    CHECK_CUDA(cudaGetLastError());
+    CHECK_CUDA(cudaFree(d_f32));
+    CHECK_CUDA(cudaFree(d_f32_out));
+    CHECK_CUDA(cudaFree(d_u8));
+    std::printf("[rht_nvfp4] PASS pointer alignment validation (RHT128 / NVFP4 / Q6_256)\n");
 }
 
 void check_q6_256_gemv_exact_gpu(uint32_t rows, uint32_t cols) {
@@ -491,6 +796,50 @@ void check_gdp_small_decay_accuracy_gpu() {
     CHECK_COND(max_err < 1e-5, "GDP small-decay state drift too large: max_err=%g (expected=%.8f got=%.8f)",
                max_err, expected_s, got_state[0]);
 
+    // Also verify chunkwise WY prefill path (gdp_wy_prep_kernel / gdp_wy_prep_v2_kernel) uses gdp_exp_accurate.
+    const uint64_t scratch_bytes = m5k::gdp_wy_prefill_scratch_bytes(kSteps, p);
+    std::vector<float> h_qkv_pf(static_cast<size_t>(kSteps) * qkv_c, 0.0f);
+    for (uint32_t s = 0u; s < kSteps; ++s) {
+        for (uint32_t i = 0u; i < p.q_dim(); ++i) {
+            h_qkv_pf[static_cast<size_t>(s) * qkv_c + i] = 1.0f;
+        }
+    }
+    const std::vector<float> h_a_pf(static_cast<size_t>(kSteps) * p.h_v, 0.0f);
+    const std::vector<float> h_b_pf(static_cast<size_t>(kSteps) * p.n_h * p.h_qk, -40.0f);
+    float *d_state_pf = nullptr, *d_qkv_pf = nullptr, *d_a_pf = nullptr, *d_b_pf = nullptr, *d_out_pf = nullptr;
+    void* d_scratch_pf = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_state_pf, h_state.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_qkv_pf, h_qkv_pf.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_a_pf, h_a_pf.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_b_pf, h_b_pf.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_out_pf, static_cast<size_t>(kSteps) * p.z_dim() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_scratch_pf, scratch_bytes));
+    CHECK_CUDA(cudaMemcpy(d_state_pf, h_state.data(), h_state.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_qkv_pf, h_qkv_pf.data(), h_qkv_pf.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_a_pf, h_a_pf.data(), h_a_pf.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_b_pf, h_b_pf.data(), h_b_pf.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    CHECK_OK(m5k::gdp_wy_prefill(d_state_pf, d_qkv_pf, d_a_pf, d_b_pf, d_alog, d_dt, nullptr, nullptr, d_out_pf,
+                                 d_scratch_pf, p, kSteps, qkv_c, p.h_v, p.n_h * p.h_qk, 0u, p.z_dim(),
+                                 /*write_state=*/true, nullptr, err));
+    CHECK_CUDA(cudaDeviceSynchronize());
+    std::vector<float> got_state_pf(p.state_floats());
+    CHECK_CUDA(cudaMemcpy(got_state_pf.data(), d_state_pf, got_state_pf.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    double max_err_pf = 0.0;
+    for (float v : got_state_pf) {
+        CHECK_COND(std::isfinite(v), "non-finite GDP prefill state");
+        max_err_pf = std::max(max_err_pf, std::fabs(static_cast<double>(v) - expected_s));
+    }
+    CHECK_COND(max_err_pf < 1e-5, "GDP prefill small-decay state drift too large: max_err=%g (expected=%.8f got=%.8f)",
+               max_err_pf, expected_s, got_state_pf[0]);
+
+    CHECK_CUDA(cudaFree(d_state_pf));
+    CHECK_CUDA(cudaFree(d_qkv_pf));
+    CHECK_CUDA(cudaFree(d_a_pf));
+    CHECK_CUDA(cudaFree(d_b_pf));
+    CHECK_CUDA(cudaFree(d_out_pf));
+    CHECK_CUDA(cudaFree(d_scratch_pf));
+
     CHECK_CUDA(cudaFree(d_state));
     CHECK_CUDA(cudaFree(d_cstate));
     CHECK_CUDA(cudaFree(d_cw));
@@ -500,7 +849,8 @@ void check_gdp_small_decay_accuracy_gpu() {
     CHECK_CUDA(cudaFree(d_alog));
     CHECK_CUDA(cudaFree(d_dt));
     CHECK_CUDA(cudaFree(d_out));
-    std::printf("[rht_nvfp4] PASS gdp_exp_accurate small-decay 64 steps (max_err=%g)\n", max_err);
+    std::printf("[rht_nvfp4] PASS gdp_exp_accurate small-decay 64 steps (decode max_err=%g, prefill max_err=%g)\n",
+                max_err, max_err_pf);
 }
 
 void check_dsa_split_host_kv_gpu() {
@@ -613,8 +963,12 @@ void test_mistral5_rht_nvfp4() {
     check_wide_res_fused_rht128_gpu(3072u, 1u);
     check_wide_res_fused_rht128_gpu(3072u, 4u);
     check_wide_res_fused_rht128_gpu(1536u, 2u);
+    check_wide_res_fused_rht128_gpu(128u, 2u, /*force_scalar=*/true);
+    check_wide_res_fused_rht128_gpu(384u, 3u, /*force_scalar=*/true);
     check_nvfp4_rht128_gemv_exact_gpu(256u, 3072u);
     check_nvfp4_rht128_gemv_exact_gpu(2048u, 1536u);
+    check_nvfp4_rht128_zero_group_subwarp_gpu();
+    check_alignment_validation_gpu();
     check_q6_256_gemv_exact_gpu(256u, 768u);
     check_q6_256_gemv_exact_gpu(2048u, 1536u);
     check_gdp_small_decay_accuracy_gpu();
