@@ -1008,7 +1008,36 @@ void test_dflash2_bounds_cpu() {
     EXTENSA_ASSERT(!ok);
     EXTENSA_ASSERT(err.find("unsupported drafter config parameters") != std::string::npos);
 
-    std::printf("[PASS] dflash2_bounds_cpu (dynamic h_pinned layout non-overlapping 3 configs, selector_top_k=65 rejected)\n");
+    // 3. NT=5/6/7/8 runtime VRAM arena sizing (no overflow on NT>=7) + Layer-39 tap_slot config routing.
+    for (uint32_t nt : {5u, 6u, 7u, 8u}) {
+        DFlash2Config cfg{};
+        cfg.target_layer_ids.clear();
+        for (uint32_t i = 0u; i < nt; ++i) cfg.target_layer_ids.push_back(11u + 4u * i);
+        for (bool kv_i8 : {true, false}) {
+            const DFlash2RuntimeLayout rlay = compute_dflash2_runtime_layout(cfg, kv_i8);
+            const uint64_t exp_taps = static_cast<uint64_t>(DFlash2Drafter::kMaxTapBatch) * nt * cfg.hidden_size * sizeof(float);
+            EXTENSA_ASSERT(rlay.taps_bytes == exp_taps);
+            EXTENSA_ASSERT(rlay.used_bytes <= rlay.cap_bytes);
+            EXTENSA_ASSERT(rlay.cap_bytes - rlay.used_bytes >= (256ull << 10));
+        }
+    }
+    {
+        const extensa::tests::TempDir l39_tmp("extensa-dflash2-l39-cfg");
+        {
+            std::ofstream ofs(l39_tmp.path() / "config.json");
+            ofs << R"({"dflash_config":{"block_size":8,"target_layer_ids":[11,19,23,27,31,35,39]}})";
+        }
+        DFlash2Config cfg7{};
+        std::string cerr;
+        EXTENSA_ASSERT_MSG(load_dflash2_config(l39_tmp.path().string(), cfg7, cerr), cerr.c_str());
+        EXTENSA_ASSERT(cfg7.target_layer_ids.size() == 7u);
+        EXTENSA_ASSERT(cfg7.target_layer_ids.front() == 11u && cfg7.target_layer_ids.back() == 39u);
+        const DFlash2RuntimeLayout r7 = compute_dflash2_runtime_layout(cfg7, true);
+        EXTENSA_ASSERT(r7.used_bytes <= r7.cap_bytes);
+        EXTENSA_ASSERT(r7.taps_bytes == 32ull * 7u * 2048u * sizeof(float));
+    }
+
+    std::printf("[PASS] dflash2_bounds_cpu (dynamic h_pinned layout, NT=5..8 runtime arena, Layer-39 config, top_k=65 rejected)\n");
 }
 
 void test_dflash_passes_parsing() {

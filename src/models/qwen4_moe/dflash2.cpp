@@ -794,16 +794,15 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     // 3. Allocate runtime VRAM (sliding-window INT8 or BF16 KV ring + taps + block activations)
     //    INT8 KV ring is default when vram_reclaim_enabled() is active (~49% smaller ring, -5.16 MiB).
     seq_.kv_ring_int8 = df2_kv_int8_enabled();
-    ring_cap_ = cfg_.sliding_window + 64u;
-    const uint64_t ring_plane = seq_.kv_ring_int8
-        ? (static_cast<uint64_t>(ring_cap_) * KV * sizeof(int8_t))
-        : (static_cast<uint64_t>(ring_cap_) * KV * sizeof(uint16_t));
-    const uint64_t scale_plane = seq_.kv_ring_int8
-        ? (static_cast<uint64_t>(ring_cap_) * cfg_.num_key_value_heads * sizeof(uint16_t))
-        : 0ull;
-    const uint64_t ring_bytes = static_cast<uint64_t>(cfg_.num_hidden_layers) * 2u *
-                                (align_up(ring_plane, 256) + (seq_.kv_ring_int8 ? align_up(scale_plane, 256) : 0ull));
-    const uint64_t runtime_cap = ring_bytes + (3840ull << 10);
+    const DFlash2RuntimeLayout rlay = compute_dflash2_runtime_layout(cfg_, seq_.kv_ring_int8);
+    if (rlay.used_bytes > rlay.cap_bytes) {
+        err = "dflash2: runtime VRAM layout overflow";
+        return false;
+    }
+    ring_cap_ = rlay.ring_cap;
+    const uint64_t ring_plane = rlay.ring_plane_bytes;
+    const uint64_t scale_plane = rlay.scale_plane_bytes;
+    const uint64_t runtime_cap = rlay.cap_bytes;
     if (!runtime_vram_.init(runtime_cap, err)) return false;
 
     seq_.d_ring_base = runtime_vram_.base();
@@ -1781,6 +1780,70 @@ DFlash2PinnedLayout compute_dflash2_pinned_layout(uint32_t block_size,
     lay.off_ctrl_slab = reserve(1024ull);
     lay.used_bytes = off;
     lay.alloc_bytes = std::max<uint64_t>(128ull << 10, align_up(off, 4096ull));
+    return lay;
+}
+
+DFlash2RuntimeLayout compute_dflash2_runtime_layout(const DFlash2Config& cfg, bool kv_ring_int8) {
+    DFlash2RuntimeLayout lay{};
+    const uint32_t B = cfg.block_size;
+    const uint32_t H = cfg.hidden_size;
+    const uint32_t NT = static_cast<uint32_t>(cfg.target_layer_ids.size());
+    const uint32_t AQ = cfg.num_attention_heads * cfg.head_dim;
+    const uint32_t KV = cfg.num_key_value_heads * cfg.head_dim;
+    const uint32_t FF = cfg.intermediate_size;
+    const uint32_t groups = (cfg.conv_group_size > 0u) ? (H / cfg.conv_group_size) : 0u;
+    const uint32_t conv_out = 4u * groups;
+
+    lay.ring_cap = cfg.sliding_window + 64u;
+    lay.ring_plane_bytes = kv_ring_int8
+        ? (static_cast<uint64_t>(lay.ring_cap) * KV * sizeof(int8_t))
+        : (static_cast<uint64_t>(lay.ring_cap) * KV * sizeof(uint16_t));
+    lay.scale_plane_bytes = kv_ring_int8
+        ? (static_cast<uint64_t>(lay.ring_cap) * cfg.num_key_value_heads * sizeof(uint16_t))
+        : 0ull;
+    lay.ring_bytes = static_cast<uint64_t>(cfg.num_hidden_layers) * 2u *
+                     (align_up(lay.ring_plane_bytes, 256ull) +
+                      (kv_ring_int8 ? align_up(lay.scale_plane_bytes, 256ull) : 0ull));
+
+    uint64_t off = lay.ring_bytes;
+    auto add = [&](uint64_t bytes) {
+        off = align_up(off, 256ull) + bytes;
+    };
+    auto add_f32 = [&](uint64_t n) { add(n * sizeof(float)); };
+
+    lay.taps_bytes = static_cast<uint64_t>(DFlash2Drafter::kMaxTapBatch) * NT * H * sizeof(float);
+    add(lay.taps_bytes);
+    add_f32(static_cast<uint64_t>(DFlash2Drafter::kMaxTapBatch) * H);
+    add_f32(static_cast<uint64_t>(DFlash2Drafter::kMaxTapBatch) * H);
+    add_f32(static_cast<uint64_t>(DFlash2Drafter::kMaxTapBatch) * 2u * KV);
+
+    add(static_cast<uint64_t>(B) * H * sizeof(uint16_t));
+    add_f32(static_cast<uint64_t>(B) * H);
+    add_f32(static_cast<uint64_t>(B) * H);
+    add_f32(static_cast<uint64_t>(B) * H);
+    add_f32(static_cast<uint64_t>(B) * conv_out);
+    add_f32(static_cast<uint64_t>(B) * AQ);
+    add_f32(static_cast<uint64_t>(B) * AQ);
+    add_f32(static_cast<uint64_t>(B) * AQ);
+    add_f32(static_cast<uint64_t>(B) * H);
+    add_f32(static_cast<uint64_t>(B) * FF);
+    add_f32(static_cast<uint64_t>(B) * FF);
+    add_f32(static_cast<uint64_t>(B) * FF);
+    add_f32(static_cast<uint64_t>(B) * cfg.selector_rank);
+    add(static_cast<uint64_t>(B) * DraftPosDist::kMaxK * sizeof(int32_t));
+    add_f32(static_cast<uint64_t>(B) * DraftPosDist::kMaxK);
+    add_f32(B);
+    add(16ull * sizeof(DraftPosDist));
+    add_f32(dflash2_kernels::topk_logprobs_scratch_floats(B, cfg.vocab_size, DraftPosDist::kMaxK));
+    add_f32(static_cast<uint64_t>(B) * DFlash2Drafter::kMaxSuppTokens);
+    add(1024ull);  // d_ctrl_slab
+    add(static_cast<uint64_t>(DFlash2Drafter::kMaxSuppTokens) * sizeof(int32_t));
+    add(256ull);   // d_supp_count_
+    add(512ull);   // d_out_slab
+
+    lay.used_bytes = off;
+    const uint64_t min_cap = lay.ring_bytes + lay.taps_bytes + (2816ull << 10);
+    lay.cap_bytes = std::max<uint64_t>(min_cap, align_up(lay.used_bytes + (256ull << 10), 4096ull));
     return lay;
 }
 
