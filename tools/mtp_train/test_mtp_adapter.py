@@ -30,6 +30,7 @@ from tools.mtp_train.mistral5_mtp_layer import (
     Mistral5MtpConfig,
     Mistral5MtpLayer,
     Mistral5MTPDraftModel,
+    _IdentityVerifierNorm,
 )
 from tools.mtp_train.parity_check import (
     EXTMTP_HEADER_FMT,
@@ -375,10 +376,31 @@ class TestMistral5MtpAdapter(unittest.TestCase):
             docs = [torch.randint(0, cfg.vocab_size, (24,), dtype=torch.int32) for _ in range(6)]
             write_synthetic_extmtp(data_dir / "shard0.extmtp", docs, dim=cfg.hidden_size, top_k=8, vocab=cfg.vocab_size)
 
-            # Verify meta-init loader drops unused verifier_lm_head and keeps vocab tables in BF16
-            loaded = Mistral5MTPDraftModel.from_mistral5_checkpoint(cfg, model_dir, dtype=torch.bfloat16)
+            # Verify meta-init loader drops unused verifier_lm_head, silences verifier config
+            # lookup warnings, preserves _IdentityVerifierNorm (no double norm), and keeps BF16.
+            import logging
+
+            warn_records: list[logging.LogRecord] = []
+
+            class _Capture(logging.Handler):
+                def emit(self, record: logging.LogRecord) -> None:
+                    if record.levelno >= logging.WARNING:
+                        warn_records.append(record)
+
+            utils_logger = logging.getLogger("speculators.models.utils")
+            handler = _Capture()
+            utils_logger.addHandler(handler)
+            try:
+                loaded = Mistral5MTPDraftModel.from_mistral5_checkpoint(cfg, model_dir, dtype=torch.bfloat16)
+            finally:
+                utils_logger.removeHandler(handler)
+
+            self.assertEqual(warn_records, [], f"Unexpected verifier warnings: {[r.getMessage() for r in warn_records]}")
             if loaded.speculators_model is not None:
                 self.assertFalse(hasattr(loaded.speculators_model, "verifier_lm_head"))
+                self.assertIsInstance(loaded.speculators_model.verifier_norm, _IdentityVerifierNorm)
+                probe = torch.randn(1, 4, cfg.hidden_size, dtype=torch.bfloat16)
+                self.assertIs(loaded.speculators_model.verifier_norm(probe), probe)
             self.assertEqual(loaded.embed_tokens.weight.dtype, torch.bfloat16)
             self.assertEqual(loaded.lm_head.weight.dtype, torch.bfloat16)
 

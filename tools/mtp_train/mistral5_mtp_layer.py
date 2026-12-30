@@ -617,7 +617,10 @@ class Mistral5MTPDraftModel(nn.Module):
                     proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=num_speculative_steps)],
                     default_proposal_method="greedy",
                     verifier=VerifierConfig(
-                        name_or_path="mistral5",
+                        # Extensa dumps post-final_norm hidden states, so we replace
+                        # `verifier_norm` with `_IdentityVerifierNorm` below; passing
+                        # `None` avoids an unnecessary HF config.json lookup warning.
+                        name_or_path=None,
                         architectures=["Mistral5ForCausalLM"],
                     ),
                 ),
