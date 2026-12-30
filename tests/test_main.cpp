@@ -55,6 +55,7 @@ void test_mistral5_config_weights();
 void test_mistral5_cpu_mxfp4();
 void test_mistral5_mtp_lora();
 void test_mistral5_mtp_fast_draft();
+void test_mistral5_spec_decode();
 void test_mistral5_lookup_drafter();
 void test_mistral5_suffix_cache();
 #endif
@@ -76,6 +77,7 @@ void test_mxfp8_shared_expert_gpu();
 void test_expert_store_file_backed_arena();
 void test_tiny_row_quantization();
 #ifdef EXTENSA_MODEL_MISTRAL5
+void test_mistral5_dflash2_kit();
 void test_mistral5_gdp_kernels();
 void test_mistral5_dsa_res_kernels();
 void test_mistral5_mxfp4_moe_kernels();
@@ -195,6 +197,7 @@ constexpr TestCase cases[] = {
     test_case<test_mistral5_cpu_mxfp4>("mistral5_cpu_mxfp4", TestDomain::Cpu),
     test_case<test_mistral5_mtp_lora>("mistral5_mtp_lora", TestDomain::Cpu),
     test_case<test_mistral5_mtp_fast_draft>("mistral5_mtp_fast_draft", TestDomain::Cpu),
+    test_case<test_mistral5_spec_decode>("mistral5_spec_decode", TestDomain::Cpu),
     test_case<test_mistral5_lookup_drafter>("mistral5_lookup_drafter", TestDomain::Cpu),
     test_case<test_mistral5_suffix_cache>("mistral5_suffix_cache", TestDomain::Cpu),
 #endif
@@ -216,6 +219,7 @@ constexpr TestCase cases[] = {
     test_case<test_expert_store_file_backed_arena>("expert_store_file_backed_arena", TestDomain::Gpu),
     test_case<test_tiny_row_quantization>("tiny_row_quantization", TestDomain::Gpu),
 #ifdef EXTENSA_MODEL_MISTRAL5
+    test_case<test_mistral5_dflash2_kit>("mistral5_dflash2_kit", TestDomain::Gpu),
     test_case<test_mistral5_gdp_kernels>("mistral5_gdp_kernels", TestDomain::Gpu),
     test_case<test_mistral5_dsa_res_kernels>("mistral5_dsa_res_kernels", TestDomain::Gpu),
     test_case<test_mistral5_mxfp4_moe_kernels>("mistral5_mxfp4_moe_kernels", TestDomain::Gpu),

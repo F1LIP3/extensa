@@ -26,7 +26,30 @@ void SpecCostModel::reset_all() {
     draft_overhead_ms = 1.2f;
     verify_fixed_ms = 11.5f;
     verify_var_unit_ms = 0.85f;
+    nvme_miss_unit_ms = 0.0f;
+    plain_step_ms = 0.0f;
+    gpu_var_ms_per_tok = 0.0f;
+    overlap_shadow_ms = 0.0f;
+    overlap_model_active = false;
     cost_obs = 0u;
+    plain_obs = 0u;
+}
+
+void SpecCostModel::configure_hybrid_tier(float draft_ms,
+                                          float gpu_fixed_ms,
+                                          float gpu_var_ms,
+                                          float cpu_unit_ms,
+                                          float shadow_ms) {
+    draft_overhead_ms = std::max(0.0f, draft_ms);
+    verify_fixed_ms = std::max(0.1f, gpu_fixed_ms);
+    gpu_var_ms_per_tok = std::max(0.0f, gpu_var_ms);
+    verify_var_unit_ms = std::max(0.0f, cpu_unit_ms);
+    overlap_shadow_ms = std::max(0.0f, shadow_ms);
+    nvme_miss_unit_ms = 0.0f;
+    plain_step_ms = 0.0f;
+    overlap_model_active = true;
+    cost_obs = 0u;
+    plain_obs = 0u;
 }
 
 bool SpecCostModel::enabled() {
@@ -34,12 +57,34 @@ bool SpecCostModel::enabled() {
 }
 
 float SpecCostModel::predict_step_ms(uint32_t W) const {
-    if (W <= 1u) return std::max(0.1f, verify_fixed_ms);
+    if (W <= 1u) {
+        if (overlap_model_active) {
+            const float offload_1 = std::max(0.0f, verify_var_unit_ms) + std::max(0.0f, nvme_miss_unit_ms);
+            const float exposed_1 = std::max(0.0f, offload_1 - std::max(0.0f, overlap_shadow_ms));
+            const float model_1 = std::max(0.1f, verify_fixed_ms + exposed_1);
+            if (plain_obs > 0u && plain_step_ms > 0.1f) {
+                return std::max(plain_step_ms, model_1);
+            }
+            return model_1;
+        }
+        const float nvme_1 = std::max(0.0f, nvme_miss_unit_ms);
+        const float model_1 = std::max(0.1f, verify_fixed_ms + nvme_1);
+        return (plain_obs > 0u && plain_step_ms > 0.1f) ? std::max(plain_step_ms, model_1) : model_1;
+    }
     const float w_f = static_cast<float>(W);
     const float n_tiles = static_cast<float>((W + kTcTileN - 1u) / kTcTileN);
+    const float w_pow = std::pow(w_f, 0.75f);
+    if (overlap_model_active) {
+        const float gpu_fixed = verify_fixed_ms * (1.0f + 0.55f * (n_tiles - 1.0f));
+        const float gpu_var = gpu_var_ms_per_tok * static_cast<float>(W - 1u);
+        const float offload = (std::max(0.0f, verify_var_unit_ms) + std::max(0.0f, nvme_miss_unit_ms)) * w_pow;
+        const float shadow = std::max(0.0f, overlap_shadow_ms) * n_tiles;
+        const float exposed = std::max(0.0f, offload - shadow);
+        return std::max(0.1f, draft_overhead_ms + gpu_fixed + gpu_var + exposed);
+    }
     const float gpu_fixed = verify_fixed_ms * (1.0f + 0.65f * (n_tiles - 1.0f));
     const float gpu_linear = 0.015f * verify_fixed_ms * static_cast<float>(W - 2u);
-    const float cpu_var = verify_var_unit_ms * std::pow(w_f, 0.75f);
+    const float cpu_var = (verify_var_unit_ms + std::max(0.0f, nvme_miss_unit_ms)) * w_pow;
     return std::max(0.1f, draft_overhead_ms + gpu_fixed + gpu_linear + cpu_var);
 }
 
@@ -74,13 +119,16 @@ uint32_t SpecCostModel::choose_verify_window(const float* draft_probs,
                                              bool stochastic) const {
     if (max_V <= 1u) return max_V;
 
-    const uint32_t eff_min = std::min<uint32_t>(std::max<uint32_t>(min_V, 2u), max_V);
-    if (max_V <= eff_min) return max_V;
+    const bool allow_plain_bypass = (min_V == 1u);
+    const uint32_t eff_min = allow_plain_bypass
+                                 ? 2u
+                                 : std::min<uint32_t>(std::max<uint32_t>(min_V, 2u), max_V);
+    if (!allow_plain_bypass && max_V <= eff_min) return max_V;
 
     float cum_p = 1.0f;
     float exp_tok = 1.0f;
-    uint32_t best_W = eff_min;
-    float best_rate = -1.0f;
+    uint32_t best_W = allow_plain_bypass ? 1u : eff_min;
+    float best_rate = allow_plain_bypass ? (1.0f / predict_step_ms(1u)) : -1.0f;
 
     for (uint32_t W = 2u; W <= max_V; ++W) {
         const uint32_t j = W - 2u;
@@ -104,6 +152,19 @@ uint32_t SpecCostModel::choose_verify_window(const float* draft_probs,
     return best_W;
 }
 
+void SpecCostModel::observe_plain_step(float step_ms, float nvme_miss_ms) {
+    if (step_ms > 0.1f && step_ms < 500.0f) {
+        const float alpha = (plain_obs < 8u) ? (1.0f / static_cast<float>(plain_obs + 1u)) : 0.15f;
+        plain_step_ms = (plain_obs == 0u) ? step_ms : ((1.0f - alpha) * plain_step_ms + alpha * step_ms);
+        ++plain_obs;
+    }
+    if (std::isfinite(nvme_miss_ms) && nvme_miss_ms >= 0.0f && nvme_miss_ms < 500.0f) {
+        // Fast attack on SSD spikes (0.35), smooth decay (0.15) once RAM warms up.
+        const float alpha_n = (nvme_miss_ms > nvme_miss_unit_ms) ? 0.35f : 0.15f;
+        nvme_miss_unit_ms = (1.0f - alpha_n) * nvme_miss_unit_ms + alpha_n * nvme_miss_ms;
+    }
+}
+
 void SpecCostModel::observe_round(uint32_t W_verified,
                                   uint32_t n_draft_verify,
                                   uint32_t matched_drafts,
@@ -111,7 +172,8 @@ void SpecCostModel::observe_round(uint32_t W_verified,
                                   float draft_plus_commit_ms,
                                   float verify_ms,
                                   float cpu_miss_ms,
-                                  bool update_acceptance) {
+                                  bool update_acceptance,
+                                  float nvme_miss_ms) {
     if (verify_ms > 0.1f && verify_ms < 500.0f && W_verified >= 2u) {
         const float alpha_c = (cost_obs < 8u) ? (1.0f / static_cast<float>(cost_obs + 1u)) : 0.12f;
         if (draft_plus_commit_ms > 0.05f && draft_plus_commit_ms < 50.0f) {
@@ -119,17 +181,39 @@ void SpecCostModel::observe_round(uint32_t W_verified,
                 ? draft_plus_commit_ms
                 : ((1.0f - alpha_c) * draft_overhead_ms + alpha_c * draft_plus_commit_ms);
         }
+        const float w_pow = std::pow(static_cast<float>(W_verified), 0.75f);
+        const float nvme_clamped = std::isfinite(nvme_miss_ms) ? std::clamp(nvme_miss_ms, 0.0f, verify_ms * 0.90f) : 0.0f;
+        const float obs_nvme_unit = nvme_clamped / w_pow;
+        if (nvme_clamped > 0.0f || nvme_miss_unit_ms > 0.0f) {
+            const float alpha_n = (obs_nvme_unit > nvme_miss_unit_ms) ? 0.35f : 0.15f;
+            nvme_miss_unit_ms = (1.0f - alpha_n) * nvme_miss_unit_ms + alpha_n * obs_nvme_unit;
+        }
         const float cpu_clamped = std::clamp(cpu_miss_ms, 0.0f, verify_ms * 0.85f);
         const float n_tiles = static_cast<float>((W_verified + kTcTileN - 1u) / kTcTileN);
-        const float tile_mult = 1.0f + 0.65f * (n_tiles - 1.0f) + 0.015f * static_cast<float>(W_verified - 2u);
-        const float obs_fixed = std::max(verify_ms - cpu_clamped, 0.25f * verify_ms) / tile_mult;
-        const float obs_var = cpu_clamped / std::pow(static_cast<float>(W_verified), 0.75f);
-        verify_fixed_ms = (cost_obs == 0u)
-            ? obs_fixed
-            : ((1.0f - alpha_c) * verify_fixed_ms + alpha_c * obs_fixed);
-        verify_var_unit_ms = (cost_obs == 0u)
-            ? obs_var
-            : ((1.0f - alpha_c) * verify_var_unit_ms + alpha_c * obs_var);
+        if (overlap_model_active) {
+            const float obs_var = cpu_clamped / w_pow;
+            verify_var_unit_ms = (cost_obs == 0u)
+                ? obs_var
+                : ((1.0f - alpha_c) * verify_var_unit_ms + alpha_c * obs_var);
+            const float shadow = std::max(0.0f, overlap_shadow_ms) * n_tiles;
+            const float exposed_offload = std::max(0.0f, (cpu_clamped + nvme_clamped) - shadow);
+            const float gpu_part = std::max(0.25f * verify_ms, verify_ms - exposed_offload);
+            const float denom = 1.0f + 0.55f * (n_tiles - 1.0f);
+            const float obs_fixed = std::max(0.1f, gpu_part - gpu_var_ms_per_tok * static_cast<float>(W_verified - 1u)) / denom;
+            verify_fixed_ms = (cost_obs == 0u)
+                ? obs_fixed
+                : ((1.0f - alpha_c) * verify_fixed_ms + alpha_c * obs_fixed);
+        } else {
+            const float tile_mult = 1.0f + 0.65f * (n_tiles - 1.0f) + 0.015f * static_cast<float>(W_verified - 2u);
+            const float obs_fixed = std::max(verify_ms - cpu_clamped - nvme_clamped, 0.25f * verify_ms) / tile_mult;
+            const float obs_var = cpu_clamped / w_pow;
+            verify_fixed_ms = (cost_obs == 0u)
+                ? obs_fixed
+                : ((1.0f - alpha_c) * verify_fixed_ms + alpha_c * obs_fixed);
+            verify_var_unit_ms = (cost_obs == 0u)
+                ? obs_var
+                : ((1.0f - alpha_c) * verify_var_unit_ms + alpha_c * obs_var);
+        }
         ++cost_obs;
     }
 
