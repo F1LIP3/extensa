@@ -61,8 +61,10 @@ from run_rlvr_round import (  # noqa: E402
     build_unified_lora_spec,
     enable_gradient_checkpointing_on_model,
     enforce_g_nan_guard,
+    export_trained_adapter,
     fp32_lm_head_grad_h,
     fp32_lm_head_linear,
+    load_gdp_adapter_plan,
     _extract_backbone_hidden,
     _get_lm_head_weight,
 )
@@ -341,9 +343,9 @@ def chunked_weighted_sft_ce_loss(
     rw = torch.as_tensor(row_weight, dtype=torch.float32, device=hidden.device).reshape(bsz)
     valid = (labels != -100).float()
     per_seq_valid = valid.sum(dim=-1).clamp_min(1.0)
-    rw_sum = rw.sum().clamp_min(1e-8)
-    # Per-token coefficient alpha_{b,t} = (rw_b / rw_sum) * (valid_{b,t} / per_seq_valid_b)
-    tok_weights = ((rw / (rw_sum * per_seq_valid)).unsqueeze(-1) * valid).reshape(-1)
+    # B-3: row_weight is mean-1 across the dataset; divide by batch size `bsz` (NOT rw.sum())
+    # so bsz=1 preserves exact row_weight scaling (e.g. 2.0 vs 1.0 -> exact 2:1 loss & grad ratio!).
+    tok_weights = ((rw / (float(bsz) * per_seq_valid)).unsqueeze(-1) * valid).reshape(-1)
     return _CHUNKED_SFT_CE_CLS.apply(
         hidden.reshape(-1, dim),
         lm_head_weight,
@@ -373,7 +375,7 @@ def naive_weighted_sft_ce_loss(
     valid = (labels != -100).float()
     per_seq = (per_tok * valid).sum(dim=-1) / valid.sum(dim=-1).clamp_min(1.0)
     rw = torch.as_tensor(row_weight, dtype=torch.float32, device=hidden.device).reshape(-1)
-    return (per_seq * rw).sum() / rw.sum().clamp_min(1e-8)
+    return (per_seq * rw).mean()
 
 
 def _callback_base_cls() -> type:
@@ -541,15 +543,31 @@ def run_training(plan: dict[str, Any], args: argparse.Namespace) -> int:
     tcfg = plan["training"]
     params = load_params(args.params, args.model_dir)
     blocks = build_topology(params)
-    lora_spec = build_unified_lora_spec(
-        params,
-        blocks,
+    adapter_plan = load_gdp_adapter_plan(
+        getattr(args, "adapter_plan", None),
         allow_gdp=bool(args.allow_gdp),
-        gdp_branch=str(args.gdp_branch),
-        legacy_dense_r64=bool(args.legacy_dense_r64),
-        rank=args.rank,
-        alpha=args.alpha,
     )
+    if adapter_plan is not None and not args.legacy_dense_r64:
+        plan_cfg = adapter_plan.config
+        lora_spec = {
+            "r": plan_cfg["r"],
+            "rank_pattern": plan_cfg["rank_pattern"],
+            "lora_alpha": plan_cfg["lora_alpha"],
+            "use_rslora": plan_cfg["use_rslora"],
+            "target_modules": plan_cfg["target_modules"],
+            "allow_gdp": bool(adapter_plan.layouts),
+            "expected_trainable_params": int(adapter_plan.expected_trainable_params),
+        }
+    else:
+        lora_spec = build_unified_lora_spec(
+            params,
+            blocks,
+            allow_gdp=bool(args.allow_gdp),
+            gdp_branch=str(args.gdp_branch),
+            legacy_dense_r64=bool(args.legacy_dense_r64),
+            rank=args.rank,
+            alpha=args.alpha,
+        )
 
     model, tok = FastLanguageModel.from_pretrained(
         plan["model"],
@@ -634,6 +652,8 @@ def run_training(plan: dict[str, Any], args: argparse.Namespace) -> int:
         weight_decay=tcfg["weight_decay"],
     )
     optimizer = torch.optim.AdamW(param_groups, betas=tuple(tcfg["adam_betas"]), weight_decay=tcfg["weight_decay"])
+    if adapter_plan is not None:
+        adapter_plan.install(model, optimizer)
     ema = AdapterEMA(named_trainable, decay=tcfg["ema_decay"])
     ema_cb = EMAGradGuardCallback(named_trainable, ema)
     pad_id = int(getattr(tok, "pad_token_id", None) or getattr(tok, "eos_token_id", None) or 0)
@@ -681,11 +701,17 @@ def run_training(plan: dict[str, Any], args: argparse.Namespace) -> int:
             f"FATAL L1-P0-4 guard: ema.num_updates={ema.num_updates} != global_step={global_step}"
         )
 
-    with ema.apply_for_export():
-        model.save_pretrained(str(raw_dir))
-    tok.save_pretrained(str(raw_dir))
     extensa_dir = Path(plan["extensa_out_dir"])
-    summary = export_adapter(raw_dir, extensa_dir, params=params, allow_gdp=bool(args.allow_gdp))
+    with ema.apply_for_export():
+        summary = export_trained_adapter(
+            model,
+            raw_dir,
+            extensa_dir,
+            params=params,
+            adapter_plan=adapter_plan,
+            allow_gdp=bool(args.allow_gdp),
+        )
+    tok.save_pretrained(str(raw_dir))
     print(
         f"[SFT PASS] loss={res.training_loss:.4f} exported={extensa_dir} "
         f"targets={summary['num_targets']} params={summary['total_params']:,} "
@@ -707,6 +733,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--alpha", type=int, default=None, help="Optional LoRA alpha override (default: 32 unified, 128 legacy)")
     ap.add_argument("--allow-gdp", action="store_true", help="Include 32 GDP layers in unified adapter (behind G-GDP)")
     ap.add_argument("--gdp-branch", default="A", choices=("A", "B", "C"), help="GDP module layout branch")
+    ap.add_argument("--adapter-plan", type=Path, default=None, help="Verified gdp_parity_gate adapter-plan.json (or EXTENSA_ADAPTER_PLAN env)")
     ap.add_argument("--legacy-dense-r64", action="store_true", help="Use legacy dense-only r=64 / alpha=128 (no rsLoRA)")
     ap.add_argument("--lr", type=float, default=5e-5, help="Peak LoRA+ lr_A (lr_B = 4x lr_A; default: 5e-5)")
     ap.add_argument("--loraplus-lr-ratio", type=float, default=DEFAULT_LORAPLUS_RATIO, help="LoRA+ lr_B/lr_A ratio (default: 4.0)")

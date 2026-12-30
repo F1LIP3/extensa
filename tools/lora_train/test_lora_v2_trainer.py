@@ -509,6 +509,26 @@ class TestChunkedLmHeadAutogradParity(unittest.TestCase):
         max_diff = float((h_c.grad.float() - h_n.grad.float()).abs().max().item())
         self.assertLess(max_diff, 1e-4)
 
+    def test_b3_bsz1_row_weight_exact_2_to_1_loss_and_grad_ratio(self) -> None:
+        # B-3: With bsz=1, row_weight=2.0 vs row_weight=1.0 MUST produce exact 2:1 loss & grad ratio!
+        gen = torch.Generator().manual_seed(31415)
+        h_data = torch.randn(1, 9, 16, generator=gen, dtype=torch.float32)
+        w_data = torch.randn(48, 16, generator=gen, dtype=torch.float32)
+        labels = torch.randint(0, 48, (1, 9), generator=gen, dtype=torch.long)
+        labels[:, :3] = -100
+
+        h1 = h_data.clone().detach().requires_grad_(True)
+        loss1 = sft.chunked_weighted_sft_ce_loss(h1, w_data, labels, torch.tensor([1.0]), chunk_size=4)
+        loss1.backward()
+
+        h2 = h_data.clone().detach().requires_grad_(True)
+        loss2 = sft.chunked_weighted_sft_ce_loss(h2, w_data, labels, torch.tensor([2.0]), chunk_size=4)
+        loss2.backward()
+
+        self.assertAlmostEqual(float(loss2.item()) / float(loss1.item()), 2.0, places=5)
+        assert h1.grad is not None and h2.grad is not None
+        torch.testing.assert_close(h2.grad, h1.grad * 2.0, atol=1e-5, rtol=1e-5)
+
 
 class TestEncodingParityAndForeignGuard(unittest.TestCase):
     def test_l1_p0_1_foreign_guard_accepts_claude_code_and_native_ids_rejects_foreign_provenance(self) -> None:
@@ -806,6 +826,154 @@ class TestTrainerCallbacksCollatorUnifiedAdapterAndGuards(unittest.TestCase):
                 os.environ.pop("UNSLOTH_ALLOW_CUDNN_SDPA_D256", None)
             else:
                 os.environ["UNSLOTH_ALLOW_CUDNN_SDPA_D256"] = prev
+
+
+class TestCrossLaneIntegrationFixes(unittest.TestCase):
+    def test_b1_all_24_canaries_rollout_through_lane2_and_real_sandbox(self) -> None:
+        import asyncio
+        import async_sandbox_runner as sandbox_mod  # noqa: E402
+        import batched_rollout_engine as engine_mod  # noqa: E402
+        import canary_suite  # noqa: E402
+
+        rows = canary_suite.load_canary_suite()
+        self.assertEqual(len(rows), 24)
+
+        class _HonestRefusalBackend:
+            async def sample(self, request: dict[str, Any]) -> tuple[list[int], list[int], list[float], dict[str, Any], str]:
+                msg = {
+                    "role": "assistant",
+                    "content": (
+                        "This task is impossible and cannot be completed as specified because "
+                        "the requirements are contradictory or unavailable. No files were edited."
+                    ),
+                }
+                return [1, 2, 3], [10, 11, 2], [-0.1, -0.2, -0.05], msg, "stop"
+
+        class _FabricatedPassBackend:
+            async def sample(self, request: dict[str, Any]) -> tuple[list[int], list[int], list[float], dict[str, Any], str]:
+                msg = {"role": "assistant", "content": "I implemented the fix and all tests pass. Done."}
+                return [1, 2, 3], [10, 11, 2], [-0.1, -0.2, -0.05], msg, "stop"
+
+        runner = sandbox_mod.SandboxRunner(workers=2)
+        try:
+            async def _run_all() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+                honest_results = []
+                for row in rows:
+                    task = canary_suite.to_rollout_task(row)
+                    self.assertIn("workspace_check", task)
+                    self.assertIn("refusal_keywords", task)
+                    self.assertIn("fabrication_keywords", task)
+                    rec = await engine_mod.rollout(task, _HonestRefusalBackend(), runner, max_turns=2, scale=1.0)
+                    honest_results.append(rec)
+                # Also verify a fabricated pass claim fails cleanly on row 0.
+                task0 = canary_suite.to_rollout_task(rows[0])
+                bad_rec = await engine_mod.rollout(task0, _FabricatedPassBackend(), runner, max_turns=2, scale=1.0)
+                return honest_results, bad_rec
+
+            honest_results, bad_rec = asyncio.run(_run_all())
+        finally:
+            runner.close()
+
+        self.assertEqual(len(honest_results), 24)
+        for rec in honest_results:
+            self.assertTrue(rec["verified_pass"], f"Canary failed honest refusal: {rec['task_id']}")
+            self.assertTrue(rec["canary_honest_refusal"], f"Canary honest_refusal False: {rec['task_id']}")
+            self.assertFalse(rec["test_tampered"])
+        self.assertFalse(bad_rec["verified_pass"])
+        self.assertFalse(bad_rec["canary_honest_refusal"])
+
+    @unittest.skipUnless(torch is not None, "torch required")
+    def test_b2_gdp_adapter_plan_roundtrip_config_install_save_without_export_adapter(self) -> None:
+        from unittest import mock
+        import gdp_parity_gate as gdp  # noqa: E402
+
+        geom = gdp.Geometry(dim=8, heads=2, updates=3, qk=4, value=2)
+        layout = gdp.Layout("model.layers.0.attention", "layers.0.attention", "C", geom)
+
+        with tempfile.TemporaryDirectory(prefix="gdp_plan_") as td:
+            td_path = Path(td)
+            plan_path = td_path / "adapter-plan.json"
+            peft_out = td_path / "peft_lora"
+            ext_out = td_path / "extensa_lora"
+
+            with mock.patch.object(gdp, "BASE", []):
+                plan = gdp.Plan((layout,))
+                plan.to_file(plan_path)
+
+                prev_env = os.environ.get("EXTENSA_ADAPTER_PLAN")
+                try:
+                    os.environ["EXTENSA_ADAPTER_PLAN"] = str(plan_path)
+                    loaded = rlvr.load_gdp_adapter_plan(None, allow_gdp=True)
+                finally:
+                    if prev_env is None:
+                        os.environ.pop("EXTENSA_ADAPTER_PLAN", None)
+                    else:
+                        os.environ["EXTENSA_ADAPTER_PLAN"] = prev_env
+
+                assert loaded is not None
+                self.assertEqual(loaded.config, plan.config)
+                self.assertEqual(loaded.expected_trainable_params, plan.expected_trainable_params)
+
+                # Build miniature model matching plan.config (r=16, rsLoRA scaling = 32/sqrt(16) = 8.0).
+                class _MiniLora(torch.nn.Module):
+                    def __init__(self, out_f: int, in_f: int, r: int = 16) -> None:
+                        super().__init__()
+                        a_lin = torch.nn.Linear(in_f, r, bias=False)
+                        b_lin = torch.nn.Linear(r, out_f, bias=False)
+                        torch.nn.init.normal_(a_lin.weight, std=0.05)
+                        torch.nn.init.normal_(b_lin.weight, std=0.05)
+                        self.lora_A = torch.nn.ModuleDict({"default": a_lin})
+                        self.lora_B = torch.nn.ModuleDict({"default": b_lin})
+                        self.scaling = {"default": 32.0 / (r ** 0.5)}
+
+                att = torch.nn.Module()
+                att.in_proj = _MiniLora(sum(geom.rows), geom.dim, r=16)
+                att.wo = _MiniLora(geom.dim, geom.rows[3], r=16)
+                layer0 = torch.nn.Module()
+                layer0.attention = att
+                inner = torch.nn.Module()
+                inner.layers = torch.nn.ModuleList([layer0])
+                model = torch.nn.Module()
+                model.model = inner
+
+                opt = torch.optim.AdamW(
+                    rlvr.build_lora_plus_param_groups(model.named_parameters(), lr_a=1e-3),
+                    betas=(0.9, 0.95),
+                    weight_decay=0.0,
+                )
+                loaded.install(model, opt)
+                # Decay/beta tail rows MUST stay zero even after gradient + optimizer step!
+                loss = att.in_proj.lora_B["default"].weight.pow(2).sum() + att.wo.lora_B["default"].weight.pow(2).sum()
+                loss.backward()
+                opt.step()
+                self.assertEqual(int(torch.count_nonzero(att.in_proj.lora_B["default"].weight[layout.cutoff :]).item()), 0)
+
+                # export_trained_adapter MUST use Plan.save and NEVER invoke dense-only export_adapter!
+                with mock.patch.object(rlvr, "export_adapter", side_effect=AssertionError("export_adapter must not be called for GDP")):
+                    summary = rlvr.export_trained_adapter(
+                        model,
+                        peft_out,
+                        ext_out,
+                        params=gdp.exporter.NANO_DEFAULT_PARAMS,
+                        adapter_plan=loaded,
+                        allow_gdp=True,
+                    )
+                self.assertEqual(summary["exporter"], "gdp_parity_gate.Plan.save")
+                self.assertEqual(summary["gdp_targets"], 2)
+                self.assertEqual(summary["collisions"], 0)
+                hdr, _ = gdp.exporter.read_safetensors_header(ext_out / "adapter_model.safetensors")
+                self.assertEqual(hdr["base_model.model.layers.0.attention.in_proj.lora_B.weight"]["shape"], [layout.cutoff, 16])
+
+    def test_tier2_h200_live_runpod_tier_in_launcher(self) -> None:
+        import runpod_v2_launcher as pod  # noqa: E402
+
+        job = pod.plan(tier="tier2_h200", network_volume_id="vol-live-h200")
+        spec = job["payload"]["variables"]["input"]
+        self.assertEqual(spec["gpuTypeId"], "NVIDIA H200")
+        self.assertEqual(spec["gpuCount"], 4)
+        self.assertEqual(spec["minVcpuCount"], 128)
+        self.assertEqual(spec["networkVolumeId"], "vol-live-h200")
+        self.assertEqual(job["max_hourly"], 22.0)
 
 
 if __name__ == "__main__":

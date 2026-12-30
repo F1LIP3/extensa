@@ -171,6 +171,14 @@ class Plan:
             raise ValueError("adapter plan drift")
         return plan
 
+    def to_file(self, path):
+        Path(path).write_text(json.dumps({
+            "config": self.config,
+            "expected_trainable_params": self.expected_trainable_params,
+            "layouts": [dataclasses.asdict(l) for l in self.layouts],
+            "reason": self.reason,
+        }))
+
     @property
     def config(self):
         config = ADAPTER_SPEC.copy()
@@ -345,8 +353,7 @@ def main():
     if args.smoke_record:
         driver.smoke(model, plan, args.smoke_record)
     if args.plan_out:
-        args.plan_out.write_text(json.dumps({"config": plan.config, "expected_trainable_params": plan.expected_trainable_params,
-                                             "layouts": [dataclasses.asdict(l) for l in plan.layouts], "reason": plan.reason}))
+        plan.to_file(args.plan_out)
     print(
         json.dumps(
             {"config": plan.config, "branches": [l.branch for l in plan.layouts], "fallback": plan.reason}

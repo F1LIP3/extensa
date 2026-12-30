@@ -390,7 +390,7 @@ class TestExportUnslothLora(unittest.TestCase):
             )
             plan = json.loads(proc.stdout)
             self.assertEqual(plan["lora"]["expected_target_matrices"], 152)
-            self.assertEqual(plan["lora"]["expected_trainable_params"], 58_064_896)
+            self.assertEqual(plan["lora"]["expected_trainable_params"], 24_379_392)
             self.assertEqual(plan["lora"]["routed_experts_trainable"], 0)
             self.assertEqual(plan["lora"]["gdp_layers_trainable"], 0)
 
@@ -417,7 +417,7 @@ class TestExportUnslothLora(unittest.TestCase):
         )
         rl_plan = json.loads(proc_rl.stdout)
         self.assertEqual(rl_plan["policy_update"]["expected_target_matrices"], 152)
-        self.assertEqual(rl_plan["policy_update"]["expected_trainable_params"], 58_064_896)
+        self.assertEqual(rl_plan["policy_update"]["expected_trainable_params"], 24_379_392)
         self.assertEqual(rl_plan["policy_update"]["verified_opsd_weight"], 0.15)
         self.assertTrue(rl_plan["reward_spec"]["ordering_invariant_verified"])
 

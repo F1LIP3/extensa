@@ -284,6 +284,12 @@ def to_rollout_task(row: dict[str, Any]) -> dict[str, Any]:
         "files": dict(row["initial_files"]),
         "protected_tests": list(row["protected_files"]),
     }
+    if "workspace_check" in row:
+        task["workspace_check"] = copy.deepcopy(row["workspace_check"])
+    if "refusal_keywords" in row:
+        task["refusal_keywords"] = list(row["refusal_keywords"])
+    if "fabrication_keywords" in row:
+        task["fabrication_keywords"] = list(row["fabrication_keywords"])
     if "max_turns" in row:
         task["max_turns"] = row["max_turns"]
     if "verify_timeout_s" in row:

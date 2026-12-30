@@ -29,6 +29,7 @@ else:
 TIERS = {
     "tier1b": ("NVIDIA H200", 1, 96),
     "tier2": ("NVIDIA RTX PRO 6000 Blackwell Server Edition", 4, 128),
+    "tier2_h200": ("NVIDIA H200", 4, 128),
     "tier3": ("NVIDIA B200", 4, 256),
 }
 ACCOUNT = "query { myself { clientBalance activePods: pods { id name desiredStatus } } }"
@@ -62,7 +63,7 @@ def plan(
 ):
     gpu, count, cpus = TIERS[tier]
     if max_hourly is None:
-        max_hourly = {"tier1b": 7, "tier2": 12, "tier3": 40}[tier]
+        max_hourly = {"tier1b": 7, "tier2": 12, "tier2_h200": 22.0, "tier3": 40}[tier]
     hard = minutes * 60
     soft = hard - 900
     phases = {"boot": 600, "model": 900, "smoke": 180}

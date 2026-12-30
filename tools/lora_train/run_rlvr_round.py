@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import hashlib
 import json
 import math
 import os
@@ -1514,6 +1515,74 @@ def naive_dense_lm_head_rlvr_loss(
     }
 
 
+def load_gdp_adapter_plan(
+    adapter_plan_path: Path | None = None,
+    *,
+    allow_gdp: bool = False,
+) -> Any | None:
+    """B-2: load verified `gdp_parity_gate.Plan` from `--adapter-plan` or `EXTENSA_ADAPTER_PLAN`."""
+    resolved = adapter_plan_path
+    if resolved is None:
+        env_path = os.environ.get("EXTENSA_ADAPTER_PLAN", "").strip()
+        if env_path:
+            resolved = Path(env_path)
+    if resolved is None:
+        if allow_gdp:
+            raise RuntimeError(
+                "FATAL B-2: --allow-gdp requires --adapter-plan or EXTENSA_ADAPTER_PLAN from "
+                "gdp_parity_gate.py so Plan.config, Plan.install (B/C decay/beta zero-masking), "
+                "and Plan.save are wired instead of dense-only export_adapter."
+            )
+        return None
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Adapter plan JSON not found: {resolved}")
+    import gdp_parity_gate  # type: ignore[import-not-found]
+
+    plan = gdp_parity_gate.Plan.from_file(resolved)
+    if allow_gdp and not plan.layouts:
+        raise RuntimeError(
+            f"FATAL B-2: --allow-gdp requested, but adapter plan {resolved} has 0 GDP layouts "
+            f"(reason={plan.reason!r})"
+        )
+    return plan
+
+
+def export_trained_adapter(
+    model: Any,
+    peft_out: Path,
+    ext_out: Path,
+    *,
+    params: dict[str, Any],
+    adapter_plan: Any | None = None,
+    allow_gdp: bool = False,
+) -> dict[str, Any]:
+    """B-2: export Extensa adapter via `Plan.save` whenever GDP is active (never `export_adapter` on GDP!)."""
+    peft_out.mkdir(parents=True, exist_ok=True)
+    if hasattr(model, "save_pretrained"):
+        model.save_pretrained(str(peft_out))
+
+    use_plan_save = adapter_plan is not None and (bool(getattr(adapter_plan, "layouts", ())) or allow_gdp)
+    if use_plan_save:
+        adapter_plan.save(model, ext_out)
+        st_path = Path(ext_out) / "adapter_model.safetensors"
+        sha = hashlib.sha256(st_path.read_bytes()).hexdigest()
+        return {
+            "exporter": "gdp_parity_gate.Plan.save",
+            "num_targets": len(adapter_plan.shapes),
+            "total_params": int(adapter_plan.expected_trainable_params),
+            "gdp_targets": sum(len(layer.targets) for layer in adapter_plan.layouts),
+            "collisions": 0,
+            "skipped_experts": 0,
+            "sha256": sha,
+        }
+
+    if allow_gdp:
+        raise RuntimeError(
+            "FATAL B-2: refusing to call dense-only export_adapter with allow_gdp=True; pass adapter_plan!"
+        )
+    return export_adapter(peft_out, ext_out, params=params, allow_gdp=False)
+
+
 def resolve_dr_grpo_t_const(
     *,
     t_const_arg: float,
@@ -1747,15 +1816,31 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
 
     params = load_params(params_path=args.params, model_dir=args.model_dir or Path(args.model))
     blocks = build_topology(params)
-    lora_spec = build_unified_lora_spec(
-        params,
-        blocks,
+    adapter_plan = load_gdp_adapter_plan(
+        getattr(args, "adapter_plan", None),
         allow_gdp=bool(args.allow_gdp),
-        gdp_branch=str(args.gdp_branch),
-        legacy_dense_r64=bool(args.legacy_dense_r64),
-        rank=args.rank,
-        alpha=args.alpha,
     )
+    if adapter_plan is not None and not args.legacy_dense_r64:
+        plan_cfg = adapter_plan.config
+        lora_spec = {
+            "r": plan_cfg["r"],
+            "rank_pattern": plan_cfg["rank_pattern"],
+            "lora_alpha": plan_cfg["lora_alpha"],
+            "use_rslora": plan_cfg["use_rslora"],
+            "target_modules": plan_cfg["target_modules"],
+            "allow_gdp": bool(adapter_plan.layouts),
+            "expected_trainable_params": int(adapter_plan.expected_trainable_params),
+        }
+    else:
+        lora_spec = build_unified_lora_spec(
+            params,
+            blocks,
+            allow_gdp=bool(args.allow_gdp),
+            gdp_branch=str(args.gdp_branch),
+            legacy_dense_r64=bool(args.legacy_dense_r64),
+            rank=args.rank,
+            alpha=args.alpha,
+        )
     expected_params = lora_spec["expected_trainable_params"]
 
     model, tok = FastLanguageModel.from_pretrained(
@@ -1873,6 +1958,8 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
         weight_decay=0.0,
     )
     opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), weight_decay=0.0)
+    if adapter_plan is not None:
+        adapter_plan.install(model, opt)
     ema = AdapterEMA(named_trainable, decay=args.ema_decay)
     staleness_ctrl = EpochStalenessController(
         max_epochs=args.epochs,
@@ -2061,11 +2148,16 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
     )
     peft_out = args.out_dir / "peft_lora"
     ext_out = args.out_dir / "extensa_lora"
-    peft_out.mkdir(parents=True, exist_ok=True)
     with ema.apply_for_export():
-        model.save_pretrained(str(peft_out))
+        exp_summary = export_trained_adapter(
+            model,
+            peft_out,
+            ext_out,
+            params=params,
+            adapter_plan=adapter_plan,
+            allow_gdp=bool(args.allow_gdp),
+        )
     tok.save_pretrained(str(peft_out))
-    exp_summary = export_adapter(peft_out, ext_out, params=params, allow_gdp=bool(args.allow_gdp))
     assert exp_summary["collisions"] == 0 and exp_summary["skipped_experts"] == 0
 
     ep1_kl, ep1_clip = staleness_ctrl.epoch1_summary()
@@ -2114,6 +2206,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--alpha", type=int, default=None, help="Optional LoRA alpha override (default: 32 unified, 128 legacy)")
     ap.add_argument("--allow-gdp", action="store_true", help="Include 32 GDP layers in unified adapter (behind G-GDP)")
     ap.add_argument("--gdp-branch", default="A", choices=("A", "B", "C"), help="GDP module layout branch (A separate, B/C fused)")
+    ap.add_argument("--adapter-plan", type=Path, default=None, help="Verified gdp_parity_gate adapter-plan.json (or EXTENSA_ADAPTER_PLAN env)")
     ap.add_argument("--legacy-dense-r64", action="store_true", help="Use legacy dense-only r=64 / alpha=128 (no rsLoRA)")
     ap.add_argument("--steps", type=int, default=18, help="Max optimizer steps per round (default: 18)")
     ap.add_argument("--epochs", type=int, default=2, help="IS-corrected epochs per round (max 2)")
