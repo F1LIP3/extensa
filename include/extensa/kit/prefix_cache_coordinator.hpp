@@ -170,7 +170,13 @@ public:
 
 private:
     uint32_t pages_for_tokens(uint32_t token_count) const;
-    void evict_excess_turn_anchors();
+    void evict_excess_turn_anchors(uint32_t max_keep);
+    bool capture_checkpoint_impl(const std::vector<int32_t>& tokens,
+                                 const PrefixCacheOps& ops,
+                                 CheckpointPinRole role,
+                                 std::string& err,
+                                 const std::vector<ImageSpanKey>& image_spans,
+                                 const PrefixCheckpoint* protect_ckpt);
     bool spill_evicted_leaf(const PrefixCheckpoint& victim, bool is_leaf, const std::vector<int32_t>& pending_tokens);
 
     PrefixCacheCoordinatorConfig cfg_{};

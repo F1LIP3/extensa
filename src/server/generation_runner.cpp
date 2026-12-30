@@ -315,18 +315,20 @@ void run_generation(socket_t fd,
     std::vector<int32_t> prompt_ids;
     uint32_t sys_prefix_hint = 0;
     std::vector<uint32_t> extra_ckpt_hints;
+    std::vector<uint32_t> priority_bounds;
     if (params.continuation_tracker != nullptr && params.images.empty()) {
         ContinuationMatch cm = params.continuation_tracker->match_and_build(
             params.messages, params.chat_opts, params.tools_enabled, tok);
         if (cm.kind != ContinuationKind::None && !cm.prompt_ids.empty() && cm.prompt_ids.size() < engine.max_ctx()) {
             res.continuation_kind = cm.kind;
             prompt_ids = std::move(cm.prompt_ids);
+            sys_prefix_hint = cm.sys_prefix_hint;
             extra_ckpt_hints = std::move(cm.extra_ckpt_hints);
+            priority_bounds = std::move(cm.priority_ckpt_hints);
         }
     }
     if (prompt_ids.empty()) {
         std::vector<uint32_t> turn_bounds;
-        std::vector<uint32_t> priority_bounds;
         prompt_ids = tok.encode_chat(params.messages, params.chat_opts, &turn_bounds, &priority_bounds);
         if (prompt_ids.empty() || prompt_ids.size() >= engine.max_ctx()) {
             res.prompt_invalid = true;
@@ -1030,6 +1032,10 @@ void run_generation(socket_t fd,
         snap.preserve_thinking = params.chat_opts.preserve_thinking;
         snap.pre_gen_pos = static_cast<uint32_t>(prompt_ids.size());
         snap.post_gen_pos = static_cast<uint32_t>(prompt_ids.size() + generated.size());
+        snap.sys_prefix_hint = sys_prefix_hint;
+        for (uint32_t b : priority_bounds) {
+            if (b > 0u && b < snap.pre_gen_pos) snap.priority_ckpt_hints.push_back(b);
+        }
         snap.prompt_tokens = prompt_ids;
         snap.generated_tokens = generated;
         snap.emitted_content = res.full_content;

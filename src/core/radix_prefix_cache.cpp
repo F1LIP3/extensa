@@ -22,7 +22,8 @@ int32_t RadixPrefixCache::common_prefix(const std::vector<int32_t>& ids) const {
 // Count the union of immutable page buffers, including those held by a pending
 // insertion. A system boundary can itself be the previous turn's prompt.
 static uint64_t retained_bytes(const PrefixCheckpoint& pending, const PrefixCheckpoint* first = nullptr,
-                               const PrefixCheckpoint* second = nullptr) {
+                               const PrefixCheckpoint* second = nullptr,
+                               const PrefixCheckpoint* third = nullptr) {
     std::unordered_set<const void*> pages;
     uint64_t bytes = 0;
     auto charge = [&](const PrefixCheckpoint& entry) {
@@ -33,6 +34,7 @@ static uint64_t retained_bytes(const PrefixCheckpoint& pending, const PrefixChec
     charge(pending);
     if (first && first != &pending) charge(*first);
     if (second && second != first && second != &pending) charge(*second);
+    if (third && third != second && third != first && third != &pending) charge(*third);
     return bytes;
 }
 
@@ -92,7 +94,8 @@ void RadixPrefixCache::protect(Role role, const PrefixCheckpoint* cp, uint64_t p
 
 bool RadixPrefixCache::reserve_impl(const PrefixCheckpoint& pending, uint64_t unallocated, Role role,
                                     uint32_t max_ckpts, uint64_t cap, const EvictCallback& on_evict,
-                                    std::array<std::weak_ptr<const PrefixCheckpoint>, 2>* out_prev_pins) {
+                                    std::array<std::weak_ptr<const PrefixCheckpoint>, 2>* out_prev_pins,
+                                    const PrefixCheckpoint* extra_protect) {
     if (!max_ckpts || unallocated > cap) return false;
     const auto prev_pins = pins_;
     auto keep = prev_pins;
@@ -109,11 +112,15 @@ bool RadixPrefixCache::reserve_impl(const PrefixCheckpoint& pending, uint64_t un
     }
     const auto k0 = keep[0].lock();
     const auto k1 = keep[1].lock();
-    const uint32_t retained = (k0 != nullptr) + (k1 != nullptr && k1 != k0);
-    if (retained >= max_ckpts || retained_bytes(pending, k0.get(), k1.get()) > cap - unallocated)
+    const bool has_extra = (extra_protect != nullptr && extra_protect != k0.get() && extra_protect != k1.get());
+    const uint32_t retained = static_cast<uint32_t>(k0 != nullptr) +
+                              static_cast<uint32_t>(k1 != nullptr && k1 != k0) +
+                              static_cast<uint32_t>(has_extra);
+    if (retained >= max_ckpts || retained_bytes(pending, k0.get(), k1.get(), extra_protect) > cap - unallocated)
         return false;
     const uint64_t needed = retained_bytes(pending);
-    if (!trim(max_ckpts - 1, cap - unallocated - needed, {k0.get(), k1.get()}, on_evict, &pending)) {
+    if (!trim(max_ckpts - 1, cap - unallocated - needed, {k0.get(), k1.get(), extra_protect, nullptr},
+              on_evict, &pending)) {
         return false;
     }
     if (out_prev_pins) *out_prev_pins = prev_pins;
@@ -123,15 +130,16 @@ bool RadixPrefixCache::reserve_impl(const PrefixCheckpoint& pending, uint64_t un
 
 bool RadixPrefixCache::reserve(const PrefixCheckpoint& pending, uint64_t unallocated, Role role,
                                uint32_t max_ckpts, uint64_t cap, const EvictCallback& on_evict) {
-    return reserve_impl(pending, unallocated, role, max_ckpts, cap, on_evict, nullptr);
+    return reserve_impl(pending, unallocated, role, max_ckpts, cap, on_evict, nullptr, nullptr);
 }
 
 RadixPrefixCache::ReserveGuard RadixPrefixCache::reserve_transaction(const PrefixCheckpoint& pending,
                                                                      uint64_t unallocated, Role role,
                                                                      uint32_t max_ckpts, uint64_t cap,
-                                                                     const EvictCallback& on_evict) {
+                                                                     const EvictCallback& on_evict,
+                                                                     const PrefixCheckpoint* extra_protect) {
     std::array<std::weak_ptr<const PrefixCheckpoint>, 2> prev_pins{};
-    if (!reserve_impl(pending, unallocated, role, max_ckpts, cap, on_evict, &prev_pins)) {
+    if (!reserve_impl(pending, unallocated, role, max_ckpts, cap, on_evict, &prev_pins, extra_protect)) {
         return ReserveGuard{};
     }
     return ReserveGuard{this, std::move(prev_pins)};
@@ -175,14 +183,16 @@ PrefixCheckpoint* RadixPrefixCache::find_longest_prefix(const std::vector<int32_
     return best;
 }
 
-PrefixCheckpoint* RadixPrefixCache::find_longest_prefix_valid(const std::vector<int32_t>& prompt,
-                                                              bool allow_exact,
-                                                              uint64_t active_kv_epoch,
-                                                              int32_t live_kv_valid_pos) {
+std::shared_ptr<PrefixCheckpoint> RadixPrefixCache::find_longest_prefix_valid_shared(
+    const std::vector<int32_t>& prompt,
+    bool allow_exact,
+    uint64_t active_kv_epoch,
+    int32_t live_kv_valid_pos,
+    const std::vector<ImageSpanKey>* prompt_image_spans) {
     if (!root_ || prompt.empty()) return nullptr;
     Node* cur = root_.get();
     size_t pos = 0;
-    PrefixCheckpoint* best = nullptr;
+    std::shared_ptr<PrefixCheckpoint> best;
     while (pos < prompt.size()) {
         Node* next = nullptr;
         for (auto& ch : cur->children) {
@@ -202,13 +212,23 @@ PrefixCheckpoint* RadixPrefixCache::find_longest_prefix_valid(const std::vector<
             const bool usable = !cur->ckpt->state_only_live_kv ||
                                 (cur->ckpt->live_kv_epoch == active_kv_epoch &&
                                  cur->ckpt->pos <= live_kv_valid_pos);
-            if (usable) {
-                best = cur->ckpt.get();
+            const bool spans_ok =
+                (prompt_image_spans == nullptr) ||
+                image_spans_match_prefix(cur->ckpt->image_spans, *prompt_image_spans, cur->ckpt->tokens.size());
+            if (usable && spans_ok) {
+                best = cur->ckpt;
                 cur->ckpt->last_used_seq = ++lru_seq_;
             }
         }
     }
     return best;
+}
+
+PrefixCheckpoint* RadixPrefixCache::find_longest_prefix_valid(const std::vector<int32_t>& prompt,
+                                                              bool allow_exact,
+                                                              uint64_t active_kv_epoch,
+                                                              int32_t live_kv_valid_pos) {
+    return find_longest_prefix_valid_shared(prompt, allow_exact, active_kv_epoch, live_kv_valid_pos, nullptr).get();
 }
 
 size_t RadixPrefixCache::invalidate_state_only_for_epoch(uint64_t stale_epoch, bool all_epochs) {
@@ -219,6 +239,27 @@ size_t RadixPrefixCache::invalidate_state_only_for_epoch(uint64_t stale_epoch, b
         if (n->ckpt && n->ckpt->state_only_live_kv && (all_epochs || n->ckpt->live_kv_epoch == stale_epoch)) {
             n->ckpt.reset();
             ++removed;
+        }
+        for (auto& ch : n->children) walk(ch.get());
+    };
+    walk(root_.get());
+    if (removed > 0u) prune_empty(root_.get());
+    return removed;
+}
+
+size_t RadixPrefixCache::prune_state_only_not_prefix_of(uint64_t epoch, const std::vector<int32_t>& kept_prefix) {
+    if (!root_) return 0u;
+    size_t removed = 0u;
+    std::function<void(Node*)> walk = [&](Node* n) {
+        if (!n) return;
+        if (n->ckpt && n->ckpt->state_only_live_kv && n->ckpt->live_kv_epoch == epoch) {
+            const auto& toks = n->ckpt->tokens;
+            const bool is_prefix =
+                toks.size() <= kept_prefix.size() && std::equal(toks.begin(), toks.end(), kept_prefix.begin());
+            if (!is_prefix) {
+                n->ckpt.reset();
+                ++removed;
+            }
         }
         for (auto& ch : n->children) walk(ch.get());
     };
@@ -398,7 +439,9 @@ bool RadixPrefixCache::trim(uint32_t max_ckpts, uint64_t max_ram_bytes, const Pr
         }
         if (!victim) return false;
         if (on_evict && victim->ckpt) {
-            const bool victim_is_leaf = !has_descendant_ckpt(victim);
+            const bool victim_is_leaf = victim->ckpt->state_only_live_kv
+                                            ? !has_descendant_ckpt(victim)
+                                            : !has_descendant_materialized_ckpt(victim);
             on_evict(*victim->ckpt, victim_is_leaf);
         }
         victim->ckpt.reset();
@@ -535,7 +578,9 @@ void RadixPrefixCache::find_victim_tiered(
     if (!n) return;
     if (n->ckpt && std::find(protect.begin(), protect.end(), n->ckpt.get()) == protect.end()) {
         const uint64_t seq = n->ckpt->last_used_seq;
-        const bool is_leaf = !has_descendant_ckpt(n);
+        // Volatile state_only_live_kv anchors do not supersede a materialized leaf beneath them.
+        const bool is_leaf = n->ckpt->state_only_live_kv ? !has_descendant_ckpt(n)
+                                                         : !has_descendant_materialized_ckpt(n);
         const bool is_branch_fork = (n->children.size() > 1u);
         const CheckpointPinRole role = n->ckpt->pin_role;
         const bool is_fresh_anchor =
@@ -606,7 +651,8 @@ void RadixPrefixCache::find_victim(Node* n,
     if (!n) return;
     if (n->ckpt && std::find(protect.begin(), protect.end(), n->ckpt.get()) == protect.end()) {
         const uint64_t seq = n->ckpt->last_used_seq;
-        const bool is_leaf = !has_descendant_ckpt(n);
+        const bool is_leaf = n->ckpt->state_only_live_kv ? !has_descendant_ckpt(n)
+                                                         : !has_descendant_materialized_ckpt(n);
         if (is_leaf && seq < best_leaf_seq) {
             best_leaf_seq = seq;
             best_leaf = n;

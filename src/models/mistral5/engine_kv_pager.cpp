@@ -85,8 +85,9 @@ uint32_t Mistral5KvPager::mtp_idx_pages_per_slot() const noexcept {
     return static_cast<uint32_t>(cfg_.expert_slot_bytes / pbytes);
 }
 
-uint64_t Mistral5KvPager::packed_page_bytes() const noexcept {
-    return main_kv_page_bytes() + main_idx_page_bytes() + mtp_kv_page_bytes() + mtp_idx_page_bytes();
+uint64_t Mistral5KvPager::packed_page_bytes(bool include_mtp) const noexcept {
+    const uint64_t mtp_bytes = (include_mtp && cfg_.mtp_enabled) ? (mtp_kv_page_bytes() + mtp_idx_page_bytes()) : 0ull;
+    return main_kv_page_bytes() + main_idx_page_bytes() + mtp_bytes;
 }
 
 bool Mistral5KvPager::init(const Mistral5KvPagerConfig& cfg, const KvPagerMemoryOps& ops, std::string& err) {
@@ -130,6 +131,7 @@ bool Mistral5KvPager::init(const Mistral5KvPagerConfig& cfg, const KvPagerMemory
         }
     }
 
+    active_hot_vram_window_pages_ = cfg_.hot_vram_window_pages;
     pages_.assign(max_pages_, PageEntry{});
     initialized_ = true;
     return true;
@@ -177,6 +179,7 @@ void Mistral5KvPager::release() {
     d_mtp_idx_pages_ = nullptr;
 
     allocated_pages_ = 0u;
+    active_hot_vram_window_pages_ = 0u;
     vram_kv_pages_ = 0u;
     host_kv_pages_ = 0u;
     vram_idx_pages_ = 0u;
@@ -231,6 +234,7 @@ bool Mistral5KvPager::reset(std::string& err) {
     }
     carved_expert_slots_ = 0u;
     allocated_pages_ = 0u;
+    active_hot_vram_window_pages_ = cfg_.hot_vram_window_pages;
     vram_kv_pages_ = 0u;
     host_kv_pages_ = 0u;
     vram_idx_pages_ = 0u;
@@ -361,7 +365,7 @@ bool Mistral5KvPager::alloc_main_kv_vram_page(uint8_t*& out_dev) {
     // Carve 2 main FP8 KV pages from 3 contiguous slots when 2*pbytes <= 3*slot_bytes (1.5 slots/page vs 2!).
     uint32_t slots_to_carve = static_cast<uint32_t>((pbytes + cfg_.expert_slot_bytes - 1ull) / cfg_.expert_slot_bytes);
     uint32_t pages_in_slab = 1u;
-    if (cfg_.hot_vram_window_pages >= vram_kv_pages_ + 2u &&
+    if (active_hot_vram_window_pages_ >= vram_kv_pages_ + 2u &&
         2ull * pbytes <= 3ull * cfg_.expert_slot_bytes &&
         slots_to_carve == 2u) {
         uint8_t* pair_slab = ops_.carve_expert_slots(ops_.ctx, 3u);
@@ -454,6 +458,51 @@ bool Mistral5KvPager::evict_victim_vram_kv_page(uint32_t exclude_page,
     return true;
 }
 
+bool Mistral5KvPager::evict_victim_vram_mtp_kv_page(uint32_t exclude_page,
+                                                    uint8_t*& out_reusable_vram_ptr,
+                                                    std::string& err) {
+    out_reusable_vram_ptr = nullptr;
+    if (!cfg_.allow_host_mapped_mtp_kv) return false;
+    if (cfg_.max_host_kv_pages > 0u && host_mtp_kv_pages_ >= cfg_.max_host_kv_pages) {
+        err = "Mistral5KvPager: host-mapped MTP KV page cap exceeded";
+        return false;
+    }
+
+    // Preserve sink page 0 in VRAM; evict oldest non-sink VRAM MTP KV page (sliding hot window).
+    uint32_t victim = max_pages_;
+    uint64_t oldest_seq = std::numeric_limits<uint64_t>::max();
+    for (uint32_t p = 1u; p < allocated_pages_; ++p) {
+        if (p == exclude_page) continue;
+        if (pages_[p].mtp_kv_res == KvPageResidence::Vram && pages_[p].touch_seq < oldest_seq) {
+            oldest_seq = pages_[p].touch_seq;
+            victim = p;
+        }
+    }
+    if (victim >= max_pages_) return false;
+
+    const uint64_t mtp_bytes = mtp_kv_layer_stride_;
+    HostMappedBuf hb{};
+    if (!acquire_host_mapped(free_mtp_kv_host_, mtp_bytes, hb, err)) return false;
+
+    uint8_t* old_vram = pages_[victim].mtp_kv_dev;
+    if (!ops_.copy_d2h(ops_.ctx, hb.host, old_vram, mtp_bytes, err)) {
+        recycle_host_mapped(free_mtp_kv_host_, hb);
+        return false;
+    }
+    if (!update_device_table_entry(d_mtp_kv_pages_, victim, static_cast<uint8_t*>(hb.dev), err)) {
+        recycle_host_mapped(free_mtp_kv_host_, hb);
+        return false;
+    }
+
+    pages_[victim].mtp_kv_res = KvPageResidence::HostMapped;
+    pages_[victim].mtp_kv_dev = static_cast<uint8_t*>(hb.dev);
+    pages_[victim].mtp_kv_host = hb.host;
+    --vram_mtp_kv_pages_;
+    ++host_mtp_kv_pages_;
+    out_reusable_vram_ptr = old_vram;
+    return true;
+}
+
 bool Mistral5KvPager::shed_one_vram_kv_page_to_host(bool& out_evicted, std::string& err) {
     out_evicted = false;
     if (!initialized_) return true;
@@ -467,30 +516,93 @@ bool Mistral5KvPager::shed_one_vram_kv_page_to_host(bool& out_evicted, std::stri
     }
     if (freed_vram != nullptr) {
         free_main_kv_vram_.push_back(freed_vram);
+        // Shrink active hot window so subsequent ensure_pages() honors the shed until reset().
+        if (active_hot_vram_window_pages_ > vram_kv_pages_) {
+            active_hot_vram_window_pages_ = vram_kv_pages_;
+        }
         out_evicted = true;
     }
     return true;
 }
 
-bool Mistral5KvPager::allocate_one_page(uint32_t page_idx, std::string& err) {
+bool Mistral5KvPager::allocate_one_page(uint32_t page_idx, bool outside_hot_window, std::string& err) {
     auto& pe = pages_[page_idx];
+    const PageEntry saved_pe = pe;
+    bool committed = false;
+
+    auto rollback = [&]() {
+        if (committed) return;
+        std::string ignore_err;
+        if (saved_pe.mtp_kv_res == KvPageResidence::Unallocated && pe.mtp_kv_res != KvPageResidence::Unallocated) {
+            if (pe.mtp_kv_res == KvPageResidence::Vram && pe.mtp_kv_dev) {
+                free_mtp_kv_vram_.push_back(pe.mtp_kv_dev);
+                --vram_mtp_kv_pages_;
+            } else if (pe.mtp_kv_res == KvPageResidence::HostMapped && pe.mtp_kv_host) {
+                recycle_host_mapped(free_mtp_kv_host_, HostMappedBuf{pe.mtp_kv_host, pe.mtp_kv_dev});
+                --host_mtp_kv_pages_;
+            }
+            if (d_mtp_kv_pages_) (void)update_device_table_entry(d_mtp_kv_pages_, page_idx, nullptr, ignore_err);
+            pe.mtp_kv_res = KvPageResidence::Unallocated;
+            pe.mtp_kv_dev = nullptr;
+            pe.mtp_kv_host = nullptr;
+        }
+        if (saved_pe.mtp_idx_res == KvPageResidence::Unallocated && pe.mtp_idx_res != KvPageResidence::Unallocated) {
+            if (pe.mtp_idx_dev) free_mtp_idx_vram_.push_back(pe.mtp_idx_dev);
+            --vram_mtp_idx_pages_;
+            if (d_mtp_idx_pages_) (void)update_device_table_entry(d_mtp_idx_pages_, page_idx, nullptr, ignore_err);
+            pe.mtp_idx_res = KvPageResidence::Unallocated;
+            pe.mtp_idx_dev = nullptr;
+        }
+        if (saved_pe.kv_res == KvPageResidence::Unallocated && pe.kv_res != KvPageResidence::Unallocated) {
+            if (pe.kv_res == KvPageResidence::Vram && pe.kv_dev) {
+                free_main_kv_vram_.push_back(pe.kv_dev);
+                --vram_kv_pages_;
+            } else if (pe.kv_res == KvPageResidence::HostMapped && pe.kv_host) {
+                recycle_host_mapped(free_main_kv_host_, HostMappedBuf{pe.kv_host, pe.kv_dev});
+                --host_kv_pages_;
+            }
+            if (d_kv_pages_) (void)update_device_table_entry(d_kv_pages_, page_idx, nullptr, ignore_err);
+            pe.kv_res = KvPageResidence::Unallocated;
+            pe.kv_dev = nullptr;
+            pe.kv_host = nullptr;
+        }
+        if (saved_pe.idx_res == KvPageResidence::Unallocated && pe.idx_res != KvPageResidence::Unallocated) {
+            if (pe.idx_dev) free_main_idx_vram_.push_back(pe.idx_dev);
+            --vram_idx_pages_;
+            if (d_idx_pages_) (void)update_device_table_entry(d_idx_pages_, page_idx, nullptr, ignore_err);
+            pe.idx_res = KvPageResidence::Unallocated;
+            pe.idx_dev = nullptr;
+        }
+        pe.touch_seq = saved_pe.touch_seq;
+    };
+    struct ScopeGuard {
+        decltype(rollback)& fn;
+        ~ScopeGuard() { fn(); }
+    } guard{rollback};
+
     pe.touch_seq = ++touch_seq_;
 
     // 1. Main Indexer K: ALWAYS VRAM-resident!
     if (pe.idx_res == KvPageResidence::Unallocated) {
         uint8_t* idx_ptr = nullptr;
         if (!alloc_main_idx_vram_page(idx_ptr, err)) return false;
-        if (!update_device_table_entry(d_idx_pages_, page_idx, idx_ptr, err)) return false;
+        if (!update_device_table_entry(d_idx_pages_, page_idx, idx_ptr, err)) {
+            free_main_idx_vram_.push_back(idx_ptr);
+            return false;
+        }
         pe.idx_res = KvPageResidence::Vram;
         pe.idx_dev = idx_ptr;
         ++vram_idx_pages_;
     }
 
     // 2. Main FP8 KV: keep sink page 0 + newest (W_hot - 1) pages in VRAM; evict oldest middle page to host-mapped RAM.
+    //    When `outside_hot_window` is true during a multi-page bulk ensure_pages(N), place directly in HostMapped
+    //    to avoid allocating & D2H-copying uninitialized VRAM pages that will immediately be evicted/overwritten.
     if (pe.kv_res == KvPageResidence::Unallocated) {
         uint8_t* vram_ptr = nullptr;
-        if (cfg_.hot_vram_window_pages > 0u) {
-            if (vram_kv_pages_ < cfg_.hot_vram_window_pages) {
+        const bool prefer_host_main = outside_hot_window && cfg_.allow_host_mapped_kv;
+        if (!prefer_host_main && active_hot_vram_window_pages_ > 0u) {
+            if (vram_kv_pages_ < active_hot_vram_window_pages_) {
                 (void)alloc_main_kv_vram_page(vram_ptr);
             } else if (cfg_.allow_host_mapped_kv) {
                 // Sliding hot window full: evict oldest non-sink VRAM page to host-mapped RAM and reuse its VRAM slab!
@@ -504,7 +616,10 @@ bool Mistral5KvPager::allocate_one_page(uint32_t page_idx, std::string& err) {
             }
         }
         if (vram_ptr != nullptr) {
-            if (!update_device_table_entry(d_kv_pages_, page_idx, vram_ptr, err)) return false;
+            if (!update_device_table_entry(d_kv_pages_, page_idx, vram_ptr, err)) {
+                free_main_kv_vram_.push_back(vram_ptr);
+                return false;
+            }
             pe.kv_res = KvPageResidence::Vram;
             pe.kv_dev = vram_ptr;
             pe.kv_host = nullptr;
@@ -530,28 +645,49 @@ bool Mistral5KvPager::allocate_one_page(uint32_t page_idx, std::string& err) {
         }
     }
 
-    // 3. Optional MTP paged Indexer K (VRAM) + MTP KV (VRAM within W_hot, host-mapped overflow past W_hot).
+    // 3. Optional MTP paged Indexer K (VRAM) + MTP KV (sliding hot VRAM window matching W_hot, host-mapped overflow).
     if (cfg_.mtp_enabled) {
         if (pe.mtp_idx_res == KvPageResidence::Unallocated) {
             uint8_t* midx = nullptr;
             if (!alloc_mtp_idx_vram_page(midx, err)) return false;
-            if (!update_device_table_entry(d_mtp_idx_pages_, page_idx, midx, err)) return false;
+            if (!update_device_table_entry(d_mtp_idx_pages_, page_idx, midx, err)) {
+                free_mtp_idx_vram_.push_back(midx);
+                return false;
+            }
             pe.mtp_idx_res = KvPageResidence::Vram;
             pe.mtp_idx_dev = midx;
             ++vram_mtp_idx_pages_;
         }
         if (pe.mtp_kv_res == KvPageResidence::Unallocated) {
             uint8_t* mkv = nullptr;
-            if (cfg_.hot_vram_window_pages > 0u && vram_mtp_kv_pages_ < cfg_.hot_vram_window_pages) {
-                (void)alloc_mtp_kv_vram_page(mkv);
+            const bool prefer_host_mtp = outside_hot_window && cfg_.allow_host_mapped_mtp_kv;
+            if (!prefer_host_mtp && active_hot_vram_window_pages_ > 0u) {
+                if (vram_mtp_kv_pages_ < active_hot_vram_window_pages_) {
+                    (void)alloc_mtp_kv_vram_page(mkv);
+                } else if (cfg_.allow_host_mapped_mtp_kv) {
+                    std::string ev_err;
+                    if (evict_victim_vram_mtp_kv_page(page_idx, mkv, ev_err)) {
+                        // mkv now points to the recycled VRAM MTP slab.
+                    } else if (!ev_err.empty()) {
+                        err = ev_err;
+                        return false;
+                    }
+                }
             }
             if (mkv != nullptr) {
-                if (!update_device_table_entry(d_mtp_kv_pages_, page_idx, mkv, err)) return false;
+                if (!update_device_table_entry(d_mtp_kv_pages_, page_idx, mkv, err)) {
+                    free_mtp_kv_vram_.push_back(mkv);
+                    return false;
+                }
                 pe.mtp_kv_res = KvPageResidence::Vram;
                 pe.mtp_kv_dev = mkv;
                 pe.mtp_kv_host = nullptr;
                 ++vram_mtp_kv_pages_;
             } else if (cfg_.allow_host_mapped_mtp_kv) {
+                if (cfg_.max_host_kv_pages > 0u && host_mtp_kv_pages_ >= cfg_.max_host_kv_pages) {
+                    err = "Mistral5KvPager: host-mapped MTP KV page cap exceeded";
+                    return false;
+                }
                 HostMappedBuf hb{};
                 if (!acquire_host_mapped(free_mtp_kv_host_, mtp_kv_layer_stride_, hb, err)) return false;
                 if (!update_device_table_entry(d_mtp_kv_pages_, page_idx, static_cast<uint8_t*>(hb.dev), err)) {
@@ -569,6 +705,7 @@ bool Mistral5KvPager::allocate_one_page(uint32_t page_idx, std::string& err) {
         }
     }
 
+    committed = true;
     return true;
 }
 
@@ -591,8 +728,13 @@ bool Mistral5KvPager::ensure_pages(uint32_t needed_pages, std::string& err) {
         err = "Mistral5KvPager: requested pages exceed max_ctx capacity";
         return false;
     }
+    const uint32_t hot_tail =
+        (active_hot_vram_window_pages_ > 1u) ? (active_hot_vram_window_pages_ - 1u) : 0u;
+    const uint32_t hot_start = (needed_pages > hot_tail) ? (needed_pages - hot_tail) : 1u;
     for (uint32_t p = allocated_pages_; p < needed_pages; ++p) {
-        if (!allocate_one_page(p, err)) return false;
+        const bool outside_hot_window =
+            (active_hot_vram_window_pages_ == 0u) || (p > 0u && p < hot_start);
+        if (!allocate_one_page(p, outside_hot_window, err)) return false;
         allocated_pages_ = p + 1u;
     }
     return true;
@@ -601,12 +743,13 @@ bool Mistral5KvPager::ensure_pages(uint32_t needed_pages, std::string& err) {
 bool Mistral5KvPager::export_packed_page(uint32_t page_idx,
                                          uint8_t* dst_host,
                                          uint64_t expected_bytes,
-                                         std::string& err) const {
+                                         std::string& err,
+                                         bool include_mtp) const {
     if (!initialized_ || page_idx >= allocated_pages_ || dst_host == nullptr) {
         err = "Mistral5KvPager::export_packed_page: invalid page index or buffer";
         return false;
     }
-    if (expected_bytes != packed_page_bytes()) {
+    if (expected_bytes != packed_page_bytes(include_mtp)) {
         err = "Mistral5KvPager::export_packed_page: page byte size mismatch";
         return false;
     }
@@ -632,7 +775,7 @@ bool Mistral5KvPager::export_packed_page(uint32_t page_idx,
     if (!ops_.copy_d2h(ops_.ctx, dst_host + off, pe.idx_dev, midx_b, err)) return false;
     off += midx_b;
 
-    if (cfg_.mtp_enabled) {
+    if (include_mtp && cfg_.mtp_enabled) {
         const uint64_t mtp_kv_b = mtp_kv_page_bytes();
         if (pe.mtp_kv_res == KvPageResidence::HostMapped && pe.mtp_kv_host != nullptr) {
             std::memcpy(dst_host + off, pe.mtp_kv_host, static_cast<size_t>(mtp_kv_b));
@@ -657,12 +800,13 @@ bool Mistral5KvPager::export_packed_page(uint32_t page_idx,
 bool Mistral5KvPager::import_packed_page(uint32_t page_idx,
                                          const uint8_t* src_host,
                                          uint64_t bytes,
-                                         std::string& err) {
+                                         std::string& err,
+                                         bool include_mtp) {
     if (!initialized_ || src_host == nullptr) {
         err = "Mistral5KvPager::import_packed_page: pager not initialized";
         return false;
     }
-    if (bytes != packed_page_bytes()) {
+    if (bytes != packed_page_bytes(include_mtp)) {
         err = "Mistral5KvPager::import_packed_page: page byte size mismatch";
         return false;
     }
@@ -688,7 +832,7 @@ bool Mistral5KvPager::import_packed_page(uint32_t page_idx,
     if (!ops_.copy_h2d(ops_.ctx, pe.idx_dev, src_host + off, midx_b, err)) return false;
     off += midx_b;
 
-    if (cfg_.mtp_enabled) {
+    if (include_mtp && cfg_.mtp_enabled) {
         const uint64_t mtp_kv_b = mtp_kv_page_bytes();
         if (pe.mtp_kv_res == KvPageResidence::HostMapped && pe.mtp_kv_host != nullptr) {
             std::memcpy(pe.mtp_kv_host, src_host + off, static_cast<size_t>(mtp_kv_b));
@@ -710,6 +854,9 @@ kernels::DsaKvView Mistral5KvPager::main_kv_view(uint32_t dsa_layer) const noexc
     v.layer_idx = dsa_layer;
     v.page_shift = kPageShift;
     v.page_mask = kPageMask;
+    // STEP 2A MERGE HOOK (phase1/gpu-quant adds DsaKvFormat::Fp8_528_Split & DsaKvView::{split_scale_offset_bytes,has_host_pages}):
+    //   1. Map KvPageLayout::Fp8Split512_16 -> kernels::DsaKvFormat::Fp8_528_Split (v.split_scale_offset_bytes = kFp8SplitCodesBytes).
+    //   2. Set v.has_host_pages = (host_kv_pages_ > 0u).
     v.format = (cfg_.main_layout == KvPageLayout::Bf16Interleaved1024)
                    ? kernels::DsaKvFormat::Bf16_1024
                    : kernels::DsaKvFormat::Fp8_528;
@@ -733,6 +880,7 @@ kernels::DsaKvView Mistral5KvPager::mtp_kv_view() const noexcept {
     v.layer_idx = 0u;
     v.page_shift = kPageShift;
     v.page_mask = kPageMask;
+    // STEP 2A MERGE HOOK (phase1/gpu-quant): set v.has_host_pages = (host_mtp_kv_pages_ > 0u).
     v.format = cfg_.mtp_fp8_kv ? kernels::DsaKvFormat::Fp8_528 : kernels::DsaKvFormat::Bf16_1024;
     return v;
 }
@@ -753,6 +901,10 @@ KvPageResidence Mistral5KvPager::main_kv_residence(uint32_t page_idx) const noex
 
 KvPageResidence Mistral5KvPager::main_idx_residence(uint32_t page_idx) const noexcept {
     return (page_idx < pages_.size()) ? pages_[page_idx].idx_res : KvPageResidence::Unallocated;
+}
+
+KvPageResidence Mistral5KvPager::mtp_kv_residence(uint32_t page_idx) const noexcept {
+    return (page_idx < pages_.size()) ? pages_[page_idx].mtp_kv_res : KvPageResidence::Unallocated;
 }
 
 Mistral5KvPagerStats Mistral5KvPager::stats() const noexcept {

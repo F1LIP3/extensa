@@ -823,11 +823,13 @@ ServeEngine bind(ScriptedEngine* st) {
     e.active_expert_slots_fn = [](const void*) -> uint32_t { return 0u; };
     e.get_stats_fn = [](const void* p) { return static_cast<const ScriptedEngine*>(p)->stats; };
     e.is_cuda_healthy_fn = [](const void*) { return true; };
-    // Present, so only the chat format keeps idle compaction from running.
-    e.compact_prefix_fn = [](void*, const std::vector<int32_t>&, const std::vector<int32_t>&, extensa::CancelCheck,
-                             bool&, std::string&) -> CompactPrefixStatus {
-        EXTENSA_ASSERT_MSG(false, "Tekken history must keep its thinking");
-        return CompactPrefixStatus::Error;
+    // Tekken v15 idle [THINK] compaction strips [THINK]...[/THINK] and appends </s> cleanly.
+    e.compact_prefix_fn = [](void*, const std::vector<int32_t>& base, const std::vector<int32_t>& suffix,
+                             extensa::CancelCheck, bool&, std::string&) -> CompactPrefixStatus {
+        EXTENSA_ASSERT(!base.empty() && !suffix.empty() && suffix.back() == kEos);
+        EXTENSA_ASSERT(std::find(suffix.begin(), suffix.end(), kThink) == suffix.end());
+        EXTENSA_ASSERT(std::find(suffix.begin(), suffix.end(), kThinkEnd) == suffix.end());
+        return CompactPrefixStatus::Compacted;
     };
     e.prefill_cached_fn = [](void* p, const std::vector<int32_t>& ids, uint32_t& cached, std::string&, uint32_t sys_hint,
                              const std::vector<uint32_t>& hints, extensa::CancelCheck, bool*) -> bool {

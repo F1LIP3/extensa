@@ -112,6 +112,7 @@ private:
     Mistral5KvPager* pager_{nullptr};
     Mistral5StateOps state_ops_{};
     uint32_t kv_mode_{0u};
+    bool mtp_in_pages_{false};
     kit::PrefixCacheCoordinator coord_;
 };
 

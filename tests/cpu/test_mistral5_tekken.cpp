@@ -181,7 +181,7 @@ void test_load() {
     CHECK(f.tool_syntax == ToolSyntax::MistralTekken && f.turn_end_id == 2 && f.think_open_id == 34 &&
           f.think_close_id == 35 && f.tool_open_id == 9 && f.tool_close_id == -1 && f.tool_args_id == 32 &&
           f.tool_call_id_id == 33 && f.image_id == 10 && f.num_leading_specials == 1000 &&
-          !f.supports_idle_think_compact);
+          f.supports_idle_think_compact);
 
     // "config" after "vocab" loads the same.
     TempDir dir;

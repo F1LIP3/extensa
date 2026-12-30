@@ -50,6 +50,8 @@ struct ConversationTurnSnapshot {
     bool preserve_thinking{true};
     uint32_t pre_gen_pos{0};
     uint32_t post_gen_pos{0};
+    uint32_t sys_prefix_hint{0};
+    std::vector<uint32_t> priority_ckpt_hints;  // Anthropic cache_control breakpoints within [0..pre_gen_pos)
     std::vector<int32_t> prompt_tokens;     // exact tokens [0..pre_gen_pos)
     std::vector<int32_t> generated_tokens;  // non-EOS generated tokens
     std::string emitted_content;
@@ -65,8 +67,10 @@ struct ContinuationMatch {
     uint32_t matched_prefix_tokens{0};
     uint32_t rewind_pos{0};
     size_t snapshot_index{0};
+    uint32_t sys_prefix_hint{0};
     std::vector<int32_t> prompt_ids;
     std::vector<uint32_t> extra_ckpt_hints;
+    std::vector<uint32_t> priority_ckpt_hints;
 };
 
 // Protocol-agnostic rolling 8-turn continuation & rewind tracker shared across OpenAI, Anthropic & Gemini.

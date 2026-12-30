@@ -62,8 +62,8 @@ void PrefixCacheCoordinator::clear(bool clear_disk) {
     diag_.live_kv_epoch = live_kv_epoch_;
     diag_.gdp_only_anchors = 0u;
     if (clear_disk && disk_.enabled()) {
-        // Re-close disk index; caller may re-open or unlink directory as needed.
-        disk_.close();
+        // Clear all disk entries while keeping the cache open and usable for subsequent turns.
+        disk_.clear();
     }
 }
 
@@ -97,9 +97,8 @@ bool PrefixCacheCoordinator::spill_evicted_leaf(const PrefixCheckpoint& victim,
     return true;
 }
 
-void PrefixCacheCoordinator::evict_excess_turn_anchors() {
-    if (cfg_.max_turn_anchors == 0u) return;
-    while (radix_.count_state_only_anchors() > cfg_.max_turn_anchors) {
+void PrefixCacheCoordinator::evict_excess_turn_anchors(uint32_t max_keep) {
+    while (radix_.count_state_only_anchors() > max_keep) {
         if (!radix_.evict_oldest_state_only_anchor()) break;
     }
     diag_.gdp_only_anchors = radix_.count_state_only_anchors();
@@ -112,8 +111,9 @@ bool PrefixCacheCoordinator::capture_turn_anchor(const std::vector<int32_t>& tok
     if (tokens.empty() || ops.capture_state == nullptr) return true;
     if (cfg_.max_turn_anchors == 0u) return true;
 
-    // Never overwrite a full materialized checkpoint with a state-only anchor at the same position.
-    if (auto* existing = radix_.find_exact(tokens)) {
+    // Never overwrite a full materialized checkpoint with a state-only anchor at the same position
+    // when image spans match.
+    if (auto* existing = radix_.find_exact(tokens); existing != nullptr && existing->image_spans == image_spans) {
         existing->last_used_seq = radix_.next_lru();
         if (existing->pin_role == CheckpointPinRole::Normal) {
             existing->pin_role = CheckpointPinRole::TurnAnchor;
@@ -140,6 +140,11 @@ bool PrefixCacheCoordinator::capture_turn_anchor(const std::vector<int32_t>& tok
         return true;  // gracefully skip if single state exceeds tiny test budget
     }
 
+    // Evict excess turn anchors down to (max_turn_anchors - 1) BEFORE reserve_transaction()
+    // so the 9th turn anchor frees the oldest anchor's RAM first instead of forcing trim()
+    // to evict and SSD-spill materialized leaves!
+    evict_excess_turn_anchors(cfg_.max_turn_anchors - 1u);
+
     auto on_evict = [&](const PrefixCheckpoint& victim, bool is_leaf) {
         (void)spill_evicted_leaf(victim, is_leaf, tokens);
     };
@@ -151,7 +156,7 @@ bool PrefixCacheCoordinator::capture_turn_anchor(const std::vector<int32_t>& tok
     }
     radix_.insert(std::move(cp));
     guard.commit();
-    evict_excess_turn_anchors();
+    evict_excess_turn_anchors(cfg_.max_turn_anchors);
     diag_.gdp_only_anchors = radix_.count_state_only_anchors();
     return true;
 }
@@ -161,22 +166,34 @@ bool PrefixCacheCoordinator::capture_checkpoint(const std::vector<int32_t>& toke
                                                 CheckpointPinRole role,
                                                 std::string& err,
                                                 const std::vector<ImageSpanKey>& image_spans) {
+    return capture_checkpoint_impl(tokens, ops, role, err, image_spans, /*protect_ckpt=*/nullptr);
+}
+
+bool PrefixCacheCoordinator::capture_checkpoint_impl(const std::vector<int32_t>& tokens,
+                                                     const PrefixCacheOps& ops,
+                                                     CheckpointPinRole role,
+                                                     std::string& err,
+                                                     const std::vector<ImageSpanKey>& image_spans,
+                                                     const PrefixCheckpoint* protect_ckpt) {
     if (tokens.empty() || ops.capture_state == nullptr || ops.export_kv_page == nullptr) return true;
+    // Never overwrite the exact radix node of a protected incoming restore target.
+    if (protect_ckpt != nullptr && protect_ckpt->tokens == tokens) return true;
     const uint32_t num_pages = pages_for_tokens(static_cast<uint32_t>(tokens.size()));
     const uint32_t completed_pages =
         (cfg_.kv_page_tokens > 0u) ? static_cast<uint32_t>(tokens.size() / cfg_.kv_page_tokens) : 0u;
 
-    // If an identical materialized checkpoint already exists, just refresh its LRU & role.
-    if (auto* existing = radix_.find_exact(tokens); existing != nullptr && !existing->state_only_live_kv) {
+    // If an identical materialized checkpoint (with matching image spans) already exists, refresh its LRU & role.
+    if (auto* existing = radix_.find_exact(tokens);
+        existing != nullptr && !existing->state_only_live_kv && existing->image_spans == image_spans) {
         existing->last_used_seq = radix_.next_lru();
         if (role == CheckpointPinRole::Root) existing->pin_role = CheckpointPinRole::Root;
         return true;
     }
 
     // Deduplicate completed immutable 1,024-token pages from the deepest materialized ancestor
-    // (active_kv_epoch=0 skips state-only anchors, finding the deepest checkpoint with KV pages).
-    const PrefixCheckpoint* ancestor =
-        radix_.find_longest_prefix_valid(tokens, /*allow_exact=*/false, /*active_kv_epoch=*/0u, /*live_kv_valid_pos=*/0);
+    // whose `image_spans` match `image_spans` (preventing cross-image KV sharing on identical [IMG] tokens!).
+    const auto ancestor = radix_.find_longest_prefix_valid_shared(
+        tokens, /*allow_exact=*/false, /*active_kv_epoch=*/0u, /*live_kv_valid_pos=*/0, &image_spans);
 
     auto cp = std::make_unique<PrefixCheckpoint>();
     cp->tokens = tokens;
@@ -190,7 +207,8 @@ bool PrefixCacheCoordinator::capture_checkpoint(const std::vector<int32_t>& toke
     cp->last_used_seq = radix_.next_lru();
 
     uint32_t shared_pages = 0u;
-    if (ancestor != nullptr && ancestor->kv_page_data.size() >= 1u) {
+    if (ancestor != nullptr && ancestor->kv_page_data.size() >= 1u &&
+        image_spans_match_prefix(ancestor->image_spans, image_spans, ancestor->tokens.size())) {
         const uint32_t anc_completed =
             (cfg_.kv_page_tokens > 0u) ? static_cast<uint32_t>(ancestor->tokens.size() / cfg_.kv_page_tokens) : 0u;
         shared_pages = std::min(completed_pages, anc_completed);
@@ -216,7 +234,7 @@ bool PrefixCacheCoordinator::capture_checkpoint(const std::vector<int32_t>& toke
 
     const uint32_t effective_max_ckpts = cfg_.max_ram_checkpoints + cfg_.max_turn_anchors;
     auto guard = radix_.reserve_transaction(*cp, unallocated_bytes, pin_role,
-                                            effective_max_ckpts, cfg_.ram_budget_bytes, on_evict);
+                                            effective_max_ckpts, cfg_.ram_budget_bytes, on_evict, protect_ckpt);
     if (!guard.ok()) {
         // Does not fit in RAM budget (e.g. tight 32 GB RAM cap). In Eager mode or when > min_persist_tokens
         // and caller explicitly requested NVMe fallback, stream directly to NVMe v3 without doubling RAM.
@@ -315,14 +333,36 @@ bool PrefixCacheCoordinator::lookup_and_restore(const std::vector<int32_t>& prom
     size_t live_lcp = 0u;
     const size_t max_live = std::min(live_tokens_.size(), prompt.size());
     while (live_lcp < max_live && live_tokens_[live_lcp] == prompt[live_lcp]) ++live_lcp;
+    // Clamp live_lcp before any differing or straddling image span between live KV and prompt.
+    {
+        size_t i_live = 0u;
+        size_t i_prompt = 0u;
+        while (i_live < live_image_spans_.size() || i_prompt < prompt_image_spans.size()) {
+            const bool has_l = (i_live < live_image_spans_.size() && live_image_spans_[i_live].start_pos < live_lcp);
+            const bool has_p =
+                (i_prompt < prompt_image_spans.size() && prompt_image_spans[i_prompt].start_pos < live_lcp);
+            if (!has_l && !has_p) break;
+            if (has_l && has_p && live_image_spans_[i_live] == prompt_image_spans[i_prompt] &&
+                static_cast<size_t>(live_image_spans_[i_live].start_pos) +
+                        live_image_spans_[i_live].token_count <=
+                    live_lcp) {
+                ++i_live;
+                ++i_prompt;
+                continue;
+            }
+            const size_t cut =
+                std::min(has_l ? static_cast<size_t>(live_image_spans_[i_live].start_pos) : live_lcp,
+                         has_p ? static_cast<size_t>(prompt_image_spans[i_prompt].start_pos) : live_lcp);
+            live_lcp = std::min(live_lcp, cut);
+            break;
+        }
+    }
 
     // 2. Check Radix RAM (both valid state-only turn anchors on active epoch AND materialized branches).
-    PrefixCheckpoint* ram_best = radix_.find_longest_prefix_valid(
-        prompt, allow_exact, live_kv_epoch_, static_cast<int32_t>(live_lcp));
-    if (ram_best != nullptr &&
-        !image_spans_match_prefix(ram_best->image_spans, prompt_image_spans, ram_best->tokens.size())) {
-        ram_best = nullptr;
-    }
+    // Holds a shared_ptr to prevent use-after-free during outgoing materialization, and skips mismatched
+    // multimodal nodes so lookups cleanly fall back to any matching text-only ancestor.
+    std::shared_ptr<PrefixCheckpoint> ram_best = radix_.find_longest_prefix_valid_shared(
+        prompt, allow_exact, live_kv_epoch_, static_cast<int32_t>(live_lcp), &prompt_image_spans);
     const uint32_t ram_len = ram_best ? static_cast<uint32_t>(ram_best->tokens.size()) : 0u;
 
     // 3. Check v3 NVMe disk cache (pure-text checkpoints only) to see if disk has a deeper match than RAM.
@@ -344,6 +384,10 @@ bool PrefixCacheCoordinator::lookup_and_restore(const std::vector<int32_t>& prom
                 return false;
             }
         }
+        // Drop deeper / sibling dead-branch state-only anchors on this epoch so they neither waste RAM
+        // nor occupy the top-3 freshest TurnAnchor protection slots after rewinding live KV.
+        (void)radix_.prune_state_only_not_prefix_of(live_kv_epoch_, ram_best->tokens);
+        diag_.gdp_only_anchors = radix_.count_state_only_anchors();
         live_tokens_ = ram_best->tokens;
         live_image_spans_ = ram_best->image_spans;
         out.mode = PrefixCacheHitMode::TurnAnchorRewind;
@@ -360,10 +404,12 @@ bool PrefixCacheCoordinator::lookup_and_restore(const std::vector<int32_t>& prom
 
     // Before diverging off the current live conversation branch onto a different branch or cold reset,
     // materialize the outgoing active leaf into RAM (deduped) so switching back later is an instant hit!
+    // Protect `ram_best` so tight-RAM eviction never evicts the incoming restore target.
     if (materialize_outgoing_on_diverge && live_tokens_.size() >= cfg_.min_materialize_tokens &&
         ops.capture_state != nullptr && ops.export_kv_page != nullptr) {
         std::string mat_err;
-        (void)capture_checkpoint(live_tokens_, ops, CheckpointPinRole::Normal, mat_err, live_image_spans_);
+        (void)capture_checkpoint_impl(live_tokens_, ops, CheckpointPinRole::Normal, mat_err,
+                                      live_image_spans_, /*protect_ckpt=*/ram_best.get());
     }
 
     // Case B: Materialized Radix RAM branch wins (>= disk_len).

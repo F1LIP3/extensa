@@ -160,9 +160,18 @@ public:
     // Packed 1,024-token page export/import for RadixPrefixCache & DiskPrefixCache v3 (.kvpg):
     // Layout: [main_kv (8 * main_kv_layer_stride)] [main_idx (8 * idx_layer_stride)]
     //         [optional mtp_kv (mtp_kv_layer_stride)] [optional mtp_idx (idx_layer_stride)]
-    uint64_t packed_page_bytes() const noexcept;
-    bool export_packed_page(uint32_t page_idx, uint8_t* dst_host, uint64_t expected_bytes, std::string& err) const;
-    bool import_packed_page(uint32_t page_idx, const uint8_t* src_host, uint64_t bytes, std::string& err);
+    // Set `include_mtp = false` to pack/restore main KV + Indexer K only even when `mtp_enabled()` is true.
+    uint64_t packed_page_bytes(bool include_mtp = true) const noexcept;
+    bool export_packed_page(uint32_t page_idx,
+                            uint8_t* dst_host,
+                            uint64_t expected_bytes,
+                            std::string& err,
+                            bool include_mtp = true) const;
+    bool import_packed_page(uint32_t page_idx,
+                            const uint8_t* src_host,
+                            uint64_t bytes,
+                            std::string& err,
+                            bool include_mtp = true);
 
     // Kernel views ready to pass directly to ops_dsa.cu (stable base pointers -> 0 graph recapture!).
     kernels::DsaKvView main_kv_view(uint32_t dsa_layer) const noexcept;
@@ -172,13 +181,14 @@ public:
 
     uint32_t max_pages() const noexcept { return max_pages_; }
     uint32_t allocated_pages() const noexcept { return allocated_pages_; }
-    uint32_t hot_vram_window() const noexcept { return cfg_.hot_vram_window_pages; }
+    uint32_t hot_vram_window() const noexcept { return active_hot_vram_window_pages_; }
     KvPageLayout main_layout() const noexcept { return cfg_.main_layout; }
     bool mtp_enabled() const noexcept { return cfg_.mtp_enabled; }
     bool mtp_fp8_kv() const noexcept { return cfg_.mtp_fp8_kv; }
     bool any_host_kv_page() const noexcept { return host_kv_pages_ > 0u || host_mtp_kv_pages_ > 0u; }
     KvPageResidence main_kv_residence(uint32_t page_idx) const noexcept;
     KvPageResidence main_idx_residence(uint32_t page_idx) const noexcept;
+    KvPageResidence mtp_kv_residence(uint32_t page_idx) const noexcept;
     uint8_t* const* device_kv_page_table() const noexcept { return d_kv_pages_; }
     uint8_t* const* device_idx_page_table() const noexcept { return d_idx_pages_; }
 
@@ -225,7 +235,8 @@ private:
     void recycle_host_mapped(std::vector<HostMappedBuf>& pool, HostMappedBuf buf);
     bool update_device_table_entry(uint8_t** dev_table, uint32_t page_idx, uint8_t* ptr, std::string& err);
     bool evict_victim_vram_kv_page(uint32_t exclude_page, uint8_t*& out_reusable_vram_ptr, std::string& err);
-    bool allocate_one_page(uint32_t page_idx, std::string& err);
+    bool evict_victim_vram_mtp_kv_page(uint32_t exclude_page, uint8_t*& out_reusable_vram_ptr, std::string& err);
+    bool allocate_one_page(uint32_t page_idx, bool outside_hot_window, std::string& err);
 
     Mistral5KvPagerConfig cfg_{};
     KvPagerMemoryOps ops_{};
@@ -234,6 +245,7 @@ private:
 
     uint32_t max_pages_{0};
     uint32_t allocated_pages_{0};
+    uint32_t active_hot_vram_window_pages_{0};
     uint64_t main_kv_layer_stride_{0};
     uint64_t idx_layer_stride_{0};
     uint64_t mtp_kv_layer_stride_{0};

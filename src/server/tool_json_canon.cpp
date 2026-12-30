@@ -153,20 +153,15 @@ bool json_values_semantically_equal(const json::Value& a, const json::Value& b) 
     return false;
 }
 
+// Match TiktokenTokenizer's tekken_tool_arguments() formatting (", " and ": ") verbatim
+// when `raw_arguments` is empty so Tekken tail encoding stays token-for-token identical.
 std::string tool_call_args_json_view(const tokenizer::ToolCall& tc) {
     if (!tc.raw_arguments.empty()) return tc.raw_arguments;
-    if (tc.args.empty()) return "{}";
     std::string out = "{";
-    for (size_t i = 0; i < tc.args.size(); ++i) {
-        if (i > 0u) out.push_back(',');
-        append_json_string(out, tc.args[i].first);
-        out.push_back(':');
-        const auto parsed = json::parse(tc.args[i].second);
-        if (parsed.ok) {
-            serialize_canonical_value(parsed.value, out);
-        } else {
-            append_json_string(out, tc.args[i].second);
-        }
+    for (const auto& [k, v] : tc.args) {
+        if (out.size() > 1u) out += ", ";
+        out += tokenizer::json_quote(k) + ": ";
+        out += json::parse(v).ok ? v : tokenizer::json_quote(v);
     }
     out.push_back('}');
     return out;
@@ -188,10 +183,11 @@ bool messages_semantically_equal(const tokenizer::ChatMessage& incoming,
         if (trim_trailing_spaces_copy(incoming.content) != trim_trailing_spaces_copy(cached.content)) {
             return false;
         }
-        // Allow clients to strip past reasoning/thinking blocks while catching genuine edits.
+        // Allow clients to strip past reasoning/thinking blocks while catching genuine edits
+        // AND client-injected reasoning_content when cached reasoning was empty.
         const std::string rc_in = trim_ws_copy(incoming.reasoning_content);
         const std::string rc_ca = trim_ws_copy(cached.reasoning_content);
-        if (!rc_in.empty() && !rc_ca.empty() && rc_in != rc_ca) {
+        if (!rc_in.empty() && rc_in != rc_ca) {
             return false;
         }
         if (incoming.tool_calls.size() != cached.tool_calls.size()) return false;
@@ -218,7 +214,7 @@ bool assistant_matches_emitted(const tokenizer::ChatMessage& incoming_asst,
     const std::string rc_in = trim_ws_copy(incoming_asst.reasoning_content);
     const std::string rc_em = trim_ws_copy(snap.emitted_reasoning);
     if (snap.compacted_stripped_reasoning && !rc_in.empty()) return false;
-    if (!rc_in.empty() && !rc_em.empty() && rc_in != rc_em) {
+    if (!rc_in.empty() && rc_in != rc_em) {
         return false;
     }
     if (incoming_asst.tool_calls.size() != snap.emitted_tool_calls.size()) return false;
@@ -304,13 +300,107 @@ void append_tekken_assistant_body(const tokenizer::TiktokenTokenizer& tok,
     if (fmt.turn_end_id >= 0) ids.push_back(fmt.turn_end_id);
 }
 
+uint32_t infer_sys_prefix_hint(const ConversationTurnSnapshot& snap,
+                               const tokenizer::TiktokenTokenizer& tok) {
+    if (snap.sys_prefix_hint > 0u && snap.sys_prefix_hint < snap.prompt_tokens.size()) {
+        return snap.sys_prefix_hint;
+    }
+    size_t leading_sys = 0u;
+    while (leading_sys < snap.messages.size() && normalize_role(snap.messages[leading_sys].role) == "system") {
+        ++leading_sys;
+    }
+    const bool has_tools = snap.tools_enabled && !snap.tools_canonical.empty();
+    if ((leading_sys == 0u && !has_tools) || leading_sys >= snap.messages.size()) {
+        return 0u;
+    }
+    const auto& fmt = tok.chat_format();
+    if (fmt.tool_syntax == tokenizer::ToolSyntax::MistralTekken) {
+        const int32_t inst_o = tok.special_id("[INST]");
+        const int32_t sys_c = tok.special_id("[/SYSTEM_PROMPT]");
+        const int32_t tools_c = tok.special_id("[/AVAILABLE_TOOLS]");
+        uint32_t last_sys_end = 0u;
+        size_t sys_seen = 0u;
+        for (size_t i = 0; i < snap.prompt_tokens.size(); ++i) {
+            const int32_t id = snap.prompt_tokens[i];
+            if (id == inst_o) break;
+            if (has_tools && id == tools_c) {
+                return static_cast<uint32_t>(i + 1u);
+            }
+            if (id == sys_c && sys_seen < leading_sys) {
+                ++sys_seen;
+                last_sys_end = static_cast<uint32_t>(i + 1u);
+            }
+        }
+        return has_tools ? 0u : last_sys_end;
+    }
+    const int32_t im_end = tok.special_id("<|im_end|>");
+    if (im_end < 0) return 0u;
+    const auto nl = tok.encode("\n", /*allow_special=*/false);
+    const size_t target_blocks = 1u + leading_sys;
+    size_t seen = 0u;
+    for (size_t i = 0; i < snap.prompt_tokens.size(); ++i) {
+        if (snap.prompt_tokens[i] == im_end) {
+            ++seen;
+            if (seen == target_blocks) {
+                size_t pos = i + 1u;
+                if (pos + nl.size() <= snap.prompt_tokens.size() &&
+                    std::equal(nl.begin(), nl.end(), snap.prompt_tokens.begin() + static_cast<ptrdiff_t>(pos))) {
+                    pos += nl.size();
+                }
+                return pos < snap.prompt_tokens.size() ? static_cast<uint32_t>(pos) : 0u;
+            }
+        }
+    }
+    return 0u;
+}
+
+void merge_continuation_hints(const ConversationTurnSnapshot& snap,
+                              const tokenizer::TiktokenTokenizer& tok,
+                              uint32_t prompt_len,
+                              const std::vector<uint32_t>& tail_priority_bounds,
+                              uint32_t& out_sys_prefix_hint,
+                              std::vector<uint32_t>& out_extra_ckpt_hints,
+                              std::vector<uint32_t>& out_priority_ckpt_hints) {
+    out_sys_prefix_hint = infer_sys_prefix_hint(snap, tok);
+    if (out_sys_prefix_hint >= prompt_len) out_sys_prefix_hint = 0u;
+
+    out_priority_ckpt_hints.clear();
+    out_extra_ckpt_hints.clear();
+    auto push_unique = [](std::vector<uint32_t>& vec, uint32_t pos) {
+        if (std::find(vec.begin(), vec.end(), pos) == vec.end()) vec.push_back(pos);
+    };
+
+    for (uint32_t b : snap.priority_ckpt_hints) {
+        if (b > 0u && b < snap.pre_gen_pos && b < prompt_len) {
+            push_unique(out_priority_ckpt_hints, b);
+        }
+    }
+    for (uint32_t b : tail_priority_bounds) {
+        if (b > 0u && b < prompt_len) {
+            push_unique(out_priority_ckpt_hints, b);
+        }
+    }
+    std::sort(out_priority_ckpt_hints.begin(), out_priority_ckpt_hints.end());
+
+    if (snap.pre_gen_pos > 0u && snap.pre_gen_pos < prompt_len && snap.pre_gen_pos != out_sys_prefix_hint) {
+        push_unique(out_extra_ckpt_hints, snap.pre_gen_pos);
+    }
+    for (uint32_t b : out_priority_ckpt_hints) {
+        if (b != out_sys_prefix_hint) {
+            push_unique(out_extra_ckpt_hints, b);
+        }
+    }
+    std::sort(out_extra_ckpt_hints.begin(), out_extra_ckpt_hints.end());
+}
+
 // Encode tail messages [tail_start .. incoming.size()) matching TiktokenTokenizer::encode_chat() verbatim.
 bool encode_tail_messages(const tokenizer::TiktokenTokenizer& tok,
                           const std::vector<tokenizer::ChatMessage>& incoming,
                           size_t tail_start,
                           const tokenizer::ChatOptions& opts,
                           bool rewind_mid_qwen_assistant,
-                          std::vector<int32_t>& out_ids) {
+                          std::vector<int32_t>& out_ids,
+                          std::vector<uint32_t>* out_priority_bounds) {
     const auto& fmt = tok.chat_format();
     auto push_ord = [&](std::string_view s) {
         auto enc = tok.encode(s, /*allow_special=*/false);
@@ -319,6 +409,13 @@ bool encode_tail_messages(const tokenizer::TiktokenTokenizer& tok,
     auto push_ctrl = [&](int32_t id, std::string_view fallback) {
         if (id >= 0) out_ids.push_back(id);
         else push_ord(fallback);
+    };
+    auto record_priority = [&](bool priority) {
+        if (!priority || out_priority_bounds == nullptr) return;
+        const uint32_t pos = static_cast<uint32_t>(out_ids.size());
+        if (pos > 0u && (out_priority_bounds->empty() || out_priority_bounds->back() != pos)) {
+            out_priority_bounds->push_back(pos);
+        }
     };
 
     if (fmt.tool_syntax == tokenizer::ToolSyntax::MistralTekken) {
@@ -349,6 +446,8 @@ bool encode_tail_messages(const tokenizer::TiktokenTokenizer& tok,
             const std::string role = normalize_role(incoming[i].role);
             size_t end = i + 1u;
             while (end < incoming.size() && normalize_role(incoming[end].role) == role) ++end;
+            bool breakpoint = false;
+            for (size_t k = i; k < end; ++k) breakpoint |= incoming[k].cache_breakpoint;
 
             if (role == "system") {
                 if (sys_o < 0 || sys_c < 0) return false;
@@ -356,6 +455,7 @@ bool encode_tail_messages(const tokenizer::TiktokenTokenizer& tok,
                     out_ids.push_back(sys_o);
                     push_ord(incoming[k].content);
                     out_ids.push_back(sys_c);
+                    record_priority(incoming[k].cache_breakpoint);
                 }
             } else if (role == "user") {
                 out_ids.push_back(inst_o);
@@ -368,6 +468,7 @@ bool encode_tail_messages(const tokenizer::TiktokenTokenizer& tok,
                 }
                 push_ord(merged);
                 out_ids.push_back(inst_c);
+                record_priority(breakpoint);
             } else if (role == "assistant") {
                 // Consecutive assistant messages in a rewritten tail: merge cleanly.
                 if (end == i + 1u) {
@@ -377,6 +478,7 @@ bool encode_tail_messages(const tokenizer::TiktokenTokenizer& tok,
                         if (tc.has_id) call_order[tc.id] = num_calls;
                         ++num_calls;
                     }
+                    record_priority(breakpoint);
                 } else {
                     // Defer complex merged multi-assistant blocks to full encode_chat.
                     return false;
@@ -397,6 +499,7 @@ bool encode_tail_messages(const tokenizer::TiktokenTokenizer& tok,
                     out_ids.push_back(res_o);
                     push_ord(tm->content);
                     out_ids.push_back(res_c);
+                    record_priority(tm->cache_breakpoint);
                 }
                 call_order.clear();
                 num_calls = 0;
@@ -464,12 +567,11 @@ bool encode_tail_messages(const tokenizer::TiktokenTokenizer& tok,
         }
     }
 
-    size_t last_user = 0;
-    bool saw_user = false;
+    // Match encode_chat_qwen4: when no user message is present, last_user = -1 so all assistants include reasoning.
+    int64_t last_user = -1;
     for (size_t i = 0; i < incoming.size(); ++i) {
         if (incoming[i].role == "user") {
-            last_user = i;
-            saw_user = true;
+            last_user = static_cast<int64_t>(i);
         }
     }
 
@@ -484,16 +586,20 @@ bool encode_tail_messages(const tokenizer::TiktokenTokenizer& tok,
             push_ord(m.content);
             push_ctrl(im_end, "<|im_end|>");
             push_ord("\n");
+            record_priority(m.cache_breakpoint);
         } else if (role == "assistant") {
-            const bool include_reasoning = (opts.preserve_thinking || (saw_user && idx >= last_user));
+            const bool include_reasoning = (opts.preserve_thinking || static_cast<int64_t>(idx) >= last_user);
             const bool already_opened = (oi == 0u && rewind_mid_qwen_assistant);
-            if (!already_opened) {
-                push_ctrl(im_start, "<|im_start|>");
-                push_ord("assistant\n");
-                push_ctrl(think_o, "<think>");
-            }
-            if (!(already_opened && qwen_effort == "off")) {
-                const std::string rc = include_reasoning ? trim_ws_copy(m.reasoning_content) : std::string{};
+            const std::string rc = include_reasoning ? trim_ws_copy(m.reasoning_content) : std::string{};
+            if (already_opened && qwen_effort == "off") {
+                // Prompt prefix already closed `</think>`; cannot emit non-empty reasoning without dropping it.
+                if (!rc.empty()) return false;
+            } else {
+                if (!already_opened) {
+                    push_ctrl(im_start, "<|im_start|>");
+                    push_ord("assistant\n");
+                    push_ctrl(think_o, "<think>");
+                }
                 push_ord(rc);
                 push_ctrl(think_c, "</think>");
             }
@@ -511,6 +617,7 @@ bool encode_tail_messages(const tokenizer::TiktokenTokenizer& tok,
             }
             push_ctrl(im_end, "<|im_end|>");
             push_ord("\n");
+            record_priority(m.cache_breakpoint);
         } else if (role == "tool") {
             push_ctrl(im_start, "<|im_start|>");
             push_ord("tool\n");
@@ -518,6 +625,7 @@ bool encode_tail_messages(const tokenizer::TiktokenTokenizer& tok,
             push_ord("\n");
             push_ctrl(im_end, "<|im_end|>");
             push_ord("\n");
+            record_priority(m.cache_breakpoint);
         } else {
             return false;
         }
@@ -667,15 +775,21 @@ ContinuationMatch TurnContinuationTracker::preview_match(const std::vector<token
                         ids.insert(ids.end(), nl.begin(), nl.end());
                     }
                 }
+                std::vector<uint32_t> tail_priority_bounds;
+                if (incoming_msgs[m].cache_breakpoint && !ids.empty()) {
+                    tail_priority_bounds.push_back(static_cast<uint32_t>(ids.size()));
+                }
                 if (encode_tail_messages(tok, incoming_msgs, m + 1u, incoming_opts,
-                                         /*rewind_mid_qwen_assistant=*/false, ids)) {
+                                         /*rewind_mid_qwen_assistant=*/false, ids, &tail_priority_bounds)) {
                     out.kind = ContinuationKind::MsgContinue;
                     out.matched_prefix_tokens =
                         static_cast<uint32_t>(snap.prompt_tokens.size() + snap.generated_tokens.size());
                     out.rewind_pos = out.matched_prefix_tokens;
                     out.snapshot_index = idx;
                     out.prompt_ids = std::move(ids);
-                    out.extra_ckpt_hints.push_back(snap.pre_gen_pos);
+                    merge_continuation_hints(snap, tok, static_cast<uint32_t>(out.prompt_ids.size()),
+                                             tail_priority_bounds, out.sys_prefix_hint,
+                                             out.extra_ckpt_hints, out.priority_ckpt_hints);
                     return out;
                 }
             }
@@ -685,6 +799,11 @@ ContinuationMatch TurnContinuationTracker::preview_match(const std::vector<token
     // Pass 2: Tier 1.25 rolling 8-turn `radix-turn-rewind` (find deepest matching pre_gen_pos anchor).
     size_t best_idx = snapshots_.size();
     uint32_t best_pos = 0u;
+    const std::string qwen_effort = tokenizer::qwen4_template_effort(incoming_opts.reasoning_effort);
+    int64_t incoming_last_user = -1;
+    for (size_t i = 0; i < incoming_msgs.size(); ++i) {
+        if (incoming_msgs[i].role == "user") incoming_last_user = static_cast<int64_t>(i);
+    }
     for (size_t rev = 0; rev < snapshots_.size(); ++rev) {
         const size_t idx = snapshots_.size() - 1u - rev;
         const auto& snap = snapshots_[idx];
@@ -695,6 +814,14 @@ ContinuationMatch TurnContinuationTracker::preview_match(const std::vector<token
             if (!has_user_message(snap.messages)) continue;
             // Tekken merges consecutive same-role messages, so never split inside a same-role run.
             if (normalize_role(incoming_msgs[m].role) == normalize_role(snap.messages.back().role)) continue;
+        } else {
+            // On Qwen4, snap.prompt_tokens already ends with `<|im_start|>assistant\n<think>` (or `</think>` if off),
+            // so rewinding only applies cleanly when incoming_msgs[m] is an assistant turn (e.g. rewritten tool call!).
+            if (normalize_role(incoming_msgs[m].role) != "assistant") continue;
+            if (qwen_effort == "off") {
+                const bool inc_rc = (incoming_opts.preserve_thinking || static_cast<int64_t>(m) >= incoming_last_user);
+                if (inc_rc && !trim_ws_copy(incoming_msgs[m].reasoning_content).empty()) continue;
+            }
         }
         bool prefix_ok = true;
         for (size_t i = 0; i < m; ++i) {
@@ -712,21 +839,20 @@ ContinuationMatch TurnContinuationTracker::preview_match(const std::vector<token
     if (best_idx < snapshots_.size()) {
         const auto& snap = snapshots_[best_idx];
         const size_t m = snap.messages.size();
-        // On Qwen4, snap.prompt_tokens already ends with `<|im_start|>assistant\n<think>` (or `</think>` if off),
-        // so rewinding only applies cleanly when incoming_msgs[m] is an assistant turn (e.g. rewritten tool call!).
         const bool is_rewritten_asst = (normalize_role(incoming_msgs[m].role) == "assistant");
-        if (!tekken && !is_rewritten_asst) {
-            return out;
-        }
         std::vector<int32_t> ids = snap.prompt_tokens;
+        std::vector<uint32_t> tail_priority_bounds;
         if (encode_tail_messages(tok, incoming_msgs, m, incoming_opts,
-                                 /*rewind_mid_qwen_assistant=*/(!tekken && is_rewritten_asst), ids)) {
+                                 /*rewind_mid_qwen_assistant=*/(!tekken && is_rewritten_asst),
+                                 ids, &tail_priority_bounds)) {
             out.kind = ContinuationKind::TurnRewind;
             out.matched_prefix_tokens = snap.pre_gen_pos;
             out.rewind_pos = snap.pre_gen_pos;
             out.snapshot_index = best_idx;
             out.prompt_ids = std::move(ids);
-            out.extra_ckpt_hints.push_back(snap.pre_gen_pos);
+            merge_continuation_hints(snap, tok, static_cast<uint32_t>(out.prompt_ids.size()),
+                                     tail_priority_bounds, out.sys_prefix_hint,
+                                     out.extra_ckpt_hints, out.priority_ckpt_hints);
             return out;
         }
     }

@@ -18,8 +18,9 @@ bool Mistral5CacheAdapter::configure(const Mistral5CacheConfig& cfg,
     pager_ = pager;
     state_ops_ = state_ops;
 
-    const bool mtp_in_pages = cfg_.include_mtp_in_pages && pager_->mtp_enabled();
-    kv_mode_ = encode_mistral5_kv_mode(pager_->main_layout(), mtp_in_pages,
+    mtp_in_pages_ = cfg_.include_mtp_in_pages && pager_->mtp_enabled();
+    const uint64_t packed_bytes = pager_->packed_page_bytes(mtp_in_pages_);
+    kv_mode_ = encode_mistral5_kv_mode(pager_->main_layout(), mtp_in_pages_,
                                        pager_->mtp_fp8_kv(), cfg_.gdp_state_fp16);
 
     kit::PrefixCacheCoordinatorConfig ccfg{};
@@ -27,7 +28,7 @@ bool Mistral5CacheAdapter::configure(const Mistral5CacheConfig& cfg,
     ccfg.max_ram_checkpoints = cfg_.max_ram_checkpoints;
     ccfg.max_turn_anchors = cfg_.max_turn_anchors;
     ccfg.kv_page_tokens = Mistral5KvPager::kPageTokens;
-    ccfg.kv_page_bytes = pager_->packed_page_bytes();
+    ccfg.kv_page_bytes = packed_bytes;
     ccfg.state_bytes = cfg_.gdp_state_bytes;
     ccfg.dflash_ring_bytes = 0u;
     ccfg.min_materialize_tokens = cfg_.min_materialize_tokens;
@@ -36,7 +37,7 @@ bool Mistral5CacheAdapter::configure(const Mistral5CacheConfig& cfg,
     dctx.model_fingerprint = cfg_.model_fingerprint;
     dctx.kv_mode = kv_mode_;
     dctx.state_bytes = cfg_.gdp_state_bytes;
-    dctx.kv_page_bytes = pager_->packed_page_bytes();
+    dctx.kv_page_bytes = packed_bytes;
     dctx.dflash_ring_bytes = 0u;
     dctx.check_dflash_bytes = true;
 
@@ -48,6 +49,7 @@ void Mistral5CacheAdapter::close() {
     pager_ = nullptr;
     state_ops_ = {};
     kv_mode_ = 0u;
+    mtp_in_pages_ = false;
 }
 
 void Mistral5CacheAdapter::clear(bool clear_disk) {
@@ -92,7 +94,7 @@ kit::PrefixCacheOps Mistral5CacheAdapter::make_ops() {
                             std::string& err) -> bool {
         auto* self = static_cast<Mistral5CacheAdapter*>(raw);
         if (!self->pager_) return false;
-        return self->pager_->export_packed_page(page_idx, dst, page_bytes, err);
+        return self->pager_->export_packed_page(page_idx, dst, page_bytes, err, self->mtp_in_pages_);
     };
     ops.prepare_kv_pages = [](void* raw, uint32_t num_pages, std::string& err) -> bool {
         auto* self = static_cast<Mistral5CacheAdapter*>(raw);
@@ -107,7 +109,7 @@ kit::PrefixCacheOps Mistral5CacheAdapter::make_ops() {
                             std::string& err) -> bool {
         auto* self = static_cast<Mistral5CacheAdapter*>(raw);
         if (!self->pager_) return false;
-        return self->pager_->import_packed_page(page_idx, src, page_bytes, err);
+        return self->pager_->import_packed_page(page_idx, src, page_bytes, err, self->mtp_in_pages_);
     };
     ops.reset_live = [](void* raw, std::string& err) -> bool {
         auto* self = static_cast<Mistral5CacheAdapter*>(raw);

@@ -85,6 +85,29 @@ const TiktokenTokenizer& make_synthetic_tekken() {
     return tok;
 }
 
+const TiktokenTokenizer& make_synthetic_qwen4() {
+    static TiktokenTokenizer tok;
+    static const bool ok = [] {
+        extensa::tests::TempDir dir("extensa-q4-radix-tok");
+        std::string model;
+        for (int i = 0; i < 256; ++i) {
+            model += b64_encode(std::string(1, static_cast<char>(i))) + " " + std::to_string(i) + "\n";
+        }
+        model += b64_encode("he") + " 256\n";
+        std::ofstream(dir.path() / "tiktoken.model", std::ios::binary) << model;
+        std::ofstream(dir.path() / "tokenizer_config.json", std::ios::binary)
+            << R"({"added_tokens_decoder": {
+                "248044": {"content": "<|endoftext|>"}, "248045": {"content": "<|im_start|>"},
+                "248046": {"content": "<|im_end|>"}, "248058": {"content": "<tool_call>"},
+                "248059": {"content": "</tool_call>"}, "248068": {"content": "<think>"},
+                "248069": {"content": "</think>"}}})";
+        std::string err;
+        return tok.load(dir.path().string(), err);
+    }();
+    EXTENSA_ASSERT(ok);
+    return tok;
+}
+
 // ---------------------------------------------------------------------------
 // Host-RAM mock KvPagerMemoryOps so all elastic KV tests run in --cpu-only!
 // ---------------------------------------------------------------------------
@@ -95,11 +118,17 @@ struct MockKvMemoryBackend {
     uint32_t carved_slots{0u};
     uint64_t host_allocs{0u};
     uint64_t host_frees{0u};
+    uint64_t h2d_copies{0u};
+    uint64_t d2h_copies{0u};
+    uint64_t fail_h2d_on_call{0u};  // 1-indexed fault injection (0 = disabled)
 
     void init(uint32_t slots, uint64_t sbytes) {
         total_slots = slots;
         slot_bytes = sbytes;
         carved_slots = 0u;
+        h2d_copies = 0u;
+        d2h_copies = 0u;
+        fail_h2d_on_call = 0u;
         expert_vram_arena.assign(static_cast<size_t>(slots) * static_cast<size_t>(sbytes), 0u);
     }
 
@@ -142,11 +171,19 @@ struct MockKvMemoryBackend {
             auto* self = static_cast<MockKvMemoryBackend*>(raw);
             self->carved_slots = 0u;
         };
-        m.copy_h2d = [](void*, void* dst_dev, const void* src_host, uint64_t bytes, std::string&) -> bool {
+        m.copy_h2d = [](void* raw, void* dst_dev, const void* src_host, uint64_t bytes, std::string& err) -> bool {
+            auto* self = static_cast<MockKvMemoryBackend*>(raw);
+            ++self->h2d_copies;
+            if (self->fail_h2d_on_call > 0u && self->h2d_copies == self->fail_h2d_on_call) {
+                err = "injected h2d failure";
+                return false;
+            }
             if (bytes > 0u) std::memcpy(dst_dev, src_host, static_cast<size_t>(bytes));
             return true;
         };
-        m.copy_d2h = [](void*, void* dst_host, const void* src_dev, uint64_t bytes, std::string&) -> bool {
+        m.copy_d2h = [](void* raw, void* dst_host, const void* src_dev, uint64_t bytes, std::string&) -> bool {
+            auto* self = static_cast<MockKvMemoryBackend*>(raw);
+            ++self->d2h_copies;
             if (bytes > 0u) std::memcpy(dst_host, src_dev, static_cast<size_t>(bytes));
             return true;
         };
@@ -329,22 +366,27 @@ void run_elastic_kv_pager_tests() {
         EXTENSA_ASSERT(!pager.shed_one_vram_kv_page_to_host(shed, gerr));
         pager.end_graph_step();
 
-        // Grow to 16 pages: pages 1..8 must spill to host-mapped RAM while sink page 0 + newest 7 stay in VRAM!
+        // Grow to 16 pages: pages 1..7 (real data) evict D2H, uninitialized page 8 goes directly to HostMapped
+        // (0 wasted D2H), while sink page 0 + newest 7 (pages 9..15) stay hot in VRAM for BOTH main & MTP KV!
         EXTENSA_ASSERT(pager.ensure_pages(16u, err));
         auto st16 = pager.stats();
         EXTENSA_ASSERT(st16.allocated_pages == 16u);
         EXTENSA_ASSERT(st16.vram_kv_pages == 8u);   // strictly capped at W_hot!
-        EXTENSA_ASSERT(st16.host_kv_pages == 8u);   // pages 1..8 spilled to host-mapped RAM!
-        EXTENSA_ASSERT(st16.host_evictions == 8u);
+        EXTENSA_ASSERT(st16.host_kv_pages == 8u);   // pages 1..8 in host-mapped RAM!
+        EXTENSA_ASSERT(st16.host_evictions == 7u);  // only real pages 1..7 evicted D2H (not uninit page 8!)
         EXTENSA_ASSERT(st16.vram_idx_pages == 16u); // 100% of Indexer K stays in VRAM!
+        EXTENSA_ASSERT(st16.vram_mtp_kv_pages == 8u && st16.host_mtp_kv_pages == 8u);
         EXTENSA_ASSERT(pager.any_host_kv_page());
         EXTENSA_ASSERT(pager.main_kv_residence(0u) == KvPageResidence::Vram);  // sink page 0 preserved!
+        EXTENSA_ASSERT(pager.mtp_kv_residence(0u) == KvPageResidence::Vram);
         for (uint32_t p = 1u; p <= 8u; ++p) {
             EXTENSA_ASSERT(pager.main_kv_residence(p) == KvPageResidence::HostMapped);
+            EXTENSA_ASSERT(pager.mtp_kv_residence(p) == KvPageResidence::HostMapped);
             EXTENSA_ASSERT(pager.main_idx_residence(p) == KvPageResidence::Vram);
         }
         for (uint32_t p = 9u; p < 16u; ++p) {
             EXTENSA_ASSERT(pager.main_kv_residence(p) == KvPageResidence::Vram);
+            EXTENSA_ASSERT(pager.mtp_kv_residence(p) == KvPageResidence::Vram);
         }
 
         // Device pointer table base addresses are immutable (0 CUDA graph recapture needed!).
@@ -359,11 +401,31 @@ void run_elastic_kv_pager_tests() {
             EXTENSA_ASSERT(readback.front() == want && readback[packed_sz / 2u] == want && readback.back() == want);
         }
 
-        // Verify reset() reclaims 100% of carved expert slots back to the MoE cache!
+        // P2 #11: shed_one_vram_kv_page_to_host() shrinks active hot_vram_window() so subsequent growth stays capped!
+        bool shed_ok = false;
+        EXTENSA_ASSERT(pager.shed_one_vram_kv_page_to_host(shed_ok, err) && shed_ok);
+        EXTENSA_ASSERT(pager.hot_vram_window() == 7u);
+        EXTENSA_ASSERT(pager.stats().vram_kv_pages == 7u);
+        EXTENSA_ASSERT(pager.ensure_pages(17u, err));
+        EXTENSA_ASSERT(pager.stats().vram_kv_pages == 7u && pager.hot_vram_window() == 7u);
+
+        // Verify reset() reclaims 100% of carved expert slots and restores hot_vram_window()!
         EXTENSA_ASSERT(pager.reset(err));
         EXTENSA_ASSERT(real_geom.carved_slots == 0u);
         EXTENSA_ASSERT(pager.allocated_pages() == 0u);
+        EXTENSA_ASSERT(pager.hot_vram_window() == 8u);
         EXTENSA_ASSERT(!pager.any_host_kv_page());
+
+        // P2 #10: Bulk ensure_pages(16) from empty (e.g. NVMe/RAM restore) performs ZERO D2H copies!
+        real_geom.d2h_copies = 0u;
+        EXTENSA_ASSERT(pager.ensure_pages(16u, err));
+        EXTENSA_ASSERT(real_geom.d2h_copies == 0u);
+        EXTENSA_ASSERT(pager.stats().vram_kv_pages == 8u && pager.stats().host_kv_pages == 8u);
+        EXTENSA_ASSERT(pager.stats().vram_mtp_kv_pages == 8u && pager.stats().host_mtp_kv_pages == 8u);
+        EXTENSA_ASSERT(pager.main_kv_residence(0u) == KvPageResidence::Vram);
+        EXTENSA_ASSERT(pager.main_kv_residence(1u) == KvPageResidence::HostMapped);
+        EXTENSA_ASSERT(pager.main_kv_residence(15u) == KvPageResidence::Vram);
+
         pager.release();
         EXTENSA_ASSERT(real_geom.host_allocs == real_geom.host_frees);
     }
@@ -486,6 +548,8 @@ void run_mistral5_cache_adapter_tests() {
     EXTENSA_ASSERT(lres.restored_state && !lres.restored_kv);  // live KV untouched, GDP restored!
     EXTENSA_ASSERT(eng.gdp_state.front() == static_cast<uint8_t>(0x40u + 4u));
     EXTENSA_ASSERT(adapter.diagnostics().turn_rewind_hits == 1u);
+    // P2 #13b: rewinding to Turn 5 drops deeper dead-branch anchors (Turns 6..8) so top-3 fresh set stays clean!
+    EXTENSA_ASSERT(adapter.diagnostics().gdp_only_anchors == 5u);
 
     // Restore Turn 8 history as live tip and flush for `--idle-sleep` (persists v3 .kvpg to NVMe!).
     std::fill(eng.gdp_state.begin(), eng.gdp_state.end(), static_cast<uint8_t>(0x77u));
@@ -683,6 +747,809 @@ void run_multi_protocol_continuation_tests() {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// 6. Targeted Red-Team Regression Tests (P0 #1, P1 #2/#3/#5/#6/#7/#8/#9, P2 #11/#12/#13)
+// ---------------------------------------------------------------------------
+void run_redteam_regression_tests() {
+    struct SimEngine {
+        std::vector<uint8_t> gdp_state;
+        int32_t pos{0};
+        uint32_t resets{0};
+        uint32_t restores{0};
+    };
+    auto make_state_ops = [](SimEngine* eng) {
+        Mistral5StateOps ops{};
+        ops.ctx = eng;
+        ops.capture_gdp_state = [](void* raw, std::vector<uint8_t>& out, std::string&) -> bool {
+            out = static_cast<SimEngine*>(raw)->gdp_state;
+            return true;
+        };
+        ops.restore_gdp_state = [](void* raw, const uint8_t* data, uint64_t bytes, int32_t pos, std::string&) -> bool {
+            auto* e = static_cast<SimEngine*>(raw);
+            e->gdp_state.assign(data, data + bytes);
+            e->pos = pos;
+            ++e->restores;
+            return true;
+        };
+        ops.reset_live_state = [](void* raw, std::string&) -> bool {
+            auto* e = static_cast<SimEngine*>(raw);
+            std::fill(e->gdp_state.begin(), e->gdp_state.end(), 0u);
+            e->pos = 0;
+            ++e->resets;
+            return true;
+        };
+        return ops;
+    };
+
+    // --- P0 #1: Tight-RAM restore must NOT use-after-free or evict `ram_best` during outgoing materialization ---
+    {
+        MockKvMemoryBackend mem;
+        mem.init(/*slots=*/16u, /*sbytes=*/3342336ull);
+        Mistral5KvPager pager;
+        Mistral5KvPagerConfig pcfg;
+        pcfg.max_ctx_tokens = 8192u;
+        pcfg.num_dsa_layers = 1u;
+        pcfg.mtp_enabled = false;
+        pcfg.main_layout = KvPageLayout::Fp8Split512_16;
+        pcfg.hot_vram_window_pages = 4u;
+        std::string err;
+        EXTENSA_ASSERT(pager.init(pcfg, mem.ops(), err));
+
+        constexpr uint64_t kGdp = 64ull * 1024ull;
+        const uint64_t pg_bytes = pager.packed_page_bytes(false);  // 660 KiB
+        // Budget fits ONE 2-page branch (~1.4 MiB) cleanly, but NOT TWO 2-page branches (~2.8 MiB)!
+        const uint64_t tight_ram_cap = 2ull * pg_bytes + kGdp + (256ull << 10);
+        EXTENSA_ASSERT(tight_ram_cap < 4ull * pg_bytes);
+
+        SimEngine eng;
+        eng.gdp_state.assign(static_cast<size_t>(kGdp), 0u);
+
+        Mistral5CacheConfig ccfg;
+        ccfg.ram_budget_bytes = tight_ram_cap;
+        ccfg.max_ram_checkpoints = 8u;
+        ccfg.max_turn_anchors = 4u;
+        ccfg.gdp_state_bytes = kGdp;
+        ccfg.min_materialize_tokens = 256u;
+
+        Mistral5CacheAdapter adapter;
+        EXTENSA_ASSERT(adapter.configure(ccfg, &pager, make_state_ops(&eng), err));
+
+        // Materialize Branch A (2,048 tokens) into RAM.
+        std::vector<int32_t> branch_a(2048u);
+        std::iota(branch_a.begin(), branch_a.end(), 10000);
+        EXTENSA_ASSERT(pager.ensure_pages(2u, err));
+        std::vector<uint8_t> pg_a0(static_cast<size_t>(pg_bytes), 0xA1u);
+        std::vector<uint8_t> pg_a1(static_cast<size_t>(pg_bytes), 0xA2u);
+        EXTENSA_ASSERT(pager.import_packed_page(0u, pg_a0.data(), pg_bytes, err));
+        EXTENSA_ASSERT(pager.import_packed_page(1u, pg_a1.data(), pg_bytes, err));
+        std::fill(eng.gdp_state.begin(), eng.gdp_state.end(), 0xAAu);
+        EXTENSA_ASSERT(adapter.capture_checkpoint(branch_a, CheckpointPinRole::Normal, err));
+
+        // Move live engine onto diverging Branch B (2,048 tokens, NOT yet materialized).
+        std::vector<int32_t> branch_b(2048u);
+        std::iota(branch_b.begin(), branch_b.end(), 50000);
+        std::vector<uint8_t> pg_b0(static_cast<size_t>(pg_bytes), 0xB1u);
+        std::vector<uint8_t> pg_b1(static_cast<size_t>(pg_bytes), 0xB2u);
+        EXTENSA_ASSERT(pager.import_packed_page(0u, pg_b0.data(), pg_bytes, err));
+        EXTENSA_ASSERT(pager.import_packed_page(1u, pg_b1.data(), pg_bytes, err));
+        std::fill(eng.gdp_state.begin(), eng.gdp_state.end(), 0xBBu);
+        adapter.note_live_history(branch_b);
+
+        // Request matching Branch A triggers outgoing materialization of Branch B before restoring Branch A.
+        // Branch A (`ram_best`) MUST stay protected & alive (no UAF, no eviction of restore target!).
+        std::vector<int32_t> probe_a = branch_a;
+        probe_a.push_back(999999);
+        kit::PrefixLookupResult lres;
+        EXTENSA_ASSERT(adapter.lookup_and_restore(probe_a, /*allow_exact=*/false, lres, err, {},
+                                                  /*materialize_outgoing_on_diverge=*/true));
+        EXTENSA_ASSERT(lres.mode == kit::PrefixCacheHitMode::RadixRam);
+        EXTENSA_ASSERT(lres.matched_tokens == 2048u);
+        EXTENSA_ASSERT(eng.gdp_state.front() == 0xAAu && eng.gdp_state.back() == 0xAAu);
+        std::vector<uint8_t> rb(static_cast<size_t>(pg_bytes));
+        EXTENSA_ASSERT(pager.export_packed_page(0u, rb.data(), pg_bytes, err));
+        EXTENSA_ASSERT(rb.front() == 0xA1u && rb.back() == 0xA1u);
+        EXTENSA_ASSERT(pager.export_packed_page(1u, rb.data(), pg_bytes, err));
+        EXTENSA_ASSERT(rb.front() == 0xA2u && rb.back() == 0xA2u);
+
+        // Branch A must still be resident in RAM (not evicted during its own restore).
+        adapter.invalidate_live_kv();
+        kit::PrefixLookupResult lres2;
+        EXTENSA_ASSERT(adapter.lookup_and_restore(probe_a, /*allow_exact=*/false, lres2, err, {}, false));
+        EXTENSA_ASSERT(lres2.mode == kit::PrefixCacheHitMode::RadixRam && lres2.matched_tokens == 2048u);
+        adapter.close();
+    }
+
+    // --- P1 #2: Materialized leaf with descendant GDP anchor stays protected (not Tier 0) & spills to NVMe ---
+    {
+        // (a) Direct eviction-tier & victim_is_leaf check.
+        RadixPrefixCache cache;
+        auto mk = [&](std::vector<int32_t> toks, CheckpointPinRole role, bool state_only) {
+            auto cp = std::make_unique<PrefixCheckpoint>();
+            cp->tokens = std::move(toks);
+            cp->pos = static_cast<int32_t>(cp->tokens.size());
+            cp->state_bytes.assign(1024u, 0x33u);
+            cp->state_only_live_kv = state_only;
+            cp->live_kv_epoch = 1u;
+            cp->pin_role = role;
+            cp->last_used_seq = cache.next_lru();
+            return cp;
+        };
+        const std::vector<int32_t> t_root = {1, 2};
+        const std::vector<int32_t> t_cold = {1, 2, 99};          // older cold leaf (Tier 1)
+        const std::vector<int32_t> t_mid = {1, 2, 10};           // superseded middle chain node (Tier 0)
+        const std::vector<int32_t> t_leaf_gdp = {1, 2, 10, 20};  // materialized leaf with descendant GDP anchor
+        const std::vector<int32_t> t_gdp = {1, 2, 10, 20, 30};   // state_only_live_kv TurnAnchor
+
+        cache.insert(mk(t_root, CheckpointPinRole::Root, false));
+        cache.insert(mk(t_cold, CheckpointPinRole::Normal, false));
+        cache.insert(mk(t_mid, CheckpointPinRole::Normal, false));
+        cache.insert(mk(t_leaf_gdp, CheckpointPinRole::Normal, false));
+        cache.insert(mk(t_gdp, CheckpointPinRole::TurnAnchor, true));
+
+        std::vector<std::pair<std::vector<int32_t>, bool>> evicted;
+        auto on_ev = [&](const PrefixCheckpoint& cp, bool is_leaf) { evicted.emplace_back(cp.tokens, is_leaf); };
+
+        // Evict 5 -> 4: t_mid (Tier 0) must go first with is_leaf=false; t_leaf_gdp stays protected!
+        EXTENSA_ASSERT(cache.evict_to_budget(4u, 64ull << 20, nullptr, on_ev));
+        EXTENSA_ASSERT(evicted.size() == 1u && evicted[0].first == t_mid && evicted[0].second == false);
+        EXTENSA_ASSERT(cache.find_exact(t_leaf_gdp) != nullptr);
+
+        // Evict 4 -> 3: older t_cold (Tier 1) goes next; newer t_leaf_gdp STILL stays protected!
+        EXTENSA_ASSERT(cache.evict_to_budget(3u, 64ull << 20, nullptr, on_ev));
+        EXTENSA_ASSERT(evicted.size() == 2u && evicted[1].first == t_cold && evicted[1].second == true);
+        EXTENSA_ASSERT(cache.find_exact(t_leaf_gdp) != nullptr);
+
+        // Evict 3 -> 2: t_leaf_gdp finally evicts with is_leaf=true so NVMe spill fires!
+        EXTENSA_ASSERT(cache.evict_to_budget(2u, 64ull << 20, nullptr, on_ev));
+        EXTENSA_ASSERT(evicted.size() == 3u && evicted[2].first == t_leaf_gdp && evicted[2].second == true);
+
+        // (b) End-to-end NVMe spill when materialized leaf with descendant GDP anchor is evicted.
+        extensa::tests::TempDir dir("extensa-m5-p1-2-spill");
+        MockKvMemoryBackend mem;
+        mem.init(/*slots=*/16u, /*sbytes=*/3342336ull);
+        Mistral5KvPager pager;
+        Mistral5KvPagerConfig pcfg;
+        pcfg.max_ctx_tokens = 8192u;
+        pcfg.num_dsa_layers = 1u;
+        pcfg.mtp_enabled = false;
+        pcfg.hot_vram_window_pages = 2u;
+        std::string err;
+        EXTENSA_ASSERT(pager.init(pcfg, mem.ops(), err));
+
+        constexpr uint64_t kGdp = 32ull * 1024ull;
+        const uint64_t pg_bytes = pager.packed_page_bytes(false);
+        SimEngine eng;
+        eng.gdp_state.assign(static_cast<size_t>(kGdp), 0x51u);
+
+        Mistral5CacheConfig ccfg;
+        // Budget fits 1 materialized 1-page leaf + 1 GDP anchor, NOT 2 materialized leaves.
+        ccfg.ram_budget_bytes = pg_bytes + 3ull * kGdp + (128ull << 10);
+        ccfg.max_ram_checkpoints = 8u;
+        ccfg.max_turn_anchors = 4u;
+        ccfg.model_fingerprint = 0x22222222ull;
+        ccfg.gdp_state_bytes = kGdp;
+        ccfg.disk_opts.dir = dir.path().string();
+        ccfg.disk_opts.disk_budget_bytes = 64ull << 20;
+        ccfg.disk_opts.min_persist_tokens = 1024u;
+        ccfg.disk_opts.write_mode = DiskPrefixCacheWriteMode::Lazy;
+
+        Mistral5CacheAdapter adapter;
+        EXTENSA_ASSERT(adapter.configure(ccfg, &pager, make_state_ops(&eng), err,
+                                         [](const std::string&, uint64_t& avail) {
+                                             avail = 16ull << 30;
+                                             return true;
+                                         }));
+        std::vector<int32_t> leaf1(1024u);
+        std::iota(leaf1.begin(), leaf1.end(), 100);
+        EXTENSA_ASSERT(pager.ensure_pages(2u, err));
+        std::vector<uint8_t> pg0(static_cast<size_t>(pg_bytes), 0x61u);
+        EXTENSA_ASSERT(pager.import_packed_page(0u, pg0.data(), pg_bytes, err));
+        EXTENSA_ASSERT(adapter.capture_checkpoint(leaf1, CheckpointPinRole::Normal, err));
+
+        // Capture a descendant state_only_live_kv GDP anchor beneath leaf1!
+        std::vector<int32_t> anchor1 = leaf1;
+        for (int i = 0; i < 128; ++i) anchor1.push_back(5000 + i);
+        adapter.note_live_history(anchor1);
+        EXTENSA_ASSERT(adapter.capture_turn_anchor(anchor1, err));
+        EXTENSA_ASSERT(adapter.radix_cache_stats().disk_saves == 0u);
+
+        // Insert diverging leaf2 -> forces eviction of leaf1, which MUST spill to NVMe!
+        std::vector<int32_t> leaf2(1024u);
+        std::iota(leaf2.begin(), leaf2.end(), 90000);
+        EXTENSA_ASSERT(adapter.capture_checkpoint(leaf2, CheckpointPinRole::Normal, err));
+        EXTENSA_ASSERT(adapter.radix_cache_stats().disk_saves >= 1u);
+
+        // Confirm leaf1 restores from NVMe!
+        adapter.invalidate_live_kv();
+        std::vector<int32_t> probe1 = leaf1;
+        probe1.push_back(777);
+        kit::PrefixLookupResult lres;
+        EXTENSA_ASSERT(adapter.lookup_and_restore(probe1, false, lres, err, {}, false));
+        EXTENSA_ASSERT(lres.mode == kit::PrefixCacheHitMode::RadixNvme && lres.matched_tokens == 1024u);
+        adapter.close();
+    }
+
+    // --- P1 #3: 9th turn anchor evicts oldest anchor BEFORE reserve_transaction() -> 0 SSD spills ---
+    {
+        extensa::tests::TempDir dir("extensa-m5-p1-3-turn9");
+        MockKvMemoryBackend mem;
+        mem.init(/*slots=*/16u, /*sbytes=*/3342336ull);
+        Mistral5KvPager pager;
+        Mistral5KvPagerConfig pcfg;
+        pcfg.max_ctx_tokens = 16384u;
+        pcfg.num_dsa_layers = 1u;
+        pcfg.mtp_enabled = false;
+        pcfg.hot_vram_window_pages = 4u;
+        std::string err;
+        EXTENSA_ASSERT(pager.init(pcfg, mem.ops(), err));
+
+        constexpr uint64_t kGdp = 64ull * 1024ull;
+        const uint64_t pg_bytes = pager.packed_page_bytes(false);
+        SimEngine eng;
+        eng.gdp_state.assign(static_cast<size_t>(kGdp), 0x44u);
+
+        // Tight budget: fits 1 materialized 1-page leaf + 8 GDP anchors (sum tokens <= 8800*4 = 35,200 B),
+        // NOT 1 leaf + 9 GDP anchors (9 * 64 KiB + 36,000 B)!
+        const uint64_t leaf_total = pg_bytes + kGdp + 4096ull;
+        const uint64_t budget = leaf_total + 8ull * kGdp + 48000ull;
+        EXTENSA_ASSERT(budget < leaf_total + 9ull * kGdp + 36000ull);
+
+        Mistral5CacheConfig ccfg;
+        ccfg.ram_budget_bytes = budget;
+        ccfg.max_ram_checkpoints = 8u;
+        ccfg.max_turn_anchors = 8u;
+        ccfg.model_fingerprint = 0x33333333ull;
+        ccfg.gdp_state_bytes = kGdp;
+        ccfg.disk_opts.dir = dir.path().string();
+        ccfg.disk_opts.disk_budget_bytes = 64ull << 20;
+        ccfg.disk_opts.min_persist_tokens = 1024u;
+        ccfg.disk_opts.write_mode = DiskPrefixCacheWriteMode::Lazy;
+
+        Mistral5CacheAdapter adapter;
+        EXTENSA_ASSERT(adapter.configure(ccfg, &pager, make_state_ops(&eng), err,
+                                         [](const std::string&, uint64_t& avail) {
+                                             avail = 16ull << 30;
+                                             return true;
+                                         }));
+        EXTENSA_ASSERT(pager.ensure_pages(3u, err));
+
+        // Capture a materialized leaf on a separate branch.
+        std::vector<int32_t> mat_leaf(1024u);
+        std::iota(mat_leaf.begin(), mat_leaf.end(), 10000);
+        EXTENSA_ASSERT(adapter.capture_checkpoint(mat_leaf, CheckpointPinRole::Normal, err));
+
+        // Capture 9 consecutive turn anchors on the active session.
+        std::vector<int32_t> hist;
+        for (int turn = 0; turn < 9; ++turn) {
+            for (int k = 0; k < 200; ++k) hist.push_back(1000 + turn * 200 + k);
+            adapter.note_live_history(hist);
+            EXTENSA_ASSERT(adapter.capture_turn_anchor(hist, err));
+        }
+
+        // 9th turn anchor MUST drop oldest turn anchor first -> ZERO SSD spills, leaf still in RAM!
+        EXTENSA_ASSERT(adapter.diagnostics().gdp_only_anchors == 8u);
+        EXTENSA_ASSERT(adapter.radix_cache_stats().disk_saves == 0u);
+        EXTENSA_ASSERT(adapter.diagnostics().active_turn_disk_writes == 0u);
+
+        std::vector<int32_t> probe_leaf = mat_leaf;
+        probe_leaf.push_back(42);
+        kit::PrefixLookupResult lres;
+        EXTENSA_ASSERT(adapter.lookup_and_restore(probe_leaf, false, lres, err, {}, false));
+        EXTENSA_ASSERT(lres.mode == kit::PrefixCacheHitMode::RadixRam && lres.matched_tokens == 1024u);
+        adapter.close();
+    }
+
+    // --- P1 #5: include_mtp_in_pages=false must strip MTP from packed pages & match kv_mode ---
+    {
+        extensa::tests::TempDir dir("extensa-m5-p1-5-nomtp");
+        MockKvMemoryBackend mem;
+        mem.init(/*slots=*/24u, /*sbytes=*/3342336ull);
+        Mistral5KvPager pager_mtp;
+        Mistral5KvPagerConfig pcfg;
+        pcfg.max_ctx_tokens = 8192u;
+        pcfg.num_dsa_layers = 1u;
+        pcfg.mtp_enabled = true;
+        pcfg.mtp_fp8_kv = false;
+        pcfg.main_layout = KvPageLayout::Fp8Split512_16;
+        pcfg.hot_vram_window_pages = 2u;
+        std::string err;
+        EXTENSA_ASSERT(pager_mtp.init(pcfg, mem.ops(), err));
+
+        const uint64_t main_only_bytes = pager_mtp.main_kv_page_bytes() + pager_mtp.main_idx_page_bytes();
+        const uint64_t with_mtp_bytes = main_only_bytes + pager_mtp.mtp_kv_page_bytes() + pager_mtp.mtp_idx_page_bytes();
+        EXTENSA_ASSERT(pager_mtp.packed_page_bytes(/*include_mtp=*/false) == main_only_bytes);
+        EXTENSA_ASSERT(pager_mtp.packed_page_bytes(/*include_mtp=*/true) == with_mtp_bytes);
+        EXTENSA_ASSERT(main_only_bytes < with_mtp_bytes);
+
+        constexpr uint64_t kGdp = 32ull * 1024ull;
+        SimEngine eng;
+        eng.gdp_state.assign(static_cast<size_t>(kGdp), 0x55u);
+
+        Mistral5CacheConfig ccfg;
+        ccfg.ram_budget_bytes = 32ull << 20;
+        ccfg.model_fingerprint = 0x55555555ull;
+        ccfg.gdp_state_bytes = kGdp;
+        ccfg.include_mtp_in_pages = false;
+        ccfg.disk_opts.dir = dir.path().string();
+        ccfg.disk_opts.disk_budget_bytes = 64ull << 20;
+        ccfg.disk_opts.min_persist_tokens = 1024u;
+        ccfg.disk_opts.write_mode = DiskPrefixCacheWriteMode::Lazy;
+
+        Mistral5CacheAdapter adapter;
+        EXTENSA_ASSERT(adapter.configure(ccfg, &pager_mtp, make_state_ops(&eng), err,
+                                         [](const std::string&, uint64_t& avail) {
+                                             avail = 16ull << 30;
+                                             return true;
+                                         }));
+        EXTENSA_ASSERT((adapter.kv_mode() & 0x100u) == 0u);
+
+        std::vector<int32_t> toks(1024u);
+        std::iota(toks.begin(), toks.end(), 1);
+        EXTENSA_ASSERT(pager_mtp.ensure_pages(1u, err));
+        std::vector<uint8_t> pg_main(static_cast<size_t>(main_only_bytes), 0x7Au);
+        EXTENSA_ASSERT(pager_mtp.import_packed_page(0u, pg_main.data(), main_only_bytes, err, /*include_mtp=*/false));
+        adapter.note_live_history(toks);
+        uint32_t flushed = 0u;
+        EXTENSA_ASSERT(adapter.flush_for_idle_sleep(err, &flushed) && flushed == 1u);
+        adapter.close();
+
+        // Reload into a pager with mtp_enabled=false -> MUST match .ecpk header & restore bit-exact!
+        MockKvMemoryBackend mem2;
+        mem2.init(/*slots=*/16u, /*sbytes=*/3342336ull);
+        Mistral5KvPager pager_plain;
+        Mistral5KvPagerConfig pcfg2 = pcfg;
+        pcfg2.mtp_enabled = false;
+        EXTENSA_ASSERT(pager_plain.init(pcfg2, mem2.ops(), err));
+
+        std::fill(eng.gdp_state.begin(), eng.gdp_state.end(), 0u);
+        Mistral5CacheAdapter woken;
+        EXTENSA_ASSERT(woken.configure(ccfg, &pager_plain, make_state_ops(&eng), err,
+                                       [](const std::string&, uint64_t& avail) {
+                                           avail = 16ull << 30;
+                                           return true;
+                                       }));
+        std::vector<int32_t> probe = toks;
+        probe.push_back(999);
+        kit::PrefixLookupResult lres;
+        EXTENSA_ASSERT(woken.lookup_and_restore(probe, false, lres, err));
+        EXTENSA_ASSERT(lres.mode == kit::PrefixCacheHitMode::RadixNvme && lres.matched_tokens == 1024u);
+        EXTENSA_ASSERT(eng.gdp_state.front() == 0x55u);
+        std::vector<uint8_t> rb(static_cast<size_t>(main_only_bytes));
+        EXTENSA_ASSERT(pager_plain.export_packed_page(0u, rb.data(), main_only_bytes, err, /*include_mtp=*/false));
+        EXTENSA_ASSERT(rb.front() == 0x7Au && rb.back() == 0x7Au);
+        woken.close();
+    }
+
+    // --- P1 #6: Partial page alloc failure rollback (no leaked VRAM slabs or corrupted counters) ---
+    {
+        // (a) Fail at step 2 (d_kv_pages_ H2D update fails after step 1 main idx & main KV VRAM eviction).
+        MockKvMemoryBackend mem;
+        mem.init(/*slots=*/32u, /*sbytes=*/3342336ull);
+        Mistral5KvPager pager;
+        Mistral5KvPagerConfig pcfg;
+        pcfg.max_ctx_tokens = 8192u;
+        pcfg.num_dsa_layers = 8u;
+        pcfg.mtp_enabled = true;
+        pcfg.hot_vram_window_pages = 2u;
+        pcfg.allow_host_mapped_kv = true;
+        pcfg.allow_host_mapped_mtp_kv = true;
+        std::string err;
+        EXTENSA_ASSERT(pager.init(pcfg, mem.ops(), err));
+        EXTENSA_ASSERT(pager.ensure_pages(2u, err));
+        const auto st2 = pager.stats();
+
+        // For page 2: H2D #1 = d_idx_pages_[2], H2D #2 = d_kv_pages_[1] (victim eviction), H2D #3 = d_kv_pages_[2].
+        // Inject failure on H2D #3 (recycled VRAM ptr must NOT leak, and step 1 idx must roll back!).
+        mem.fail_h2d_on_call = mem.h2d_copies + 3u;
+        EXTENSA_ASSERT(!pager.ensure_pages(3u, err));
+        mem.fail_h2d_on_call = 0u;
+        const auto st_fail = pager.stats();
+        EXTENSA_ASSERT(st_fail.allocated_pages == 2u);
+        EXTENSA_ASSERT(st_fail.vram_idx_pages == st2.vram_idx_pages);
+        EXTENSA_ASSERT(st_fail.vram_mtp_idx_pages == st2.vram_mtp_idx_pages);
+        EXTENSA_ASSERT(st_fail.vram_mtp_kv_pages == st2.vram_mtp_kv_pages);
+        EXTENSA_ASSERT(st_fail.vram_kv_pages + st_fail.host_kv_pages == 2u);
+        EXTENSA_ASSERT(pager.main_idx_residence(2u) == KvPageResidence::Unallocated);
+        EXTENSA_ASSERT(pager.main_kv_residence(2u) == KvPageResidence::Unallocated);
+        EXTENSA_ASSERT(pager.mtp_kv_residence(2u) == KvPageResidence::Unallocated);
+
+        // Retry page 2: must reuse rolled-back idx + recycled VRAM KV slabs with ZERO extra carved slots!
+        const uint32_t carved_after_fail = mem.carved_slots;
+        EXTENSA_ASSERT(pager.ensure_pages(3u, err));
+        EXTENSA_ASSERT(mem.carved_slots == carved_after_fail);
+        EXTENSA_ASSERT(pager.stats().allocated_pages == 3u);
+        EXTENSA_ASSERT(pager.stats().vram_kv_pages == 2u && pager.stats().host_kv_pages == 1u);
+        EXTENSA_ASSERT(pager.stats().vram_idx_pages == 3u);
+        pager.release();
+        EXTENSA_ASSERT(mem.host_allocs == mem.host_frees);
+
+        // (b) Fail at step 3 (MTP KV fails after step 1 main idx, step 2 main KV, AND step 3a MTP idx succeeded).
+        MockKvMemoryBackend mem3;
+        mem3.init(/*slots=*/32u, /*sbytes=*/3342336ull);
+        Mistral5KvPager pager3;
+        Mistral5KvPagerConfig pcfg3 = pcfg;
+        pcfg3.allow_host_mapped_kv = true;
+        pcfg3.allow_host_mapped_mtp_kv = false;  // step 3b fails on page 2 once W_hot=2 MTP VRAM pages are full!
+        EXTENSA_ASSERT(pager3.init(pcfg3, mem3.ops(), err));
+        EXTENSA_ASSERT(pager3.ensure_pages(2u, err));
+        EXTENSA_ASSERT(!pager3.ensure_pages(3u, err));
+        const auto st3_fail = pager3.stats();
+        EXTENSA_ASSERT(st3_fail.allocated_pages == 2u);
+        EXTENSA_ASSERT(st3_fail.vram_idx_pages == 2u);
+        EXTENSA_ASSERT(st3_fail.vram_mtp_idx_pages == 2u);
+        EXTENSA_ASSERT(st3_fail.vram_mtp_kv_pages == 2u);
+        EXTENSA_ASSERT(st3_fail.vram_kv_pages + st3_fail.host_kv_pages == 2u);
+        EXTENSA_ASSERT(pager3.main_idx_residence(2u) == KvPageResidence::Unallocated);
+        EXTENSA_ASSERT(pager3.main_kv_residence(2u) == KvPageResidence::Unallocated);
+        EXTENSA_ASSERT(pager3.mtp_kv_residence(2u) == KvPageResidence::Unallocated);
+        pager3.release();
+        EXTENSA_ASSERT(mem3.host_allocs == mem3.host_frees);
+
+        // (c) P2 #11: max_host_kv_pages enforced on MTP KV too.
+        MockKvMemoryBackend mem4;
+        mem4.init(/*slots=*/32u, /*sbytes=*/3342336ull);
+        Mistral5KvPager pager4;
+        Mistral5KvPagerConfig pcfg4 = pcfg;
+        pcfg4.max_host_kv_pages = 1u;
+        EXTENSA_ASSERT(pager4.init(pcfg4, mem4.ops(), err));
+        EXTENSA_ASSERT(pager4.ensure_pages(3u, err));   // 2 VRAM + 1 host
+        EXTENSA_ASSERT(!pager4.ensure_pages(4u, err));  // exceeds max_host_kv_pages=1
+        EXTENSA_ASSERT(pager4.allocated_pages() == 3u);
+        pager4.release();
+        EXTENSA_ASSERT(mem4.host_allocs == mem4.host_frees);
+    }
+
+    // --- P1 #7, P1 #8(a+b), P2 #12: Tekken compaction, reasoning_content mismatch, sys_prefix_hint & Qwen4 parity ---
+    {
+        const TiktokenTokenizer& tek = make_synthetic_tekken();
+        const TiktokenTokenizer& q4 = make_synthetic_qwen4();
+
+        // P1 #7: Tekken idle [THINK] compaction enabled!
+        EXTENSA_ASSERT(tek.chat_format().supports_idle_think_compact);
+
+        // P2 #12c: Tekken tool args fallback uses ", " and ": " matching tiktoken_bpe.cpp when raw_arguments is empty.
+        {
+            ChatMessage sys{"system", "Sys.", "", {}, "", false, {}, false};
+            ChatMessage usr{"user", "hi", "", {}, "", false, {}, false};
+            ChatMessage asst{"assistant", "Calling.", "", {}, "", false, {}, false};
+            ToolCall tc;
+            tc.name = "read_file";
+            tc.args = {{"a", "1"}, {"b", "hello"}};  // raw_arguments intentionally empty!
+            asst.tool_calls.push_back(tc);
+
+            ChatOptions opts;
+            opts.reasoning_effort = "high";
+            const auto p1 = tek.encode_chat({sys, usr}, opts);
+            const auto suffix = encode_tekken_stripped_assistant_suffix(tek, asst);
+            std::vector<int32_t> combined = p1;
+            combined.insert(combined.end(), suffix.begin(), suffix.end());
+            EXTENSA_ASSERT(combined == tek.encode_chat({sys, usr, asst}, opts));
+        }
+
+        // P1 #8(a) + #8(b) + #7 idle compaction synchronization
+        {
+            TurnContinuationTracker tracker;
+            ChatOptions opts;
+            opts.reasoning_effort = "high";
+            opts.tools = {R"({"name":"read_file","description":"Read","parameters":{"type":"object"}})"};
+
+            ChatMessage sys{"system", "Coding agent.", "", {}, "", false, {}, true};
+            ChatMessage u1{"user", "hello world", "", {}, "", false, {}, true};
+            std::vector<uint32_t> tbounds;
+            std::vector<uint32_t> pbounds;
+            const auto p1 = tek.encode_chat({sys, u1}, opts, &tbounds, &pbounds);
+            EXTENSA_ASSERT(tbounds.size() >= 2u);
+            const uint32_t expected_sys_hint = tbounds[1];  // after system + tools
+
+            // Turn 1 emitted NO reasoning_content ("") and plain content "ok".
+            ConversationTurnSnapshot snap1;
+            snap1.protocol = "anthropic";
+            snap1.messages = {sys, u1};
+            snap1.tools_canonical = opts.tools;
+            snap1.effort = opts.reasoning_effort;
+            snap1.tools_enabled = true;
+            snap1.pre_gen_pos = static_cast<uint32_t>(p1.size());
+            snap1.post_gen_pos = static_cast<uint32_t>(p1.size() + 2u);
+            snap1.sys_prefix_hint = expected_sys_hint;
+            for (uint32_t b : pbounds) {
+                if (b < snap1.pre_gen_pos) snap1.priority_ckpt_hints.push_back(b);
+            }
+            snap1.prompt_tokens = p1;
+            snap1.generated_tokens = tek.encode("ok", false);
+            snap1.emitted_content = "ok";
+            snap1.emitted_reasoning = "";  // empty!
+            snap1.hit_eos = true;
+            tracker.record_turn(snap1);
+
+            // P1 #8(a): Client injects non-empty reasoning_content when emitted reasoning was empty -> MUST NOT MsgContinue!
+            ChatMessage a1_injected{"assistant", "ok", "injected reasoning", {}, "", false, {}, false};
+            ChatMessage u2{"user", "next", "", {}, "", false, {}, false};
+            const auto m_inj = tracker.preview_match({sys, u1, a1_injected, u2}, opts, true, tek);
+            EXTENSA_ASSERT(m_inj.kind != ContinuationKind::MsgContinue);
+
+            // Matching Turn 2 (empty reasoning) WITH cache_breakpoint on a1 and u2 -> preserves sys_prefix_hint & cache_control!
+            ChatMessage a1_clean{"assistant", "ok", "", {}, "", false, {}, true};
+            ChatMessage u2_bp{"user", "step 2", "", {}, "", false, {}, true};
+            ChatMessage u3{"user", "step 3", "", {}, "", false, {}, false};
+            const auto m_ok = tracker.match_and_build({sys, u1, a1_clean, u2_bp, u3}, opts, true, tek);
+            EXTENSA_ASSERT(m_ok.kind == ContinuationKind::MsgContinue);
+            EXTENSA_ASSERT(m_ok.sys_prefix_hint == expected_sys_hint);
+            EXTENSA_ASSERT(!m_ok.priority_ckpt_hints.empty());
+            // Assistant cache_breakpoint position (right after a1_clean + </s>) MUST be in extra_ckpt_hints!
+            const uint32_t asst_end = static_cast<uint32_t>(p1.size() + snap1.generated_tokens.size() + 1u);
+            EXTENSA_ASSERT(std::find(m_ok.extra_ckpt_hints.begin(), m_ok.extra_ckpt_hints.end(), asst_end) !=
+                           m_ok.extra_ckpt_hints.end());
+
+            // Also test sys_prefix_hint fallback inference when snap.sys_prefix_hint == 0!
+            TurnContinuationTracker tracker_infer;
+            snap1.sys_prefix_hint = 0u;
+            tracker_infer.record_turn(snap1);
+            const auto m_inf = tracker_infer.preview_match({sys, u1, a1_clean, u2}, opts, true, tek);
+            EXTENSA_ASSERT(m_inf.kind == ContinuationKind::MsgContinue);
+            EXTENSA_ASSERT(m_inf.sys_prefix_hint == expected_sys_hint);
+
+            // P1 #8(a) on cached history messages_semantically_equal(): record Turn 2 with empty a1 reasoning,
+            // then Turn 3 injects reasoning into historical a1 -> MUST reject Turn 2 snapshot and rewind to Turn 1!
+            ConversationTurnSnapshot snap2;
+            snap2.protocol = "anthropic";
+            snap2.messages = {sys, u1, a1_clean, u2};
+            snap2.tools_canonical = opts.tools;
+            snap2.effort = opts.reasoning_effort;
+            snap2.tools_enabled = true;
+            snap2.prompt_tokens = m_ok.prompt_ids;
+            snap2.pre_gen_pos = static_cast<uint32_t>(m_ok.prompt_ids.size());
+            snap2.generated_tokens = tek.encode("ok2", false);
+            snap2.post_gen_pos = snap2.pre_gen_pos + static_cast<uint32_t>(snap2.generated_tokens.size());
+            snap2.emitted_content = "ok2";
+            snap2.hit_eos = true;
+            tracker.record_turn(snap2);
+
+            ChatMessage a2_clean{"assistant", "ok2", "", {}, "", false, {}, false};
+            const auto m_hist_inj = tracker.preview_match({sys, u1, a1_injected, u2, a2_clean, u3}, opts, true, tek);
+            EXTENSA_ASSERT(m_hist_inj.kind == ContinuationKind::TurnRewind);
+            EXTENSA_ASSERT(m_hist_inj.rewind_pos == snap1.pre_gen_pos);
+
+            // P1 #7: on_idle_compacted() keeps stripped Tekken MsgContinue working & rejects non-empty rc!
+            TurnContinuationTracker compact_tracker;
+            ConversationTurnSnapshot snap_c = snap1;
+            snap_c.emitted_reasoning = "long chain of thought";
+            compact_tracker.record_turn(snap_c);
+            const auto stripped_suf = encode_tekken_stripped_assistant_suffix(tek, a1_clean);
+            compact_tracker.on_idle_compacted(p1, stripped_suf);
+            const auto mc_strip = compact_tracker.preview_match({sys, u1, a1_clean, u2}, opts, true, tek);
+            EXTENSA_ASSERT(mc_strip.kind == ContinuationKind::MsgContinue);
+            const auto mc_rc = compact_tracker.preview_match({sys, u1, a1_injected, u2}, opts, true, tek);
+            EXTENSA_ASSERT(mc_rc.kind != ContinuationKind::MsgContinue);
+        }
+
+        // P2 #12a & #12b: Qwen4 TurnRewind with qwen_effort=="off" + non-empty rc, and saw_user==false parity!
+        {
+            // (12a) qwen_effort == "off" with rewritten assistant having reasoning_content must NOT silently drop rc.
+            TurnContinuationTracker q4_tracker;
+            ChatOptions qopts;
+            qopts.reasoning_effort = "off";
+            qopts.preserve_thinking = true;
+            ChatMessage u1{"user", "hi", "", {}, "", false, {}, false};
+            const auto qp1 = q4.encode_chat({u1}, qopts);
+
+            ConversationTurnSnapshot qsnap;
+            qsnap.protocol = "openai";
+            qsnap.messages = {u1};
+            qsnap.effort = "off";
+            qsnap.tools_enabled = false;
+            qsnap.pre_gen_pos = static_cast<uint32_t>(qp1.size());
+            qsnap.post_gen_pos = qsnap.pre_gen_pos + 2u;
+            qsnap.prompt_tokens = qp1;
+            qsnap.generated_tokens = q4.encode("ok", false);
+            qsnap.emitted_content = "ok";
+            qsnap.hit_eos = true;
+            q4_tracker.record_turn(qsnap);
+
+            ChatMessage a1_with_rc{"assistant", "rewritten", "must keep reasoning", {}, "", false, {}, false};
+            ChatMessage u2{"user", "next", "", {}, "", false, {}, false};
+            const auto qr = q4_tracker.preview_match({u1, a1_with_rc, u2}, qopts, false, q4);
+            EXTENSA_ASSERT(qr.kind == ContinuationKind::None);  // falls back to full encode_chat preserving rc!
+
+            // (12b) saw_user == false (system + assistant only) matches encode_chat_qwen4 (last_user = -1)!
+            TurnContinuationTracker q4_nouser;
+            ChatOptions qopts_hi;
+            qopts_hi.reasoning_effort = "high";
+            qopts_hi.preserve_thinking = false;
+            ChatMessage sys{"system", "Only system.", "", {}, "", false, {}, false};
+            const auto qp_sys = q4.encode_chat({sys}, qopts_hi);
+            ConversationTurnSnapshot qsnap_sys;
+            qsnap_sys.protocol = "openai";
+            qsnap_sys.messages = {sys};
+            qsnap_sys.effort = "high";
+            qsnap_sys.tools_enabled = false;
+            qsnap_sys.pre_gen_pos = static_cast<uint32_t>(qp_sys.size());
+            qsnap_sys.post_gen_pos = qsnap_sys.pre_gen_pos + 2u;
+            qsnap_sys.prompt_tokens = qp_sys;
+            qsnap_sys.generated_tokens = q4.encode("old", false);
+            qsnap_sys.emitted_content = "old";
+            qsnap_sys.hit_eos = true;
+            q4_nouser.record_turn(qsnap_sys);
+
+            ChatMessage a_rc{"assistant", "new", "keep me", {}, "", false, {}, false};
+            ChatMessage tr{"tool", "res", "", {}, "", false, {}, false};
+            const std::vector<ChatMessage> inc = {sys, a_rc, tr};
+            const auto qr_nouser = q4_nouser.preview_match(inc, qopts_hi, false, q4);
+            EXTENSA_ASSERT(qr_nouser.kind == ContinuationKind::TurnRewind);
+            EXTENSA_ASSERT(qr_nouser.prompt_ids == q4.encode_chat(inc, qopts_hi));
+        }
+    }
+
+    // --- P1 #9 & P2 #13(a+c): Multimodal image_spans prevent KV sharing, fallback to text ancestor, clear(true) ---
+    {
+        extensa::tests::TempDir dir("extensa-m5-p1-9-p2-13");
+        MockKvMemoryBackend mem;
+        mem.init(/*slots=*/16u, /*sbytes=*/3342336ull);
+        Mistral5KvPager pager;
+        Mistral5KvPagerConfig pcfg;
+        pcfg.max_ctx_tokens = 8192u;
+        pcfg.num_dsa_layers = 1u;
+        pcfg.mtp_enabled = false;
+        pcfg.hot_vram_window_pages = 4u;
+        std::string err;
+        EXTENSA_ASSERT(pager.init(pcfg, mem.ops(), err));
+
+        constexpr uint64_t kGdp = 32ull * 1024ull;
+        const uint64_t pg_bytes = pager.packed_page_bytes(false);
+        SimEngine eng;
+        eng.gdp_state.assign(static_cast<size_t>(kGdp), 0x11u);
+
+        Mistral5CacheConfig ccfg;
+        ccfg.ram_budget_bytes = 64ull << 20;
+        ccfg.model_fingerprint = 0x99999999ull;
+        ccfg.gdp_state_bytes = kGdp;
+        ccfg.disk_opts.dir = dir.path().string();
+        ccfg.disk_opts.disk_budget_bytes = 64ull << 20;
+        ccfg.disk_opts.min_persist_tokens = 1024u;
+        ccfg.disk_opts.write_mode = DiskPrefixCacheWriteMode::Lazy;
+
+        kit::PrefixCacheCoordinator coord;
+        kit::PrefixCacheCoordinatorConfig kcfg;
+        kcfg.ram_budget_bytes = ccfg.ram_budget_bytes;
+        kcfg.max_ram_checkpoints = 16u;
+        kcfg.max_turn_anchors = 8u;
+        kcfg.kv_page_tokens = Mistral5KvPager::kPageTokens;
+        kcfg.kv_page_bytes = pg_bytes;
+        kcfg.state_bytes = kGdp;
+        DiskPrefixCacheContext dctx;
+        dctx.model_fingerprint = ccfg.model_fingerprint;
+        dctx.kv_mode = encode_mistral5_kv_mode(pcfg.main_layout, false, false, false);
+        dctx.state_bytes = kGdp;
+        dctx.kv_page_bytes = pg_bytes;
+        EXTENSA_ASSERT(coord.configure(kcfg, ccfg.disk_opts, dctx, err,
+                                       [](const std::string&, uint64_t& avail) {
+                                           avail = 16ull << 30;
+                                           return true;
+                                       }));
+
+        struct PairCtx {
+            Mistral5KvPager* pager;
+            SimEngine* eng;
+        } pctx{&pager, &eng};
+        kit::PrefixCacheOps ops{};
+        ops.ctx = &pctx;
+        ops.capture_state = [](void* raw, std::vector<uint8_t>& out, std::vector<uint8_t>& df, std::string&) -> bool {
+            df.clear();
+            out = static_cast<PairCtx*>(raw)->eng->gdp_state;
+            return true;
+        };
+        ops.restore_state = [](void* raw, const uint8_t* s, uint64_t n, const uint8_t*, uint64_t, int32_t pos,
+                               std::string&) -> bool {
+            auto* c = static_cast<PairCtx*>(raw);
+            c->eng->gdp_state.assign(s, s + n);
+            c->eng->pos = pos;
+            return true;
+        };
+        ops.export_kv_page = [](void* raw, uint32_t pg, uint8_t* dst, uint64_t n, std::string& e) -> bool {
+            return static_cast<PairCtx*>(raw)->pager->export_packed_page(pg, dst, n, e, false);
+        };
+        ops.prepare_kv_pages = [](void* raw, uint32_t npg, std::string& e) -> bool {
+            auto* pg = static_cast<PairCtx*>(raw)->pager;
+            return pg->reset(e) && pg->ensure_pages(npg, e);
+        };
+        ops.import_kv_page = [](void* raw, uint32_t pg, const uint8_t* src, uint64_t n, std::string& e) -> bool {
+            return static_cast<PairCtx*>(raw)->pager->import_packed_page(pg, src, n, e, false);
+        };
+        ops.reset_live = [](void* raw, std::string& e) -> bool {
+            auto* c = static_cast<PairCtx*>(raw);
+            std::fill(c->eng->gdp_state.begin(), c->eng->gdp_state.end(), 0u);
+            return c->pager->reset(e);
+        };
+
+        // 1. Pure-text ancestor T0 at 1,024 tokens (page 0 = 0x11).
+        std::vector<int32_t> t0(1024u);
+        std::iota(t0.begin(), t0.end(), 100);
+        EXTENSA_ASSERT(pager.ensure_pages(3u, err));
+        std::vector<uint8_t> pg_text(static_cast<size_t>(pg_bytes), 0x11u);
+        EXTENSA_ASSERT(pager.import_packed_page(0u, pg_text.data(), pg_bytes, err));
+        EXTENSA_ASSERT(coord.capture_checkpoint(t0, ops, CheckpointPinRole::Normal, err));
+
+        // 2. Multimodal checkpoint M_A at 2,048 tokens with Image A at [1100..1164), page 1 = 0xAA.
+        std::vector<int32_t> m_a = t0;
+        for (int i = 0; i < 1024; ++i) m_a.push_back(2000 + i);
+        const std::vector<ImageSpanKey> spans_a = {{1100u, 64u, 0xAAAAull, 0x1111ull}};
+        std::vector<uint8_t> pg_a1(static_cast<size_t>(pg_bytes), 0xAAu);
+        EXTENSA_ASSERT(pager.import_packed_page(1u, pg_a1.data(), pg_bytes, err));
+        std::fill(eng.gdp_state.begin(), eng.gdp_state.end(), 0xAAu);
+        EXTENSA_ASSERT(coord.capture_checkpoint(m_a, ops, CheckpointPinRole::Normal, err, spans_a));
+
+        // P2 #13a: Lookup with IDENTICAL tokens to M_A + suffix but Image B -> MUST fall back to text-only T0 (1,024)!
+        std::vector<int32_t> m_b = m_a;
+        for (int i = 0; i < 1024; ++i) m_b.push_back(4000 + i);
+        const std::vector<ImageSpanKey> spans_b = {{1100u, 64u, 0xBBBBull, 0x2222ull}};
+        kit::PrefixLookupResult mm_res;
+        EXTENSA_ASSERT(coord.lookup_and_restore(m_b, false, ops, mm_res, err, spans_b, false));
+        EXTENSA_ASSERT(mm_res.mode == kit::PrefixCacheHitMode::RadixRam);
+        EXTENSA_ASSERT(mm_res.matched_tokens == 1024u);  // fell back to T0 instead of Cold!
+        EXTENSA_ASSERT(eng.gdp_state.front() == 0x11u);
+
+        // P1 #9: Capturing M_B (same [IMG] token IDs on [0..2048), DIFFERENT Image B!) MUST NOT share M_A's page 1!
+        EXTENSA_ASSERT(pager.ensure_pages(3u, err));
+        std::vector<uint8_t> pg_b1(static_cast<size_t>(pg_bytes), 0xBBu);
+        std::vector<uint8_t> pg_b2(static_cast<size_t>(pg_bytes), 0xCCu);
+        EXTENSA_ASSERT(pager.import_packed_page(0u, pg_text.data(), pg_bytes, err));
+        EXTENSA_ASSERT(pager.import_packed_page(1u, pg_b1.data(), pg_bytes, err));
+        EXTENSA_ASSERT(pager.import_packed_page(2u, pg_b2.data(), pg_bytes, err));
+        std::fill(eng.gdp_state.begin(), eng.gdp_state.end(), 0xBBu);
+        EXTENSA_ASSERT(coord.capture_checkpoint(m_b, ops, CheckpointPinRole::Normal, err, spans_b));
+
+        const PrefixCheckpoint* cp_t0 = coord.radix().find_exact(t0);
+        const PrefixCheckpoint* cp_ma = coord.radix().find_exact(m_a);
+        const PrefixCheckpoint* cp_mb = coord.radix().find_exact(m_b);
+        EXTENSA_ASSERT(cp_t0 && cp_ma && cp_mb);
+        // Page 0 (pure text before image) IS shared with T0, while Page 1 MUST NOT be shared with M_A!
+        EXTENSA_ASSERT(cp_mb->kv_page_data[0].get() == cp_t0->kv_page_data[0].get());
+        EXTENSA_ASSERT(cp_mb->kv_page_data[1].get() != cp_ma->kv_page_data[1].get());
+        EXTENSA_ASSERT(cp_mb->kv_page_data[1]->front() == 0xBBu);
+        EXTENSA_ASSERT(cp_ma->kv_page_data[1]->front() == 0xAAu);
+
+        // P2 #13c: clear(true) clears disk entries while keeping disk cache open & usable!
+        uint32_t flushed = 0u;
+        EXTENSA_ASSERT(coord.flush_for_idle_sleep(&ops, err, &flushed));
+        EXTENSA_ASSERT(coord.stats().disk_enabled && coord.stats().disk_checkpoints >= 1u && coord.stats().disk_bytes > 0u);
+
+        coord.clear(/*clear_disk=*/true);
+        const auto st_cleared = coord.stats();
+        EXTENSA_ASSERT(st_cleared.disk_enabled);          // disk cache stays enabled!
+        EXTENSA_ASSERT(st_cleared.disk_checkpoints == 0u);
+        EXTENSA_ASSERT(st_cleared.disk_bytes == 0u);
+
+        // Old entry T0 is gone from both RAM and disk.
+        std::vector<int32_t> probe_t0 = t0;
+        probe_t0.push_back(555);
+        kit::PrefixLookupResult cleared_res;
+        EXTENSA_ASSERT(coord.lookup_and_restore(probe_t0, false, ops, cleared_res, err, {}, false));
+        EXTENSA_ASSERT(cleared_res.mode == kit::PrefixCacheHitMode::Cold);
+
+        // Disk cache remains usable: save a new checkpoint after clear(true) and restore it from NVMe!
+        std::vector<int32_t> fresh_toks(1024u);
+        std::iota(fresh_toks.begin(), fresh_toks.end(), 70000);
+        EXTENSA_ASSERT(pager.ensure_pages(1u, err));
+        std::vector<uint8_t> pg_fresh(static_cast<size_t>(pg_bytes), 0xFEu);
+        EXTENSA_ASSERT(pager.import_packed_page(0u, pg_fresh.data(), pg_bytes, err));
+        std::fill(eng.gdp_state.begin(), eng.gdp_state.end(), 0xEEu);
+        coord.note_live_history(fresh_toks);
+        uint32_t flushed2 = 0u;
+        EXTENSA_ASSERT(coord.flush_for_idle_sleep(&ops, err, &flushed2) && flushed2 == 1u);
+        EXTENSA_ASSERT(coord.stats().disk_enabled && coord.stats().disk_checkpoints == 1u);
+
+        // Drop RAM only (clear_disk=false) -> fresh_toks MUST hit RadixNvme!
+        coord.clear(/*clear_disk=*/false);
+        std::vector<int32_t> probe_fresh = fresh_toks;
+        probe_fresh.push_back(888);
+        kit::PrefixLookupResult nvme_res;
+        EXTENSA_ASSERT(coord.lookup_and_restore(probe_fresh, false, ops, nvme_res, err, {}, false));
+        EXTENSA_ASSERT(nvme_res.mode == kit::PrefixCacheHitMode::RadixNvme && nvme_res.matched_tokens == 1024u);
+        EXTENSA_ASSERT(eng.gdp_state.front() == 0xEEu);
+        coord.close();
+    }
+}
+
 }  // namespace
 
 void test_mistral5_radix_pager() {
@@ -691,5 +1558,6 @@ void test_mistral5_radix_pager() {
     run_elastic_kv_pager_tests();
     run_mistral5_cache_adapter_tests();
     run_multi_protocol_continuation_tests();
-    std::printf("[PASS] mistral5_radix_pager (semantic JSON, LIFO Radix, elastic W_hot/HostKV, lazy NVMe, 3-proto continuation)\n");
+    run_redteam_regression_tests();
+    std::printf("[PASS] mistral5_radix_pager (semantic JSON, LIFO Radix, elastic W_hot/HostKV, lazy NVMe, 3-proto continuation, redteam regressions)\n");
 }
