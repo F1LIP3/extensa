@@ -358,8 +358,8 @@ void test_prefix_completion() {
   CHECK_EQ(char_text(out, n).substr(0, 11), ",\n\"id\": 103");
 }
 
-// WAR WAVE 3.5: periodic row-stride multi-counter prediction on the struct.ids patterns from
-// the Electra run. Two real patterns from struct_1024_sample.txt:
+// Periodic row-stride multi-counter prediction on the struct.ids patterns from
+// the RTX 5090 run. Two real patterns from struct_1024_sample.txt:
 //
 // 1. [THINK] arithmetic table: "1 7\n2 14\n3 21\n..." — two independent counters per row
 //    (+1 and +7), period P=1. Each row is ~4-6 bytes.

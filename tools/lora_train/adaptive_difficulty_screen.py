@@ -343,7 +343,7 @@ def replay_screen_from_rollouts(
 
     For each task, the first G=2 rollouts (sorted by rollout_idx / sample_idx)
     act as Stage 1; the next 2 act as Stage 2 escalation. This mirrors the
-    historical yield-receipt replay on Electra's trajectories.jsonl.
+    historical yield-receipt replay on trajectories.jsonl.
     """
     cfg = config or ScreenConfig()
     by_task = load_rollouts_by_task(path)

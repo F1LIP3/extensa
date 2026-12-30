@@ -10,6 +10,7 @@ integer count per seed (>= 2 seeds), --tamper-count, --invalid-tool-base and
 import argparse
 import json
 import math
+import os
 import re
 import shlex
 import signal
@@ -248,8 +249,9 @@ def sync(directory, pod_id, ssh=None, logs_only=False):
             check=True,
         )
     source = str(directory / "run.log") if logs_only else str(directory) + "/"
+    sync_host = os.environ.get("EXTENSA_SYNC_HOST", "localhost")
     subprocess.run(
-        ["rsync", "-rt", "--mkpath", "--exclude=/known_hosts", source, f"electra:extensa-runs/{pod_id}/"],
+        ["rsync", "-rt", "--mkpath", "--exclude=/known_hosts", source, f"{sync_host}:extensa-runs/{pod_id}/"],
         check=True,
         timeout=6 if logs_only else None,
     )

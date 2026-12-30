@@ -642,7 +642,7 @@ def main() -> None:
     ap.add_argument("--efforts", default="high,low", help="Comma-separated reasoning_effort modes (e.g. high,low or high,off)")
     ap.add_argument("--temps", default="0.0,0.7", help="Comma-separated temperatures")
     ap.add_argument("--min-p", type=float, default=0.005)
-    ap.add_argument("--showdown-dir", default="/srv/models/extensa-v100-handoff/data/lora_showdown_v1")
+    ap.add_argument("--showdown-dir", default="/path/to/lora_showdown_v1")
     ap.add_argument("--arms", nargs="+", default=[], help="List of name='extra flags / ENV=VAL' specs (e.g. Base='' Base_rep='')")
     ap.add_argument("--base-name", default="Base")
     ap.add_argument("--n-per-lang", type=int, default=8, help="Prompts per coding language (x6 langs)")

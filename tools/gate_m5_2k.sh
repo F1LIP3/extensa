@@ -1,24 +1,25 @@
 #!/usr/bin/env bash
-# Reusable M1 2K Long-Context Precision Gate for NemoChonk Nano (Mistral 5) on Electra.
+# Reusable M1 2K Long-Context Precision Gate for Mistral 5 Nano (RTX 5090).
 #
 # Runs dump-logits on real2200.ids (rows 1950..2199, ctx=4096, --no-mtp) and scores
-# against /srv/models/mistral5-handoff/refs/m5-long-gold.f32 and same-binary native+bf16kv.
+# against a persisted reference .f32 (GOLD2K) and same-binary native+bf16kv.
 #
-# Usage (directly on Electra):
-#   bash tools/gate_m5_2k.sh                  # Fast 2-arm gate (~55s): native+bf16kv + default hybrid+fp8kv
+# Usage:
+#   MODEL=/path/to/model GOLD2K=/path/to/m5-long-gold.f32 IDS2K=/path/to/real2200.ids bash tools/gate_m5_2k.sh
 #   CHECK_DP4A1=1 bash tools/gate_m5_2k.sh    # Also gate EXTENSA_Q6_DP4A=1 (~77s)
 #   bash tools/gate_m5_2k.sh --full           # Full 2x2 + KEEP_BF16 + mxfp8 ablation (~3 min)
 #
-# Usage from an outer runner that already holds /tmp/electra-gpu.lock:
+# Usage from an outer runner that already holds GPU_LOCK:
 #   EXTENSA_BIN=./build/extensa SKIP_LOCK=1 bash tools/gate_m5_2k.sh
 #
 # Environment overrides:
 #   EXTENSA_BIN / BIN       Path to extensa binary (default: <repo>/build/extensa)
-#   MODEL                   Path to model dir (default: /srv/models/nemochonk-nano-95b-a7b)
-#   GOLD2K                  Path to 2K reference .f32 (default: /srv/models/mistral5-handoff/refs/m5-long-gold.f32)
-#   IDS2K                   Path to 2200-tok prompt ids (default: /srv/models/mistral5-handoff/tools/real2200.ids)
-#   PY                      Python with numpy (default: Electra venv if present, else python3)
-#   SKIP_LOCK               Set to 1 if caller already holds /tmp/electra-gpu.lock & stopped extensa.service
+#   MODEL                   Path to model dir (required; default placeholder: /path/to/model)
+#   GOLD2K                  Path to 2K reference .f32 (default placeholder: /path/to/m5-long-gold.f32)
+#   IDS2K                   Path to 2200-tok prompt ids (default placeholder: /path/to/real2200.ids)
+#   PY                      Python with numpy (default: python3)
+#   GPU_LOCK                Lock file path (default: /tmp/extensa-gpu.lock)
+#   SKIP_LOCK               Set to 1 if caller already holds GPU_LOCK & stopped extensa.service
 #   CHECK_DP4A1             Set to 1 to also gate EXTENSA_Q6_DP4A=1 default hybrid+fp8kv
 #   EXTENSA_Q6_DP4A         DP4A setting for the primary default arm (default: 0)
 set -uo pipefail
@@ -29,7 +30,7 @@ while [ $# -gt 0 ]; do
         --full) FULL_MODE=1; shift ;;
         --dp4a1) CHECK_DP4A1=1; shift ;;
         -h|--help)
-            sed -n '2,23p' "$0"
+            sed -n '2,24p' "$0"
             exit 0
             ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -39,19 +40,14 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DEFAULT_BIN="$REPO_ROOT/build/extensa"
-if [ ! -x "$DEFAULT_BIN" ] && [ -x /srv/apps/extensa-m5-war/build/extensa ]; then
-    DEFAULT_BIN="/srv/apps/extensa-m5-war/build/extensa"
-fi
-DEFAULT_PY="/srv/models/pillar3-stageA/.venv/bin/python"
-if [ ! -x "$DEFAULT_PY" ]; then
-    DEFAULT_PY="$(command -v python3 || echo python3)"
-fi
+DEFAULT_PY="$(command -v python3 || echo python3)"
 
 BIN="${EXTENSA_BIN:-${BIN:-$DEFAULT_BIN}}"
-MODEL="${MODEL:-/srv/models/nemochonk-nano-95b-a7b}"
-GOLD2K="${GOLD2K:-/srv/models/mistral5-handoff/refs/m5-long-gold.f32}"
-IDS2K="${IDS2K:-/srv/models/mistral5-handoff/tools/real2200.ids}"
+MODEL="${MODEL:-/path/to/model}"
+GOLD2K="${GOLD2K:-/path/to/m5-long-gold.f32}"
+IDS2K="${IDS2K:-/path/to/real2200.ids}"
 PY="${PY:-$DEFAULT_PY}"
+GPU_LOCK="${GPU_LOCK:-/tmp/extensa-gpu.lock}"
 SKIP_LOCK="${SKIP_LOCK:-0}"
 CHECK_DP4A1="${CHECK_DP4A1:-0}"
 PRIMARY_DP4A="${EXTENSA_Q6_DP4A:-0}"
@@ -68,7 +64,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for req in "$BIN" "$GOLD2K" "$IDS2K" "$PY"; do
+for req in "$BIN" "$MODEL" "$GOLD2K" "$IDS2K" "$PY"; do
     if [ ! -e "$req" ]; then
         echo "[gate-2k] FATAL: missing required path: $req" >&2
         exit 2
@@ -76,8 +72,8 @@ for req in "$BIN" "$GOLD2K" "$IDS2K" "$PY"; do
 done
 
 if [ "$SKIP_LOCK" != "1" ]; then
-    echo "[gate-2k] Acquiring /tmp/electra-gpu.lock at $(date -Is)"
-    exec 9>/tmp/electra-gpu.lock
+    echo "[gate-2k] Acquiring $GPU_LOCK at $(date -Is)"
+    exec 9>"$GPU_LOCK"
     flock 9
     WAS_ACTIVE=$(systemctl is-active extensa.service 2>/dev/null || true)
     sudo systemctl stop extensa.service extensa-nemochonk.service 2>/dev/null || true

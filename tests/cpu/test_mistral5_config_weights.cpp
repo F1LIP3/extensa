@@ -893,49 +893,49 @@ void test_memory_plan() {
     EXTENSA_ASSERT(near(gib(m5::dense_vram_bytes(nano, M::AllMxFp8, false)), 4.04, 0.01));
     EXTENSA_ASSERT(near(gib(m5::dense_vram_bytes(nano, M::HybridQ6MxFp8, false)), 3.17, 0.01));
 
-    extensa::DeviceInfo electra;
-    electra.name = "RTX 5090";
-    electra.vram_total_bytes = 32ull << 30;
+    extensa::DeviceInfo desktop_5090;
+    desktop_5090.name = "RTX 5090";
+    desktop_5090.vram_total_bytes = 32ull << 30;
     m5::MemoryPlanOptions eo;
     eo.host_ram_bytes = 64ull << 30;
-    const auto e = m5::compute_memory_plan(nano, electra, eo);
-    m5::print_memory_plan(e, electra);
+    const auto e = m5::compute_memory_plan(nano, desktop_5090, eo);
+    m5::print_memory_plan(e, desktop_5090);
     EXTENSA_ASSERT(e.fits && e.dense_mode == M::HybridQ6MxFp8 && !e.gdp_state_fp16);
     EXTENSA_ASSERT(e.host_tier == m5::HostExpertTier::TwoTierRamPinned);
     EXTENSA_ASSERT(e.expert_cache_slots > 8550 && e.expert_cache_slots < 8900);
     EXTENSA_ASSERT(e.kv_pages == 32 && e.kv_vram_bytes == 165ull << 20);
-    EXTENSA_ASSERT(e.fixed_vram_bytes() + e.expert_cache_vram_bytes <= electra.vram_total_bytes);
+    EXTENSA_ASSERT(e.fixed_vram_bytes() + e.expert_cache_vram_bytes <= desktop_5090.vram_total_bytes);
     EXTENSA_ASSERT(near(gib(e.host_experts_bytes), 44.625, 1e-9) && near(gib(e.host_embed_bytes), 1.5, 1e-9));
     eo.dense_mode = M::AllMxFp8;
-    EXTENSA_ASSERT(m5::compute_memory_plan(nano, electra, eo).expert_cache_slots < e.expert_cache_slots - 250);
+    EXTENSA_ASSERT(m5::compute_memory_plan(nano, desktop_5090, eo).expert_cache_slots < e.expert_cache_slots - 250);
     eo.dense_mode = M::CheckpointNative;
-    EXTENSA_ASSERT(m5::compute_memory_plan(nano, electra, eo).expert_cache_slots > 7000);
+    EXTENSA_ASSERT(m5::compute_memory_plan(nano, desktop_5090, eo).expert_cache_slots > 7000);
     eo.dense_mode.reset();
     eo.enable_mtp = true;
-    const auto em = m5::compute_memory_plan(nano, electra, eo);
+    const auto em = m5::compute_memory_plan(nano, desktop_5090, eo);
     EXTENSA_ASSERT(em.total_expert_slots == 14848 && em.expert_cache_slots < e.expert_cache_slots);
     EXTENSA_ASSERT(em.kv_page_bytes == (8u * 660u + 1156u) * 1024u && em.host_tier == m5::HostExpertTier::TwoTierRamPinned);
 
-    extensa::DeviceInfo yoga;
-    yoga.name = "RTX 5060 Laptop";
-    yoga.vram_total_bytes = 8ull << 30;
+    extensa::DeviceInfo laptop_5060;
+    laptop_5060.name = "RTX 5060 Laptop";
+    laptop_5060.vram_total_bytes = 8ull << 30;
     m5::MemoryPlanOptions yo;
     yo.ctx_tokens = 16384;
     yo.host_ram_bytes = 30ull << 30;
-    const auto y = m5::compute_memory_plan(nano, yoga, yo);
-    m5::print_memory_plan(y, yoga);
+    const auto y = m5::compute_memory_plan(nano, laptop_5060, yo);
+    m5::print_memory_plan(y, laptop_5060);
     EXTENSA_ASSERT(y.fits && y.dense_mode == M::HybridQ6MxFp8 && y.gdp_state_fp16);
     EXTENSA_ASSERT(y.host_tier == m5::HostExpertTier::ThreeTierMmapNvme);
     EXTENSA_ASSERT(y.expert_cache_slots >= 1200 && y.expert_cache_slots <= 1300);
     yo.dense_mode = M::AllMxFp8;
-    EXTENSA_ASSERT(m5::compute_memory_plan(nano, yoga, yo).expert_cache_slots < y.expert_cache_slots - 250);
+    EXTENSA_ASSERT(m5::compute_memory_plan(nano, laptop_5060, yo).expert_cache_slots < y.expert_cache_slots - 250);
     // Measured free VRAM replaces the context estimate.
-    yoga.vram_free_bytes = 7ull << 30;
+    laptop_5060.vram_free_bytes = 7ull << 30;
     yo.dense_mode.reset();
-    const auto yf = m5::compute_memory_plan(nano, yoga, yo);
+    const auto yf = m5::compute_memory_plan(nano, laptop_5060, yo);
     EXTENSA_ASSERT(yf.context_vram_bytes == 0 && yf.expert_cache_slots < y.expert_cache_slots);
     // Flash's dense weights alone exceed 8 GiB.
-    const auto f = m5::compute_memory_plan(parse_ok(kFlashParams), yoga, yo);
+    const auto f = m5::compute_memory_plan(parse_ok(kFlashParams), laptop_5060, yo);
     EXTENSA_ASSERT(!f.fits && f.expert_cache_slots == 0);
 }
 

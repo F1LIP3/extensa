@@ -12,7 +12,7 @@ Usage:
 
   # Real checkpoint parity gate against EXTMTP01 hidden dump (+ optional Extensa reference):
   python3 tools/mtp_train/parity_check.py \
-      --model-dir /srv/models/mistral5-nano \
+      --model-dir /path/to/mistral5-nano \
       --extmtp /path/to/dump_256.extmtp \
       --steps 256 --max-depth 3
 """

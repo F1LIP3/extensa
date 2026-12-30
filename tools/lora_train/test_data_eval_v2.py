@@ -129,7 +129,7 @@ def _make_hard_results(n: int = 60, net_positive: bool = True, seeds: tuple = (0
 
 class TestForeignContaminationGuard(unittest.TestCase):
     def test_qwen4_source_rejected(self) -> None:
-        row = _make_contract_row(source="/srv/apps/runpod-v071-rft/rft_v071/rft_train.jsonl")
+        row = _make_contract_row(source="/path/to/runpod-v071-rft/rft_v071/rft_train.jsonl")
         foreign, reason = rft.is_foreign_row(row)
         self.assertTrue(foreign)
         self.assertIn("rft_v071", reason.lower() or "rft_v071")

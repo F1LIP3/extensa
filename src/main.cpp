@@ -1211,7 +1211,7 @@ int inspect_mistral5(const std::string& dir, const m5::EngineOptions& opt, std::
     if (opt.bf16_kv) cfg.dsa.fp8_kv_cache = false;
     for (bool small : {true, false}) {
         extensa::DeviceInfo dev;
-        dev.name = small ? "Yoga RTX 5060" : "Electra RTX 5090";
+        dev.name = small ? "RTX 5060 Laptop 8 GB" : "RTX 5090 32 GB";
         dev.vram_total_bytes = (small ? 8ull : 32ull) << 30;
         m5::MemoryPlanOptions po;
         po.ctx_tokens = opt.ctx_tokens;

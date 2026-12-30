@@ -2619,7 +2619,7 @@ static void test_ple_ram_policy_and_graph_key() {
     EXTENSA_ASSERT(!high_ram_ple_policy(64 * G, 20 * G, false));   // 64 GiB host under memory pressure
     EXTENSA_ASSERT(!high_ram_ple_policy(64 * G, 51 * G, true));    // --expert-store mmap
     EXTENSA_ASSERT(!high_ram_ple_policy(47 * G, 40 * G, false));   // just below the 48 GiB total floor
-    EXTENSA_ASSERT(high_ram_ple_policy(60 * G + G / 2, 51 * G, false));  // Electra (60.5 GiB / 51 GiB)
+    EXTENSA_ASSERT(high_ram_ple_policy(60 * G + G / 2, 51 * G, false));  // 64 GiB desktop (60.5 GiB / 51 GiB)
     EXTENSA_ASSERT(high_ram_ple_policy(48 * G, 32 * G, false));    // inclusive thresholds
 
     // Warmer pre-spawn gate: real tables need MemAvailable >= table + 8 GiB; synthetic (< 1 GiB) tables always pass.
@@ -2628,7 +2628,7 @@ static void test_ple_ram_policy_and_graph_key() {
     EXTENSA_ASSERT(!ple_ram_warm_mem_ok(G, 8 * G));                       // 1 GiB table needs 9 GiB
     EXTENSA_ASSERT(ple_ram_warm_mem_ok(G, 9 * G));                        // inclusive
     EXTENSA_ASSERT(!ple_ram_warm_mem_ok(10 * G, 17 * G));                 // 48 GiB hybrid host, experts resident
-    EXTENSA_ASSERT(ple_ram_warm_mem_ok(10 * G, 51 * G));                  // Electra
+    EXTENSA_ASSERT(ple_ram_warm_mem_ok(10 * G, 51 * G));                  // 64 GiB desktop
     EXTENSA_ASSERT(!ple_ram_warm_mem_ok(UINT64_MAX - G, UINT64_MAX));     // no overflow in table + headroom
 
     // A default-constructed store is never RAM resident and has no mapping/warmer.
