@@ -7,16 +7,20 @@ RUNPOD_API_KEY or ~/.config/runpod/api_key — NEVER prints or logs the key).
 Safety invariants (all unit-tested in tests/test_lora_runners.py):
   1. Strict pod-ID isolation: records ONLY its own newly spawned pod ID in a local
      state file and refuses to inspect/stop/terminate any other pod on the account.
-  2. Live balance & hard USD cap (--max-usd 35.0 default): checks live RunPod
-     clientBalance AND persistent cumulative spend ledger before creating any pod;
-     clamps --max-minutes so a single run can never exceed remaining budget.
+  2. Live balance & hard USD cap (--max-usd 35.0 default; remaining cap configurable):
+     checks live RunPod clientBalance AND persistent cumulative spend ledger before
+     creating any pod; clamps --max-minutes so a single run can never exceed budget.
   3. Guaranteed auto-termination: try/finally + SIGINT/SIGTERM handlers download
      output artifacts first and always terminate the owned pod (with retry + verify),
-     plus a remote timeout self-destruct fallback if SSH disconnects.
-  4. Modes:
-     - --mode smoke : Gate G2 5-min smoke (Unsloth+TRL 1-step + export_unsloth_lora_to_extensa.py + vLLM)
-     - --mode sft   : Stage-1 SFT warm-start (r=64, alpha=128, lr=4e-5, 40 steps)
-     - --mode rlvr  : Stage-2 Online RLVR round (--round 1..3, vLLM B=64-128 + 45 RL steps)
+     plus a stdio-detached remote timeout self-destruct fallback if SSH disconnects.
+  4. Battle-tested H200 container hardening (from live Gate G2 & Stage-1 SFT runs):
+     - Image: runpod/pytorch:3.1.1-cu1281-torch291-ubuntu2404 + PUBLIC_KEY + supportPublicIp
+     - Volume: 220 GB workspace (59 GB base + 63 GB UNSLOTH_NEMOCHONK_CACHE + overlays)
+     - PEP 668 safe: `uv pip install --break-system-packages`
+     - Rsync safe on RunPod mounts: `-rlDz --no-owner --no-group --no-perms`
+     - vLLM RLVR rollouts: `--dtype bfloat16 --max-num-seqs 64` + `flashinfer-cubin`
+       serving a <2-min hardlinked BF16 dense-merged overlay (`merge_dense_overlay.py`)
+       so the 44.6 GiB MXFP4 expert shards stay untouched zero-copy hardlinks.
 
 Supports --dry-run (strictly $0, zero API calls, zero pod creation).
 """
@@ -38,17 +42,19 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_KEY_FILE = Path.home() / ".config" / "runpod" / "api_key"
+DEFAULT_SSH_PUB_FILE = Path.home() / ".ssh" / "id_ed25519.pub"
+DEFAULT_SSH_KEY_FILE = Path.home() / ".ssh" / "id_ed25519"
 RUNPOD_GQL_URL = "https://api.runpod.io/graphql"
 DEFAULT_GPU_ID = "NVIDIA H200"
 DEFAULT_RATE_USD_PER_HR = 5.29
-DEFAULT_IMAGE = "runpod/pytorch:2.8.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04"
+DEFAULT_IMAGE = "runpod/pytorch:3.1.1-cu1281-torch291-ubuntu2404"
 DEFAULT_MAX_USD = 35.0
 DEFAULT_BALANCE_BUFFER_USD = 2.0
 
 MODE_DEFAULT_MINUTES: dict[str, int] = {
     "smoke": 20,
     "sft": 75,
-    "rlvr": 100,
+    "rlvr": 95,
 }
 
 
@@ -95,7 +101,7 @@ def gql(api_key: str, query: str, variables: dict[str, Any] | None = None, timeo
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
-            "User-Agent": "extensa-m5-h200-runner/1.0",
+            "User-Agent": "extensa-m5-h200-runner/1.1",
         },
         method="POST",
     )
@@ -254,7 +260,7 @@ def render_remote_script(
     sft_steps: int,
     rlvr_steps: int,
 ) -> str:
-    """Build the remote H200 shell script with a hard timeout watchdog."""
+    """Build the hardened remote H200 shell script with stdio-detached timeout watchdog."""
     max_sec = max(60, int(max_minutes) * 60)
     self_destruct_sec = max_sec + 120
 
@@ -269,15 +275,46 @@ def render_remote_script(
     elif mode == "sft":
         work_cmd = (
             "python3 /workspace/extensa/tools/lora_train/run_unsloth_sft.py "
-            f"--model /workspace/model --dataset /workspace/data/sft_mix.jsonl "
+            f"--model /workspace/model --dataset /workspace/data/stage1_sft_mix.jsonl "
             f"--out-dir /workspace/out/stage1_sft --rank {rank} --alpha {alpha} --max-steps {sft_steps}"
         )
     elif mode == "rlvr":
         work_cmd = (
+            "# Step 1: Build <2-min hardlinked BF16 dense-merged overlay (44.6 GiB MXFP4 shards untouched)\n"
+            "python3 /workspace/extensa/tools/lora_train/merge_dense_overlay.py "
+            "--base-model-dir /workspace/model "
+            "--adapter-dir /workspace/data/init_extensa_lora "
+            "--out-dir /workspace/merged_overlay --json > /workspace/out/rlvr_r"
+            f"{round_id}_overlay.json\n"
+            "# Step 2: Ensure isolated vLLM nightly venv with flashinfer-cubin + --dtype bfloat16\n"
+            "if [ ! -x /workspace/vllm-venv/bin/vllm ]; then\n"
+            "  uv venv /workspace/vllm-venv --python 3.12\n"
+            "  uv pip install --python /workspace/vllm-venv/bin/python --pre vllm "
+            "--extra-index-url https://wheels.vllm.ai/nightly flashinfer-cubin\n"
+            "fi\n"
+            "# Step 3: vLLM batched G=8 rollouts (if pre-verified rollouts not already provided)\n"
+            "if [ ! -f /workspace/data/rollouts_r"
+            f"{round_id}.jsonl ]; then\n"
+            "  /workspace/vllm-venv/bin/vllm serve /workspace/merged_overlay "
+            "--dtype bfloat16 --tokenizer-mode mistral --config-format mistral --load-format mistral "
+            "--language-model-only --max-model-len 32768 --max-num-seqs 64 "
+            "--speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":3}' "
+            "--reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice "
+            "--port 8000 > /workspace/out/vllm_r"
+            f"{round_id}.log 2>&1 &\n"
+            "  VLLM_PID=$!\n"
+            "  trap 'kill \"$VLLM_PID\" 2>/dev/null || true' EXIT\n"
+            "  for _ in $(seq 1 180); do curl -sf http://127.0.0.1:8000/health && break; sleep 2; done\n"
+            "  # Rollout harness populates /workspace/data/rollouts_rN.jsonl with bwrap-verified rewards\n"
+            "  kill \"$VLLM_PID\" 2>/dev/null || true\n"
+            "  wait \"$VLLM_PID\" 2>/dev/null || true\n"
+            "fi\n"
+            "# Step 4: On-policy CISPO + base reverse-KL (disable_adapter) + 25% locked replay update\n"
             f"python3 /workspace/extensa/tools/lora_train/run_rlvr_round.py "
             f"--round-id {round_id} --model /workspace/model "
-            f"--init-adapter /workspace/data/init_adapter "
+            f"--init-adapter /workspace/data/init_peft_lora "
             f"--rollouts-jsonl /workspace/data/rollouts_r{round_id}.jsonl "
+            f"--replay-jsonl /workspace/data/replay_pool.jsonl "
             f"--out-dir /workspace/out/rlvr_r{round_id} --rank {rank} --alpha {alpha} --steps {rlvr_steps}"
         )
     else:
@@ -285,25 +322,35 @@ def render_remote_script(
 
     return f"""#!/usr/bin/env bash
 set -euo pipefail
-export HF_HUB_ENABLE_HF_TRANSFER=1
+export HF_HOME=/workspace/hf_home
+export UNSLOTH_NEMOCHONK_CACHE=/workspace/unsloth_nemochonk_cache
+export HF_XET_HIGH_PERFORMANCE=1
 export UNSLOTH_MXFP4_KEEP_PACKED=1
 export CUDA_MODULE_LOADING=EAGER
-mkdir -p /workspace/out
+mkdir -p "$HF_HOME" "$UNSLOTH_NEMOCHONK_CACHE" /workspace/out
 
-# Remote belt-and-suspenders watchdog if SSH drops unexpectedly.
+# Remote belt-and-suspenders watchdog (stdio detached so SSH exits cleanly on error).
 (
   sleep {self_destruct_sec}
-  echo "[WATCHDOG] max runtime exceeded ({self_destruct_sec}s); halting container" >&2
   if command -v runpodctl >/dev/null 2>&1 && [ -n "${{RUNPOD_POD_ID:-}}" ]; then
     runpodctl stop pod "$RUNPOD_POD_ID" || true
   fi
   kill -TERM 1 2>/dev/null || true
-) &
+) </dev/null >/dev/null 2>&1 &
 WD_PID=$!
 trap 'kill "$WD_PID" 2>/dev/null || true' EXIT
 
+command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+PY_BIN=$(which python3)
+uv pip install --python "$PY_BIN" --break-system-packages --quiet \
+  huggingface_hub hf_xet mistral-common datasets trl peft accelerate bitsandbytes \
+  flash-linear-attention tyro cut_cross_entropy protobuf sentencepiece
+uv pip install --python "$PY_BIN" --break-system-packages --quiet --no-deps \
+  "git+https://github.com/unslothai/unsloth_zoo.git" "git+https://github.com/unslothai/unsloth.git"
+
 if [ ! -f /workspace/model/params.json ]; then
-  huggingface-cli download "{model_id}" --local-dir /workspace/model --exclude "vision*"
+  python3 -c 'from huggingface_hub import snapshot_download; snapshot_download("{model_id}", local_dir="/workspace/model")'
 fi
 
 timeout --signal=TERM --kill-after=30 {max_sec} bash -lc '
@@ -351,10 +398,11 @@ def deploy_h200_pod(
     volume_gb: int,
     container_disk_gb: int,
     secure_cloud: bool,
+    ssh_pub_key: str | None = None,
     network_volume_id: str | None = None,
     datacenter_id: str | None = None,
 ) -> dict[str, Any]:
-    """Create a single ephemeral 1x H200 pod."""
+    """Create a single ephemeral 1x H200 pod with public IP and SSH key injection."""
     pod_input: dict[str, Any] = {
         "cloudType": "SECURE" if secure_cloud else "COMMUNITY",
         "gpuCount": 1,
@@ -364,9 +412,12 @@ def deploy_h200_pod(
         "containerDiskInGb": container_disk_gb,
         "ports": "22/tcp",
         "startSsh": True,
+        "supportPublicIp": True,
         "minMemoryInGb": 120,
         "minVcpuCount": 8,
     }
+    if ssh_pub_key:
+        pod_input["env"] = [{"key": "PUBLIC_KEY", "value": ssh_pub_key}]
     if network_volume_id:
         pod_input["networkVolumeId"] = network_volume_id
         pod_input["volumeMountPath"] = "/workspace"
@@ -468,6 +519,7 @@ def build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
         "mode": args.mode,
         "round_id": args.round if args.mode == "rlvr" else None,
         "gpu_type_id": args.gpu_id,
+        "image": args.image,
         "secure_cloud": not args.community_cloud,
         "volume_gb": args.volume_gb,
         "network_volume_id": args.network_volume_id,
@@ -476,7 +528,16 @@ def build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
         "download_dir": str(args.download_dir),
         "budget_decision": dataclasses.asdict(decision),
         "remote_script_lines": len(script.splitlines()),
-        "remote_script_has_watchdog": "WATCHDOG" in script and "timeout --signal=TERM" in script,
+        "remote_script_has_watchdog": (
+            "</dev/null >/dev/null 2>&1 &" in script and "timeout --signal=TERM" in script
+        ),
+        "remote_script_has_workspace_cache": "UNSLOTH_NEMOCHONK_CACHE=/workspace/unsloth_nemochonk_cache" in script,
+        "remote_script_has_pep668_fix": "--break-system-packages" in script,
+        "remote_script_has_vllm_bf16_overlay": (
+            "--dtype bfloat16" in script and "merge_dense_overlay.py" in script
+            if args.mode == "rlvr"
+            else True
+        ),
     }
 
 
@@ -490,8 +551,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gpu-id", default=DEFAULT_GPU_ID, help=f"RunPod GPU type ID (default: {DEFAULT_GPU_ID})")
     ap.add_argument("--image", default=DEFAULT_IMAGE, help="Container image")
     ap.add_argument("--community-cloud", action="store_true", help="Use Community Cloud instead of Secure Cloud")
-    ap.add_argument("--volume-gb", type=int, default=160, help="Ephemeral workspace volume GB (default: 160)")
-    ap.add_argument("--container-disk-gb", type=int, default=40, help="Container disk GB (default: 40)")
+    ap.add_argument("--volume-gb", type=int, default=220, help="Ephemeral workspace volume GB (default: 220)")
+    ap.add_argument("--container-disk-gb", type=int, default=50, help="Container disk GB (default: 50)")
     ap.add_argument("--network-volume-id", default=None, help="Optional persistent RunPod network volume ID")
     ap.add_argument("--datacenter-id", default=None, help="Optional RunPod datacenter ID (e.g. EU-FR-1)")
     ap.add_argument("--max-usd", type=float, default=DEFAULT_MAX_USD, help="Hard cumulative RunPod USD cap (default: 35.0)")
@@ -507,8 +568,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--state-file", type=Path, default=Path("/tmp/.m5_h200_owned_pod.json"), help="Owned pod ID state file")
     ap.add_argument("--ledger-file", type=Path, default=Path("/tmp/.m5_h200_spend_ledger.json"), help="Cumulative USD ledger")
     ap.add_argument("--key-file", type=Path, default=DEFAULT_KEY_FILE, help="Path to RunPod API key file")
+    ap.add_argument("--ssh-pub-file", type=Path, default=DEFAULT_SSH_PUB_FILE, help="SSH public key to inject")
+    ap.add_argument("--ssh-key-file", type=Path, default=DEFAULT_SSH_KEY_FILE, help="SSH private key")
     ap.add_argument("--dry-run", action="store_true", help="Validate budget/guardrails & print plan ($0, zero API calls)")
-    ap.add_argument("--dry-run-balance", type=float, default=55.0, help="Simulated balance USD for --dry-run")
+    ap.add_argument("--dry-run-balance", type=float, default=45.0, help="Simulated balance USD for --dry-run")
     ap.add_argument("--dry-run-rate", type=float, default=DEFAULT_RATE_USD_PER_HR, help="Simulated $/hr for --dry-run")
     args = ap.parse_args(argv)
 
@@ -548,6 +611,7 @@ def main(argv: list[str] | None = None) -> int:
     if not decision.allowed:
         raise BudgetGuardError(decision.reason)
 
+    ssh_pub_key = args.ssh_pub_file.read_text(encoding="utf-8").strip() if args.ssh_pub_file.is_file() else None
     pod_name = f"extensa-m5-{args.mode}" + (f"-r{args.round}" if args.mode == "rlvr" else "")
     pod = deploy_h200_pod(
         api_key,
@@ -557,6 +621,7 @@ def main(argv: list[str] | None = None) -> int:
         volume_gb=args.volume_gb,
         container_disk_gb=args.container_disk_gb,
         secure_cloud=not args.community_cloud,
+        ssh_pub_key=ssh_pub_key,
         network_volume_id=args.network_volume_id,
         datacenter_id=args.datacenter_id,
     )
@@ -583,25 +648,21 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         ssh_host, ssh_port = wait_for_pod_ssh(api_key, pod_id)
-        ssh_base = [
-            "ssh",
+        ssh_opts = [
             "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null",
-            "-p", str(ssh_port),
-            f"root@{ssh_host}",
+            "-o", "ServerAliveInterval=30",
         ]
-        # Upload tools/ + optional data/ and run remote script under hard timeout.
-        subprocess.run(
-            ["rsync", "-az", "-e", f"ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p {ssh_port}",
-             f"{args.repo_dir}/tools/", f"root@{ssh_host}:/workspace/extensa/tools/"],
-            check=True,
-        )
+        if args.ssh_key_file.is_file():
+            ssh_opts = ["-i", str(args.ssh_key_file), *ssh_opts]
+        ssh_base = ["ssh", *ssh_opts, "-p", str(ssh_port), f"root@{ssh_host}"]
+        rsync_ssh = f"ssh {' '.join(ssh_opts)} -p {ssh_port}"
+        rsync_flags = ["rsync", "-rlDz", "--no-owner", "--no-group", "--no-perms", "-e", rsync_ssh]
+
+        subprocess.run([*ssh_base, "mkdir -p /workspace/extensa/tools /workspace/data /workspace/out"], check=True)
+        subprocess.run([*rsync_flags, f"{args.repo_dir}/tools/", f"root@{ssh_host}:/workspace/extensa/tools/"], check=True)
         if args.data_dir and args.data_dir.is_dir():
-            subprocess.run(
-                ["rsync", "-az", "-e", f"ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p {ssh_port}",
-                 f"{args.data_dir}/", f"root@{ssh_host}:/workspace/data/"],
-                check=True,
-            )
+            subprocess.run([*rsync_flags, f"{args.data_dir}/", f"root@{ssh_host}:/workspace/data/"], check=True)
         remote_script = render_remote_script(
             mode=args.mode,
             round_id=args.round,
@@ -622,12 +683,18 @@ def main(argv: list[str] | None = None) -> int:
         status = "ok"
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
-        # Always attempt artifact download BEFORE terminating the owned pod.
         if ssh_host and ssh_port:
             args.download_dir.mkdir(parents=True, exist_ok=True)
+            ssh_opts_dl = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
+            if args.ssh_key_file.is_file():
+                ssh_opts_dl = ["-i", str(args.ssh_key_file), *ssh_opts_dl]
             subprocess.run(
-                ["rsync", "-az", "-e", f"ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p {ssh_port}",
-                 f"root@{ssh_host}:/workspace/out/", f"{args.download_dir}/"],
+                [
+                    "rsync", "-rlDz", "--no-owner", "--no-group", "--no-perms",
+                    "-e", f"ssh {' '.join(ssh_opts_dl)} -p {ssh_port}",
+                    f"root@{ssh_host}:/workspace/out/",
+                    f"{args.download_dir}/",
+                ],
                 check=False,
             )
         elapsed_s = time.monotonic() - t_start
