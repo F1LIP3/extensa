@@ -145,6 +145,19 @@ __device__ __forceinline__ float softplus_fp32(float u) {
     return (u > 20.0f) ? u : log1pf(expf(u));
 }
 
+// Accurate FP64 6-term Taylor for exp(g) when |g| < 1/32 (~5e-14 rel err).
+// Eliminates CUDA expf's systematic +0.23 ULP upward bias near 0 that compounds
+// linearly over 10^4-10^6 token long-memory GDP decay heads at 0.00 ms cost.
+__device__ __forceinline__ float gdp_exp_accurate(float g) {
+    if (fabsf(g) < 0.03125f) {
+        const double d = static_cast<double>(g);
+        const double t = 1.0 + d * (1.0 + d * (0.5 + d * ((1.0 / 6.0) + d * ((1.0 / 24.0) +
+                         d * ((1.0 / 120.0) + d * (1.0 / 720.0))))));
+        return static_cast<float>(t);
+    }
+    return expf(g);
+}
+
 __device__ __forceinline__ float bf16_to_f32_portable(uint16_t b) {
     return __uint_as_float(static_cast<uint32_t>(b) << 16);
 }
@@ -336,7 +349,7 @@ __global__ __launch_bounds__(256, 2) void gdp_decode_fused_kernel(
             if (has_decay_lower_bound && g < decay_lower_bound) {
                 g = decay_lower_bound;
             }
-            s_alpha = expf(g);
+            s_alpha = gdp_exp_accurate(g);
         }
         if (tid < kGdpNh) {
             const float b_val =
@@ -2287,7 +2300,7 @@ __global__ __launch_bounds__(256, 2) void gdp_conv_replay_commit_kernel(
             if (has_decay_lower_bound && g_val < decay_lower_bound) {
                 g_val = decay_lower_bound;
             }
-            s_alpha = expf(g_val);
+            s_alpha = gdp_exp_accurate(g_val);
         }
         if (tid < kGdpNh) {
             const float b_val = b_layer[static_cast<size_t>(row) * b_row_stride + static_cast<size_t>(tid) * h_v + h];

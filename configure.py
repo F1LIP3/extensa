@@ -89,6 +89,7 @@ OPS_GROUPS = {
             "src/ops/sampling_ops.cu",
             "src/ops/moe_routing.cu",
             "src/ops/fp8_pack.cu",
+            "src/ops/gemv_dense_nvfp4.cu",
             "src/ops/gemv_fp8_bf16.cu",
             "src/ops/gemv_q6.cu",
             "src/ops/gemv_q6_lmhead.cu",
@@ -100,7 +101,6 @@ OPS_GROUPS = {
     "nvfp4_moe": {
         "cxx": [],
         "cu": [
-            "src/ops/gemv_dense_nvfp4.cu",
             "src/ops/gemv_moe_nvfp4_decode.cu",
             "src/ops/gemv_moe_nvfp4_prefill.cu",
         ],
@@ -155,11 +155,13 @@ TEST_CXX_BY_MODEL = {
         "tests/cpu/test_mistral5_lookup_drafter.cpp",
         "tests/cpu/test_mistral5_mtp_fast_draft.cpp",
         "tests/cpu/test_mistral5_mtp_lora.cpp",
+        "tests/cpu/test_mistral5_s2_plan.cpp",
         "tests/cpu/test_mistral5_tekken.cpp",
         "tests/gpu/test_mistral5_dsa_res.cpp",
         "tests/gpu/test_mistral5_engine.cpp",
         "tests/gpu/test_mistral5_gdp.cpp",
         "tests/gpu/test_mistral5_mxfp4_moe.cpp",
+        "tests/gpu/test_mistral5_rht_nvfp4.cpp",
     ],
     "qwen4_moe": [
         "tests/cpu/test_nvme_spill.cpp",

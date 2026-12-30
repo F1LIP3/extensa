@@ -1,6 +1,7 @@
 #include "extensa/ops/fp_unpack.cuh"
 #include "extensa/ops/fp8_pack.hpp"
 #include "extensa/ops/gemv.hpp"
+#include "extensa/ops/rht128.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -256,6 +257,137 @@ __global__ void bf16_to_nvfp4_46_kernel(const __nv_bfloat16* __restrict__ src,
         for (uint32_t j = 0; j < 8u; ++j) {
             row_data[g * 8u + j] = static_cast<uint8_t>(win[2u * j] | (win[2u * j + 1u] << 4));
         }
+    }
+}
+
+// Fused RHT-128 + Four-over-Six NVFP4 packer (zero stack spills, zero chunk SMEM!).
+// Each warp (32 lanes x 4 contiguous elements = 128 elements) executes the 7-stage register butterfly
+// `rht128_warp_f4`, and each 4-lane sub-warp (16 elements = 1 NVFP4 group) runs exact Four-over-Six L2 MSE.
+__global__ void __launch_bounds__(256)
+bf16_to_nvfp4_46_rht128_kernel(const __nv_bfloat16* __restrict__ src,
+                               uint8_t* __restrict__ dst_data,
+                               uint8_t* __restrict__ dst_gscales,
+                               float* __restrict__ dst_rscales,
+                               uint32_t rows,
+                               uint32_t cols) {
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+
+    const __nv_bfloat16* row_in = src + static_cast<uint64_t>(row) * cols;
+    uint8_t* row_data = dst_data + static_cast<uint64_t>(row) * (cols >> 1);
+    uint8_t* row_gs = dst_gscales + static_cast<uint64_t>(row) * (cols >> 4);
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;       // 0..7
+    const uint32_t lane = tid & 31u;     // 0..31
+    const uint32_t sub = lane >> 2;      // 0..7 (NVFP4 group within 128-elem chunk)
+    const uint32_t slane = lane & 3u;    // 0..3 (4 elements of group)
+    const uint32_t n_chunks = cols >> 7; // cols / 128
+
+    auto load_bf16x4 = [](const __nv_bfloat16* p) -> float4 {
+        const uint2 raw = *reinterpret_cast<const uint2*>(p);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+#else
+        return make_float4(__uint_as_float((raw.x & 0xFFFFu) << 16),
+                           __uint_as_float(raw.x & 0xFFFF0000u),
+                           __uint_as_float((raw.y & 0xFFFFu) << 16),
+                           __uint_as_float(raw.y & 0xFFFF0000u));
+#endif
+    };
+
+    // Pass 1: find exact row max_abs of the RHT-128 rotated weights.
+    float max_abs = 0.0f;
+    for (uint32_t ch = wid; ch < n_chunks; ch += 8u) {
+        const uint32_t base = ch << 7;
+        const float4 raw4 = load_bf16x4(row_in + base + (lane << 2));
+        const float4 rot4 = rht128_warp_f4(raw4, base, lane);
+        max_abs = fmaxf(max_abs, fmaxf(fmaxf(fabsf(rot4.x), fabsf(rot4.y)),
+                                       fmaxf(fabsf(rot4.z), fabsf(rot4.w))));
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        max_abs = fmaxf(max_abs, __shfl_xor_sync(0xFFFFFFFFu, max_abs, off));
+    }
+    __shared__ float warp_max[8];
+    if (lane == 0u) warp_max[wid] = max_abs;
+    __syncthreads();
+    if (wid == 0u) {
+        float v = (lane < 8u) ? warp_max[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+        }
+        if (lane == 0u) warp_max[0] = v;
+    }
+    __syncthreads();
+
+    const float rmax = warp_max[0];
+    const float rscale = (rmax > 0.0f) ? fmaxf(__fdiv_rn(rmax, 6.0f * 240.0f), 1e-30f) : 1.0f;
+    const float inv_rscale = (rmax > 0.0f) ? __fdiv_rn(1.0f, rscale) : 0.0f;
+    if (tid == 0u) dst_rscales[row] = rscale;
+
+    // Pass 2: rotate each 128-element chunk in registers and Four-over-Six pack per 4-lane sub-warp (16 elems).
+    for (uint32_t ch = wid; ch < n_chunks; ch += 8u) {
+        const uint32_t base = ch << 7;
+        const float4 raw4 = load_bf16x4(row_in + base + (lane << 2));
+        const float4 rot4 = rht128_warp_f4(raw4, base, lane);
+        const float x0 = rot4.x * inv_rscale;
+        const float x1 = rot4.y * inv_rscale;
+        const float x2 = rot4.z * inv_rscale;
+        const float x3 = rot4.w * inv_rscale;
+
+        float gamax = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+        gamax = fmaxf(gamax, __shfl_xor_sync(0xFFFFFFFFu, gamax, 1, 32));
+        gamax = fmaxf(gamax, __shfl_xor_sync(0xFFFFFFFFu, gamax, 2, 32));
+
+        const uint32_t g = (ch << 3) + sub;
+        if (gamax == 0.0f) {
+            if (slane == 0u) row_gs[g] = 0u;
+            *reinterpret_cast<uint16_t*>(row_data + (g << 3) + (slane << 1)) = 0u;
+            continue;
+        }
+
+        const __nv_fp8_e4m3 s6_q(fminf(__fdiv_rn(gamax, 6.0f), kFp8E4M3Max));
+        const __nv_fp8_e4m3 s4_q(fminf(__fdiv_rn(gamax, 4.0f), kFp8E4M3Max));
+        const float s6 = static_cast<float>(s6_q);
+        const float s4 = static_cast<float>(s4_q);
+        const float inv6 = (s6 > 0.0f) ? __fdiv_rn(1.0f, s6) : 0.0f;
+        const float inv4 = (s4 > 0.0f) ? __fdiv_rn(1.0f, s4) : 0.0f;
+
+        float q6_0, q6_1, q6_2, q6_3;
+        float q4_0, q4_1, q4_2, q4_3;
+        const uint8_t n6_0 = f32_to_e2m1_nibble(x0 * inv6, q6_0);
+        const uint8_t n6_1 = f32_to_e2m1_nibble(x1 * inv6, q6_1);
+        const uint8_t n6_2 = f32_to_e2m1_nibble(x2 * inv6, q6_2);
+        const uint8_t n6_3 = f32_to_e2m1_nibble(x3 * inv6, q6_3);
+        const uint8_t n4_0 = f32_to_e2m1_nibble(x0 * inv4, q4_0);
+        const uint8_t n4_1 = f32_to_e2m1_nibble(x1 * inv4, q4_1);
+        const uint8_t n4_2 = f32_to_e2m1_nibble(x2 * inv4, q4_2);
+        const uint8_t n4_3 = f32_to_e2m1_nibble(x3 * inv4, q4_3);
+
+        const float e6_0 = q6_0 * s6 - x0;
+        const float e6_1 = q6_1 * s6 - x1;
+        const float e6_2 = q6_2 * s6 - x2;
+        const float e6_3 = q6_3 * s6 - x3;
+        const float e4_0 = q4_0 * s4 - x0;
+        const float e4_1 = q4_1 * s4 - x1;
+        const float e4_2 = q4_2 * s4 - x2;
+        const float e4_3 = q4_3 * s4 - x3;
+
+        float mse6 = fmaf(e6_3, e6_3, fmaf(e6_2, e6_2, fmaf(e6_1, e6_1, e6_0 * e6_0)));
+        float mse4 = fmaf(e4_3, e4_3, fmaf(e4_2, e4_2, fmaf(e4_1, e4_1, e4_0 * e4_0)));
+        mse6 += __shfl_xor_sync(0xFFFFFFFFu, mse6, 1, 32);
+        mse6 += __shfl_xor_sync(0xFFFFFFFFu, mse6, 2, 32);
+        mse4 += __shfl_xor_sync(0xFFFFFFFFu, mse4, 1, 32);
+        mse4 += __shfl_xor_sync(0xFFFFFFFFu, mse4, 2, 32);
+
+        const bool use4 = (s4 > 0.0f) && (mse4 < mse6);
+        if (slane == 0u) row_gs[g] = use4 ? s4_q.__x : s6_q.__x;
+        const uint8_t b0 = use4 ? static_cast<uint8_t>(n4_0 | (n4_1 << 4)) : static_cast<uint8_t>(n6_0 | (n6_1 << 4));
+        const uint8_t b1 = use4 ? static_cast<uint8_t>(n4_2 | (n4_3 << 4)) : static_cast<uint8_t>(n6_2 | (n6_3 << 4));
+        const uint16_t packed = static_cast<uint16_t>(b0) | (static_cast<uint16_t>(b1) << 8);
+        *reinterpret_cast<uint16_t*>(row_data + (g << 3) + (slane << 1)) = packed;
     }
 }
 
@@ -590,6 +722,29 @@ bool quantize_bf16_to_nvfp4_46(const void* src_bf16_dev,
     const cudaError_t st = cudaGetLastError();
     if (st != cudaSuccess) {
         err = std::string("bf16_to_nvfp4_46_kernel launch failed: ") + cudaGetErrorString(st);
+        return false;
+    }
+    return true;
+}
+
+bool quantize_bf16_to_nvfp4_46_rht128(const void* src_bf16_dev,
+                                      uint8_t* dst_data_dev,
+                                      uint8_t* dst_group_scales_dev,
+                                      float* dst_row_scales_dev,
+                                      uint32_t rows,
+                                      uint32_t cols,
+                                      std::string& err) {
+    if (rows == 0u || cols == 0u) return true;
+    if ((cols & 127u) != 0u) {
+        err = "quantize_bf16_to_nvfp4_46_rht128 requires cols % 128 == 0";
+        return false;
+    }
+    bf16_to_nvfp4_46_rht128_kernel<<<rows, 256u>>>(
+        static_cast<const __nv_bfloat16*>(src_bf16_dev), dst_data_dev, dst_group_scales_dev, dst_row_scales_dev,
+        rows, cols);
+    const cudaError_t st = cudaGetLastError();
+    if (st != cudaSuccess) {
+        err = std::string("bf16_to_nvfp4_46_rht128_kernel launch failed: ") + cudaGetErrorString(st);
         return false;
     }
     return true;
