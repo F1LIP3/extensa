@@ -1950,20 +1950,22 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     }
 
     // Feed newly emitted tokens into dynamic draft supplement + online vocab widening hysteresis
+    // Cap auto-widening at Qwen4's 96,256 ASCII/code cliff ([96256..131072) is 99.5% CJK; multilingual
+    // prompts still unlock full 248K at prefill via engine_prefill_cache.cpp).
     if (drafter_) {
+        constexpr uint32_t kOovWidenCap = 96256u;
         const uint32_t cur_lim = drafter_->draft_vocab_limit();
-        if (cur_lim > 0u && !draft_vocab_explicit_) {
+        if (cur_lim > 0u && cur_lim < kOovWidenCap && !draft_vocab_explicit_) {
             ++draft_oov_rounds_;
             if (!stopped_on_draft_eos && matched_drafts < n_draft_verify &&
                 bonus_tok >= static_cast<int32_t>(cur_lim) &&
-                bonus_tok < static_cast<int32_t>(DFlash2Drafter::kSpecialBase) &&
+                bonus_tok < static_cast<int32_t>(kOovWidenCap) &&
                 !drafter_->in_supplement(bonus_tok)) {
                 ++draft_oov_rej_;
             }
             if (draft_oov_rounds_ >= 24u) {
                 if (draft_oov_rej_ >= 3u) {
-                    const uint32_t next_lim = (cur_lim < 81920u) ? 81920u : 0u;
-                    drafter_->set_draft_vocab_limit(next_lim);
+                    drafter_->set_draft_vocab_limit(kOovWidenCap);
                 }
                 draft_oov_rej_ = 0;
                 draft_oov_rounds_ = 0;
