@@ -9,6 +9,17 @@ This file holds the chronological milestone log and the detailed architecture no
 - "Bit-exact" or "`0.00e+00`" means zero measured divergence from the path it replaces. Only such claims use that wording.
 - Earlier versions of the README quoted `12–16×`, `~165×` and `~189×` speedups over `llama.cpp`. Those were ratios against reference figures (`10–15 tok/s` decode, `~30 tok/s` prefill for `Q4_K_XL`), not controlled same-run comparisons, and the large ratios applied only to cold prefill. They are kept below only where they are part of the historical record, with that qualification.
 
+## `v0.9.0` → `v1.0.0` — Three-component Qwen4-35B-A3B stack, Blackwell kernels & dual-GPU verification
+
+Shipped changes (`v1.0.0` release tag):
+
+- **Three-component Apache-2.0 stack:** Paired the native C++20/CUDA **Extensa Engine** (`qwen4_moe`) with the 45 MiB **Extensa Coding LoRA** (`dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA`, trained from scratch via RFT; cuts 30-turn coding-agent cap failures `7/60 → 0/60` same-build and `16/180 → 1/120` combined and lowers unpaired median solve time `22%` with `0 MiB` extra persistent VRAM and unchanged Pass@1 `71.7%` vs `70.0%`) and the 7-tap quantization-aware **Extensa Drafter** (`dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2`, taps `[11, 19, 23, 27, 31, 35, 39]`, `167.7 MiB` VRAM on 8 GB GPUs / `415.3 MiB` on `>= 12 GB` GPUs).
+- **Full Blackwell kernel stack:** Added whole-step CUDA graphs, fused Blackwell decode/verify kernels, 7-tap Layer-39 drafter capture, context-free VRAM probing for `0 MiB` `--lazy-start` on 28–47 GiB hosts, and the `>= 28 GiB` all-VRAM buffered PLE auto-policy.
+- **Dual-GPU lossless verification (`ctx=131072`, INT4 KV, `--spec-relaxed` off, local CUDA 13.5 source builds):**
+  - **RTX 5090 (32 GB):** Code editing `1,481` avg / `1,542` peak (`T=0.0`; `1,448–1,449` avg at `T=0.7`), coding from scratch `825–892 tok/s`, general chat `631–690 tok/s`, 15.7K cold prefill `29,482` avg / `29,641` peak (`534.8 ms`); `reproduce_v1.sh` `416.83 → 759.63 tok/s` (`1.82×`) greedy / `706.41` `T=0.7`, KLD **PASS** `0.01966` (`p95 0.0911`, `max 1.1423`, `3,321` rows vs BF16-dense + NVFP4-MoE + INT8 KV gold), `22,792 MiB` peak, `0 / 0 MiB` idle-sleep (`~2 s` wake).
+  - **RTX 5060 Laptop (8 GB):** Code editing `391` avg / `432` peak (`T=0.0`; `394` avg / `411` peak `T=0.7`), coding from scratch `235–243 tok/s`, general chat `154` avg / `208` peak (`chat_6prompt.json`), 15.7K cold prefill `5,947` persistent / `5,973 tok/s` CLI (`7,318 MiB` peak); `reproduce_v1.sh` `85.37 → 232.67 tok/s` (`2.73×`) greedy / `254.36` `T=0.7`, KLD **PASS** `0.02131` (`p95 0.0965`, `max 1.6330`), `0 / 0 MiB` idle-sleep (`~4 s` wake).
+- **Packaging & contributor on-ramp:** Expanded Linux release builds to `sm_86` (RTX 30), `sm_89` (RTX 40), and `sm_120a` (RTX 50) with build-provenance attestation and Python-free `install.sh --preset coding`; `main` continues active development on NemoChonk Nano (`mistral5`), opt-in standalone Vulkan 1.3 (`--vulkan`), and Gemini `/v1beta`.
+
 ## `v0.8.2` → `v0.9.0` — `--lazy-start`, deterministic prefill gate, `doctor`, installer & Wave 5.5 hardening
 
 Shipped changes:

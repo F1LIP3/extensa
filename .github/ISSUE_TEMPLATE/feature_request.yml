@@ -1,0 +1,55 @@
+name: Feature request or PR proposal
+description: Propose a new feature, CLI/API addition, or contributor PR
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement! For open-ended brainstorming or questions, [GitHub Discussions](https://github.com/dialectmaterial/extensa/discussions) is also welcome. Check [`docs/STABILITY.md`](https://github.com/dialectmaterial/extensa/blob/main/docs/STABILITY.md) if your idea touches frozen CLI/HTTP surfaces.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem or use case does this solve?
+      description: Describe the workflow, limitation, or gap you ran into.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - CLI / extensa setup / installer
+        - HTTP server (OpenAI / Anthropic / Gemini API)
+        - Inference engine / CUDA or CPU kernels
+        - Model support (Qwen4 / Mistral 5 / other)
+        - Experimental backends (Vulkan / iGPU / NPU)
+        - Windows / build / CI / docs
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Outline the behavior, CLI/API shape, or implementation idea (keeping zero Python at runtime and raw safetensors loading in mind).
+    validations:
+      required: true
+
+  - type: dropdown
+    id: gpu_needed
+    attributes:
+      label: Does this require a GPU to develop and test?
+      options:
+        - No — can be verified with --cpu-only tests
+        - Yes — NVIDIA CUDA GPU
+        - Yes — Vulkan or non-CUDA hardware
+        - Not sure
+
+  - type: checkboxes
+    id: contributor_interest
+    attributes:
+      label: Contributor interest
+      options:
+        - label: I'm interested in opening a PR for this (Draft PRs are welcome even if you don't own the target GPU)

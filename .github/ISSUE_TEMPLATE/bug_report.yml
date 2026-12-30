@@ -22,6 +22,7 @@ body:
       options:
         - Prebuilt Linux release tarball (sm_120a / RTX 50)
         - Prebuilt Linux release tarball (sm_89 / RTX 40)
+        - Prebuilt Linux release tarball (sm_86 / RTX 30)
         - Built from source (Linux CUDA)
         - Built from source (Windows MSVC CUDA)
         - Built from source (experimental --vulkan / --enable-vk-igpu / --enable-npu-vision)
@@ -33,7 +34,7 @@ body:
     attributes:
       label: Extensa version or commit SHA
       description: Output of `extensa --version` (or `git rev-parse --short HEAD` if built from source).
-      placeholder: "e.g. v0.9.0 or a1b2c3d"
+      placeholder: "e.g. v1.0.0 or a1b2c3d"
     validations:
       required: true
 

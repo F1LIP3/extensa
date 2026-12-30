@@ -1,0 +1,65 @@
+name: Hardware benchmark & tuning report
+description: Share reproduce_v1.sh results, memory use, or tuning findings on your GPU / OS / RAM setup
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Hardware reports from GPUs, OSes, and RAM tiers we don't own (RTX 20/30/40, GTX 10-series, AMD Vulkan, Windows, 16 GB RAM) are hugely helpful! You can also post quick numbers in the [GitHub Discussions Benchmarks Megathread](https://github.com/dialectmaterial/extensa/discussions).
+
+        - **Linux CUDA (`v1.0.0`):** run `./scripts/reproduce_v1.sh --model ... --lora ... --dflash ... --kv-mode int4 --ctx 131072` from a `v1.0.0` checkout (passing `--bin` or rebuilding at `v1.0.0` so you don't run a stale `main` binary).
+        - **Windows CUDA:** run `tools/bench_suite.py` / `tools/eval_kld.py` (see `docs/WINDOWS.md`).
+        - **AMD / standalone Vulkan (`main`, `--vulkan`):** run `./build/extensa check` and `./build/extensa generate` / `serve` (with a 5-tap drafter or no drafter; `reproduce_v1.sh` is Linux/CUDA only).
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware & OS
+      description: Exact GPU, driver, RAM, CPU, OS, and storage details.
+      value: |
+        - GPU & VRAM (plus CUDA compute capability or Vulkan device):
+        - Driver & CUDA / Vulkan version:
+        - CPU & system RAM:
+        - OS & glibc / MSVC version:
+        - Storage & filesystem (e.g. NVMe ext4 / NTFS / ZFS):
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Extensa version or commit SHA & build mode
+      description: Output of `extensa --version` (or `git rev-parse --short HEAD`) and whether prebuilt (`sm_86`/`sm_89`/`sm_120a`) or built from source (`--cuda-arch=...`, `--vulkan`, MSVC).
+      placeholder: "e.g. v1.0.0 prebuilt sm_86, or a1b2c3d source --vulkan"
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Model, flags & environment variables
+      description: Exact `reproduce_v1.sh`, `extensa serve`, or `tools/bench_suite.py` command and any `EXTENSA_*` env vars.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: Measured results
+      description: Fill in what you ran (remove N/A lines).
+      value: |
+        - Plain decode (`T=0.0`, no drafter):
+        - With drafter (`T=0.0` greedy / `T=0.7` sampled):
+        - Tokens/round & acceptance (if reported):
+        - Peak VRAM & system RAM (`--ctx` / `--kv-mode`):
+        - Idle-sleep VRAM & wake time (if tested):
+        - KLD vs gold (`mean / p95 / max`, if run):
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Tuning notes, bottlenecks, or workarounds
+      description: Anything notable (e.g. `--expert-store mmap`, `--buffered-ple`, `EXTENSA_CPU_THREADS`, Windows WDDM headroom, or compiler/shader quirks).

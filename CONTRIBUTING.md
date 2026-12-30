@@ -2,6 +2,8 @@
 
 Extensa is a single native C++20 + CUDA binary with no Python at runtime. Python appears only in `configure.py` and in dev-only tools under `tools/` and `scripts/`. [AGENTS.md](AGENTS.md) has the source map and design principles; [docs/STABILITY.md](docs/STABILITY.md) says which surfaces are frozen.
 
+Non-kernel PRs (server, CLI, `extensa setup`, docs, and tests) only need `--cpu-only` tests — no GPU or verification receipts are required. For inference or kernel PRs targeting hardware you don't own, opening a Draft PR so a maintainer or hardware owner can run the verification receipts is explicitly welcome.
+
 ## Build and test without a GPU
 
 Building needs the CUDA toolkit, but not a GPU. The CPU-only test subset runs anywhere:
@@ -45,7 +47,7 @@ On Linux, add `--launcher=ccache` to `configure.py` to cache C++ and CUDA compil
 
 ## GPU and kernel PRs need receipts
 
-CI has no GPU runner: Linux CI compiles `sm_89` (CUDA 12.8) and `sm_120a` (CUDA 13.1, plus `--enable-vk-igpu` and standalone `--vulkan` with shader validation) and runs CPU-only tests (including ASan/UBSan); Windows CI compiles `sm_89` and `sm_61` across 3 CUDA MSVC configs plus standalone `--vulkan` (`sm_75`, `sm_86`, `sm_121a`, and `--enable-npu-vision` do not have CI coverage yet). CI cannot check GPU numerics or speed. A PR that touches a CUDA kernel, a CPU expert kernel, weight packing, KV or cache formats, or anything else on the inference path must include, in the PR description:
+CI has no GPU runner: Linux CI compiles `sm_89` (CUDA 12.8, including `--enable-npu-vision` and `--enable-vk-igpu`) and `sm_120a` (CUDA 13.1), plus standalone `--vulkan` with shader validation, and runs CPU-only tests (including ASan/UBSan/TSan); Windows CI compiles `sm_89` and `sm_61` across 3 CUDA MSVC configs plus standalone `--vulkan` (`sm_75`, `sm_86`, and `sm_121a` do not have CI coverage yet). CI cannot check GPU numerics or speed. A PR that touches a CUDA kernel, a CPU expert kernel, weight packing, KV or cache formats, or anything else on the inference path must include, in the PR description:
 
 1. **Fidelity:** `tools/eval_kld.py` output comparing `dump-logits` from the change against a BF16 weights + INT8 KV gold run on the same prompt IDs. Report mean KLD (must be `<= 0.025`), `p95` and `max`, plus the GPU, model and prompt set.
 2. **Speed:** `tools/bench_ab.py` paired A/B/B/A output, old binary as A and the new one as B, on the same machine, with the GPU and settings stated. A change that claims a speedup also needs the A/A noise floor (`--aa`) so the gain can be told apart from noise.
