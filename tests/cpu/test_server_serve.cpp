@@ -949,7 +949,32 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
 
 }  // namespace
 
+namespace extensa::server {
+std::pair<int32_t, double> sample_with_logprob(std::vector<float>&, const SamplingParams&,
+                                              const std::vector<int32_t>&, int32_t,
+                                              std::vector<int32_t>&, std::vector<double>&);
+std::string sampled_token_json(int32_t, double, std::string_view);
+}
+
 void test_server_security_and_protocols() {
+    {
+        using namespace extensa::server;
+        std::vector<float> logits{1000.f, 1000.f, 999.f};
+        extensa::SamplingParams sp;
+        sp.temperature = 1;
+        sp.top_p = 1;
+        sp.top_k = 2;
+        std::vector<int32_t> ids;
+        std::vector<double> mass;
+        const auto [id, lp] = sample_with_logprob(logits, sp, {}, -1, ids, mass);
+        EXTENSA_ASSERT((id == 0 || id == 1) && std::abs(lp + std::log(2.0)) < 1e-12);
+        const auto parsed = extensa::json::parse(sampled_token_json(id, lp, "\""));
+        EXTENSA_ASSERT(parsed.ok && parsed.value.get("token_id")->as_i64() == id);
+        EXTENSA_ASSERT(parsed.value.get("logprob")->as_f64() == lp);
+        EXTENSA_ASSERT(parsed.value.get("bytes")->as_array()[0].as_i64() == 34);
+        sp.top_p = 0.4f;
+        EXTENSA_ASSERT(sample_with_logprob(logits, sp, {}, 0, ids, mass).second == 0);
+    }
     namespace fs = std::filesystem;
     const TempDir temp("extensa-server-protocol-test");
     const auto& tmp_root = temp.path();
