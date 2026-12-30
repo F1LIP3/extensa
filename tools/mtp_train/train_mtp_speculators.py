@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import os
 import sys
@@ -219,6 +220,21 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
 
     register_mistral5_mtp_in_speculators()
 
+    # Flush speculators metric_logger records directly to stdout so Slurm .out shows K=1..3 loss/acc live.
+    metric_logger = logging.getLogger("speculators.metrics")
+    metric_logger.setLevel(logging.INFO)
+    if not any(getattr(h, "_mtp_stdout", False) for h in metric_logger.handlers):
+        class _FlushStdoutHandler(logging.StreamHandler):
+            _mtp_stdout = True
+            def emit(self, record: logging.LogRecord) -> None:
+                msg = record.msg
+                if isinstance(msg, dict):
+                    print(f"[mtp-metrics] {json.dumps(msg, default=str)}", flush=True)
+                else:
+                    print(f"[mtp-metrics] {self.format(record)}", flush=True)
+        metric_logger.addHandler(_FlushStdoutHandler(sys.stdout))
+        metric_logger.propagate = False
+
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size > 1 and not dist.is_initialized():
@@ -369,10 +385,22 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             if train_sampler is not None:
                 train_sampler.set_epoch(epoch)
             trainer.train_epoch(epoch, step_callback=_router_callback)
+            if rank == 0:
+                ep_sd = raw_model.mtp_layer.export_checkpoint_state_dict()
+                ep_dir = args.save_dir / f"epoch_{epoch}"
+                ep_dir.mkdir(parents=True, exist_ok=True)
+                save_file(ep_sd, str(ep_dir / "mtp_trained.safetensors"))
+                save_file(
+                    build_mtp_overlay_tensors(ep_sd, has_checkpoint_qscales=("quantization" in params)),
+                    str(ep_dir / "mtp_overlay.safetensors"),
+                )
+                print(f"[mtp-train] Saved epoch {epoch} checkpoint & overlay to {ep_dir}", flush=True)
             if val_loader is not None:
                 vm = trainer.val_epoch(epoch)
                 if vm is not None:
                     val_history.append(vm)
+                    if rank == 0:
+                        print(f"[mtp-val] epoch={epoch} {json.dumps(vm)}", flush=True)
             if args.max_steps is not None and trainer.global_step >= args.max_steps:
                 break
     finally:

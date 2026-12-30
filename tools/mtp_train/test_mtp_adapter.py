@@ -382,6 +382,19 @@ class TestMistral5MtpAdapter(unittest.TestCase):
             self.assertEqual(loaded.embed_tokens.weight.dtype, torch.bfloat16)
             self.assertEqual(loaded.lm_head.weight.dtype, torch.bfloat16)
 
+            # Verify speculators SingleGPUCheckpointer.save_checkpoint() end-to-end (save_pretrained + config.json)
+            from speculators.train.checkpointer import SingleGPUCheckpointer
+
+            ckpt_dir = tmp_path / "ckpt_test"
+            checkpointer = SingleGPUCheckpointer(str(ckpt_dir))
+            opt = torch.optim.AdamW(loaded.mtp_layer.parameters(), lr=1e-4)
+            checkpointer.save_checkpoint(loaded, [opt], epoch=0)
+            self.assertTrue((ckpt_dir / "0" / "mtp_trained.safetensors").exists())
+            self.assertTrue((ckpt_dir / "0" / "config.json").exists())
+            saved_sd = load_file(str(ckpt_dir / "0" / "mtp_trained.safetensors"))
+            self.assertIn("mtp_linear.weight", saved_sd)
+            self.assertFalse(any(".experts." in k for k in saved_sd))
+
             # Test both pure speculators MTPDraftModel CE (kl_weight=0) and dual-temp KL (kl_weight=0.5)
             for idx, kl_w in enumerate(("0.0", "0.5")):
                 out_dir = save_dir / f"run_{idx}"
@@ -406,7 +419,14 @@ class TestMistral5MtpAdapter(unittest.TestCase):
                 self.assertEqual(summary["global_steps"], 2)
                 self.assertTrue((out_dir / "mtp_trained.safetensors").exists())
                 self.assertTrue((out_dir / "mtp_overlay.safetensors").exists())
+                self.assertTrue((out_dir / "epoch_0" / "mtp_trained.safetensors").exists())
                 self.assertTrue((out_dir / "train_summary.json").exists())
+                # Verify post-training export_mtp_overlay.py works cleanly on saved mtp_trained.safetensors
+                exported = build_mtp_overlay_tensors(
+                    extract_mtp_state_from_checkpoint(out_dir / "mtp_trained.safetensors"),
+                    has_checkpoint_qscales=True,
+                )
+                self.assertEqual(sum(1 for k in exported if k.endswith(".qscale_weight")), 8)
 
 
 if __name__ == "__main__":

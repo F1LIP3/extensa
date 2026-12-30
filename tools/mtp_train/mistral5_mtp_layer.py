@@ -642,6 +642,23 @@ class Mistral5MTPDraftModel(nn.Module):
     def speculators_model(self) -> Any:
         return self._speculators_model
 
+    def save_pretrained(
+        self,
+        save_directory: str | Path,
+        state_dict: dict[str, torch.Tensor] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Save only the ~151 MiB trainable BF16 MTP weights + config.json (never frozen MXFP4 experts)."""
+        from safetensors.torch import save_file
+
+        out_dir = Path(save_directory)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ckpt_sd = self.mtp_layer.export_checkpoint_state_dict()
+        save_file(ckpt_sd, str(out_dir / "mtp_trained.safetensors"))
+        cfg_dict = self.mtp_config.to_dict() if hasattr(self.mtp_config, "to_dict") else vars(self.mtp_config)
+        cfg_dict["dtype"] = "bfloat16"
+        (out_dir / "config.json").write_text(json.dumps(cfg_dict, indent=2, default=str) + "\n", encoding="utf-8")
+
     @classmethod
     def from_mistral5_checkpoint(
         cls,

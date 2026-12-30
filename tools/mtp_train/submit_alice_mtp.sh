@@ -91,6 +91,7 @@ echo "[alice-mtp] Launching FastMTP training across ${NGPUS} GPU(s)..."
     --kl-temp "${MTP_KL_TEMP:-0.7}" \
     --router-freeze-epochs 0.5 \
     --router-lr-scale 0.2 \
+    --log-freq "${MTP_LOG_FREQ:-25}" \
     --predequant-experts
 
 # 3. Export standalone ~151 MiB BF16 overlay + recomputed UE8M0 qscale_weights (+ optional SVD LoRA)
