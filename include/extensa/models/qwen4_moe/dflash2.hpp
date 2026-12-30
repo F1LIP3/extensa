@@ -190,9 +190,20 @@ public:
         float b1_prob{0.0f};
     };
 
+    struct GreedyAltBranch {
+        int32_t toks[3]{-1, -1, -1};
+        float probs[3]{0.0f, 0.0f, 0.0f};
+        float sel_probs[3]{0.0f, 0.0f, 0.0f};
+        float p0_sel{1.0f};
+    };
+
     const DraftPosDist* draft_dists_dev() const { return d_draft_dists_; }
     const TreeSpecDesc* last_tree_dev() const { return d_out_tree_; }
     const StochAltBranch& last_stoch_alt() const { return last_stoch_alt_; }
+    const GreedyAltBranch& last_greedy_alt() const { return last_greedy_alt_; }
+    StochBetaController& stoch_beta() { return stoch_beta_; }
+    const StochBetaController& stoch_beta() const { return stoch_beta_; }
+    float fixed_mult_override() const { return fixed_mult_override_; }
     bool copy_draft_dist_slot(uint32_t dst_slot, uint32_t src_slot, uint32_t count, void* stream, std::string& err);
 
     ShadowViewSam& shadow_sam() { return shadow_sam_; }
@@ -387,7 +398,10 @@ private:
     SpecCostModel cost_model_stoch_{};
     SamSkipController sam_skip_greedy_{};
     SamSkipController sam_skip_stoch_{};
+    StochBetaController stoch_beta_{};
+    float fixed_mult_override_{0.0f};
     StochAltBranch last_stoch_alt_{};
+    GreedyAltBranch last_greedy_alt_{};
 
     // Shadow-View SAM + non-owning/lazy tokenizer
     ShadowViewSam shadow_sam_{};

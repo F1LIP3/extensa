@@ -605,7 +605,9 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     }
 
     // 2. Allocate compact NVFP4 (4/6) + optional Q6_32 weight VRAM arena (~144 MiB with NVFP4-all, saving ~8.15 MiB!)
-    nvfp4_all_active_ = ((H * NT) % 64u == 0u) && ((H % 64u) == 0u);
+    //    EXTENSA_DFLASH_NVFP4_ALL=0 keeps fc/sel_h/kv/conv_a/conv_f in Q6_32 for runtime quantization-tax ablation.
+    const bool nvfp4_all_env = env::parse_env_bool("EXTENSA_DFLASH_NVFP4_ALL", true);
+    nvfp4_all_active_ = nvfp4_all_env && ((H * NT) % 64u == 0u) && ((H % 64u) == 0u);
     const uint64_t fc_elems = static_cast<uint64_t>(H) * (H * NT);
     const uint64_t sel_elems = static_cast<uint64_t>(cfg_.selector_rank) * H;
     const uint64_t fc_bytes = nvfp4_all_active_ ? ((fc_elems >> 1) + (fc_elems >> 4) + H * 4ull)
@@ -908,6 +910,8 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
 
     seq_.supp_bitset.assign((cfg_.vocab_size + 7u) / 8u, static_cast<uint8_t>(0));
     passes_mode_ = parse_dflash_passes(extensa::env::parse_env_string("EXTENSA_DFLASH_PASSES").c_str());
+    fixed_mult_override_ = env::parse_env_f32("EXTENSA_DFLASH_FIXED_MULT", 0.0f, 0.0f, 2.0f, /*clamp=*/true);
+    stoch_beta_.reset();
     loaded_ = true;
     reset_supplement();
     load_sec_ = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -939,6 +943,7 @@ bool DFlash2Drafter::reset(void* stream, std::string& err) {
     cost_model_stoch_.reset_acceptance();
     sam_skip_greedy_.reset();
     sam_skip_stoch_.reset();
+    stoch_beta_.reset();
     seq_.pending_commit = {};
     disarm_unified_reseed();
     shadow_sam_.reset();
@@ -1250,6 +1255,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     const void* g_pen_cnt = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_counts_dev) : nullptr;
     const bool pdl_active = pdl_enabled();
     last_stoch_alt_ = {};
+    last_greedy_alt_ = {};
 
     void* graph_exec = nullptr;
     for (const auto& g : draft_graphs_) {
@@ -1566,13 +1572,14 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                         return false;
                     }
                 } else {
+                    const uint32_t greedy_alt_steps = (D1 + 3u <= 16u) ? 2u : 0u;
                     if (!dflash2_kernels::lazy_select_candidate_path(
                             d_cand_ids_, d_cand_lp_, d_sel_h_out_,
                             selector_pred_cb_dev(),
                             selector_succ_cb_dev(),
                             d_anchor_pos_ + 1, D1, cfg_.selector_top_k, cfg_.selector_rank, cfg_.vocab_size,
                             d_out_draft_, d_out_probs_, stream, err,
-                            0u, d_out_conf_, d_out_conf_exp_)) {
+                            greedy_alt_steps, d_out_conf_, d_out_conf_exp_)) {
                         return false;
                     }
                     if (!cuda_copy_d2h_async(h_out_draft_, d_out_draft_, 64u * sizeof(uint32_t), stream, err)) {
@@ -1647,6 +1654,13 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             last_stoch_alt_.res_mass0 = h_out_probs_[D1 + 1u];
             last_stoch_alt_.top1_nom0 = h_out_probs_[D1 + 2u];
             last_stoch_alt_.b1_prob = h_out_probs_[D1 + 3u];
+        } else if (!stochastic && D1 + 3u <= 16u) {
+            last_greedy_alt_.p0_sel = h_out_conf_[0];
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                last_greedy_alt_.toks[k] = h_out_draft_[D1 + k];
+                last_greedy_alt_.probs[k] = h_out_probs_[D1 + k];
+                last_greedy_alt_.sel_probs[k] = h_out_conf_[D1 + k];
+            }
         }
         if (stochastic && out_tree != nullptr) *out_tree = *h_out_tree_;
         if (stochastic && out_gpu_stoch_used) *out_gpu_stoch_used = true;
