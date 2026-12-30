@@ -101,6 +101,9 @@ inline PcieLinkSample resolve_pcie_link_capability(const std::string& ep_max_spe
 }
 
 bool query_device_info(int device_id, DeviceInfo& out, std::string& err);
+// Total VRAM of `device_id` from cudaGetDeviceProperties only: never calls cudaSetDevice/cudaMemGetInfo, so it does
+// NOT create the CUDA primary context (keeps `serve --lazy-start` at 0 MiB VRAM before the first request).
+bool query_device_total_vram_no_context(int device_id, uint64_t& total_bytes, std::string& err);
 bool query_vram_usage(uint64_t& free_bytes, uint64_t& total_bytes, std::string& err);
 
 inline constexpr uint64_t align_up(uint64_t x, uint64_t a) {

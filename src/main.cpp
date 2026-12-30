@@ -2608,9 +2608,12 @@ int main(int argc, char** argv) {
         if (!ple_mode_explicit && cmd != "inspect" && cmd != "dump-logits" && cmd != "dump-hidden" &&
             !extensa::models::qwen4_moe::high_ram_ple_host(expert_store.mode == extensa::ExpertStoreMode::Mmap, false) &&
             extensa::models::qwen4_moe::high_ram_ple_host(expert_store.mode == extensa::ExpertStoreMode::Mmap, true)) {
-            extensa::DeviceInfo ple_dev{};
+            // Context-free probe: query_device_info() would create the CUDA primary context (~102 MiB VRAM) here,
+            // before cmd_serve_qwen4, breaking `serve --lazy-start`'s 0 MiB pre-request footprint on 28-47 GiB hosts.
+            uint64_t ple_vram_total = 0ull;
             std::string ple_dev_err;
-            if (extensa::query_device_info(0, ple_dev, ple_dev_err) && ple_dev.vram_total_bytes >= (24ull << 30)) {
+            if (extensa::query_device_total_vram_no_context(0, ple_vram_total, ple_dev_err) &&
+                ple_vram_total >= (24ull << 30)) {
                 all_vram_ple_candidate = true;
             }
         }

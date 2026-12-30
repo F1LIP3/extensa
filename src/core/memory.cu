@@ -232,6 +232,20 @@ std::string cuda_fatal_error_message() {
     return std::string("sticky fatal CUDA error: ") + cudaGetErrorString(static_cast<cudaError_t>(code));
 }
 
+bool query_device_total_vram_no_context(int device_id, uint64_t& total_bytes, std::string& err) {
+    total_bytes = 0ull;
+    int count = 0;
+    if (!check_cuda(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err)) return false;
+    if (device_id < 0 || device_id >= count) {
+        err = "invalid CUDA device id " + std::to_string(device_id) + " (count=" + std::to_string(count) + ")";
+        return false;
+    }
+    cudaDeviceProp prop{};
+    if (!check_cuda(cudaGetDeviceProperties(&prop, device_id), "cudaGetDeviceProperties", err)) return false;
+    total_bytes = static_cast<uint64_t>(prop.totalGlobalMem);
+    return true;
+}
+
 bool query_device_info(int device_id, DeviceInfo& out, std::string& err) {
     int count = 0;
     if (!check_cuda(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err)) return false;
