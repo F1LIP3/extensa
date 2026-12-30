@@ -40,6 +40,10 @@ void SpecCostModel::configure_hybrid_tier(float draft_ms,
                                           float gpu_var_ms,
                                           float cpu_unit_ms,
                                           float shadow_ms) {
+    if (!std::isfinite(draft_ms) || !std::isfinite(gpu_fixed_ms) || !std::isfinite(gpu_var_ms) ||
+        !std::isfinite(cpu_unit_ms) || !std::isfinite(shadow_ms)) {
+        return;
+    }
     draft_overhead_ms = std::max(0.0f, draft_ms);
     verify_fixed_ms = std::max(0.1f, gpu_fixed_ms);
     gpu_var_ms_per_tok = std::max(0.0f, gpu_var_ms);
@@ -62,38 +66,50 @@ float SpecCostModel::predict_step_ms(uint32_t W) const {
             const float offload_1 = std::max(0.0f, verify_var_unit_ms) + std::max(0.0f, nvme_miss_unit_ms);
             const float exposed_1 = std::max(0.0f, offload_1 - std::max(0.0f, overlap_shadow_ms));
             const float model_1 = std::max(0.1f, verify_fixed_ms + exposed_1);
-            if (plain_obs > 0u && plain_step_ms > 0.1f) {
-                return std::max(plain_step_ms, model_1);
-            }
-            return model_1;
+            const float res = (plain_obs > 0u && plain_step_ms > 0.1f) ? std::max(plain_step_ms, model_1) : model_1;
+            return std::isfinite(res) ? std::max(0.1f, res) : 1e30f;
         }
         const float nvme_1 = std::max(0.0f, nvme_miss_unit_ms);
         const float model_1 = std::max(0.1f, verify_fixed_ms + nvme_1);
-        return (plain_obs > 0u && plain_step_ms > 0.1f) ? std::max(plain_step_ms, model_1) : model_1;
+        const float res = (plain_obs > 0u && plain_step_ms > 0.1f) ? std::max(plain_step_ms, model_1) : model_1;
+        return std::isfinite(res) ? std::max(0.1f, res) : 1e30f;
     }
-    const float w_f = static_cast<float>(W);
-    const float n_tiles = static_cast<float>((W + kTcTileN - 1u) / kTcTileN);
+    const uint64_t w_u64 = static_cast<uint64_t>(W);
+    const float w_f = static_cast<float>(w_u64);
+    const float n_tiles = static_cast<float>((w_u64 + static_cast<uint64_t>(kTcTileN) - 1ull) /
+                                             static_cast<uint64_t>(kTcTileN));
     const float w_pow = std::pow(w_f, 0.75f);
+    float res = 0.1f;
     if (overlap_model_active) {
         const float gpu_fixed = verify_fixed_ms * (1.0f + 0.55f * (n_tiles - 1.0f));
-        const float gpu_var = gpu_var_ms_per_tok * static_cast<float>(W - 1u);
+        const float gpu_var = gpu_var_ms_per_tok * static_cast<float>(w_u64 - 1ull);
         const float offload = (std::max(0.0f, verify_var_unit_ms) + std::max(0.0f, nvme_miss_unit_ms)) * w_pow;
         const float shadow = std::max(0.0f, overlap_shadow_ms) * n_tiles;
         const float exposed = std::max(0.0f, offload - shadow);
-        return std::max(0.1f, draft_overhead_ms + gpu_fixed + gpu_var + exposed);
+        res = draft_overhead_ms + gpu_fixed + gpu_var + exposed;
+    } else {
+        const float gpu_fixed = verify_fixed_ms * (1.0f + 0.65f * (n_tiles - 1.0f));
+        const float gpu_linear = 0.015f * verify_fixed_ms * static_cast<float>(w_u64 - 2ull);
+        const float cpu_var = (verify_var_unit_ms + std::max(0.0f, nvme_miss_unit_ms)) * w_pow;
+        res = draft_overhead_ms + gpu_fixed + gpu_linear + cpu_var;
     }
-    const float gpu_fixed = verify_fixed_ms * (1.0f + 0.65f * (n_tiles - 1.0f));
-    const float gpu_linear = 0.015f * verify_fixed_ms * static_cast<float>(W - 2u);
-    const float cpu_var = (verify_var_unit_ms + std::max(0.0f, nvme_miss_unit_ms)) * w_pow;
-    return std::max(0.1f, draft_overhead_ms + gpu_fixed + gpu_linear + cpu_var);
+    return std::isfinite(res) ? std::max(0.1f, res) : 1e30f;
 }
 
 float SpecCostModel::calibrated_slot_prob(uint32_t j, float raw_p) const {
+    if (!std::isfinite(raw_p)) {
+        if (j < kMaxSlots && std::isfinite(sigma[j])) {
+            return std::clamp(sigma[j], 0.01f, 0.99f);
+        }
+        return 0.35f;
+    }
     const float rp = std::clamp(raw_p, 0.01f, 0.99f);
     if (j >= kMaxSlots || slot_obs[j] == 0u) return rp;
+    const float s = std::isfinite(sigma[j]) ? std::clamp(sigma[j], 0.0f, 1.0f) : 0.65f;
+    const float d = std::isfinite(draft_p_ema[j]) ? std::max(draft_p_ema[j], 0.15f) : 0.65f;
     const float n = static_cast<float>(slot_obs[j]);
     const float w = n / (n + 6.0f);
-    const float ratio = std::clamp(sigma[j] / std::max(draft_p_ema[j], 0.15f), 0.45f, 1.75f);
+    const float ratio = std::clamp(s / d, 0.45f, 1.75f);
     const float cal = 1.0f + w * (ratio - 1.0f);
     return std::clamp(rp * cal, 0.02f, 0.99f);
 }
@@ -103,7 +119,8 @@ float SpecCostModel::expected_accepted_drafts(uint32_t max_drafts) const {
     float cum = 1.0f;
     float exp_acc = 0.0f;
     for (uint32_t j = 0u; j < lim; ++j) {
-        cum *= std::clamp(sigma[j], 0.0f, 1.0f);
+        const float s = std::isfinite(sigma[j]) ? std::clamp(sigma[j], 0.0f, 1.0f) : 0.65f;
+        cum *= s;
         exp_acc += cum;
     }
     return exp_acc;
@@ -132,11 +149,11 @@ uint32_t SpecCostModel::choose_verify_window(const float* draft_probs,
 
     for (uint32_t W = 2u; W <= max_V; ++W) {
         const uint32_t j = W - 2u;
-        float q_j = (j < kMaxSlots) ? sigma[j] : 0.35f;
+        float q_j = (j < kMaxSlots && std::isfinite(sigma[j])) ? std::clamp(sigma[j], 0.01f, 0.99f) : 0.35f;
         if (draft_probs != nullptr) {
             q_j = calibrated_slot_prob(j, draft_probs[j]);
         }
-        if (stochastic && j == 0u && draft_probs != nullptr) {
+        if (stochastic && j == 0u && draft_probs != nullptr && std::isfinite(draft_probs[0])) {
             q_j = std::max(q_j, std::clamp(draft_probs[0], 0.02f, 0.99f));
         }
         cum_p *= q_j;
@@ -153,7 +170,7 @@ uint32_t SpecCostModel::choose_verify_window(const float* draft_probs,
 }
 
 void SpecCostModel::observe_plain_step(float step_ms, float nvme_miss_ms) {
-    if (step_ms > 0.1f && step_ms < 500.0f) {
+    if (std::isfinite(step_ms) && step_ms > 0.1f && step_ms < 500.0f) {
         const float alpha = (plain_obs < 8u) ? (1.0f / static_cast<float>(plain_obs + 1u)) : 0.15f;
         plain_step_ms = (plain_obs == 0u) ? step_ms : ((1.0f - alpha) * plain_step_ms + alpha * step_ms);
         ++plain_obs;
@@ -174,64 +191,73 @@ void SpecCostModel::observe_round(uint32_t W_verified,
                                   float cpu_miss_ms,
                                   bool update_acceptance,
                                   float nvme_miss_ms) {
-    if (verify_ms > 0.1f && verify_ms < 500.0f && W_verified >= 2u) {
+    if (std::isfinite(verify_ms) && verify_ms > 0.1f && verify_ms < 500.0f && W_verified >= 2u) {
         const float alpha_c = (cost_obs < 8u) ? (1.0f / static_cast<float>(cost_obs + 1u)) : 0.12f;
-        if (draft_plus_commit_ms > 0.05f && draft_plus_commit_ms < 50.0f) {
+        if (std::isfinite(draft_plus_commit_ms) && draft_plus_commit_ms > 0.05f && draft_plus_commit_ms < 50.0f) {
             draft_overhead_ms = (cost_obs == 0u)
                 ? draft_plus_commit_ms
                 : ((1.0f - alpha_c) * draft_overhead_ms + alpha_c * draft_plus_commit_ms);
         }
-        const float w_pow = std::pow(static_cast<float>(W_verified), 0.75f);
-        const float nvme_clamped = std::isfinite(nvme_miss_ms) ? std::clamp(nvme_miss_ms, 0.0f, verify_ms * 0.90f) : 0.0f;
-        const float obs_nvme_unit = nvme_clamped / w_pow;
-        if (nvme_clamped > 0.0f || nvme_miss_unit_ms > 0.0f) {
+        const uint64_t w_u64 = static_cast<uint64_t>(W_verified);
+        const float w_pow = std::pow(static_cast<float>(w_u64), 0.75f);
+        const bool nvme_valid = std::isfinite(nvme_miss_ms);
+        const float nvme_clamped = nvme_valid ? std::clamp(nvme_miss_ms, 0.0f, verify_ms * 0.90f) : 0.0f;
+        if (nvme_valid && (nvme_clamped > 0.0f || nvme_miss_unit_ms > 0.0f)) {
+            const float obs_nvme_unit = nvme_clamped / w_pow;
             const float alpha_n = (obs_nvme_unit > nvme_miss_unit_ms) ? 0.35f : 0.15f;
             nvme_miss_unit_ms = (1.0f - alpha_n) * nvme_miss_unit_ms + alpha_n * obs_nvme_unit;
         }
-        const float cpu_clamped = std::clamp(cpu_miss_ms, 0.0f, verify_ms * 0.85f);
-        const float n_tiles = static_cast<float>((W_verified + kTcTileN - 1u) / kTcTileN);
-        if (overlap_model_active) {
-            const float obs_var = cpu_clamped / w_pow;
-            verify_var_unit_ms = (cost_obs == 0u)
-                ? obs_var
-                : ((1.0f - alpha_c) * verify_var_unit_ms + alpha_c * obs_var);
-            const float shadow = std::max(0.0f, overlap_shadow_ms) * n_tiles;
-            const float exposed_offload = std::max(0.0f, (cpu_clamped + nvme_clamped) - shadow);
-            const float gpu_part = std::max(0.25f * verify_ms, verify_ms - exposed_offload);
-            const float denom = 1.0f + 0.55f * (n_tiles - 1.0f);
-            const float obs_fixed = std::max(0.1f, gpu_part - gpu_var_ms_per_tok * static_cast<float>(W_verified - 1u)) / denom;
-            verify_fixed_ms = (cost_obs == 0u)
-                ? obs_fixed
-                : ((1.0f - alpha_c) * verify_fixed_ms + alpha_c * obs_fixed);
-        } else {
-            const float tile_mult = 1.0f + 0.65f * (n_tiles - 1.0f) + 0.015f * static_cast<float>(W_verified - 2u);
-            const float obs_fixed = std::max(verify_ms - cpu_clamped - nvme_clamped, 0.25f * verify_ms) / tile_mult;
-            const float obs_var = cpu_clamped / w_pow;
-            verify_fixed_ms = (cost_obs == 0u)
-                ? obs_fixed
-                : ((1.0f - alpha_c) * verify_fixed_ms + alpha_c * obs_fixed);
-            verify_var_unit_ms = (cost_obs == 0u)
-                ? obs_var
-                : ((1.0f - alpha_c) * verify_var_unit_ms + alpha_c * obs_var);
+        const bool cpu_valid = std::isfinite(cpu_miss_ms);
+        const float cpu_clamped = cpu_valid ? std::clamp(cpu_miss_ms, 0.0f, verify_ms * 0.85f) : 0.0f;
+        const float n_tiles = static_cast<float>((w_u64 + static_cast<uint64_t>(kTcTileN) - 1ull) /
+                                                 static_cast<uint64_t>(kTcTileN));
+        if (cpu_valid) {
+            if (overlap_model_active) {
+                const float obs_var = cpu_clamped / w_pow;
+                verify_var_unit_ms = (cost_obs == 0u)
+                    ? obs_var
+                    : ((1.0f - alpha_c) * verify_var_unit_ms + alpha_c * obs_var);
+                const float shadow = std::max(0.0f, overlap_shadow_ms) * n_tiles;
+                const float exposed_offload = std::max(0.0f, (cpu_clamped + nvme_clamped) - shadow);
+                const float gpu_part = std::max(0.25f * verify_ms, verify_ms - exposed_offload);
+                const float denom = 1.0f + 0.55f * (n_tiles - 1.0f);
+                const float obs_fixed =
+                    std::max(0.1f, gpu_part - gpu_var_ms_per_tok * static_cast<float>(w_u64 - 1ull)) / denom;
+                verify_fixed_ms = (cost_obs == 0u)
+                    ? obs_fixed
+                    : ((1.0f - alpha_c) * verify_fixed_ms + alpha_c * obs_fixed);
+            } else {
+                const float tile_mult =
+                    1.0f + 0.65f * (n_tiles - 1.0f) + 0.015f * static_cast<float>(w_u64 - 2ull);
+                const float obs_fixed = std::max(verify_ms - cpu_clamped - nvme_clamped, 0.25f * verify_ms) / tile_mult;
+                const float obs_var = cpu_clamped / w_pow;
+                verify_fixed_ms = (cost_obs == 0u)
+                    ? obs_fixed
+                    : ((1.0f - alpha_c) * verify_fixed_ms + alpha_c * obs_fixed);
+                verify_var_unit_ms = (cost_obs == 0u)
+                    ? obs_var
+                    : ((1.0f - alpha_c) * verify_var_unit_ms + alpha_c * obs_var);
+            }
+            ++cost_obs;
         }
-        ++cost_obs;
     }
 
     if (update_acceptance && n_draft_verify > 0u) {
         const uint32_t lim = std::min<uint32_t>(n_draft_verify, kMaxSlots);
-        const uint32_t obs_end = std::min<uint32_t>(matched_drafts + 1u, lim);
+        const uint32_t clamped_matched = std::min<uint32_t>(matched_drafts, lim);
+        const uint32_t obs_end = std::min<uint32_t>(clamped_matched + 1u, lim);
         for (uint32_t j = 0u; j < obs_end; ++j) {
-            const float acc = (j < matched_drafts) ? 1.0f : 0.0f;
+            const float acc = (j < clamped_matched) ? 1.0f : 0.0f;
             const float alpha_a = (slot_obs[j] < 10u) ? (1.0f / static_cast<float>(slot_obs[j] + 2u)) : 0.08f;
             sigma[j] = (1.0f - alpha_a) * sigma[j] + alpha_a * acc;
-            if (draft_probs != nullptr) {
+            if (draft_probs != nullptr && std::isfinite(draft_probs[j])) {
                 const float rp = std::clamp(draft_probs[j], 0.01f, 0.99f);
                 draft_p_ema[j] = (1.0f - alpha_a) * draft_p_ema[j] + alpha_a * rp;
             }
             ++slot_obs[j];
         }
         const float alpha_e = (dflash2_acc_obs < 10u) ? (1.0f / static_cast<float>(dflash2_acc_obs + 1u)) : 0.08f;
-        const float obs_acc = static_cast<float>(matched_drafts);
+        const float obs_acc = static_cast<float>(clamped_matched);
         dflash2_acc_ema =
             (dflash2_acc_obs == 0u) ? obs_acc : ((1.0f - alpha_e) * dflash2_acc_ema + alpha_e * obs_acc);
         ++dflash2_acc_obs;

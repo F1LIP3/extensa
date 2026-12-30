@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -164,6 +165,12 @@ void test_mtp_hot_q2_q3_gpu_parity() {
 
     run_format(m5::MtpExpertQuantFormat::Q2_32, h_q2, q2_bytes);
     run_format(m5::MtpExpertQuantFormat::Q3_32, h_q3, q3_bytes);
+
+    // Non-positive or non-finite clamp_scale must be rejected cleanly before kernel launch.
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    EXTENSA_ASSERT(!m5::mtp_hot_experts_q2_gpu(d_ptrs, d_rw, d_x, d_inter, d_out, kBatch, kTopK, kL, kH, 0.0f, nullptr, err));
+    EXTENSA_ASSERT(!m5::mtp_hot_experts_q2_gpu(d_ptrs, d_rw, d_x, d_inter, d_out, kBatch, kTopK, kL, kH, -1.0f, nullptr, err));
+    EXTENSA_ASSERT(!m5::mtp_hot_experts_q3_gpu(d_ptrs, d_rw, d_x, d_inter, d_out, kBatch, kTopK, kL, kH, kNan, nullptr, err));
     std::printf("[PASS] mtp_hot_experts_q2_q3_gpu_parity\n");
 }
 
@@ -244,6 +251,15 @@ void test_block_verify_min_p_gpu_parity() {
             EXTENSA_ASSERT(gpu_res.emitted_tokens[i] == cpu_res.emitted_tokens[i]);
         }
     }
+
+    // V > 1 with nullptr draft_ids_dev must be rejected cleanly; V == 1 with nullptr draft_ids_dev succeeds.
+    EXTENSA_ASSERT(!kit::verify_accept_block_min_p_gpu(
+        d_tk_ids, d_tk_vals, kV, kK, nullptr, nullptr, false, true,
+        0.0f, 1.0f, 0.005f, 42ull, 0, 30, 31, d_res, nullptr, err));
+    EXTENSA_ASSERT_MSG(kit::verify_accept_block_min_p_gpu(
+        d_tk_ids, d_tk_vals, 1u, kK, nullptr, nullptr, false, true,
+        0.0f, 1.0f, 0.005f, 42ull, 0, 30, 31, d_res, nullptr, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
     std::printf("[PASS] verify_accept_block_min_p_gpu_parity (32 rounds greedy + T=1.0 min_p=0.005 Sun Block Verify)\n");
 }
 
@@ -443,10 +459,140 @@ void test_kit_dflash2_end_to_end() {
     std::printf("[PASS] kit_dflash2_end_to_end (synthetic tlwu H=1024 top_k=32, NVFP4-all + INT8 KV, lazy embed, pruned+OOV, T=1.0)\n");
 }
 
+void test_sliding_window_gqa_non_causal_ring_wrap() {
+    using namespace extensa;
+    // Regression test for non-causal (and causal) full_attention ring-buffer wrap when pos0 >= ring_cap - T
+    // (e.g. TensorFold L4: window == 0, causal == false). qk_rope_ring_write overwrites ring cells [0..3] with
+    // positions [64..67]; sliding_window_gqa must clamp lo >= pos0 + T - ring_cap so [64..67] are never read twice.
+    constexpr uint32_t kRingCap = 64u;
+    constexpr uint32_t kT = 8u;
+    constexpr int32_t kPos0 = 60;  // block_end = 68 > ring_cap = 64 => cells [0..3] overwritten by pos [64..67]
+    constexpr uint32_t kNQ = 4u;
+    constexpr uint32_t kNKV = 2u;
+    constexpr uint32_t kHD = 128u;
+    constexpr float kEps = 1e-6f;
+
+    std::string err;
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(16ull << 20, err), err.c_str());
+
+    const std::vector<float> h_ones(kHD, 1.0f);
+    const std::vector<float> h_q(static_cast<size_t>(kT) * kNQ * kHD, 1.0f);
+    std::vector<float> h_k_hist(static_cast<size_t>(kPos0) * kNKV * kHD, 0.0f);
+    std::vector<float> h_v_hist(static_cast<size_t>(kPos0) * kNKV * kHD, 1.0f);
+    for (int32_t p = 0; p < kPos0; ++p) {
+        for (uint32_t h = 0u; h < kNKV; ++h) {
+            float* kp = h_k_hist.data() + (static_cast<size_t>(p) * kNKV + h) * kHD;
+            for (uint32_t d = 0u; d < kHD; ++d) kp[d] = (d & 1u) ? -1.0f : 1.0f;  // dot(q, k) == 0
+        }
+    }
+    std::vector<float> h_k_blk(static_cast<size_t>(kT) * kNKV * kHD, 0.0f);
+    std::vector<float> h_v_blk(static_cast<size_t>(kT) * kNKV * kHD, 1.0f);
+    for (uint32_t t = 0u; t < kT; ++t) {
+        const int32_t pos = kPos0 + static_cast<int32_t>(t);
+        const bool wrapped = (pos >= static_cast<int32_t>(kRingCap));
+        for (uint32_t h = 0u; h < kNKV; ++h) {
+            float* kp = h_k_blk.data() + (static_cast<size_t>(t) * kNKV + h) * kHD;
+            float* vp = h_v_blk.data() + (static_cast<size_t>(t) * kNKV + h) * kHD;
+            for (uint32_t d = 0u; d < kHD; ++d) {
+                if (wrapped) {
+                    kp[d] = (d < 68u) ? 1.0f : -1.0f;  // dot(q, k) = +8 -> score = +8 / sqrt(128) = +1/sqrt(2)
+                    vp[d] = 10.0f;
+                } else {
+                    kp[d] = (d & 1u) ? -1.0f : 1.0f;   // dot(q, k) = 0
+                    vp[d] = 1.0f;
+                }
+            }
+        }
+    }
+
+    auto* d_norm = static_cast<float*>(arena.alloc(kHD * sizeof(float), 256));
+    auto* d_q = static_cast<float*>(arena.alloc(h_q.size() * sizeof(float), 256));
+    auto* d_qo = static_cast<float*>(arena.alloc(h_q.size() * sizeof(float), 256));
+    auto* d_k_hist = static_cast<float*>(arena.alloc(h_k_hist.size() * sizeof(float), 256));
+    auto* d_v_hist = static_cast<float*>(arena.alloc(h_v_hist.size() * sizeof(float), 256));
+    auto* d_k_blk = static_cast<float*>(arena.alloc(h_k_blk.size() * sizeof(float), 256));
+    auto* d_v_blk = static_cast<float*>(arena.alloc(h_v_blk.size() * sizeof(float), 256));
+    auto* d_ring_k = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(kRingCap) * kNKV * kHD * sizeof(uint16_t), 256));
+    auto* d_ring_v = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(kRingCap) * kNKV * kHD * sizeof(uint16_t), 256));
+    auto* d_ring_k_sc = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(kRingCap) * kNKV * sizeof(uint16_t), 256));
+    auto* d_ring_v_sc = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(kRingCap) * kNKV * sizeof(uint16_t), 256));
+    auto* d_out = static_cast<float*>(arena.alloc(h_q.size() * sizeof(float), 256));
+
+    EXTENSA_ASSERT(cuda_copy_h2d(d_norm, h_ones.data(), h_ones.size() * sizeof(float), err));
+    EXTENSA_ASSERT(cuda_copy_h2d(d_q, h_q.data(), h_q.size() * sizeof(float), err));
+    EXTENSA_ASSERT(cuda_copy_h2d(d_k_hist, h_k_hist.data(), h_k_hist.size() * sizeof(float), err));
+    EXTENSA_ASSERT(cuda_copy_h2d(d_v_hist, h_v_hist.data(), h_v_hist.size() * sizeof(float), err));
+    EXTENSA_ASSERT(cuda_copy_h2d(d_k_blk, h_k_blk.data(), h_k_blk.size() * sizeof(float), err));
+    EXTENSA_ASSERT(cuda_copy_h2d(d_v_blk, h_v_blk.data(), h_v_blk.size() * sizeof(float), err));
+
+    // Exact expected scalar value for non-causal full attention over live ring [4..67]:
+    // 60 slots with (score=0, v=1) + 4 wrapped slots with (score=8/sqrt(128)/(1+eps), v=10).
+    const double inv_rms = 1.0 / std::sqrt(1.0 + static_cast<double>(kEps));
+    const double w_wrap = std::exp((8.0 * inv_rms * inv_rms) / std::sqrt(static_cast<double>(kHD)));
+    const float expected_non_causal = static_cast<float>((60.0 * 1.0 + 4.0 * w_wrap * 10.0) / (60.0 + 4.0 * w_wrap));
+
+    auto run_mode = [&](bool int8_ring) {
+        uint16_t* ksc = int8_ring ? d_ring_k_sc : nullptr;
+        uint16_t* vsc = int8_ring ? d_ring_v_sc : nullptr;
+        const float tol = int8_ring ? 0.05f : 0.01f;
+
+        EXTENSA_ASSERT_MSG(kit::dflash2_ops::qk_rope_ring_write(
+            nullptr, d_k_hist, d_v_hist, nullptr, d_norm, nullptr,
+            d_ring_k, d_ring_v, static_cast<uint32_t>(kPos0), 0, kRingCap,
+            0u, kNKV, kHD, kEps, 10000.0, /*apply_rope=*/false, nullptr, err,
+            nullptr, 0u, ksc, vsc), err.c_str());
+        EXTENSA_ASSERT_MSG(kit::dflash2_ops::qk_rope_ring_write(
+            d_q, d_k_blk, d_v_blk, d_norm, d_norm, d_qo,
+            d_ring_k, d_ring_v, kT, kPos0, kRingCap,
+            kNQ, kNKV, kHD, kEps, 10000.0, /*apply_rope=*/false, nullptr, err,
+            nullptr, 0u, ksc, vsc), err.c_str());
+
+        // Non-causal full_attention (window == 0, causal == false): every t in [0..7] must attend to [4..67] once!
+        EXTENSA_ASSERT_MSG(kit::dflash2_ops::sliding_window_gqa(
+            d_qo, d_ring_k, d_ring_v, d_out, kT, kPos0, /*window=*/0u, kRingCap, /*causal=*/false,
+            kNQ, kNKV, kHD, nullptr, err, nullptr, ksc, vsc), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        std::vector<float> h_out(h_q.size());
+        EXTENSA_ASSERT(cuda_copy_d2h(h_out.data(), d_out, h_out.size() * sizeof(float), err));
+        for (uint32_t t = 0u; t < kT; ++t) {
+            for (uint32_t h = 0u; h < kNQ; ++h) {
+                for (uint32_t d = 0u; d < kHD; ++d) {
+                    const float got = h_out[(static_cast<size_t>(t) * kNQ + h) * kHD + d];
+                    EXTENSA_ASSERT(std::isfinite(got));
+                    EXTENSA_ASSERT(std::fabs(got - expected_non_causal) < tol);
+                }
+            }
+        }
+
+        // Causal full_attention (window == 0, causal == true): t=0 attends strictly to [4..60] (all V=1.0),
+        // never reading overwritten cells [0..3] (V=10.0), while t=7 attends to [4..67].
+        EXTENSA_ASSERT_MSG(kit::dflash2_ops::sliding_window_gqa(
+            d_qo, d_ring_k, d_ring_v, d_out, kT, kPos0, /*window=*/0u, kRingCap, /*causal=*/true,
+            kNQ, kNKV, kHD, nullptr, err, nullptr, ksc, vsc), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        EXTENSA_ASSERT(cuda_copy_d2h(h_out.data(), d_out, h_out.size() * sizeof(float), err));
+        for (uint32_t h = 0u; h < kNQ; ++h) {
+            for (uint32_t d = 0u; d < kHD; ++d) {
+                const float got_t0 = h_out[(0u * kNQ + h) * kHD + d];
+                const float got_t7 = h_out[(7u * kNQ + h) * kHD + d];
+                EXTENSA_ASSERT(std::fabs(got_t0 - 1.0f) < tol);
+                EXTENSA_ASSERT(std::fabs(got_t7 - expected_non_causal) < tol);
+            }
+        }
+    };
+
+    run_mode(/*int8_ring=*/false);
+    run_mode(/*int8_ring=*/true);
+    std::printf("[PASS] sliding_window_gqa_non_causal_ring_wrap (BF16 + INT8 ring, non-causal + causal full_attention wrap)\n");
+}
+
 }  // namespace
 
 void test_mistral5_dflash2_kit() {
     test_mtp_hot_q2_q3_gpu_parity();
     test_block_verify_min_p_gpu_parity();
+    test_sliding_window_gqa_non_causal_ring_wrap();
     test_kit_dflash2_end_to_end();
 }

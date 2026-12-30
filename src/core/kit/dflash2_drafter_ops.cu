@@ -815,9 +815,12 @@ kit_sliding_window_gqa_kernel(const float* __restrict__ q,
     ::extensa::pdl_wait();
     const int32_t pos0 = (pos0_dev != nullptr) ? *pos0_dev : pos0_val;
     const int32_t p_q = pos0 + static_cast<int32_t>(t);
-    const uint32_t eff_win = (window > 0u) ? window : (ring_cap - 1u);
-    const int32_t lo = (p_q + 1 > static_cast<int32_t>(eff_win)) ? (p_q + 1 - static_cast<int32_t>(eff_win)) : 0;
-    const int32_t hi = causal ? (p_q + 1) : (pos0 + static_cast<int32_t>(T));
+    const int32_t block_end = pos0 + static_cast<int32_t>(T);
+    const uint32_t eff_win = (window > 0u) ? window : ring_cap;
+    const int32_t hi = causal ? (p_q + 1) : block_end;
+    int32_t lo = (p_q + 1 > static_cast<int32_t>(eff_win)) ? (p_q + 1 - static_cast<int32_t>(eff_win)) : 0;
+    const int32_t ring_lo = block_end - static_cast<int32_t>(ring_cap);
+    if (lo < ring_lo) lo = ring_lo;
 
     float w_max = -FLT_MAX;
     float w_sum = 0.0f;
@@ -1644,7 +1647,8 @@ bool verify_accept_block_min_p_gpu(const int32_t* tk_ids_dev,
                                    BlockVerifyResult* out_res_dev,
                                    void* stream,
                                    std::string& err) {
-    if (V == 0u || V > 16u || eff_k == 0u || eff_k > 64u || !tk_ids_dev || !tk_vals_dev || !out_res_dev) {
+    if (V == 0u || V > 16u || eff_k == 0u || eff_k > 64u || !tk_ids_dev || !tk_vals_dev || !out_res_dev ||
+        (V > 1u && !draft_ids_dev)) {
         err = "verify_accept_block_min_p_gpu: invalid dimensions or null buffer";
         return false;
     }
@@ -1942,8 +1946,8 @@ bool sliding_window_gqa(const float* q_dev,
                         const uint16_t* ring_k_sc,
                         const uint16_t* ring_v_sc,
                         uint16_t* out_f16_dev) {
-    if (head_dim != 128u) {
-        err = "kit::dflash2_ops::sliding_window_gqa requires head_dim == 128";
+    if (head_dim != 128u || ring_cap == 0u) {
+        err = "kit::dflash2_ops::sliding_window_gqa requires head_dim == 128 and ring_cap > 0";
         return false;
     }
     const dim3 grid(n_q, T);

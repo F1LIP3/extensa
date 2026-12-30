@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <string>
@@ -187,6 +188,18 @@ void test_mtp_q2_q3_quant_and_eval() {
         norm3 += out_q3[i] * out_q3[i];
     }
     CHECK(norm2 > 1e-6 && norm3 > 1e-6);
+
+    // Non-positive or non-finite clamp_scale must fail cleanly (never divide by 0 in tanh).
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+    CHECK(!m5::eval_mtp_hot_experts_cpu(ptrs_q2, rweights, 2u, x.data(), out_q2.data(), kL, kH, 0.0f,
+                                        m5::MtpExpertQuantFormat::Q2_32, err));
+    CHECK(!m5::eval_mtp_hot_experts_cpu(ptrs_q2, rweights, 2u, x.data(), out_q2.data(), kL, kH, -3.0f,
+                                        m5::MtpExpertQuantFormat::Q2_32, err));
+    CHECK(!m5::eval_mtp_hot_experts_cpu(ptrs_q3, rweights, 2u, x.data(), out_q3.data(), kL, kH, kNan,
+                                        m5::MtpExpertQuantFormat::Q3_32, err));
+    CHECK(!m5::eval_mtp_hot_experts_cpu(ptrs_q3, rweights, 2u, x.data(), out_q3.data(), kL, kH, kInf,
+                                        m5::MtpExpertQuantFormat::Q3_32, err));
 }
 
 void test_hybrid_verify_route_planner() {
@@ -278,7 +291,7 @@ void test_hybrid_verify_route_planner() {
 }
 
 void test_ssd_aware_spec_cost_model() {
-    // 1. 8 GB RTX 5060 Yoga hybrid overlap: balanced W*=4 crossover!
+    // 1. 8 GB RTX 5060 hybrid overlap: balanced W*=4 crossover!
     kit::SpecCostModel m8;
     m8.configure_hybrid_tier(/*draft_ms=*/1.4f, /*gpu_fixed=*/9.6f, /*gpu_var=*/0.45f,
                              /*cpu_unit=*/3.15f, /*shadow=*/8.2f);
@@ -324,6 +337,83 @@ void test_ssd_aware_spec_cost_model() {
     }
     const uint32_t w_recovered = m8.choose_verify_window(probs_tlwu, 8u, /*min_V=*/1u);
     CHECK(w_recovered >= 3u && w_recovered <= 5u);
+}
+
+void test_spec_cost_model_nan_inf_overflow_safety() {
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+    const float kNegInf = -std::numeric_limits<float>::infinity();
+
+    // 1. configure_hybrid_tier rejects NaN / +inf / -inf without corrupting prior valid state.
+    kit::SpecCostModel m;
+    m.configure_hybrid_tier(1.4f, 9.6f, 0.45f, 3.15f, 8.2f);
+    m.configure_hybrid_tier(kNan, 9.6f, 0.45f, 3.15f, 8.2f);
+    m.configure_hybrid_tier(1.4f, kInf, 0.45f, 3.15f, 8.2f);
+    m.configure_hybrid_tier(1.4f, 9.6f, kNegInf, 3.15f, 8.2f);
+    m.configure_hybrid_tier(1.4f, 9.6f, 0.45f, kNan, 8.2f);
+    m.configure_hybrid_tier(1.4f, 9.6f, 0.45f, 3.15f, kInf);
+    CHECK(m.draft_overhead_ms == 1.4f && m.verify_fixed_ms == 9.6f && m.gpu_var_ms_per_tok == 0.45f);
+    CHECK(m.verify_var_unit_ms == 3.15f && m.overlap_shadow_ms == 8.2f);
+
+    // Fresh model rejecting bad configure_hybrid_tier stays completely finite.
+    kit::SpecCostModel m_fresh;
+    m_fresh.configure_hybrid_tier(kNan, kInf, kNan, kInf, kNan);
+    CHECK(std::isfinite(m_fresh.predict_step_ms(1u)) && std::isfinite(m_fresh.predict_step_ms(4u)));
+
+    // 2. calibrated_slot_prob and choose_verify_window never propagate NaN / +inf / -inf.
+    const float bad_probs[7] = {kNan, kInf, kNegInf, 0.6f, kNan, kInf, 0.4f};
+    for (uint32_t j = 0u; j < 7u; ++j) {
+        const float p_before = m.calibrated_slot_prob(j, bad_probs[j]);
+        CHECK(std::isfinite(p_before) && p_before >= 0.01f && p_before <= 0.99f);
+    }
+    const uint32_t w_det = m.choose_verify_window(bad_probs, 8u, /*min_V=*/1u, /*stochastic=*/false);
+    const uint32_t w_sto = m.choose_verify_window(bad_probs, 8u, /*min_V=*/3u, /*stochastic=*/true);
+    CHECK(w_det >= 1u && w_det <= 8u);
+    CHECK(w_sto >= 3u && w_sto <= 8u);
+
+    // 3. observe_round guards NaN / +inf cpu_miss_ms, nvme_miss_ms, verify_ms, draft_ms, and draft_probs.
+    const float prev_var = m.verify_var_unit_ms;
+    const float prev_fixed = m.verify_fixed_ms;
+    m.observe_round(4u, 3u, 2u, bad_probs, 1.4f, 14.0f, kNan, /*update_acceptance=*/true, 0.0f);
+    m.observe_round(4u, 3u, 2u, bad_probs, 1.4f, 14.0f, kInf, /*update_acceptance=*/true, kNan);
+    m.observe_round(4u, 3u, 2u, bad_probs, kNan, kInf, 2.0f, /*update_acceptance=*/true, kInf);
+    CHECK(std::isfinite(m.draft_overhead_ms) && std::isfinite(m.verify_fixed_ms));
+    CHECK(std::isfinite(m.verify_var_unit_ms) && std::isfinite(m.nvme_miss_unit_ms));
+    CHECK(m.verify_var_unit_ms == prev_var && m.verify_fixed_ms == prev_fixed);
+    for (uint32_t j = 0u; j < 3u; ++j) {
+        CHECK(std::isfinite(m.sigma[j]) && m.sigma[j] >= 0.0f && m.sigma[j] <= 1.0f);
+        CHECK(std::isfinite(m.draft_p_ema[j]) && m.draft_p_ema[j] >= 0.01f && m.draft_p_ema[j] <= 0.99f);
+        const float p_after = m.calibrated_slot_prob(j, kNan);
+        CHECK(std::isfinite(p_after) && p_after >= 0.01f && p_after <= 0.99f);
+    }
+
+    // Same NaN cpu_miss_ms safety in non-overlap mode.
+    kit::SpecCostModel m_plain;
+    const float plain_var_before = m_plain.verify_var_unit_ms;
+    const float plain_fix_before = m_plain.verify_fixed_ms;
+    m_plain.observe_round(4u, 3u, 1u, bad_probs, 1.2f, 16.0f, kNan, true, kNan);
+    CHECK(std::isfinite(m_plain.verify_var_unit_ms) && m_plain.verify_var_unit_ms == plain_var_before);
+    CHECK(std::isfinite(m_plain.verify_fixed_ms) && m_plain.verify_fixed_ms == plain_fix_before);
+    m_plain.observe_plain_step(kNan, kInf);
+    m_plain.observe_plain_step(kInf, kNan);
+    CHECK(std::isfinite(m_plain.plain_step_ms) && std::isfinite(m_plain.nvme_miss_unit_ms));
+
+    // 4. uint32_t overflow protection on large W (W > UINT32_MAX - 7u) in predict_step_ms & observe_round.
+    constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+    const uint32_t large_ws[3] = {kMaxU32 - 7u, kMaxU32 - 6u, kMaxU32};
+    const float p16_ov = m.predict_step_ms(16u);
+    const float p16_pl = m_plain.predict_step_ms(16u);
+    for (uint32_t W : large_ws) {
+        const float po = m.predict_step_ms(W);
+        const float pp = m_plain.predict_step_ms(W);
+        CHECK(std::isfinite(po) && po > p16_ov);
+        CHECK(std::isfinite(pp) && pp > p16_pl);
+    }
+    m.observe_round(kMaxU32, 3u, kMaxU32, nullptr, 1.4f, 14.0f, 2.0f, /*update_acceptance=*/true, 0.0f);
+    m_plain.observe_round(kMaxU32 - 6u, 3u, kMaxU32, nullptr, 1.2f, 16.0f, 2.0f, /*update_acceptance=*/true, 0.0f);
+    CHECK(std::isfinite(m.verify_fixed_ms) && std::isfinite(m.verify_var_unit_ms));
+    CHECK(std::isfinite(m_plain.verify_fixed_ms) && std::isfinite(m_plain.verify_var_unit_ms));
+    CHECK(std::isfinite(m.predict_step_ms(4u)) && std::isfinite(m_plain.predict_step_ms(4u)));
 }
 
 void test_drafter_auto_detect_and_taps() {
@@ -508,6 +598,18 @@ void test_block_verify_min_p_cpu() {
         1.0f, 1.0f, 0.005f, 12345ull, 7, 2, -1);
     CHECK(sres.matched_drafts == 0u && sres.accepted == 1u);
     CHECK(sres.bonus_tok == 10 || sres.bonus_tok == 11);  // Only surviving min_p support!
+
+    // V > 1 with nullptr draft_ids must fail safely without dereferencing draft_ids.
+    const auto null_res = kit::verify_accept_block_min_p_cpu(
+        tk_ids, tk_vals, kV, kK, nullptr, nullptr, false, true,
+        0.0f, 1.0f, 0.005f, 42ull, 0, 2, -1);
+    CHECK(null_res.accepted == 0u && null_res.matched_drafts == 0u && null_res.bonus_tok == -1);
+
+    // V == 1 with nullptr draft_ids is valid (0 draft tokens, pure bonus/target sample).
+    const auto single_res = kit::verify_accept_block_min_p_cpu(
+        tk_ids, tk_vals, 1u, kK, nullptr, nullptr, false, true,
+        0.0f, 1.0f, 0.005f, 42ull, 0, 2, -1);
+    CHECK(single_res.accepted == 1u && single_res.matched_drafts == 0u && single_res.bonus_tok == 10);
 }
 
 }  // namespace
@@ -518,6 +620,7 @@ void test_mistral5_spec_decode() {
     test_mtp_q2_q3_quant_and_eval();
     test_hybrid_verify_route_planner();
     test_ssd_aware_spec_cost_model();
+    test_spec_cost_model_nan_inf_overflow_safety();
     test_drafter_auto_detect_and_taps();
     test_block_verify_min_p_cpu();
     if (g_failures != 0) {

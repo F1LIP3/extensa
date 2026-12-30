@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 
@@ -134,7 +135,7 @@ mtp_hot_w1_kernel(const uint8_t* const* __restrict__ slot_ptrs,
     if (lane == 0u) {
         float y = 0.0f;
         if (sum > 0.0f) {
-            const float c = clamp_scale * tanhf(sum / clamp_scale);
+            const float c = (clamp_scale > 0.0f) ? (clamp_scale * tanhf(sum / clamp_scale)) : sum;
             y = (c > 0.0f) ? (c * c) : 0.0f;
         }
         inter_out[static_cast<size_t>(pair) * inter_dim + row] = y;
@@ -249,6 +250,10 @@ bool launch_mtp_hot_experts(const uint8_t* const* slot_ptrs_dev,
                             void* stream,
                             std::string& err) {
     if (batch == 0u || top_k == 0u) return true;
+    if (!(clamp_scale > 0.0f) || !std::isfinite(clamp_scale)) {
+        err = "mtp_hot_experts_gpu: requires finite clamp_scale > 0";
+        return false;
+    }
     if (!slot_ptrs_dev || !route_weights_dev || !x_latent_dev || !inter_scratch_dev || !out_latent_dev ||
         latent_dim < 32u || inter_dim < 32u || (latent_dim & 31u) != 0u || (inter_dim & 31u) != 0u) {
         err = "mtp_hot_experts_gpu: invalid arguments (latent_dim and inter_dim must be multiples of 32)";

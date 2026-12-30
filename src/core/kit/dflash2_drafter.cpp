@@ -663,7 +663,10 @@ BlockVerifyResult verify_accept_block_min_p_cpu(const int32_t* tk_ids,
                                                 int32_t eos_id,
                                                 int32_t eot_id) {
     BlockVerifyResult res{};
-    if (V == 0u || eff_k == 0u || tk_ids == nullptr || tk_vals == nullptr) return res;
+    if (V == 0u || eff_k == 0u || tk_ids == nullptr || tk_vals == nullptr || (V > 1u && draft_ids == nullptr)) {
+        res.accepted = 0u;
+        return res;
+    }
     constexpr uint32_t kMaxV = 16u;
     constexpr uint32_t kMaxK = 64u;
     const uint32_t rows = std::min<uint32_t>(V, kMaxV);

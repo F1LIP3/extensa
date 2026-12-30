@@ -288,7 +288,7 @@ constexpr float kE2m1Table[16] = {
 
 inline float clamped_relu2_host(float v, float clamp_scale) {
     if (!(v > 0.0f)) return 0.0f;
-    const float c = clamp_scale * std::tanh(v / clamp_scale);
+    const float c = (clamp_scale > 0.0f) ? (clamp_scale * std::tanh(v / clamp_scale)) : v;
     return (c > 0.0f) ? (c * c) : 0.0f;
 }
 
@@ -674,6 +674,10 @@ bool eval_mtp_hot_experts_cpu(const uint8_t* const* slot_ptrs,
     if (!slot_ptrs || !route_weights || !x_latent || !out_latent || latent_dim < 32u || inter_dim < 32u ||
         (latent_dim & 31u) != 0u || (inter_dim & 31u) != 0u) {
         err = "eval_mtp_hot_experts_cpu: invalid arguments";
+        return false;
+    }
+    if (!(clamp_scale > 0.0f) || !std::isfinite(clamp_scale)) {
+        err = "eval_mtp_hot_experts_cpu: requires finite clamp_scale > 0";
         return false;
     }
     if (fmt != MtpExpertQuantFormat::Q2_32 && fmt != MtpExpertQuantFormat::Q3_32) {
