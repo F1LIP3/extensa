@@ -21,7 +21,10 @@ Headroom probe (--mode headroom): computes the unbiased pass@k estimator
 
 Modes:
   --from-rollouts <jsonl>   offline replay over existing rollout JSONL rows
-  --endpoint <url>          live HTTP endpoint mode (OpenAI-style /v1/chat/completions)
+  --endpoint <url>          live HTTP endpoint mode (OpenAI-style /v1/chat/completions);
+                            --tasks must then be JSONL rows carrying task_id + messages
+                            so the model sees the ACTUAL task (dummy prompts are never
+                            sent) and a missing verified_pass verdict raises (fail-closed)
   --dry-run                 plan only, zero network / zero rollout calls
 
 Pure Python stdlib. Offline/dry-run safe by default.
@@ -37,7 +40,7 @@ import sys
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
 # ---------------------------------------------------------------------------
 # Unbiased pass@k estimator (Chen et al., 2021)
@@ -373,26 +376,39 @@ def replay_screen_from_rollouts(
 def make_http_rollout_fn(
     endpoint: str,
     *,
+    task_messages: Mapping[str, list[dict[str, Any]]] | Callable[[str], list[dict[str, Any]]],
     model: str = "nemochonk-base",
     effort: str = "low",
     timeout_s: float = 120.0,
     max_tokens: int = 8192,
 ) -> Callable[[str, int], bool]:
-    """Build a rollout_fn that calls an OpenAI-style /v1/chat/completions endpoint.
+    """Build a rollout_fn that sends the ACTUAL task messages to an OpenAI-style
+    /v1/chat/completions endpoint.
 
-    The endpoint must return a JSON body with ``verified_pass`` (bool) in the
-    response (or a ``choices[0].message.content`` that the caller pre-verified).
-    This is a thin client: verification happens server-side or in a wrapper.
+    ``task_messages`` maps task_id -> the task's full message list (or a
+    callable returning it). Fail-closed: raises when a task has no messages
+    (dummy "task_id=..." prompts are never sent) and when the response carries
+    no ``verified_pass`` verdict -- use Lane 2's batched_rollout_engine for
+    real verification instead of silently scoring every task as failed.
     """
     url = endpoint.rstrip("/")
     if not url.endswith("/v1/chat/completions"):
         url = url + "/v1/chat/completions"
 
+    def lookup(task_id: str) -> list[dict[str, Any]]:
+        messages = task_messages(task_id) if callable(task_messages) else task_messages.get(task_id)
+        if not messages:
+            raise RuntimeError(
+                f"task {task_id!r} has no messages; refusing to send a dummy prompt "
+                f"(pass the task's real messages via task_messages)"
+            )
+        return messages
+
     def fn(task_id: str, seed: int) -> bool:
         body = json.dumps(
             {
                 "model": model,
-                "messages": [{"role": "user", "content": f"task_id={task_id} seed={seed}"}],
+                "messages": lookup(task_id),
                 "reasoning_effort": effort,
                 "max_tokens": max_tokens,
                 "seed": seed,
@@ -404,14 +420,18 @@ def make_http_rollout_fn(
         )
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-        # Server-side verification: look for verified_pass in the response.
+        # Server-side verification: verified_pass MUST be present (fail-closed).
         if isinstance(payload, dict):
             if "verified_pass" in payload:
                 return bool(payload["verified_pass"])
-            vp = payload.get("metadata", {})
-            if isinstance(vp, dict) and "verified_pass" in vp:
-                return bool(vp["verified_pass"])
-        return False
+            md = payload.get("metadata")
+            if isinstance(md, dict) and "verified_pass" in md:
+                return bool(md["verified_pass"])
+        raise RuntimeError(
+            f"endpoint response for task {task_id!r} is missing verified_pass; "
+            f"fail-closed -- configure the endpoint to return a verification verdict "
+            f"or invoke Lane 2's batched_rollout_engine + sandbox instead"
+        )
 
     return fn
 
@@ -507,13 +527,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.from_rollouts:
         report = replay_screen_from_rollouts(args.from_rollouts, config)
     elif args.endpoint and args.tasks:
-        task_ids = [
-            json.loads(l)["task_id"] if l.strip().startswith("{") else l.strip()
-            for l in args.tasks.open(encoding="utf-8")
-            if l.strip()
-        ]
-        fn = make_http_rollout_fn(args.endpoint)
-        report = run_adaptive_screen(task_ids, fn, config)
+        # Live mode: the tasks file must carry the REAL task messages --
+        # dummy "task_id=..." prompts are never sent to the model.
+        task_messages: dict[str, list[dict[str, Any]]] = {}
+        for line in args.tasks.open(encoding="utf-8"):
+            if not line.strip():
+                continue
+            row = json.loads(line) if line.lstrip().startswith("{") else {"task_id": line.strip()}
+            tid = row.get("task_id")
+            msgs = row.get("messages")
+            if not tid or not isinstance(msgs, list) or not msgs:
+                ap.error(
+                    f"--endpoint live mode requires --tasks JSONL rows with task_id and "
+                    f"non-empty messages (got task_id={tid!r}); the model must see the "
+                    f"actual task, or use --from-rollouts / Lane 2's engine"
+                )
+            task_messages[str(tid)] = msgs
+        fn = make_http_rollout_fn(args.endpoint, task_messages=task_messages)
+        report = run_adaptive_screen(sorted(task_messages), fn, config)
     elif args.tasks:
         ap.error("live screen without --endpoint would call no model; use --from-rollouts or --dry-run")
         return 2

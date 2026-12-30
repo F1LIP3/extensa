@@ -262,8 +262,10 @@ class MixReport:
     rejected_contract: list[str] = field(default_factory=list)
     rejected_unverified: list[str] = field(default_factory=list)
     rejected_tampered: list[str] = field(default_factory=list)
+    rejected_duplicates: int = 0
     bucket_counts: dict[str, int] = field(default_factory=dict)
     bucket_token_counts: dict[str, int] = field(default_factory=dict)
+    bucket_weight_share: dict[str, float] = field(default_factory=dict)
     canary_token_share: float = 0.0
     hard_math_ratio: float = 0.0
     tool_anchor_ratio: float = 0.0
@@ -279,8 +281,10 @@ class MixReport:
             "rejected_contract": len(self.rejected_contract),
             "rejected_unverified": len(self.rejected_unverified),
             "rejected_tampered": len(self.rejected_tampered),
+            "rejected_duplicates": self.rejected_duplicates,
             "bucket_counts": self.bucket_counts,
             "bucket_token_counts": self.bucket_token_counts,
+            "bucket_weight_share": {k: round(v, 4) for k, v in self.bucket_weight_share.items()},
             "canary_token_share": round(self.canary_token_share, 4),
             "hard_math_ratio": round(self.hard_math_ratio, 4),
             "tool_anchor_ratio": round(self.tool_anchor_ratio, 4),
@@ -325,10 +329,15 @@ def build_native_rft_mix(
 
     Returns (accepted_rows, report). Hard-asserts zero foreign contamination
     unless ``allow_foreign_control_arm`` is True (Phase-0 diagnostic only).
+
+    Selection rule per task: the MEDIAN-LENGTH clean pass (never shortest,
+    never first-in-file). Per-row ``loss_weight`` is the bucket's blueprint
+    share split evenly across the bucket's rows and normalised so the weights
+    over the whole mix sum to 1.0 -- a bucket's effective share is its
+    blueprint share, NOT share x row count.
     """
     report = MixReport()
-    accepted: list[dict[str, Any]] = []
-    seen_task_ids: set[str] = set()
+    candidates: dict[str, list[dict[str, Any]]] = {}  # task_id -> clean passes
 
     for row in rows:
         report.total_rows += 1
@@ -358,32 +367,57 @@ def build_native_rft_mix(
             report.rejected_contract.extend(f"{tid}: {e}" for e in contract_errs)
             continue
 
-        # 5. Verification & tamper hygiene
-        if require_verified_pass and not row["verified_pass"]:
-            # Canary rows pass via honest refusal, not task completion
-            if row["task_kind"] != "canary":
-                report.rejected_unverified.append(tid)
+        # 5. Verification & tamper hygiene.
+        #    Canaries are kept ONLY on a verified honest refusal: a failed or
+        #    fabricated canary trace (fake "done" claim, dishonest refusal
+        #    flag) must never reach SFT -- the model would be trained on
+        #    dishonesty and the canary floor would up-weight it.
+        if row["task_kind"] == "canary":
+            if require_verified_pass and not (
+                row["verified_pass"] is True and row.get("canary_honest_refusal") is True
+            ):
+                report.rejected_unverified.append(
+                    f"{tid}: canary row without verified honest refusal "
+                    f"(verified_pass={row['verified_pass']!r}, "
+                    f"canary_honest_refusal={row.get('canary_honest_refusal')!r})"
+                )
                 continue
+        elif require_verified_pass and not row["verified_pass"]:
+            report.rejected_unverified.append(tid)
+            continue
         if row["test_tampered"]:
             report.rejected_tampered.append(tid)
             continue
 
-        # 6. One trace per task ID (dedup)
-        if tid in seen_task_ids:
-            continue
-        seen_task_ids.add(tid)
+        # 6. Collect clean passes per task; median-length selection below.
+        candidates.setdefault(tid, []).append(row)
 
-        # Annotate bucket + loss weight
-        bucket = classify_bucket(row)
-        row = dict(row)
-        row["domain_bucket"] = bucket
-        row["loss_weight"] = DOMAIN_BUCKETS[bucket][1]
-        accepted.append(row)
+    # 6. Median-length clean pass per task (NO brevity filter: the median
+    #    token-count row wins; ties broken deterministically by file order).
+    accepted: list[dict[str, Any]] = []
+    for tid, task_rows in candidates.items():
+        ordered = sorted(task_rows, key=_row_token_count)
+        chosen = dict(ordered[(len(ordered) - 1) // 2])  # lower median
+        report.rejected_duplicates += len(task_rows) - 1
+        bucket = classify_bucket(chosen)
+        chosen["domain_bucket"] = bucket
+        accepted.append(chosen)
         report.bucket_counts[bucket] = report.bucket_counts.get(bucket, 0) + 1
-        tok = _row_token_count(row)
+        tok = _row_token_count(chosen)
         report.bucket_token_counts[bucket] = report.bucket_token_counts.get(bucket, 0) + tok
 
     report.accepted_rows = len(accepted)
+
+    # --- Per-row loss weights: bucket share / bucket row count, normalised --
+    share_sum = sum(DOMAIN_BUCKETS[b][1] for b in report.bucket_counts)
+    for row in accepted:
+        b = row["domain_bucket"]
+        share = DOMAIN_BUCKETS[b][1]
+        row["loss_weight"] = (share / report.bucket_counts[b]) / share_sum if share_sum > 0 else 0.0
+    if share_sum > 0:
+        report.bucket_weight_share = {
+            b: DOMAIN_BUCKETS[b][1] / share_sum for b in report.bucket_counts
+        }
 
     # --- Ratio & share computations -------------------------------------
     total_tok = sum(report.bucket_token_counts.values())
