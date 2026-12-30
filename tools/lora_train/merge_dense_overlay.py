@@ -229,9 +229,12 @@ def create_merged_dense_overlay(
     adapter_dir: Path,
     out_dir: Path,
     *,
+    lora_scale: float = 1.0,
     force_stdlib: bool = False,
 ) -> dict[str, Any]:
     """Create a hardlinked checkpoint overlay with LoRA merged into dense BF16 weights only."""
+    if not math.isfinite(lora_scale) or lora_scale < 0.0:
+        raise ValueError(f"lora_scale must be finite and >= 0.0, got {lora_scale}")
     t0 = time.monotonic()
     pairs, _ = _load_extensa_adapter_pairs(adapter_dir)
     if not pairs:
@@ -337,7 +340,7 @@ def create_merged_dense_overlay(
                         read_adapter_bytes(pair["B"]),
                         b_meta["dtype"],
                         int(pair["rank"]),
-                        float(pair["scale"]),
+                        float(pair["scale"]) * float(lora_scale),
                         has_qscale,
                     )
                     merged_map[wname] = out_bf16
@@ -373,6 +376,7 @@ def create_merged_dense_overlay(
     return {
         "backend": "torch" if use_torch else "stdlib",
         "elapsed_s": round(time.monotonic() - t0, 2),
+        "lora_scale": lora_scale,
         "merged_targets": len(merged_weights),
         "expected_targets": len(pairs),
         "recomputed_qscales": len(recomputed_qscales),
@@ -390,6 +394,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base-model-dir", type=Path, required=True, help="Base Mistral 5 checkpoint directory")
     ap.add_argument("--adapter-dir", type=Path, required=True, help="Exported Extensa LoRA adapter directory")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output merged overlay checkpoint directory")
+    ap.add_argument("--lora-scale", type=float, default=1.0, help="Additional scalar multiplier on LoRA delta (default: 1.0)")
     ap.add_argument("--force-stdlib", action="store_true", help="Force pure-stdlib merge (offline test mode)")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
     args = ap.parse_args(argv)
@@ -398,6 +403,7 @@ def main(argv: list[str] | None = None) -> int:
         args.base_model_dir,
         args.adapter_dir,
         args.out_dir,
+        lora_scale=args.lora_scale,
         force_stdlib=args.force_stdlib,
     )
     if args.json:

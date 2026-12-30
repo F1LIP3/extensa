@@ -242,6 +242,54 @@ class TestRlvrRoundMath(unittest.TestCase):
         picked = rlvr.select_round_frontier_tasks(tasks, round_id=1, target_count=10)
         self.assertEqual([t["task_id"] for t in picked], ["v06-py-01", "v06-rs-01"])
 
+    def test_init_lora_scale_and_math_exempt_think_penalty(self) -> None:
+        # 1. Math/AIME tasks are strictly exempt from R_think penalty even at 14K thinking tokens!
+        r_math = rlvr.compute_rlvr_reward(
+            rlvr.RolloutOutcome(
+                all_tests_passed=True,
+                fraction_passed=1.0,
+                max_turn_think_tokens=14000,
+                task_kind="math",
+            )
+        )
+        self.assertEqual(r_math["r_think"], 0.0)
+        self.assertEqual(r_math["total"], 1.0)
+
+        # 2. Coding turns <= 3500 tok/turn get 0 penalty; > 3500 tok/turn are penalized.
+        r_code_ok = rlvr.compute_rlvr_reward(
+            rlvr.RolloutOutcome(all_tests_passed=True, fraction_passed=1.0, max_turn_think_tokens=3500, task_kind="coding")
+        )
+        self.assertEqual(r_code_ok["r_think"], 0.0)
+        r_code_bloat = rlvr.compute_rlvr_reward(
+            rlvr.RolloutOutcome(all_tests_passed=True, fraction_passed=1.0, max_turn_think_tokens=5500, task_kind="coding")
+        )
+        self.assertAlmostEqual(r_code_bloat["r_think"], -0.10, places=6)
+
+        # 3. scale_lora_b_named_params scales ONLY lora_B tensors in-place.
+        a_w = [1.0, 2.0]
+        b_w = [4.0, -8.0]
+        n = rlvr.scale_lora_b_named_params([("l.lora_A.weight", a_w), ("l.lora_B.weight", b_w)], 0.35)
+        self.assertEqual(n, 1)
+        self.assertEqual(a_w, [1.0, 2.0])
+        self.assertAlmostEqual(b_w[0], 1.4, places=6)
+        self.assertAlmostEqual(b_w[1], -2.8, places=6)
+
+        # 4. --init-lora-scale 0.0 switches plan to fresh_from_base; 0.35 keeps scaled_peft_warmstart.
+        p_fresh = subprocess.run(
+            [sys.executable, str(LORA_TRAIN_DIR / "run_rlvr_round.py"), "--init-adapter", "/tmp/x", "--init-lora-scale", "0.0", "--dry-run"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(p_fresh.stdout)["init_mode"], "fresh_from_base")
+        p_scaled = subprocess.run(
+            [sys.executable, str(LORA_TRAIN_DIR / "run_rlvr_round.py"), "--init-adapter", "/tmp/x", "--init-lora-scale", "0.35", "--dry-run"],
+            capture_output=True, text=True, check=True,
+        )
+        plan_s = json.loads(p_scaled.stdout)
+        self.assertEqual(plan_s["init_mode"], "scaled_peft_warmstart")
+        self.assertEqual(plan_s["init_lora_scale"], 0.35)
+        self.assertTrue(plan_s["reward_spec"]["r_think_math_exempt"])
+        self.assertEqual(plan_s["reward_spec"]["r_think_threshold_tok"], 3500)
+
 
 class TestRunpodH200Runner(unittest.TestCase):
     def test_budget_guard_clamps_timeout_and_blocks_low_balance(self) -> None:

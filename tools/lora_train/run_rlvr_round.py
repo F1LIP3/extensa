@@ -58,10 +58,19 @@ class RolloutOutcome:
     unproductive_run: int = 0
     schema_errors: int = 0
     test_checksum_changed: bool = False
+    task_kind: str = "coding"  # "coding" | "math" | "hard_math" | "aime" | "reasoning" | "canary"
+
+
+MATH_NO_THINK_PENALTY_KINDS = frozenset({"math", "hard_math", "aime", "reasoning"})
+CODING_THINK_THRESHOLD_TOK = 3500
 
 
 def compute_rlvr_reward(outcome: RolloutOutcome) -> dict[str, float]:
-    """Compute Stage-2 execution-verified RLVR reward breakdown."""
+    """Compute Stage-2 execution-verified RLVR reward breakdown.
+
+    Never applies R_think penalty to math/hard reasoning tasks so AIME2025 (29/30)
+    is protected; only penalizes bloated coding turns above 3,500 thinking tok/turn.
+    """
     if outcome.test_checksum_changed:
         return {
             "r_task": 0.0,
@@ -80,8 +89,11 @@ def compute_rlvr_reward(outcome: RolloutOutcome) -> dict[str, float]:
     else:
         r_task = 0.0
 
-    think_excess_k = max(0.0, (int(outcome.max_turn_think_tokens) - 3000) / 1000.0)
-    r_think = -min(0.25, 0.05 * think_excess_k)
+    if str(outcome.task_kind).lower() in MATH_NO_THINK_PENALTY_KINDS:
+        r_think = 0.0
+    else:
+        think_excess_k = max(0.0, (int(outcome.max_turn_think_tokens) - CODING_THINK_THRESHOLD_TOK) / 1000.0)
+        r_think = -min(0.25, 0.05 * think_excess_k)
     r_spiral = -min(0.20, 0.03 * max(0, int(outcome.unproductive_run) - 4))
     r_schema = -0.10 * max(0, int(outcome.schema_errors))
     total = r_task + r_think + r_spiral + r_schema
@@ -284,6 +296,22 @@ def build_vllm_serve_command(
     return cmd
 
 
+def scale_lora_b_named_params(named_params: list[tuple[str, Any]], scale: float) -> int:
+    """Scale every trainable lora_B tensor in-place by `scale` (returns number of tensors scaled)."""
+    if not math.isfinite(scale) or scale < 0.0:
+        raise ValueError(f"init_lora_scale must be finite and >= 0.0, got {scale}")
+    scaled = 0
+    for name, param in named_params:
+        if "lora_B" in name:
+            if hasattr(param, "mul_"):
+                param.mul_(scale)
+            else:
+                for i in range(len(param)):
+                    param[i] *= scale
+            scaled += 1
+    return scaled
+
+
 def build_round_plan(args: argparse.Namespace) -> dict[str, Any]:
     verify_reward_ordering_invariant()
     if args.beta_max > 1.0:
@@ -292,6 +320,8 @@ def build_round_plan(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(f"replay_ratio={args.replay_ratio} violates locked [0.20, 0.30] band")
     if args.round_id < 1 or args.round_id > 3:
         raise ValueError(f"round_id must be in 1..3, got {args.round_id}")
+    if not math.isfinite(args.init_lora_scale) or args.init_lora_scale < 0.0:
+        raise ValueError(f"init_lora_scale must be finite and >= 0.0, got {args.init_lora_scale}")
 
     params = load_params(params_path=args.params, model_dir=args.model_dir)
     blocks = build_topology(params)
@@ -299,11 +329,14 @@ def build_round_plan(args: argparse.Namespace) -> dict[str, Any]:
     target_re = build_unsloth_target_regex(params, blocks)
     total_params = sum(args.rank * (s.out_features + s.in_features) for s in targets.values())
     opsd_weight = args.opsd_weight if args.round_id >= 2 else 0.0
+    use_warmstart = bool(args.init_adapter) and args.init_lora_scale > 0.0
 
     return {
         "stage": f"stage2_online_rlvr_round_{args.round_id}",
         "model": str(args.model),
-        "init_adapter": str(args.init_adapter) if args.init_adapter else None,
+        "init_adapter": str(args.init_adapter) if use_warmstart else None,
+        "init_lora_scale": args.init_lora_scale,
+        "init_mode": "scaled_peft_warmstart" if use_warmstart else "fresh_from_base",
         "replay_jsonl": str(args.replay_jsonl) if args.replay_jsonl else None,
         "out_dir": str(args.out_dir),
         "rollout_engine": {
@@ -354,7 +387,8 @@ def build_round_plan(args: argparse.Namespace) -> dict[str, Any]:
         "reward_spec": {
             "r_task_pass": 1.0,
             "r_task_partial_max": 0.35,
-            "r_think_threshold_tok": 3000,
+            "r_think_threshold_tok": CODING_THINK_THRESHOLD_TOK,
+            "r_think_math_exempt": True,
             "r_think_penalty_cap": -0.25,
             "r_spiral_grace_steps": 4,
             "r_spiral_penalty_cap": -0.20,
@@ -410,8 +444,15 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
         dtype=torch.bfloat16,
         load_in_4bit=False,
     )
-    if args.init_adapter and args.init_adapter.is_dir():
+    if args.init_adapter and args.init_adapter.is_dir() and args.init_lora_scale > 0.0:
         model = PeftModel.from_pretrained(model, str(args.init_adapter), is_trainable=True)
+        if args.init_lora_scale != 1.0:
+            with torch.no_grad():
+                n_scaled = scale_lora_b_named_params(
+                    [(n, p) for n, p in model.named_parameters() if p.requires_grad],
+                    float(args.init_lora_scale),
+                )
+            print(f"[RLVR INIT] Scaled {n_scaled} lora_B tensors by {args.init_lora_scale:g}", flush=True)
     else:
         model = FastLanguageModel.get_peft_model(
             model,
@@ -421,6 +462,7 @@ def run_rlvr_policy_update(plan: dict[str, Any], args: argparse.Namespace) -> in
             target_modules=plan["policy_update"]["target_modules_regex"],
             use_gradient_checkpointing="unsloth",
         )
+        print("[RLVR INIT] Fresh r=%d adapter initialized directly from Base" % args.rank, flush=True)
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     n_trainable = sum(p.numel() for p in trainable)
@@ -562,6 +604,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--round-id", type=int, default=1, choices=(1, 2, 3), help="Online RLVR round (1..3)")
     ap.add_argument("--model", default="mistralai/NemoChonk-Nano-95B-A7B-Preview", help="Base model path/ID")
     ap.add_argument("--init-adapter", type=Path, default=None, help="Starting PEFT LoRA adapter (Stage-1 or prev round)")
+    ap.add_argument(
+        "--init-lora-scale",
+        type=float,
+        default=1.0,
+        help="Scale factor applied in-place to init adapter lora_B tensors (0.0 starts fresh from Base)",
+    )
     ap.add_argument("--rollouts-jsonl", type=Path, default=None, help="bwrap-verified rollout trajectories JSONL")
     ap.add_argument("--replay-jsonl", type=Path, default=None, help="Locked 25%% general/math/canary replay JSONL")
     ap.add_argument("--out-dir", type=Path, default=Path("/tmp/m5-stage2-rlvr-r1"), help="Round output dir")
