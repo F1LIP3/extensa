@@ -461,6 +461,10 @@ struct DFlash2RuntimeLayout {
     uint64_t cap_bytes{0};
 };
 
+// Resolve whether DFlash2 uses an INT8 KV ring vs BF16 KV ring (+5.16 MiB).
+// Explicit EXTENSA_DFLASH_KV_INT8 (0/1) wins; auto uses BF16 on >=12 GiB GPUs and follows vram_reclaim on <=8 GiB.
+bool resolve_df2_kv_int8(int env_override, bool vram_reclaim, uint64_t total_vram_bytes);
+
 DFlash2RuntimeLayout compute_dflash2_runtime_layout(const DFlash2Config& cfg, bool kv_ring_int8);
 
 // Pulls device-produced stochastic DraftPosDist rows D2H before CPU verification fallback so

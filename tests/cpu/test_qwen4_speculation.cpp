@@ -1036,6 +1036,13 @@ void test_dflash2_bounds_cpu() {
         EXTENSA_ASSERT(r7.used_bytes <= r7.cap_bytes);
         EXTENSA_ASSERT(r7.taps_bytes == 32ull * 7u * 2048u * sizeof(float));
     }
+    // 4. resolve_df2_kv_int8 policy: explicit override wins; auto uses BF16 on >=12 GiB GPUs, follows reclaim on <=8 GiB.
+    EXTENSA_ASSERT(!resolve_df2_kv_int8(0, true, 8ull << 30));
+    EXTENSA_ASSERT(resolve_df2_kv_int8(1, false, 32ull << 30));
+    EXTENSA_ASSERT(!resolve_df2_kv_int8(-1, true, 32ull << 30));
+    EXTENSA_ASSERT(!resolve_df2_kv_int8(-1, true, 12ull << 30));
+    EXTENSA_ASSERT(resolve_df2_kv_int8(-1, true, 8ull << 30));
+    EXTENSA_ASSERT(!resolve_df2_kv_int8(-1, false, 8ull << 30));
 
     std::printf("[PASS] dflash2_bounds_cpu (dynamic h_pinned layout, NT=5..8 runtime arena, Layer-39 config, top_k=65 rejected)\n");
 }

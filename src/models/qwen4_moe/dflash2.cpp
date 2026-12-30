@@ -604,9 +604,9 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
         if (!ar.read_tensor(*t_succ, host_succ_cb_.data(), err)) return false;
     }
 
-    // 2. Allocate compact NVFP4 (4/6) + optional Q6_32 weight VRAM arena (~144 MiB with NVFP4-all, saving ~8.15 MiB!)
-    //    EXTENSA_DFLASH_NVFP4_ALL=0 keeps fc/sel_h/kv/conv_a/conv_f in Q6_32 for runtime quantization-tax ablation.
-    const bool nvfp4_all_env = env::parse_env_bool("EXTENSA_DFLASH_NVFP4_ALL", true);
+    // 2. Allocate compact NVFP4 (4/6) + Q6_32 weight VRAM arena (~152 MiB default hybrid Q6-tiny/NVFP4-big;
+    //    EXTENSA_DFLASH_NVFP4_ALL=1 quantizes fc/sel_h/kv/conv_a/conv_f to NVFP4 too, saving ~8.15 MiB).
+    const bool nvfp4_all_env = env::parse_env_bool("EXTENSA_DFLASH_NVFP4_ALL", false);
     nvfp4_all_active_ = nvfp4_all_env && ((H * NT) % 64u == 0u) && ((H % 64u) == 0u);
     const uint64_t fc_elems = static_cast<uint64_t>(H) * (H * NT);
     const uint64_t sel_elems = static_cast<uint64_t>(cfg_.selector_rank) * H;
@@ -792,8 +792,20 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     ar.close();
 
     // 3. Allocate runtime VRAM (sliding-window INT8 or BF16 KV ring + taps + block activations)
-    //    INT8 KV ring is default when vram_reclaim_enabled() is active (~49% smaller ring, -5.16 MiB).
-    seq_.kv_ring_int8 = df2_kv_int8_enabled();
+    //    EXTENSA_DFLASH_KV_INT8: explicit 0/1 overrides auto (BF16 on >=12 GiB GPUs, INT8 on <=8 GiB when reclaim is on).
+    {
+        int kv_ov = -1;
+        if (const auto opt = env::parse_env_opt_bool("EXTENSA_DFLASH_KV_INT8"); opt.has_value()) {
+            kv_ov = *opt ? 1 : 0;
+        }
+        uint64_t free_b = 0ull, total_b = 0ull;
+        std::string qerr;
+        if (!query_vram_usage(free_b, total_b, qerr)) {
+            dflash2_kernels::df2_clear_last_error();
+            total_b = 0ull;
+        }
+        seq_.kv_ring_int8 = resolve_df2_kv_int8(kv_ov, df2_kv_int8_enabled(), total_b);
+    }
     const DFlash2RuntimeLayout rlay = compute_dflash2_runtime_layout(cfg_, seq_.kv_ring_int8);
     if (rlay.used_bytes > rlay.cap_bytes) {
         err = "dflash2: runtime VRAM layout overflow";
@@ -1284,10 +1296,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         auto record_body = [&]() -> bool {
             const uint32_t KV = cfg_.num_key_value_heads * cfg_.head_dim;
             const uint32_t FF = cfg_.intermediate_size;
-            const bool fast_tc = nvfp4_all_active_ && dflash2_kernels::df2_fast_tc_supported() &&
+            const bool fast_tc = dflash2_kernels::df2_fast_tc_supported() &&
                                  (B <= 8u) && ((H & 127u) == 0u) && ((FF & 127u) == 0u);
-            const bool fast_commit5 = fast_tc && (cfg_.num_hidden_layers == 5u) && (cfg_.head_dim == 128u) &&
-                                      ((fc_fp4_.cols & 127u) == 0u) &&
+            const bool fast_commit5 = nvfp4_all_active_ && fast_tc && (cfg_.num_hidden_layers == 5u) &&
+                                      (cfg_.head_dim == 128u) && ((fc_fp4_.cols & 127u) == 0u) &&
                                       (5ull * 8ull * 2ull * KV <= static_cast<uint64_t>(B) * FF);
             const bool swa_split_ok = (cfg_.sliding_window >= 512u &&
                                        cfg_.num_attention_heads == cfg_.num_key_value_heads * 8u);
@@ -1299,10 +1311,11 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                  ops::draft_lmhead_scratch_floats(D1));
 
             // Zero-VRAM FP16 activation aliases reusing unused d_up_ / d_gate_ and in-place FP16 intermediates!
+            // Under fast_tc, d_gate_ is unused after fused_commit, keeping d_bh_f16 disjoint from FP32 d_bh_.
             uint16_t* d_xn_f16 = fast_tc ? reinterpret_cast<uint16_t*>(d_up_) : nullptr;
             uint16_t* d_ctx_f16 = d_xn_f16;
             float* d_commit_kv_all = d_gate_;
-            uint16_t* d_bh_f16 = fast_tc ? reinterpret_cast<uint16_t*>(d_bh_) : nullptr;
+            uint16_t* d_bh_f16 = fast_tc ? reinterpret_cast<uint16_t*>(d_gate_) : nullptr;
             uint16_t* d_ao_f16 = fast_tc ? reinterpret_cast<uint16_t*>(d_ao_) : nullptr;
             uint16_t* d_mlp_h_f16 = fast_tc ? reinterpret_cast<uint16_t*>(d_mlp_h_) : nullptr;
 
@@ -1357,7 +1370,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                         if (!ops::gemv_q6_batch(fc_, compacted_taps, d_ctx_raw_, kCommitBatch, stream, err)) return false;
                     }
                     if (!dflash2_kernels::rmsnorm_rows(d_ctx_raw_, hidden_norm_, d_ctx_, kCommitBatch, H,
-                                                       cfg_.rms_norm_eps, stream, err)) {
+                                                       cfg_.rms_norm_eps, stream, err, d_ctx_f16)) {
                         return false;
                     }
                     for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
@@ -1365,7 +1378,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                         if (nvfp4_all_active_) {
                             if (!ops::gemv_nvfp4_batch(L.kv_fp4, d_ctx_, d_kvb_, kCommitBatch, stream, err)) return false;
                         } else {
-                            if (!ops::gemv_q6_batch(L.kv, d_ctx_, d_kvb_, kCommitBatch, stream, err)) return false;
+                            if (!ops::gemv_q6_batch(L.kv, d_ctx_, d_kvb_, kCommitBatch, stream, err, d_ctx_f16)) return false;
                         }
                         if (!dflash2_kernels::qk_rope_ring_write(nullptr, d_kvb_, d_kvb_ + KV, nullptr, L.k_norm, nullptr,
                                                                  seq_.d_ring_k[l], seq_.d_ring_v[l], kCommitBatch, 0, ring_cap_,
@@ -1391,24 +1404,34 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 const auto& L = layers_[l];
 
                 const bool fused_conv_dyn_a =
-                    fast_tc && (cfg_.conv_group_size == 32u || cfg_.conv_group_size == 16u) && ((groups & 3u) == 0u) &&
-                    (L.conv_a_fp4.rows == 4u * groups);
+                    nvfp4_all_active_ && fast_tc && (cfg_.conv_group_size == 32u || cfg_.conv_group_size == 16u) &&
+                    ((groups & 3u) == 0u) && (L.conv_a_fp4.rows == 4u * groups);
                 if (fast_tc) {
-                    if (fused_conv_dyn_a) {
-                        if (!dflash2_kernels::df2_nvfp4_conv_dyn_f16in_f16out(
-                                L.conv_a_fp4, d_xn_f16, d_xn_, L.base_a, d_dyn_, conv_out, d_bh_f16,
-                                B, H, cfg_.conv_group_size, stream, err)) {
+                    if (nvfp4_all_active_) {
+                        if (fused_conv_dyn_a) {
+                            if (!dflash2_kernels::df2_nvfp4_conv_dyn_f16in_f16out(
+                                    L.conv_a_fp4, d_xn_f16, d_xn_, L.base_a, d_dyn_, conv_out, d_bh_f16,
+                                    B, H, cfg_.conv_group_size, stream, err)) {
+                                return false;
+                            }
+                        } else {
+                            if (!dflash2_kernels::df2_nvfp4_gemv_f16in(L.conv_a_fp4, d_xn_f16, d_dyn_, B, stream, err)) return false;
+                            if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, nullptr, B, H,
+                                                            cfg_.conv_group_size, stream, err, d_bh_f16)) {
+                                return false;
+                            }
+                        }
+                        if (!dflash2_kernels::df2_nvfp4_qkv_fused_f16in(L.q, L.kv_fp4, d_bh_f16, d_q_, d_kvb_, B, stream, err)) {
                             return false;
                         }
                     } else {
-                        if (!dflash2_kernels::df2_nvfp4_gemv_f16in(L.conv_a_fp4, d_xn_f16, d_dyn_, B, stream, err)) return false;
-                        if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, nullptr, B, H,
+                        if (!ops::gemv_q6_batch(L.conv_a, d_xn_, d_dyn_, B, stream, err, d_xn_f16)) return false;
+                        if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, d_bh_, B, H,
                                                         cfg_.conv_group_size, stream, err, d_bh_f16)) {
                             return false;
                         }
-                    }
-                    if (!dflash2_kernels::df2_nvfp4_qkv_fused_f16in(L.q, L.kv_fp4, d_bh_f16, d_q_, d_kvb_, B, stream, err)) {
-                        return false;
+                        if (!dflash2_kernels::df2_nvfp4_gemv_f16in(L.q, d_bh_f16, d_q_, B, stream, err)) return false;
+                        if (!ops::gemv_q6_batch(L.kv, d_bh_, d_kvb_, B, stream, err, d_bh_f16)) return false;
                     }
                 } else {
                     if (nvfp4_all_active_) {
@@ -1459,17 +1482,25 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 const float* next_ln = is_last ? norm_ : layers_[l + 1u].input_ln;
                 const uint32_t out_row_start = is_last ? 1u : 0u;
                 const bool fused_conv_dyn_f =
-                    fast_tc && (cfg_.conv_group_size == 32u || cfg_.conv_group_size == 16u) && ((groups & 3u) == 0u) &&
-                    (L.conv_f_fp4.rows == 4u * groups);
+                    nvfp4_all_active_ && fast_tc && (cfg_.conv_group_size == 32u || cfg_.conv_group_size == 16u) &&
+                    ((groups & 3u) == 0u) && (L.conv_f_fp4.rows == 4u * groups);
                 if (fast_tc) {
-                    if (fused_conv_dyn_f) {
-                        if (!dflash2_kernels::df2_nvfp4_conv_dyn_f16in_f16out(
-                                L.conv_f_fp4, d_xn_f16, d_xn_, L.base_f, d_dyn_, conv_out, d_bh_f16,
-                                B, H, cfg_.conv_group_size, stream, err)) {
-                            return false;
+                    if (nvfp4_all_active_) {
+                        if (fused_conv_dyn_f) {
+                            if (!dflash2_kernels::df2_nvfp4_conv_dyn_f16in_f16out(
+                                    L.conv_f_fp4, d_xn_f16, d_xn_, L.base_f, d_dyn_, conv_out, d_bh_f16,
+                                    B, H, cfg_.conv_group_size, stream, err)) {
+                                return false;
+                            }
+                        } else {
+                            if (!dflash2_kernels::df2_nvfp4_gemv_f16in(L.conv_f_fp4, d_xn_f16, d_dyn_, B, stream, err)) return false;
+                            if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, nullptr, B, H,
+                                                            cfg_.conv_group_size, stream, err, d_bh_f16)) {
+                                return false;
+                            }
                         }
                     } else {
-                        if (!dflash2_kernels::df2_nvfp4_gemv_f16in(L.conv_f_fp4, d_xn_f16, d_dyn_, B, stream, err)) return false;
+                        if (!ops::gemv_q6_batch(L.conv_f, d_xn_, d_dyn_, B, stream, err, d_xn_f16)) return false;
                         if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, nullptr, B, H,
                                                         cfg_.conv_group_size, stream, err, d_bh_f16)) {
                             return false;
@@ -1480,7 +1511,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                         return false;
                     }
                     if (!dflash2_kernels::df2_nvfp4_gemv_f16in(L.down, d_mlp_h_f16, d_tmp_, B, stream, err)) return false;
-                    float* final_xn_f32 = (is_last && use_fast_lmhead) ? nullptr : d_xn_;
+                    float* final_xn_f32 = (is_last && use_fast_lmhead && nvfp4_all_active_) ? nullptr : d_xn_;
                     if (!dflash2_kernels::dyn_conv2_add_rmsnorm(d_tmp_, d_dyn_ + 2u * groups, conv_out, L.base_f + 2u * H,
                                                                 d_x_, next_ln, final_xn_f32, B, H, cfg_.conv_group_size,
                                                                 cfg_.rms_norm_eps, out_row_start, stream, err, d_xn_f16)) {
@@ -1507,10 +1538,16 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             }
 
             // 3. Score rows 1..7 through pruned Q6_32 lm_head + dynamic 1024-token supplement (or full lm_head).
-            //    On fast_tc, run tiny sel_h_fp4_ FIRST while d_xn_f16 (28 KB) is still L2-hot!
+            //    On fast_tc, run tiny sel_h FIRST while d_xn_f16 (28 KB) is still L2-hot!
             if (fast_tc) {
-                if (!dflash2_kernels::df2_nvfp4_gemv_f16in(sel_h_fp4_, d_xn_f16, d_sel_h_out_, D1, stream, err)) {
-                    return false;
+                if (nvfp4_all_active_) {
+                    if (!dflash2_kernels::df2_nvfp4_gemv_f16in(sel_h_fp4_, d_xn_f16, d_sel_h_out_, D1, stream, err)) {
+                        return false;
+                    }
+                } else {
+                    if (!ops::gemv_q6_batch(sel_h_, d_xn_, d_sel_h_out_, D1, stream, err, d_xn_f16)) {
+                        return false;
+                    }
                 }
             }
             if (use_fast_lmhead) {
@@ -1781,6 +1818,14 @@ DFlash2PinnedLayout compute_dflash2_pinned_layout(uint32_t block_size,
     lay.used_bytes = off;
     lay.alloc_bytes = std::max<uint64_t>(128ull << 10, align_up(off, 4096ull));
     return lay;
+}
+
+bool resolve_df2_kv_int8(int env_override, bool vram_reclaim, uint64_t total_vram_bytes) {
+    if (env_override == 0) return false;
+    if (env_override == 1) return true;
+    constexpr uint64_t kBf16KvMinVram = 12ull << 30;
+    if (total_vram_bytes >= kBf16KvMinVram) return false;
+    return vram_reclaim;
 }
 
 DFlash2RuntimeLayout compute_dflash2_runtime_layout(const DFlash2Config& cfg, bool kv_ring_int8) {
