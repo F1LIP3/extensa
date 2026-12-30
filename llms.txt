@@ -9,7 +9,7 @@
 
 ## Model Checkpoints (Raw Hugging Face Safetensors, v1.0.0 Coding Stack)
 - Target (~44 GB raw safetensors on disk, `~/.local/share/extensa/base`): `RadixArk/Qwen4-35B-A3B-NVFP4`
-- Coding LoRA (`v05`, 40 full-attention pairs, `13.1 MiB` BF16, 0 MiB persistent VRAM, `~/.local/share/extensa/lora`): `dialectmaterial/Qwen4-35B-A3B-Extensa-Coding-LoRA` (fallback: `EXTENSA_LORA_REPO=harness-hub/Qwen4-35B-A3B-pi-adapted`)
+- Coding LoRA (`v05`, 40 full-attention pairs, `13.1 MiB` BF16, 0 MiB persistent VRAM, `~/.local/share/extensa/lora`): `dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA` (fallback: `EXTENSA_LORA_REPO=harness-hub/Qwen4-35B-A3B-pi-adapted`)
 - Matched Drafter (`B=8` NVFP4 4/6 QAT, 81 BF16 tensors, `~/.local/share/extensa/dflash2-b8`): `dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2`
 
 ## Install & Build

@@ -33,7 +33,7 @@ Extensa loads raw safetensors directly—no GGUF conversion or proprietary repac
 |---|---|---|
 | **Engine** | `dialectmaterial/extensa` (`v1.0.0`, git `[TBD: FINAL_RELEASE_COMMIT_SHA]`) | Single C++20/CUDA binary, Apache-2.0 |
 | **Target Weights** | `RadixArk/Qwen4-35B-A3B-NVFP4` (Apache-2.0) | Raw HF safetensors (`~44 GB` on disk); dense weights packed on load to `Q6_32` / FP8, routed experts kept in `NVFP4` |
-| **Optional Coding LoRA** | `dialectmaterial/Qwen4-35B-A3B-Extensa-Coding-LoRA` | 40-pair attention-only PEFT (`13.1 MiB` BF16), merged into dense weights on load (`0 MiB` persistent VRAM) |
+| **Optional Coding LoRA** | `dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA` | 40-pair attention-only PEFT (`13.1 MiB` BF16), merged into dense weights on load (`0 MiB` persistent VRAM) |
 | **Optional Drafter** | `dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2` | Drop-in `B=8` DFlash2 block drafter (`154 MiB` VRAM on 8 GB RTX 5060), lossless target verification |
 | **KV Cache** | Elastic 1,024-token pages (`--kv-mode auto`) | Auto `int4` on `<= 10 GiB` GPUs at `--ctx >= 32768`, else `int8`; spills cold pages to RAM/NVMe |
 

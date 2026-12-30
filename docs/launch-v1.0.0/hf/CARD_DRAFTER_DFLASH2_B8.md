@@ -1,7 +1,7 @@
 ---
 base_model:
   - Qwen/Qwen4-35B-A3B
-  - dialectmaterial/Qwen4-35B-A3B-Extensa-Coding-LoRA
+  - dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA
 license: apache-2.0
 pipeline_tag: text-generation
 language:
@@ -20,7 +20,7 @@ tags:
 
 # Qwen4-35B-A3B-Extensa-DFlash2 (`B=8`, NVFP4 4/6 QAT)
 
-A drop-in **`B=8` DFlash2** block-diffusion speculative drafter (**`81` BF16 tensors**, **`154 MiB` VRAM** on an 8 GB RTX 5060) distilled and quantization-aware trained (NVFP4 4/6 QAT) specifically for `RadixArk/Qwen4-35B-A3B-NVFP4` (unified `Q6_32` dense + `NVFP4` MoE) paired with `Extensa-Coding-LoRA` in [Extensa](https://github.com/dialectmaterial/extensa).
+A drop-in **`B=8` DFlash2** block-diffusion speculative drafter (**`81` BF16 tensors**, **`154 MiB` VRAM** on an 8 GB RTX 5060) distilled and quantization-aware trained (NVFP4 4/6 QAT) specifically for `RadixArk/Qwen4-35B-A3B-NVFP4` (unified `Q6_32` dense + `NVFP4` MoE) paired with `Extensa-LoRA` in [Extensa](https://github.com/dialectmaterial/extensa).
 
 ## Lossless Verification Contract
 
@@ -46,7 +46,7 @@ DFlash2 only proposes candidate tokens. With Extensa's default speculative verif
 
 ```bash
 hf download RadixArk/Qwen4-35B-A3B-NVFP4                      --local-dir ~/.local/share/extensa/base
-hf download dialectmaterial/Qwen4-35B-A3B-Extensa-Coding-LoRA --local-dir ~/.local/share/extensa/lora
+hf download dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA --local-dir ~/.local/share/extensa/lora
 hf download dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2     --local-dir ~/.local/share/extensa/dflash2-b8
 
 extensa serve ~/.local/share/extensa/base \

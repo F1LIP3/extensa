@@ -19,7 +19,7 @@ datasets:
 ---
 <!-- DRAFT: do not publish. Replace all [TBD: ...] fields with verified receipts, provenance, and license checks, then run the pre-upload privacy check before upload. -->
 
-# Qwen4-35B-A3B-Extensa-Coding-LoRA (`v05`)
+# Qwen4-35B-A3B-Extensa-LoRA (`v05`)
 
 An attention-only PEFT LoRA adapter (**40 projection pairs**, `r=32`, `alpha=64`, **`13.1 MiB` BF16**) for local single-user coding agents (Claude Code, Codex CLI, Pi, `omp`, OpenCode) running on quantized NVFP4 inference in [Extensa](https://github.com/dialectmaterial/extensa).
 
@@ -48,7 +48,7 @@ Earlier 250-pair adapters that also modified Qwen4's 30 recurrent Gated DeltaNet
 
 ```bash
 hf download RadixArk/Qwen4-35B-A3B-NVFP4                      --local-dir ~/.local/share/extensa/base
-hf download dialectmaterial/Qwen4-35B-A3B-Extensa-Coding-LoRA --local-dir ~/.local/share/extensa/lora
+hf download dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA --local-dir ~/.local/share/extensa/lora
 hf download dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2     --local-dir ~/.local/share/extensa/dflash2-b8
 
 extensa serve ~/.local/share/extensa/base \
@@ -67,7 +67,7 @@ The held-out comparison uses the 60-task Showdown and a separate 20-task general
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **`base`** (`Qwen4-35B-A3B-NVFP4`) | `[TBD: BASE_SHOWDOWN_60]` | `[TBD: BASE_RETENTION_20]` | `[TBD: BASE_SEC_PER_SOLVE]` | `1.00×` | `0.0000` | `[TBD: FINAL_5090_KLD_DECODE]` | `[TBD: BASE_TOOL_VALIDITY]` *(base ref)* | `0.0%` |
 | **`pi-adapted`** (`harness-hub/Qwen4-35B-A3B-pi-adapted`) | `[TBD: PI_SHOWDOWN_60]` | `[TBD: PI_RETENTION_20]` | `[TBD: PI_SEC_PER_SOLVE]` | `[TBD: PI_THINK_RATIO]` | `[TBD: PI_POLICY_KLD]` | `[TBD: PI_DEPLOY_KLD]` | `[TBD: PI_TOOL_VALIDITY]` *(pi ref)* | `[TBD: PI_SPEED_DELTA]` |
-| **`v05`** (`Extensa-Coding-LoRA`) | `[TBD: V05_SHOWDOWN_60]` | `[TBD: V05_RETENTION_20]` | `[TBD: V05_SEC_PER_SOLVE]` | `[TBD: FINAL_LORA_V05_THINK_RATIO]` | `[TBD: FINAL_LORA_V05_POLICY_KLD]` | `[TBD: FINAL_LORA_V05_DEPLOY_KLD]` | `[TBD: FINAL_LORA_V05_TOOL_VALIDITY]` | `[TBD: FINAL_LORA_V05_SPEED_DELTA]` |
+| **`v05`** (`Extensa-LoRA`) | `[TBD: V05_SHOWDOWN_60]` | `[TBD: V05_RETENTION_20]` | `[TBD: V05_SEC_PER_SOLVE]` | `[TBD: FINAL_LORA_V05_THINK_RATIO]` | `[TBD: FINAL_LORA_V05_POLICY_KLD]` | `[TBD: FINAL_LORA_V05_DEPLOY_KLD]` | `[TBD: FINAL_LORA_V05_TOOL_VALIDITY]` | `[TBD: FINAL_LORA_V05_SPEED_DELTA]` |
 
 ### Release Criteria
 

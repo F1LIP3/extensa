@@ -99,7 +99,7 @@ export OPENAI_BASE_URL="http://127.0.0.1:8087/v1"  OPENAI_API_KEY="local-extensa
 |---|---|---|---|---|
 | **Engine** | `dialectmaterial/extensa` (`v1.0.0`, rev `[TBD: FINAL_RELEASE_COMMIT_SHA]`) | Single C++20/CUDA binary (`Q6_32` dense + `NVFP4` MoE) | Base runtime | Apache-2.0 |
 | **Target Weights** | `RadixArk/Qwen4-35B-A3B-NVFP4` | Raw HF safetensors (`~44 GB` on disk) | Fits `8 GB` (hybrid) to `32 GB` (all-VRAM) | Apache-2.0 |
-| **`v05` Coding LoRA** | `dialectmaterial/Qwen4-35B-A3B-Extensa-Coding-LoRA` | 40-pair full-attention-only PEFT (`r=32, alpha=64`, `13.1 MiB` BF16) | **0 MiB** (merged into BF16 dense weights on load) | Apache-2.0 |
+| **`v05` Coding LoRA** | `dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA` | 40-pair full-attention-only PEFT (`r=32, alpha=64`, `13.1 MiB` BF16) | **0 MiB** (merged into BF16 dense weights on load) | Apache-2.0 |
 | **Matched Drafter** | `dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2` | Drop-in `B=8` NVFP4 4/6 QAT (`81` BF16 tensors, `[TBD: FINAL_DFLASH_FILE_BYTES]`) | `154 MiB` on 8 GB RTX 5060 | Apache-2.0 |
 
 - **Why attention-only LoRA (`v05`)?** Touching only the 40 full-attention projections (`layers.{3,7,11,15,19,23,27,31,35,39}.self_attn.{q,k,v,o}_proj`) leaves Qwen4's 30 recurrent Gated DeltaNet layers and all 40 shared/routed MoE blocks untouched, keeping policy KL tight (`<= 0.010` nats target) and preserving DFlash2 draft acceptance. The published coding preset selects the Extensa adapter; operators can explicitly choose `harness-hub/Qwen4-35B-A3B-pi-adapted` with `EXTENSA_LORA_REPO` as a fallback.

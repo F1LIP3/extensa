@@ -80,7 +80,7 @@ For decode, compare measured bytes streamed per generated token with advertised 
 - GitHub: `https://github.com/dialectmaterial/extensa`
 - Frozen `v1.0.0` CLI / HTTP / KLD contract: `docs/STABILITY.md`
 - Target weights: `RadixArk/Qwen4-35B-A3B-NVFP4`
-- Coding LoRA: `dialectmaterial/Qwen4-35B-A3B-Extensa-Coding-LoRA`
+- Coding LoRA: `dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA`
 - Matched Drafter: `dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2`
 
 Happy to answer questions on the hybrid GPU/CPU MoE overlap, Q6_32 dense packing, KLD gating, or why we locked the LoRA to 40 full-attention pairs.

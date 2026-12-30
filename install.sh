@@ -41,7 +41,7 @@ done
 
 base=${EXTENSA_BASE_REPO:-RadixArk/Qwen4-35B-A3B-NVFP4}
 draft=${EXTENSA_DRAFT_REPO:-dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2}
-lora=${EXTENSA_LORA_REPO:-dialectmaterial/Qwen4-35B-A3B-Extensa-Coding-LoRA}
+lora=${EXTENSA_LORA_REPO:-dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA}
 # Python-free download of one Hugging Face repository with curl (resumable, -C -).
 curl_download() {
     local repo=$1 dest=$2 repo_lc auth=() files file
