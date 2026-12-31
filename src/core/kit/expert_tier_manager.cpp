@@ -301,8 +301,9 @@ bool CompactRamArena::grow_class(uint32_t cls) {
     return true;
 }
 
-uint32_t CompactRamArena::allocate_and_copy(const uint8_t* src_compact, size_t record_bytes, uint32_t owner_gid) {
-    if (!src_compact || record_bytes == 0u) return kInvalidSlot;
+uint32_t CompactRamArena::allocate_slot_uninitialized(size_t record_bytes, uint32_t owner_gid, uint8_t** out_dst) {
+    if (out_dst) *out_dst = nullptr;
+    if (record_bytes == 0u) return kInvalidSlot;
     const uint32_t base_cls = choose_class(record_bytes);
     if (base_cls >= kNumClasses) return kInvalidSlot;
 
@@ -345,12 +346,20 @@ uint32_t CompactRamArena::allocate_and_copy(const uint8_t* src_compact, size_t r
 
     EXTENSA_ASSERT(chosen_cls < kNumClasses && chosen_chunk < kMaxChunksPerClass && slot < kMaxSlotsPerChunk);
     EXTENSA_ASSERT(record_bytes <= class_bytes_[chosen_cls]);
-    uint8_t* dst = ch.base + static_cast<size_t>(slot) * class_bytes_[chosen_cls];
-    std::memcpy(dst, src_compact, record_bytes);
+    if (out_dst) *out_dst = ch.base + static_cast<size_t>(slot) * class_bytes_[chosen_cls];
     live_payload_bytes_ += record_bytes;
     ++live_count_;
     const uint32_t handle = pack_handle(chosen_cls, chosen_chunk, slot);
     EXTENSA_ASSERT(handle != kInvalidSlot);
+    return handle;
+}
+
+uint32_t CompactRamArena::allocate_and_copy(const uint8_t* src_compact, size_t record_bytes, uint32_t owner_gid) {
+    if (!src_compact || record_bytes == 0u) return kInvalidSlot;
+    uint8_t* dst = nullptr;
+    const uint32_t handle = allocate_slot_uninitialized(record_bytes, owner_gid, &dst);
+    if (handle == kInvalidSlot) return kInvalidSlot;
+    std::memcpy(dst, src_compact, record_bytes);
     return handle;
 }
 
@@ -2028,6 +2037,7 @@ void ExpertTierManager::reset() {
     ram_resident_gids_.clear();
     gid_to_ram_pos_.clear();
     gid_last_hit_round_.clear();
+    ram_victim_cursor_ = 0u;
     encode_buf_.clear();
     batch_encode_bufs_.clear();
     vacated_prior_gids_.clear();
@@ -2074,6 +2084,19 @@ bool ExpertTierManager::try_admit_initial_ram(uint32_t gid, const uint8_t* compa
     if (gid >= total_experts_ || !compact_rec || compact_bytes == 0u) return false;
     if (tier_[gid] != ExpertTier::Ssd) return false;
     const uint32_t handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
+    if (handle == CompactRamArena::kInvalidSlot) return false;
+    tier_[gid] = ExpertTier::Ram;
+    ram_handle_[gid] = handle;
+    gid_to_ram_pos_[gid] = static_cast<int32_t>(ram_resident_gids_.size());
+    ram_resident_gids_.push_back(gid);
+    return true;
+}
+
+bool ExpertTierManager::reserve_initial_ram_slot(uint32_t gid, size_t compact_bytes, uint8_t** out_dst) {
+    if (out_dst) *out_dst = nullptr;
+    if (gid >= total_experts_ || compact_bytes == 0u || !out_dst) return false;
+    if (tier_[gid] != ExpertTier::Ssd) return false;
+    const uint32_t handle = ram_arena_.allocate_slot_uninitialized(compact_bytes, gid, out_dst);
     if (handle == CompactRamArena::kInvalidSlot) return false;
     tier_[gid] = ExpertTier::Ram;
     ram_handle_[gid] = handle;
@@ -2398,7 +2421,7 @@ size_t ExpertTierManager::find_ram_victim_pos(uint32_t min_class,
                                               std::span<const uint32_t> protected_gids) const {
     if (ram_resident_gids_.empty()) return 0u;
     const size_t n = ram_resident_gids_.size();
-    const size_t sample_step = (n > 64u) ? (n / 64u) : 1u;
+    const size_t start = ram_victim_cursor_ % n;
 
     auto is_protected = [&](uint32_t g) -> bool {
         for (uint32_t pg : protected_gids) {
@@ -2407,51 +2430,44 @@ size_t ExpertTierManager::find_ram_victim_pos(uint32_t min_class,
         return false;
     };
 
-    // Tiered victim selection (strictly never evicting `protected_gids`):
-    //   Tier 0: unlocked (!is_slot_victim_locked)
-    //   Tier 1: victim-locked from an earlier round (gid_last_hit_round != current_round)
-    //   Tier 2: current-round non-protected expert (e.g. an already-completed earlier layer)
-    auto find_victim = [&](size_t step, bool allow_locked, uint32_t& out_tier) -> size_t {
-        size_t best_pos = n;
-        uint32_t best_tier = 3u;
-        float best_score = 1e38f;
-        for (size_t pos = 0u; pos < n; pos += step) {
-            const uint32_t g = ram_resident_gids_[pos];
-            if (min_class > 0u && CompactRamArena::handle_size_class(ram_handle_[g]) < min_class) {
-                continue;
-            }
-            if (!protected_gids.empty() && is_protected(g)) {
-                continue;
-            }
-            const uint32_t last_r = gid_last_hit_round_[g];
-            uint32_t tier = 0u;
-            if (is_slot_victim_locked(last_r, current_round_, cfg_.victim_lock_rounds)) {
-                if (!allow_locked) continue;
-                tier = (current_round_ > 0u && last_r == current_round_) ? 2u : 1u;
-            }
-            const float sc = vram_policy_.expert_lrfu[g];
-            if (tier < best_tier || (tier == best_tier && sc < best_score)) {
-                best_tier = tier;
-                best_score = sc;
-                best_pos = pos;
-            }
+    // Exact tiered victim selection (eliminates 64-sample blind spots that evicted hot experts
+    // while thousands of cold never-hit slots existed in >= min_class):
+    //   Fast path (~20 ns): return immediately on the FIRST unlocked 100%-cold expert
+    //   (`last_hit_round == 0 && lrfu <= 0`) starting from rotating cursor `ram_victim_cursor_`.
+    //   Fallback (~3 us for 6K slots): exact global minimum LRFU across all entries in >= min_class.
+    size_t best_pos = n;
+    uint32_t best_tier = 3u;
+    float best_score = 1e38f;
+    for (size_t k = 0u; k < n; ++k) {
+        const size_t pos = (start + k < n) ? (start + k) : (start + k - n);
+        const uint32_t g = ram_resident_gids_[pos];
+        if (min_class > 0u && CompactRamArena::handle_size_class(ram_handle_[g]) < min_class) {
+            continue;
         }
-        out_tier = best_tier;
-        return best_pos;
-    };
-
-    uint32_t chosen_tier = 3u;
-    size_t victim_pos = find_victim(sample_step, false, chosen_tier);
-    if (victim_pos >= n && sample_step > 1u) {
-        victim_pos = find_victim(1u, false, chosen_tier);
-    }
-    if (victim_pos >= n && allow_locked_fallback) {
-        victim_pos = find_victim(sample_step, true, chosen_tier);
-        if ((victim_pos >= n || chosen_tier > 1u) && sample_step > 1u) {
-            victim_pos = find_victim(1u, true, chosen_tier);
+        if (!protected_gids.empty() && is_protected(g)) {
+            continue;
+        }
+        const uint32_t last_r = gid_last_hit_round_[g];
+        uint32_t tier = 0u;
+        if (is_slot_victim_locked(last_r, current_round_, cfg_.victim_lock_rounds)) {
+            if (!allow_locked_fallback) continue;
+            tier = (current_round_ > 0u && last_r == current_round_) ? 2u : 1u;
+        }
+        const float sc = vram_policy_.expert_lrfu[g];
+        if (tier == 0u && last_r == 0u && sc <= 0.0f) {
+            ram_victim_cursor_ = (pos + 1u < n) ? (pos + 1u) : 0u;
+            return pos;
+        }
+        if (tier < best_tier || (tier == best_tier && sc < best_score)) {
+            best_tier = tier;
+            best_score = sc;
+            best_pos = pos;
         }
     }
-    return victim_pos;
+    if (best_pos < n) {
+        ram_victim_cursor_ = (best_pos + 1u < n) ? (best_pos + 1u) : 0u;
+    }
+    return best_pos;
 }
 
 bool ExpertTierManager::evict_one_ram_victim(uint32_t min_class,
@@ -2715,7 +2731,8 @@ void ExpertTierManager::plan_tail_promotions(uint32_t ssd_loads_this_round, std:
 
 bool ExpertTierManager::commit_promotion(const PromotionMove& move,
                                          const uint8_t* evicted_compact_rec,
-                                         size_t evicted_compact_bytes) {
+                                         size_t evicted_compact_bytes,
+                                         std::span<const uint32_t> protected_gids) {
     if (move.promote_gid >= total_experts_ || move.vram_slot >= active_vram_slots()) return false;
     if (tier_[move.promote_gid] != ExpertTier::Ram) return false;
     const int32_t cur_ev = vram_slot_to_gid_[move.vram_slot];
@@ -2745,7 +2762,7 @@ bool ExpertTierManager::commit_promotion(const PromotionMove& move,
         --vram_resident_;
 
         if (move.demote_evicted_to_ram && evicted_compact_rec && evicted_compact_bytes > 0u) {
-            if (admit_compact_to_ram(ev_gid, evicted_compact_rec, evicted_compact_bytes) !=
+            if (admit_compact_to_ram(ev_gid, evicted_compact_rec, evicted_compact_bytes, protected_gids) !=
                 CompactRamArena::kInvalidSlot) {
                 ++stats_.vram_demotions_ram;
             } else {

@@ -2316,8 +2316,146 @@ void test_warm_working_set_zero_ssd_churn_and_ring_parity() {
         require(ar.read_spans_parallel(0u, /*allow_direct=*/true, spans, 4u, err),
                 "read_spans_parallel failed: " + err);
         require(r0 == t0 && r1 == t1 && r2 == t2, "read_spans_parallel byte mismatch!");
+        // Repeated call exercises persistent direct_fd + persistent DirectIoPool reuse.
+        std::fill(r0.begin(), r0.end(), 0u);
+        std::fill(r1.begin(), r1.end(), 0u);
+        std::fill(r2.begin(), r2.end(), 0u);
+        require(ar.read_spans_parallel(0u, /*allow_direct=*/true, spans, 6u, err),
+                "read_spans_parallel repeat failed: " + err);
+        require(r0 == t0 && r1 == t1 && r2 == t2, "read_spans_parallel repeat mismatch!");
         ar.close();
         std::filesystem::remove_all(tmp_dir);
+    }
+
+    // 4. Default EXTENSA_M5_NVME_LOOKAHEAD must be Off (opt-in auto/1 only).
+    {
+        LookaheadConfig def_cfg{};
+        require(def_cfg.mode == LookaheadMode::Off, "default LookaheadConfig::mode must be Off");
+        const char* prev = std::getenv("EXTENSA_M5_NVME_LOOKAHEAD");
+        std::string saved = prev ? prev : "";
+        extensa::compat::unset_env("EXTENSA_M5_NVME_LOOKAHEAD");
+        require(extensa::kit::read_lookahead_config_from_env().mode == LookaheadMode::Off,
+                "unset EXTENSA_M5_NVME_LOOKAHEAD must default to Off");
+        extensa::compat::set_env("EXTENSA_M5_NVME_LOOKAHEAD", "auto");
+        require(extensa::kit::read_lookahead_config_from_env().mode == LookaheadMode::Auto,
+                "explicit EXTENSA_M5_NVME_LOOKAHEAD=auto must parse as Auto");
+        extensa::compat::set_env("EXTENSA_M5_NVME_LOOKAHEAD", "1");
+        require(extensa::kit::read_lookahead_config_from_env().mode == LookaheadMode::ForceOn,
+                "explicit EXTENSA_M5_NVME_LOOKAHEAD=1 must parse as ForceOn");
+        if (prev) {
+            extensa::compat::set_env("EXTENSA_M5_NVME_LOOKAHEAD", saved.c_str());
+        } else {
+            extensa::compat::unset_env("EXTENSA_M5_NVME_LOOKAHEAD");
+        }
+    }
+
+    // 5. Deterministic multi-pass trace test (28x512=14,336 experts, 1,210 VRAM + ~4,200 RAM,
+    //    skewed classes 2..4 initial preload vs classes 4..6 hot 5,096-expert working set <= VRAM+RAM):
+    //    exact find_ram_victim_pos() eliminates the 64-sample blind-spot thrash (~24K -> <6K Pass 1)
+    //    and converges cleanly to 0 SSD misses by Pass 2-3 while also validating reserve_initial_ram_slot().
+    {
+        TierManagerConfig cfg{};
+        cfg.geom = {28u, 512u};
+        cfg.latent_dim = 64u;
+        cfg.inter_dim = 256u;
+        cfg.vram_slots = 1210u;
+        cfg.ram_chunk_bytes = 128ull << 10;
+        cfg.ram_budget_bytes = 52ull << 20;
+        cfg.steady_promote_moves = 4u;
+        cfg.burst_promote_moves = 12u;
+
+        ExpertTierManager mgr;
+        std::string err;
+        require(mgr.init(cfg, err), "multi-pass churn mgr init failed: " + err);
+
+        auto size_for_gid = [&](uint32_t g) -> size_t {
+            const uint32_t e = g % 512u;
+            if (e < 180u) return (mgr.ram_arena().class_slot_bytes(2u + (g % 3u)) * 95u) / 100u;
+            return (mgr.ram_arena().class_slot_bytes(4u + (g % 3u)) * 95u) / 100u;
+        };
+
+        uint32_t vslot = 0u;
+        for (uint32_t e = 0u; e < 512u && vslot < cfg.vram_slots; ++e) {
+            for (uint32_t l = 0u; l < 28u && vslot < cfg.vram_slots; ++l) {
+                require(mgr.bind_initial_vram(cfg.geom.gid(l, e), vslot++, false), "bind initial vram");
+            }
+        }
+        std::vector<uint8_t> dummy(65536u, 0x5Au);
+        bool full = false;
+        for (uint32_t e = 0u; e < 512u && !full; ++e) {
+            for (uint32_t l = 0u; l < 28u && !full; ++l) {
+                const uint32_t g = cfg.geom.gid(l, e);
+                if (mgr.tier_of(g) != ExpertTier::Ssd) continue;
+                const size_t sz = size_for_gid(g);
+                uint8_t* dst = nullptr;
+                if (!mgr.reserve_initial_ram_slot(g, sz, &dst)) {
+                    full = true;
+                    break;
+                }
+                std::memcpy(dst, dummy.data(), sz);
+            }
+        }
+
+        // 4,200-expert working set (150/layer: 20 initially VRAM + 130 initially SSD in higher classes 4..6;
+        // 3,640 RAM slots needed <= ~3,886 actual class 4..6 capacity inside 52 MiB budget).
+        // Under the old 64-sample blind spot, skewed class 4..6 admissions evicted warm Pass-1 experts;
+        // with exact find_ram_victim_pos() + Case 0 cold-chunk drain, Pass 1 incurs ~1x cold misses only
+        // and Pass 2..4 converge cleanly to 0 SSD misses!
+        std::vector<std::vector<int32_t>> picks(28u);
+        for (uint32_t l = 0u; l < 28u; ++l) {
+            picks[l].reserve(40u * 32u);
+            for (uint32_t r = 0u; r < 40u * 32u; ++r) {
+                const int32_t idx = static_cast<int32_t>((r * 37u + l * 19u) % 150u);
+                picks[l].push_back(idx < 20 ? idx : (180 + (idx - 20)));
+            }
+        }
+
+        uint32_t round_id = 0u;
+        std::vector<ExpertTierManager::RouteHit> vh, rh, sm;
+        std::vector<PromotionMove> moves;
+        std::array<uint64_t, 4> pass_ssd{};
+        for (size_t pass = 0u; pass < 4u; ++pass) {
+            uint64_t ps = 0ull;
+            for (uint32_t r = 0u; r < 40u; ++r) {
+                mgr.begin_round(++round_id);
+                uint32_t r_ssd = 0u;
+                for (uint32_t l = 0u; l < 28u; ++l) {
+                    mgr.classify_layer_picks(l, picks[l].data() + r * 32u, 32u, vh, rh, sm);
+                    ps += sm.size();
+                    r_ssd += static_cast<uint32_t>(sm.size());
+                    std::vector<uint32_t> uniq;
+                    for (const auto& m : sm) {
+                        if (std::find(uniq.begin(), uniq.end(), m.gid) == uniq.end()) uniq.push_back(m.gid);
+                    }
+                    for (uint32_t g : uniq) {
+                        require(mgr.admit_compact_to_ram(g, dummy.data(), size_for_gid(g), uniq) !=
+                                    CompactRamArena::kInvalidSlot,
+                                "multi-pass admit failed");
+                    }
+                }
+                mgr.plan_tail_promotions(r_ssd, moves);
+                std::vector<uint32_t> prot;
+                prot.reserve(moves.size());
+                for (const auto& mv : moves) prot.push_back(mv.promote_gid);
+                for (const auto& mv : moves) {
+                    const uint8_t* ep = (mv.evict_gid >= 0 && mv.demote_evicted_to_ram) ? dummy.data() : nullptr;
+                    const size_t es = ep ? size_for_gid(static_cast<uint32_t>(mv.evict_gid)) : 0u;
+                    require(mgr.commit_promotion(mv, ep, es, prot), "multi-pass commit_promotion failed");
+                }
+            }
+            pass_ssd[pass] = ps;
+        }
+        std::printf("  [multi-pass-retention] pass_ssd = [%llu, %llu, %llu, %llu]\n",
+                    static_cast<unsigned long long>(pass_ssd[0]),
+                    static_cast<unsigned long long>(pass_ssd[1]),
+                    static_cast<unsigned long long>(pass_ssd[2]),
+                    static_cast<unsigned long long>(pass_ssd[3]));
+        require(pass_ssd[0] < 4000ull,
+                "Pass 1 SSD thrashing too high (expected ~3640 cold misses, < 4000), got " +
+                    std::to_string(pass_ssd[0]));
+        require(pass_ssd[1] == 0ull && pass_ssd[2] == 0ull && pass_ssd[3] == 0ull,
+                "Warm working set <= VRAM+RAM must converge to 0 SSD misses by Pass 2!");
+        require(mgr.verify_invariants(err), "multi-pass retention invariants failed: " + err);
     }
 }
 

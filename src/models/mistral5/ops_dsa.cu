@@ -1853,6 +1853,8 @@ dsa_gvr_guess_kernel(const float* __restrict__ scores_all,
         st->cand_cnt = 0u;
         st->done_cnt = 0u;
     }
+    __threadfence();
+    __syncthreads();
     ::extensa::pdl_trigger();
 }
 
@@ -1992,6 +1994,7 @@ dsa_gvr_collect_refine_kernel(const float* __restrict__ scores_all,
         ::extensa::pdl_trigger();
         return;
     }
+    __threadfence();
 
     // Last CTA: read L2-coherent counts via __ldcg and execute exact Case 1 / Case 2 / Case 3!
     const uint32_t total_ge = __ldcg(&st->cand_cnt);

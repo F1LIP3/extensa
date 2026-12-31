@@ -83,6 +83,10 @@ public:
     // Returns encoded handle `(class_idx << 28) | (chunk_idx << 14) | slot_idx`, or `kInvalidSlot` if full.
     uint32_t allocate_and_copy(const uint8_t* src_compact, size_t record_bytes, uint32_t owner_gid);
 
+    // Reserve a slot without copying payload bytes so startup preload can fault THP pages and
+    // memcpy records in parallel across worker threads. Caller MUST write `record_bytes` to `*out_dst`.
+    uint32_t allocate_slot_uninitialized(size_t record_bytes, uint32_t owner_gid, uint8_t** out_dst);
+
     // Free a previously allocated handle so its slot can be reused in O(1).
     void free_slot(uint32_t handle) noexcept;
 
@@ -475,7 +479,7 @@ enum class LookaheadMode : uint8_t {
 };
 
 struct LookaheadConfig {
-    LookaheadMode mode{LookaheadMode::Auto};
+    LookaheadMode mode{LookaheadMode::Off};
     float on_ssd_misses_per_tok{5.0f};
     float off_ssd_misses_per_tok{3.0f};
     float ema_alpha{0.25f};
@@ -540,6 +544,10 @@ public:
     // Admit an already-encoded compact record during startup preload WITHOUT evicting existing
     // RAM residents. Returns false once CompactRamArena has genuinely reached its byte budget.
     bool try_admit_initial_ram(uint32_t gid, const uint8_t* compact_rec, size_t compact_bytes);
+
+    // Reserve a CompactRamArena slot during startup preload without copying payload bytes so
+    // callers can parallelize THP page-faulting and memcpy across worker threads.
+    bool reserve_initial_ram_slot(uint32_t gid, size_t compact_bytes, uint8_t** out_dst);
 
     // Export all VRAM + RAM resident experts sorted ascending by LRFU score (coldest RAM first,
     // hottest VRAM last — matching WarmProfileV2 / M5LW ordering for warm reload).
@@ -619,7 +627,8 @@ public:
     //     `evicted_compact_rec` into RAM when `!demote_to_ssd()`.
     bool commit_promotion(const PromotionMove& move,
                           const uint8_t* evicted_compact_rec = nullptr,
-                          size_t evicted_compact_bytes = 0u);
+                          size_t evicted_compact_bytes = 0u,
+                          std::span<const uint32_t> protected_gids = {});
 
     // 3-Tier Layer-Major Prefill `SlotLender(vacate_drop=true)`:
     // Temporarily vacate `count` unpinned VRAM slots [0..count) for single-segment bulk prefill.
@@ -764,6 +773,7 @@ private:
     std::vector<uint32_t> ram_resident_gids_;
     std::vector<int32_t> gid_to_ram_pos_;
     std::vector<uint32_t> gid_last_hit_round_;
+    mutable size_t ram_victim_cursor_{0u};
 
     // Reusable scratch for on-the-fly compact encoding, cold fetch, drain & promotions (zero hot-path malloc!).
     struct PromoCand {

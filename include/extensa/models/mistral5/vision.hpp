@@ -190,8 +190,8 @@ private:
 // Dual-mode Pixtral 1.67B encoder reading raw HF safetensors directly with 0 permanent VRAM.
 class PixtralVisionEncoder {
 public:
-    PixtralVisionEncoder() = default;
-    ~PixtralVisionEncoder() = default;
+    PixtralVisionEncoder();
+    ~PixtralVisionEncoder();
 
     PixtralVisionEncoder(const PixtralVisionEncoder&) = delete;
     PixtralVisionEncoder& operator=(const PixtralVisionEncoder&) = delete;
@@ -248,11 +248,14 @@ private:
                               bool advise_dontneed,
                               std::string& err) const;
 
+    struct GpuHostRing;
+
     std::string model_dir_;
     PixtralVisionConfig cfg_{};
     SafeTensorsArchive archive_;
     bool archive_open_{false};
     VisionDeviceMode device_mode_{VisionDeviceMode::Auto};
+    std::unique_ptr<GpuHostRing> gpu_host_ring_;
     VisionEmbeddingLru cache_{};
 
     mutable std::mutex stats_mu_;

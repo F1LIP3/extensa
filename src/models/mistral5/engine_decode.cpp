@@ -1561,62 +1561,109 @@ bool Mistral5Engine::run_tail_promotions(std::string& err) {
         return true;
     }
 
-    // Rare path (!demote_to_ssd, 32 GB+ host holding all experts): D2H + compact demote per move.
+    // Batched warm-demote path: pipeline all D2H copies -> parallel MXC2 encode -> pipeline all H2D
+    // copies -> commit with all batch promote_gids protected against cross-move eviction.
+    std::array<uint32_t, 16u> promote_gids{};
+    uint32_t promote_gid_cnt = 0u;
+    std::array<int32_t, 16u> demote_idx{};
+    demote_idx.fill(-1);
+    uint32_t demote_cnt = 0u;
     for (uint32_t i = 0u; i < batch_cnt; ++i) {
         if (!batch[i].expanded)
             continue;
-        const auto& mv = batch[i].mv;
-        // Re-verify RAM residency & handle before touching VRAM: a prior iteration's
-        // commit_promotion -> admit_compact_to_ram(ev_gid) may drain a chunk containing mv.promote_gid.
-        if (tier_mgr_.tier_of(mv.promote_gid) != extensa::kit::ExpertTier::Ram)
-            continue;
-        const uint32_t live_handle = tier_mgr_.ram_handle_of(mv.promote_gid);
-        if (live_handle == extensa::kit::CompactRamArena::kInvalidSlot)
-            continue;
-        if (mv.evict_gid >= 0) {
-            const uint32_t ev_u = static_cast<uint32_t>(mv.evict_gid);
-            if (tier_mgr_.tier_of(ev_u) != extensa::kit::ExpertTier::Vram ||
-                tier_mgr_.vram_slot_of(ev_u) != static_cast<int32_t>(mv.vram_slot) ||
-                (ev_u < pinned_slot_.size() && pinned_slot_[ev_u] != 0u))
+        promote_gids[promote_gid_cnt++] = batch[i].mv.promote_gid;
+        if (batch[i].mv.evict_gid >= 0 && batch[i].mv.demote_evicted_to_ram) {
+            demote_idx[i] = static_cast<int32_t>(demote_cnt++);
+        }
+    }
+
+    const size_t max_rec = gpu::compact_mxfp4_max_bytes(layout_.latent_dim, layout_.expert_hidden_dim);
+    std::array<size_t, 16u> demote_enc_bytes{};
+    if (demote_cnt > 0u) {
+        const size_t raw_need = static_cast<size_t>(demote_cnt) * layout_.slot_bytes;
+        if (sc.evict_raw_buf.size() < raw_need)
+            sc.evict_raw_buf.resize(raw_need);
+        const size_t comp_need = static_cast<size_t>(demote_cnt) * max_rec;
+        if (sc.evict_compact_buf.size() < comp_need)
+            sc.evict_compact_buf.resize(comp_need);
+
+        for (uint32_t i = 0u; i < batch_cnt; ++i) {
+            if (demote_idx[i] < 0)
                 continue;
-        }
-        uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(mv.vram_slot) * layout_.slot_bytes;
-        const uint8_t* host_src = expand_base + static_cast<size_t>(i) * layout_.slot_bytes;
-        const uint8_t* evicted_compact_ptr = nullptr;
-        size_t evicted_compact_bytes = 0u;
-        if (mv.evict_gid >= 0 && mv.demote_evicted_to_ram) {
-            if (sc.evict_raw_buf.size() < layout_.slot_bytes)
-                sc.evict_raw_buf.resize(layout_.slot_bytes);
-            const size_t max_rec = gpu::compact_mxfp4_max_bytes(layout_.latent_dim, layout_.expert_hidden_dim);
-            if (sc.evict_compact_buf.size() < max_rec)
-                sc.evict_compact_buf.resize(max_rec);
-            if (!cuda_copy_d2h(sc.evict_raw_buf.data(), vram_dst, layout_.slot_bytes, err))
+            const uint8_t* vram_src = cache_.base() + static_cast<uint64_t>(batch[i].mv.vram_slot) * layout_.slot_bytes;
+            uint8_t* raw_dst = sc.evict_raw_buf.data() + static_cast<size_t>(demote_idx[i]) * layout_.slot_bytes;
+            if (!cuda_copy_d2h_async(raw_dst, vram_src, layout_.slot_bytes, copy_stream_, err))
                 return false;
-            evicted_compact_bytes = gpu::compact_mxfp4_encode(
-                sc.evict_raw_buf.data(), layout_.latent_dim, layout_.expert_hidden_dim, sc.evict_compact_buf.data(),
-                sc.evict_compact_buf.size());
-            if (evicted_compact_bytes > 0u)
-                evicted_compact_ptr = sc.evict_compact_buf.data();
         }
-        if (!cuda_copy_h2d_async(vram_dst, host_src, layout_.slot_bytes, copy_stream_, err) ||
-            !cuda_stream_sync(copy_stream_, err)) {
-            if (mv.evict_gid >= 0 && static_cast<size_t>(mv.evict_gid) < slots_.size())
-                slots_[static_cast<size_t>(mv.evict_gid)] = nullptr;
+        if (!cuda_stream_sync(copy_stream_, err))
+            return false;
+
+        cold_reader_.parallel_for(demote_cnt, [&](uint32_t di) {
+            const uint8_t* raw_src = sc.evict_raw_buf.data() + static_cast<size_t>(di) * layout_.slot_bytes;
+            uint8_t* comp_dst = sc.evict_compact_buf.data() + static_cast<size_t>(di) * max_rec;
+            demote_enc_bytes[di] = gpu::compact_mxfp4_encode(
+                raw_src, layout_.latent_dim, layout_.expert_hidden_dim, comp_dst, max_rec);
+        });
+    }
+
+    uint32_t queued = 0u;
+    for (uint32_t i = 0u; i < batch_cnt; ++i) {
+        if (!batch[i].expanded)
+            continue;
+        uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(batch[i].mv.vram_slot) * layout_.slot_bytes;
+        const uint8_t* host_src = expand_base + static_cast<size_t>(i) * layout_.slot_bytes;
+        if (!cuda_copy_h2d_async(vram_dst, host_src, layout_.slot_bytes, copy_stream_, err)) {
+            for (uint32_t j = 0u; j <= i; ++j) {
+                if (batch[j].expanded && batch[j].mv.evict_gid >= 0 &&
+                    static_cast<size_t>(batch[j].mv.evict_gid) < slots_.size())
+                    slots_[static_cast<size_t>(batch[j].mv.evict_gid)] = nullptr;
+            }
             slots_dirty_ = true;
             return false;
         }
-        auto live_mv = mv;
-        live_mv.ram_handle = live_handle;
-        if (!tier_mgr_.commit_promotion(live_mv, evicted_compact_ptr, evicted_compact_bytes)) {
-            if (mv.evict_gid >= 0 && static_cast<size_t>(mv.evict_gid) < slots_.size())
-                slots_[static_cast<size_t>(mv.evict_gid)] = nullptr;
+        ++queued;
+    }
+    if (queued == 0u)
+        return true;
+    if (!cuda_stream_sync(copy_stream_, err)) {
+        for (uint32_t j = 0u; j < batch_cnt; ++j) {
+            if (batch[j].expanded && batch[j].mv.evict_gid >= 0 &&
+                static_cast<size_t>(batch[j].mv.evict_gid) < slots_.size())
+                slots_[static_cast<size_t>(batch[j].mv.evict_gid)] = nullptr;
+        }
+        slots_dirty_ = true;
+        return false;
+    }
+
+    const std::span<const uint32_t> protected_promos(promote_gids.data(), promote_gid_cnt);
+    for (uint32_t i = 0u; i < batch_cnt; ++i) {
+        if (!batch[i].expanded)
+            continue;
+        auto live_mv = batch[i].mv;
+        live_mv.ram_handle = tier_mgr_.ram_handle_of(live_mv.promote_gid);
+        uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(live_mv.vram_slot) * layout_.slot_bytes;
+        const uint8_t* ev_ptr = nullptr;
+        size_t ev_bytes = 0u;
+        if (demote_idx[i] >= 0) {
+            const uint32_t di = static_cast<uint32_t>(demote_idx[i]);
+            if (demote_enc_bytes[di] > 0u) {
+                ev_ptr = sc.evict_compact_buf.data() + static_cast<size_t>(di) * max_rec;
+                ev_bytes = demote_enc_bytes[di];
+            }
+        }
+        if (!tier_mgr_.commit_promotion(live_mv, ev_ptr, ev_bytes, protected_promos)) {
+            for (uint32_t j = i; j < batch_cnt; ++j) {
+                if (batch[j].expanded && batch[j].mv.evict_gid >= 0 &&
+                    static_cast<size_t>(batch[j].mv.evict_gid) < slots_.size())
+                    slots_[static_cast<size_t>(batch[j].mv.evict_gid)] = nullptr;
+            }
             slots_dirty_ = true;
             err = "run_tail_promotions: commit_promotion failed after VRAM slot overwrite";
             return false;
         }
-        if (mv.evict_gid >= 0 && static_cast<size_t>(mv.evict_gid) < slots_.size())
-            slots_[static_cast<size_t>(mv.evict_gid)] = nullptr;
-        slots_[mv.promote_gid] = vram_dst;
+        if (live_mv.evict_gid >= 0 && static_cast<size_t>(live_mv.evict_gid) < slots_.size())
+            slots_[static_cast<size_t>(live_mv.evict_gid)] = nullptr;
+        slots_[live_mv.promote_gid] = vram_dst;
         slots_dirty_ = true;
     }
     return true;

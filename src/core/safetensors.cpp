@@ -5,10 +5,13 @@
 #include "extensa/core/win_compat.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <thread>
 #ifdef _WIN32
 #else
@@ -94,11 +97,102 @@ DType parse_dtype(std::string_view s) {
     return DType::UNKNOWN;
 }
 
+struct SafeTensorsArchive::DirectIoPool {
+    static constexpr uint32_t kMaxThreads = 6u;
+    static constexpr uint64_t kAlign = 4096ull;
+    static constexpr uint64_t kChunk = 1ull << 20;  // 1 MiB (optimal NVMe + dm-crypt throughput)
+
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<std::thread> workers;
+    std::array<uint8_t*, kMaxThreads> bufs{};
+    bool stop{false};
+    uint64_t gen{0};
+    uint32_t active_workers{0};
+    uint32_t remaining{0};
+    std::function<void(uint32_t, uint8_t*)> cur_fn;
+
+    DirectIoPool() {
+        for (uint32_t i = 0u; i < kMaxThreads; ++i) {
+            bufs[i] = static_cast<uint8_t*>(compat::aligned_alloc_bytes(kAlign, kChunk));
+            if (bufs[i]) std::memset(bufs[i], 0, kChunk);
+        }
+        workers.reserve(kMaxThreads - 1u);
+        for (uint32_t tid = 1u; tid < kMaxThreads; ++tid) {
+            workers.emplace_back([this, tid]() { worker_loop(tid); });
+        }
+    }
+
+    ~DirectIoPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            ++gen;
+        }
+        cv_work.notify_all();
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+        for (auto*& b : bufs) {
+            if (b) {
+                compat::aligned_free_bytes(b);
+                b = nullptr;
+            }
+        }
+    }
+
+    void worker_loop(uint32_t tid) {
+        uint64_t seen = 0;
+        while (true) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_work.wait(lk, [&]() { return stop || gen != seen; });
+            if (stop) return;
+            seen = gen;
+            const bool participate = (tid < active_workers);
+            auto fn = participate ? cur_fn : std::function<void(uint32_t, uint8_t*)>{};
+            lk.unlock();
+            if (participate && fn) {
+                fn(tid, bufs[tid]);
+                lk.lock();
+                if (--remaining == 0u) cv_done.notify_one();
+                lk.unlock();
+            }
+        }
+    }
+
+    void run(uint32_t nt, const std::function<void(uint32_t, uint8_t*)>& fn) {
+        const uint32_t clamped = std::clamp<uint32_t>(nt, 1u, kMaxThreads);
+        if (clamped == 1u) {
+            fn(0u, bufs[0]);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cur_fn = fn;
+            active_workers = clamped;
+            remaining = clamped - 1u;
+            ++gen;
+        }
+        cv_work.notify_all();
+        fn(0u, bufs[0]);
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return remaining == 0u; });
+            cur_fn = nullptr;
+        }
+    }
+};
+
+SafeTensorsArchive::SafeTensorsArchive() = default;
+
 SafeTensorsArchive::~SafeTensorsArchive() {
     close();
 }
 
 void SafeTensorsArchive::close() {
+    std::lock_guard<std::mutex> lk(io_mu_);
+    io_pool_.reset();
     for (auto& s : shards_) {
 #ifdef _WIN32
         if (s.mapped != nullptr) {
@@ -118,6 +212,11 @@ void SafeTensorsArchive::close() {
             ::munmap(const_cast<uint8_t*>(s.mapped), s.file_size);
             s.mapped = nullptr;
         }
+        if (s.direct_fd >= 0) {
+            ::close(s.direct_fd);
+            s.direct_fd = -1;
+        }
+        s.direct_failed = false;
         if (s.fd >= 0) {
             ::close(s.fd);
             s.fd = -1;
@@ -605,24 +704,32 @@ bool SafeTensorsArchive::read_spans_parallel(uint32_t shard_index,
         return (x + (a - 1ull)) & ~(a - 1ull);
     };
 
-    int fd_direct = -1;
-    if (allow_direct) {
-        fd_direct = ::open(shard.path.c_str(), O_RDONLY | O_DIRECT);
+    std::lock_guard<std::mutex> io_lk(io_mu_);
+    if (allow_direct && shard.direct_fd < 0 && !shard.direct_failed) {
+        const int dfd = ::open(shard.path.c_str(), O_RDONLY | O_DIRECT);
+        if (dfd >= 0) {
+            shard.direct_fd = dfd;
+        } else {
+            shard.direct_failed = true;
+        }
     }
+    const int fd_direct = allow_direct ? shard.direct_fd : -1;
     const bool using_direct = (fd_direct >= 0);
     const int fd_buf = shard.fd;
 
-    constexpr uint64_t kAlign = 4096ull;
-    constexpr uint64_t kChunk = 4ull << 20;
-    constexpr uint64_t kMergeGap = 4ull << 20;
+    constexpr uint64_t kAlign = DirectIoPool::kAlign;
+    constexpr uint64_t kChunk = DirectIoPool::kChunk;       // 1 MiB (optimal LUKS + NVMe)
+    constexpr uint64_t kMergeGap = 64ull << 10;             // 64 KiB (coalesce parts, never skip-read whole experts)
 
     std::vector<std::pair<uint64_t, uint64_t>> segs;
+    bool has_overlap = false;
     {
         uint64_t cs = spans[0].file_off;
         uint64_t ce = spans[0].file_off + spans[0].nbytes;
         for (size_t i = 1; i < spans.size(); ++i) {
             const uint64_t ns = spans[i].file_off;
             const uint64_t ne = ns + spans[i].nbytes;
+            if (ns < ce) has_overlap = true;
             if (ns <= ce + kMergeGap) {
                 if (ne > ce) ce = ne;
             } else {
@@ -638,6 +745,7 @@ bool SafeTensorsArchive::read_spans_parallel(uint32_t shard_index,
         uint64_t off;
         uint64_t len;
         size_t first_span;
+        uint8_t* direct_dst;  // Non-null when single span covers [off, off+len) with 4K-aligned dst (0-copy O_DIRECT)
     };
     std::vector<ChunkJob> jobs;
     size_t si = 0;
@@ -647,12 +755,29 @@ bool SafeTensorsArchive::read_spans_parallel(uint32_t shard_index,
         for (uint64_t off = as; off < ae; off += kChunk) {
             const uint64_t len = std::min(kChunk, ae - off);
             while (si < spans.size() && spans[si].file_off + spans[si].nbytes <= off) ++si;
-            jobs.push_back(ChunkJob{off, len, si});
+            uint8_t* zc_dst = nullptr;
+            if (using_direct && !has_overlap && (len & (kAlign - 1ull)) == 0ull && si < spans.size()) {
+                const auto& sp = spans[si];
+                const bool covers = (sp.file_off <= off) && (sp.file_off + sp.nbytes >= off + len);
+                const bool no_next = (si + 1u >= spans.size()) || (spans[si + 1u].file_off >= off + len);
+                if (covers && no_next) {
+                    uint8_t* cand = sp.dst + (off - sp.file_off);
+                    if ((reinterpret_cast<uintptr_t>(cand) & (kAlign - 1ull)) == 0ull) {
+                        zc_dst = cand;
+                    }
+                }
+            }
+            jobs.push_back(ChunkJob{off, len, si, zc_dst});
         }
     }
 
-    const uint32_t nt = std::min<uint32_t>(std::min<uint32_t>(std::max<uint32_t>(1u, num_threads), 6u),
-                                           std::max<uint32_t>(1u, static_cast<uint32_t>(jobs.size())));
+    const uint32_t nt = std::min<uint32_t>(
+        std::min<uint32_t>(std::max<uint32_t>(1u, num_threads), DirectIoPool::kMaxThreads),
+        std::max<uint32_t>(1u, static_cast<uint32_t>(jobs.size())));
+    if (!io_pool_) {
+        io_pool_ = std::make_unique<DirectIoPool>();
+    }
+
     std::atomic<size_t> next_job{0};
     std::atomic<bool> failed{false};
     std::atomic<bool> err_taken{false};
@@ -662,17 +787,11 @@ bool SafeTensorsArchive::read_spans_parallel(uint32_t shard_index,
         failed.store(true, std::memory_order_release);
     };
 
-    auto worker = [&]() {
-        auto* buf = static_cast<uint8_t*>(compat::aligned_alloc_bytes(kAlign, kChunk));
+    auto worker = [&](uint32_t /*tid*/, uint8_t* buf) {
         if (!buf) {
             set_err("aligned_alloc_bytes failed for shard reader");
             return;
         }
-        struct BufGuard {
-            uint8_t* p;
-            ~BufGuard() { compat::aligned_free_bytes(p); }
-        } guard{buf};
-
         while (!failed.load(std::memory_order_relaxed)) {
             const size_t ji = next_job.fetch_add(1, std::memory_order_relaxed);
             if (ji >= jobs.size()) break;
@@ -680,6 +799,24 @@ bool SafeTensorsArchive::read_spans_parallel(uint32_t shard_index,
             const uint64_t expect = std::min(job.len, file_size - job.off);
             uint64_t got = 0;
             bool ok = true;
+            // Zero-copy aligned O_DIRECT read straight into caller's destination buffer when eligible.
+            if (using_direct && job.direct_dst != nullptr && expect == job.len) {
+                while (got < expect) {
+                    const ssize_t n = ::pread(fd_direct, job.direct_dst + got,
+                                              static_cast<size_t>(expect - got),
+                                              static_cast<off_t>(job.off + got));
+                    if (n > 0) {
+                        got += static_cast<uint64_t>(n);
+                        continue;
+                    }
+                    if (n < 0 && errno == EINTR) continue;
+                    ok = false;
+                    break;
+                }
+                if (ok) continue;
+                got = 0;
+                ok = true;
+            }
             if (using_direct) {
                 const uint64_t req = align_up_u64(expect, kAlign);
                 while (got < expect) {
@@ -725,16 +862,8 @@ bool SafeTensorsArchive::read_spans_parallel(uint32_t shard_index,
         }
     };
 
-    if (nt <= 1u) {
-        worker();
-    } else {
-        std::vector<std::thread> ws;
-        ws.reserve(nt);
-        for (uint32_t ti = 0; ti < nt; ++ti) ws.emplace_back(worker);
-        for (auto& w : ws) w.join();
-    }
+    io_pool_->run(nt, worker);
 
-    if (fd_direct >= 0) ::close(fd_direct);
     if (!using_direct && fd_buf >= 0) {
         for (const auto& [ss, se] : segs) {
             evict_range_dontneed(shard_index, ss, se - ss);

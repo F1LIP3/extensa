@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -49,6 +51,8 @@ struct ShardMapping {
     void* mapping_handle{nullptr};
 #else
     int fd{-1};
+    mutable int direct_fd{-1};
+    mutable bool direct_failed{false};
 #endif
     uint64_t file_size{0};
     uint64_t data_base_offset{0};
@@ -63,7 +67,7 @@ struct SafeTensorsCopySpan {
 
 class SafeTensorsArchive {
 public:
-    SafeTensorsArchive() = default;
+    SafeTensorsArchive();
     ~SafeTensorsArchive();
 
     SafeTensorsArchive(const SafeTensorsArchive&) = delete;
@@ -105,10 +109,14 @@ public:
     uint64_t total_tensor_bytes() const { return total_tensor_bytes_; }
 
 private:
+    struct DirectIoPool;
+
     std::vector<ShardMapping> shards_;
     std::vector<TensorInfo> tensors_;
     std::unordered_map<std::string_view, uint32_t> index_;
     uint64_t total_tensor_bytes_{0};
+    mutable std::mutex io_mu_;
+    mutable std::unique_ptr<DirectIoPool> io_pool_;
 };
 
 }  // namespace extensa

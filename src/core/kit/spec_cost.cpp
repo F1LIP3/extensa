@@ -79,10 +79,10 @@ float SpecCostModel::predict_step_ms(uint32_t W) const {
     const float n_tiles = static_cast<float>((w_u64 + static_cast<uint64_t>(kTcTileN) - 1ull) /
                                              static_cast<uint64_t>(kTcTileN));
     // Warm RAM misses amortize expert weight reads across consecutive tokens in a verify window
-    // (~W^0.55 unique experts with Zipf routing locality), whereas cold NVMe misses have weaker
-    // overlap (~W^0.75) so SSD spikes still contract cleanly toward W=1.
-    const float cpu_pow = std::pow(w_f, 0.55f);
-    const float nvme_pow = std::pow(w_f, 0.75f);
+    // (~W^0.65 unique experts with Zipf routing locality), whereas cold NVMe misses scale ~linearly
+    // with rejected draft tokens (W^1.0) so active SSD spikes never over-draft rejected tokens.
+    const float cpu_pow = std::pow(w_f, 0.65f);
+    const float nvme_pow = w_f;
     float res = 0.1f;
     if (overlap_model_active) {
         const float gpu_fixed = verify_fixed_ms * (1.0f + 0.55f * (n_tiles - 1.0f));
@@ -205,8 +205,8 @@ void SpecCostModel::observe_round(uint32_t W_verified,
         }
         const uint64_t w_u64 = static_cast<uint64_t>(W_verified);
         const float w_f = static_cast<float>(w_u64);
-        const float cpu_pow = std::pow(w_f, 0.55f);
-        const float nvme_pow = std::pow(w_f, 0.75f);
+        const float cpu_pow = std::pow(w_f, 0.65f);
+        const float nvme_pow = w_f;
         const bool nvme_valid = std::isfinite(nvme_miss_ms);
         const float nvme_clamped = nvme_valid ? std::clamp(nvme_miss_ms, 0.0f, verify_ms * 0.90f) : 0.0f;
         if (nvme_valid && (nvme_clamped > 0.0f || nvme_miss_unit_ms > 0.0f)) {
@@ -263,10 +263,11 @@ void SpecCostModel::observe_round(uint32_t W_verified,
             }
             ++slot_obs[j];
         }
-        // When 100% of verified drafts were accepted at a truncated window (lim < kMaxSlots),
-        // gently thaw stale low upper-slot sigma[lim..] toward the empirical geometric tail so
-        // an earlier cold/high-entropy rejection never permanently traps chosen_W at 3-4.
-        if (clamped_matched == lim && lim > 0u && lim < kMaxSlots) {
+        // When 100% of verified drafts were accepted at a truncated window (lim < kMaxSlots) AND
+        // the working set is warm in VRAM+RAM (near-zero SSD misses), gently thaw stale low
+        // upper-slot sigma[lim..] so an earlier cold/high-entropy rejection never permanently traps
+        // chosen_W at 3-4 while avoiding over-drafting rejected tokens during cold SSD reads.
+        if (clamped_matched == lim && lim > 0u && lim < kMaxSlots && nvme_miss_unit_ms < 0.5f) {
             float tail_ref = std::clamp(sigma[lim - 1u], 0.35f, 0.96f);
             for (uint32_t j = lim; j < kMaxSlots; ++j) {
                 tail_ref = std::clamp(tail_ref * 0.92f, 0.30f, 0.95f);

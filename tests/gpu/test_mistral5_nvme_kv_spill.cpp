@@ -392,6 +392,10 @@ void test_mistral5_nvme_kv_spill_gpu() {
 
     cudaStream_t stream = nullptr;
     EXTENSA_ASSERT(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess);
+    {
+        std::string gvr_err;
+        EXTENSA_ASSERT(dsa_gvr_init_scratch(gvr_err));
+    }
 
     // Deterministic synthetic workload (seeded RNG, ~120 MiB total host input arrays).
     std::mt19937 rng(20260303u);
