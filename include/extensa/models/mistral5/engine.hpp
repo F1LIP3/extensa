@@ -504,6 +504,7 @@ class Mistral5Engine {
     PinnedArena bulk_compact_stage_;
     PinnedArena bulk_ssd_ring_;
     uint32_t bulk_ssd_ring_slots_{0u};
+    bool bulk_ram_topup_full_{false};
     std::vector<uint32_t> prefill_prompt_hits_;
     bool pending_post_ingest_refill_{false};
     uint32_t post_ingest_decode_tokens_{0u};

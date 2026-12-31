@@ -171,20 +171,24 @@ bool Mistral5Engine::lend_slots_3tier(uint32_t count, std::string& err) {
         return true;
     }
     const uint32_t vacated = tier_mgr_.expand_vacated_vram_prefix(count, /*vacate_drop=*/true);
+    if (vacated > 0u) {
+        const uint32_t start = tier_mgr_.vacated_vram_start();
+        const uint8_t* base = cache_.base() + static_cast<uint64_t>(start) * layout_.slot_bytes;
+        const uint8_t* end = base + static_cast<uint64_t>(vacated) * layout_.slot_bytes;
+        for (size_t id = 0; id < slots_.size(); ++id) {
+            if (slots_[id] >= base && slots_[id] < end)
+                slots_[id] = nullptr;
+        }
+        slots_dirty_ = true;
+    }
     if (vacated < count) {
-        if (already_vacated == 0u)
+        if (already_vacated == 0u && vacated == 0u)
             tier_mgr_.finish_post_ingest_refill();
+        else if (vacated > 0u)
+            pending_post_ingest_refill_ = true;
         err = "lend_slots_3tier: insufficient unpinned VRAM slots for bulk prefill workspace";
         return false;
     }
-    const uint32_t start = tier_mgr_.vacated_vram_start();
-    const uint8_t* base = cache_.base() + static_cast<uint64_t>(start) * layout_.slot_bytes;
-    const uint8_t* end = base + static_cast<uint64_t>(vacated) * layout_.slot_bytes;
-    for (size_t id = 0; id < slots_.size(); ++id) {
-        if (slots_[id] >= base && slots_[id] < end)
-            slots_[id] = nullptr;
-    }
-    slots_dirty_ = true;
     if (already_vacated == 0u || history_.empty())
         prefill_prompt_hits_.assign(slots_.size(), 0u);
     pending_post_ingest_refill_ = true;
@@ -732,15 +736,19 @@ bool Mistral5Engine::bulk_experts(uint32_t moe_layer, uint32_t base, uint32_t n,
         (gpu::mxfp4_prefill_w4a4_scratch_bytes(n, limit, m.num_experts, l_dim, i_dim) <= avail_experts_bytes);
 
     // Opportunistic main-thread CompactRamArena top-up (zero evictions, zero extra SSD reads):
-    // when CompactRamArena has free budget (e.g. after a prior decode's post-ingest refill pulled
-    // experts into VRAM), re-admit already-streamed SSD experts from `host_buf` into RAM!
+    // runs strictly while CompactRamArena has free slot/chunk capacity, and latches off on the
+    // first admission failure so a full arena incurs 0 allocations and 0 AVX2 encodes.
     std::vector<std::vector<uint8_t>> topup_comp_bufs;
     std::array<size_t, kBulkStage> topup_enc_bytes{};
     const size_t max_compact_rec =
         three_tier_compact_ ? gpu::compact_mxfp4_max_bytes(l_dim, i_dim) : 0u;
+    if (!three_tier_compact_ || !tier_mgr_.ram_arena().has_free_capacity())
+        bulk_ram_topup_full_ = true;
     auto maybe_topup_ram = [&](const uint32_t* gids, uint32_t cnt, const uint8_t* host_buf) {
-        if (!three_tier_compact_ || cnt == 0u || max_compact_rec == 0u || !host_buf ||
-            !tier_mgr_.ram_arena().has_capacity_in_or_above(0u)) {
+        if (bulk_ram_topup_full_ || !three_tier_compact_ || cnt == 0u || max_compact_rec == 0u || !host_buf)
+            return;
+        if (!tier_mgr_.ram_arena().has_free_capacity()) {
+            bulk_ram_topup_full_ = true;
             return;
         }
         std::array<uint32_t, kBulkStage> cand_idx{};
@@ -764,8 +772,10 @@ bool Mistral5Engine::bulk_experts(uint32_t moe_layer, uint32_t base, uint32_t n,
             const size_t enc = topup_enc_bytes[k_idx];
             if (enc == 0u)
                 continue;
-            if (!tier_mgr_.try_admit_initial_ram(gids[cand_idx[k_idx]], topup_comp_bufs[k_idx].data(), enc))
+            if (!tier_mgr_.try_admit_initial_ram(gids[cand_idx[k_idx]], topup_comp_bufs[k_idx].data(), enc)) {
+                bulk_ram_topup_full_ = true;
                 break;
+            }
         }
     };
 
@@ -1604,6 +1614,7 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
     bool blas_ws_bound = false;
     const size_t before = history_.size();
     const uint32_t bulk_rows = bulk_dense_rows();
+    bulk_ram_topup_full_ = !three_tier_compact_ || !tier_mgr_.ram_arena().has_free_capacity();
     PrefillSsdStreamer ssd_streamer(this, n);
     auto pass = [&] {
         if (blas_ws_ && !blas_.set_workspace(blas_ws_, kBulkBlasWsBytes, err))

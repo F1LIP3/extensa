@@ -132,6 +132,16 @@ bool CompactRamArena::has_capacity_in_or_above(uint32_t min_cls) const noexcept 
     return false;
 }
 
+bool CompactRamArena::has_free_capacity() const noexcept {
+    if (budget_bytes_ == 0ull || class_bytes_[0] == 0u) return false;
+    for (uint32_t c = 0u; c < kNumClasses; ++c) {
+        for (const Chunk& ch : classes_[c].chunks) {
+            if (ch.base != nullptr && !ch.free_slots.empty()) return true;
+        }
+    }
+    return allocated_bytes_ + min_chunk_bytes_for_class(0u) <= budget_bytes_;
+}
+
 uint64_t CompactRamArena::reclaim_empty_chunks(uint64_t min_bytes_needed) noexcept {
     uint64_t freed = 0ull;
     for (uint32_t c = 0u; c < kNumClasses; ++c) {

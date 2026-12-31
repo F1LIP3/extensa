@@ -114,6 +114,7 @@ public:
     }
     size_t min_chunk_bytes_for_class(uint32_t cls) const noexcept;
     bool has_capacity_in_or_above(uint32_t min_cls) const noexcept;
+    bool has_free_capacity() const noexcept;
     uint64_t reclaim_empty_chunks(uint64_t min_bytes_needed = UINT64_MAX) noexcept;
     bool pick_drain_chunk(uint32_t max_cls_exclusive,
                           std::vector<uint32_t>& out_resident_gids,

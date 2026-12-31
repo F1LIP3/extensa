@@ -2459,6 +2459,35 @@ void test_prefill_parallel_cold_io_and_parked_prefix() {
                 "RAM must stay untouched on delta expand");
         require(mgr.verify_invariants(err), "invariants after expand_vacated_vram_prefix: " + err);
     }
+
+    // 3. CompactRamArena::has_free_capacity() flips false when arena is 100% full and flips back
+    //    true as soon as a slot is freed (prevents wasted AVX2 encodes in maybe_topup_ram!).
+    {
+        const uint32_t L = 128u, H = 256u;
+        const size_t max_rec = compact_mxfp4_max_bytes(L, H);
+        const auto raw = make_raw_expert(L, H, 4242u, 0u, false);
+        std::vector<uint8_t> comp(max_rec);
+        const size_t enc = compact_mxfp4_encode(raw.data(), L, H, comp.data(), max_rec);
+        require(enc > 0u, "compact encode failed");
+
+        CompactRamArena arena;
+        std::string err;
+        const uint64_t chunk_b = ((max_rec + 4095ull) & ~4095ull) * 2ull;
+        require(arena.init(L, H, chunk_b, err, chunk_b), "arena init: " + err);
+        require(arena.has_free_capacity(), "fresh arena should report free capacity");
+
+        std::vector<uint32_t> handles;
+        for (uint32_t g = 0u; g < 64u; ++g) {
+            const uint32_t h = arena.allocate_and_copy(comp.data(), enc, g);
+            if (h == CompactRamArena::kInvalidSlot) break;
+            handles.push_back(h);
+        }
+        require(!handles.empty(), "expected at least one allocation");
+        require(!arena.has_free_capacity(), "100%-full CompactRamArena MUST report has_free_capacity() == false");
+        arena.free_slot(handles.back());
+        require(arena.has_free_capacity(), "CompactRamArena MUST report has_free_capacity() == true after free_slot");
+        arena.release();
+    }
 }
 
 }  // namespace
