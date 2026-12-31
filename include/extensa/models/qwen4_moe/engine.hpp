@@ -162,6 +162,8 @@ public:
     // Flush active live state + all leaf (deepest, non-superseded) RAM checkpoints >= min_persist_tokens to disk.
     // Called on --idle-sleep, clean shutdown (SIGTERM/SIGINT), and end of CLI generate when disk cache is enabled.
     bool flush_disk_prefix_cache(std::string& err, uint32_t* out_flushed = nullptr);
+    // Clear RAM prefix/multimodal/vision/logit caches and optionally on-disk prefix checkpoints + logit sidecars.
+    bool clear_prefix_cache(bool clear_disk = false, std::string* err = nullptr);
 
     // Sample next token from the current logits buffer (optionally constrained by JSON Schema grammar or tool_choice).
     bool sample_next(const SamplingParams& params,

@@ -67,6 +67,106 @@ void print_doctor();
 
 namespace {
 
+#if defined(EXTENSA_MODEL_QWEN4_MOE) || defined(EXTENSA_MODEL_MISTRAL5)
+bool remove_disk_cache_residuals_and_verify(const std::string& dir, std::string& err) {
+    if (dir.empty()) return true;
+    namespace fs = std::filesystem;
+    std::error_code dir_ec;
+    if (!fs::exists(dir, dir_ec)) {
+        if (dir_ec) {
+            err = "failed to inspect disk prefix cache directory '" + dir + "': " + dir_ec.message();
+            return false;
+        }
+        return true;
+    }
+    std::error_code it_ec;
+    for (const auto& ent : fs::directory_iterator(dir, it_ec)) {
+        if (it_ec) break;
+        std::error_code st_ec;
+        if (!ent.is_regular_file(st_ec)) {
+            if (st_ec) {
+                err = "failed to stat disk prefix cache entry '" + ent.path().string() + "': " + st_ec.message();
+                return false;
+            }
+            continue;
+        }
+        const std::string name = ent.path().filename().string();
+        if (name.find(".tmp.") != std::string::npos) continue;
+        const bool is_ecpk = name.size() > 5u && name.compare(name.size() - 5u, 5u, ".ecpk") == 0;
+        const bool is_exlg = name.size() > 5u && name.compare(name.size() - 5u, 5u, ".exlg") == 0;
+        if (is_ecpk || is_exlg) {
+            std::error_code rm_ec;
+            fs::remove(ent.path(), rm_ec);
+            if (rm_ec) {
+                err = "failed to remove disk prefix cache file '" + ent.path().string() + "': " + rm_ec.message();
+                return false;
+            }
+        }
+    }
+    if (it_ec) {
+        err = "failed to iterate disk prefix cache directory '" + dir + "': " + it_ec.message();
+        return false;
+    }
+    const fs::path pdir = fs::path(dir) / "pages";
+    std::error_code pexist_ec;
+    const bool has_pdir = fs::exists(pdir, pexist_ec);
+    if (pexist_ec) {
+        err = "failed to inspect disk prefix cache pages directory '" + pdir.string() + "': " + pexist_ec.message();
+        return false;
+    }
+    if (has_pdir) {
+        std::error_code pit_ec;
+        for (const auto& ent : fs::directory_iterator(pdir, pit_ec)) {
+            if (pit_ec) break;
+            std::error_code st_ec;
+            if (!ent.is_regular_file(st_ec)) {
+                if (st_ec) {
+                    err = "failed to stat disk prefix cache page '" + ent.path().string() + "': " + st_ec.message();
+                    return false;
+                }
+                continue;
+            }
+            const std::string name = ent.path().filename().string();
+            if (name.find(".tmp.") != std::string::npos) continue;
+            std::error_code rm_ec;
+            fs::remove(ent.path(), rm_ec);
+            if (rm_ec) {
+                err = "failed to remove disk prefix cache page '" + ent.path().string() + "': " + rm_ec.message();
+                return false;
+            }
+        }
+        if (pit_ec) {
+            err = "failed to iterate disk prefix cache pages directory '" + pdir.string() + "': " + pit_ec.message();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool clear_unloaded_disk_prefix_cache(const extensa::DiskPrefixCacheOptions& opts, std::string& err) {
+    if (!opts.enabled()) return true;
+    namespace fs = std::filesystem;
+    std::error_code dir_ec;
+    if (!fs::exists(opts.dir, dir_ec)) {
+        if (dir_ec) {
+            err = "cannot inspect prefix cache directory '" + opts.dir + "': " + dir_ec.message();
+            return false;
+        }
+        return true;
+    }
+    extensa::DiskPrefixCache dc;
+    extensa::DiskPrefixCacheContext ctx{};
+    ctx.check_dflash_bytes = false;
+    if (!dc.open(opts, ctx, err)) {
+        return false;
+    }
+    dc.clear();
+    const bool ok = remove_disk_cache_residuals_and_verify(opts.dir, err);
+    dc.close();
+    return ok;
+}
+#endif
+
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 static_assert(extensa::kit::ModelBackendConcept<extensa::models::qwen4_moe::Qwen4Engine>);
 bool sleep_retain_env_enabled() {
@@ -1183,8 +1283,16 @@ int cmd_serve_qwen4(const std::string& model_dir,
         return bundle.engine->flush_disk_prefix_cache(ferr, &out_flushed);
     };
     hooks.clear_cache = [&](bool clear_disk, std::string& cerr) -> bool {
-        (void) clear_disk;
-        if (!bundle.is_awake()) return true;
+        if (!bundle.is_awake()) {
+            if (clear_disk && prefix_cache_opts.enabled()) {
+                return clear_unloaded_disk_prefix_cache(prefix_cache_opts, cerr);
+            }
+            return true;
+        }
+        if (!bundle.engine->clear_prefix_cache(clear_disk, &cerr)) return false;
+        if (clear_disk && prefix_cache_opts.enabled() && !bundle.engine->disk_prefix_cache_enabled()) {
+            if (!clear_unloaded_disk_prefix_cache(prefix_cache_opts, cerr)) return false;
+        }
         return bundle.engine->reset(cerr);
     };
 
@@ -1422,13 +1530,30 @@ int serve_mistral5(const std::string& dir, m5::EngineOptions opt, bool prefix_ca
     hooks.flush_cache = [&](uint32_t& out_flushed, std::string& ferr) -> bool {
         out_flushed = 0u;
         if (!engine) return true;
+        const uint64_t before = engine->radix_cache_stats().disk_saves;
         if (!engine->flush_prefix_cache_for_sleep(ferr)) return false;
-        out_flushed = engine->radix_cache_stats().disk_saves;
+        const uint64_t after = engine->radix_cache_stats().disk_saves;
+        const uint64_t delta = after >= before ? (after - before) : 0ull;
+        out_flushed = static_cast<uint32_t>(std::min<uint64_t>(delta, std::numeric_limits<uint32_t>::max()));
         return true;
     };
     hooks.clear_cache = [&](bool clear_disk, std::string& cerr) -> bool {
-        if (!engine) return true;
+        if (!engine) {
+            if (clear_disk && opt.prefix_cache_opts.enabled()) {
+                return clear_unloaded_disk_prefix_cache(opt.prefix_cache_opts, cerr);
+            }
+            return true;
+        }
         engine->clear_prefix_cache(clear_disk);
+        if (clear_disk && opt.prefix_cache_opts.enabled()) {
+            if (engine->radix_cache_stats().disk_enabled) {
+                if (!remove_disk_cache_residuals_and_verify(opt.prefix_cache_opts.dir, cerr)) {
+                    return false;
+                }
+            } else if (!clear_unloaded_disk_prefix_cache(opt.prefix_cache_opts, cerr)) {
+                return false;
+            }
+        }
         return engine->reset(cerr);
     };
     hooks.on_guardrails = [&](const GuardrailDecision& gd) {

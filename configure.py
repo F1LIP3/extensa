@@ -1008,7 +1008,22 @@ def main():
             ap.error("--launcher=ccache is unsupported on Windows (MSVC+nvcc is untested)")
         if not shutil.which("ccache"):
             ap.error("--launcher=ccache requires ccache on PATH")
+    models = [m.strip() for m in args.models.split(",") if m.strip()]
+    if not models:
+        sys.exit(f"No model modules selected via --models (available: {', '.join(MODEL_SOURCES)})")
+    for m in models:
+        if m not in MODEL_SOURCES:
+            sys.exit(f"Unknown model module: {m} (available: {', '.join(MODEL_SOURCES)})")
+
     if args.vulkan or args.vulkan_test_only:
+        unsupported = [m for m in models if m != "qwen4_moe"]
+        if unsupported:
+            flag = "--vulkan" if args.vulkan else "--vulkan-test-only"
+            sys.exit(
+                f"{flag} only supports --models=qwen4_moe "
+                f"(unsupported model(s): {', '.join(unsupported)}; "
+                f"build {', '.join(unsupported)} with the CUDA backend instead)"
+            )
         lines, summary = generate_vulkan(args, target_os)
         with open(args.out, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
@@ -1018,11 +1033,6 @@ def main():
         args.cuda_path = detect_cuda_path(target_os=target_os)
     if args.cuda_arch is None:
         args.cuda_arch = detect_cuda_arch()
-
-    models = [m.strip() for m in args.models.split(",") if m.strip()]
-    for m in models:
-        if m not in MODEL_SOURCES:
-            sys.exit(f"Unknown model module: {m} (available: {', '.join(MODEL_SOURCES)})")
 
     cxx_sources, cu_sources, defines = resolve_model_sources(models)
     experimental = []

@@ -88,6 +88,60 @@ std::string read_api_key_line(const std::string& path, std::string& err) {
     return {};
 }
 
+std::string sanitize_terminal_text(std::string_view s, size_t max_len = 0u) {
+    std::string out;
+    out.reserve(max_len > 0u ? std::min(s.size(), max_len) : s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x20u || c == 0x7Fu) continue;
+        // Also strip UTF-8 C1 control codes (U+0080..U+009F, encoded 0xC2 0x80..0x9F, incl. 8-bit CSI).
+        if (c == 0xC2u && i + 1u < s.size()) {
+            const unsigned char next = static_cast<unsigned char>(s[i + 1u]);
+            if (next >= 0x80u && next <= 0x9Fu) {
+                ++i;
+                continue;
+            }
+        }
+        out.push_back(static_cast<char>(c));
+        if (max_len > 0u && out.size() >= max_len) break;
+    }
+    return out;
+}
+
+std::string format_http_error(int status, std::string_view body) {
+    std::string msg = "HTTP " + std::to_string(status);
+    if (status == 401) msg += " Unauthorized";
+    else if (status == 403) msg += " Forbidden";
+    else if (status == 404) msg += " Not Found";
+    else if (status == 500) msg += " Internal Server Error";
+    else if (status == 503) msg += " Service Unavailable";
+    const auto parsed = json::parse(body);
+    if (parsed.ok && parsed.value.is_object()) {
+        if (const auto* err_v = parsed.value.get("error")) {
+            if (err_v->is_object()) {
+                if (const auto* em = err_v->get("message"); em && em->is_string() && !em->as_string().empty()) {
+                    msg += ": " + sanitize_terminal_text(em->as_string(), 160u);
+                }
+            } else if (err_v->is_string() && !err_v->as_string().empty()) {
+                msg += ": " + sanitize_terminal_text(err_v->as_string(), 160u);
+            }
+        }
+    }
+    return msg;
+}
+
+void sleep_interruptible_ms(uint32_t total_ms, const std::atomic<bool>& stop_flag) {
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(total_ms);
+    constexpr auto kChunk = std::chrono::milliseconds(50);
+    while (!stop_flag.load(std::memory_order_acquire)) {
+        const auto now = Clock::now();
+        if (now >= deadline) break;
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        std::this_thread::sleep_for(remaining < kChunk ? remaining : kChunk);
+    }
+}
+
 std::string make_bar(double frac, size_t width) {
     const double clamped = std::clamp(std::isfinite(frac) ? frac : 0.0, 0.0, 1.0);
     const size_t filled = static_cast<size_t>(std::lround(clamped * static_cast<double>(width)));
@@ -177,7 +231,11 @@ bool http_get_metrics(const std::string& host, uint16_t port, const std::string&
         }
     }
     out_body.assign(raw.substr(sep + 4u));
-    return out_status > 0;
+    if (out_status <= 0) {
+        err = "malformed HTTP status line from server";
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -227,18 +285,18 @@ std::string render_top_frame(std::string_view metrics_json,
     const char* reset = use_ansi ? "\033[0m" : "";
 
     oss << bold << "EXTENSA TOP" << reset << " v" << kExtensaVersion
-        << "  " << dim << endpoint << reset << "\n";
+        << "  " << dim << sanitize_terminal_text(endpoint) << reset << "\n";
     oss << std::string(78, '-') << "\n";
 
     if (!parsed.ok || !parsed.value.is_object()) {
-        oss << "Waiting for valid /metrics JSON (" << parsed.error << ")\n";
+        oss << "Waiting for valid /metrics JSON (" << sanitize_terminal_text(parsed.error) << ")\n";
         return oss.str();
     }
     const auto& root = parsed.value;
     auto str_field = [](const json::Value* obj, const char* k, const char* def = "-") -> std::string {
         if (!obj || !obj->is_object()) return def;
         const auto* v = obj->get(k);
-        return (v && v->is_string()) ? v->as_string() : std::string(def);
+        return (v && v->is_string()) ? sanitize_terminal_text(v->as_string()) : std::string(def);
     };
     auto f64_field = [](const json::Value* obj, const char* k, double def = 0.0) -> double {
         if (!obj || !obj->is_object()) return def;
@@ -378,24 +436,32 @@ int run_top_cli(int argc, const char* const* argv) {
     compat::install_stop_signal_handlers(on_top_signal);
 
     const std::string endpoint = "http://" + opts.host + ":" + std::to_string(opts.port) + "/metrics";
+    const std::string safe_endpoint = sanitize_terminal_text(endpoint);
     for (;;) {
         int status = 0;
         std::string body;
         std::string req_err;
-        if (http_get_metrics(opts.host, opts.port, api_key, status, body, req_err)) {
-            const std::string frame = render_top_frame(body, endpoint, /*use_ansi=*/!opts.once);
+        bool ok = http_get_metrics(opts.host, opts.port, api_key, status, body, req_err);
+        if (ok && status != 200) {
+            req_err = format_http_error(status, body);
+            ok = false;
+        }
+        if (ok) {
+            const std::string frame = render_top_frame(body, safe_endpoint, /*use_ansi=*/!opts.once);
             std::fwrite(frame.data(), 1, frame.size(), stdout);
             std::fflush(stdout);
         } else {
+            const std::string safe_err = sanitize_terminal_text(req_err);
             if (opts.once) {
-                std::fprintf(stderr, "%s\n", req_err.c_str());
+                std::fprintf(stderr, "%s\n", safe_err.c_str());
                 return 1;
             }
-            std::printf("\033[H\033[2JEXTENSA TOP — %s (%s)\n", endpoint.c_str(), req_err.c_str());
+            std::printf("\033[H\033[2JEXTENSA TOP — %s (%s)\n", safe_endpoint.c_str(), safe_err.c_str());
             std::fflush(stdout);
         }
         if (opts.once || g_top_stop.load(std::memory_order_acquire)) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(opts.interval_ms));
+        sleep_interruptible_ms(opts.interval_ms, g_top_stop);
+        if (g_top_stop.load(std::memory_order_acquire)) break;
     }
     return 0;
 }

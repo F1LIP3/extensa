@@ -16,7 +16,9 @@
 #include "../support/temp_dir.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -534,21 +536,27 @@ void test_additive_endpoints_and_top_tui() {
         int32_t current_pos() const { return 0; }
         uint32_t active_expert_slots() const { return 128u; }
         bool has_drafter() const { return false; }
-        bool reset(std::string&) { return true; }
+        bool reset(std::string&) {
+            reset_calls.fetch_add(1u, std::memory_order_relaxed);
+            return true;
+        }
         bool healthy() const { return true; }
         const ServeEngineStats& stats() const { return st; }
         RadixCacheStats radix_cache_stats() const { return {}; }
         bool prefill_cached(const std::vector<int32_t>&, uint32_t& c, std::string&, uint32_t,
                             const std::vector<uint32_t>&, CancelCheck, bool*) {
+            reset_calls_at_prefill.store(reset_calls.load(std::memory_order_relaxed), std::memory_order_release);
             c = 0;
             return true;
         }
         bool forward_token(int32_t, bool, std::string&) { return true; }
         bool sample_next(const SamplingParams&, const std::vector<int32_t>&, int32_t& out, std::string&,
                          const JsonGrammarRunner*, ToolChoiceRunner*) {
-            out = 13;  // <|im_end|>
+            out = 261;  // <|im_end|>
             return true;
         }
+        std::atomic<uint32_t> reset_calls{0};
+        std::atomic<uint32_t> reset_calls_at_prefill{0};
         ServeEngineStats st{};
     };
 
@@ -557,6 +565,7 @@ void test_additive_endpoints_and_top_tui() {
     std::atomic<uint32_t> flush_calls{0};
     std::atomic<uint32_t> clear_calls{0};
     std::atomic<bool> last_clear_disk{false};
+    std::atomic<bool> fail_next_clear{false};
     std::atomic<uint16_t> bound_port{0};
 
     ServerHooks hooks;
@@ -569,9 +578,13 @@ void test_additive_endpoints_and_top_tui() {
         out_flushed = 3u;
         return true;
     };
-    hooks.clear_cache = [&](bool clear_disk, std::string&) -> bool {
+    hooks.clear_cache = [&](bool clear_disk, std::string& cerr) -> bool {
         clear_calls.fetch_add(1u);
         last_clear_disk.store(clear_disk);
+        if (fail_next_clear.exchange(false)) {
+            cerr = "simulated half-reset clear failure";
+            return false;
+        }
         return true;
     };
 
@@ -643,6 +656,29 @@ void test_additive_endpoints_and_top_tui() {
         EXTENSA_ASSERT(clear_calls.load() == 1u && last_clear_disk.load());
     }
 
+    // 3b. Failed POST /v1/cache/clear marks engine dirty so next inference triggers recovery reset().
+    {
+        const uint32_t resets_before = dummy.reset_calls.load(std::memory_order_relaxed);
+        fail_next_clear.store(true);
+        const std::string raw = req("POST", "/v1/cache/clear", R"({"disk":true})", true);
+        EXTENSA_ASSERT(http_headers_of(raw).find("500") != std::string::npos);
+
+        const std::string gen_raw = req(
+            "POST", "/v1/chat/completions",
+            R"({"model":"test-ux-model","messages":[{"role":"user","content":"hi"}],"max_tokens":1})",
+            true);
+        EXTENSA_ASSERT(http_headers_of(gen_raw).find("200 OK") != std::string::npos);
+        EXTENSA_ASSERT(dummy.reset_calls_at_prefill.load(std::memory_order_acquire) == resets_before + 1u);
+
+        // Subsequent request must NOT redundantly reset once recovery succeeded.
+        const std::string gen_raw2 = req(
+            "POST", "/v1/chat/completions",
+            R"({"model":"test-ux-model","messages":[{"role":"user","content":"hi"}],"max_tokens":1})",
+            true);
+        EXTENSA_ASSERT(http_headers_of(gen_raw2).find("200 OK") != std::string::npos);
+        EXTENSA_ASSERT(dummy.reset_calls_at_prefill.load(std::memory_order_acquire) == resets_before + 1u);
+    }
+
     // 4. GET /metrics carries frozen keys + additive gpu/guardrails/vision/kv_pager/recent_requests.
     {
         const std::string raw = req("GET", "/metrics", "", true);
@@ -668,7 +704,7 @@ void test_additive_endpoints_and_top_tui() {
         EXTENSA_ASSERT(frame.find("Vis  :") != std::string::npos);
     }
 
-    // 5. extensa top CLI argument parsing.
+    // 5. extensa top CLI argument parsing, control-char sanitization, HTTP != 200 exit code, and interruptible sleep.
     {
         const char* argv[] = {"extensa", "top", "--url", "http://localhost:9090", "--interval-ms", "250", "--once"};
         TopOptions topts;
@@ -676,9 +712,137 @@ void test_additive_endpoints_and_top_tui() {
         EXTENSA_ASSERT(parse_top_args(static_cast<int>(std::size(argv)), argv, topts, terr));
         EXTENSA_ASSERT(topts.host == "127.0.0.1" && topts.port == 9090u && topts.interval_ms == 250u && topts.once);
     }
+    {
+        // Control characters (ESC, BEL, CR, LF, TAB, DEL, and UTF-8 C1 CSI) must be stripped from rendered frame.
+        const std::string hostile_json =
+            "{\"status\":\"awake\\u001b[31m\",\"model\":\"qwen\\u001b]0;title\\u0007\\r\\n\\u007f4\","
+            "\"guardrails\":{\"ram_total_mib\":16384,\"ram_avail_mib\":8192,"
+            "\"vram_state\":\"ok\\u001b[2J\",\"ram_state\":\"ok\\t\",\"cpu_state\":\"ok\\u0008\"},"
+            "\"vision\":{\"device_mode\":\"gpu\\u001b[0m\",\"last_device\":\"cpu\\u007f\"},"
+            "\"recent_requests\":[{\"protocol\":\"openai\\u001b[32m\",\"prompt_toks\":10,\"cached_toks\":5,"
+            "\"cache_mode\":\"radix\xC2\x9B" "31m\",\"gen_toks\":2,\"ttft_ms\":1.5,\"decode_tps\":50.0}]}";
+        const std::string hostile_ep = "http://127.0.0.1:8087/metrics\x1b[31m\x07";
+        const std::string frame = render_top_frame(hostile_json, hostile_ep, /*use_ansi=*/false);
+        EXTENSA_ASSERT(frame.find("qwen") != std::string::npos);
+        EXTENSA_ASSERT(frame.find("openai") != std::string::npos);
+        EXTENSA_ASSERT(frame.find("radix") != std::string::npos);
+        EXTENSA_ASSERT(frame.find("\xC2\x9B") == std::string::npos);
+        for (unsigned char c : frame) {
+            EXTENSA_ASSERT(c == '\n' || (c >= 0x20u && c != 0x7Fu));
+        }
+    }
+    {
+        // --once must exit 1 on HTTP 401 (no key / bad key) and exit 0 on HTTP 200 (valid key).
+        const std::string url = "http://127.0.0.1:" + std::to_string(port);
+        const char* no_key_argv[] = {"extensa", "top", "--url", url.c_str(), "--once"};
+        EXTENSA_ASSERT(run_top_cli(static_cast<int>(std::size(no_key_argv)), no_key_argv) == 1);
+
+        const auto bad_key_path = tmp.path() / "bad.key";
+        {
+            std::ofstream kf(bad_key_path);
+            kf << "wrong-secret\n";
+        }
+        const std::string bad_key_str = bad_key_path.string();
+        const char* bad_key_argv[] = {"extensa", "top", "--url", url.c_str(), "--api-key-file", bad_key_str.c_str(), "--once"};
+        EXTENSA_ASSERT(run_top_cli(static_cast<int>(std::size(bad_key_argv)), bad_key_argv) == 1);
+
+        const auto good_key_path = tmp.path() / "good.key";
+        {
+            std::ofstream kf(good_key_path);
+            kf << "secret-ux-key\n";
+        }
+        const std::string good_key_str = good_key_path.string();
+        const char* good_key_argv[] = {"extensa", "top", "--url", url.c_str(), "--api-key-file", good_key_str.c_str(), "--once"};
+        EXTENSA_ASSERT(run_top_cli(static_cast<int>(std::size(good_key_argv)), good_key_argv) == 0);
+    }
 
     request_server_stop();
     if (srv_th.joinable()) srv_th.join();
+
+    // 6. Verify extensa top --once exits 1 on HTTP 503 and continuous --interval-ms 60000 exits promptly on SIGINT.
+    {
+        auto start_stub_server = [](const std::string& raw_response, std::atomic<bool>& served,
+                                    uint16_t& out_port, std::thread& out_thread) {
+#ifdef _WIN32
+            using sock_t = SOCKET;
+            using socklen_arg_t = int;
+            constexpr sock_t kBad = INVALID_SOCKET;
+#else
+            using sock_t = int;
+            using socklen_arg_t = socklen_t;
+            constexpr sock_t kBad = -1;
+#endif
+            const sock_t sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            EXTENSA_ASSERT(sfd != kBad);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            EXTENSA_ASSERT(::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            socklen_arg_t alen = sizeof(addr);
+            EXTENSA_ASSERT(::getsockname(sfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+            out_port = ntohs(addr.sin_port);
+            EXTENSA_ASSERT(::listen(sfd, 4) == 0);
+            out_thread = std::thread([sfd, raw_response, &served]() {
+                const sock_t cfd = ::accept(sfd, nullptr, nullptr);
+                if (cfd != kBad) {
+                    char req_buf[1024];
+                    (void) ::recv(cfd, req_buf, sizeof(req_buf), 0);
+                    (void) ::send(cfd, raw_response.data(), static_cast<int>(raw_response.size()), 0);
+                    compat::close_socket(cfd);
+                    served.store(true, std::memory_order_release);
+                }
+                compat::close_socket(sfd);
+            });
+        };
+
+        // 6a. HTTP 503 -> exit 1 under --once.
+        {
+            std::atomic<bool> served{false};
+            uint16_t stub_port = 0;
+            std::thread stub_th;
+            const std::string resp503 =
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 42\r\n"
+                "Connection: close\r\n\r\n{\"error\":{\"message\":\"engine unavailable\"}}";
+            start_stub_server(resp503, served, stub_port, stub_th);
+            const std::string url503 = "http://127.0.0.1:" + std::to_string(stub_port);
+            const char* argv503[] = {"extensa", "top", "--url", url503.c_str(), "--once"};
+            EXTENSA_ASSERT(run_top_cli(static_cast<int>(std::size(argv503)), argv503) == 1);
+            if (stub_th.joinable()) stub_th.join();
+            EXTENSA_ASSERT(served.load(std::memory_order_acquire));
+        }
+
+        // 6b. Interruptible sleep: --interval-ms 60000 exits promptly upon SIGINT.
+        {
+            std::atomic<bool> served{false};
+            uint16_t stub_port = 0;
+            std::thread stub_th;
+            const std::string resp200 =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 35\r\n"
+                "Connection: close\r\n\r\n{\"status\":\"awake\",\"model\":\"m-test\"}";
+            start_stub_server(resp200, served, stub_port, stub_th);
+            const std::string url200 = "http://127.0.0.1:" + std::to_string(stub_port);
+            std::atomic<int> top_rc{-1};
+            const auto t0 = std::chrono::steady_clock::now();
+            std::thread top_th([&]() {
+                const char* argv_loop[] = {"extensa", "top", "--url", url200.c_str(), "--interval-ms", "60000"};
+                top_rc.store(run_top_cli(static_cast<int>(std::size(argv_loop)), argv_loop), std::memory_order_release);
+            });
+            for (int i = 0; i < 200 && !served.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            EXTENSA_ASSERT(served.load(std::memory_order_acquire));
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            std::raise(SIGINT);
+            if (top_th.joinable()) top_th.join();
+            if (stub_th.joinable()) stub_th.join();
+            std::signal(SIGINT, SIG_DFL);
+            const auto elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            EXTENSA_ASSERT(top_rc.load(std::memory_order_acquire) == 0);
+            EXTENSA_ASSERT(elapsed_ms < 3000);
+        }
+    }
 }
 
 }  // namespace

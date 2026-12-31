@@ -2843,6 +2843,82 @@ void test_pcie_link_calibration() {
         EXTENSA_ASSERT(life.engine_state() == EngineState::Clean && life.is_live_clean() && life.current_pos() == 0);
         EXTENSA_ASSERT(!life.salvage_decode_abort({1, 2}, {3, 4}, lerr));
         EXTENSA_ASSERT(life.engine_state() == EngineState::Clean);
+
+        // 3b. Qwen4Engine::clear_prefix_cache(false) keeps disk; clear_prefix_cache(true) removes disk .ecpk/.kvpg + .exlg.
+        {
+            TempDir cache_tmp("qwen4_clear_cache");
+            extensa::DiskPrefixCacheOptions dopts;
+            dopts.dir = cache_tmp.path().string();
+            dopts.disk_budget_bytes = 64ull << 20;
+            dopts.min_free_disk_bytes = 0ull;
+            dopts.min_persist_tokens = 16u;
+            const uint64_t fp = 0x123456789ABCDEF0ull;
+            const uint32_t kv_mode = 0x100u;  // default Qwen4Engine: q4_kv=false, gdn_state_fp16=true
+            const uint64_t pg_bytes = life.kv_page_bytes();
+            dopts.disk_budget_bytes = std::max<uint64_t>(64ull << 20, pg_bytes * 8ull);
+            {
+                extensa::DiskPrefixCache writer;
+                extensa::DiskPrefixCacheContext dctx;
+                dctx.model_fingerprint = fp;
+                dctx.kv_mode = kv_mode;
+                dctx.state_bytes = 0ull;
+                dctx.kv_page_bytes = pg_bytes;
+                dctx.dflash_ring_bytes = 0ull;
+                dctx.check_dflash_bytes = true;
+                EXTENSA_ASSERT(writer.open(dopts, dctx, lerr, [](const std::string&, uint64_t& avail) {
+                    avail = 16ull << 30;
+                    return true;
+                }));
+                extensa::PrefixCheckpoint cp;
+                cp.tokens.resize(1024u + 32u, 42);
+                cp.pos = static_cast<int32_t>(cp.tokens.size());
+                cp.state_bytes.assign(64u, 0x5Au);
+                cp.kv_pages = 2u;
+                cp.kv_page_data.push_back(std::make_shared<std::vector<uint8_t>>(pg_bytes, 0x11u));
+                cp.kv_page_data.push_back(std::make_shared<std::vector<uint8_t>>(pg_bytes, 0x22u));
+                bool saved = false;
+                EXTENSA_ASSERT(writer.save(cp, lerr, &saved) && saved);
+                writer.close();
+            }
+            {
+                PrefixLogitCache plc(4u);
+                std::vector<int32_t> ltoks(32u, 42);
+                std::vector<float> logits(16u, 1.25f);
+                EXTENSA_ASSERT(plc.save_to_disk(dopts.dir, fp, ltoks, logits.data(), logits.size(), lerr, kv_mode));
+            }
+            auto count_ext = [](const std::filesystem::path& dir, const std::string& ext) -> size_t {
+                size_t n = 0;
+                std::error_code ec;
+                if (!std::filesystem::exists(dir, ec)) return 0;
+                for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+                    if (ent.is_regular_file(ec) && ent.path().extension() == ext) ++n;
+                }
+                return n;
+            };
+            EXTENSA_ASSERT(count_ext(cache_tmp.path(), ".ecpk") == 1u);
+            EXTENSA_ASSERT(count_ext(cache_tmp.path() / "pages", ".kvpg") == 1u);
+            EXTENSA_ASSERT(count_ext(cache_tmp.path(), ".exlg") == 1u);
+
+            EXTENSA_ASSERT_MSG(life.configure_disk_prefix_cache(dopts, fp, lerr), lerr.c_str());
+            EXTENSA_ASSERT(life.disk_prefix_cache_enabled());
+            EXTENSA_ASSERT(life.radix_cache_stats().disk_checkpoints == 1u);
+
+            // RAM-only clear preserves disk checkpoints and logit sidecars.
+            EXTENSA_ASSERT(life.clear_prefix_cache(/*clear_disk=*/false, &lerr));
+            EXTENSA_ASSERT(life.radix_cache_stats().disk_checkpoints == 1u);
+            EXTENSA_ASSERT(count_ext(cache_tmp.path(), ".ecpk") == 1u);
+            EXTENSA_ASSERT(count_ext(cache_tmp.path() / "pages", ".kvpg") == 1u);
+            EXTENSA_ASSERT(count_ext(cache_tmp.path(), ".exlg") == 1u);
+
+            // Disk clear removes .ecpk manifests, .kvpg pages, and .exlg logit sidecars.
+            EXTENSA_ASSERT_MSG(life.clear_prefix_cache(/*clear_disk=*/true, &lerr), lerr.c_str());
+            EXTENSA_ASSERT(life.radix_cache_stats().disk_checkpoints == 0u);
+            EXTENSA_ASSERT(life.radix_cache_stats().disk_bytes == 0u);
+            EXTENSA_ASSERT(count_ext(cache_tmp.path(), ".ecpk") == 0u);
+            EXTENSA_ASSERT(count_ext(cache_tmp.path() / "pages", ".kvpg") == 0u);
+            EXTENSA_ASSERT(count_ext(cache_tmp.path(), ".exlg") == 0u);
+        }
+
         life.release();
         EXTENSA_ASSERT(life.engine_state() == EngineState::Uninitialized && !life.is_live_clean());
         std::printf("[PASS] engine_state_bumplayout_release_reset\n");

@@ -167,6 +167,29 @@ class ArchitectureTest(unittest.TestCase):
         self.assertIn("build build/extensa-vulkan-test:", text)
         self.assertNotIn("build build/extensa:", text)
 
+    @patch("configure.detect_cuda_arch")
+    @patch("configure.detect_cuda_path")
+    def test_vulkan_models_validation(self, detect_path, detect_arch):
+        for bad_argv, pattern in (
+            (["configure.py", "--target-os=linux", "--vulkan", "--models=mistral5"], r"--vulkan only supports --models=qwen4_moe.*mistral5"),
+            (["configure.py", "--target-os=linux", "--vulkan", "--models=qwen4_moe,mistral5"], r"--vulkan only supports --models=qwen4_moe.*mistral5"),
+            (["configure.py", "--target-os=linux", "--vulkan-test-only", "--models=mistral5"], r"--vulkan-test-only only supports --models=qwen4_moe.*mistral5"),
+            (["configure.py", "--target-os=linux", "--vulkan", "--models=unknown_model"], r"Unknown model module: unknown_model"),
+        ):
+            with patch("sys.argv", bad_argv):
+                with self.assertRaisesRegex(SystemExit, pattern):
+                    configure.main()
+
+        written = []
+        m = mock_open()
+        m.return_value.write.side_effect = written.append
+        with patch("sys.argv", ["configure.py", "--target-os=linux", "--vulkan", "--models=qwen4_moe"]):
+            with patch("builtins.open", m):
+                configure.main()
+        self.assertIn("build build/extensa:", "".join(written))
+        detect_path.assert_not_called()
+        detect_arch.assert_not_called()
+
     @patch("configure.os.makedirs")
     @patch("configure.detect_pcre2_windows", return_value=("C:\\pcre2", "pcre2-8.lib", False, False))
     def test_vulkan_windows_stack_and_headers(self, _pcre2, _mkdir):

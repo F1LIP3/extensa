@@ -1515,6 +1515,9 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
             if (hooks.clear_cache) {
                 ok = hooks.clear_cache(clear_disk, cerr);
             }
+            if (!ok) {
+                engine_dirty = true;
+            }
             metrics.publish();
             if (!ok) {
                 send_error_response(cfd, false, 500, "Internal Server Error", "server_error",
