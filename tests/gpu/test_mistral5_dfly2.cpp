@@ -327,9 +327,11 @@ void test_dfly2_end_to_end_gpu() {
       "markov_rank": 0
     })";
 
-    auto make_body_tensors = [&](const std::vector<uint16_t>& embed_data) {
+    auto make_body_tensors = [&](const std::vector<uint16_t>* embed_data) {
         std::vector<Bf16Tensor> ts;
-        ts.push_back(Bf16Tensor{"embed_tokens.weight", {kV, kH}, embed_data});
+        if (embed_data != nullptr) {
+            ts.push_back(Bf16Tensor{"embed_tokens.weight", {kV, kH}, *embed_data});
+        }
         ts.push_back(make_rand_bf16("mtp_fusion.enorm.weight", {kH}, rng, 0.05f, 1.0f));
         ts.push_back(make_rand_bf16("mtp_fusion.hnorm.weight", {kH}, rng, 0.05f, 1.0f));
         ts.push_back(make_rand_bf16("mtp_fusion.eh_proj.weight", {kH, 2u * kH}, rng, 0.04f));
@@ -360,10 +362,14 @@ void test_dfly2_end_to_end_gpu() {
     extensa::tests::TempDir td("extensa-dfly2-e2e");
     const auto dir_shared = td.path() / "dfly2_shared_emb";
     const auto dir_distinct = td.path() / "dfly2_distinct_emb";
-    write_dfly2_checkpoint(dir_shared, cfg_json, make_body_tensors(h_target_embed));
+    const auto dir_no_embed = td.path() / "dfly2_no_emb";
+    auto shared_ts = make_body_tensors(&h_target_embed);
+    write_dfly2_checkpoint(dir_shared, cfg_json, shared_ts);
+    std::vector<Bf16Tensor> no_embed_ts(shared_ts.begin() + 1, shared_ts.end());
+    write_dfly2_checkpoint(dir_no_embed, cfg_json, no_embed_ts);
     auto h_distinct_embed = h_target_embed;
     h_distinct_embed[0] ^= 0x00FFu;
-    write_dfly2_checkpoint(dir_distinct, cfg_json, make_body_tensors(h_distinct_embed));
+    write_dfly2_checkpoint(dir_distinct, cfg_json, make_body_tensors(&h_distinct_embed));
 
     VramArena target_arena;
     EXTENSA_ASSERT_MSG(target_arena.init(32ull << 20, err), err.c_str());
@@ -523,7 +529,32 @@ void test_dfly2_end_to_end_gpu() {
         EXTENSA_ASSERT(gpu_res.emitted_tokens[i] == cpu_res.emitted_tokens[i]);
     }
 
-    // 5. Target KV memory must be 100% unmodified (0 target KV writes!).
+    // 5. Checkpoint omitting embed_tokens.weight must match shared-embed output identically (no h_emb_ DMA race!).
+    {
+        kit::DFly2Drafter no_emb_drafter;
+        EXTENSA_ASSERT_MSG(no_emb_drafter.load(dir_no_embed.string(), err, /*force_nvfp4_all=*/1, &target), err.c_str());
+        EXTENSA_ASSERT(no_emb_drafter.reusing_target_embed());
+        no_emb_drafter.set_draft_vocab_limit(2048u);
+        no_emb_drafter.add_supplement_tokens(oov_toks, 2u);
+        kit::DFly2TargetKvBinding b_dense = binding;
+        b_dense.ctx_len = 64u;
+        b_dense.is_sparse = false;
+        kit::DFly2DraftRequest req_dense{};
+        req_dense.anchor_tok = 42;
+        req_dense.pos = 64;
+        req_dense.num_draft_tokens = 7u;
+        req_dense.temperature = 0.0f;
+        int32_t no_emb_toks[7]{};
+        kit::DFly2DraftOutput no_emb_out{};
+        no_emb_out.draft_tokens = no_emb_toks;
+        EXTENSA_ASSERT_MSG(no_emb_drafter.draft(req_dense, b_dense, target, d_logits, stream, no_emb_out, err), err.c_str());
+        for (int i = 0; i < 7; ++i) {
+            EXTENSA_ASSERT(no_emb_toks[i] == out_toks_dense[i]);
+        }
+        no_emb_drafter.release();
+    }
+
+    // 6. Target KV memory must be 100% unmodified (0 target KV writes!).
     EXTENSA_ASSERT(std::memcmp(kv_hp, kv_golden_before.data(), kv_golden_before.size()) == 0);
 
     ops::q6_unregister_bitplane(lm_head.blocks);

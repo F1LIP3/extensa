@@ -318,6 +318,10 @@ bool validate_dfly2_config(const DFly2ModelConfig& cfg, std::string& err) {
         err = "dfly2: attentive_correction=true is unsupported";
         return false;
     }
+    if (cfg.confidence_on_prenorm_hidden) {
+        err = "dfly2: confidence_on_prenorm_hidden=true is unsupported";
+        return false;
+    }
     if (cfg.markov_rank != 0u) {
         err = "dfly2: markov_rank must be 0";
         return false;
@@ -1372,7 +1376,8 @@ bool DFly2Drafter::draft(const DFly2DraftRequest& req,
     if (!has_mask_embed_override_ && (!mask_embed_uploaded_ || mask_embed_target_key_ != tgt_key)) {
         if (!fetch_embed_row_internal(cfg_.mask_token_id, target, h_emb_, err)) return false;
         if (!cuda_copy_h2d_async(d_emb_bf16_, h_emb_, static_cast<uint64_t>(H) * sizeof(uint16_t), stream, err) ||
-            !dfly2_ops::convert_bf16_to_f32_row(d_emb_bf16_, d_mask_embed_f32_, H, stream, err)) {
+            !dfly2_ops::convert_bf16_to_f32_row(d_emb_bf16_, d_mask_embed_f32_, H, stream, err) ||
+            !cuda_stream_sync(stream, err)) {
             return false;
         }
         mask_embed_uploaded_ = true;

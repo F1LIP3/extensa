@@ -168,6 +168,11 @@ void test_dfly2_config_and_vram_estimate() {
         EXTENSA_ASSERT(!kit::validate_dfly2_config(bad, err));
     }
     {
+        auto bad = cfg;
+        bad.confidence_on_prenorm_hidden = true;
+        EXTENSA_ASSERT(!kit::validate_dfly2_config(bad, err));
+    }
+    {
         auto bad_stub = det.dfly2;
         bad_stub.mtp_fusion = "invalid_mode";
         kit::DFly2ModelConfig tmp{};
