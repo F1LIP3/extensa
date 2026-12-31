@@ -382,13 +382,13 @@ void test_prefill_5090_parity() {
                     EXTENSA_ASSERT_MSG(
                         K::qsa_internal::qsa_prefill_i8_tc_compact_window(
                             d_q, d_k, d_ks, d_v, d_vs, d_qfull, d_out_base,
-                            tc.base_pos, tc.batch, kHq, kHkv, kD, stream, err, d_sel, bud, kv),
+                            tc.base_pos, tc.batch, kHq, kHkv, kD, stream, err, d_sel, bud, kv, K::QsaColdMirrorView{}),
                         err.c_str());
                 } else {
                     EXTENSA_ASSERT_MSG(
                         K::qsa_prefill_i8_tc_window(
                             d_q, d_k, d_ks, d_v, d_vs, d_qfull, d_out_base,
-                            tc.base_pos, tc.batch, kHq, kHkv, kD, stream, err, d_sel, bud, kv),
+                            tc.base_pos, tc.batch, kHq, kHkv, kD, stream, err, d_sel, bud, kv, K::QsaColdMirrorView{}),
                         err.c_str());
                 }
             }
@@ -398,13 +398,13 @@ void test_prefill_5090_parity() {
                     EXTENSA_ASSERT_MSG(
                         K::qsa_internal::qsa_prefill_i8_tc_compact_window(
                             d_q, d_k, d_ks, d_v, d_vs, d_qfull, d_out_opt,
-                            tc.base_pos, tc.batch, kHq, kHkv, kD, stream, err, d_sel, bud, kv),
+                            tc.base_pos, tc.batch, kHq, kHkv, kD, stream, err, d_sel, bud, kv, K::QsaColdMirrorView{}),
                         err.c_str());
                 } else {
                     EXTENSA_ASSERT_MSG(
                         K::qsa_prefill_i8_tc_window(
                             d_q, d_k, d_ks, d_v, d_vs, d_qfull, d_out_opt,
-                            tc.base_pos, tc.batch, kHq, kHkv, kD, stream, err, d_sel, bud, kv),
+                            tc.base_pos, tc.batch, kHq, kHkv, kD, stream, err, d_sel, bud, kv, K::QsaColdMirrorView{}),
                         err.c_str());
                 }
             }
@@ -542,7 +542,7 @@ void test_prefill_5090_parity() {
                 EXTENSA_ASSERT_MSG(
                     K::qsa_internal::qsa_prefill_i8_tc_compact_window(
                         d_q, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_base,
-                        pbase, pbatch, kHq, kHkv, kD, stream, err, d_sel_cmp, kBudget, pkv),
+                        pbase, pbatch, kHq, kHkv, kD, stream, err, d_sel_cmp, kBudget, pkv, K::QsaColdMirrorView{}),
                     err.c_str());
             }
             {
@@ -550,7 +550,7 @@ void test_prefill_5090_parity() {
                 EXTENSA_ASSERT_MSG(
                     K::qsa_internal::qsa_prefill_i8_tc_compact_window(
                         d_q, nullptr, nullptr, nullptr, nullptr, d_qfull, d_out_opt,
-                        pbase, pbatch, kHq, kHkv, kD, stream, err, d_sel_cmp, kBudget, pkv),
+                        pbase, pbatch, kHq, kHkv, kD, stream, err, d_sel_cmp, kBudget, pkv, K::QsaColdMirrorView{}),
                     err.c_str());
             }
             EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
