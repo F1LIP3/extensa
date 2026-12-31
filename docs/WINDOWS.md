@@ -2,7 +2,7 @@
 
 Extensa builds and runs **natively on Windows 10/11 (x64)** using MSVC, NVCC, Ninja, and native Windows IOCP async I/O. Windows and Linux share the same C++20/CUDA engine and get every update together.
 
-Prebuilt Windows x64 static (`/MT`) `.zip` archives (`sm_86` RTX 30, `sm_89` RTX 40, `sm_120a` RTX 50) are built by `.github/workflows/release.yml` and attached to [GitHub Releases](https://github.com/dialectmaterial/extensa/releases) (or available as workflow artifacts on `main`). Older GPUs (`sm_61` Pascal, `sm_75` Turing, `sm_80` Ampere) and custom builds compile from source below.
+Prebuilt Windows x64 static (`/MT`) dual-model (`qwen4_moe,mistral5`) `.zip` archives (`sm_86` RTX 30, `sm_89` RTX 40, `sm_120a` RTX 50) are built by `.github/workflows/release.yml` and published on [GitHub Releases](https://github.com/dialectmaterial/extensa/releases/tag/v1.1.0). Older GPUs (`sm_61` Pascal, `sm_75` Turing, `sm_80` Ampere) and custom builds compile from source below.
 
 > **Avoid WSL2 for inference.** Running the Linux binary inside WSL2 adds paravirtualized CUDA/WDDM overhead and much higher disk latency (especially across `/mnt/c`, where `O_DIRECT` is unavailable), which heavily throttles the 19.1 GiB per-layer embedding (PLE) stream and CPU↔GPU MoE overlap. Build natively on Windows instead.
 
@@ -45,9 +45,9 @@ Open an **x64 Native Tools Command Prompt for VS 2022** (from the Start Menu) an
 ```bat
 C:\vcpkg\vcpkg.exe install pcre2:x64-windows-static
 
-git clone https://github.com/dialectmaterial/extensa.git
+git clone --branch v1.1.0 https://github.com/dialectmaterial/extensa.git
 cd extensa
-python configure.py --models=qwen4_moe --static --pcre2-dir C:\vcpkg\installed\x64-windows-static
+python configure.py --models=qwen4_moe,mistral5 --static --pcre2-dir C:\vcpkg\installed\x64-windows-static
 ninja
 ```
 
@@ -64,7 +64,9 @@ build\extensa-test.exe --cpu-only
 
 ## 2. Download weights
 
-Pull the raw Hugging Face safetensors directly onto your local NVMe SSD (no GGUF conversion needed; `--dflash` gives a large lossless decode speedup and `--lora` adds the 45 MiB coding-agent adapter at 0 MiB extra VRAM):
+Pull raw Hugging Face safetensors directly onto your local NVMe SSD (no GGUF conversion or repacking needed).
+
+**Qwen4-35B-A3B** (`--dflash` gives a large lossless decode speedup and `--lora` adds the 45 MiB coding-agent adapter at 0 MiB extra VRAM):
 
 ```bat
 hf download RadixArk/Qwen4-35B-A3B-NVFP4                  --local-dir C:\models\qwen4-nvfp4
@@ -72,14 +74,27 @@ hf download dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2 --local-dir C:\models\
 hf download dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA    --local-dir C:\models\qwen4-lora
 ```
 
-## 3. Run Extensa
-
-Start the local OpenAI + Anthropic + Gemini API server (replace `extensa.exe` with `build\extensa.exe` if you built from source; omit `--lora` to run the base model alone):
+**Mistral 5 / NemoChonk-Nano-95B-A7B** (plus optional 0-KV long-context DFly2 drafter):
 
 ```bat
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview      --local-dir C:\models\nemochonk
+hf download sharar-project/NemoChonk-Nano-95B-A7B-DFly2   --local-dir C:\models\nemochonk-dfly2
+```
+
+## 3. Run Extensa
+
+Start the local OpenAI + Anthropic + Gemini API server (replace `extensa.exe` with `build\extensa.exe` if you built from source):
+
+```bat
+:: Qwen4-35B-A3B (omit --lora to run the base model alone)
 extensa.exe serve C:\models\qwen4-nvfp4 ^
   --lora C:\models\qwen4-lora ^
   --dflash C:\models\qwen4-dflash2 ^
+  --ctx 131072 --lazy-start --idle-sleep 300
+
+:: Mistral 5 / NemoChonk-Nano-95B-A7B
+extensa.exe serve C:\models\nemochonk ^
+  --dflash C:\models\nemochonk-dfly2 ^
   --ctx 131072 --lazy-start --idle-sleep 300
 ```
 

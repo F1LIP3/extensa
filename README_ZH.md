@@ -65,9 +65,27 @@ export OPENAI_BASE_URL="http://127.0.0.1:8087/v1"  OPENAI_API_KEY="local-extensa
 export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:8087" GEMINI_API_KEY="local-extensa"
 ```
 
+### 快速开始 — Mistral 5 / NemoChonk-Nano-95B-A7B
+
+同一份 `v1.1.0` 双模型二进制（Linux `.tar.gz` 或 Windows `.zip`）可直接从 Hugging Face 原始 safetensors 权重启动 **NemoChonk-Nano-95B-A7B**（`0 B` 离线重打包）：
+
+```bash
+# 1. 仅安装 v1.1.0 双模型二进制（不下载 Qwen4 权重）
+curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.1.0/install.sh | bash -s -- --binary-only
+
+# 2. 下载原始权重（以及可选的 0-KV 长上下文 DFly2 草稿模型）
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview    --local-dir ~/.local/share/extensa/nemochonk
+hf download sharar-project/NemoChonk-Nano-95B-A7B-DFly2 --local-dir ~/.local/share/extensa/nemochonk-dfly2
+
+# 3. 启动本地服务（OpenAI / Anthropic / Gemini 接口）
+~/.local/bin/extensa serve ~/.local/share/extensa/nemochonk \
+  --dflash ~/.local/share/extensa/nemochonk-dfly2 \
+  --ctx 131072 --lazy-start --idle-sleep 300
+```
+
 ### 从源码编译
 
-适用于旧卡 / 数据中心 NVIDIA GPU（`sm_61`–`sm_80`、`sm_90a`/`sm_100a`/`sm_121a`）、原生 [Windows MSVC](docs/WINDOWS.md) 或 `main` 分支新特性：
+适用于旧卡 / 数据中心 NVIDIA GPU（`sm_61`–`sm_80`、`sm_90a`/`sm_100a`/`sm_121a`）、原生 [Windows MSVC](docs/WINDOWS.md) 或独立 Vulkan 1.3（`--vulkan`）：
 
 ```bash
 # 编译与 v1.1.0 发布版一致的双模型源码（Qwen4 + Mistral 5 / NemoChonk Nano）
@@ -104,16 +122,26 @@ python3 configure.py --models=qwen4_moe,mistral5 && ninja   # 或 --models=qwen4
 
 ## 实测基准
 
-完整 `v1.0.0` 全栈（**Qwen4-35B-A3B** + 编程 LoRA + 7-Tap 草稿模型），131K 上下文，INT4 KV，8 GB 笔记本显存峰值 **7.3 GB**：
+**Qwen4-35B-A3B** 全栈（131K 上下文，4-bit KV，8 GB 笔记本显存峰值 **7.3 GB**；`v1.0.0` 全套实测并在 `v1.1.0` 通过回归与 **NVFP4-g16 + RHT-256** 4-bit KV 升级，RTX 5090 解码 KLD 降至 `0.02119`、预填充 KLD 下降 27% 至 `0.05669`）：
 
-| 测试场景（单流 `c=1`，严格无损校验 `--spec-relaxed` 关闭） | RTX 5090 (32 GB) | RTX 5060 Laptop (8 GB) |
+| Qwen4-35B-A3B 测试场景（单流 `c=1`，严格无损校验 `--spec-relaxed` 关闭） | RTX 5090 (32 GB) | RTX 5060 Laptop (8 GB) |
 |---|---:|---:|
 | **代码编辑（多轮后缀复用）** | **1,481 tok/s** *（峰值 1,542）* | **391 tok/s** *（峰值 432）* |
 | **从零写代码（冷提示词）** | **825–892 tok/s** | **235–243 tok/s** |
 | **日常对话（冷提示词）** | **631–690 tok/s** | **154 tok/s** *（峰值 208）* |
 | **长上下文预填充（15.7K）** | **29,482 tok/s** *（峰值 29,641）* | **5,947 tok/s** *（峰值 5,973）* |
 
-所有解码速度均关闭 `--spec-relaxed`（严格保持引擎目标分布），并通过量化保真度门禁（`KLD <= 0.025`）。完整 LoRA 评测与草稿模型统计检验（A–B–A 分组 + 20,000 次 bootstrap）见 [Extensa Drafter](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2) 与 [Extensa Coding LoRA](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA) 模型卡。
+**Mistral 5 / NemoChonk-Nano-95B-A7B（`v1.1.0`）** 直读 Hugging Face 原始 safetensors（`0 B` 离线重打包，Blackwell FP4 预填充，零常驻显存 Pixtral 1.67B 视觉）：
+
+| NemoChonk-Nano-95B-A7B 测试场景 | RTX 5090 (32 GB) | RTX 5060 Laptop (8 GB) |
+|---|---:|---:|
+| **代码编辑（`Lookup` + `SAM` 级联）** | **660 tok/s** *（峰值 662）* | **33.4 tok/s** *（14.5 tok/轮）* |
+| **热数学推理（`tlwu` DFlash2，`T=0`）** | **320 tok/s** *（纯解码 272）* | **42.8 tok/s** *（峰值 46.7）* |
+| **编程与对话（`T=0` / `T=1.0`）** | **239–266 tok/s** | **27–43 tok/s** |
+| **长上下文预填充（30K FP4）** | **18,532 tok/s** *（1.62 s）* | **2,619 tok/s** *（11.5 s）* |
+| **128K `sharar` 0-KV DFly2 解码 / 预填充** | **71.5 / 15,199 tok/s** | **14.9 / 2,024 tok/s** |
+
+所有解码速度均关闭 `--spec-relaxed`（严格保持引擎目标分布），双模型均通过量化保真度门禁（`KLD <= 0.025`）；完整双卡实测日志见 [`docs/HISTORY.md`](docs/HISTORY.md)，Qwen4 LoRA 评测与草稿模型统计检验见 [Extensa Drafter](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2) 与 [Extensa Coding LoRA](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA) 模型卡。
 
 <details>
 <summary><strong>双卡一键复现结果（<code>reproduce_v1.sh</code>）与口径说明</strong></summary>
@@ -162,7 +190,7 @@ git checkout v1.0.0
 完整开发与 PR 规范见 [`CONTRIBUTING.md`](CONTRIBUTING.md) 与工程准则 [`EXTENSA_STYLE.md`](EXTENSA_STYLE.md)：
 
 - **无需 GPU 也能参与：** 查看 [`no-gpu-needed`](https://github.com/dialectmaterial/extensa/issues?q=is%3Aissue+is%3Aopen+label%3Ano-gpu-needed) 与 [`good first issue`](https://github.com/dialectmaterial/extensa/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)（HTTP 服务、`extensa setup` 新 Agent 适配、CI 与测试），使用 `./build/extensa-test --cpu-only` 即可本地验证。
-- **欢迎提交不同显卡实测：** 我们手里目前只有 RTX 5060 Laptop 和 RTX 5090 —— 如果你拥有 **RTX 20/30/40、GTX 10 系列、16 GB 内存主机（`--expert-store mmap`）、Windows MSVC 或 `main` 分支 AMD Vulkan 显卡**，欢迎在 [GitHub Discussions #57 硬件实测总帖](https://github.com/dialectmaterial/extensa/discussions/57) 贴出你的 `reproduce_v1.sh` 实测数据，或认领 [`help wanted`](https://github.com/dialectmaterial/extensa/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22) 任务！
+- **欢迎提交不同显卡实测：** 我们手里目前只有 RTX 5060 Laptop 和 RTX 5090 —— 如果你拥有 **RTX 20/30/40、GTX 10 系列、16 GB 内存主机（`--expert-store mmap`）、Windows 预编译包或独立 AMD Vulkan 显卡**，欢迎在 [GitHub Discussions #57 硬件实测总帖](https://github.com/dialectmaterial/extensa/discussions/57) 贴出你的实测数据，或认领 [`help wanted`](https://github.com/dialectmaterial/extensa/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22) 任务！
 
 ## 文档与开源协议
 

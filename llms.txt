@@ -1,57 +1,66 @@
 # Extensa
 
-> Local AI coding stack for Qwen4-35B-A3B (~44 GB raw safetensors on disk, ~3B active params per token) — native C++20/CUDA engine, 45 MiB Coding LoRA, and 7-tap quantization-aware DFlash2 drafter built together as one Apache-2.0 system with zero Python at runtime. Verified `v1.0.0` lossless (`--spec-relaxed` off) speeds at 131K context (INT4 KV): **RTX 5090 (32 GB)** `1,481` avg / `1,542` peak code editing, `825–892` coding from scratch, `631–690` general chat, `29,482–29,641` 15.7K cold prefill; **RTX 5060 Laptop (8 GB)** `391` avg / `432` peak code editing, `235–243` coding from scratch, `154` avg / `208` peak general chat, `5,947–5,973` 15.7K cold prefill (`7.3 GB` peak VRAM); `reproduce_v1.sh` KLD PASS (`0.01966` / `0.02131` `<= 0.025`). `v1.0.0` is the frozen Qwen4-35B-A3B release tag (OpenAI/Anthropic APIs); `main` adds active NemoChonk Nano (`mistral5`), opt-in standalone Vulkan 1.3 (`--vulkan`), and Gemini `/v1beta` support.
+> Local AI inference engine and coding stack for **Qwen4-35B-A3B** and **Mistral 5 / NemoChonk-Nano-95B-A7B** — native C++20/CUDA engine, 45 MiB Qwen4 Coding LoRA, and speculative drafters (DFlash2 + 0-KV DFly2) built as one Apache-2.0 system loading raw Hugging Face safetensors with zero Python at runtime. `v1.1.0` ships prebuilt dual-model Linux (`.tar.gz`) and Windows (`.zip`) binaries (`qwen4_moe,mistral5` for `sm_86`, `sm_89`, `sm_120a`), OpenAI + Anthropic + Gemini `/v1beta` APIs, `extensa top`, NVFP4-g16 + RHT-256 4-bit Qwen4 KV cache, Blackwell FP4 prefill, 512K–1M NVMe KV spill, zero-permanent-VRAM Pixtral 1.67B vision, and opt-in standalone Vulkan 1.3 (`--vulkan` from source).
+>
+> Verified lossless (`--spec-relaxed` off) speeds at 131K context:
+> - **Qwen4-35B-A3B:** RTX 5090 (32 GB) `1,481` avg / `1,542` peak code editing, `825–892` coding from scratch, `631–690` chat, `29,482` 15.7K prefill; RTX 5060 Laptop (8 GB) `391` avg / `432` peak code editing, `235–243` coding, `154` chat, `5,947` prefill (`7.3 GB` peak VRAM); `v1.1.0` NVFP4-g16 + RHT-256 4-bit KV KLD `0.02119` (RTX 5090) / `0.02136` (RTX 5060) `<= 0.025`.
+> - **Mistral 5 / NemoChonk-Nano-95B-A7B (`0 B` offline repack):** RTX 5090 (32 GB) `660` tok/s code edits, `320` warm Math (`tlwu` DFlash2), `18,532` tok/s 30K FP4 prefill, `0.01641` decode KLD (`<= 0.025`); RTX 5060 Laptop (8 GB) `43` tok/s warm Math/Text, `2,619` tok/s 30K prefill, `128K` `sharar` 0-KV DFly2 decode.
 
 ## Supported Hardware & OS
-- NVIDIA CUDA GPUs: Blackwell (`sm_120a`, `sm_121a`, `sm_100a`/`sm_103a`), Hopper (`sm_90a`), Ada/Ampere (`sm_89`/`sm_86`/`sm_80`), Turing (`sm_75`), Pascal (`sm_61` via `__dp4a`, CUDA 12.x); `>= 8 GB` VRAM (`>= 24 GB` holds all Qwen4 experts in VRAM).
-- Standalone Vulkan 1.3 (experimental, opt-in `--vulkan` on `main`): CUDA-free `qwen4_moe` binary via dynamic `libvulkan` / `vulkan-1.dll` loading and embedded SPIR-V (no Vulkan SDK needed) for discrete Vulkan 1.3 GPUs (e.g. AMD RDNA 2/3, 8 GB+ VRAM).
-- OS: Linux x86_64 (`io_uring`, `AVX2`+`FMA`+`F16C`, auto `AVX-VNNI`, `glibc 2.39+` for prebuilt binaries) and Windows x64 (native MSVC + Ninja + IOCP).
+- NVIDIA CUDA GPUs: Blackwell (`sm_120a`, `sm_121a`, `sm_100a`/`sm_103a`), Hopper (`sm_90a`), Ada/Ampere (`sm_89`/`sm_86`/`sm_80`), Turing (`sm_75`), Pascal (`sm_61` via `__dp4a`, CUDA 12.x); `>= 8 GB` VRAM (`>= 24 GB` holds all Qwen4 experts in VRAM; `>= 20 GiB` auto-selects `hybrid` dense mode on Mistral 5).
+- Standalone Vulkan 1.3 (experimental, opt-in `--vulkan` from source): CUDA-free `qwen4_moe` binary via dynamic `libvulkan` / `vulkan-1.dll` loading and embedded SPIR-V (no Vulkan SDK needed) for discrete Vulkan 1.3 GPUs (e.g. AMD RDNA 2/3, 8 GB+ VRAM).
+- OS: Linux x86_64 (`io_uring`, `AVX2`+`FMA`+`F16C`, auto `AVX-VNNI`, `glibc 2.39+` for prebuilt binaries) and Windows x64 (prebuilt static `/MT` `.zip` archives or native MSVC + Ninja + IOCP).
 - Host RAM: 32 GB recommended for 8–16 GB GPUs; `--expert-store mmap` fallback on `< 30 GB` RAM Linux hosts (e.g. 16 GB laptops).
 
-## `v1.0.0` Model Checkpoints (Raw Hugging Face Safetensors)
-- Target (~44 GB on disk): `RadixArk/Qwen4-35B-A3B-NVFP4`
-- `v1.0.0` Drafter (~770 MiB, 7-tap QAT DFlash2, recommended): `dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2` (https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2)
-- `v1.0.0` Coding LoRA (~45 MiB, BF16 on-load merge, 0 MiB extra VRAM): `dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA` (https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA)
+## Model Checkpoints (Raw Hugging Face Safetensors)
+- **Qwen4-35B-A3B:**
+  - Base (~44 GB): `RadixArk/Qwen4-35B-A3B-NVFP4`
+  - Drafter (~770 MiB, 7-tap QAT DFlash2): `dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2`
+  - Coding LoRA (~45 MiB, BF16 on-load merge, 0 MiB extra VRAM): `dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA`
+- **Mistral 5 / NemoChonk-Nano-95B-A7B:**
+  - Base (raw MXFP4 safetensors, `0 B` offline repack): `mistralai/NemoChonk-Nano-95B-A7B-Preview`
+  - Optional 0-KV long-context DFly2 drafter (~282 MiB VRAM, 0 MiB extra KV): `sharar-project/NemoChonk-Nano-95B-A7B-DFly2`
 
 ## Install & Build
-- One-line Linux `v1.0.0` installer (`sm_86`, `sm_89`, `sm_120a` `qwen4_moe` binaries + weights, Python-free):
-  `curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.0.0/install.sh | bash -s -- --preset coding`
-- Prebuilt Linux `v1.0.0` releases: https://github.com/dialectmaterial/extensa/releases/tag/v1.0.0 (and `/releases/latest`)
+- One-line Linux `v1.1.0` installer (`sm_86`, `sm_89`, `sm_120a` dual-model binaries + Qwen4 coding stack, Python-free):
+  `curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.1.0/install.sh | bash -s -- --preset coding`
+  (Pass `--binary-only` to install the dual-model binary without Qwen4 weights, e.g. for NemoChonk Nano.)
+- Prebuilt Linux (`.tar.gz`) & Windows (`.zip`) `v1.1.0` releases: https://github.com/dialectmaterial/extensa/releases/tag/v1.1.0 (and `/releases/latest`)
 - From source (Linux needs `ninja`, `liburing`, `pcre2`, CUDA; Windows needs MSVC + Ninja + PCRE2):
-  - `v1.0.0` flagship release source: `git clone --branch v1.0.0 https://github.com/dialectmaterial/extensa.git && cd extensa && python3 configure.py --models=qwen4_moe && ninja`
-  - `main` dual-model (`qwen4_moe` + `mistral5`): `python3 configure.py --models=qwen4_moe,mistral5 && ninja` (also `--models=qwen4_moe` or `--models=mistral5`; compile-time selection, zero virtual dispatch in the token loop)
-  - No-GPU build & host tests (requires CUDA toolkit for `nvcc`, no GPU hardware): `python3 configure.py --models=qwen4_moe --cuda-arch=89 --portable && ninja && ./build/extensa-test --cpu-only`
+  - Dual-model `v1.1.0` (`qwen4_moe` + `mistral5`): `git clone --branch v1.1.0 https://github.com/dialectmaterial/extensa.git && cd extensa && python3 configure.py --models=qwen4_moe,mistral5 && ninja` (also `--models=qwen4_moe` or `--models=mistral5`; compile-time selection, zero virtual dispatch in the token loop)
+  - No-GPU build & host tests (requires CUDA toolkit for `nvcc`, no GPU hardware): `python3 configure.py --models=qwen4_moe,mistral5 --cuda-arch=89 --portable && ninja && ./build/extensa-test --cpu-only`
   - Experimental opt-in backends (OFF by default, no GPU CI hardware coverage): `--vulkan` / `--vulkan-test-only`, `--enable-npu-vision`, `--enable-vk-igpu`
-- CLI probes: `./build/extensa --help`, `./build/extensa --version`, `./build/extensa doctor`
+- CLI probes: `./build/extensa --help`, `./build/extensa --version`, `./build/extensa doctor`, `./build/extensa top --once`
 
 ## Serve & Connect Coding Agents
-- Start server:
+- Start server (Qwen4-35B-A3B):
   `extensa serve ~/.local/share/extensa/base --ctx 131072 --lazy-start --idle-sleep 300 --lora ~/.local/share/extensa/lora --dflash ~/.local/share/extensa/dflash2-b8`
-  - Binds `http://127.0.0.1:8087`, advertises `qwen4-35b-a3b`, auto-selects `--kv-mode int4` on `<= 10 GB` GPUs at `--ctx >= 32768` (else `int8`), and releases `100%` VRAM on `--idle-sleep`. Pass `--expert-store mmap` on `< 30 GB` RAM Linux hosts (`install.sh` adds it automatically).
+- Start server (Mistral 5 / NemoChonk-Nano-95B-A7B):
+  `extensa serve ~/.local/share/extensa/nemochonk --dflash ~/.local/share/extensa/nemochonk-dfly2 --ctx 131072 --lazy-start --idle-sleep 300`
+- Binds `http://127.0.0.1:8087`, auto-selects `--kv-mode int4` (NVFP4-g16 + RHT-256 on Qwen4) on `<= 10 GB` GPUs at `--ctx >= 32768` (else `int8`), auto-selects `--dense-mode hybrid` (`>= 20 GiB`) or `selective-s2` (`< 20 GiB`) on Mistral 5, and releases `100%` VRAM on `--idle-sleep`. Pass `--expert-store mmap` on `< 30 GB` RAM Linux hosts.
 - Wire coding agents automatically (dry-run default, atomic `0600` writes, conflict guard unless `--force`; pass `--ctx 131072` to match `serve`):
   - `extensa setup --list`
-  - `extensa setup <pi|omp|claude-code|codex|opencode> --ctx 131072` (preview)
-  - `extensa setup <pi|omp|claude-code|codex|opencode> --ctx 131072 --apply` (`--check` and `--uninstall` also supported)
+  - `extensa setup <pi|omp|claude-code|codex|opencode> --ctx 131072 [--apply|--check|--uninstall]`
 
 ## HTTP API Endpoints
 - OpenAI: `POST /v1/chat/completions` (SSE, `<think>`, streaming tools, JSON Schema grammar), `POST /v1/responses`, `GET /v1/models`
 - Anthropic: `POST /v1/messages`, `POST /v1/messages/count_tokens`
-- Gemini (`main` source-build only — not in `v1.0.0` binaries): `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent` (`?alt=sse` or JSON array), `:countTokens`, `GET /v1beta/models`, `GET /v1beta/models/{model}` (`x-goog-api-key` or `?key=` auth)
-- Ops: `GET /metrics` (JSON telemetry + `capabilities`), `GET /health` & `GET /` (non-blocking liveness & sleep state)
+- Gemini (`/v1beta`): `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent` (`?alt=sse` or JSON array), `:countTokens`, `GET /v1beta/models`, `GET /v1beta/models/{model}` (`x-goog-api-key` or `?key=` auth)
+- Ops & cache: `POST /v1/tokenize`, `POST /v1/cache/flush`, `POST /v1/cache/clear`, `POST /v1/memory`, `GET /metrics` (JSON telemetry + `capabilities`), `GET /health` & `GET /` (non-blocking liveness & sleep state)
 
 ## Key Repo Entrypoints
-- `configure.py`, `install.sh` — Ninja build generator and Linux `v1.0.0` installer
-- `src/main.cpp` — CUDA CLI (`inspect`, `tokenize`, `load-test`, `generate`, `dump-logits`, `serve`, `doctor`, `setup`)
+- `configure.py`, `install.sh` — Ninja build generator and Linux `v1.1.0` installer
+- `src/main.cpp`, `src/cli_top.cpp` — CUDA CLI (`inspect`, `tokenize`, `load-test`, `generate`, `dump-logits`, `serve`, `doctor`, `setup`, `top`)
 - `src/main_vulkan.cpp` — standalone `--vulkan` CLI (`generate`, `dump-logits`, `serve`, `tokenize`, `check`)
-- `src/core/`, `src/core/kit/`, `src/core/setup/agent_setup.cpp` — safetensors loader, memory arenas, expert store, `io_uring`/IOCP, radix prefix cache, shared Kit building blocks (LoRA merger, spec core, CUDA graph manager, MoE cache), and `extensa setup`
-- `src/ops/` — shared CUDA/CPU compute (`gemv_*`, `gemm*.cu`, `cpu_nvfp4.cpp`, `cpu_mxfp4.cpp`) and Vulkan compute shaders (`src/ops/shaders/`)
-- `src/models/qwen4_moe/` — flagship `v1.0.0` Qwen4 MoE engine, QSA/GDN/DFlash2/vision kernels, and `vk_*` standalone Vulkan layers
-- `src/models/mistral5/` — Mistral 5 MoE engine on `main` (GDP, DSA, MXFP4 MoE, MTP drafter)
+- `src/core/`, `src/core/kit/`, `src/core/setup/agent_setup.cpp` — safetensors loader, memory arenas, expert store, `io_uring`/IOCP, shared NVMe cold-KV spill, radix prefix cache, NVML/RAM guardrails, shared Kit building blocks (LoRA merger, spec core, DFlash2/DFly2 drafters, CUDA graph manager, MoE cache), and `extensa setup`
+- `src/ops/` — shared CUDA/CPU compute (`gemv_*`, `gemm*.cu`, `gemm_blackwell_mxfp4.cu`, `cpu_nvfp4.cpp`, `cpu_mxfp4.cpp`) and Vulkan compute shaders (`src/ops/shaders/`)
+- `src/models/qwen4_moe/` — Qwen4-35B-A3B engine, QSA (NVFP4-g16 + RHT-256 4-bit KV), GDN, DFlash2, vision kernels, and `vk_*` standalone Vulkan layers
+- `src/models/mistral5/` — Mistral 5 / NemoChonk-Nano-95B-A7B engine (GDP, DSA, MXFP4 MoE, 3-tier MXC2 compact RAM arena, MTP/DFlash2/DFly2 drafters, borrowed-VRAM Pixtral 1.67B vision)
 - `src/server/`, `src/tokenizer/` — OpenAI/Anthropic/Gemini HTTP server, BPE + Tekken tokenizers, chat templates, grammar/tool parsers
 - `tests/` — `tests/cpu/`, `tests/gpu/`, `tests/test_vulkan_*.cpp`, `tests/test_configure.py`
-- `tools/` & `scripts/` — `bench_suite.py`, `bench_ab.py`, `eval_kld.py`, `lora_eval_gate.py`, `check_env_docs.py`, `check_cli_parity.py`, `check_headers.py`, `check_hygiene.py`, `check_kernel_resources.py` (`scripts/reproduce_v1.sh` lives on the `v1.0.0` tag)
+- `tools/` & `scripts/` — `bench_suite.py`, `bench_ab.py`, `bench_vs_nimblechonk.py`, `eval_kld.py`, `lora_eval_gate.py`, `check_env_docs.py`, `check_cli_parity.py`, `check_headers.py`, `check_hygiene.py`, `check_kernel_resources.py`
 
 ## Verification & Documentation
 - Unit tests: `./build/extensa-test` (`--cpu-only` for GPU-less CI; `./build/extensa-vulkan-test` for `--vulkan`)
-- CI: Linux CUDA 12.8 `sm_89` (including `--enable-npu-vision` and `--enable-vk-igpu`), CUDA 13.1 `sm_120a`, ASan/UBSan/TSan, and standalone `--vulkan` with shader validation; Windows 3 CUDA MSVC configs plus `--vulkan`. No GPU CI runner.
-- Docs: `README.md`, `AGENTS.md`, `docs/STABILITY.md`, `docs/WINDOWS.md`, `docs/ENV.md`, `docs/HISTORY.md`, `docs/SM61_DP4A_REPORT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE` (Apache-2.0)
+- CI: Linux CUDA 12.8 `sm_89` (`qwen4_moe`, `mistral5`, dual `qwen4_moe,mistral5`, `--enable-npu-vision`, `--enable-vk-igpu`), CUDA 13.1 `sm_120a` (`qwen4_moe,mistral5`), ASan/UBSan/TSan, and standalone `--vulkan` with shader validation; Windows 4 CUDA MSVC configs (including dual `qwen4_moe,mistral5`) plus `--vulkan`. No GPU CI runner.
+- Docs: `README.md`, `README_ZH.md`, `AGENTS.md`, `docs/STABILITY.md`, `docs/WINDOWS.md`, `docs/ENV.md`, `docs/HISTORY.md`, `docs/SM61_DP4A_REPORT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE` (Apache-2.0)

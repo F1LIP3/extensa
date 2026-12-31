@@ -119,7 +119,7 @@ These may change or disappear in any release, with no deprecation period:
 
 ### Reserved namespaces
 
-The `extensa.*` name prefix (in request and response JSON, such as an `extensa` extension object or `extensa.`-prefixed fields) and the `X-Extensa-*` HTTP header prefix are reserved for Extensa extensions planned for `v1.1` (DeLaForge). Nothing in `v1.0.0` defines keys in them. Clients must not send fields or headers in these namespaces, because their meaning will be assigned later.
+The `extensa.*` name prefix (in request and response JSON, such as an `extensa` extension object or `extensa.`-prefixed fields) and the `X-Extensa-*` HTTP header prefix are reserved for future Extensa extensions (DeLaForge). Neither `v1.0.0` nor `v1.1.0` defines keys in them. Clients must not send fields or headers in these namespaces, because their meaning will be assigned later.
 
 ## Prefill fidelity
 

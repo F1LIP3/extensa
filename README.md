@@ -61,6 +61,26 @@ export OPENAI_BASE_URL="http://127.0.0.1:8087/v1"  OPENAI_API_KEY="local-extensa
 export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:8087" GEMINI_API_KEY="local-extensa"
 ```
 
+### Quick Start — Mistral 5 / NemoChonk-Nano-95B-A7B
+
+The same `v1.1.0` binary (Linux `.tar.gz` or Windows `.zip`) runs **NemoChonk-Nano-95B-A7B** straight from raw Hugging Face safetensors with zero offline repacking:
+
+```bash
+# 1. Install the dual-model v1.1.0 binary only (skip Qwen4 weights)
+curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.1.0/install.sh | bash -s -- --binary-only
+
+# 2. Download raw Hugging Face safetensors (plus optional 0-KV DFly2 drafter)
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview    --local-dir ~/.local/share/extensa/nemochonk
+hf download sharar-project/NemoChonk-Nano-95B-A7B-DFly2 --local-dir ~/.local/share/extensa/nemochonk-dfly2
+
+# 3. Serve on http://127.0.0.1:8087 (OpenAI, Anthropic & Gemini APIs)
+~/.local/bin/extensa serve ~/.local/share/extensa/nemochonk \
+  --dflash ~/.local/share/extensa/nemochonk-dfly2 \
+  --ctx 131072 --lazy-start --idle-sleep 300
+```
+
+`--dense-mode auto` automatically chooses `hybrid` on `>= 20 GiB` GPUs (`KLD <= 0.025` vs BF16 gold) and `selective-s2` on `< 20 GiB` GPUs (pass `--dense-mode hybrid` to override). On Windows, unpack `extensa-windows-x86_64-sm_<arch>.zip` from [GitHub Releases](https://github.com/dialectmaterial/extensa/releases/tag/v1.1.0) and run `extensa.exe serve` with the same flags.
+
 ### Build from source
 
 For older or datacenter NVIDIA GPUs (`sm_61`–`sm_80`, `sm_90a`/`sm_100a`/`sm_121a`), native [Windows](docs/WINDOWS.md), or standalone Vulkan (`--vulkan`):
@@ -104,18 +124,26 @@ python3 configure.py --models=qwen4_moe,mistral5 && ninja   # or --models=qwen4_
 
 ## Benchmarks
 
-Full `v1.0.0` stack on **Qwen4-35B-A3B** at 131K context (INT4 KV, `7.3 GB` peak VRAM on the 8 GB laptop):
+**Qwen4-35B-A3B** at 131K context (4-bit KV, `7.3 GB` peak VRAM on the 8 GB laptop; `v1.0.0` sweeps, `v1.1.0` non-regression verified and 4-bit KV upgraded to **NVFP4-g16 + RHT-256** lowering decode KLD to `0.02119` on RTX 5090 / `0.02136` on RTX 5060 and prefill KLD `-27%` to `0.05669`):
 
-| Workload | RTX 5090 (32 GB) | RTX 5060 Laptop (8 GB) |
+| Qwen4-35B-A3B Workload | RTX 5090 (32 GB) | RTX 5060 Laptop (8 GB) |
 |---|---:|---:|
 | **Code editing** | **1,481 tok/s** *(peak 1,542)* | **391 tok/s** *(peak 432)* |
 | **Coding from scratch** | **825–892 tok/s** | **235–243 tok/s** |
 | **General chat** | **631–690 tok/s** | **154 tok/s** *(peak 208)* |
 | **Long-context prefill (15.7K)** | **29,482 tok/s** *(peak 29,641)* | **5,947 tok/s** *(peak 5,973)* |
 
-All decode speeds use exact lossless verification (`--spec-relaxed` off) and pass numerical fidelity (`KLD <= 0.025`). Full drafter and coding-agent evaluations live on the [Extensa Drafter](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2) and [Extensa Coding LoRA](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA) model cards.
+**Mistral 5 / NemoChonk-Nano-95B-A7B (`v1.1.0`)** directly from raw Hugging Face safetensors (`0 B` offline repack, Blackwell `sm_120a` FP4 prefill, zero-permanent-VRAM Pixtral 1.67B vision):
 
-`v1.1.0` adds **Mistral 5 / NemoChonk-Nano-95B-A7B** directly from raw safetensors (`0 B` offline repack) — up to **660 tok/s** code edits, **320 tok/s** warm Math (`tlwu` DFlash2), and **18.5K tok/s** 30K FP4 prefill on RTX 5090 (32 GB), and **43 tok/s** warm Math/Text, **2,619 tok/s** 30K prefill, and **128K** `sharar` 0-KV DFly2 decode on RTX 5060 Laptop (8 GB) with zero-permanent-VRAM Pixtral 1.67B vision; full dual-GPU receipts live in [`docs/HISTORY.md`](docs/HISTORY.md).
+| NemoChonk-Nano-95B-A7B Workload | RTX 5090 (32 GB) | RTX 5060 Laptop (8 GB) |
+|---|---:|---:|
+| **Code editing (`Lookup` + `SAM` cascade)** | **660 tok/s** *(peak 662)* | **33.4 tok/s** *(14.5 tok/r)* |
+| **Warm Math (`tlwu` DFlash2, `T=0`)** | **320 tok/s** *(272 plain)* | **42.8 tok/s** *(peak 46.7)* |
+| **Coding & general (`T=0` / `T=1.0`)** | **239–266 tok/s** *(248 unseen)* | **27–43 tok/s** |
+| **Long-context prefill (30K FP4)** | **18,532 tok/s** *(1.62 s)* | **2,619 tok/s** *(11.5 s)* |
+| **128K `sharar` 0-KV DFly2 decode / prefill** | **71.5 / 15,199 tok/s** | **14.9 / 2,024 tok/s** |
+
+All decode speeds use exact lossless verification (`--spec-relaxed` off), and both models pass numerical fidelity (`Qwen4` INT4 KV KLD `0.02119`/`0.02136 <= 0.025`; `NemoChonk-Nano-95B` RTX 5090 hybrid KLD `0.01641 <= 0.025`). Full dual-GPU receipts live in [`docs/HISTORY.md`](docs/HISTORY.md), and full Qwen4 drafter/coding-agent evaluations live on the [Extensa Drafter](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2) and [Extensa Coding LoRA](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA) model cards.
 
 <details>
 <summary><strong>Verification, reproduction &amp; methodology</strong></summary>
@@ -176,7 +204,7 @@ Measured on RTX 5090 (pre-`v1.0.0` 5-tap build, 60 held-out coding tasks across 
 - **CUDA 13.5 local build vs CUDA 13.1 release tarball:** All `v1.0.0` GPU receipts above were measured on local **CUDA 13.5 source builds** of `v1.0.0`. Prebuilt `sm_120a` GitHub Release tarballs compile on CUDA 13.1, where optional Blackwell MoE L2 hints (`EXTENSA_L2_HINTS`, requiring CUDA 13.4+) stay compiled out; build `v1.0.0` from source on CUDA 13.4+ to enable them.
 - **What lossless & KLD mean:** With `--spec-relaxed` off, speculative verification preserves the exact output distribution of the deployed quantized model (individual sampled runs can still differ at `T>0`). The KLD row measures engine dense-weight and INT4 KV quantization drift against a reference pass (`EXTENSA_DENSE_BF16=1`, BF16 dense weights + INT8 KV, with routed MoE experts kept in NVFP4), not drafter error.
 - **Determinism scope:** Determinism applies specifically to `dump-logits` all-VRAM batched prefill. Hybrid layouts, decode, and speculative verification can vary between runs.
-- **Reproducible tools & prefill checks:** The `extensa` inference binary itself has no Python runtime; KLD scoring in `reproduce_v1.sh` uses `python3`. On `main` or Windows CUDA, use [`tools/bench_suite.py`](tools/bench_suite.py) (`--frozen-profile`), [`tools/bench_ab.py`](tools/bench_ab.py) (`A/B/B/A` with `--dflash-a/-b` and `--extra-args-a/-b`), [`tools/eval_kld.py`](tools/eval_kld.py) (`mean`/`p95`/`max`), and [`tools/lora_eval_gate.py`](tools/lora_eval_gate.py). Prefill checks in `./build/extensa-test` compare batched INT8 attention against FP64 and decode outputs; see the [KLD release gate](docs/STABILITY.md#numerical-fidelity-gate) and two-part [prefill fidelity gate](docs/STABILITY.md#prefill-fidelity).
+- **Reproducible tools & prefill checks:** The `extensa` inference binary itself has no Python runtime; KLD scoring in `reproduce_v1.sh` uses `python3`. On `v1.1.0` (Linux or Windows CUDA), use [`tools/bench_suite.py`](tools/bench_suite.py) (`--frozen-profile`), [`tools/bench_ab.py`](tools/bench_ab.py) (`A/B/B/A` with `--dflash-a/-b` and `--extra-args-a/-b`), [`tools/eval_kld.py`](tools/eval_kld.py) (`mean`/`p95`/`max` + `mean_tv`/`cvar1_tv`/`flips_1nat`/`flips_p90`), [`tools/bench_vs_nimblechonk.py`](tools/bench_vs_nimblechonk.py), and [`tools/lora_eval_gate.py`](tools/lora_eval_gate.py). Prefill checks in `./build/extensa-test` compare batched INT8 attention against FP64 and decode outputs; see the [KLD release gate](docs/STABILITY.md#numerical-fidelity-gate) and two-part [prefill fidelity gate](docs/STABILITY.md#prefill-fidelity).
 - **CI & local hardware disclosure:** CI compiles Linux CUDA 12.8 `sm_89` (`qwen4_moe`, `mistral5`, dual `qwen4_moe,mistral5`, plus `--enable-npu-vision` and `--enable-vk-igpu`), CUDA 13.1 `sm_120a` (`qwen4_moe,mistral5`), and standalone `--vulkan` with shader validation, and runs CPU/loopback tests on Linux (including ASan/UBSan/TSan) and Windows (4 CUDA MSVC configs including dual `qwen4_moe,mistral5`, plus standalone `--vulkan`). There is no GPU CI runner yet — all GPU receipts above and in [`docs/HISTORY.md`](docs/HISTORY.md) were measured on two local machines (RTX 5060 Laptop 8 GB and RTX 5090 32 GB).
 
 </details>
