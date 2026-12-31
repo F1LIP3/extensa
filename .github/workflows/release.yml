@@ -152,16 +152,19 @@ jobs:
         include:
           - arch: '86'
             cuda: '12.8.0'
+            sub_packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
             gpu: 'NVIDIA RTX 30 series / Ampere (compute capability 8.6 only)'
             driver: '570'
             cublas: 'cudart64_12.dll and cublas64_12.dll/cublasLt64_12.dll'
           - arch: '89'
             cuda: '12.8.0'
+            sub_packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
             gpu: 'NVIDIA RTX 40 series / Ada (compute capability 8.9 only)'
             driver: '570'
             cublas: 'cudart64_12.dll and cublas64_12.dll/cublasLt64_12.dll'
           - arch: '120a'
             cuda: '13.1.0'
+            sub_packages: '["nvcc", "cudart", "crt", "cccl", "cublas", "cublas_dev"]'
             gpu: 'NVIDIA RTX 50 series / consumer Blackwell (compute capability 12.0 only)'
             driver: '580'
             cublas: 'cudart64_13.dll and cublas64_13.dll/cublasLt64_13.dll'
@@ -189,7 +192,7 @@ jobs:
       - uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d
         with:
           cuda: ${{ matrix.cuda }}
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
+          sub-packages: ${{ matrix.sub_packages }}
           log-file-suffix: 'win-${{ matrix.arch }}.txt'
 
       - name: Build and smoke test without a GPU
