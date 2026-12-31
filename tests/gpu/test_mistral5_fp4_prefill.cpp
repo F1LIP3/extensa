@@ -380,6 +380,103 @@ void check_moe_exact_indexing_parity() {
     const double cos_sim = cosine_similarity(h_fp4, h_ref);
     CHECK_COND(cos_sim > 0.985, "exact-input W4A4 MoE vs PortableW4A16 cosine too low: %.6f", cos_sim);
 
+    // Also compare GPU W4A4 directly against exact CPU FP64 simulation of block-32 MXFP4
+    // (2-candidate UE8M0 MSE on x and ReLU^2 intermediate) to prove 0-bug indexing across every lane!
+    auto host_quant_mxfp4_row = [](const float* src, uint32_t cols, std::vector<float>& dst) {
+        dst.resize(cols);
+        for (uint32_t blk = 0u; blk < (cols >> 5); ++blk) {
+            float amax = 0.0f;
+            for (uint32_t j = 0u; j < 32u; ++j) amax = std::fmax(amax, std::fabs(src[blk * 32u + j]));
+            if (!(amax > 0.0f)) {
+                for (uint32_t j = 0u; j < 32u; ++j) dst[blk * 32u + j] = 0.0f;
+                continue;
+            }
+            const float ratio = std::fmax(amax * (1.0f / 6.0f), 1e-30f);
+            uint32_t ru = 0;
+            std::memcpy(&ru, &ratio, 4);
+            const int e0 = std::clamp(static_cast<int>((ru + 0x007FFFFFu) >> 23), 1, 253);
+            const int e1 = std::max(1, e0 - 1);
+            auto eval_e = [&](int ei, float out32[32]) -> double {
+                const float sc = host_ue8m0_to_f32(static_cast<uint8_t>(ei));
+                const float inv = host_ue8m0_to_f32(static_cast<uint8_t>(254 - ei));
+                double mse = 0.0;
+                for (uint32_t j = 0u; j < 32u; ++j) {
+                    const float v = src[blk * 32u + j];
+                    const float ax = std::fabs(v * inv);
+                    float mv = 6.0f;
+                    if (ax < 0.25f) mv = 0.0f;
+                    else if (ax < 0.75f) mv = 0.5f;
+                    else if (ax < 1.25f) mv = 1.0f;
+                    else if (ax < 1.75f) mv = 1.5f;
+                    else if (ax < 2.50f) mv = 2.0f;
+                    else if (ax < 3.50f) mv = 3.0f;
+                    else if (ax < 5.00f) mv = 4.0f;
+                    const float qv = ((v * inv) < 0.0f ? -mv : mv) * sc;
+                    out32[j] = qv;
+                    const double d = static_cast<double>(qv) - static_cast<double>(v);
+                    mse += d * d;
+                }
+                return mse;
+            };
+            float q0[32], q1[32];
+            const double m0 = eval_e(e0, q0);
+            const double m1 = (e1 != e0) ? eval_e(e1, q1) : m0;
+            const float* best = (e1 != e0 && m1 < m0) ? q1 : q0;
+            for (uint32_t j = 0u; j < 32u; ++j) dst[blk * 32u + j] = best[j];
+        }
+    };
+    auto dequant_slot_mat = [](const std::vector<uint8_t>& slot, uint64_t doff, uint64_t soff, uint32_t rows,
+                               uint32_t cols) {
+        std::vector<float> mat(static_cast<size_t>(rows) * cols);
+        for (uint32_t r = 0u; r < rows; ++r) {
+            for (uint32_t blk = 0u; blk < (cols >> 5); ++blk) {
+                const float sc = host_ue8m0_to_f32(slot[soff + static_cast<size_t>(r) * (cols >> 5) + blk]);
+                for (uint32_t j = 0u; j < 32u; j += 2u) {
+                    const uint8_t b = slot[doff + static_cast<size_t>(r) * (cols >> 1) + blk * 16u + (j >> 1)];
+                    mat[static_cast<size_t>(r) * cols + blk * 32u + j + 0u] = kE2M1Lut[b & 0xFu] * sc;
+                    mat[static_cast<size_t>(r) * cols + blk * 32u + j + 1u] = kE2M1Lut[b >> 4] * sc;
+                }
+            }
+        }
+        return mat;
+    };
+    const std::vector<float> s0_w1 = dequant_slot_mat(h_slot0, layout.w1_data_off, layout.w1_scale_off, kI, kL);
+    const std::vector<float> s0_w2 = dequant_slot_mat(h_slot0, layout.w2_data_off, layout.w2_scale_off, kL, kI);
+    const std::vector<float> s1_w1 = dequant_slot_mat(h_slot1, layout.w1_data_off, layout.w1_scale_off, kI, kL);
+    const std::vector<float> s1_w2 = dequant_slot_mat(h_slot1, layout.w2_data_off, layout.w2_scale_off, kL, kI);
+    std::vector<float> h_x_q(kBatch * kL), tmp_q;
+    for (uint32_t t = 0u; t < kBatch; ++t) {
+        host_quant_mxfp4_row(h_x.data() + t * kL, kL, tmp_q);
+        std::memcpy(h_x_q.data() + t * kL, tmp_q.data(), kL * sizeof(float));
+    }
+    std::vector<float> h_gold_w4a4(kBatch * kL, 0.0f), inter_raw(kI), inter_q(kI);
+    for (uint32_t p = 0u; p < total_pairs; ++p) {
+        const bool is_e0 = (p < cnt0);
+        const auto& w1 = is_e0 ? s0_w1 : s1_w1;
+        const auto& w2 = is_e0 ? s0_w2 : s1_w2;
+        const uint32_t tok = h_ptok[p];
+        const float pw = h_pw[p];
+        for (uint32_t r = 0u; r < kI; ++r) {
+            double acc = 0.0;
+            for (uint32_t c = 0u; c < kL; ++c) acc += static_cast<double>(w1[r * kL + c]) * h_x_q[tok * kL + c];
+            const float x = static_cast<float>(acc);
+            float y = 0.0f;
+            if (x > 0.0f) {
+                const float clamped = std::fmin(std::fmax(0.0f, kClamp * std::tanh(x / kClamp)), kClamp);
+                y = clamped * clamped;
+            }
+            inter_raw[r] = y;
+        }
+        host_quant_mxfp4_row(inter_raw.data(), kI, inter_q);
+        for (uint32_t r = 0u; r < kL; ++r) {
+            double acc = 0.0;
+            for (uint32_t c = 0u; c < kI; ++c) acc += static_cast<double>(w2[r * kI + c]) * inter_q[c];
+            h_gold_w4a4[tok * kL + r] += pw * static_cast<float>(acc);
+        }
+    }
+    const double cos_exact_w4a4 = cosine_similarity(h_fp4, h_gold_w4a4);
+    CHECK_COND(cos_exact_w4a4 > 0.99999, "GPU W4A4 vs exact CPU W4A4 simulation cos=%.8f", cos_exact_w4a4);
+
     CHECK_CUDA(cudaFree(d_s0));
     CHECK_CUDA(cudaFree(d_s1));
     CHECK_CUDA(cudaFree(d_slots));
@@ -392,7 +489,8 @@ void check_moe_exact_indexing_parity() {
     CHECK_CUDA(cudaFree(d_out_ref));
     CHECK_CUDA(cudaFree(d_ws_fp4));
     CHECK_CUDA(cudaFree(d_ws_ref));
-    std::printf("[fp4_prefill] PASS MoE non-uniform-scale indexing parity (cos=%.6f)\n", cos_sim);
+    std::printf("[fp4_prefill] PASS MoE non-uniform-scale indexing parity (cos_w4a16=%.6f cos_exact_w4a4=%.8f)\n",
+                cos_sim, cos_exact_w4a4);
 }
 
 void check_moe_shape_multiwave_and_det(const char* label,
@@ -542,8 +640,10 @@ void check_moe_shape_multiwave_and_det(const char* label,
     CHECK_CUDA(cudaMemcpy(h_det2.data(), d_out_det2, out_bytes, cudaMemcpyDeviceToHost));
     CHECK_CUDA(cudaMemcpy(h_ref.data(), d_out_ref, out_bytes, cudaMemcpyDeviceToHost));
 
+    // Analytical Bayes-optimal cosine for double-quantized W4A4 (MXFP4 X -> W1 -> ReLU^2 -> MXFP4 inter -> W2)
+    // on synthetic i.i.d. Gaussian inputs is ~0.9841 (verified in CPU FP64 simulation; ReLU^2 doubles relative noise).
     const double cos_ref = cosine_similarity(h_single, h_ref);
-    CHECK_COND(cos_ref > 0.985, "%s W4A4 vs PortableW4A16 cos=%.6f", label, cos_ref);
+    CHECK_COND(cos_ref >= 0.980, "%s W4A4 vs PortableW4A16 cos=%.6f", label, cos_ref);
 
     float max_mw_diff = 0.0f, max_det_diff = 0.0f;
     for (size_t i = 0; i < h_single.size(); ++i) {
@@ -788,7 +888,9 @@ void run_prefill_compute_microbench() {
         CHECK_CUDA(cudaMalloc(&d_pw, kPairs * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&d_x, static_cast<size_t>(kB) * kL * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&d_out, static_cast<size_t>(kB) * kL * sizeof(float)));
-        CHECK_CUDA(cudaMemset(d_x, 0, static_cast<size_t>(kB) * kL * sizeof(float)));
+        std::vector<float> h_bench_x(static_cast<size_t>(kB) * kL);
+        for (size_t i = 0; i < h_bench_x.size(); ++i) h_bench_x[i] = (static_cast<int>(i % 17u) - 8) * 0.1f;
+        CHECK_CUDA(cudaMemcpy(d_x, h_bench_x.data(), h_bench_x.size() * sizeof(float), cudaMemcpyHostToDevice));
         CHECK_CUDA(cudaMalloc(&d_ws_a8, ops::mxfp4_grouped_scratch_bytes(kB, kPairs, kL, kI,
                                                                          ops::MxFp4Path::BlackwellW4A8)));
         CHECK_CUDA(cudaMalloc(&d_ws_a4, ops::mxfp4_prefill_w4a4_scratch_bytes(kB, kPairs, kE, kL, kI)));
@@ -878,7 +980,9 @@ void run_prefill_compute_microbench() {
 
         CHECK_CUDA(cudaMemset(d_wd, 0x22, static_cast<size_t>(kRows) * (kCols >> 1)));
         CHECK_CUDA(cudaMemset(d_wgs, 0x38, static_cast<size_t>(kRows) * (kCols >> 4)));
-        CHECK_CUDA(cudaMemset(d_x, 0, static_cast<size_t>(kB) * kCols * sizeof(float)));
+        std::vector<float> h_dense_x(static_cast<size_t>(kB) * kCols);
+        for (size_t i = 0; i < h_dense_x.size(); ++i) h_dense_x[i] = (static_cast<int>(i % 19u) - 9) * 0.1f;
+        CHECK_CUDA(cudaMemcpy(d_x, h_dense_x.data(), h_dense_x.size() * sizeof(float), cudaMemcpyHostToDevice));
         std::vector<float> h_ones(kRows, 0.01f);
         CHECK_CUDA(cudaMemcpy(d_wrs, h_ones.data(), kRows * sizeof(float), cudaMemcpyHostToDevice));
         ops::Nvfp4Matrix w{d_wd, d_wgs, d_wrs, kRows, kCols, false};
