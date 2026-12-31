@@ -2443,6 +2443,22 @@ bool Qwen4Weights::load(const std::string& model_dir,
                         });
                 }
 
+                // Tasks without a host-buffer override read through ar.tensor_ptr(), which maps this
+                // shard. The pack reader above map/unmaps the same ShardInfo concurrently and
+                // SafeTensorsArchive has no locking, so an unmap landing mid-quantize would leave
+                // tensor_ptr()'s pointer dangling (AV). Serialize instead: when dense tasks cannot
+                // read from dense_buf, finish this shard's expert/embed IO before touching the
+                // archive mapping. Shards served from dense_buf never touch ar here and keep the
+                // IO/GPU overlap unchanged.
+                if (!have_dense_buf && io_pack_thread.joinable()) {
+                    io_pack_thread.join();
+                    std::fprintf(stderr, "[extensa] shard %u: serialized expert IO before fallback dense reads\n", s);
+                    if (!pack_ok) {
+                        err = pack_err;
+                        return false;
+                    }
+                }
+
                 const auto td0 = Clock::now();
                 bool dense_ok = true;
                 for (size_t i = 0; i < dtasks.size(); ++i) {
