@@ -381,6 +381,8 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
 bool Mistral5Engine::route(const Block& b, const float* x, uint32_t layer, uint32_t n, std::string& err) {
     if (&b == &mtp_ && mtp_hot_quant_active_ && mtp_hot_plan_.format != MtpExpertQuantFormat::MxFp4)
         return mtp_route_hot_q2_q3(x, err);
+    if (doorbell_capturing_ && &b != &mtp_)
+        return queue_doorbell_experts(b, x, layer, n, err);
     if (gpu_route_ && (n == 1 || verifying_))
         return queue_experts(b, x, layer, n, err);
     auto& m = cfg_.moe;
@@ -713,7 +715,546 @@ bool Mistral5Engine::route_hybrid_verify(uint32_t base, uint32_t layer, uint32_t
     return cuda_event_record(done_, s, err) && (!serial_ || cuda_event_sync(done_, err));
 }
 
+bool Mistral5Engine::ensure_doorbell_and_graphs_init(std::string& err) {
+    if (doorbell_.init_attempted)
+        return true;
+    doorbell_.init_attempted = true;
+
+    doorbell_.last_moe_block_idx = UINT32_MAX;
+    for (size_t j = blocks_.size(); j-- > 0u;) {
+        if (cfg_.blocks[j].ffn == FfnKind::Moe) {
+            doorbell_.last_moe_block_idx = static_cast<uint32_t>(j);
+            break;
+        }
+    }
+
+    uint64_t vram_free = 0ull, vram_total = 0ull;
+    std::string qerr;
+    if (!query_vram_usage(vram_free, vram_total, qerr)) {
+        vram_total = 0ull;
+        vram_free = 0ull;
+    }
+
+    auto parse_tri = [](const char* v) -> int {
+        if (!v || !*v) return -1;
+        if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0) return -1;
+        return std::atoi(v) != 0 ? 1 : 0;
+    };
+    auto parse_int = [](const char* v, int def) -> int {
+        return (v && *v) ? std::atoi(v) : def;
+    };
+    auto parse_i64 = [](const char* v, int64_t def) -> int64_t {
+        return (v && *v) ? std::strtoll(v, nullptr, 10) : def;
+    };
+
+    const char* ml_env = std::getenv("CUDA_MODULE_LOADING");
+    const bool module_loading_lazy =
+        (ml_env != nullptr && (std::strcmp(ml_env, "LAZY") == 0 || std::strcmp(ml_env, "lazy") == 0));
+    const bool legacy_moe = (gpu::mxfp4_decode_moe_mode() == gpu::MxFp4DecodeMoeMode::Legacy);
+
+    const DoorbellGraphPolicy pol = resolve_doorbell_graph_policy(
+        vram_total, three_tier_compact_, gpu_route_, serial_, legacy_moe, module_loading_lazy,
+        cfg_.moe.num_experts,
+        parse_tri(std::getenv("EXTENSA_M5_DOORBELL_GRAPH")),
+        parse_tri(std::getenv("EXTENSA_DECODE_GRAPH")),
+        parse_int(std::getenv("EXTENSA_M5_GRAPH_POOL_MIB"), 0),
+        parse_i64(std::getenv("EXTENSA_M5_DOORBELL_TIMEOUT_US"), 0),
+        parse_int(std::getenv("EXTENSA_M5_DOORBELL_AHEAD_KB"), -1),
+        parse_int(std::getenv("EXTENSA_M5_VERIFY_GRAPH_MAX_BATCH"), 0));
+
+    doorbell_.policy = pol;
+    const uint64_t min_free_floor = (vram_total <= (12ull << 30) + (512ull << 20)) ? (64ull << 20) : (128ull << 20);
+    doorbell_.pool_budget.configure(pol.graph_pool_cap_bytes, min_free_floor);
+    verify_graph_max_batch_ = std::min<uint32_t>(pol.verify_graph_max_batch, std::max<uint32_t>(1u, window_rows()));
+
+    // Dedicated idle-tail promote_stream for 3-tier demote=ssd async H2D promotions (DEAD_ENDS #2/#41).
+    if (three_tier_compact_ && !serial_ && tier_mgr_.active_vram_slots() > 0u && cache_.base() != nullptr) {
+        std::string promo_err;
+        if (!doorbell_.init_promote_stream(layout_.slot_bytes, promo_err)) {
+            std::fprintf(stderr, "[m5] promote_stream init skipped (using sync promotions): %s\n", promo_err.c_str());
+        }
+    }
+
+    // Decouple 3-tier hybrid doorbell CUDA graphs (`moeg` + `AheadArg`) from `!io_base_`.
+    if (three_tier_compact_ && pol.doorbell_enabled && cfg_.num_moe_layers > 0u && dev_slots_ != nullptr) {
+        const uint32_t max_db_batch =
+            std::min<uint32_t>({std::max<uint32_t>(1u, verify_graph_max_batch_), window_rows(), kDoorbellMaxBatch});
+        std::string db_err;
+        bool ok = doorbell_.init_doorbell(cfg_.num_moe_layers, max_db_batch, cfg_.moe.top_k,
+                                          cfg_.moe.expert_latent_dim, stream_, db_err);
+        if (ok && !graphs_.is_initialized()) {
+            ok = graphs_.init(kMaxGraphBuckets, db_err);
+        }
+        if (ok) {
+            doorbell_graph_ = true;
+            graph_ = true;
+            verify_graph_ = (max_db_batch >= 2u);
+            slots_dirty_ = true;
+        } else {
+            doorbell_.release();
+            if (three_tier_compact_ && !serial_ && tier_mgr_.active_vram_slots() > 0u && cache_.base() != nullptr) {
+                std::string promo_err;
+                (void)doorbell_.init_promote_stream(layout_.slot_bytes, promo_err);
+            }
+            std::fprintf(stderr, "[m5] doorbell graph init failed (using eager hybrid): %s\n", db_err.c_str());
+        }
+        (void)err;
+        return true;
+    }
+
+    // 2-tier / all-VRAM: unlock 16 GB bounded graphs + V=16/32 verify buckets when policy allows.
+    if (!three_tier_compact_ && gpu_route_ && !serial_) {
+        if (pol.decode_graph_enabled && !graph_) {
+            std::string g_err;
+            if (graphs_.is_initialized() || graphs_.init(kMaxGraphBuckets, g_err)) {
+                graph_ = true;
+                verify_graph_ = pol.verify_graph_enabled;
+            }
+        } else if (!pol.decode_graph_enabled) {
+            graph_ = false;
+            verify_graph_ = false;
+        }
+    }
+    (void)err;
+    return true;
+}
+
+kernels::DoorbellAheadArg Mistral5Engine::next_block_ahead_arg(size_t block_idx) const noexcept {
+    DoorbellAheadArg arg{};
+    const uint32_t cap = doorbell_.policy.ahead_prefetch_bytes;
+    if (cap == 0u || block_idx >= blocks_.size())
+        return arg;
+
+    auto matrix_payload = [](const Matrix& m, uint32_t& out_bytes) -> const uint8_t* {
+        if (m.bf != nullptr) {
+            out_bytes = static_cast<uint32_t>(
+                std::min<uint64_t>(uint64_t(m.rows) * m.cols * sizeof(uint16_t), kDoorbellMaxAheadBytes));
+            return reinterpret_cast<const uint8_t*>(m.bf);
+        }
+        if (m.q6_256.blocks != nullptr) {
+            out_bytes = static_cast<uint32_t>(
+                std::min<uint64_t>(uint64_t(m.rows) * (m.cols / 256u) * 200ull, kDoorbellMaxAheadBytes));
+            return reinterpret_cast<const uint8_t*>(m.q6_256.blocks);
+        }
+        if (m.q6.blocks != nullptr) {
+            out_bytes = static_cast<uint32_t>(
+                std::min<uint64_t>(uint64_t(m.rows) * (m.cols / 1024u) * 800ull, kDoorbellMaxAheadBytes));
+            return reinterpret_cast<const uint8_t*>(m.q6.blocks);
+        }
+        if (m.nvfp4.data != nullptr) {
+            out_bytes = static_cast<uint32_t>(
+                std::min<uint64_t>(uint64_t(m.rows) * (m.cols / 2u), kDoorbellMaxAheadBytes));
+            return m.nvfp4.data;
+        }
+        if (m.mx.data != nullptr) {
+            out_bytes = static_cast<uint32_t>(
+                std::min<uint64_t>(uint64_t(m.rows) * m.cols, kDoorbellMaxAheadBytes));
+            return m.mx.data;
+        }
+        return nullptr;
+    };
+
+    // Prefetch the immediately following VRAM projection: current block's `up` (or next block's mixer).
+    uint32_t bytes = 0u;
+    const uint8_t* ptr = nullptr;
+    if (blocks_[block_idx].up_exact != nullptr) {
+        ptr = reinterpret_cast<const uint8_t*>(blocks_[block_idx].up_exact);
+        bytes = static_cast<uint32_t>(
+            std::min<uint64_t>(uint64_t(cfg_.dim) * layout_.latent_dim * sizeof(uint16_t), kDoorbellMaxAheadBytes));
+    } else {
+        ptr = matrix_payload(blocks_[block_idx].up, bytes);
+    }
+    if (ptr == nullptr && block_idx + 1u < blocks_.size()) {
+        const auto& nb = blocks_[block_idx + 1u];
+        ptr = nb.state ? matrix_payload(nb.qkv_gate, bytes) : matrix_payload(nb.wq, bytes);
+    }
+    if (ptr != nullptr && bytes > 0u) {
+        arg.ptr = ptr;
+        arg.bytes = std::min<uint32_t>(bytes, cap);
+    }
+    return arg;
+}
+
+bool Mistral5Engine::queue_doorbell_experts(const Block& b, const float* x, uint32_t layer, uint32_t n,
+                                            std::string& err) {
+    const auto& m = cfg_.moe;
+    const uint32_t k = m.top_k;
+    auto s = moe_aux_stream_;
+
+    gpu::Q8_1Vec rq{};
+    const gpu::Q8_1Vec* rq_ptr = nullptr;
+    if (x == route_x_ && !bulk_n_ && route_x_q8_buf_ && gpu::q6_dp4a_enabled() &&
+        (n == 1u || (verifying_ && n <= 8u))) {
+        rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, n, cfg_.dim, false);
+        rq_ptr = &rq;
+    }
+    const float* rx_rht = (x == route_x_ && !bulk_n_) ? route_x_rht_ : nullptr;
+    const bool score_space = (m.router_bias_space == RouterBiasSpace::Score);
+
+    if (!cuda_event_record(ready_, stream_, err) || !cuda_stream_wait_event(s, ready_, err) ||
+        !gpu::router_gate_gemv_bf16_f32(b.gate, x, router_, n, m.num_experts, cfg_.dim, s, err) ||
+        !linear(b.down, x, latent_, n, err, s, rq_ptr, rx_rht))
+        return false;
+
+    if (!kernels::moe_router_and_plan_e512(
+            router_, b.bias, dev_slots_ + cfg_.expert_slot_id(layer, 0), latent_, doorbell_.dev_step_gen(),
+            doorbell_.dev_slot_base(layer), doorbell_.slot_layout(), n, m.num_experts, k, layout_.latent_dim,
+            score_space, m.routed_scale, routes_, route_w_, unique_, off_, count_, pair_tok_, pair_pos_,
+            doorbell_.dev_hit_weights(), num_unique_, doorbell_.dev_has_miss(layer), doorbell_.dev_has_gpu_hits(layer),
+            s, err))
+        return false;
+
+    const uint32_t max_unique = std::min(m.num_experts, n * k);
+    if (!gpu::mxfp4_experts_grouped_decode_tc(unique_, off_, count_, max_unique, pair_tok_, pair_pos_,
+                                              doorbell_.dev_hit_weights(), latent_, experts_, gpu_, n, k, layout_,
+                                              cfg_.squared_relu_tanh_clamp_scale, s, err, true, num_unique_))
+        return false;
+
+    return cuda_event_record(done_, s, err);
+}
+
+bool Mistral5Engine::finish_doorbell_moe(const Block& b, size_t block_idx, uint32_t layer, uint32_t n,
+                                         std::string& err) {
+    if (!cuda_stream_wait_event(stream_, done_, err))
+        return false;
+    if (!kernels::moe_sum_rmsnorm_doorbell(
+            gpu_, doorbell_.dev_y_cpu_out(layer), nullptr, b.latent_norm, normalized_,
+            doorbell_.dev_bell_ptr(layer), doorbell_.dev_ctrl(), doorbell_.dev_step_gen(),
+            doorbell_.dev_has_miss(layer), doorbell_.dev_has_gpu_hits(layer), next_block_ahead_arg(block_idx), layer,
+            n, layout_.latent_dim, cfg_.norm_eps, doorbell_.policy.timeout_us, stream_, err))
+        return false;
+
+    auto up = b.up.bf ? b.up.bf : b.up_exact;
+    if (!up) {
+        if (b.up.mx.data) {
+            if (!blas_.dequant_mxfp8_to_bf16(b.up.mx, ws_w_, stream_, err))
+                return false;
+        } else if (b.up.q6_256.blocks) {
+            if (!blas_.dequant_q6_256_to_bf16(b.up.q6_256, ws_w_, stream_, err))
+                return false;
+        } else if (b.up.nvfp4.data) {
+            if (!blas_.dequant_nvfp4_to_bf16(b.up.nvfp4, ws_w_, stream_, err))
+                return false;
+        } else if (!blas_.dequant_q6_to_bf16(b.up.q6, ws_w_, stream_, err)) {
+            return false;
+        }
+        up = ws_w_;
+    }
+    return ops::moe_up_proj_add_shared_m5(up, normalized_, delta_, x_, n, cfg_.dim, layout_.latent_dim, stream_, err);
+}
+
+bool Mistral5Engine::pump_doorbell_layers(size_t begin, size_t end, uint32_t n, uint32_t gen, std::string& err) {
+    // Non-blocking flush guarantees WDDM / Linux command queues have submitted the graph before spinning.
+    if (!kernels::doorbell_flush_stream(stream_, err))
+        return false;
+
+    const auto& m = cfg_.moe;
+    const uint32_t k = m.top_k;
+    const uint32_t E = m.num_experts;
+    const uint32_t L = layout_.latent_dim;
+    const uint32_t I = layout_.expert_hidden_dim;
+    auto& sc = round_scratch();
+    auto* ctrl = doorbell_.host_ctrl();
+
+    if (ram_resident_mask_.size() < E)
+        ram_resident_mask_.resize(E);
+
+    constexpr auto kHostWatchdog = std::chrono::seconds(10);
+
+    for (size_t j = begin; j < end; ++j) {
+        if (cfg_.blocks[j].ffn != FfnKind::Moe)
+            continue;
+        const uint32_t layer = cfg_.blocks[j].moe_index;
+        const uint32_t base = cfg_.expert_slot_id(layer, 0);
+        auto* route_hdr = doorbell_.host_route_hdr(layer);
+        auto* bell_hdr = doorbell_.host_bell_hdr(layer);
+
+        // 1. Wait for GPU moe_router_and_plan_e512 to publish this layer's route_seq == gen.
+        std::atomic_ref<uint32_t> route_seq_ref(route_hdr->route_seq);
+        if (route_seq_ref.load(std::memory_order_acquire) != gen) {
+            const auto t_start = SteadyClock::now();
+            for (uint32_t spins = 1u; route_seq_ref.load(std::memory_order_acquire) != gen; ++spins) {
+                extensa::kit::cpu_spin_pause();
+                if ((spins & 0x3FFu) == 0u) {
+                    if (std::atomic_ref<uint32_t>(ctrl->gpu_timeout).load(std::memory_order_acquire) != 0u) {
+                        err = "doorbell GPU timeout at layer " + std::to_string(ctrl->timeout_layer);
+                        return false;
+                    }
+                    if ((spins & 0xFFFFFu) == 0u && (SteadyClock::now() - t_start) > kHostWatchdog) {
+                        err = "host timed out waiting for doorbell route at layer " + std::to_string(layer);
+                        return false;
+                    }
+                }
+            }
+        }
+
+        const uint32_t pairs = n * k;
+        const int32_t* ids_ptr = doorbell_.host_ids(layer);
+        const float* weights_ptr = doorbell_.host_weights(layer);
+        const uint32_t miss_pairs = route_hdr->miss_pair_count;
+
+        // 2. Update B7 LRFU tier statistics (and clean hook point for L-3/L-1 lookahead integration).
+        tier_mgr_.classify_layer_picks(layer, ids_ptr, pairs, sc.vram_hits, sc.ram_hits, sc.ssd_misses);
+
+        const uint32_t hit_pairs = (pairs >= miss_pairs) ? (pairs - miss_pairs) : 0u;
+        stats_.expert_cache_hits += hit_pairs;
+        stats_.expert_cache_misses += miss_pairs;
+        stats_.decode_expert_hits += hit_pairs;
+        stats_.decode_expert_misses += miss_pairs;
+
+        // 100% VRAM hit layer: GPU bypassed the doorbell spin-wait, so advance immediately to next layer.
+        if (miss_pairs == 0u)
+            continue;
+
+        // 3. Pure host CPU miss evaluation — ZERO CUDA API calls allowed while GPU waits on bell!
+        for (uint32_t e = 0u; e < E; ++e)
+            ram_resident_mask_[e] = (tier_mgr_.tier_of(base + e) == extensa::kit::ExpertTier::Ram) ? 1u : 0u;
+
+        if (!plan_hybrid_verify_routes(n, k, E, ids_ptr, weights_ptr, slots_.data() + base,
+                                       ram_resident_mask_.data(), hybrid_route_plan_, err))
+            return false;
+
+        if (!hybrid_route_plan_.nvme_unique_experts.empty()) {
+            const uint32_t n_miss = static_cast<uint32_t>(hybrid_route_plan_.nvme_unique_experts.size());
+            miss_gids_scratch_.resize(n_miss);
+            for (uint32_t i = 0u; i < n_miss; ++i)
+                miss_gids_scratch_[i] = base + hybrid_route_plan_.nvme_unique_experts[i];
+            const auto t_nvme0 = SteadyClock::now();
+            if (!tier_mgr_.fetch_and_admit_cold_misses(cold_reader_, miss_gids_scratch_.data(), n_miss,
+                                                       miss_handles_scratch_, err))
+                return false;
+            sc.nvme_miss_ms += std::chrono::duration<double, std::milli>(SteadyClock::now() - t_nvme0).count();
+            round_ssd_misses_ += n_miss;
+        }
+
+        const uint32_t u_cpu = static_cast<uint32_t>(hybrid_route_plan_.cpu_unique_experts.size());
+        float* y_cpu_dst = doorbell_.host_y_cpu_out(layer);
+        const size_t out_floats = static_cast<size_t>(n) * L;
+        if (u_cpu == 0u) {
+            std::fill_n(y_cpu_dst, out_floats, 0.0f);
+        } else {
+            cpu_compact_ptrs_.resize(u_cpu);
+            for (uint32_t u = 0u; u < u_cpu; ++u) {
+                const uint32_t gid = base + hybrid_route_plan_.cpu_unique_experts[u];
+                const uint8_t* ptr = tier_mgr_.ram_record_ptr(gid);
+                if (!ptr) {
+                    if (!tier_mgr_.fetch_and_admit_cold_misses(cold_reader_, &gid, 1u, miss_handles_scratch_, err))
+                        return false;
+                    ptr = tier_mgr_.ram_record_ptr(gid);
+                    if (!ptr) {
+                        err = "pump_doorbell_layers: compact RAM pointer missing after admission";
+                        return false;
+                    }
+                }
+                cpu_compact_ptrs_[u] = ptr;
+            }
+
+            const float* x_lat = doorbell_.host_latent_in(layer);
+            const auto t_cpu0 = SteadyClock::now();
+            if (u_cpu <= gpu::kCpuMxfp4MaxGroupedExperts) {
+                cpu_.compute_grouped_compact(
+                    cpu_compact_ptrs_.data(), hybrid_route_plan_.cpu_unique_off.data(),
+                    hybrid_route_plan_.cpu_unique_cnt.data(), u_cpu, hybrid_route_plan_.cpu_pair_tok.data(),
+                    hybrid_route_plan_.cpu_pair_w.data(), x_lat, y_cpu_dst, n, L, I,
+                    cfg_.squared_relu_tanh_clamp_scale);
+            } else {
+                std::fill_n(y_cpu_dst, out_floats, 0.0f);
+                sc.cpu_chunk_partial.resize(out_floats);
+                for (uint32_t u0 = 0u; u0 < u_cpu; u0 += gpu::kCpuMxfp4MaxGroupedExperts) {
+                    const uint32_t uc = std::min(gpu::kCpuMxfp4MaxGroupedExperts, u_cpu - u0);
+                    float* chunk_dst = (u0 == 0u) ? y_cpu_dst : sc.cpu_chunk_partial.data();
+                    cpu_.compute_grouped_compact(
+                        cpu_compact_ptrs_.data() + u0, hybrid_route_plan_.cpu_unique_off.data() + u0,
+                        hybrid_route_plan_.cpu_unique_cnt.data() + u0, uc,
+                        hybrid_route_plan_.cpu_pair_tok.data(), hybrid_route_plan_.cpu_pair_w.data(),
+                        x_lat, chunk_dst, n, L, I, cfg_.squared_relu_tanh_clamp_scale);
+                    if (u0 > 0u) {
+                        for (size_t idx = 0u; idx < out_floats; ++idx)
+                            y_cpu_dst[idx] += sc.cpu_chunk_partial[idx];
+                    }
+                }
+            }
+            sc.cpu_miss_ms += std::chrono::duration<double, std::milli>(SteadyClock::now() - t_cpu0).count();
+        }
+
+        // 4. Release-store bell_seq = gen so GPU's ld.acquire.sys wakes and reads coherent y_cpu_dst.
+        std::atomic_ref<uint32_t>(bell_hdr->bell_seq).store(gen, std::memory_order_release);
+
+        if (std::atomic_ref<uint32_t>(ctrl->gpu_timeout).load(std::memory_order_acquire) != 0u) {
+            err = "doorbell GPU timeout at layer " + std::to_string(ctrl->timeout_layer);
+            return false;
+        }
+    }
+
+    if (std::atomic_ref<uint32_t>(ctrl->gpu_timeout).load(std::memory_order_acquire) != 0u) {
+        err = "doorbell GPU timeout at layer " + std::to_string(ctrl->timeout_layer);
+        return false;
+    }
+    return true;
+}
+
+bool Mistral5Engine::launch_tail_promotions_async(void* wait_stream, std::string& err) {
+    if (!three_tier_compact_ || !doorbell_.is_promote_ready() || serial_ || !tier_mgr_.demote_to_ssd() ||
+        tier_mgr_.active_vram_slots() == 0u || !cache_.base() || tier_mgr_.vacated_vram_count() > 0u ||
+        doorbell_.promote_in_flight || doorbell_.promote_stage_host() == nullptr)
+        return true;
+
+    tier_mgr_.plan_tail_promotions(round_ssd_misses_, promo_moves_);
+    if (promo_moves_.empty()) {
+        promoted_this_round_ = true;
+        return true;
+    }
+
+    const uint32_t active_slots = tier_mgr_.active_vram_slots();
+    uint32_t batch_cnt = 0u;
+    for (const auto& mv : promo_moves_) {
+        if (batch_cnt >= kDoorbellPromoMaxMoves)
+            break;
+        if (mv.demote_evicted_to_ram)
+            continue;
+        if (mv.promote_gid >= slots_.size() || mv.vram_slot >= active_slots)
+            continue;
+        if (tier_mgr_.tier_of(mv.promote_gid) != extensa::kit::ExpertTier::Ram)
+            continue;
+        if (mv.evict_gid >= 0) {
+            const uint32_t ev_u = static_cast<uint32_t>(mv.evict_gid);
+            if (ev_u >= slots_.size() ||
+                tier_mgr_.tier_of(ev_u) != extensa::kit::ExpertTier::Vram ||
+                tier_mgr_.vram_slot_of(ev_u) != static_cast<int32_t>(mv.vram_slot) ||
+                (ev_u < pinned_slot_.size() && pinned_slot_[ev_u] != 0u))
+                continue;
+        }
+        bool dup = false;
+        for (uint32_t idx = 0u; idx < batch_cnt; ++idx) {
+            if (doorbell_.promote_pending[idx].mv.promote_gid == mv.promote_gid ||
+                doorbell_.promote_pending[idx].mv.vram_slot == mv.vram_slot) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup)
+            continue;
+        const uint32_t live_handle = tier_mgr_.ram_handle_of(mv.promote_gid);
+        if (live_handle == extensa::kit::CompactRamArena::kInvalidSlot)
+            continue;
+        doorbell_.promote_pending[batch_cnt++] = PendingPromoteMove{mv, live_handle, 0u};
+    }
+    if (batch_cnt == 0u) {
+        promoted_this_round_ = true;
+        return true;
+    }
+
+    uint8_t* stage_base = doorbell_.promote_stage_host();
+    cold_reader_.parallel_for(batch_cnt, [&](uint32_t i) {
+        uint8_t* dst = stage_base + static_cast<size_t>(i) * layout_.slot_bytes;
+        if (tier_mgr_.ram_arena().expand_to_canonical(doorbell_.promote_pending[i].live_handle, dst,
+                                                      layout_.slot_bytes))
+            doorbell_.promote_pending[i].expanded = 1u;
+    });
+
+    // Wait strictly after the last MoE block has completed on BOTH moe_aux_stream_ and stream_
+    // (wait_stream has already joined done_ from moe_aux_stream_).
+    if (!cuda_event_record(doorbell_.promote_ready_event(), wait_stream, err) ||
+        !cuda_stream_wait_event(doorbell_.promote_stream(), doorbell_.promote_ready_event(), err))
+        return false;
+
+    auto commit_queued_prefix = [&](uint32_t limit) {
+        if (limit == 0u)
+            return;
+        std::string sync_ignored;
+        if (cuda_stream_sync(doorbell_.promote_stream(), sync_ignored)) {
+            for (uint32_t j = 0u; j < limit; ++j) {
+                if (!doorbell_.promote_pending[j].expanded)
+                    continue;
+                auto live_mv = doorbell_.promote_pending[j].mv;
+                live_mv.ram_handle = doorbell_.promote_pending[j].live_handle;
+                uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(live_mv.vram_slot) * layout_.slot_bytes;
+                if (tier_mgr_.commit_promotion(live_mv, nullptr, 0u)) {
+                    if (live_mv.evict_gid >= 0 && static_cast<size_t>(live_mv.evict_gid) < slots_.size())
+                        slots_[static_cast<size_t>(live_mv.evict_gid)] = nullptr;
+                    slots_[live_mv.promote_gid] = vram_dst;
+                    slots_dirty_ = true;
+                }
+            }
+        }
+    };
+
+    uint32_t queued = 0u;
+    for (uint32_t i = 0u; i < batch_cnt; ++i) {
+        if (!doorbell_.promote_pending[i].expanded)
+            continue;
+        uint8_t* vram_dst =
+            cache_.base() + static_cast<uint64_t>(doorbell_.promote_pending[i].mv.vram_slot) * layout_.slot_bytes;
+        const uint8_t* host_src = stage_base + static_cast<size_t>(i) * layout_.slot_bytes;
+        if (!cuda_copy_h2d_async(vram_dst, host_src, layout_.slot_bytes, doorbell_.promote_stream(), err)) {
+            // Sync promote_stream and commit [0..i-1] into BOTH tier_mgr_ and slots_[] so
+            // already-overwritten VRAM slots stay 100% consistent with tier metadata.
+            commit_queued_prefix(i);
+            return false;
+        }
+        ++queued;
+    }
+    if (queued == 0u) {
+        promoted_this_round_ = true;
+        return true;
+    }
+    if (!cuda_event_record(doorbell_.promote_done_event(), doorbell_.promote_stream(), err)) {
+        // All [0..batch_cnt-1] copies were already queued; drain & commit them synchronously.
+        commit_queued_prefix(batch_cnt);
+        return false;
+    }
+    doorbell_.promote_pending_cnt = batch_cnt;
+    doorbell_.promote_in_flight = true;
+    promoted_this_round_ = true;
+    return true;
+}
+
+bool Mistral5Engine::drain_pending_promotions(std::string& err) {
+    if (!doorbell_.promote_in_flight)
+        return true;
+    const uint32_t cnt = doorbell_.promote_pending_cnt;
+    auto clear_on_err = [&](uint32_t from) {
+        for (uint32_t j = from; j < cnt; ++j) {
+            if (doorbell_.promote_pending[j].expanded && doorbell_.promote_pending[j].mv.evict_gid >= 0 &&
+                static_cast<size_t>(doorbell_.promote_pending[j].mv.evict_gid) < slots_.size())
+                slots_[static_cast<size_t>(doorbell_.promote_pending[j].mv.evict_gid)] = nullptr;
+        }
+        slots_dirty_ = true;
+        doorbell_.promote_in_flight = false;
+        doorbell_.promote_pending_cnt = 0u;
+    };
+    if (!cuda_event_sync(doorbell_.promote_done_event(), err)) {
+        clear_on_err(0u);
+        return false;
+    }
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (!doorbell_.promote_pending[i].expanded)
+            continue;
+        auto live_mv = doorbell_.promote_pending[i].mv;
+        live_mv.ram_handle = doorbell_.promote_pending[i].live_handle;
+        uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(live_mv.vram_slot) * layout_.slot_bytes;
+        if (!tier_mgr_.commit_promotion(live_mv, nullptr, 0u)) {
+            clear_on_err(i);
+            err = "drain_pending_promotions: commit_promotion failed after VRAM slot overwrite";
+            return false;
+        }
+        if (live_mv.evict_gid >= 0 && static_cast<size_t>(live_mv.evict_gid) < slots_.size())
+            slots_[static_cast<size_t>(live_mv.evict_gid)] = nullptr;
+        slots_[live_mv.promote_gid] = vram_dst;
+        slots_dirty_ = true;
+    }
+    doorbell_.promote_in_flight = false;
+    doorbell_.promote_pending_cnt = 0u;
+    return true;
+}
+
 bool Mistral5Engine::run_tail_promotions(std::string& err) {
+    if (doorbell_.promote_in_flight && !drain_pending_promotions(err))
+        return false;
+    if (promoted_this_round_) {
+        promoted_this_round_ = false;
+        return true;
+    }
     if (!three_tier_compact_ || tier_mgr_.active_vram_slots() == 0u || !cache_.base())
         return true;
     tier_mgr_.plan_tail_promotions(round_ssd_misses_, promo_moves_);
@@ -1030,7 +1571,7 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
     const bool resident_layer = layer < fully_resident_.size() && fully_resident_[layer] != 0u;
     if (!capturing_) {
         if (!resident_layer) {
-            const size_t limit = (n <= kVerifyGraphMaxBatch ? kMaxQueuedRoutes : kMaxQueuedRoutes / 2) - 1;
+            const size_t limit = (n <= 8u ? kMaxQueuedRoutes : kMaxQueuedRoutes / 2) - 1;
             const size_t keep = mailbox_.keep_budget_for_layer(layer, limit);
             if (!serve_routes(keep, true, err))
                 return false;
@@ -1147,6 +1688,14 @@ bool Mistral5Engine::serve_routes(size_t keep, bool block, std::string& err) {
 bool Mistral5Engine::finish_sync(std::string& err) {
     if (!cuda_stream_sync(stream_, err))
         return false;
+    if (doorbell_graph_ && doorbell_.is_doorbell_ready() &&
+        std::atomic_ref<uint32_t>(doorbell_.host_ctrl()->gpu_timeout).load(std::memory_order_acquire) != 0u) {
+        const uint32_t t_layer = doorbell_.host_ctrl()->timeout_layer;
+        abort_routes();
+        logits_valid_ = false;
+        err = "GPU doorbell timed out waiting for CPU experts at layer " + std::to_string(t_layer);
+        return false;
+    }
     if (!gpu_route_ || !mailbox_.gpu_timed_out())
         return true;
     abort_routes();
@@ -1161,6 +1710,20 @@ void Mistral5Engine::abort_routes() {
         cpu_.wait();
         cpu_pending_ = false;
         round_scratch().finish_cpu_timer();
+    }
+    if (doorbell_.is_doorbell_ready() || doorbell_.is_promote_ready()) {
+        // First unblock any GPU doorbell waiters so promote_ready_event on stream_ can complete.
+        if (doorbell_.host_ctrl() != nullptr) {
+            std::atomic_ref<uint32_t>(doorbell_.host_ctrl()->host_abort).store(1u, std::memory_order_release);
+        }
+        // Drain & commit any in-flight promote_stream H2D overwrites into BOTH tier_mgr_ and slots_[]
+        // BEFORE abort_and_reset clears promote_in_flight, preventing silent VRAM/metadata divergence.
+        if (doorbell_.promote_in_flight) {
+            std::string promo_ignored;
+            (void)drain_pending_promotions(promo_ignored);
+        }
+        doorbell_.abort_and_reset(stream_, moe_aux_stream_);
+        slots_dirty_ = true;
     }
     if (!gpu_route_)
         return;
@@ -1226,7 +1789,9 @@ bool Mistral5Engine::decode_experts(uint32_t base, std::string& err) {
     return cuda_event_record(done_, s, err) && (!serial_ || cuda_event_sync(done_, err));
 }
 
-bool Mistral5Engine::finish_moe(const Block& b, uint32_t n, std::string& err) {
+bool Mistral5Engine::finish_moe(const Block& b, uint32_t n, std::string& err, size_t block_idx, uint32_t moe_layer) {
+    if (doorbell_capturing_ && &b != &mtp_ && moe_layer != UINT32_MAX)
+        return finish_doorbell_moe(b, block_idx, moe_layer, n, err);
     const float* cpu = nullptr;
     if (cpu_pending_) {
         cpu_.wait();
@@ -1385,15 +1950,16 @@ bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
     }
     if (!shared_ffn(b, n, err))
         return false;
-    if (moe && !finish_moe(b, n, err))
+    if (moe && !finish_moe(b, n, err, j, desc.moe_index))
         return false;
     return write_and_prep_next(b.ffn, moe ? x_ : delta_);
 }
 
-// Replay blocks [begin, end) of a single-token (n==1) or verify (2<=n<=kVerifyGraphMaxBatch) step,
-// capturing on first use via kit::CudaGraphManager (zero std::function overhead on hot replay).
+// Replay blocks [begin, end) of a single-token (n==1) or verify (V in {2..8, 16, 32}) step,
+// capturing on first use via kit::CudaGraphManager with bounded VRAM pool enforcement.
 bool Mistral5Engine::run_graph(size_t begin, size_t end, uint32_t n, std::string& err) {
-    const GraphKey key{n, dsa_graph_active_ ? dsa_graph_mode_ : static_cast<uint8_t>(0u), verifying_};
+    const bool use_doorbell = doorbell_graph_ && doorbell_.is_doorbell_ready();
+    const GraphKey key{n, dsa_graph_active_ ? dsa_graph_mode_ : static_cast<uint8_t>(0u), verifying_, use_doorbell};
     const uint32_t seg = static_cast<uint32_t>(begin);
     if (seg >= kMaxGraphSegments || !graphs_.is_initialized()) {
         for (size_t j = begin; j < end; ++j)
@@ -1402,24 +1968,42 @@ bool Mistral5Engine::run_graph(size_t begin, size_t end, uint32_t n, std::string
         return true;
     }
 
-    size_t layers = 0;
-    for (size_t j = begin; j < end; ++j)
-        if (cfg_.blocks[j].ffn == FfnKind::Moe) {
-            const uint32_t ml = cfg_.blocks[j].moe_index;
-            if (!(ml < fully_resident_.size() && fully_resident_[ml]))
-                ++layers;
-        }
-    const size_t cap = (n == 1) ? kMaxQueuedRoutes : std::max<size_t>(layers, kMaxQueuedRoutes / 2);
-
     uint32_t cached_b = 0u, cached_e = 0u;
     const bool already_cached = graphs_.has_cached_segment(key, seg, cached_b, cached_e);
+    uint64_t free_before = 0ull, total_vram = 0ull;
+
     if (!already_cached && !graphs_.is_failed(key)) {
-        // Instantiation can need an idle device, so drain mailbox waiters & cold-cache H2D before capture.
-        if (!serve_routes(0, true, err) || !cuda_stream_sync(copy_stream_, err))
+        // Bounded graph pool VRAM gate (DEAD_ENDS #8): run THIS uncaptured segment eagerly
+        // without calling graphs_.mark_failed(key), so all already-captured segments of `key`
+        // continue replaying at full graph speed even past pos > 2048 multi-segment splits.
+        std::string qerr;
+        if (query_vram_usage(free_before, total_vram, qerr) && !doorbell_.pool_budget.can_capture(free_before)) {
+            for (size_t j = begin; j < end; ++j)
+                if (!run_block(j, n, err))
+                    return false;
+            return true;
+        }
+    }
+
+    if (!use_doorbell) {
+        size_t layers = 0;
+        for (size_t j = begin; j < end; ++j)
+            if (cfg_.blocks[j].ffn == FfnKind::Moe) {
+                const uint32_t ml = cfg_.blocks[j].moe_index;
+                if (!(ml < fully_resident_.size() && fully_resident_[ml]))
+                    ++layers;
+            }
+        const size_t cap = (n == 1) ? kMaxQueuedRoutes : std::max<size_t>(layers, kMaxQueuedRoutes / 2);
+        if (!already_cached && !graphs_.is_failed(key)) {
+            if (!serve_routes(0, true, err) || !cuda_stream_sync(copy_stream_, err))
+                return false;
+        }
+        if (!serve_routes(cap - std::min(cap, layers), true, err) || !upload_slots(err))
+            return false;
+    } else {
+        if (!upload_slots(err))
             return false;
     }
-    if (!serve_routes(cap - std::min(cap, layers), true, err) || !upload_slots(err))
-        return false;
 
     if (kv_pager_active_)
         kv_pager_.begin_graph_step();
@@ -1430,15 +2014,21 @@ bool Mistral5Engine::run_graph(size_t begin, size_t end, uint32_t n, std::string
 
     const uint64_t replays_before = graphs_.total_replays();
     auto record_fn = [&](std::string& e) -> bool {
-        const bool was_failed = graphs_.is_failed(key);
-        capturing_ = !was_failed;
+        // CRITICAL deadlock guard: ONLY emit doorbell kernels when stream_ is ACTUALLY capturing
+        // into a CUDA graph (if CudaGraphManager invokes record_fn eagerly on capture failure or
+        // is_failed(key), doorbell_capturing_ stays false so eager route_hybrid_verify runs instead).
+        const bool is_cap = !graphs_.is_failed(key) && kernels::doorbell_stream_is_capturing(stream_);
+        capturing_ = is_cap;
+        doorbell_capturing_ = use_doorbell && is_cap;
         for (size_t j = begin; j < end; ++j) {
             if (!run_block(j, n, e)) {
                 capturing_ = false;
+                doorbell_capturing_ = false;
                 return false;
             }
         }
         capturing_ = false;
+        doorbell_capturing_ = false;
         return true;
     };
     auto on_fail = [&](const GraphKey& fk, const std::string& cap_err) {
@@ -1446,23 +2036,37 @@ bool Mistral5Engine::run_graph(size_t begin, size_t end, uint32_t n, std::string
             verify_graph_ = false;
         else
             graph_ = verify_graph_ = false;
-        std::fprintf(stderr, "[m5] graph capture (B=%u, dsa=%u) failed, using eager: %s\n",
-                     fk.batch, unsigned(fk.dsa_mode), cap_err.c_str());
+        if (fk.doorbell && fk.batch == 1u)
+            doorbell_graph_ = false;
+        std::fprintf(stderr, "[m5] graph capture (B=%u, dsa=%u, db=%u) failed, using eager: %s\n",
+                     fk.batch, unsigned(fk.dsa_mode), unsigned(fk.doorbell), cap_err.c_str());
     };
     if (!graphs_.run_or_capture(key, seg, 0u, stream_, record_fn, err, 0u, moe_aux_stream_, on_fail))
         return false;
+
     if (graphs_.total_replays() > replays_before) {
         graphs_.set_segment_meta(key, seg, static_cast<uint32_t>(begin), static_cast<uint32_t>(end));
-        for (size_t j = begin; j < end; ++j)
-            if (cfg_.blocks[j].ffn == FfnKind::Moe) {
-                const uint32_t ml = cfg_.blocks[j].moe_index;
-                if (ml < fully_resident_.size() && fully_resident_[ml]) {
-                    stats_.expert_cache_hits += n * cfg_.moe.top_k;
-                    stats_.decode_expert_hits += n * cfg_.moe.top_k;
-                } else {
-                    mailbox_.push_route(ml, n);
+        if (!already_cached && free_before > 0ull) {
+            uint64_t free_after = 0ull, ignored_tot = 0ull;
+            std::string qerr;
+            if (query_vram_usage(free_after, ignored_tot, qerr))
+                doorbell_.pool_budget.record_capture(free_before, free_after);
+        }
+        if (use_doorbell) {
+            if (!pump_doorbell_layers(begin, end, n, active_doorbell_gen_, err))
+                return false;
+        } else {
+            for (size_t j = begin; j < end; ++j)
+                if (cfg_.blocks[j].ffn == FfnKind::Moe) {
+                    const uint32_t ml = cfg_.blocks[j].moe_index;
+                    if (ml < fully_resident_.size() && fully_resident_[ml]) {
+                        stats_.expert_cache_hits += n * cfg_.moe.top_k;
+                        stats_.decode_expert_hits += n * cfg_.moe.top_k;
+                    } else {
+                        mailbox_.push_route(ml, n);
+                    }
                 }
-            }
+        }
     }
     return true;
 }
@@ -1474,6 +2078,11 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
         err = "empty batch or context exceeded";
         return false;
     }
+    if (!doorbell_.init_attempted && !ensure_doorbell_and_graphs_init(err))
+        return false;
+    if (doorbell_.promote_in_flight && !drain_pending_promotions(err))
+        return false;
+    promoted_this_round_ = false;
     // Keep short non-bulk prefill chunks <= DFlash2Drafter::kMaxTapBatch (32) so every prompt token's
     // taps populate the DFlash2 sliding-window KV ring cleanly without truncation.
     if (dflash2_active_ && dflash2_ && !verifying_ && dump_last_hidden_path_.empty() &&
@@ -1554,9 +2163,13 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
         if (!wide_write_dual_read_rmsnorm(p, stream_, err))
             return false;
     }
-    const bool can_graph = ((n == 1 && !verifying_ && graph_) ||
-                            (verifying_ && verify_graph_ && n >= 2 && n <= kVerifyGraphMaxBatch)) &&
-                           graphs_.is_initialized();
+    const bool doorbell_can_n =
+        !doorbell_graph_ || (doorbell_.is_doorbell_ready() && n <= doorbell_.slot_layout().max_batch);
+    const bool can_graph =
+        doorbell_can_n &&
+        ((n == 1 && !verifying_ && graph_) ||
+         (verifying_ && verify_graph_ && kernels::is_verify_graph_bucket_batch(n, verify_graph_max_batch_))) &&
+        graphs_.is_initialized();
     const uint32_t pos_now = static_cast<uint32_t>(current_pos());
     const bool dense_dsa_ok = can_graph && (pos_now + n <= cfg_.dsa.topk) &&
                               ((pos_now + n <= kDsaSplitMinPos) || (pos_now >= kDsaSplitMinPos)) &&
@@ -1572,7 +2185,13 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
         if (!graphs_.update_params(gp, stream_, err))
             return false;
     }
-    const size_t max_seg_moe = (n == 1) ? kMaxQueuedRoutes : std::max<size_t>(1u, kMaxQueuedRoutes / 2);
+    if (can_graph && doorbell_graph_ && doorbell_.is_doorbell_ready()) {
+        doorbell_.reset_control_flags();
+        if (!upload_slots(err) || !doorbell_.advance_step_gen(stream_, active_doorbell_gen_, err))
+            return false;
+    }
+    const size_t max_seg_moe =
+        doorbell_graph_ ? blocks_.size() : ((n == 1) ? kMaxQueuedRoutes : std::max<size_t>(1u, kMaxQueuedRoutes / 2));
     for (size_t j = 0; j < blocks_.size();) {
         size_t end = j;
         if (can_graph) {
@@ -1589,9 +2208,18 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
                 ++end;
             }
         }
+        const size_t step_end = (end > j) ? end : (j + 1u);
         if (end > j ? !run_graph(j, end, n, err) : !run_block(j, n, err))
             return false;
-        j = std::max(end, j + 1);
+        // Launch idle-tail async promote_stream right after the last MoE block completes so H2D
+        // copies overlap tail dense blocks (M-M-) + readout + lm_head with 100% idle DDR5.
+        if (three_tier_compact_ && !promoted_this_round_ && doorbell_.last_moe_block_idx != UINT32_MAX &&
+            j <= doorbell_.last_moe_block_idx && doorbell_.last_moe_block_idx < step_end &&
+            (n == 1u || verifying_)) {
+            if (!launch_tail_promotions_async(stream_, err))
+                return false;
+        }
+        j = step_end;
         // Answer misses early while the GPU is still working on submitted layers.
         if (!serve_routes(0, false, err))
             return false;
@@ -1612,9 +2240,12 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
             return false;
         if (dflash2_active_ && !record_dflash2_final_tap(trunk_, n, err))
             return false;
-        if (verifying_)
-            return guard.finish(serve_routes(0, true, err) &&
-                                (!logits || linear(head_, trunk_, device_logits_, n, err, stream_, &head_q8)));
+        if (verifying_) {
+            const bool ok = serve_routes(0, true, err) &&
+                            (!logits || linear(head_, trunk_, device_logits_, n, err, stream_, &head_q8)) &&
+                            drain_pending_promotions(err);
+            return guard.finish(ok);
+        }
         if (dflash2_active_ && dflash2_) {
             if (n <= extensa::kit::DFlash2Drafter::kMaxTapBatch &&
                 !dflash2_->defer_commit(n, current_pos(), stream_, err))
@@ -1622,13 +2253,14 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
             if (logits && !linear(head_, trunk_ + size_t(n - 1u) * d, device_logits_, 1, err))
                 return false;
         } else if (mtp_active()) {
-            if (!catchup(tokens, err) || (logits && !linear(head_, last_hidden_, device_logits_, 1, err)))
+            if (!drain_pending_promotions(err) || !catchup(tokens, err) ||
+                (logits && !linear(head_, last_hidden_, device_logits_, 1, err)))
                 return false;
         }
     } else if (logits && (!readout(h_ + 3ull * (n - 1) * d, x_, 1) ||
                           !linear(head_, x_, device_logits_, 1, err, stream_, &head_q8)))
         return false;
-    if (!guard.finish(serve_routes(0, true, err)))
+    if (!guard.finish(serve_routes(0, true, err) && drain_pending_promotions(err)))
         return false;
     history_.insert(history_.end(), tokens.begin(), tokens.end());
     stats_.tokens_processed += n;
@@ -2715,9 +3347,9 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
                 }
             }
             if (take_lookup) {
-                // Avoid crossing the N=8 TC tile boundary for a single 9th token.
-                if (copied + 1u == 9u)
-                    copied = 7u;
+                // Align to captured verify graph buckets (V=8 avoids 9-row TC boundary; V=16 aligns level_==1).
+                copied = kernels::align_lookup_draft_for_verify_bucket(
+                    copied, verify_graph_ ? verify_graph_max_batch_ : 8u);
                 sc.reset_timers();
                 if (!verify(std::span(window).first(copied + 1u), p, recent, out, err, false, /*used_suffix=*/true))
                     return false;
