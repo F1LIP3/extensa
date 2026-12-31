@@ -1158,6 +1158,27 @@ bool Mistral5Engine::launch_tail_promotions_async(void* wait_stream, std::string
         !cuda_stream_wait_event(doorbell_.promote_stream(), doorbell_.promote_ready_event(), err))
         return false;
 
+    auto commit_queued_prefix = [&](uint32_t limit) {
+        if (limit == 0u)
+            return;
+        std::string sync_ignored;
+        if (cuda_stream_sync(doorbell_.promote_stream(), sync_ignored)) {
+            for (uint32_t j = 0u; j < limit; ++j) {
+                if (!doorbell_.promote_pending[j].expanded)
+                    continue;
+                auto live_mv = doorbell_.promote_pending[j].mv;
+                live_mv.ram_handle = doorbell_.promote_pending[j].live_handle;
+                uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(live_mv.vram_slot) * layout_.slot_bytes;
+                if (tier_mgr_.commit_promotion(live_mv, nullptr, 0u)) {
+                    if (live_mv.evict_gid >= 0 && static_cast<size_t>(live_mv.evict_gid) < slots_.size())
+                        slots_[static_cast<size_t>(live_mv.evict_gid)] = nullptr;
+                    slots_[live_mv.promote_gid] = vram_dst;
+                    slots_dirty_ = true;
+                }
+            }
+        }
+    };
+
     uint32_t queued = 0u;
     for (uint32_t i = 0u; i < batch_cnt; ++i) {
         if (!doorbell_.promote_pending[i].expanded)
@@ -1166,12 +1187,9 @@ bool Mistral5Engine::launch_tail_promotions_async(void* wait_stream, std::string
             cache_.base() + static_cast<uint64_t>(doorbell_.promote_pending[i].mv.vram_slot) * layout_.slot_bytes;
         const uint8_t* host_src = stage_base + static_cast<size_t>(i) * layout_.slot_bytes;
         if (!cuda_copy_h2d_async(vram_dst, host_src, layout_.slot_bytes, doorbell_.promote_stream(), err)) {
-            for (uint32_t j = 0u; j <= i; ++j) {
-                if (doorbell_.promote_pending[j].expanded && doorbell_.promote_pending[j].mv.evict_gid >= 0 &&
-                    static_cast<size_t>(doorbell_.promote_pending[j].mv.evict_gid) < slots_.size())
-                    slots_[static_cast<size_t>(doorbell_.promote_pending[j].mv.evict_gid)] = nullptr;
-            }
-            slots_dirty_ = true;
+            // Sync promote_stream and commit [0..i-1] into BOTH tier_mgr_ and slots_[] so
+            // already-overwritten VRAM slots stay 100% consistent with tier metadata.
+            commit_queued_prefix(i);
             return false;
         }
         ++queued;
@@ -1180,8 +1198,11 @@ bool Mistral5Engine::launch_tail_promotions_async(void* wait_stream, std::string
         promoted_this_round_ = true;
         return true;
     }
-    if (!cuda_event_record(doorbell_.promote_done_event(), doorbell_.promote_stream(), err))
+    if (!cuda_event_record(doorbell_.promote_done_event(), doorbell_.promote_stream(), err)) {
+        // All [0..batch_cnt-1] copies were already queued; drain & commit them synchronously.
+        commit_queued_prefix(batch_cnt);
         return false;
+    }
     doorbell_.promote_pending_cnt = batch_cnt;
     doorbell_.promote_in_flight = true;
     promoted_this_round_ = true;
@@ -1691,6 +1712,16 @@ void Mistral5Engine::abort_routes() {
         round_scratch().finish_cpu_timer();
     }
     if (doorbell_.is_doorbell_ready() || doorbell_.is_promote_ready()) {
+        // First unblock any GPU doorbell waiters so promote_ready_event on stream_ can complete.
+        if (doorbell_.host_ctrl() != nullptr) {
+            std::atomic_ref<uint32_t>(doorbell_.host_ctrl()->host_abort).store(1u, std::memory_order_release);
+        }
+        // Drain & commit any in-flight promote_stream H2D overwrites into BOTH tier_mgr_ and slots_[]
+        // BEFORE abort_and_reset clears promote_in_flight, preventing silent VRAM/metadata divergence.
+        if (doorbell_.promote_in_flight) {
+            std::string promo_ignored;
+            (void)drain_pending_promotions(promo_ignored);
+        }
         doorbell_.abort_and_reset(stream_, moe_aux_stream_);
         slots_dirty_ = true;
     }
@@ -1942,11 +1973,15 @@ bool Mistral5Engine::run_graph(size_t begin, size_t end, uint32_t n, std::string
     uint64_t free_before = 0ull, total_vram = 0ull;
 
     if (!already_cached && !graphs_.is_failed(key)) {
-        // Bounded graph pool VRAM gate (DEAD_ENDS #8): avoid cudaGraphInstantiate OOM by falling
-        // back to eager execution once cumulative captured graph VRAM reaches the tier cap.
+        // Bounded graph pool VRAM gate (DEAD_ENDS #8): run THIS uncaptured segment eagerly
+        // without calling graphs_.mark_failed(key), so all already-captured segments of `key`
+        // continue replaying at full graph speed even past pos > 2048 multi-segment splits.
         std::string qerr;
         if (query_vram_usage(free_before, total_vram, qerr) && !doorbell_.pool_budget.can_capture(free_before)) {
-            graphs_.mark_failed(key);
+            for (size_t j = begin; j < end; ++j)
+                if (!run_block(j, n, err))
+                    return false;
+            return true;
         }
     }
 
