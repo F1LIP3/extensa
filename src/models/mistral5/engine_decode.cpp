@@ -1046,49 +1046,63 @@ bool Mistral5Engine::sample_next(const SamplingParams& p, const std::vector<int3
     return sample_row(p, recent, p.seed + history_.size(), result, err, grammar, tc);
 }
 
-bool Mistral5Engine::sample_row(const SamplingParams& p, std::span<const int32_t> recent, uint64_t seed,
-                                int32_t& result, std::string& err, const server::JsonGrammarRunner* grammar,
-                                server::ToolChoiceRunner* tc) {
+bool Mistral5Engine::sample_logits_cpu(std::vector<float>& logits,
+                                       std::vector<int32_t>& order,
+                                       const SamplingParams& p,
+                                       float min_p,
+                                       std::span<const int32_t> recent,
+                                       uint64_t seed,
+                                       int32_t& result,
+                                       std::string& err,
+                                       const server::JsonGrammarRunner* grammar,
+                                       server::ToolChoiceRunner* tc) {
+    const uint32_t vocab_size = static_cast<uint32_t>(logits.size());
+    if (order.size() < logits.size()) order.resize(logits.size());
     if (p.repetition_penalty > 0 && p.repetition_penalty != 1)
         for (auto token : recent)
-            if (uint32_t(token) < cfg_.vocab_size) {
-                auto& value = logits_[token];
+            if (uint32_t(token) < vocab_size) {
+                auto& value = logits[token];
                 value *= value < 0 ? p.repetition_penalty : 1 / p.repetition_penalty;
             }
     size_t count = 0;
-    for (int32_t id = 0; id < int32_t(cfg_.vocab_size); id++) {
-        if (!std::isfinite(logits_[id]))
+    for (int32_t id = 0; id < int32_t(vocab_size); id++) {
+        if (!std::isfinite(logits[id]))
             continue;
         if (grammar && grammar->is_active() && !grammar->is_token_allowed(grammar->state(), id))
             continue;
         if (tc && tc->is_active() && tc->is_constraining() && !tc->is_token_allowed(tc->state(), id))
             continue;
-        order_[count++] = id;
+        order[count++] = id;
     }
     if (!count) {
         err = "no allowed finite logits";
         return false;
     }
-    auto cmp = [&](int a, int b) { return logits_[a] == logits_[b] ? a < b : logits_[a] > logits_[b]; };
-    auto first = order_.begin();
+    auto cmp = [&](int a, int b) { return logits[a] == logits[b] ? a < b : logits[a] > logits[b]; };
+    auto first = order.begin();
     if (p.temperature <= 0) {
         result = *std::min_element(first, first + count, cmp);
         return true;
     }
-    if (min_p_ > 0.0f) {
-        const float peak_raw = logits_[*std::min_element(first, first + count, cmp)];
-        const float floor_logit = peak_raw + p.temperature * std::log(min_p_) - 1e-3f;
+    if (min_p > 0.0f) {
+        const float peak_raw = logits[*std::min_element(first, first + count, cmp)];
+        const float floor_logit = peak_raw + p.temperature * std::log(min_p) - 1e-3f;
         count = static_cast<size_t>(
-            std::partition(first, first + count, [&](int id) { return logits_[id] >= floor_logit; }) - first);
+            std::partition(first, first + count, [&](int id) { return logits[id] >= floor_logit; }) - first);
     }
     auto k = p.top_k > 0 ? std::min<size_t>(count, p.top_k) : count;
-    std::partial_sort(first, first + k, first + count, cmp);
-    float peak = logits_[order_[0]];
+    const bool need_sort = (p.top_p < 1.0f) || (min_p > 0.0f);
+    if (need_sort) {
+        std::partial_sort(first, first + k, first + count, cmp);
+    } else if (k < count) {
+        std::nth_element(first, first + k, first + count, cmp);
+    }
+    const float peak = need_sort ? logits[order[0]] : logits[*std::min_element(first, first + k, cmp)];
     double sum = 0;
     for (size_t j = 0; j < k; j++) {
-        float& v = logits_[order_[j]];
+        float& v = logits[order[j]];
         v = std::exp((v - peak) / p.temperature);
-        if (v < min_p_ && j) {
+        if (min_p > 0.0f && v < min_p && j) {
             k = j;
             break;
         }
@@ -1096,18 +1110,29 @@ bool Mistral5Engine::sample_row(const SamplingParams& p, std::span<const int32_t
     }
     double mass = 0;
     size_t keep = 0;
-    do {
-        mass += logits_[order_[keep++]];
-    } while (keep < k && mass < p.top_p * sum);
+    if (!need_sort) {
+        mass = sum;
+        keep = k;
+    } else {
+        do {
+            mass += logits[order[keep++]];
+        } while (keep < k && mass < p.top_p * sum);
+    }
     std::mt19937_64 rng(seed);
     double draw = std::generate_canonical<double, 53>(rng) * mass;
     for (size_t j = 0; j < keep; j++) {
-        result = order_[j];
-        draw -= logits_[result];
+        result = order[j];
+        draw -= logits[result];
         if (draw <= 0)
             break;
     }
     return true;
+}
+
+bool Mistral5Engine::sample_row(const SamplingParams& p, std::span<const int32_t> recent, uint64_t seed,
+                                int32_t& result, std::string& err, const server::JsonGrammarRunner* grammar,
+                                server::ToolChoiceRunner* tc) {
+    return sample_logits_cpu(logits_, order_, p, min_p_, recent, seed, result, err, grammar, tc);
 }
 bool Mistral5Engine::shared_ffn(const Block& b, uint32_t n, std::string& err) {
     gpu::Q8_1Vec xq{};

@@ -165,13 +165,15 @@ class LiveBackend:
 
 
 class ExtensaBackend:
-    def __init__(self, endpoints, max_tokens=DEFAULT_MAX_TOKENS, per_endpoint_concurrency=1):
+    def __init__(self, endpoints, max_tokens=DEFAULT_MAX_TOKENS, per_endpoint_concurrency=1,
+                 include_logprobs=True):
         if per_endpoint_concurrency < 1:
             raise ValueError("per_endpoint_concurrency must be >= 1")
         self.endpoints = list(endpoints)
         if not self.endpoints:
             raise ValueError("endpoints must be non-empty")
         self.per_endpoint_concurrency = int(per_endpoint_concurrency)
+        self.include_logprobs = bool(include_logprobs)
         self.max_concurrency = len(self.endpoints) * self.per_endpoint_concurrency
         self._endpoint_sems = [
             (url, asyncio.Semaphore(self.per_endpoint_concurrency)) for url in self.endpoints
@@ -188,15 +190,20 @@ class ExtensaBackend:
             return await asyncio.to_thread(self._post, url, request)
 
     def _post(self, url, request):
-        payload = dict(request, stream=False, logprobs=True, return_prompt_token_ids=True,
+        payload = dict(request, stream=False,
                        temperature=1.0, top_p=1.0, top_k=0, max_tokens=self.max_tokens,
                        max_thinking_tokens=0, thinking_answer_reserve=0)
+        if self.include_logprobs:
+            payload["logprobs"] = True
+            payload["return_prompt_token_ids"] = True
         url = url.rstrip("/").removesuffix("/v1") + "/v1/chat/completions"
         req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=600) as response:
             data = json.load(response)
         choice = data["choices"][0]
+        if not self.include_logprobs:
+            return None, None, None, choice["message"], choice["finish_reason"]
         if "completion_token_ids" in data and "rollout_logprobs" in data:
             ids, scores = data["completion_token_ids"], data["rollout_logprobs"]
         else:
@@ -239,20 +246,29 @@ async def rollout(task, backend, runner, max_turns=8, scale=1.0):
         raise ValueError("invalid task metadata")
     allowed = {t["function"]["name"] for t in tools}
     request = dict(messages=messages, tools=tools, reasoning_effort=effort)
-    turns, completion, logprobs = [], [], []
+    include_logprobs = getattr(backend, "include_logprobs", True)
+    turns = []
+    completion = [] if include_logprobs else None
+    logprobs = [] if include_logprobs else None
     with runner.workspace(task) as work:
         for _ in range(max_turns):
             async with asyncio.timeout(work.deadline - time.monotonic()):
                 prompt, ids, scores, message, reason = await backend.sample(request)
-            if (not prompt or not ids or len(ids) != len(scores) or
-                    any(type(i) is not int or i < 0 for i in prompt + ids) or
-                    any(not math.isfinite(p) or p > 0 for p in scores)):
-                raise ValueError("invalid sampled token trace")
-            turns.append(dict(prompt_token_ids=prompt, message_count=len(messages),
-                              start=len(completion), end=len(completion) + len(ids),
-                              finish_reason=reason))
-            completion.extend(ids)
-            logprobs.extend(map(float, scores))
+            if include_logprobs:
+                if (not prompt or not ids or len(ids) != len(scores) or
+                        any(type(i) is not int or i < 0 for i in prompt + ids) or
+                        any(not math.isfinite(p) or p > 0 for p in scores)):
+                    raise ValueError("invalid sampled token trace")
+                turns.append(dict(prompt_token_ids=prompt, message_count=len(messages),
+                                  start=len(completion), end=len(completion) + len(ids),
+                                  finish_reason=reason))
+                completion.extend(ids)
+                logprobs.extend(map(float, scores))
+            else:
+                if prompt is not None or ids is not None or scores is not None:
+                    raise ValueError("unexpected token trace when include_logprobs is False")
+                turns.append(dict(prompt_token_ids=None, message_count=len(messages),
+                                  start=None, end=None, finish_reason=reason))
             messages.append(message)
             if reason == "length" or not message.get("tool_calls"):
                 break
@@ -350,6 +366,9 @@ def main():
     parser.add_argument("--endpoints", nargs="+")
     parser.add_argument("--per-endpoint-concurrency", type=int, default=1,
                         help="Max concurrent requests per Extensa endpoint (default: 1 for B=1 serve)")
+    parser.add_argument("--no-logprobs", action="store_true",
+                        help="Omit per-token logprobs/token-ID tracing on --backend extensa "
+                             "(enables speculative decoding for headroom/screening; rejected by RLVR)")
     parser.add_argument("--workers", type=int)
     add_toolchain_options(parser)
     parser.add_argument("--rollout-wall", type=float, default=1800)
@@ -371,12 +390,15 @@ def main():
         return
     if not tasks or not args.output:
         parser.error("provide --tasks and --output")
+    if args.no_logprobs and args.backend != "extensa":
+        parser.error("--no-logprobs is only supported with --backend extensa")
     if args.backend == "extensa":
         if not args.endpoints:
             parser.error("provide --endpoints")
         endpoints = [url for item in args.endpoints for url in item.split(",")]
         backend = ExtensaBackend(endpoints, args.max_tokens,
-                                 per_endpoint_concurrency=args.per_endpoint_concurrency)
+                                 per_endpoint_concurrency=args.per_endpoint_concurrency,
+                                 include_logprobs=not args.no_logprobs)
     else:
         if not args.model:
             parser.error("provide --model or pass live weights via LiveBackend")

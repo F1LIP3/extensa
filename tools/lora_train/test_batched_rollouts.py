@@ -359,3 +359,62 @@ def test_extensa_per_endpoint_concurrency_one(monkeypatch, tmp_path, runner):
     assert seen_tasks[:3] == ["task-1"] * 3 and seen_tasks[3:] == ["task-2"] * 3
     assert len(list(tmp_path.glob("*.jsonl"))) == 2
     assert not list(tmp_path.glob("*.error.json"))
+
+
+def test_http_no_logprobs(monkeypatch, sandbox):
+    import io
+    from . import encoding_parity
+
+    seen_bodies = []
+    responses = iter([
+        dict(choices=[dict(
+            message=dict(role="assistant", content="", tool_calls=[dict(
+                id="call_1", type="function",
+                function=dict(name="bash", arguments=json.dumps(dict(cmd="touch answer"))),
+            )]),
+            finish_reason="tool_calls",
+        )]),
+        dict(choices=[dict(
+            message=dict(role="assistant", content="done"),
+            finish_reason="stop",
+        )]),
+    ])
+
+    def post(req, timeout):
+        body = json.loads(req.data)
+        seen_bodies.append(body)
+        assert "logprobs" not in body and "return_prompt_token_ids" not in body
+        assert body["temperature"] == 1.0 and body["top_p"] == 1.0 and body["top_k"] == 0
+        assert body["max_thinking_tokens"] == 0 and body["thinking_answer_reserve"] == 0
+        assert body["reasoning_effort"] == "low"
+        return io.BytesIO(json.dumps(next(responses)).encode())
+
+    monkeypatch.setattr(engine.urllib.request, "urlopen", post)
+    assert engine.ExtensaBackend(["http://127.0.0.1:18080"]).include_logprobs is True
+    backend = engine.ExtensaBackend(["http://127.0.0.1:18080"], include_logprobs=False)
+    row = asyncio.run(engine.rollout(
+        task(task_kind="coding", tools=[{"type": "function", "function": {"name": "bash"}}],
+             test_command="test -f answer"),
+        backend, sandbox))
+    assert len(seen_bodies) == 2
+    assert row["verified_pass"] is True
+    assert row["prompt_token_ids"] is None
+    assert row["completion_token_ids"] is None
+    assert row["rollout_logprobs"] is None
+    assert [t["finish_reason"] for t in row["turns"]] == ["tool_calls", "stop"]
+    assert all(t["prompt_token_ids"] is None for t in row["turns"])
+    assert encoding_parity.validate_shared_record_contract(row, require_rollout_logprobs=False) == []
+    assert encoding_parity.validate_shared_record_contract(row, require_rollout_logprobs=True)
+
+
+def test_no_logprobs_cli_rejects_live(monkeypatch, tmp_path):
+    tasks_file = tmp_path / "tasks.jsonl"
+    tasks_file.write_text(json.dumps(task()) + "\n")
+    monkeypatch.setattr(
+        "sys.argv",
+        ["batched_rollout_engine.py", "--backend", "live", "--model", "m",
+         "--tasks", str(tasks_file), "--output", str(tmp_path / "out"), "--no-logprobs"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        engine.main()
+    assert exc.value.code == 2

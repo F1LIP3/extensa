@@ -78,6 +78,17 @@ class Mistral5Engine {
                                        float min_p,
                                        uint64_t seed,
                                        int32_t& out_token);
+    // Full-vocab CPU sampler used by sample_row(). Skips sorting when top_p >= 1 and min_p <= 0.
+    static bool sample_logits_cpu(std::vector<float>& logits,
+                                  std::vector<int32_t>& order,
+                                  const SamplingParams& p,
+                                  float min_p,
+                                  std::span<const int32_t> recent,
+                                  uint64_t seed,
+                                  int32_t& result,
+                                  std::string& err,
+                                  const server::JsonGrammarRunner* grammar = nullptr,
+                                  server::ToolChoiceRunner* tc = nullptr);
     uint64_t graph_replays() const { return graphs_.total_replays(); }
     const server::ServeEngineStats& stats() const { return stats_; }
     RadixCacheStats radix_cache_stats() const { return {}; }

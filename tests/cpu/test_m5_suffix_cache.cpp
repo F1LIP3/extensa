@@ -438,10 +438,79 @@ void verify_spec_rej_log_m5_semantics() {
 
 }  // namespace
 
+void verify_unfiltered_full_vocab_sampling() {
+    using extensa::models::mistral5::Mistral5Engine;
+
+    // 1. Unfiltered (top_p=1.0, top_k=0, min_p=0.0): exact softmax distribution without sorting.
+    {
+        const std::vector<float> base_logits = {0.0f, 1.0f, 2.0f, -100.0f, std::numeric_limits<float>::quiet_NaN()};
+        extensa::SamplingParams sp{};
+        sp.temperature = 1.0f;
+        sp.top_p = 1.0f;
+        sp.top_k = 0;
+        std::vector<int32_t> order;
+        std::array<int, 5> counts{};
+        constexpr int kDraws = 4000;
+        for (int i = 0; i < kDraws; ++i) {
+            std::vector<float> logits = base_logits;
+            int32_t tok = -1;
+            std::string err;
+            EXTENSA_ASSERT(Mistral5Engine::sample_logits_cpu(logits, order, sp, 0.0f, {}, 1000u + i, tok, err));
+            EXTENSA_ASSERT(tok >= 0 && tok < 4);
+            counts[size_t(tok)]++;
+        }
+        const double z = 1.0 + std::exp(1.0) + std::exp(2.0);
+        EXTENSA_ASSERT(std::abs(double(counts[0]) / kDraws - 1.0 / z) < 0.03);
+        EXTENSA_ASSERT(std::abs(double(counts[1]) / kDraws - std::exp(1.0) / z) < 0.03);
+        EXTENSA_ASSERT(std::abs(double(counts[2]) / kDraws - std::exp(2.0) / z) < 0.03);
+        EXTENSA_ASSERT(counts[3] == 0 && counts[4] == 0);
+    }
+
+    // 2. top_k > 0 with top_p=1.0, min_p=0.0 (nth_element path) restricts strictly to top_k.
+    {
+        const std::vector<float> base_logits = {0.1f, 5.0f, 0.2f, 4.0f, 0.3f, 3.0f};
+        extensa::SamplingParams sp{};
+        sp.temperature = 1.0f;
+        sp.top_p = 1.0f;
+        sp.top_k = 2;
+        std::vector<int32_t> order;
+        for (uint64_t seed = 0; seed < 128; ++seed) {
+            std::vector<float> logits = base_logits;
+            int32_t tok = -1;
+            std::string err;
+            EXTENSA_ASSERT(Mistral5Engine::sample_logits_cpu(logits, order, sp, 0.0f, {}, seed, tok, err));
+            EXTENSA_ASSERT(tok == 1 || tok == 3);
+        }
+    }
+
+    // 3. Filtered path (top_p < 1 or min_p > 0) remains bit-identical to ref_sample_full_vocab.
+    {
+        std::mt19937 rng(777);
+        std::normal_distribution<float> dist(0.0f, 2.5f);
+        std::vector<float> base_logits(256);
+        for (float& v : base_logits) v = dist(rng);
+        extensa::SamplingParams sp{};
+        sp.temperature = 0.7f;
+        sp.top_p = 0.95f;
+        sp.top_k = 0;
+        std::vector<int32_t> order;
+        for (float min_p : {0.0f, 0.005f}) {
+            for (uint64_t seed = 10; seed < 30; ++seed) {
+                std::vector<float> logits = base_logits;
+                int32_t tok = -1;
+                std::string err;
+                EXTENSA_ASSERT(Mistral5Engine::sample_logits_cpu(logits, order, sp, min_p, {}, seed, tok, err));
+                EXTENSA_ASSERT(tok == ref_sample_full_vocab(base_logits, sp, min_p, seed));
+            }
+        }
+    }
+}
+
 void test_mistral5_suffix_cache() {
     verify_q6_dp4a_default_false();
     verify_m5_suffix_cache_persist_and_seed();
     verify_topk_sampling_and_tail_certificate();
+    verify_unfiltered_full_vocab_sampling();
     verify_spec_rej_log_m5_semantics();
-    std::printf("[PASS] mistral5_suffix_cache (EXSC0001 persist/seed, top-64 tail cert, q6_dp4a default, spec_rej_log)\n");
+    std::printf("[PASS] mistral5_suffix_cache (EXSC0001 persist/seed, top-64 tail cert, unfiltered sample_row, q6_dp4a default, spec_rej_log)\n");
 }
