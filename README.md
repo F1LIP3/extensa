@@ -19,7 +19,8 @@
   <a href="#components">Components</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#how-it-works">How It Works</a> ·
-  <a href="#contributing--help-wanted">Contributing</a>
+  <a href="#contributing--help-wanted">Contributing</a> ·
+  <a href="README_ZH.md">中文</a>
 </p>
 
 **Extensa** is a local AI coding stack for **Qwen4-35B-A3B**: engine, coding LoRA, and speculative drafter, built together to run locally. Up to **1,542 tok/s** on an RTX 5090 and **432 tok/s** on an 8 GB laptop GPU at 131K context. Support for **NemoChonk Nano** is currently underway.
@@ -277,6 +278,8 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full guide. Two easy ways to he
 
 ## Documentation & License
 
+- [`EXTENSA_STYLE.md`](EXTENSA_STYLE.md) — engineering principles, roofline rules, and verification discipline
+- [`README_ZH.md`](README_ZH.md) — 简体中文文档 (Simplified Chinese README)
 - [`docs/STABILITY.md`](docs/STABILITY.md) — frozen `v1.0.0` CLI, HTTP API, metrics, and fidelity contract
 - [`docs/WINDOWS.md`](docs/WINDOWS.md) — native Windows (MSVC + Ninja + IOCP) build, run, and tuning guide
 - [`docs/ENV.md`](docs/ENV.md) — full `EXTENSA_*` environment variable reference
@@ -286,5 +289,6 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full guide. Two easy ways to he
 - [`AGENTS.md`](AGENTS.md) — architecture principles, build/test commands, and source map
 - [`docs/HISTORY.md`](docs/HISTORY.md) — chronological milestone log and release receipts
 - [`docs/SM61_DP4A_REPORT.md`](docs/SM61_DP4A_REPORT.md) — independent Pascal `sm_61` (GTX 1080) report
+- [Hugging Face Collection](https://huggingface.co/collections/dialectmaterial/extensa-v100-local-qwen4-35b-a3b-coding-stack-6b364d0c2d943a79cb6232ae) · [Live Speed & Setup Builder Space](https://huggingface.co/spaces/dialectmaterial/extensa-live-speed)
 
 Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for architectural acknowledgments.
