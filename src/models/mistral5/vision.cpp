@@ -1591,13 +1591,27 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
         while (queued - retired >= kHostEvents) {
             if (!retire_completed_host_slots(true)) return false;
         }
-        {
-            std::unique_lock<std::mutex> lk(ring_mu);
-            ring_cv.wait(lk, [&]() { return io_failed || produced > queued; });
-            if (io_failed) {
-                err = io_err.empty() ? "Pixtral vision weight prefetch failed" : io_err;
-                return false;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(ring_mu);
+                if (io_failed) {
+                    err = io_err.empty() ? "Pixtral vision weight prefetch failed" : io_err;
+                    return false;
+                }
+                if (produced > queued) break;
+                if (retired == queued) {
+                    // All queued host slots are retired (consumed == produced), guaranteeing
+                    // the producer has full ring_cap >= max_w_aligned to make progress.
+                    ring_cv.wait(lk, [&]() { return io_failed || produced > queued; });
+                    if (io_failed) {
+                        err = io_err.empty() ? "Pixtral vision weight prefetch failed" : io_err;
+                        return false;
+                    }
+                    break;
+                }
             }
+            // Producer may be waiting for ring bytes: retire one in-flight H2D slot cleanly.
+            if (!retire_completed_host_slots(/*force_one=*/true)) return false;
         }
         const size_t dev_s = queued & 1u;
         const size_t host_ev_s = queued % kHostEvents;
