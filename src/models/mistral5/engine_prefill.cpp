@@ -956,7 +956,17 @@ bool Mistral5Engine::bulk_dsa(const Block& b, uint32_t n, std::string& err) {
             }
             selection = selected_;
         }
-        DsaBf16KvRow* bf16_ws = (dsa.fp8_kv_cache && (pos + count) <= 65536u) ? kv_ws_ : nullptr;
+        if (kv_pager_active_ && kv_pager_.has_nvme_spilled_pages()) {
+            const bool all_sparse = (selection != nullptr && pos >= topk);
+            if (!kv_pager_.stage_nvme_pages(dsa_idx, all_sparse ? selection : nullptr,
+                                            all_sparse ? (count * topk) : 0u, pos + count - 1u, s, err))
+                return false;
+        }
+        DsaBf16KvRow* bf16_ws =
+            (dsa.fp8_kv_cache && (pos + count) <= 65536u &&
+             !(kv_pager_active_ && kv_pager_.has_nvme_spilled_pages()))
+                ? kv_ws_
+                : nullptr;
         if (!dsa_mqa_prefill(q_, false, kv_view, selection, out_, false, pos, count, dsa.n_heads, topk,
                              kDsaDefaultSoftmaxScale, bf16_ws, s, err) ||
             !run_prepared(pm_wo, out_, delta_, count, err) ||
@@ -1324,9 +1334,17 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
                                     bool* cancelled) {
     if (ids.empty())
         return true;
-    // Demand-allocate all KV/Indexer pages for this prompt segment at the boundary BEFORE any bulk vacation.
-    if (!ensure_kv_pages_for(static_cast<uint32_t>(history_.size() + ids.size()), err))
-        return false;
+    const uint32_t total_needed_tokens = static_cast<uint32_t>(history_.size() + ids.size());
+    const uint32_t total_needed_pages =
+        (total_needed_tokens + Mistral5KvPager::kPageTokens - 1u) / Mistral5KvPager::kPageTokens;
+    const bool defer_kv_alloc_for_nvme_spill =
+        kv_pager_active_ && kv_pager_.nvme_spill_enabled() &&
+        (total_needed_pages > kv_pager_.hot_vram_window() + kv_pager_.kv_ram_cap_pages());
+    if (!defer_kv_alloc_for_nvme_spill) {
+        // Demand-allocate all KV/Indexer pages for this prompt segment at the boundary BEFORE any bulk vacation.
+        if (!ensure_kv_pages_for(total_needed_tokens, err))
+            return false;
+    }
 
     bool ran_bulk = false;
     auto cleanup_bulk_on_fail = [&]() {
@@ -1345,16 +1363,39 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
             return false;
         }
         uint32_t eff_bulk_max = bulk_max_;
-        if (eff_bulk_max && three_tier_compact_) {
-            // Respect live unpinned active VRAM slots after any KV tail carving.
-            const uint32_t pinned = static_cast<uint32_t>(
-                std::count(pinned_slot_.begin(), pinned_slot_.end(), uint8_t{1u}));
-            const uint32_t active_slots = tier_mgr_.active_vram_slots();
-            const uint32_t avail_slots = active_slots > pinned ? (active_slots - pinned) : 0u;
-            while (eff_bulk_max >= kBulkMinTokens && bulk_slots(eff_bulk_max) > avail_slots)
-                eff_bulk_max >>= 1;
-            if (eff_bulk_max < kBulkMinTokens)
-                eff_bulk_max = 0u;
+        auto clamp_bulk_to_active_vram = [&]() {
+            if (eff_bulk_max && three_tier_compact_) {
+                // Respect live unpinned active VRAM slots after any KV tail carving.
+                const uint32_t pinned = static_cast<uint32_t>(
+                    std::count(pinned_slot_.begin(), pinned_slot_.end(), uint8_t{1u}));
+                const uint32_t active_slots = tier_mgr_.active_vram_slots();
+                const uint32_t avail_slots = active_slots > pinned ? (active_slots - pinned) : 0u;
+                while (eff_bulk_max >= kBulkMinTokens && bulk_slots(eff_bulk_max) > avail_slots)
+                    eff_bulk_max >>= 1;
+                if (eff_bulk_max < kBulkMinTokens)
+                    eff_bulk_max = 0u;
+            }
+        };
+        clamp_bulk_to_active_vram();
+        if (defer_kv_alloc_for_nvme_spill) {
+            // Allocate only this chunk's KV/Indexer pages so completed pages from prior chunks
+            // spill to NVMe cleanly and host RAM stays bounded up to 512K-1M context.
+            uint32_t chunk_cap = std::max<uint32_t>(eff_bulk_max ? eff_bulk_max : chunk_, chunk_);
+            if (kv_pager_.kv_ram_cap_pages() < 16u) {
+                const uint32_t spill_chunk = std::max<uint32_t>(
+                    kBulkMinTokens,
+                    std::max<uint32_t>(1u, kv_pager_.kv_ram_cap_pages()) * Mistral5KvPager::kPageTokens);
+                chunk_cap = std::min<uint32_t>(chunk_cap, spill_chunk);
+                if (eff_bulk_max > chunk_cap)
+                    eff_bulk_max = chunk_cap;
+            }
+            const uint32_t step_need =
+                static_cast<uint32_t>(history_.size() + std::min<size_t>(ids.size(), chunk_cap));
+            if (!ensure_kv_pages_for(step_need, err)) {
+                cleanup_bulk_on_fail();
+                return false;
+            }
+            clamp_bulk_to_active_vram();
         }
         size_t n = std::min<size_t>(chunk_, ids.size());
         if (eff_bulk_max && ids.size() > kBulkMinTokens) {

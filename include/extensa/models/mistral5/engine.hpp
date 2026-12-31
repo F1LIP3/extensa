@@ -123,7 +123,11 @@ class Mistral5Engine {
     }
     uint32_t kv_page_tokens() const { return kKvPageTokens; }
     uint32_t kv_vram_cap_pages() const { return kv_pager_active_ ? kv_pager_.hot_vram_window() : plan_.hot_kv_pages; }
-    uint32_t kv_spill_pages() const { return kv_pager_active_ ? kv_pager_.stats().host_kv_pages : 0u; }
+    uint32_t kv_spill_pages() const {
+        if (!kv_pager_active_) return 0u;
+        const auto st = kv_pager_.stats();
+        return st.host_kv_pages + st.nvme_kv_pages;
+    }
     int32_t live_lcp() const { return live_lcp_; }
     int32_t radix_lcp() const { return radix_lcp_; }
     bool configure_prefix_cache(const DiskPrefixCacheOptions& disk_opts, uint64_t model_fingerprint, std::string& err);

@@ -84,6 +84,10 @@ struct DFly2TargetKvBinding {
     uint32_t target_index_topk{2048u};
     bool is_sparse{false};                       // true iff ctx_len > target_index_topk
     const float* target_hidden_dev{nullptr};     // [hidden_size] final post-norm trunk_ row at pos (ctx_len - 1)
+    // Optional per-layer pre-attention hook called right before dual_source_mqa_nope() on layer `l`
+    // (used to stage NVMe-spilled target KV pages for aliased target_kv_layers[l] on `stream`).
+    bool (*prepare_layer_kv)(void* ctx, uint32_t layer_idx, void* stream, std::string& err){nullptr};
+    void* prepare_layer_kv_ctx{nullptr};
 };
 
 struct DFly2DraftRequest {

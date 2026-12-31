@@ -370,6 +370,7 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
             const auto ks = e->kv_pager_stats();
             out.kv_pager.vram_kv_pages = ks.vram_kv_pages;
             out.kv_pager.host_kv_pages = ks.host_kv_pages;
+            out.kv_pager.nvme_kv_pages = ks.nvme_kv_pages;
             out.kv_pager.vram_idx_pages = ks.vram_idx_pages;
             out.kv_pager.vram_kv_bytes = ks.vram_kv_bytes;
             out.kv_pager.host_kv_bytes = ks.host_kv_bytes;

@@ -1432,6 +1432,10 @@ bool DFly2Drafter::draft(const DFly2DraftRequest& req,
                 return false;
             }
         }
+        if (binding.prepare_layer_kv != nullptr &&
+            !binding.prepare_layer_kv(binding.prepare_layer_kv_ctx, l, stream, err)) {
+            return false;
+        }
         if (!dfly2_ops::dual_source_mqa_nope(
                 d_q_, binding.target_kv[l], binding.selected_snap[l], d_k_, d_v_,
                 tc_aq ? nullptr : d_ao_, tc_aq ? d_ao_f16_ : nullptr,

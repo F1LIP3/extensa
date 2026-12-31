@@ -383,6 +383,12 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
             }
         }
     }
+    if (!is_mtp && kv_pager_active_ && kv_pager_.has_nvme_spilled_pages()) {
+        const bool all_sparse = (selection != nullptr && pos >= topk);
+        if (!kv_pager_.stage_nvme_pages(dsa_idx, all_sparse ? selection : nullptr,
+                                        all_sparse ? (n * topk) : 0u, pos + n - 1u, s, err))
+            return false;
+    }
     if (n == 1 || verifying_) {
         if (dyn_pos != nullptr) {
             const uint32_t splits = (dsa_graph_mode_ == 2u) ? kDsaSplits : 1u;
@@ -404,7 +410,9 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
             }
         }
     } else if (!dsa_mqa_prefill(q_, false, kv_view, selection, out_, false, pos, n, d.n_heads, topk,
-                                kDsaDefaultSoftmaxScale, bulk_n_ ? kv_ws_ : nullptr, s, err))
+                                kDsaDefaultSoftmaxScale,
+                                (bulk_n_ && !(kv_pager_active_ && kv_pager_.has_nvme_spilled_pages())) ? kv_ws_ : nullptr,
+                                s, err))
         return false;
     if (b.wo.rht128) {
         if (!gpu::rht128_rotate_f32(out_, out_, n, b.wo.cols, s, err))
@@ -4082,6 +4090,23 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
                     (is_sparse && dfly2_sel_snap_ != nullptr)
                         ? (dfly2_sel_snap_ + static_cast<size_t>(sel_slot) * cfg_.dsa.topk)
                         : nullptr;
+            }
+            struct Dfly2NvmeStageCtx {
+                Mistral5Engine* engine{nullptr};
+                const extensa::kit::DFly2ModelConfig* df_cfg{nullptr};
+                const extensa::kit::DFly2TargetKvBinding* binding{nullptr};
+            } dfly2_stage_ctx{this, &df_cfg, &binding};
+            if (kv_pager_active_ && kv_pager_.has_nvme_spilled_pages() && ctx_len > 0u) {
+                binding.prepare_layer_kv_ctx = &dfly2_stage_ctx;
+                binding.prepare_layer_kv = [](void* raw, uint32_t layer_idx, void* s, std::string& e) -> bool {
+                    const auto* scx = static_cast<const Dfly2NvmeStageCtx*>(raw);
+                    const uint32_t kv_blk = scx->df_cfg->target_kv_layers[layer_idx];
+                    const uint32_t dsa_idx = scx->engine->cfg_.blocks[kv_blk].dsa_index;
+                    const int32_t* sel = scx->binding->is_sparse ? scx->binding->selected_snap[layer_idx] : nullptr;
+                    const uint32_t cnt = sel ? scx->binding->target_index_topk : 0u;
+                    return scx->engine->kv_pager_.stage_nvme_pages(
+                        dsa_idx, sel, cnt, scx->binding->ctx_len - 1u, s, e, scx->df_cfg->context_local_window);
+                };
             }
 
             extensa::kit::DFly2DraftRequest req{};

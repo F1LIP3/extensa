@@ -1192,7 +1192,8 @@ bool Mistral5KvPager::stage_nvme_pages(uint32_t dsa_layer,
                                        uint32_t count,
                                        uint32_t max_token_pos,
                                        void* stream,
-                                       std::string& err) {
+                                       std::string& err,
+                                       uint32_t local_window_tokens) {
     if (nvme_kv_pages_ == 0u) return true;
     if (!initialized_) {
         err = "Mistral5KvPager::stage_nvme_pages called before init()";
@@ -1238,10 +1239,14 @@ bool Mistral5KvPager::stage_nvme_pages(uint32_t dsa_layer,
                 stage_needed_mask_[pid >> 6] |= (1ull << (pid & 63u));
             }
         }
-        // Always include causal tail page in case sparse attention attends directly to trailing tokens.
-        const uint32_t tail_pid = max_token_pos >> kPageShift;
-        if (tail_pid < allocated_pages_) {
-            stage_needed_mask_[tail_pid >> 6] |= (1ull << (tail_pid & 63u));
+        // Always include the causal tail page (plus any local-window trailing pages for DFly2).
+        const uint32_t tail_start = (local_window_tokens > 0u && max_token_pos >= local_window_tokens)
+                                        ? (max_token_pos + 1u - local_window_tokens)
+                                        : ((local_window_tokens > 0u) ? 0u : max_token_pos);
+        const uint32_t tail_pid0 = tail_start >> kPageShift;
+        const uint32_t tail_pid1 = max_token_pos >> kPageShift;
+        for (uint32_t tp = tail_pid0; tp <= tail_pid1 && tp < allocated_pages_; ++tp) {
+            stage_needed_mask_[tp >> 6] |= (1ull << (tp & 63u));
         }
     } else {
         if (!sync_stream_if_present(stream, err)) return false;

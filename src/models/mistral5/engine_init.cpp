@@ -919,6 +919,7 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         kcfg.hot_vram_window_pages = plan_.hot_kv_pages;
         kcfg.allow_host_mapped_kv = true;
         kcfg.allow_host_mapped_mtp_kv = true;
+        kcfg.allow_nvme_spill = true;
 
         auto carve_cb = [](void* raw, uint32_t num_slots) -> uint8_t* {
             return static_cast<Mistral5Engine*>(raw)->carve_kv_tail_slots(num_slots);
@@ -2534,7 +2535,16 @@ bool Mistral5Engine::ensure_kv_pages_for(uint32_t needed_tokens, std::string& er
         err = "requested KV tokens exceed max_ctx";
         return false;
     }
-    if (!kv_pager_.ensure_pages_for_tokens(needed_tokens, err))
+    const uint32_t needed_pages =
+        (needed_tokens + Mistral5KvPager::kPageTokens - 1u) / Mistral5KvPager::kPageTokens;
+    if (needed_pages <= kv_pager_.allocated_pages())
+        return true;
+    // Sync stream_ before any page allocation/eviction/NVMe spill so async KV appends and
+    // attention reads complete before a cold page is copied D2H, spilled, or unmapped.
+    if (!cuda_stream_sync(stream_, err))
+        return false;
+    const uint32_t written_tokens = static_cast<uint32_t>(history_.size());
+    if (!kv_pager_.ensure_pages_for_tokens(needed_tokens, written_tokens, err))
         return false;
     for (size_t j = 0; j < blocks_.size(); ++j) {
         if (cfg_.blocks[j].mixer == SublayerKind::Dsa) {

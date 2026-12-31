@@ -237,7 +237,8 @@ public:
                           uint32_t count,
                           uint32_t max_token_pos,
                           void* stream,
-                          std::string& err);
+                          std::string& err,
+                          uint32_t local_window_tokens = 0u);
 
     // Packed 1,024-token page export/import for RadixPrefixCache & DiskPrefixCache v3 (.kvpg):
     // Layout: [main_kv (8 * main_kv_layer_stride)] [main_idx (8 * idx_layer_stride)]
