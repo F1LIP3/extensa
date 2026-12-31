@@ -405,12 +405,21 @@ struct SafetensorsColdReader::CodecPool {
 
     explicit CodecPool(uint32_t num_workers) {
         workers.reserve(num_workers);
-        for (uint32_t i = 0u; i < num_workers; ++i) {
-            workers.emplace_back([this]() { worker_loop(); });
+        try {
+            for (uint32_t i = 0u; i < num_workers; ++i) {
+                workers.emplace_back([this]() { worker_loop(); });
+            }
+        } catch (...) {
+            shutdown();
+            throw;
         }
     }
 
     ~CodecPool() {
+        shutdown();
+    }
+
+    void shutdown() noexcept {
         wait_async();
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -421,6 +430,7 @@ struct SafetensorsColdReader::CodecPool {
         for (auto& t : workers) {
             if (t.joinable()) t.join();
         }
+        workers.clear();
     }
 
     void worker_loop() {

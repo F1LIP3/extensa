@@ -767,15 +767,8 @@ bool Mistral5Engine::run_tail_promotions(std::string& err) {
     uint8_t* expand_base = nullptr;
     const size_t need_bytes = static_cast<size_t>(batch_cnt) * layout_.slot_bytes;
     if (bulk_compact_stage_.host_base() && batch_cnt <= kBulkStage) {
-        if (!cuda_stream_sync(copy_stream_, err)) {
-            for (uint32_t j = 0u; j < batch_cnt; ++j) {
-                if (batch[j].expanded && batch[j].mv.evict_gid >= 0 &&
-                    static_cast<size_t>(batch[j].mv.evict_gid) < slots_.size())
-                    slots_[static_cast<size_t>(batch[j].mv.evict_gid)] = nullptr;
-            }
-            slots_dirty_ = true;
+        if (!cuda_stream_sync(copy_stream_, err))
             return false;
-        }
         expand_base = bulk_compact_stage_.host_base();
     } else {
         if (promo_expand_buf_.size() < need_bytes)
@@ -857,6 +850,20 @@ bool Mistral5Engine::run_tail_promotions(std::string& err) {
         if (!batch[i].expanded)
             continue;
         const auto& mv = batch[i].mv;
+        // Re-verify RAM residency & handle before touching VRAM: a prior iteration's
+        // commit_promotion -> admit_compact_to_ram(ev_gid) may drain a chunk containing mv.promote_gid.
+        if (tier_mgr_.tier_of(mv.promote_gid) != extensa::kit::ExpertTier::Ram)
+            continue;
+        const uint32_t live_handle = tier_mgr_.ram_handle_of(mv.promote_gid);
+        if (live_handle == extensa::kit::CompactRamArena::kInvalidSlot)
+            continue;
+        if (mv.evict_gid >= 0) {
+            const uint32_t ev_u = static_cast<uint32_t>(mv.evict_gid);
+            if (tier_mgr_.tier_of(ev_u) != extensa::kit::ExpertTier::Vram ||
+                tier_mgr_.vram_slot_of(ev_u) != static_cast<int32_t>(mv.vram_slot) ||
+                (ev_u < pinned_slot_.size() && pinned_slot_[ev_u] != 0u))
+                continue;
+        }
         uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(mv.vram_slot) * layout_.slot_bytes;
         const uint8_t* host_src = expand_base + static_cast<size_t>(i) * layout_.slot_bytes;
         const uint8_t* evicted_compact_ptr = nullptr;
@@ -876,10 +883,14 @@ bool Mistral5Engine::run_tail_promotions(std::string& err) {
                 evicted_compact_ptr = sc.evict_compact_buf.data();
         }
         if (!cuda_copy_h2d_async(vram_dst, host_src, layout_.slot_bytes, copy_stream_, err) ||
-            !cuda_stream_sync(copy_stream_, err))
+            !cuda_stream_sync(copy_stream_, err)) {
+            if (mv.evict_gid >= 0 && static_cast<size_t>(mv.evict_gid) < slots_.size())
+                slots_[static_cast<size_t>(mv.evict_gid)] = nullptr;
+            slots_dirty_ = true;
             return false;
+        }
         auto live_mv = mv;
-        live_mv.ram_handle = batch[i].live_handle;
+        live_mv.ram_handle = live_handle;
         if (!tier_mgr_.commit_promotion(live_mv, evicted_compact_ptr, evicted_compact_bytes)) {
             if (mv.evict_gid >= 0 && static_cast<size_t>(mv.evict_gid) < slots_.size())
                 slots_[static_cast<size_t>(mv.evict_gid)] = nullptr;

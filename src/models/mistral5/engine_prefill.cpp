@@ -432,11 +432,15 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
 
                 bool ssd_ok = true;
                 if (!ram_items.empty() && !ssd_gids.empty()) {
+                    struct AsyncWaitGuard {
+                        extensa::kit::SafetensorsColdReader& reader;
+                        ~AsyncWaitGuard() { reader.wait_parallel_async(); }
+                    };
                     cold_reader_.launch_parallel_async(static_cast<uint32_t>(ram_items.size()), expand_ram_one);
+                    AsyncWaitGuard wait_guard{cold_reader_};
                     ssd_ok = cold_reader_.fetch_raw_canonical_ptrs(
                         ssd_gids.data(), static_cast<uint32_t>(ssd_gids.size()), ssd_dst_ptrs.data(),
                         layout_.slot_bytes, err, /*use_parallel_copy=*/false);
-                    cold_reader_.wait_parallel_async();
                 } else if (!ram_items.empty()) {
                     cold_reader_.parallel_for(static_cast<uint32_t>(ram_items.size()), expand_ram_one);
                 } else if (!ssd_gids.empty()) {
