@@ -726,10 +726,23 @@ bool Mistral5Engine::run_tail_promotions(std::string& err) {
         promo_expand_buf_.resize(layout_.slot_bytes);
     auto& sc = round_scratch();
     for (const auto& mv : promo_moves_) {
+        if (mv.promote_gid >= slots_.size() || mv.vram_slot >= tier_mgr_.active_vram_slots())
+            continue;
         if (tier_mgr_.tier_of(mv.promote_gid) != extensa::kit::ExpertTier::Ram)
             continue;
+        if (mv.evict_gid >= 0) {
+            const uint32_t ev_u = static_cast<uint32_t>(mv.evict_gid);
+            if (ev_u >= slots_.size() ||
+                tier_mgr_.tier_of(ev_u) != extensa::kit::ExpertTier::Vram ||
+                tier_mgr_.vram_slot_of(ev_u) != static_cast<int32_t>(mv.vram_slot) ||
+                (ev_u < pinned_slot_.size() && pinned_slot_[ev_u] != 0u))
+                continue;
+        }
         const uint32_t live_handle = tier_mgr_.ram_handle_of(mv.promote_gid);
         if (live_handle == extensa::kit::CompactRamArena::kInvalidSlot)
+            continue;
+        if (!tier_mgr_.ram_arena().expand_to_canonical(live_handle, promo_expand_buf_.data(),
+                                                       promo_expand_buf_.size()))
             continue;
         uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(mv.vram_slot) * layout_.slot_bytes;
         const uint8_t* evicted_compact_ptr = nullptr;
@@ -748,20 +761,21 @@ bool Mistral5Engine::run_tail_promotions(std::string& err) {
             if (evicted_compact_bytes > 0u)
                 evicted_compact_ptr = sc.evict_compact_buf.data();
         }
-        if (!tier_mgr_.ram_arena().expand_to_canonical(live_handle, promo_expand_buf_.data(),
-                                                       promo_expand_buf_.size()))
-            continue;
         if (!cuda_copy_h2d_async(vram_dst, promo_expand_buf_.data(), layout_.slot_bytes, copy_stream_, err) ||
             !cuda_stream_sync(copy_stream_, err))
             return false;
         auto live_mv = mv;
         live_mv.ram_handle = live_handle;
-        if (!tier_mgr_.commit_promotion(live_mv, evicted_compact_ptr, evicted_compact_bytes))
-            continue;
+        if (!tier_mgr_.commit_promotion(live_mv, evicted_compact_ptr, evicted_compact_bytes)) {
+            if (mv.evict_gid >= 0 && static_cast<size_t>(mv.evict_gid) < slots_.size())
+                slots_[static_cast<size_t>(mv.evict_gid)] = nullptr;
+            slots_dirty_ = true;
+            err = "run_tail_promotions: commit_promotion failed after VRAM slot overwrite";
+            return false;
+        }
         if (mv.evict_gid >= 0 && static_cast<size_t>(mv.evict_gid) < slots_.size())
             slots_[static_cast<size_t>(mv.evict_gid)] = nullptr;
-        if (mv.promote_gid < slots_.size())
-            slots_[mv.promote_gid] = vram_dst;
+        slots_[mv.promote_gid] = vram_dst;
         slots_dirty_ = true;
     }
     return true;
@@ -1018,6 +1032,11 @@ bool Mistral5Engine::finish_sync(std::string& err) {
 
 // Release kernels still waiting for an expert after a failure, so that stream syncs cannot hang.
 void Mistral5Engine::abort_routes() {
+    if (cpu_pending_) {
+        cpu_.wait();
+        cpu_pending_ = false;
+        round_scratch().finish_cpu_timer();
+    }
     if (!gpu_route_)
         return;
     mailbox_.abort_and_sync({moe_aux_stream_, stream_, copy_stream_});
@@ -1471,7 +1490,8 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
             return guard.finish(serve_routes(0, true, err) &&
                                 (!logits || linear(head_, trunk_, device_logits_, n, err, stream_, &head_q8)));
         if (dflash2_active_ && dflash2_) {
-            if (!dflash2_->defer_commit(n, current_pos(), stream_, err))
+            if (n <= extensa::kit::DFlash2Drafter::kMaxTapBatch &&
+                !dflash2_->defer_commit(n, current_pos(), stream_, err))
                 return false;
             if (logits && !linear(head_, trunk_ + size_t(n - 1u) * d, device_logits_, 1, err))
                 return false;
@@ -2313,11 +2333,8 @@ bool Mistral5Engine::verify_dflash2(std::span<const int32_t> window, const Sampl
         if (!topk_cert_ok) {
             // Exact full-vocabulary lossless stochastic verification (flat-entropy tail-cert miss,
             // non-Q6 head, top_k > 64, min_p == 0, or repetition_penalty != 1).
-            if (!need_full_logits) {
-                if (!linear(head_, trunk_, device_logits_, V, err))
-                    return false;
-                need_full_logits = true;
-            }
+            // When `run()` did not compute full logits, evaluate lm_head on demand per row (n=1,
+            // 0-ULP exact, never invoking blas_.gemm_q6_batch on full vocab into ws_w_).
             std::array<extensa::kit::DraftPosDist, 16> copied_dists{};
             const extensa::kit::DraftPosDist* host_dists_ptr = draft_out.host_dists;
             if (host_dists_ptr == nullptr && draft_out.gpu_stoch_used && dflash2_ &&
@@ -2334,8 +2351,13 @@ bool Mistral5Engine::verify_dflash2(std::span<const int32_t> window, const Sampl
             uint32_t matched = 0u;
             int32_t bonus_tok = -1;
             for (uint32_t r = 0u; r < V; ++r) {
-                if (!cuda_copy_d2h_async(logits_.data(), device_logits_ + size_t(r) * cfg_.vocab_size,
-                                         4ull * cfg_.vocab_size, stream_, err) ||
+                const float* row_logits_dev = device_logits_ + size_t(r) * cfg_.vocab_size;
+                if (!need_full_logits) {
+                    if (!linear(head_, trunk_ + size_t(r) * cfg_.dim, device_logits_, 1u, err))
+                        return false;
+                    row_logits_dev = device_logits_;
+                }
+                if (!cuda_copy_d2h_async(logits_.data(), row_logits_dev, 4ull * cfg_.vocab_size, stream_, err) ||
                     !finish_sync(err) ||
                     !build_exact_target_dist(logits_, order_, cfg_.vocab_size, p, min_p_, recent_, sc.target_dist,
                                              err))
@@ -2602,7 +2624,8 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
             std::min<uint32_t>({room + 1u, window_rows(), df_cfg.block_size, spec_cap, 16u});
         const bool can_run_df =
             (max_V >= 2u) &&
-            (df_cfg.is_causal || (df_cfg.block_size >= 2u && (df_cfg.block_size - 1u) <= window_rows()));
+            (df_cfg.is_causal ||
+             (df_cfg.block_size >= 2u && df_cfg.block_size <= 16u && (df_cfg.block_size - 1u) <= window_rows()));
         if (can_run_df) {
             // Pre-draft plain-decode bypass when SSD spikes or collapsing acceptance make W=1 optimal
             // (re-probe periodically every 16 rounds so DFlash2 recovers immediately on regime shifts).
