@@ -431,7 +431,8 @@ int run_openai_server(const ServerHooks& hooks,
                 }
                 if (rst == HttpReadStatus::Unauthorized) {
                     send_error_response(client, is_anthropic_path, 401, "Unauthorized",
-                                        "authentication_error", "invalid or missing API key", cfg.cors_origin);
+                                        "authentication_error", "invalid or missing API key", cfg.cors_origin,
+                                        /*param=*/{}, /*code=*/"invalid_api_key");
                     closer.finish(cfd);
                     continue;
                 }
