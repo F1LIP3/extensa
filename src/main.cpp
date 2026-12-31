@@ -1194,6 +1194,16 @@ int cmd_serve_qwen4(const std::string& model_dir,
 #ifdef EXTENSA_MODEL_MISTRAL5
 namespace m5 = extensa::models::mistral5;
 static_assert(extensa::kit::ModelBackendConcept<m5::Mistral5Engine>);
+static_assert(requires(m5::Mistral5Engine& e, const m5::Mistral5Engine& ce,
+                       const std::vector<int32_t>& ids, extensa::CancelCheck cancel,
+                       bool& dirty, std::string& err) {
+    { ce.dflash2_active() } -> std::convertible_to<bool>;
+    { ce.radix_cache_stats() } -> std::same_as<extensa::RadixCacheStats>;
+    { ce.kv_vram_cap_pages() } -> std::convertible_to<uint32_t>;
+    { ce.kv_page_tokens() } -> std::convertible_to<uint32_t>;
+    { e.compact_prefix(ids, ids, cancel, dirty, err) } -> std::same_as<extensa::server::CompactPrefixStatus>;
+    { e.flush_prefix_cache_for_sleep(err) } -> std::same_as<bool>;
+});
 
 int inspect_mistral5(const std::string& dir, const m5::EngineOptions& opt, std::string& err) {
     m5::Mistral5Config cfg;
@@ -1217,11 +1227,23 @@ int inspect_mistral5(const std::string& dir, const m5::EngineOptions& opt, std::
         po.ctx_tokens = opt.ctx_tokens;
         po.dense_mode = opt.dense_mode;
         po.gdp_state_fp16 = false;
+        po.elastic_kv = opt.elastic_kv;
+        po.host_mapped_kv = opt.elastic_kv;
         po.host_ram_bytes = (small ? 30ull : 64ull) << 30;
         po.vram_headroom_bytes = opt.headroom_bytes;
         m5::print_memory_plan(m5::compute_memory_plan(cfg, dev, po), dev);
     }
     return 0;
+}
+
+uint64_t m5_model_fingerprint(const m5::Mistral5Engine& engine,
+                              const std::string& dir,
+                              const m5::EngineOptions& opt) {
+    const bool dense_native = engine.plan().dense_mode == m5::DenseQuantMode::CheckpointNative;
+    const uint32_t dense_bits = static_cast<uint32_t>(engine.plan().dense_mode);
+    return extensa::compute_model_fingerprint("mistral5", dir, opt.lora_dir, opt.lora_scale,
+                                              engine.dflash2_active() ? opt.dflash_dir : "",
+                                              dense_native, dense_bits);
 }
 
 void configure_m5_suffix_cache(m5::Mistral5Engine& engine,
@@ -1239,9 +1261,7 @@ void configure_m5_suffix_cache(m5::Mistral5Engine& engine,
                                     : CrossRequestSuffixCache::env_seed_dir();
     if (sc_path.empty() && sc_seed.empty())
         return;
-    const bool dense_native = opt.dense_mode == m5::DenseQuantMode::CheckpointNative;
-    const uint64_t sc_model_fp =
-        extensa::compute_model_fingerprint("mistral5", dir, opt.lora_dir, opt.lora_scale, "", dense_native);
+    const uint64_t sc_model_fp = m5_model_fingerprint(engine, dir, opt);
     if (!sc_path.empty()) {
         engine.configure_suffix_cache_persistence(sc_path, sc_model_fp);
     } else {
@@ -1252,16 +1272,44 @@ void configure_m5_suffix_cache(m5::Mistral5Engine& engine,
     }
 }
 
-int serve_mistral5(const std::string& dir, const m5::EngineOptions& opt, extensa::server::ServerConfig& sc,
+int serve_mistral5(const std::string& dir, m5::EngineOptions opt, bool prefix_cache_explicit,
+                   extensa::server::ServerConfig& sc,
                    const std::string& api_key_file, bool lazy,
                    const std::string& suffix_cache_path, const std::string& suffix_seed_dir,
                    std::string& err) {
     using namespace extensa;
+    if (!prefix_cache_explicit) {
+        const std::string target_dir =
+            !opt.prefix_cache_opts.dir.empty() ? opt.prefix_cache_opts.dir : default_prefix_cache_dir();
+        uint64_t avail_bytes = 0;
+        if (!target_dir.empty() && query_free_disk_bytes_for_path(target_dir, avail_bytes)) {
+            const auto disk_sel = auto_select_prefix_cache_disk_mib(
+                /*disk_mib_explicit=*/false, /*explicit_disk_mib=*/0ull, /*is_serve_cmd=*/true, avail_bytes);
+            if (disk_sel.auto_selected && disk_sel.disk_budget_mib > 0) {
+                opt.prefix_cache_opts.dir = target_dir;
+                opt.prefix_cache_opts.disk_budget_bytes = disk_sel.disk_budget_mib << 20;
+                std::fprintf(stderr,
+                             "[extensa] auto-config: prefix_cache_disk=%llu MiB in %s "
+                             "(free disk %.1f GiB >= 16 GiB; override with --prefix-cache-disk-mib 0)\n",
+                             static_cast<unsigned long long>(disk_sel.disk_budget_mib),
+                             opt.prefix_cache_opts.dir.c_str(),
+                             static_cast<double>(avail_bytes) / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+    }
     tokenizer::TiktokenTokenizer tok;
     if (!tok.load(dir, err)) return 1;
     std::unique_ptr<m5::Mistral5Engine> engine;
     server::ServeEngine facade;
     server::ServerHooks hooks;
+    auto flush_before_teardown = [&]() {
+        if (!engine) return;
+        std::string ferr;
+        if (!engine->flush_prefix_cache_for_sleep(ferr)) {
+            std::fprintf(stderr, "[m5] prefix-cache flush warning: %s\n", ferr.c_str());
+        }
+        engine->flush_suffix_cache();
+    };
     hooks.ensure_awake = [&](std::string& error) -> server::ServeEngine* {
         if (!engine) {
             auto next = std::make_unique<m5::Mistral5Engine>();
@@ -1271,23 +1319,39 @@ int serve_mistral5(const std::string& dir, const m5::EngineOptions& opt, extensa
                 error = "tokenizer vocabulary mismatch";
                 return nullptr;
             }
+            if (opt.prefix_cache_opts.enabled()) {
+                std::string perr;
+                if (!next->configure_prefix_cache(opt.prefix_cache_opts, m5_model_fingerprint(*next, dir, opt), perr)) {
+                    std::fprintf(stderr, "[m5] prefix-cache disk warning: %s\n", perr.c_str());
+                } else {
+                    const auto rc = next->radix_cache_stats();
+                    std::fprintf(stderr, "[m5] disk prefix-cache: %u checkpoints (%.1f / %.0f MiB, v3 %s) in %s\n",
+                                 rc.disk_checkpoints,
+                                 static_cast<double>(rc.disk_bytes) / (1024.0 * 1024.0),
+                                 static_cast<double>(rc.disk_budget_bytes) / (1024.0 * 1024.0),
+                                 opt.prefix_cache_opts.write_mode == DiskPrefixCacheWriteMode::Eager ? "eager" : "lazy",
+                                 opt.prefix_cache_opts.dir.c_str());
+                }
+            }
             configure_m5_suffix_cache(*next, dir, opt, &tok, suffix_cache_path, suffix_seed_dir);
             engine = std::move(next);
             facade = server::bind_serve_engine(engine.get());
-            facade.spec_label = "mtp";
+            facade.spec_label = engine->dflash2_active() ? "dflash2" : "mtp";
         }
         return &facade;
     };
     hooks.is_awake = [&]() { return engine != nullptr; };
     hooks.peek_engine = [&]() { return engine ? &facade : nullptr; };
     hooks.sleep_now = [&]() {
-        if (engine) engine->flush_suffix_cache();
+        flush_before_teardown();
         facade = {};
         engine.reset();
         return cuda_device_reset();
     };
     const int rc = kit::run_serve_harness(hooks, tok, sc, api_key_file, lazy, err);
-    if (engine) engine->flush_suffix_cache();
+    flush_before_teardown();
+    facade = {};
+    engine.reset();
     return rc;
 }
 
@@ -1329,12 +1393,20 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
     if (!engine.init(dir, opt, err)) return 1;
     if (!opt.dump_last_hidden_path.empty()) engine.set_dump_last_hidden(opt.dump_last_hidden_path);
     if (profile)
-        std::fprintf(stderr, "[m5] init=%.3fs hot=%u/%llu mtp=%d pinned_tier=%d\n",
+        std::fprintf(stderr, "[m5] init=%.3fs hot=%u/%llu mtp=%d dflash2=%d pinned_tier=%d three_tier=%d\n",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - init_start).count(),
                      engine.active_expert_slots(), (unsigned long long)engine.plan().total_expert_slots,
-                     int(engine.has_drafter()), int(engine.plan().host_tier == m5::HostExpertTier::TwoTierRamPinned));
+                     int(engine.has_drafter()), int(engine.dflash2_active()),
+                     int(engine.plan().host_tier == m5::HostExpertTier::TwoTierRamPinned),
+                     int(engine.three_tier_compact()));
     if (need_tok && tok.vocab_size() != engine.config().vocab_size) { err = "tokenizer vocabulary mismatch"; return 1; }
     if (cmd == "generate") {
+        if (opt.prefix_cache_opts.enabled()) {
+            std::string perr;
+            if (!engine.configure_prefix_cache(opt.prefix_cache_opts, m5_model_fingerprint(engine, dir, opt), perr)) {
+                std::fprintf(stderr, "[m5] prefix-cache disk warning: %s\n", perr.c_str());
+            }
+        }
         configure_m5_suffix_cache(engine, dir, opt, &tok, suffix_cache_path, suffix_seed_dir);
     }
     if (cmd == "load-test") {
@@ -1359,7 +1431,12 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
     }
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
-    if (!engine.prefill(ids, err)) return 1;
+    uint32_t prefill_cached_toks = 0u;
+    if (opt.prefix_cache_opts.enabled()) {
+        if (!engine.prefill_cached(ids, prefill_cached_toks, err)) return 1;
+    } else {
+        if (!engine.prefill(ids, err)) return 1;
+    }
     auto ready = Clock::now();
     std::vector<int32_t> generated;
     limit = std::min<uint32_t>(limit, engine.max_ctx() - ids.size() + 1);
@@ -1369,13 +1446,23 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
                                 generated, tg, err)) {
         return 1;
     }
+    if (opt.prefix_cache_opts.enabled()) {
+        std::string ferr;
+        if (!engine.flush_prefix_cache_for_sleep(ferr)) {
+            std::fprintf(stderr, "[m5] prefix-cache flush warning: %s\n", ferr.c_str());
+        }
+    }
     engine.flush_suffix_cache();
     if (profile) {
         const auto& stats = engine.stats();
-        std::fprintf(stderr, "\n[m5] decode hits=%llu misses=%llu accepted=%llu/%llu graphs=%llu\n",
+        std::fprintf(stderr, "\n[m5] decode hits=%llu misses=%llu accepted=%llu/%llu graphs=%llu",
                      (unsigned long long)stats.decode_expert_hits, (unsigned long long)stats.decode_expert_misses,
                      (unsigned long long)stats.spec_accepted, (unsigned long long)stats.spec_drafted,
                      (unsigned long long)engine.graph_replays());
+        if (prefill_cached_toks > 0u) {
+            std::fprintf(stderr, " prefix_cached=%u", prefill_cached_toks);
+        }
+        std::fprintf(stderr, "\n");
     }
     double pp = std::chrono::duration<double>(ready - start).count();
     std::fprintf(stderr, "\nPP %.2f tok/s (%zu), TG %.2f tok/s (%zu)\n",
@@ -1447,7 +1534,7 @@ int main(int argc, char** argv) {
     const char* env_prefix_mib = std::getenv("EXTENSA_PREFIX_CACHE_DISK_MIB");
     const bool prefix_cache_explicit =
         !opts.prefix_cache_disk_mib.empty() || (env_prefix_mib != nullptr && env_prefix_mib[0] != '\0');
-#ifndef EXTENSA_MODEL_QWEN4_MOE
+#if !defined(EXTENSA_MODEL_QWEN4_MOE) && !defined(EXTENSA_MODEL_MISTRAL5)
     (void) prefix_cache_explicit;
 #endif
 
@@ -1476,13 +1563,18 @@ int main(int argc, char** argv) {
         }
         m5::EngineOptions opt;
         opt.draft_k = opts.mtp_depth;
+        opt.dflash_dir = opts.dflash_dir;
+        opt.spec_window = opts.spec_window;
         opt.lora_dir = opts.lora_dir;
         opt.lora_scale = opts.lora_scale;
         opt.lora_partial = opts.lora_allow_unapplied;
         opt.ctx_tokens = opts.ctx_tokens;
         opt.expert_store = expert_store;
         opt.bf16_kv = opts.bf16_kv;
+        opt.elastic_kv = true;
         opt.min_p = opts.min_p;
+        opt.prefix_cache_opts = prefix_cache_opts;
+        opt.prefix_cache_ram_bytes = 512ull << 20;
         opt.dump_last_hidden_path = opts.dump_last_hidden;
         if (opts.vram_headroom_mib > (UINT64_MAX >> 21)) return 2;
         opt.headroom_bytes = opts.vram_headroom_mib << 20;
@@ -1492,8 +1584,10 @@ int main(int argc, char** argv) {
         if (opts.dense_mode == "native") opt.dense_mode = m5::DenseQuantMode::CheckpointNative;
         else if (opts.dense_mode == "mxfp8") opt.dense_mode = m5::DenseQuantMode::AllMxFp8;
         else if (opts.dense_mode == "hybrid") opt.dense_mode = m5::DenseQuantMode::HybridQ6MxFp8;
+        else if (opts.dense_mode == "s2") opt.dense_mode = m5::DenseQuantMode::SelectiveS2;
+        else if (opts.dense_mode == "s3") opt.dense_mode = m5::DenseQuantMode::SelectiveS3;
         else if (!opts.dense_mode.empty() && opts.dense_mode != "auto") {
-            std::fprintf(stderr, "invalid Mistral 5 dense mode (expected auto, native, mxfp8 or hybrid)\n");
+            std::fprintf(stderr, "invalid Mistral 5 dense mode (expected auto, s2, s3, hybrid, mxfp8 or native)\n");
             return 2;
         }
         if (opts.cmd == "generate" || opts.cmd == "serve") {
@@ -1516,7 +1610,7 @@ int main(int argc, char** argv) {
             sc.idle_sleep_sec = opts.idle_sleep_sec;
             sc.sse_keepalive_ms = opts.sse_keepalive_ms;
             sc.cors_origin = opts.cors_origin;
-            rc = serve_mistral5(opts.model_dir, opt, sc, opts.api_key_file, opts.lazy_start,
+            rc = serve_mistral5(opts.model_dir, opt, prefix_cache_explicit, sc, opts.api_key_file, opts.lazy_start,
                                 opts.suffix_cache_path, opts.suffix_seed_dir, err);
         } else {
             rc = run_mistral5(opts.cmd, opts.model_dir, opt, opts.prompt, std::move(pretokenized_ids), opts.raw_prompt, opts.effort,
