@@ -53,6 +53,7 @@ namespace extensa::tests { void test_nvme_spill_cpu(); }
 void test_mistral5_tekken();
 void test_mistral5_config_weights();
 void test_mistral5_cpu_mxfp4();
+void test_mistral5_tiering_cpu();
 void test_mistral5_mtp_lora();
 void test_mistral5_mtp_fast_draft();
 void test_mistral5_lookup_drafter();
@@ -193,6 +194,7 @@ constexpr TestCase cases[] = {
     test_case<test_mistral5_tekken>("mistral5_tekken", TestDomain::Cpu),
     test_case<test_mistral5_config_weights>("mistral5_config_weights", TestDomain::Cpu),
     test_case<test_mistral5_cpu_mxfp4>("mistral5_cpu_mxfp4", TestDomain::Cpu),
+    test_case<test_mistral5_tiering_cpu>("mistral5_tiering_cpu", TestDomain::Cpu),
     test_case<test_mistral5_mtp_lora>("mistral5_mtp_lora", TestDomain::Cpu),
     test_case<test_mistral5_mtp_fast_draft>("mistral5_mtp_fast_draft", TestDomain::Cpu),
     test_case<test_mistral5_lookup_drafter>("mistral5_lookup_drafter", TestDomain::Cpu),
