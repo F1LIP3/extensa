@@ -5,35 +5,116 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <random>
+#include <string_view>
 
 namespace extensa::models::mistral5 {
 struct MtpEngineTest {
     static bool force(Mistral5Engine& e, std::span<const int32_t> window, std::vector<int32_t>& out, std::string& err) {
         return e.verify(window, {}, {}, out, err);
     }
+    static bool run_verify_batch_logits(Mistral5Engine& e, std::span<const int32_t> window,
+                                        std::vector<float>& out_all_rows, std::string& err) {
+        e.verifying_ = true;
+        const bool ok = e.run(window, /*logits=*/true, err);
+        e.verifying_ = false;
+        if (!ok)
+            return false;
+        out_all_rows.resize(window.size() * e.cfg_.vocab_size);
+        return cuda_copy_d2h_async(out_all_rows.data(), e.device_logits_, out_all_rows.size() * sizeof(float),
+                                   e.stream_, err) &&
+               e.finish_sync(err);
+    }
     static std::vector<uint8_t> cache(Mistral5Engine& e, uint32_t rows) {
         std::string err;
-        std::vector<uint8_t> bytes(rows * sizeof(MtpKvRow));
+        const auto kv = e.mtp_kv_view();
+        const auto idx = e.mtp_idx_view();
+        const uint32_t kv_row_bytes = (kv.format == kernels::DsaKvFormat::Bf16_1024) ? 1024u : 528u;
+        const uint8_t* kv_ptr = kv.contiguous ? kv.contiguous : e.mtp_.kv.contiguous;
+        const uint8_t* idx_ptr = idx.contiguous ? idx.contiguous : e.mtp_.index.contiguous;
+        EXTENSA_ASSERT(kv_ptr != nullptr && idx_ptr != nullptr);
+        std::vector<uint8_t> bytes(size_t(rows) * (kv_row_bytes + 132u));
         EXTENSA_ASSERT_MSG(cuda_stream_sync(e.stream_, err) &&
-                               cuda_copy_d2h(bytes.data(), e.mtp_.kv.contiguous, rows * 1024, err) &&
-                               cuda_copy_d2h(bytes.data() + rows * 1024, e.mtp_.index.contiguous, rows * 132, err),
+                               cuda_copy_d2h(bytes.data(), kv_ptr, size_t(rows) * kv_row_bytes, err) &&
+                               cuda_copy_d2h(bytes.data() + size_t(rows) * kv_row_bytes, idx_ptr,
+                                             size_t(rows) * 132u, err),
                            err.c_str());
         return bytes;
     }
     static void keys(Mistral5Engine& e, int32_t token) {
         std::string err;
+        const auto kv = e.mtp_kv_view();
+        const auto idx = e.mtp_idx_view();
+        const uint32_t kv_row_bytes = (kv.format == kernels::DsaKvFormat::Bf16_1024) ? 1024u : 528u;
+        uint8_t* kv_ptr = kv.contiguous ? kv.contiguous : e.mtp_.kv.contiguous;
+        uint8_t* idx_ptr = idx.contiguous ? idx.contiguous : e.mtp_.index.contiguous;
+        EXTENSA_ASSERT(kv_ptr != nullptr && idx_ptr != nullptr);
         auto pos = e.current_pos() - 1;
         EXTENSA_ASSERT_MSG(e.mtp_step(token, pos, e.last_hidden_, MtpStepMode::FullDraft, err), err.c_str());
         auto full = cache(e, pos + 1);
-        EXTENSA_ASSERT_MSG(cuda_memset_zero_async(e.mtp_.kv.contiguous + pos * 1024, 1024, e.stream_, err) &&
-                               cuda_memset_zero_async(e.mtp_.index.contiguous + pos * 132, 132, e.stream_, err) &&
+        EXTENSA_ASSERT_MSG(cuda_memset_zero_async(kv_ptr + size_t(pos) * kv_row_bytes, kv_row_bytes, e.stream_, err) &&
+                               cuda_memset_zero_async(idx_ptr + size_t(pos) * 132u, 132u, e.stream_, err) &&
                                e.mtp_step(token, pos, e.last_hidden_, MtpStepMode::KeysOnly, err),
                            err.c_str());
         EXTENSA_ASSERT(full == cache(e, pos + 1));
+    }
+    static void verify_s2_packing(const Mistral5Engine& e) {
+        EXTENSA_ASSERT(e.plan_.dense_mode == DenseQuantMode::SelectiveS2);
+        EXTENSA_ASSERT(e.blocks_.size() == 3u);
+        // Block 0: GDP (qkv_gate RHT-128 NVFP4, wo Q6_256) + Dense FFN (w1 RHT-128 NVFP4, w2 Q6_1024).
+        EXTENSA_ASSERT(e.blocks_[0].qkv_gate.nvfp4.data != nullptr && e.blocks_[0].qkv_gate.rht128);
+        EXTENSA_ASSERT(e.blocks_[0].wo.q6_256.blocks != nullptr && !e.blocks_[0].wo.rht128);
+        EXTENSA_ASSERT(e.blocks_[0].w1.nvfp4.data != nullptr && e.blocks_[0].w1.rht128);
+        EXTENSA_ASSERT(e.blocks_[0].w2.q6.blocks != nullptr && !e.blocks_[0].w2.rht128);
+        // Block 2: DSA (wq/wk/wv RHT-128 NVFP4, wo Q6_1024) + MoE (down Q6_1024, up Q6_256, shared w1 RHT-128, w2 Q6_256).
+        EXTENSA_ASSERT(e.blocks_[2].wq.nvfp4.data != nullptr && e.blocks_[2].wq.rht128);
+        EXTENSA_ASSERT(e.blocks_[2].wk.nvfp4.data != nullptr && e.blocks_[2].wk.rht128);
+        EXTENSA_ASSERT(e.blocks_[2].wv.nvfp4.data != nullptr && e.blocks_[2].wv.rht128);
+        EXTENSA_ASSERT(e.blocks_[2].wo.q6.blocks != nullptr && !e.blocks_[2].wo.rht128);
+        EXTENSA_ASSERT(e.blocks_[2].down.q6.blocks != nullptr && !e.blocks_[2].down.rht128);
+        EXTENSA_ASSERT(e.blocks_[2].up.q6_256.blocks != nullptr && !e.blocks_[2].up.rht128);
+        EXTENSA_ASSERT(e.blocks_[2].up_exact == nullptr);
+        EXTENSA_ASSERT(e.blocks_[2].w1.nvfp4.data != nullptr && e.blocks_[2].w1.rht128);
+        EXTENSA_ASSERT(e.blocks_[2].w2.q6_256.blocks != nullptr && !e.blocks_[2].w2.rht128);
+        EXTENSA_ASSERT(e.head_.q6.blocks != nullptr && !e.head_.rht128);
+    }
+    static void verify_s3_packing(const Mistral5Engine& e) {
+        EXTENSA_ASSERT(e.plan_.dense_mode == DenseQuantMode::SelectiveS3);
+        EXTENSA_ASSERT(e.blocks_.size() == 3u);
+        EXTENSA_ASSERT(e.blocks_[0].wo.nvfp4.data != nullptr && e.blocks_[0].wo.rht128);
+        EXTENSA_ASSERT(e.blocks_[0].w2.nvfp4.data != nullptr && !e.blocks_[0].w2.rht128);
+        EXTENSA_ASSERT(e.blocks_[2].down.nvfp4.data != nullptr && e.blocks_[2].down.rht128);
+        EXTENSA_ASSERT(e.blocks_[2].w2.nvfp4.data != nullptr && !e.blocks_[2].w2.rht128);
+        EXTENSA_ASSERT(e.blocks_[2].wo.q6.blocks != nullptr && !e.blocks_[2].wo.rht128);
+        EXTENSA_ASSERT(e.blocks_[2].up.q6_256.blocks != nullptr && !e.blocks_[2].up.rht128);
+        EXTENSA_ASSERT(e.head_.q6.blocks != nullptr && !e.head_.rht128);
+    }
+    static bool kv_pager_active(const Mistral5Engine& e) { return e.kv_pager_active_; }
+    static Mistral5KvPager& kv_pager(Mistral5Engine& e) { return e.kv_pager_; }
+    static bool ensure_kv_pages_for(Mistral5Engine& e, uint32_t needed_tokens, std::string& err) {
+        return e.ensure_kv_pages_for(needed_tokens, err);
+    }
+    static kernels::DsaKvView block_kv_view(const Mistral5Engine& e, size_t block_idx, uint32_t dsa_idx) {
+        return e.block_kv_view(e.blocks_[block_idx], dsa_idx);
+    }
+    static bool sync_stream(Mistral5Engine& e, std::string& err) { return cuda_stream_sync(e.stream_, err); }
+    static bool mtp_hot_quant_active(const Mistral5Engine& e) { return e.mtp_hot_quant_active_; }
+    static const MtpHotExpertPlan& mtp_hot_plan(const Mistral5Engine& e) { return e.mtp_hot_plan_; }
+    static int8_t dflash2_block_tap_slot(const Mistral5Engine& e, size_t blk) { return e.dflash2_block_tap_slot_[blk]; }
+    static int8_t dflash2_final_tap_slot(const Mistral5Engine& e) { return e.dflash2_final_tap_slot_; }
+    static uint64_t dflash2_ring_bytes(const Mistral5Engine& e) {
+        return e.dflash2_ ? e.dflash2_->ring_checkpoint_bytes() : 0ull;
+    }
+    static bool capture_dflash_ring(Mistral5Engine& e, std::vector<uint8_t>& out, std::string& err) {
+        return e.capture_dflash_ring_host(out, err);
+    }
+    static bool restore_dflash_ring(Mistral5Engine& e, const std::vector<uint8_t>& data, std::string& err) {
+        return e.restore_dflash_ring_host(data.data(), data.size(), err);
     }
 };
 } // namespace extensa::models::mistral5
@@ -207,10 +288,13 @@ Rows exercise(const fs::path& dir, EngineOptions opt, bool serial) {
     return rows;
 }
 void spec_test(const fs::path& dir) {
+    Env mtp_bits("EXTENSA_M5_MTP_EXPERT_BITS");
+    compat::set_env(mtp_bits.key, "4");
     EngineOptions opt;
     opt.ctx_tokens = 64;
     opt.draft_k = 3;
     opt.min_draft_prob = 0;
+    opt.elastic_kv = false;
     Mistral5Engine spec, plain, mirror;
     std::string err;
     EXTENSA_ASSERT_MSG(spec.init(dir.string(), opt, err), err.c_str());
@@ -321,6 +405,7 @@ void lora_test(const fs::path& dir) {
     EngineOptions opt;
     opt.ctx_tokens = 64;
     opt.draft_k = 0;
+    opt.elastic_kv = false;
     opt.dense_mode = DenseQuantMode::AllMxFp8;
     opt.lora_dir = adapter.string();
     opt.lora_scale = 0.5f;
@@ -385,6 +470,797 @@ void lora_test(const fs::path& dir) {
         EXTENSA_ASSERT(qb == reference && qs == reference_scales);
     }
 }
+constexpr char s2_suite_params[] = R"({
+"dim":1024,"hidden_dim":1024,"vocab_size":2048,"max_position_embeddings":16384,
+"norm_eps":0.00001,"nope":"nope","unemb_logits_in_fp32":true,"tied_embeddings":false,
+"n_layers":5,"hybrid_layer_pattern":"M-M*E","layer_naming_convention":"megatron",
+"ffn_type":"squared_relu","squared_relu_tanh_clamp_scale":16,
+"gdp":{"n_qk_heads":4,"n_v_heads":4,"qk_head_dim":128,"v_head_dim":64,"num_householder":3,
+"conv_kernel_size":4,"output_gate":"mamba2","decay":{"activation":"softplus","lower_bound":null}},
+"n_heads":4,"n_kv_heads":1,"head_dim":256,
+"dsa":{"topk":8,"n_heads":4,"head_dim":128,"norm_eps":0.000001,"fp8_indexer":true,"fp8_kv_cache":true,
+"sharing":["off","off","off","full","off"]},
+"moe":{"num_experts":64,"num_experts_per_tok":4,"expert_latent_dim":256,"expert_hidden_dim":512,
+"num_shared_experts":1,"routed_scale":3.16,"shortcut_moe_pos1":true,"renorm_strategy":"NORMALIZED_SIGMOID",
+"experts_fake_quant":"mxfp4","router_bias_space":"score","use_load_balancing_bias":true,"expert_latent_rms_norm":true},
+"residual":{"wide_residual":{"num_residuals":3,"wide_embedding":false,"write_init_scale":1,
+"retention":{"init":0.999,"max_forget":0.1}}},
+"mtp":{"n_layers":1,"depth":3,"is_moe":true,"shortcut_moe":true,
+"dsa":{"topk":8,"n_heads":4,"head_dim":128,"fp8_indexer":true,"fp8_kv_cache":false}},
+"quantization":{"qformat_weight":"fp8_e4m3","qscheme_weight":"BLOCK","block_size_in":32,"block_size_out":1,
+"use_ue8m0_for_qscales":true,"quantize_attn_projections":true,"quantize_indexer_q_projection":true}
+})";
+
+uint16_t round_f32_to_bf16(float f) {
+    const uint32_t u = std::bit_cast<uint32_t>(f);
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+size_t count_f32_bit_diffs(const float* a, const float* b, size_t n) {
+    size_t diffs = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        if (std::bit_cast<uint32_t>(a[i]) != std::bit_cast<uint32_t>(b[i]))
+            ++diffs;
+    }
+    return diffs;
+}
+
+void write_s2_suite_checkpoint(const fs::path& dir) {
+    std::ofstream(dir / "params.json") << s2_suite_params;
+    Mistral5Config cfg;
+    std::string err;
+    EXTENSA_ASSERT_MSG(load_config(dir.string(), cfg, err), err.c_str());
+    CheckpointKeyMap keys(cfg);
+    std::map<std::string, CheckpointKeyMap::Entry> sorted(keys.entries().begin(), keys.entries().end());
+
+    uint32_t rng = 0x5A17C0DEu;
+    auto next_u32 = [&]() -> uint32_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    };
+
+    std::string header = "{";
+    std::vector<uint8_t> data;
+    data.reserve(68ull << 20);
+    for (const auto& [name, t] : sorted) {
+        const size_t start = data.size();
+        const bool is_u8 = (t.dtype == DType::U8);
+        const bool is_f32 = (t.dtype == DType::F32);
+        const uint64_t count = uint64_t(t.rows) * std::max(1u, t.cols);
+        const bool is_scale = name.ends_with("scale");
+        const bool is_embed = (name == "tok_embeddings.weight");
+        const bool is_qscale = name.ends_with("qscale_weight");
+        const bool is_norm = (name.find("norm") != std::string::npos && name.ends_with("weight"));
+        const bool is_conv = (name.find("conv1d") != std::string::npos);
+        const bool is_rbias = name.ends_with("router_biases");
+        const bool is_head = (name == "output.weight");
+        const size_t elem_bytes = is_u8 ? 1u : (is_f32 ? 4u : 2u);
+        data.resize(start + count * elem_bytes);
+        uint8_t* dst = data.data() + start;
+
+        for (uint64_t j = 0; j < count; ++j) {
+            if (is_u8) {
+                dst[j] = is_scale ? 121u : static_cast<uint8_t>(next_u32() & 255u);
+                continue;
+            }
+            const float r = (int(next_u32() % 2001u) - 1000) * 0.001f;
+            float v = r * 0.016f;
+            if (is_embed)
+                v = r;
+            else if (is_head)
+                v = r * 0.08f;
+            else if (is_qscale)
+                v = 1.f / 16384.f;
+            else if (is_norm)
+                v = 1.f + r * 0.05f;
+            else if (is_conv)
+                v = 0.5f * r;
+            else if (is_rbias)
+                v = (j == 0 || j == 1 || j == 20 || j == 40) ? 1.f : 0.f;
+            if (is_f32) {
+                const uint32_t bits = std::bit_cast<uint32_t>(v);
+                std::memcpy(dst + j * 4u, &bits, 4u);
+            } else {
+                const uint16_t bf = round_f32_to_bf16(v);
+                std::memcpy(dst + j * 2u, &bf, 2u);
+            }
+        }
+        if (start)
+            header += ",";
+        header += "\"" + name + "\":{\"dtype\":\"" + (is_u8 ? "U8" : (is_f32 ? "F32" : "BF16")) + "\",\"shape\":[" +
+                  std::to_string(t.rows);
+        if (t.cols)
+            header += "," + std::to_string(t.cols);
+        header += "],\"data_offsets\":[" + std::to_string(start) + "," + std::to_string(data.size()) + "]}";
+    }
+    header += "}";
+    while (header.size() % 8)
+        header += " ";
+    const uint64_t len = header.size();
+    std::ofstream f(dir / "consolidated-00001-of-00001.safetensors", std::ios::binary);
+    f.write(reinterpret_cast<const char*>(&len), 8);
+    f << header;
+    f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    f.close();
+    EXTENSA_ASSERT(f);
+    SafeTensorsArchive ar;
+    EXTENSA_ASSERT_MSG(ar.open(dir.string(), err), err.c_str());
+    const auto inv = validate_checkpoint_tensors(ar, cfg);
+    EXTENSA_ASSERT(inv.ok() && inv.mapped_text() == keys.size());
+    std::printf("M5 S2 suite checkpoint mapped=%zu missing=0 unmapped=0\n", keys.size());
+}
+
+void write_synthetic_tlwu_dflash2(const fs::path& df_dir) {
+    EXTENSA_ASSERT(fs::create_directories(df_dir));
+    // Synthetic tlwu-schema checkpoint matching s2_suite_params (H=1024, V=2048, "M-M*E" taps [3, 5]).
+    constexpr uint32_t kL = 2u, kH = 1024u, kFF = 2048u, kV = 2048u;
+    constexpr uint32_t kNQ = 8u, kNKV = 2u, kHD = 128u, kNT = 2u;
+    constexpr uint32_t kRank = 256u, kConvG = 16u, kGroups = kH / kConvG;
+
+    const std::string cfg_json = R"({
+      "architectures": ["DFlash2DraftModel"],
+      "model_type": "qwen3",
+      "hidden_size": 1024,
+      "intermediate_size": 2048,
+      "num_hidden_layers": 2,
+      "num_attention_heads": 8,
+      "num_key_value_heads": 2,
+      "head_dim": 128,
+      "rms_norm_eps": 1e-6,
+      "rope_theta": 10000.0,
+      "vocab_size": 2048,
+      "is_causal": true,
+      "num_target_layers": 5,
+      "sliding_window": 256,
+      "dflash_config": {
+        "block_size": 16,
+        "mask_token_id": 999,
+        "target_layer_ids": [3, 5],
+        "tap_mode": "readout",
+        "conv_kernel_size": 2,
+        "conv_group_size": 16,
+        "selector_rank": 256,
+        "selector_top_k": 32
+      }
+    })";
+    {
+        std::ofstream cfg_out(df_dir / "config.json", std::ios::binary);
+        cfg_out << cfg_json;
+        EXTENSA_ASSERT(cfg_out);
+    }
+
+    struct TensorEntry {
+        std::string name;
+        std::vector<int64_t> shape;
+        float scale;
+        float bias;
+    };
+    std::vector<TensorEntry> entries;
+    entries.push_back({"fc.weight", {kH, kH * kNT}, 0.04f, 0.0f});
+    entries.push_back({"hidden_norm.weight", {kH}, 0.05f, 1.0f});
+    entries.push_back({"norm.weight", {kH}, 0.05f, 1.0f});
+    entries.push_back({"candidate_selector.hidden_projection.weight", {kRank, kH}, 0.04f, 0.0f});
+    entries.push_back({"candidate_selector.predecessor_codebook", {kV, kRank}, 0.05f, 0.0f});
+    entries.push_back({"candidate_selector.successor_codebook", {kV, kRank}, 0.05f, 0.0f});
+    for (uint32_t l = 0u; l < kL; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        entries.push_back({p + "self_attn.q_proj.weight", {kNQ * kHD, kH}, 0.04f, 0.0f});
+        entries.push_back({p + "self_attn.k_proj.weight", {kNKV * kHD, kH}, 0.04f, 0.0f});
+        entries.push_back({p + "self_attn.v_proj.weight", {kNKV * kHD, kH}, 0.04f, 0.0f});
+        entries.push_back({p + "self_attn.o_proj.weight", {kH, kNQ * kHD}, 0.04f, 0.0f});
+        entries.push_back({p + "mlp.gate_proj.weight", {kFF, kH}, 0.04f, 0.0f});
+        entries.push_back({p + "mlp.up_proj.weight", {kFF, kH}, 0.04f, 0.0f});
+        entries.push_back({p + "mlp.down_proj.weight", {kH, kFF}, 0.04f, 0.0f});
+        entries.push_back({p + "attention_conv.kernel_projection.weight", {4u * kGroups, kH}, 0.03f, 0.0f});
+        entries.push_back({p + "mlp_conv.kernel_projection.weight", {4u * kGroups, kH}, 0.03f, 0.0f});
+        entries.push_back({p + "input_layernorm.weight", {kH}, 0.05f, 1.0f});
+        entries.push_back({p + "post_attention_layernorm.weight", {kH}, 0.05f, 1.0f});
+        entries.push_back({p + "self_attn.q_norm.weight", {kHD}, 0.05f, 1.0f});
+        entries.push_back({p + "self_attn.k_norm.weight", {kHD}, 0.05f, 1.0f});
+        entries.push_back({p + "attention_conv.base_kernel", {2, 2, kH}, 0.05f, 0.5f});
+        entries.push_back({p + "mlp_conv.base_kernel", {2, 2, kH}, 0.05f, 0.5f});
+    }
+
+    uint32_t rng = 0x2026DF20u;
+    auto next_u32 = [&]() -> uint32_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    };
+
+    std::string hdr = "{";
+    std::vector<uint16_t> payload;
+    payload.reserve(24ull << 20);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        uint64_t numel = 1ull;
+        for (int64_t d : e.shape)
+            numel *= static_cast<uint64_t>(d);
+        const uint64_t byte_off = payload.size() * sizeof(uint16_t);
+        const uint64_t byte_len = numel * sizeof(uint16_t);
+        const size_t base = payload.size();
+        payload.resize(base + numel);
+        for (uint64_t j = 0; j < numel; ++j) {
+            const float r = (int(next_u32() % 2001u) - 1000) * 0.001f;
+            payload[base + j] = round_f32_to_bf16(e.bias + r * e.scale);
+        }
+        if (i > 0)
+            hdr += ",";
+        hdr += "\"" + e.name + "\":{\"dtype\":\"BF16\",\"shape\":[";
+        for (size_t d = 0; d < e.shape.size(); ++d) {
+            if (d > 0)
+                hdr += ",";
+            hdr += std::to_string(e.shape[d]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(byte_off) + "," + std::to_string(byte_off + byte_len) + "]}";
+    }
+    hdr += "}";
+    while (hdr.size() % 8)
+        hdr += " ";
+    const uint64_t hdr_len = hdr.size();
+    std::ofstream out(df_dir / "model.safetensors", std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&hdr_len), sizeof(hdr_len));
+    out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    out.write(reinterpret_cast<const char*>(payload.data()),
+              static_cast<std::streamsize>(payload.size() * sizeof(uint16_t)));
+    out.close();
+    EXTENSA_ASSERT(out);
+}
+
+void s2_rht_q6_256_parity_test(const fs::path& dir) {
+    Env serial("EXTENSA_M5_SERIAL_MOE"), dma("EXTENSA_CPU_OFF_ON_FAST_LINK"),
+        mtp_bits("EXTENSA_M5_MTP_EXPERT_BITS"), graph("EXTENSA_DECODE_GRAPH");
+    compat::set_env(serial.key, "0");
+    compat::set_env(dma.key, "1");
+    compat::set_env(mtp_bits.key, "4");
+    compat::set_env(graph.key, "0");
+
+    std::string err;
+    EngineOptions ver_opt;
+    ver_opt.ctx_tokens = 128;
+    ver_opt.draft_k = 3;
+    ver_opt.min_draft_prob = 0.0f;
+    ver_opt.dense_mode = DenseQuantMode::SelectiveS2;
+    ver_opt.elastic_kv = false;
+
+    EngineOptions ref_opt = ver_opt;
+    ref_opt.draft_k = 0;
+
+    Mistral5Engine ver_eng, ref_eng;
+    EXTENSA_ASSERT_MSG(ver_eng.init(dir.string(), ver_opt, err), err.c_str());
+    EXTENSA_ASSERT_MSG(ref_eng.init(dir.string(), ref_opt, err), err.c_str());
+    MtpEngineTest::verify_s2_packing(ver_eng);
+    MtpEngineTest::verify_s2_packing(ref_eng);
+
+    // 1. S2 prefill (RHT-128 + Q6_256 + NVFP4 dequant GEMM) vs sequential B=1 decode agreement.
+    // Use 4-token prompt so pos + 4 == 8 <= dsa.topk (8): both B=1 and B=4 run identical dense attention order.
+    const std::vector<int32_t> prompt{7, 20, 33, 46};
+    std::vector<float> pf_logits, dec_logits;
+    EXTENSA_ASSERT_MSG(ref_eng.prefill(prompt, err) && ref_eng.copy_logits_to_host(pf_logits, err), err.c_str());
+    EXTENSA_ASSERT_MSG(ref_eng.prefill({prompt.data(), 1}, err), err.c_str());
+    for (size_t i = 1; i < prompt.size(); ++i)
+        EXTENSA_ASSERT_MSG(ref_eng.forward_token(prompt[i], i + 1 == prompt.size(), err), err.c_str());
+    EXTENSA_ASSERT_MSG(ref_eng.copy_logits_to_host(dec_logits, err), err.c_str());
+    double xx = 0.0, yy = 0.0, xy = 0.0;
+    float pf_diff = 0.0f;
+    for (size_t i = 0; i < pf_logits.size(); ++i) {
+        xx += double(pf_logits[i]) * pf_logits[i];
+        yy += double(dec_logits[i]) * dec_logits[i];
+        xy += double(pf_logits[i]) * dec_logits[i];
+        pf_diff = std::max(pf_diff, std::abs(pf_logits[i] - dec_logits[i]));
+    }
+    const double pf_cos = xy / std::sqrt(xx * yy);
+    const auto argmax = [](const std::vector<float>& v) {
+        return int32_t(std::max_element(v.begin(), v.end()) - v.begin());
+    };
+    EXTENSA_ASSERT(pf_cos > 0.9995 && pf_diff < 0.02f && argmax(pf_logits) == argmax(dec_logits));
+
+    // 2. Strict 0-ULP B=1 vs B=4 forward/verify parity under S2 (RHT-128 NVFP4 + Q6_256 + Q6_1024).
+    EXTENSA_ASSERT_MSG(ref_eng.prefill(prompt, err) && ver_eng.prefill(prompt, err), err.c_str());
+    int32_t anchor = argmax(pf_logits);
+    std::array<int32_t, 4> window{anchor, 0, 0, 0};
+    std::vector<int32_t> expected_out;
+    std::vector<float> b1_all_rows;
+    b1_all_rows.reserve(4u * ref_eng.config().vocab_size);
+    for (size_t j = 0; j < 4; ++j) {
+        std::vector<float> row;
+        EXTENSA_ASSERT_MSG(ref_eng.forward_token(window[j], true, err) && ref_eng.copy_logits_to_host(row, err),
+                           err.c_str());
+        const int32_t tok = argmax(row);
+        expected_out.push_back(tok);
+        if (j + 1 < 4)
+            window[j + 1] = tok;
+        b1_all_rows.insert(b1_all_rows.end(), row.begin(), row.end());
+    }
+
+    std::vector<float> b4_all_rows;
+    EXTENSA_ASSERT_MSG(MtpEngineTest::run_verify_batch_logits(ver_eng, window, b4_all_rows, err), err.c_str());
+    const size_t bit_diffs = count_f32_bit_diffs(b4_all_rows.data(), b1_all_rows.data(), b1_all_rows.size());
+    std::printf("M5 S2 B=1 vs B=4 verify parity: pf_cos=%.7f bit_diffs=%zu/%zu\n", pf_cos, bit_diffs,
+                b1_all_rows.size());
+    EXTENSA_ASSERT(bit_diffs == 0u);
+
+    // 3. Full verify() commit + post-commit next-token 0-ULP parity.
+    EXTENSA_ASSERT_MSG(ver_eng.prefill(prompt, err), err.c_str());
+    std::vector<int32_t> ver_out;
+    EXTENSA_ASSERT_MSG(MtpEngineTest::force(ver_eng, window, ver_out, err), err.c_str());
+    EXTENSA_ASSERT(ver_out == expected_out);
+    std::vector<float> post_ref, post_ver;
+    EXTENSA_ASSERT_MSG(ref_eng.forward_token(expected_out.back(), true, err) &&
+                           ref_eng.copy_logits_to_host(post_ref, err) &&
+                           ver_eng.forward_token(ver_out.back(), true, err) &&
+                           ver_eng.copy_logits_to_host(post_ver, err),
+                       err.c_str());
+    EXTENSA_ASSERT(count_f32_bit_diffs(post_ref.data(), post_ver.data(), post_ref.size()) == 0u);
+
+    // 4. Verify S3 dense packing & B=1 vs B=4 0-ULP parity as well.
+    ver_opt.dense_mode = DenseQuantMode::SelectiveS3;
+    ref_opt.dense_mode = DenseQuantMode::SelectiveS3;
+    Mistral5Engine s3_ver, s3_ref;
+    EXTENSA_ASSERT_MSG(s3_ver.init(dir.string(), ver_opt, err) && s3_ref.init(dir.string(), ref_opt, err), err.c_str());
+    MtpEngineTest::verify_s3_packing(s3_ver);
+    EXTENSA_ASSERT_MSG(s3_ref.prefill(prompt, err) && s3_ver.prefill(prompt, err), err.c_str());
+    std::vector<float> s3_b1, s3_b4;
+    s3_b1.reserve(4u * s3_ref.config().vocab_size);
+    for (size_t j = 0; j < 4; ++j) {
+        std::vector<float> row;
+        EXTENSA_ASSERT_MSG(s3_ref.forward_token(window[j], true, err) && s3_ref.copy_logits_to_host(row, err),
+                           err.c_str());
+        s3_b1.insert(s3_b1.end(), row.begin(), row.end());
+    }
+    EXTENSA_ASSERT_MSG(MtpEngineTest::run_verify_batch_logits(s3_ver, window, s3_b4, err), err.c_str());
+    EXTENSA_ASSERT(count_f32_bit_diffs(s3_b4.data(), s3_b1.data(), s3_b1.size()) == 0u);
+    std::printf("[PASS] M5 S2/S3 RHT-128 + Q6_256 forward & 0-ULP B=1 vs B=4 verify parity\n");
+}
+
+void elastic_kv_paging_test(const fs::path& dir) {
+    Env serial("EXTENSA_M5_SERIAL_MOE"), dma("EXTENSA_CPU_OFF_ON_FAST_LINK"),
+        bulk("EXTENSA_M5_BULK_PREFILL"), graph("EXTENSA_DECODE_GRAPH");
+    compat::set_env(serial.key, "0");
+    compat::set_env(dma.key, "1");
+    compat::set_env(bulk.key, "0");
+    compat::set_env(graph.key, "0");
+
+    std::string err;
+    EngineOptions opt;
+    opt.ctx_tokens = 12288;
+    opt.draft_k = 0;
+    opt.dense_mode = DenseQuantMode::SelectiveS2;
+    opt.elastic_kv = true;
+    opt.cache_slots = 60;  // < 64 experts so all slots are unpinned for tail KV carving
+
+    Mistral5Engine elastic_eng, vram_eng;
+    EXTENSA_ASSERT_MSG(elastic_eng.init(dir.string(), opt, err), err.c_str());
+    EXTENSA_ASSERT_MSG(vram_eng.init(dir.string(), opt, err), err.c_str());
+    elastic_eng.set_deterministic_prefill(true);
+    vram_eng.set_deterministic_prefill(true);
+
+    // 1. 0 MiB static KV at startup.
+    EXTENSA_ASSERT(MtpEngineTest::kv_pager_active(elastic_eng));
+    auto& pager = MtpEngineTest::kv_pager(elastic_eng);
+    EXTENSA_ASSERT(pager.allocated_pages() == 0u && pager.stats().carved_expert_slots == 0u);
+    EXTENSA_ASSERT(elastic_eng.kv_page_tokens() == kKvPageTokens && elastic_eng.kv_spill_pages() == 0u);
+
+    // 2. Demand-allocate page 0 via ensure_kv_pages_for().
+    EXTENSA_ASSERT_MSG(MtpEngineTest::ensure_kv_pages_for(elastic_eng, 1024u, err), err.c_str());
+    EXTENSA_ASSERT(pager.allocated_pages() == 1u && pager.stats().carved_expert_slots > 0u);
+    EXTENSA_ASSERT(pager.main_kv_residence(0u) == KvPageResidence::Vram);
+    EXTENSA_ASSERT(pager.main_idx_residence(0u) == KvPageResidence::Vram);
+
+    // 3. Prefill 1,040 tokens (crosses page 0 -> page 1), shed live page 1 to HostMapped UVA RAM,
+    //    and verify live decode attention with has_host_pages == true matches pure-VRAM reference!
+    std::vector<int32_t> long_prompt(1040u);
+    for (size_t i = 0; i < long_prompt.size(); ++i)
+        long_prompt[i] = static_cast<int32_t>(11 + (i * 29u) % 1900u);
+    EXTENSA_ASSERT_MSG(elastic_eng.prefill(long_prompt, err) && vram_eng.prefill(long_prompt, err), err.c_str());
+    EXTENSA_ASSERT(pager.allocated_pages() >= 2u);
+    EXTENSA_ASSERT(pager.main_kv_residence(0u) == KvPageResidence::Vram);
+    EXTENSA_ASSERT(pager.main_kv_residence(1u) == KvPageResidence::Vram);
+
+    EXTENSA_ASSERT_MSG(MtpEngineTest::sync_stream(elastic_eng, err), err.c_str());
+    bool evicted = false;
+    EXTENSA_ASSERT_MSG(pager.shed_one_vram_kv_page_to_host(evicted, err), err.c_str());
+    EXTENSA_ASSERT(evicted);
+    EXTENSA_ASSERT(pager.main_kv_residence(0u) == KvPageResidence::Vram);
+    EXTENSA_ASSERT(pager.main_kv_residence(1u) == KvPageResidence::HostMapped);
+    EXTENSA_ASSERT(elastic_eng.kv_spill_pages() == 1u);
+    EXTENSA_ASSERT(MtpEngineTest::block_kv_view(elastic_eng, 2u, 0u).has_host_pages);
+    EXTENSA_ASSERT(!MtpEngineTest::block_kv_view(vram_eng, 2u, 0u).has_host_pages);
+
+    std::vector<float> logits_spilled, logits_vram;
+    EXTENSA_ASSERT_MSG(elastic_eng.forward_token(42, true, err) && elastic_eng.copy_logits_to_host(logits_spilled, err),
+                       err.c_str());
+    EXTENSA_ASSERT_MSG(vram_eng.forward_token(42, true, err) && vram_eng.copy_logits_to_host(logits_vram, err),
+                       err.c_str());
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < logits_spilled.size(); ++i)
+        max_diff = std::max(max_diff, std::abs(logits_spilled[i] - logits_vram[i]));
+    EXTENSA_ASSERT(max_diff < 1e-4f);
+
+    // 4. Demand-allocate up to 10 pages (10,240 tokens): Indexer K stays VRAM, sink page 0 stays VRAM,
+    //    older pages spill cleanly to HostMapped, and reset() reclaims 100% of carved expert slots.
+    EXTENSA_ASSERT_MSG(MtpEngineTest::ensure_kv_pages_for(elastic_eng, 10240u, err), err.c_str());
+    EXTENSA_ASSERT(pager.allocated_pages() == 10u);
+    EXTENSA_ASSERT(pager.stats().vram_idx_pages == 10u);
+    EXTENSA_ASSERT(pager.main_kv_residence(0u) == KvPageResidence::Vram);
+    EXTENSA_ASSERT(elastic_eng.kv_spill_pages() >= 1u);
+    EXTENSA_ASSERT_MSG(elastic_eng.reset(err), err.c_str());
+    EXTENSA_ASSERT(pager.allocated_pages() == 0u && pager.stats().carved_expert_slots == 0u &&
+                   elastic_eng.kv_spill_pages() == 0u);
+
+    // On <= 10 GiB GPUs (W_hot == 8), also exercise natural sliding-window eviction without manual shed.
+    if (elastic_eng.kv_vram_cap_pages() <= 8u) {
+        const uint32_t target_pages = elastic_eng.kv_vram_cap_pages() + 2u;
+        EXTENSA_ASSERT_MSG(MtpEngineTest::ensure_kv_pages_for(elastic_eng, target_pages * kKvPageTokens, err),
+                           err.c_str());
+        EXTENSA_ASSERT(pager.allocated_pages() == target_pages);
+        EXTENSA_ASSERT(pager.main_kv_residence(0u) == KvPageResidence::Vram);
+        EXTENSA_ASSERT(elastic_eng.kv_spill_pages() >= 2u);
+        EXTENSA_ASSERT_MSG(elastic_eng.reset(err), err.c_str());
+        EXTENSA_ASSERT(pager.stats().carved_expert_slots == 0u);
+    }
+    std::printf("[PASS] M5 elastic KV paging (0 MiB boot, live UVA host spillover max_diff=%.3g, 100%% slot reclaim)\n",
+                max_diff);
+}
+
+void radix_prefix_cache_test(const fs::path& dir) {
+    Env serial("EXTENSA_M5_SERIAL_MOE"), dma("EXTENSA_CPU_OFF_ON_FAST_LINK"),
+        bulk("EXTENSA_M5_BULK_PREFILL"), graph("EXTENSA_DECODE_GRAPH");
+    compat::set_env(serial.key, "0");
+    compat::set_env(dma.key, "1");
+    compat::set_env(bulk.key, "0");
+    compat::set_env(graph.key, "0");
+
+    const fs::path pc_dir = dir / "radix-prefix-cache";
+    EXTENSA_ASSERT(fs::create_directories(pc_dir));
+
+    std::vector<int32_t> prefix(320u);  // 5 * 64 = exact chunk boundary & >= min_materialize_tokens (256)
+    for (size_t i = 0; i < prefix.size(); ++i)
+        prefix[i] = static_cast<int32_t>(10 + (i * 17u) % 1000u);
+    std::vector<int32_t> prompt_a = prefix, prompt_b = prefix;
+    for (size_t i = 0; i < 64u; ++i) {
+        prompt_a.push_back(static_cast<int32_t>(1100u + (i * 7u) % 300u));
+        prompt_b.push_back(static_cast<int32_t>(1500u + (i * 11u) % 300u));
+    }
+    std::vector<int32_t> prompt_b_ext = prompt_b;
+    for (size_t i = 0; i < 16u; ++i)
+        prompt_b_ext.push_back(static_cast<int32_t>(1850u + i));
+
+    std::string err;
+    constexpr uint64_t kModelFp = 0x5A5A123498765432ull;
+    EngineOptions ref_opt;
+    ref_opt.ctx_tokens = 2048;
+    ref_opt.chunk_tokens = 64;
+    ref_opt.draft_k = 0;
+    ref_opt.dense_mode = DenseQuantMode::SelectiveS2;
+    ref_opt.elastic_kv = true;
+    ref_opt.cache_slots = 60;
+
+    // 1. Clean cold baselines on a fresh reference engine.
+    std::vector<float> gold_b, gold_b_ext;
+    {
+        Mistral5Engine ref_eng;
+        EXTENSA_ASSERT_MSG(ref_eng.init(dir.string(), ref_opt, err), err.c_str());
+        ref_eng.set_deterministic_prefill(true);
+        EXTENSA_ASSERT_MSG(ref_eng.prefill(prompt_b, err) && ref_eng.copy_logits_to_host(gold_b, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ref_eng.prefill(prompt_b_ext, err) && ref_eng.copy_logits_to_host(gold_b_ext, err),
+                           err.c_str());
+    }
+
+    // 2. Radix RAM prefix cache hit/restore on branching prompts -> bit-exact logits.
+    EngineOptions cache_opt = ref_opt;
+    cache_opt.prefix_cache_opts.dir = pc_dir.string();
+    cache_opt.prefix_cache_opts.disk_budget_bytes = 64ull << 20;
+    cache_opt.prefix_cache_opts.min_persist_tokens = 256u;
+    cache_opt.prefix_cache_opts.min_free_disk_bytes = 0ull;
+    cache_opt.prefix_cache_opts.write_mode = DiskPrefixCacheWriteMode::Lazy;
+    cache_opt.prefix_cache_ram_bytes = 128ull << 20;
+
+    {
+        Mistral5Engine eng;
+        EXTENSA_ASSERT_MSG(eng.init(dir.string(), cache_opt, err), err.c_str());
+        eng.set_deterministic_prefill(true);
+        EXTENSA_ASSERT_MSG(eng.configure_prefix_cache(cache_opt.prefix_cache_opts, kModelFp, err), err.c_str());
+
+        auto se = server::bind_serve_engine(&eng);
+        EXTENSA_ASSERT(se.supports_idle_compact());
+        EXTENSA_ASSERT(se.stats().kv_page_tokens == kKvPageTokens);
+        EXTENSA_ASSERT(se.stats().kv_vram_cap_pages.has_value());
+
+        uint32_t cached_a = 0u, cached_b = 0u;
+        EXTENSA_ASSERT_MSG(eng.prefill_cached(prompt_a, cached_a, err, /*sys_prefix_hint=*/320u), err.c_str());
+        EXTENSA_ASSERT_MSG(eng.prefill_cached(prompt_b, cached_b, err, /*sys_prefix_hint=*/320u), err.c_str());
+        EXTENSA_ASSERT(cached_b == 320u);
+        EXTENSA_ASSERT(se.stats().radix.hits >= 1u);
+
+        std::vector<float> restored_b;
+        EXTENSA_ASSERT_MSG(eng.copy_logits_to_host(restored_b, err), err.c_str());
+        EXTENSA_ASSERT(count_f32_bit_diffs(restored_b.data(), gold_b.data(), gold_b.size()) == 0u);
+
+        // Flush active leaf (prompt_b, 384 tokens) to v3 NVMe disk prefix cache on idle-sleep.
+        EXTENSA_ASSERT_MSG(eng.flush_prefix_cache_for_sleep(err), err.c_str());
+    }
+
+    // 3. Cold restart restore from NVMe v3 disk cache -> bit-exact logits + compact_prefix facade check.
+    {
+        Mistral5Engine woken;
+        EXTENSA_ASSERT_MSG(woken.init(dir.string(), cache_opt, err), err.c_str());
+        woken.set_deterministic_prefill(true);
+        EXTENSA_ASSERT_MSG(woken.configure_prefix_cache(cache_opt.prefix_cache_opts, kModelFp, err), err.c_str());
+
+        uint32_t cached_disk = 0u;
+        EXTENSA_ASSERT_MSG(woken.prefill_cached(prompt_b_ext, cached_disk, err, /*sys_prefix_hint=*/320u), err.c_str());
+        EXTENSA_ASSERT(cached_disk == 384u);
+        EXTENSA_ASSERT(woken.radix_cache_stats().disk_hits >= 1u);
+
+        std::vector<float> disk_b_ext;
+        EXTENSA_ASSERT_MSG(woken.copy_logits_to_host(disk_b_ext, err), err.c_str());
+        EXTENSA_ASSERT(count_f32_bit_diffs(disk_b_ext.data(), gold_b_ext.data(), gold_b_ext.size()) == 0u);
+
+        auto se_woken = server::bind_serve_engine(&woken);
+        EXTENSA_ASSERT(se_woken.supports_idle_compact());
+        bool dirty = false;
+        const std::vector<int32_t> compact_suf{1700, 1701, 1702, 1703};
+        const auto cst = se_woken.compact_prefix(prefix, compact_suf, {}, dirty, err);
+        EXTENSA_ASSERT(cst != server::CompactPrefixStatus::Error);
+    }
+    std::printf("[PASS] M5 Radix prefix cache RAM + NVMe sleep/wake restore bit-exact logits\n");
+}
+
+void hot_k_q2_mtp_parity_test(const fs::path& dir) {
+    Env serial("EXTENSA_M5_SERIAL_MOE"), dma("EXTENSA_CPU_OFF_ON_FAST_LINK"),
+        mtp_bits("EXTENSA_M5_MTP_EXPERT_BITS"), mtp_hot_k("EXTENSA_M5_MTP_HOT_K"),
+        suffix_env("EXTENSA_M5_SUFFIX_DRAFT"), graph("EXTENSA_DECODE_GRAPH");
+    compat::set_env(serial.key, "0");
+    compat::set_env(dma.key, "1");
+    compat::set_env(suffix_env.key, "0");
+    compat::set_env(graph.key, "0");
+
+    auto run_bits = [&](const char* bits_str, MtpExpertQuantFormat expected_fmt, int greedy_rounds, int stoch_rounds) {
+        compat::set_env(mtp_bits.key, bits_str);
+        compat::set_env(mtp_hot_k.key, "16");  // 16/64 hot Q2/Q3 experts pinned; 48 cold skipped on-device
+
+        std::string err;
+        EngineOptions opt;
+        opt.ctx_tokens = 128;
+        opt.draft_k = 3;
+        opt.min_draft_prob = 0.0f;
+        opt.dense_mode = DenseQuantMode::SelectiveS2;
+        opt.elastic_kv = false;
+
+        EngineOptions plain_opt = opt;
+        plain_opt.draft_k = 0;
+
+        Mistral5Engine mtp_eng, plain_eng;
+        EXTENSA_ASSERT_MSG(mtp_eng.init(dir.string(), opt, err), err.c_str());
+        EXTENSA_ASSERT_MSG(plain_eng.init(dir.string(), plain_opt, err), err.c_str());
+
+        EXTENSA_ASSERT(mtp_eng.has_drafter() && !mtp_eng.dflash2_active());
+        EXTENSA_ASSERT(MtpEngineTest::mtp_hot_quant_active(mtp_eng));
+        EXTENSA_ASSERT(MtpEngineTest::mtp_hot_plan(mtp_eng).format == expected_fmt);
+        EXTENSA_ASSERT(MtpEngineTest::mtp_hot_plan(mtp_eng).hot_k == 16u);
+
+        auto se = server::bind_serve_engine(&mtp_eng);
+        se.spec_label = mtp_eng.dflash2_active() ? "dflash2" : "mtp";
+        EXTENSA_ASSERT(std::string_view(se.spec_label) == "mtp");
+
+        const std::vector<int32_t> prompt{7, 20, 33, 46, 59, 72};
+        EXTENSA_ASSERT_MSG(mtp_eng.prefill(prompt, err) && plain_eng.prefill(prompt, err), err.c_str());
+
+        SamplingParams p{};
+        int32_t anchor = -1, plain_anchor = -1;
+        EXTENSA_ASSERT_MSG(mtp_eng.sample_next(p, {}, anchor, err) && plain_eng.sample_next(p, {}, plain_anchor, err),
+                           err.c_str());
+        EXTENSA_ASSERT(anchor == plain_anchor);
+
+        std::vector<int32_t> recent{anchor};
+        std::vector<int32_t> emitted;
+        for (int round = 0; round < greedy_rounds + stoch_rounds; ++round) {
+            if (round == greedy_rounds) {
+                p.temperature = 0.8f;
+                p.top_p = 0.95f;
+                p.seed = 42ull;
+            }
+            EXTENSA_ASSERT_MSG(se.speculative_step(anchor, 8, p, recent, emitted, err), err.c_str());
+            EXTENSA_ASSERT(!emitted.empty());
+            for (int32_t t : emitted) {
+                int32_t expected_t = -1;
+                EXTENSA_ASSERT_MSG(plain_eng.forward_token(anchor, true, err) &&
+                                       plain_eng.sample_next(p, recent, expected_t, err),
+                                   err.c_str());
+                EXTENSA_ASSERT(t == expected_t);
+                recent.push_back(t);
+                anchor = t;
+            }
+        }
+        EXTENSA_ASSERT(mtp_eng.current_pos() == plain_eng.current_pos());
+        EXTENSA_ASSERT(se.stats().spec_rounds >= static_cast<uint64_t>(greedy_rounds + stoch_rounds));
+        EXTENSA_ASSERT(se.stats().spec_drafted > 0u);
+    };
+
+    run_bits("2", MtpExpertQuantFormat::Q2_32, 10, 6);
+    run_bits("3", MtpExpertQuantFormat::Q3_32, 4, 0);
+    std::printf("[PASS] M5 Hot-K Q2/Q3 MTP lossless parity (T=0 + T=0.8, hot_k=16/64)\n");
+}
+
+void dflash2_tlwu_parity_test(const fs::path& dir) {
+    Env serial("EXTENSA_M5_SERIAL_MOE"), dma("EXTENSA_CPU_OFF_ON_FAST_LINK"),
+        suffix_env("EXTENSA_M5_SUFFIX_DRAFT"), graph("EXTENSA_DECODE_GRAPH");
+    compat::set_env(serial.key, "0");
+    compat::set_env(dma.key, "1");
+    compat::set_env(suffix_env.key, "0");
+    compat::set_env(graph.key, "0");
+
+    const fs::path df_dir = dir / "dflash2-tlwu-synth";
+    write_synthetic_tlwu_dflash2(df_dir);
+
+    // 1. Verify DrafterKind detection and tap-point mapping on synthetic tlwu schema.
+    std::string err;
+    kit::DrafterDetection det{};
+    EXTENSA_ASSERT_MSG(kit::detect_drafter_kind(df_dir.string(), det, err), err.c_str());
+    EXTENSA_ASSERT(det.kind == kit::DrafterKind::Mistral5DFlash2);
+    std::vector<kit::Mistral5TapPoint> taps;
+    EXTENSA_ASSERT_MSG(kit::resolve_mistral5_tap_points(det.dflash2, "M-M*E", taps, err), err.c_str());
+    EXTENSA_ASSERT(taps.size() == 2u && taps[0].source == kit::Mistral5TapSource::BlockMixerInput &&
+                   taps[0].block_idx == 2u && taps[1].source == kit::Mistral5TapSource::FinalTrunk);
+
+    // 2. Warn-and-continue fallback when --dflash is missing or --dense-mode native lacks Q6 lm_head (STABILITY.md).
+    {
+        EngineOptions bad_opt;
+        bad_opt.ctx_tokens = 128;
+        bad_opt.draft_k = 0;
+        bad_opt.dense_mode = DenseQuantMode::SelectiveS2;
+        bad_opt.dflash_dir = (dir / "nonexistent-dflash").string();
+        bad_opt.elastic_kv = false;
+        Mistral5Engine fallback;
+        EXTENSA_ASSERT_MSG(fallback.init(dir.string(), bad_opt, err), err.c_str());
+        EXTENSA_ASSERT(!fallback.dflash2_active());
+
+        bad_opt.dflash_dir = df_dir.string();
+        bad_opt.dense_mode = DenseQuantMode::CheckpointNative;
+        Mistral5Engine native_fallback;
+        EXTENSA_ASSERT_MSG(native_fallback.init(dir.string(), bad_opt, err), err.c_str());
+        EXTENSA_ASSERT(!native_fallback.dflash2_active());
+    }
+
+    // 3. Full tlwu-schema DFlash2 load + tap + T=0 greedy parity vs plain decode.
+    EngineOptions df_opt;
+    df_opt.ctx_tokens = 256;
+    df_opt.dense_mode = DenseQuantMode::SelectiveS2;
+    df_opt.dflash_dir = df_dir.string();
+    df_opt.spec_window = 8;
+    df_opt.elastic_kv = false;
+    df_opt.min_p = 0.0f;
+
+    EngineOptions plain_opt = df_opt;
+    plain_opt.dflash_dir.clear();
+    plain_opt.draft_k = 0;
+
+    Mistral5Engine df_eng, plain_eng;
+    EXTENSA_ASSERT_MSG(df_eng.init(dir.string(), df_opt, err), err.c_str());
+    EXTENSA_ASSERT_MSG(plain_eng.init(dir.string(), plain_opt, err), err.c_str());
+    EXTENSA_ASSERT(df_eng.dflash2_active() && df_eng.has_drafter() && !df_eng.plan().mtp_enabled);
+    EXTENSA_ASSERT(MtpEngineTest::dflash2_block_tap_slot(df_eng, 2u) == 0);
+    EXTENSA_ASSERT(MtpEngineTest::dflash2_final_tap_slot(df_eng) == 1);
+
+    auto se = server::bind_serve_engine(&df_eng);
+    se.spec_label = df_eng.dflash2_active() ? "dflash2" : "mtp";
+    EXTENSA_ASSERT(std::string_view(se.spec_label) == "dflash2");
+
+    const std::vector<int32_t> prompt{7, 20, 33, 46, 59, 72, 85, 98};
+    EXTENSA_ASSERT_MSG(df_eng.prefill(prompt, err) && plain_eng.prefill(prompt, err), err.c_str());
+
+    // Ring checkpoint save/restore round-trip right after prefill taps.
+    std::vector<uint8_t> ring_ckpt;
+    EXTENSA_ASSERT_MSG(MtpEngineTest::capture_dflash_ring(df_eng, ring_ckpt, err), err.c_str());
+    EXTENSA_ASSERT(!ring_ckpt.empty() && ring_ckpt.size() == MtpEngineTest::dflash2_ring_bytes(df_eng));
+    EXTENSA_ASSERT_MSG(MtpEngineTest::restore_dflash_ring(df_eng, ring_ckpt, err), err.c_str());
+
+    SamplingParams greedy_sp{};
+    int32_t anchor = -1, plain_anchor = -1;
+    EXTENSA_ASSERT_MSG(df_eng.sample_next(greedy_sp, {}, anchor, err) &&
+                           plain_eng.sample_next(greedy_sp, {}, plain_anchor, err),
+                       err.c_str());
+    EXTENSA_ASSERT(anchor == plain_anchor);
+
+    std::vector<int32_t> recent{anchor};
+    std::vector<int32_t> emitted;
+    for (int round = 0; round < 10; ++round) {
+        EXTENSA_ASSERT_MSG(se.speculative_step(anchor, 8, greedy_sp, recent, emitted, err), err.c_str());
+        EXTENSA_ASSERT(!emitted.empty());
+        for (int32_t t : emitted) {
+            int32_t expected_t = -1;
+            EXTENSA_ASSERT_MSG(plain_eng.forward_token(anchor, true, err) &&
+                                   plain_eng.sample_next(greedy_sp, recent, expected_t, err),
+                               err.c_str());
+            EXTENSA_ASSERT(t == expected_t);
+            recent.push_back(t);
+            anchor = t;
+        }
+    }
+    EXTENSA_ASSERT(df_eng.current_pos() == plain_eng.current_pos());
+    EXTENSA_ASSERT(se.stats().spec_rounds >= 10u && se.stats().spec_drafted > 0u);
+    {
+        std::vector<float> df_log, pl_log;
+        EXTENSA_ASSERT_MSG(df_eng.forward_token(anchor, true, err) && df_eng.copy_logits_to_host(df_log, err) &&
+                               plain_eng.forward_token(anchor, true, err) && plain_eng.copy_logits_to_host(pl_log, err),
+                           err.c_str());
+        float diff = 0.0f;
+        for (size_t i = 0; i < df_log.size(); ++i)
+            diff = std::max(diff, std::abs(df_log[i] - pl_log[i]));
+        EXTENSA_ASSERT(diff < 1e-4f);
+    }
+
+    // 4. Lossless Sun Block Verification parity at T=1.0, min_p=0.005:
+    //    every emitted token satisfies the exact min_p=0.005 target support certificate, KV/GDP state stays
+    //    synchronized with plain decode, and replaying the same seed is 100% deterministic.
+    df_opt.min_p = 0.005f;
+    plain_opt.min_p = 0.005f;
+    Mistral5Engine stoch_df, stoch_plain;
+    EXTENSA_ASSERT_MSG(stoch_df.init(dir.string(), df_opt, err) && stoch_plain.init(dir.string(), plain_opt, err),
+                       err.c_str());
+    EXTENSA_ASSERT(stoch_df.dflash2_active());
+
+    SamplingParams stoch_sp{};
+    stoch_sp.temperature = 1.0f;
+    stoch_sp.top_p = 1.0f;
+    stoch_sp.top_k = 0;
+    stoch_sp.repetition_penalty = 1.0f;
+    stoch_sp.seed = 42ull;
+
+    auto run_stoch_trace = [&](Mistral5Engine& eng, Mistral5Engine* check_plain) {
+        EXTENSA_ASSERT_MSG(eng.prefill(prompt, err), err.c_str());
+        if (check_plain)
+            EXTENSA_ASSERT_MSG(check_plain->prefill(prompt, err), err.c_str());
+        int32_t cur = -1;
+        EXTENSA_ASSERT_MSG(eng.sample_next(stoch_sp, {}, cur, err), err.c_str());
+        std::vector<int32_t> trace{cur};
+        std::vector<int32_t> step_toks;
+        for (int round = 0; round < 8; ++round) {
+            EXTENSA_ASSERT_MSG(eng.speculative_step(cur, 8, stoch_sp, trace, step_toks, err), err.c_str());
+            EXTENSA_ASSERT(!step_toks.empty());
+            for (int32_t t : step_toks) {
+                EXTENSA_ASSERT(t >= 0 && t < static_cast<int32_t>(eng.config().vocab_size));
+                if (check_plain) {
+                    std::vector<float> ref_logits;
+                    EXTENSA_ASSERT_MSG(check_plain->forward_token(cur, true, err) &&
+                                           check_plain->copy_logits_to_host(ref_logits, err),
+                                       err.c_str());
+                    const float max_l = *std::max_element(ref_logits.begin(), ref_logits.end());
+                    // p(t) / p_max == exp((l_t - max_l) / T) >= min_p (normalization cancels identically).
+                    const float ratio = std::exp((ref_logits[static_cast<size_t>(t)] - max_l) / stoch_sp.temperature);
+                    EXTENSA_ASSERT(ratio >= 0.005f - 1e-5f);
+                }
+                trace.push_back(t);
+                cur = t;
+            }
+        }
+        return trace;
+    };
+
+    const auto trace_a = run_stoch_trace(stoch_df, &stoch_plain);
+    EXTENSA_ASSERT(stoch_df.current_pos() == stoch_plain.current_pos());
+    {
+        std::vector<float> df_log, pl_log;
+        EXTENSA_ASSERT_MSG(stoch_df.forward_token(trace_a.back(), true, err) &&
+                               stoch_df.copy_logits_to_host(df_log, err) &&
+                               stoch_plain.forward_token(trace_a.back(), true, err) &&
+                               stoch_plain.copy_logits_to_host(pl_log, err),
+                           err.c_str());
+        float diff = 0.0f;
+        for (size_t i = 0; i < df_log.size(); ++i)
+            diff = std::max(diff, std::abs(df_log[i] - pl_log[i]));
+        EXTENSA_ASSERT(diff < 1e-4f);
+    }
+    Mistral5Engine stoch_df_replay;
+    EXTENSA_ASSERT_MSG(stoch_df_replay.init(dir.string(), df_opt, err), err.c_str());
+    const auto trace_b = run_stoch_trace(stoch_df_replay, nullptr);
+    EXTENSA_ASSERT(trace_a == trace_b);
+    std::printf("[PASS] M5 synthetic tlwu DFlash2 load + tap + T=0 & T=1.0/min_p=0.005 verify parity\n");
+}
 } // namespace
 
 void test_mistral5_engine() {
@@ -399,6 +1275,7 @@ void test_mistral5_engine() {
     EngineOptions opt;
     opt.ctx_tokens = 64;
     opt.draft_k = 0;
+    opt.elastic_kv = false;
     for (uint32_t slots : {16, 8}) {
         opt.cache_slots = slots;
         auto a = exercise(dir, opt, false), b = exercise(dir, opt, true);
@@ -468,6 +1345,7 @@ void test_mistral5_engine() {
         EngineOptions hybrid;
         hybrid.ctx_tokens = 64;
         hybrid.dense_mode = DenseQuantMode::HybridQ6MxFp8;
+        hybrid.elastic_kv = false;
         EXTENSA_ASSERT_MSG(engine.init(wide.string(), hybrid, err), err.c_str());
         std::vector<int32_t> wide_ids{7, 20, 33};
         int32_t screened = -1, full = -1;
@@ -482,5 +1360,14 @@ void test_mistral5_engine() {
         EXTENSA_ASSERT_MSG(engine.speculative_step(full, 3, {}, wide_ids, step, err) && !step.empty(), err.c_str());
         std::printf("M5 Q6 screened/full top=%d/%d\n", screened, full);
     }
+    // Synthetic S2/RHT-128/Q6_256, Elastic KV paging, Radix prefix cache, Hot-K Q2 MTP, and tlwu DFlash2 suite.
+    auto s2_dir = dir / "s2-suite";
+    EXTENSA_ASSERT(fs::create_directory(s2_dir));
+    write_s2_suite_checkpoint(s2_dir);
+    s2_rht_q6_256_parity_test(s2_dir);
+    elastic_kv_paging_test(s2_dir);
+    radix_prefix_cache_test(s2_dir);
+    hot_k_q2_mtp_parity_test(s2_dir);
+    dflash2_tlwu_parity_test(s2_dir);
     fs::remove_all(dir);
 }

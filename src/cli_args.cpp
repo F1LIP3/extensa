@@ -205,7 +205,7 @@ std::string cli_usage() {
         "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME] [--api-key KEY] [--ctx N] [--config-path PATH])\n"
         "  extensa --help | --version\n"
         "\n"
-        "  Mistral 5 supports --dense-mode native|mxfp8|hybrid, --kv-mode fp8|bf16 and --min-p F.\n"
+        "  Mistral 5 supports --dense-mode auto|s2|s3|hybrid|mxfp8|native, --kv-mode fp8|bf16 and --min-p F.\n"
         "  qwen4_moe defaults: --kv-mode auto picks int4 on <= 10 GiB GPUs at --ctx >= 32768 (else int8); serve enables a\n"
         "  2,048 MiB lazy NVMe prefix cache when >= 16 GiB disk is free (--prefix-cache-disk-mib 0 disables); pass --expert-store mmap [--expert-store-path PATH] on 16 GB Linux hosts.\n"
         "  --effort LEVEL: off|none|disabled, minimal, low, medium, high, xhigh|max, or a number in [0, 1]; qwen4_moe folds\n"
@@ -429,7 +429,13 @@ CliParseResult parse_cli_args(int argc, const char* const* argv) {
         } else if (a == "--dump-last-hidden" && i + 1 < argc) {
             opts.dump_last_hidden = argv[++i];
         } else if (a == "--dense-mode" && i + 1 < argc) {
-            opts.dense_mode = argv[++i];
+            const std::string mode = argv[++i];
+            if (mode != "auto" && mode != "s2" && mode != "s3" && mode != "hybrid" &&
+                mode != "mxfp8" && mode != "native") {
+                return fail("invalid --dense-mode '" + mode +
+                            "' (expected 'auto', 's2', 's3', 'hybrid', 'mxfp8', or 'native')");
+            }
+            opts.dense_mode = mode;
         } else if (a == "--min-p" && i + 1 < argc) {
             if (!parse_f32_cli(argv[++i], opts.min_p) || opts.min_p < 0 || opts.min_p > 1) {
                 return fail("invalid --min-p (expected 0..1)");
@@ -531,7 +537,7 @@ const char* validate_cli_model_options(const CliOptions& opts, ModelArch arch) {
     }
 #ifdef EXTENSA_MODEL_MISTRAL5
     if (arch == ModelArch::Mistral5 &&
-        ((opts.kv_mode_explicit && !opts.fp8_kv && !opts.bf16_kv) || !opts.dflash_dir.empty() ||
+        ((opts.kv_mode_explicit && !opts.fp8_kv && !opts.bf16_kv) ||
          !opts.image_paths.empty() || opts.json_object_mode || !opts.json_schema_file.empty())) {
         return "unsupported Mistral 5 option (text only, fp8 or bf16 KV)";
     }

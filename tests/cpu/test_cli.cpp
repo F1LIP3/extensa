@@ -139,7 +139,9 @@ void test_cli_flag_parsing() {
         if (arch == ModelArch::Unknown) return {1, diagnostic.message + err};
         if (const char* model_error = validate_cli_model_options(options, arch)) return {2, model_error};
 
-        EXTENSA_ASSERT(arch == ModelArch::Mistral5 && options.cmd == "inspect");
+        EXTENSA_ASSERT(arch == ModelArch::Mistral5 &&
+                       (options.cmd == "inspect" || options.cmd == "generate" || options.cmd == "serve" ||
+                        options.cmd == "load-test" || options.cmd == "dump-logits"));
 #ifdef EXTENSA_MODEL_MISTRAL5
         models::mistral5::Mistral5Config config;
         SafeTensorsArchive archive;
@@ -169,15 +171,73 @@ void test_cli_flag_parsing() {
     const auto model = temp / "architecture";
     EXTENSA_ASSERT(fs::create_directory(model));
     const CliArgv inspect = {"inspect", model.string(), "--kv-mode", "fp8"};
+    const std::string fake_dflash = (temp / "dflash-dir").string();
     std::ofstream(model / "params.json") << R"({"hybrid_layer_pattern":"M*E","gdp":{}})";
     expect(inspect, {}, 1, "Mistral 5", "invalid --kv-mode");
+    // Mistral 5 unlocks --dflash (with zero new CLI flags) and accepts --dense-mode s2|s3 alongside existing modes.
+    for (const CliArgv& m5_cmd : {CliArgv{"generate", model.string(), "--prompt", "hi"},
+                                   CliArgv{"serve", model.string()},
+                                   CliArgv{"load-test", model.string()}}) {
+        expect(m5_cmd, {"--dflash", fake_dflash}, 1, "Mistral 5", "unsupported Mistral 5 option");
+        expect(m5_cmd, {"--dflash", fake_dflash, "--spec-window", "16"}, 1, "Mistral 5",
+               "unsupported Mistral 5 option");
+    }
+    for (const char* dm : {"auto", "s2", "s3", "hybrid", "mxfp8", "native"}) {
+        expect(inspect, {"--dense-mode", dm}, 1, "Mistral 5", "invalid --dense-mode");
+        const std::string dm_str(dm);
+        const std::string model_str = model.string();
+        const char* argv_dm[] = {"extensa", "generate", model_str.c_str(), "--prompt", "hi",
+                                 "--dense-mode", dm_str.c_str(), "--dflash", fake_dflash.c_str()};
+        const auto parsed = parse_cli_args(static_cast<int>(std::size(argv_dm)), argv_dm);
+        EXTENSA_ASSERT(parsed.action == CliAction::Dispatch);
+        EXTENSA_ASSERT(parsed.options.dense_mode == dm_str);
+        EXTENSA_ASSERT(parsed.options.dflash_dir == fake_dflash);
+    }
+    for (const char* bad_dm : {"bogus", "s4", "S2", "S3", "nvfp4", ""}) {
+        expect(inspect, {"--dense-mode", bad_dm}, 2, "invalid --dense-mode", "unknown flag");
+    }
+    expect(inspect, {"--dense-mode"}, 2, "missing value for --dense-mode", "unknown flag");
+#ifdef EXTENSA_MODEL_MISTRAL5
+    // Unsupported Mistral 5 options remain rejected after unlocking --dflash.
+    expect({"generate", model.string(), "--prompt", "hi"}, {"--kv-mode", "int8"}, 2,
+           "unsupported Mistral 5 option", nullptr);
+    expect({"generate", model.string(), "--prompt", "hi"}, {"--kv-mode", "int4"}, 2,
+           "unsupported Mistral 5 option", nullptr);
+    expect({"generate", model.string(), "--prompt", "hi"}, {"--image", "img.png"}, 2,
+           "unsupported Mistral 5 option", nullptr);
+    expect({"generate", model.string(), "--prompt", "hi"}, {"--json-object"}, 2,
+           "unsupported Mistral 5 option", nullptr);
+#endif
     for (const char* type : {"nemochonk", "mistral5"}) {
         std::ofstream(model / "config.json") << R"({"model_type":")" << type << R"("})";
         expect(inspect, {}, 1, "Mistral 5", nullptr);
+        expect({"generate", model.string(), "--prompt", "hi"},
+               {"--dflash", fake_dflash, "--dense-mode", "s2"}, 1, "Mistral 5", "unsupported Mistral 5 option");
+        expect({"serve", model.string()},
+               {"--dflash", fake_dflash, "--dense-mode", "s3"}, 1, "Mistral 5", "unsupported Mistral 5 option");
     }
     std::ofstream(model / "config.json") << R"({"model_type":"qwen4_moe"})";
     expect(inspect, {}, 2, "not supported by qwen4_moe", nullptr);
+    expect({"generate", model.string(), "--prompt", "hi"}, {"--dense-mode", "s2"}, 2,
+           "not supported by qwen4_moe", nullptr);
+    expect({"generate", model.string(), "--prompt", "hi"}, {"--dense-mode", "s3"}, 2,
+           "not supported by qwen4_moe", nullptr);
     fs::remove_all(model);
+
+    // Frozen CLI defaults must remain intact (docs/STABILITY.md).
+    {
+        const char* argv_def[] = {"extensa", "serve", missing_model.c_str()};
+        const auto def = parse_cli_args(static_cast<int>(std::size(argv_def)), argv_def);
+        EXTENSA_ASSERT(def.action == CliAction::Dispatch);
+        EXTENSA_ASSERT(def.options.ctx_tokens == 16384u);
+        EXTENSA_ASSERT(def.options.host == "127.0.0.1");
+        EXTENSA_ASSERT(def.options.port == 8087u);
+        EXTENSA_ASSERT(def.options.spec_window == 8u);
+        EXTENSA_ASSERT(def.options.sse_keepalive_ms == 15000u);
+        EXTENSA_ASSERT(def.options.effort == "low");
+        EXTENSA_ASSERT(def.options.dense_mode.empty());
+        EXTENSA_ASSERT(def.options.dflash_dir.empty());
+    }
 
     // --effort: shared table, case-insensitive, numerics in [0, 1]; unknown and missing values rejected.
     for (const char* ok : {"off", "none", "disabled", "minimal", "low", "medium", "high", "xhigh", "MAX", "0", "0.5", "1"}) {
@@ -245,6 +305,7 @@ void test_cli_flag_parsing() {
     expect({"--help"}, {}, 0, "extensa/warm-cache/<model>-<hash>.bin", nullptr);
     expect({"--help"}, {}, 0, "[--sse-keepalive-ms N]", nullptr);
     expect({"--help"}, {}, 0, "[--config-path PATH]", nullptr);
+    expect({"--help"}, {}, 0, "--dense-mode auto|s2|s3|hybrid|mxfp8|native", nullptr);
     // Unknown top-level command must exit 2 before attempting to open model_dir.
     expect({"bogus-cmd", missing_model}, {}, 2, "unknown command", nullptr);
     // B4d & B4f: `extensa setup` usage errors and conflicting mode flags must exit 2 (STABILITY.md).
