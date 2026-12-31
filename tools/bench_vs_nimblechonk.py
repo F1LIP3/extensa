@@ -1432,16 +1432,18 @@ def clear_server_prefix_cache(engine: str, base_url: str, timeout_s: float = 10.
 
 
 def tokenize_via_api(base_url: str, text: str, timeout_s: float = 30.0) -> Optional[Dict[str, Any]]:
-    """Call POST /v1/tokenize if supported (both Extensa and NimbleChonk expose it)."""
+    """Call POST /v1/tokenize if supported (Extensa uses `prompt`/`count`; NimbleChonk uses `text`/`token_count`)."""
     try:
         status, body = http_json_request(
             base_url.rstrip("/") + "/v1/tokenize",
-            payload={"text": text, "return_tokens": True},
+            payload={"prompt": text, "text": text, "return_tokens": True},
             timeout_s=timeout_s,
         )
         if status == 200 and isinstance(body, dict):
             tokens = body.get("tokens")
             count = body.get("token_count")
+            if count is None:
+                count = body.get("count")
             if count is None and isinstance(tokens, list):
                 count = len(tokens)
             return {
@@ -1540,6 +1542,8 @@ def build_serve_command(
     disable_spec: bool = False,
     enable_disk_prefix_cache: bool = False,
     min_p_override: Optional[float] = None,
+    extra_env: Optional[Dict[str, str]] = None,
+    vram_headroom_mib: Optional[int] = None,
 ) -> Tuple[List[str], Dict[str, str]]:
     """Build exact cold-start serve argv and isolated environment for Extensa or NimbleChonk."""
     model_path = cfg.model_for(engine)
@@ -1576,9 +1580,13 @@ def build_serve_command(
             drafter = dflash_override if dflash_override is not None else cfg.dflash
             if drafter:
                 cmd += ["--dflash", drafter]
+        if vram_headroom_mib is not None and "--vram-headroom" not in cfg.extensa_extra_args:
+            cmd += ["--vram-headroom", str(vram_headroom_mib)]
         if cfg.extensa_extra_args:
             cmd += shlex.split(cfg.extensa_extra_args)
         env = {k: v for k, v in os.environ.items() if not k.startswith("EXTENSA_")}
+        if extra_env:
+            env.update(extra_env)
         env.update(cfg.extensa_env)
         return cmd, env
 
@@ -1614,6 +1622,8 @@ def build_serve_command(
         if cfg.nimblechonk_extra_args:
             cmd += shlex.split(cfg.nimblechonk_extra_args)
         env = dict(os.environ)
+        if extra_env:
+            env.update(extra_env)
         env.update(cfg.nimblechonk_env)
         return cmd, env
 
@@ -1633,6 +1643,8 @@ class ManagedServer:
         disable_spec: bool = False,
         enable_disk_prefix_cache: bool = False,
         min_p_override: Optional[float] = None,
+        extra_env: Optional[Dict[str, str]] = None,
+        vram_headroom_mib: Optional[int] = None,
     ) -> None:
         self.engine = engine
         self.cfg = cfg
@@ -1641,6 +1653,8 @@ class ManagedServer:
         self.disable_spec = disable_spec
         self.enable_disk_prefix_cache = enable_disk_prefix_cache
         self.min_p_override = min_p_override
+        self.extra_env = extra_env
+        self.vram_headroom_mib = vram_headroom_mib
         self.tmp_dir_obj: Optional[tempfile.TemporaryDirectory[str]] = None
         self.tmp_dir: Optional[Path] = None
         self.proc: Optional[subprocess.Popen[Any]] = None
@@ -1736,6 +1750,8 @@ class ManagedServer:
             disable_spec=self.disable_spec,
             enable_disk_prefix_cache=self.enable_disk_prefix_cache,
             min_p_override=self.min_p_override,
+            extra_env=self.extra_env,
+            vram_headroom_mib=self.vram_headroom_mib,
         )
         self.spawn_t = time.perf_counter()
         try:
@@ -3160,7 +3176,7 @@ def _compare_greedy_parity(
     else:
         tokens_exact = text_exact
         total_compared_tokens = max(base_res.completion_tokens, spec_res.completion_tokens)
-        matched_tokens = total_compared_tokens if text_exact else 0
+        matched_tokens = total_compared_tokens if text_exact else None
 
     enough_tokens = (
         base_res.completion_tokens >= target_tokens and spec_res.completion_tokens >= target_tokens
@@ -3274,7 +3290,20 @@ def run_suite_6_quality_receipts(
         "max_tokens": parity_tokens,
         "seed": 42,
     }
-    with ManagedServer(engine, cfg, ctx=ctx, disable_spec=True, enable_disk_prefix_cache=False) as base_srv:
+    # Use deterministic prefill on Extensa parity arms so float-atomicAdd prefill order never flips token 0,
+    # and match VRAM headroom (~320 MiB vs 64 MiB default) on the non-spec baseline when --dflash is set
+    # so 8 GB 3-tier hybrid VRAM expert slot placement stays comparable between baseline and spec.
+    parity_env = {"EXTENSA_DETERMINISTIC_PREFILL": "1"} if engine == "extensa" else None
+    base_headroom = 320 if (engine == "extensa" and cfg.dflash) else None
+    with ManagedServer(
+        engine,
+        cfg,
+        ctx=ctx,
+        disable_spec=True,
+        enable_disk_prefix_cache=False,
+        extra_env=parity_env,
+        vram_headroom_mib=base_headroom,
+    ) as base_srv:
         base_res = stream_chat_completion(base_srv.url, parity_payload, timeout_s=cfg.request_timeout_s)
         base_met = fetch_server_metrics(engine, base_srv.url)
         base_tok_info = tokenize_via_api(base_srv.url, base_res.reasoning_content + base_res.content)
@@ -3290,6 +3319,7 @@ def run_suite_6_quality_receipts(
         disable_spec=False,
         enable_disk_prefix_cache=False,
         min_p_override=cfg.min_p,
+        extra_env=parity_env,
     ) as spec_srv:
         spec_res = stream_chat_completion(spec_srv.url, parity_payload, timeout_s=cfg.request_timeout_s)
         spec_met = fetch_server_metrics(engine, spec_srv.url)
@@ -3313,6 +3343,8 @@ def run_suite_6_quality_receipts(
     parity["baseline_spec_rounds"] = base_met.get("spec_rounds")
     parity["spec_rounds"] = spec_met.get("spec_rounds")
     parity["spec_avg_tokens_per_round"] = spec_met.get("spec_avg_tokens_per_round")
+    parity["baseline_active_expert_slots"] = base_met.get("active_expert_slots")
+    parity["spec_active_expert_slots"] = spec_met.get("active_expert_slots")
     parity["baseline_decode_tps"] = base_res.client_decode_tps
     parity["spec_decode_tps"] = spec_res.client_decode_tps
     if engine == "extensa" and (base_met.get("spec_rounds") or 0) > 0:
@@ -3329,6 +3361,7 @@ def run_suite_6_quality_receipts(
             dflash_override=cfg.dfly2,
             disable_spec=False,
             enable_disk_prefix_cache=False,
+            extra_env=parity_env,
         ) as dfly_srv:
             dfly_res = stream_chat_completion(dfly_srv.url, parity_payload, timeout_s=cfg.request_timeout_s)
             dfly_met = fetch_server_metrics(engine, dfly_srv.url)
@@ -3337,6 +3370,7 @@ def run_suite_6_quality_receipts(
         dfly2_parity = _compare_greedy_parity(base_res, dfly_res, base_tokens, dfly_tokens, parity_tokens)
         dfly2_parity["spec_rounds"] = dfly_met.get("spec_rounds")
         dfly2_parity["spec_avg_tokens_per_round"] = dfly_met.get("spec_avg_tokens_per_round")
+        dfly2_parity["spec_active_expert_slots"] = dfly_met.get("active_expert_slots")
         dfly2_parity["spec_decode_tps"] = dfly_res.client_decode_tps
 
     stoch_sanity = _check_stochastic_sanity(stoch_outputs)

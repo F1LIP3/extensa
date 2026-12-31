@@ -252,8 +252,19 @@ def _make_handler(state: _MockServerState) -> type[http.server.BaseHTTPRequestHa
                 return
 
             if self.path == "/v1/tokenize":
-                text = str(body.get("text", ""))
-                toks = _tokenize_simple(text)
+                if state.engine == "extensa":
+                    # Mirror real src/server/openai_handlers.cpp: requires 'prompt', returns {'tokens', 'count'}.
+                    if not isinstance(body.get("prompt"), str):
+                        self._send_json(400, {"error": {"message": "tokenize requires 'prompt' (string)"}})
+                        return
+                    toks = _tokenize_simple(body["prompt"])
+                    self._send_json(200, {"tokens": toks, "count": len(toks)})
+                    return
+                # Mirror real NimbleChonk: requires 'text', returns {'token_count', 'tokens'}.
+                if not isinstance(body.get("text"), str):
+                    self._send_json(400, {"error": {"message": "provide either 'text' or 'messages'"}})
+                    return
+                toks = _tokenize_simple(body["text"])
                 self._send_json(200, {"token_count": len(toks), "tokens": toks})
                 return
 
@@ -817,6 +828,29 @@ class TestKldMathAndMetricsHelpers(unittest.TestCase):
         self.assertIsNone(probe.gpu_name())
         probe.close()
 
+    def test_tokenize_via_api_matches_both_server_schemas(self) -> None:
+        for eng in ("extensa", "nimblechonk"):
+            with _RunningMockServer(_MockServerState(eng)) as srv:
+                res = bvn.tokenize_via_api(srv.url, "hello world from extensa")
+                self.assertIsNotNone(res)
+                self.assertEqual(res["token_count"], 4)
+                self.assertEqual(len(res["tokens"]), 4)
+
+    def test_greedy_parity_fallback_without_token_ids_does_not_report_zero(self) -> None:
+        r1 = bvn.SseRequestResult(
+            1.0, 0.1, 0.05, 2.0, 500.0, 320.0, 100.0, 10, 0, 32, 0, 0.0, 32, None, "length", "abc def", "", []
+        )
+        r2 = bvn.SseRequestResult(
+            1.0, 0.1, 0.05, 2.0, 500.0, 320.0, 100.0, 10, 0, 32, 0, 0.0, 32, None, "length", "abc xyz", "", []
+        )
+        cmp_none = bvn._compare_greedy_parity(r1, r2, None, None, 32)
+        self.assertFalse(cmp_none["passed"])
+        self.assertIsNone(cmp_none["matched_tokens"])
+        self.assertEqual(cmp_none["first_char_diff"], 4)
+        cmp_tok = bvn._compare_greedy_parity(r1, r2, [1, 2, 3], [1, 2, 9], 3)
+        self.assertEqual(cmp_tok["matched_tokens"], 2)
+        self.assertEqual(cmp_tok["first_token_diff"], 2)
+
     def test_unseen_code_corpus_unique_slices(self) -> None:
         corpus = bvn.generate_unseen_code_corpus(15000)
         self.assertGreaterEqual(len(corpus), 15000)
@@ -994,11 +1028,19 @@ class TestEndToEndOfflineSuites(unittest.TestCase):
             self.assertFalse(suites["suite_7"]["nimblechonk"]["zero_repack_verified"])
             self.assertEqual(suites["suite_7"]["nimblechonk"]["offline_repack_bytes"], 8192)
 
-            # Verify CLI invocations: Suite 4 used --dflash /fake/sharar-dfly2 and Suite 6 baseline used --spec-draft-k 0 --no-mtp
+            # Verify CLI invocations: Suite 4 used --dflash /fake/sharar-dfly2 and Suite 6 baseline used --spec-draft-k 0 --no-mtp --vram-headroom 320
             invocations = [json.loads(line) for line in inv_log.read_text(encoding="utf-8").splitlines() if line.strip()]
             ext_serve_argvs = [inv["argv"] for inv in invocations if inv["engine"] == "extensa" and inv["argv"][0] == "serve"]
             self.assertTrue(any("--dflash" in a and "/fake/sharar-dfly2" in a for a in ext_serve_argvs))
-            self.assertTrue(any("--spec-draft-k" in a and "--no-mtp" in a and "--dflash" not in a for a in ext_serve_argvs))
+            self.assertTrue(
+                any(
+                    "--spec-draft-k" in a
+                    and "--no-mtp" in a
+                    and "--vram-headroom" in a
+                    and "--dflash" not in a
+                    for a in ext_serve_argvs
+                )
+            )
 
             # Verify Markdown report includes all 7 sections
             md = md_out.read_text(encoding="utf-8")
