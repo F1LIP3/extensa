@@ -33,13 +33,13 @@ using extensa::tests::http_headers_of;
 using extensa::tests::send_loopback_http;
 using extensa::tests::TempDir;
 
+#ifdef EXTENSA_MODEL_MISTRAL5
 uint16_t f32_to_bf16_u16(float f) {
     uint32_t u = 0;
     std::memcpy(&u, &f, sizeof(u));
     return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
 }
 
-#ifdef EXTENSA_MODEL_MISTRAL5
 void write_tiny_pixtral_checkpoint(const std::filesystem::path& dir,
                                    uint32_t hidden_size,
                                    uint32_t inter_size,

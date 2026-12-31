@@ -64,7 +64,6 @@ CORE_CXX = [
     "src/core/kit/spec_cost.cpp",
     "src/core/kit/spec_tree.cpp",
     "src/core/kit/dflash2_drafter.cpp",
-    "src/core/kit/dfly2_drafter.cpp",
     "src/core/kit/cuda_graph_manager.cpp",
     "src/core/kit/moe_cache.cpp",
     "src/core/kit/prefix_cache_coordinator.cpp",
@@ -83,7 +82,6 @@ CORE_CU = [
     "src/core/kit/lora_merger_ops.cu",
     "src/core/kit/spec_verify.cu",
     "src/core/kit/dflash2_drafter_ops.cu",
-    "src/core/kit/dfly2_drafter_ops.cu",
 ]
 
 # Modular Blackwell/CUDA kernel groups opted into per model via MODEL_SOURCES[m]["ops_groups"].
@@ -118,6 +116,7 @@ OPS_GROUPS = {
     },
     "mxfp4_moe": {
         "cxx": [
+            "src/core/kit/dfly2_drafter.cpp",
             "src/core/kit/expert_tier_manager.cpp",
             "src/ops/cpu_mxfp4.cpp",
             "src/ops/cpu_mxfp4_avx2.cpp",
@@ -125,6 +124,7 @@ OPS_GROUPS = {
             "src/ops/cpu_mxfp4_avx512.cpp",
         ],
         "cu": [
+            "src/core/kit/dfly2_drafter_ops.cu",
             "src/ops/gemv_moe_mxfp4.cu",
             "src/ops/gemv_moe_mxfp4_decode_tc.cu",
             "src/ops/gemm_blackwell_mxfp4.cu",
