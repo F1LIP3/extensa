@@ -114,6 +114,10 @@ bool resolve_prefix_cache_options(const std::string& cli_dir,
 
 void DiskPrefixCache::track_prompt(const std::vector<int32_t>& tokens) {
     if (!enabled_ || tokens.empty() || tokens.size() < opts_.min_persist_tokens) return;
+    // Push the old committed prompt to the ring buffer before rotating.
+    if (!committed_prompt_.empty() && committed_prompt_ != tokens) {
+        push_recent_prompt(committed_prompt_);
+    }
     committed_prompt_ = tokens;
     if (pending_prompt_ == tokens) pending_prompt_.clear();
 }
@@ -126,6 +130,10 @@ void DiskPrefixCache::track_pending_prompt(const std::vector<int32_t>& tokens) {
 
 void DiskPrefixCache::commit_prompt(const std::vector<int32_t>& tokens) {
     if (!pending_prompt_.empty() && pending_prompt_ == tokens) {
+        // Push the old committed prompt to the ring buffer before rotating.
+        if (!committed_prompt_.empty() && committed_prompt_ != tokens) {
+            push_recent_prompt(committed_prompt_);
+        }
         committed_prompt_ = std::move(pending_prompt_);
         pending_prompt_.clear();
     }
@@ -135,8 +143,25 @@ void DiskPrefixCache::drop_pending_prompt(const std::vector<int32_t>& tokens) {
     if (!pending_prompt_.empty() && pending_prompt_ == tokens) pending_prompt_.clear();
 }
 
+void DiskPrefixCache::push_recent_prompt(const std::vector<int32_t>& tokens) {
+    if (tokens.empty()) return;
+    // Dedup: erase any existing entry with the same tokens.
+    recent_prompts_.erase(
+        std::remove(recent_prompts_.begin(), recent_prompts_.end(), tokens),
+        recent_prompts_.end());
+    // Push front.
+    recent_prompts_.push_front(tokens);
+    // Cap at 8. Under tight disk budgets (< 8 prompts worth of space), retained_floor_bytes()
+    // will include these protected prompts, which could prevent new saves if the budget is exhausted.
+    // This is intentional: recent prompts are protected to enable fast history-rewrite restores.
+    if (recent_prompts_.size() > 8) recent_prompts_.pop_back();
+}
+
 bool DiskPrefixCache::is_protected_prompt(const std::vector<int32_t>& tokens) const {
-    return !tokens.empty() && (tokens == committed_prompt_ || tokens == pending_prompt_);
+    if (tokens.empty()) return false;
+    if (tokens == committed_prompt_ || tokens == pending_prompt_) return true;
+    // Check the ring buffer.
+    return std::find(recent_prompts_.begin(), recent_prompts_.end(), tokens) != recent_prompts_.end();
 }
 
 uint64_t DiskPrefixCache::retained_floor_bytes(const std::vector<PageKey>& pinned,
@@ -359,6 +384,7 @@ bool DiskPrefixCache::clear(std::string* err) {
 void DiskPrefixCache::close() {
     committed_prompt_.clear();
     pending_prompt_.clear();
+    recent_prompts_.clear();
 #ifdef _WIN32
     if (lock_handle_ != nullptr) {
         ::CloseHandle(static_cast<HANDLE>(lock_handle_));
@@ -1013,7 +1039,9 @@ size_t DiskPrefixCache::prune_superseded_ancestors(const std::vector<int32_t>& l
     size_t pruned = 0u;
     for (size_t i = 0; i < entries_.size();) {
         const auto& cand = entries_[i];
-        if (!cand.matches_ctx || is_protected_prompt(cand.tokens) || !is_strict_token_prefix(cand.tokens, leaf_tokens)) {
+        // Rotation-release: only committed/pending are protected here, NOT the ring buffer.
+        const bool rotate_protected = !cand.tokens.empty() && (cand.tokens == committed_prompt_ || cand.tokens == pending_prompt_);
+        if (!cand.matches_ctx || rotate_protected || !is_strict_token_prefix(cand.tokens, leaf_tokens)) {
             ++i;
             continue;
         }
@@ -2650,6 +2678,9 @@ bool should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode mode,
     if (mode == DiskPrefixCacheWriteMode::Eager || force_flush) return false;
     if (!has_prev_save) return false;
     const uint32_t new_tokens = (cur_tokens >= prev_tokens) ? (cur_tokens - prev_tokens) : cur_tokens;
+    // Throttle bypass: when the gap is very large (>= 4× the lazy threshold), bypass throttle
+    // entirely so turn-boundary saves stay close to live context even after long idle periods.
+    if (new_tokens >= 4u * min_new_tokens) return false;
     return (new_tokens < min_new_tokens) || (elapsed_sec < min_interval_sec);
 }
 

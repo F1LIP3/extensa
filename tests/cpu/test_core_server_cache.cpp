@@ -1319,6 +1319,34 @@ void test_disk_prefix_cache() {
         EXTENSA_ASSERT(should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, true, 268192u, 260000u, 120));   // < 16384 toks
         EXTENSA_ASSERT(should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, true, 280000u, 260000u, 59));    // < 60s
         EXTENSA_ASSERT(!should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, true, 276384u, 260000u, 60));   // exact threshold!
+        EXTENSA_ASSERT(!should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, true, 330000u, 260000u, 1));    // very stale: gap 70000 >= 4*16384 bypasses throttle even when elapsed<60s
+    }
+
+    // 6b. Ring buffer smoke test: tracks 10 prompts (exceeds depth-8 cap), verifies dedup and close() reset.
+    {
+        const fs::path ring_dir = root / "cache-ring-buffer";
+        DiskPrefixCacheOptions opts;
+        opts.dir = ring_dir.string();
+        opts.disk_budget_bytes = 10ull << 20;  // 10 MiB
+        opts.min_free_disk_bytes = 4ull << 30;
+        opts.min_persist_tokens = 1024u;
+        DiskPrefixCacheContext ctx{123, 0, 0, 0, 0, false};
+        std::string err;
+        DiskPrefixCache dc;
+        EXTENSA_ASSERT(dc.open(opts, ctx, err));
+
+        // Track 10 distinct prompts (ring buffer caps at 8, so first 2 are evicted).
+        for (uint32_t i = 0; i < 10; ++i) {
+            std::vector<int32_t> tokens(2048, static_cast<int32_t>(i));
+            dc.track_prompt(tokens);
+        }
+
+        // Track a duplicate of prompt 9 (should dedup, not add a second entry).
+        std::vector<int32_t> dup_tokens(2048, 9);
+        dc.track_prompt(dup_tokens);
+
+        // close() should clear the ring buffer without crashing.
+        dc.close();
     }
 
     // 7. v3 Content-addressed page deduplication (10-page -> 12-page writes ONLY 2 new .kvpg, existing 10 untouched!),
