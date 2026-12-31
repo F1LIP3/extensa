@@ -24,7 +24,7 @@ Prebuilt Windows x64 static (`/MT`) `.zip` archives (`sm_86` RTX 30, `sm_89` RTX
 
 ### Option A — Prebuilt Windows x64 `.zip` (RTX 30 / 40 / 50, no Visual Studio needed)
 
-Download the matching `extensa-windows-x86_64-sm_<arch>.zip` and `.zip.sha256` from [GitHub Releases](https://github.com/dialectmaterial/extensa/releases) (`sm_86` for RTX 30, `sm_89` for RTX 40, `sm_120a` for RTX 50). The archive ships a static `/MT` + static-PCRE2 binary, so the only runtime dependency is the matching NVIDIA driver and CUDA runtime + cuBLAS DLLs on `PATH` (`cudart64_12.dll` / `cublas64_12.dll` / `cublasLt64_12.dll` for `sm_86`/`sm_89`; `_13.dll` for `sm_120a`, included with the CUDA Toolkit).
+Download the matching `extensa-windows-x86_64-sm_<arch>.zip` and `.zip.sha256` from [GitHub Releases](https://github.com/dialectmaterial/extensa/releases) (`sm_86` for RTX 30, `sm_89` for RTX 40, `sm_120a` for RTX 50). The archive ships a static `/MT` + static-PCRE2 binary, so the only runtime dependency is the matching NVIDIA driver and CUDA runtime + cuBLAS DLLs on `PATH` (`cudart64_12.dll` / `cublas64_12.dll` / `cublasLt64_12.dll` in `%CUDA_PATH%\bin` for `sm_86`/`sm_89`; `_13.dll` in `%CUDA_PATH%\bin\x64` for `sm_120a`, included with the CUDA Toolkit).
 
 Verify and unpack in PowerShell:
 

@@ -200,6 +200,7 @@ jobs:
         run: |
           python configure.py --models=qwen4_moe --cuda-arch=${{ matrix.arch }} --static --pcre2-dir "%VCPKG_INSTALLATION_ROOT%\installed\x64-windows-static"
           ninja
+          set PATH=%CUDA_PATH%\bin\x64;%CUDA_PATH%\bin;%PATH%
           build\extensa.exe --help
           build\extensa-test.exe --cpu-only
 
@@ -207,6 +208,7 @@ jobs:
         if: github.event_name == 'push'
         shell: bash
         run: |
+          export PATH="$CUDA_PATH/bin/x64:$CUDA_PATH/bin:$PATH"
           got=$(./build/extensa.exe --version | tr -d '\r' | awk 'NR == 1 { print $2 }')
           want=${GITHUB_REF_NAME#v}
           if [ "$got" != "$want" ]; then
@@ -238,7 +240,7 @@ jobs:
           Requirements (static /MT CRT + static PCRE2; ships sm_$($env:ARCH) SASS only, no PTX, and links CUDA dynamically):
             - GPU: $($env:GPU)
             - NVIDIA driver $($env:DRIVER) or newer, with the CUDA $($env:CUDA_VER) runtime and cuBLAS DLLs
-              on PATH ($($env:CUBLAS); install the CUDA $($env:CUDA_VER) Toolkit or place those DLLs next to extensa.exe)
+              on PATH ($($env:CUBLAS); in %CUDA_PATH%\bin for CUDA 12.x or %CUDA_PATH%\bin\x64 for CUDA 13.x, or placed next to extensa.exe)
             - x86_64 CPU with AVX2, FMA and F16C
             - Windows 10/11 x64 on a local NTFS NVMe SSD (32 GB RAM recommended for 8-16 GB GPUs)
           Use sm_86 for RTX 30, sm_89 for RTX 40 and sm_120a for RTX 50.
