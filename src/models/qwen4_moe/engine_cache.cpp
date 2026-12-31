@@ -40,6 +40,14 @@ void reset_no_ram_admission_log(const Qwen4Engine* engine) {
     g_no_ram_admission_logged.erase(engine);
 }
 
+bool prefix_trace_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_PREFIX_TRACE");
+        return env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
+    }();
+    return on;
+}
+
 }  // namespace
 
 bool prefix_logit_cache_enabled() {
@@ -466,8 +474,16 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
                                                     static_cast<uint32_t>(history_tokens_.size()),
                                                     last_stream_save_tokens_, elapsed_sec, kLazyStreamMinNewTokens,
                                                     kLazyStreamMinIntervalSec)) {
+                if (prefix_trace_enabled())
+                    std::fprintf(stderr, "[extensa-trace] save_ckpt THROTTLED role=%d pos=%u tokens=%zu prev_saved=%u elapsed=%lld min_new=%u min_int=%lld\n",
+                                 static_cast<int>(role), pos_, history_tokens_.size(), last_stream_save_tokens_,
+                                 static_cast<long long>(elapsed_sec), static_cast<unsigned>(kLazyStreamMinNewTokens),
+                                 static_cast<long long>(kLazyStreamMinIntervalSec));
                 return true;
             }
+            if (prefix_trace_enabled())
+                std::fprintf(stderr, "[extensa-trace] save_ckpt PAST-THROTTLE role=%d pos=%u tokens=%zu\n",
+                             static_cast<int>(role), pos_, history_tokens_.size());
             if (!disk_cache_.touch_if_present(history_tokens_)) {
                 const uint32_t ext_pages =
                     std::min<uint32_t>(n_pages, static_cast<uint32_t>(history_tokens_.size() / KV::kPageTokens));
@@ -519,7 +535,12 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
         }
         return true;
     };
-    if (!fits_ram) return stream_live();
+    if (!fits_ram) {
+        if (prefix_trace_enabled())
+            std::fprintf(stderr, "[extensa-trace] save_ckpt NO-RAM->stream tokens=%zu new_bytes=%llu ram_cap=%llu\n",
+                         history_tokens_.size(), (unsigned long long)new_bytes, (unsigned long long)ram_cap);
+        return stream_live();
+    }
 
     auto cp = std::make_unique<PrefixCheckpoint>();
     cp->tokens = history_tokens_;
@@ -748,7 +769,12 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
     using KV = kernels::QsaKvView;
     out_restored_tokens = 0u;
     if (!disk_cache_.enabled() || prompt.empty()) return false;
-    if (disk_cache_.find_longest_prefix_len(prompt, allow_exact) <= min_len_exclusive) return false;
+    const auto dpl = disk_cache_.find_longest_prefix_len(prompt, allow_exact);
+    if (prefix_trace_enabled())
+        std::fprintf(stderr, "[extensa-trace] disk_restore GATE dpl=%llu min_excl=%u allow_exact=%d prompt=%zu -> %s\n",
+                     (unsigned long long)dpl, min_len_exclusive, static_cast<int>(allow_exact), prompt.size(),
+                     (dpl <= min_len_exclusive) ? "SKIP" : "PROCEED");
+    if (dpl <= min_len_exclusive) return false;
 
     const auto t0 = std::chrono::steady_clock::now();
     const HostMemInfo hmem = query_host_mem_info();

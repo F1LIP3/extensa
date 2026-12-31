@@ -118,6 +118,7 @@ The graph threshold is separate from host memory release. Releasing the host exp
 | `EXTENSA_PREFIX_CACHE_DIR` | XDG cache directory | Disk prefix-cache directory. `--prefix-cache-dir` overrides it. | `src/core/radix_prefix_cache.cpp` |
 | `EXTENSA_PREFIX_CACHE_WRITE_MODE` | `lazy` | `lazy` keeps prefixes in RAM during active turns and flushes on idle, sleep, shutdown or eviction; `eager` writes every turn. Any other value is an error. | `src/core/radix_prefix_cache.cpp` |
 | `EXTENSA_PREFIX_LOGIT_CACHE` | on | `=0` disables the prefix logit cache. | `src/models/qwen4_moe/engine_cache.cpp` |
+| `EXTENSA_PREFIX_TRACE` | off | Boolean. Prints `[extensa-trace]` lines to stderr at prefix-cache decision points: streaming-save throttle and RAM admission, RAM-eviction disk-persist skip reasons, and disk-restore prefix gating. Diagnostic only; silent when unset. | `src/models/qwen4_moe/engine_cache.cpp` |
 | `EXTENSA_IDLE_THINK_COMPACT` | on | Boolean. Runs preemptible idle `<think>`-strip prefix compaction in `serve` for Qwen4 multi-turn chats when reasoning is omitted in history (uses extra idle GPU prefill; returned text is unchanged; `=0` disables). | `src/server/http_server_sse.cpp` |
 | `EXTENSA_MULTIMODAL_CACHE` | on | `0`, `false` or `off` disables caching of image encodings. | `src/models/qwen4_moe/engine_prefill_cache.cpp` |
 | `EXTENSA_KV_NVME_SPILL` | on | `=0` disables spilling KV pages to NVMe. | `src/models/qwen4_moe/engine_init.cpp` |

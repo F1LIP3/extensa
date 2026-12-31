@@ -1479,6 +1479,47 @@ void test_phase6_disk_prefix_cache() {
         EXTENSA_ASSERT(should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, true, 268192u, 260000u, 120));   // < 16384 toks
         EXTENSA_ASSERT(should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, true, 280000u, 260000u, 59));    // < 60s
         EXTENSA_ASSERT(!should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, true, 276384u, 260000u, 60));   // exact threshold!
+        EXTENSA_ASSERT(!should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, true, 330000u, 260000u, 1));    // very stale: gap 70000 >= 4*16384 bypasses throttle even when elapsed<60s
+    }
+
+    // 6b. Ring buffer smoke test: depth-8 cap, dedup, protection membership, and close() reset.
+    {
+        const fs::path ring_dir = root / "cache-ring-buffer";
+        DiskPrefixCacheOptions opts;
+        opts.dir = ring_dir.string();
+        opts.disk_budget_bytes = 10ull << 20;  // 10 MiB
+        opts.min_free_disk_bytes = 4ull << 30;
+        opts.min_persist_tokens = 1024u;
+        DiskPrefixCacheContext ctx;
+        ctx.model_fingerprint = 0xCAFEBABE12345678ull;
+        ctx.kv_mode = 0x101u;
+        ctx.state_bytes = 4096u;
+        ctx.kv_page_bytes = 8192u;
+        ctx.dflash_ring_bytes = 1024u;
+        ctx.check_dflash_bytes = true;
+        std::string err;
+        DiskPrefixCache dc;
+        EXTENSA_ASSERT_MSG(dc.open(opts, ctx, err, abundant_space), err.c_str());
+
+        // Ring holds 8 rotated prompts plus the current committed prompt.
+        std::vector<std::vector<int32_t>> prompts(11);
+        for (uint32_t i = 0; i < 11; ++i) {
+            prompts[i].assign(2048, static_cast<int32_t>(i));
+            dc.track_prompt(prompts[i]);
+        }
+        EXTENSA_ASSERT(dc.committed_prompt() == prompts[10]);
+        EXTENSA_ASSERT(!dc.is_protected_prompt(prompts[0]));
+        EXTENSA_ASSERT(!dc.is_protected_prompt(prompts[1]));
+        for (uint32_t i = 2; i < 11; ++i) EXTENSA_ASSERT(dc.is_protected_prompt(prompts[i]));
+
+        // Tracking a duplicate of the latest prompt must not evict an older ring member.
+        dc.track_prompt(prompts[10]);
+        EXTENSA_ASSERT(dc.is_protected_prompt(prompts[2]));
+        EXTENSA_ASSERT(dc.is_protected_prompt(prompts[10]));
+
+        // close() clears the ring and committed prompts without crashing.
+        dc.close();
+        EXTENSA_ASSERT(!dc.is_protected_prompt(prompts[10]));
     }
 
     // 7. v3 Content-addressed page deduplication (10-page -> 12-page writes ONLY 2 new .kvpg, existing 10 untouched!),

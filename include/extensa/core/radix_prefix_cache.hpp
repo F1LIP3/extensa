@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -694,6 +695,10 @@ private:
 
     bool query_free_space(uint64_t& out_avail_bytes) const;
     bool evict_one_lru(const std::string& exclude_path);
+    // Ring buffer of recently committed prompts. Protects previous turns' prompt-length checkpoints
+    // from LRU eviction so a history-rewrite diverging at an earlier LCP can restore the nearest
+    // disk checkpoint <= LCP instead of re-prefilling ~the whole context.
+    void push_recent_prompt(const std::vector<int32_t>& tokens);
     // Bytes LRU eviction can never free: protected prompt manifests plus the unique pages they or
     // `pinned` reference. Eviction is pointless when this plus the incoming delta exceeds the budget.
     uint64_t retained_floor_bytes(const std::vector<PageKey>& pinned, const std::string& exclude_path) const;
@@ -729,6 +734,7 @@ private:
     uint64_t pages_gc_deleted_{0};
     std::vector<int32_t> committed_prompt_;
     std::vector<int32_t> pending_prompt_;
+    std::deque<std::vector<int32_t>> recent_prompts_;
 #ifdef _WIN32
     void* lock_handle_{nullptr};
 #else
