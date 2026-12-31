@@ -2832,6 +2832,98 @@ void test_int4_kv_and_fp8_qsa_parity() {
         std::printf("[PASS] int4_kv_branch_b_compact (max_diff=%.2e)\n", max_diff);
         EXTENSA_ASSERT(max_diff < 1e-5f);
     }
+
+    // 4. Verify NVFP4-g16 + RHT-256 KV cache (q4_fmt=2): SIMT/TC/B=1 parity and lower error than INT4-g32 on outliers.
+    {
+        constexpr uint32_t kT = 128u;
+        constexpr uint32_t kW = 6u;
+        KV kv_nvfp4 = kv_i4;
+        kv_nvfp4.q4_fmt = 2u;
+
+        std::vector<float> o_qf(kT * h_q * 2u * head_dim), o_ki(kT * h_kv * head_dim), o_vi(kT * h_kv * head_dim);
+        for (size_t i = 0; i < o_qf.size(); ++i) o_qf[i] = nd(rng);
+        for (uint32_t t = 0; t < kT; ++t) {
+            for (uint32_t h = 0; h < h_kv; ++h) {
+                for (uint32_t d = 0; d < head_dim; ++d) {
+                    const size_t idx = (static_cast<size_t>(t) * h_kv + h) * head_dim + d;
+                    const float spike = (d == 11u || d == 73u || d == 199u) ? 9.0f : 1.0f;
+                    o_ki[idx] = nd(rng) * spike;
+                    o_vi[idx] = nd(rng) * ((d == 29u || d == 141u) ? 8.0f : 1.0f);
+                }
+            }
+        }
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qf, o_qf.data(), o_qf.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ki, o_ki.data(), o_ki.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_vi, o_vi.data(), o_vi.size() * 4ull, err), err.c_str());
+
+        auto* d_qo_rot = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kT) * h_q * head_dim * 4ull, 256));
+        EXTENSA_ASSERT_MSG(kernels::qsa_prep_qkv_rope_i8_window(
+                               d_qf, d_ki, d_vi, d_qn, d_kn, d_qo, nullptr, nullptr, nullptr, nullptr,
+                               0, kT, h_q, h_kv, head_dim, n_rot, 1e-6f, 1e7, nullptr, err, kv_i8),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::qsa_prep_qkv_rope_i8_window(
+                               d_qf, d_ki, d_vi, d_qn, d_kn, d_qo, nullptr, nullptr, nullptr, nullptr,
+                               0, kT, h_q, h_kv, head_dim, n_rot, 1e-6f, 1e7, nullptr, err, kv_i4),
+                           err.c_str());
+
+        const int32_t base_p = static_cast<int32_t>(kT - kW);
+        const float* q_win = d_qo + static_cast<size_t>(kT - kW) * h_q * head_dim;
+        const float* qf_win = d_qf + static_cast<size_t>(kT - kW) * h_q * 2u * head_dim;
+
+        EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
+                               q_win, nullptr, nullptr, nullptr, nullptr, qf_win, d_out_i8_ref,
+                               base_p, kW, h_q, h_kv, head_dim, nullptr, err, nullptr, 0, kv_i8, nullptr, 0u, 0u),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
+                               q_win, nullptr, nullptr, nullptr, nullptr, qf_win, d_out_i4_ref,
+                               base_p, kW, h_q, h_kv, head_dim, nullptr, err, nullptr, 0, kv_i4, d_split, 0u, kSplitFloats),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<float> oi8(kW * h_q * head_dim), oi4(kW * h_q * head_dim);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(oi8.data(), d_out_i8_ref, oi8.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(oi4.data(), d_out_i4_ref, oi4.size() * 4ull, err), err.c_str());
+
+        // Now overwrite the same 144 B/head pages with NVFP4-g16 + RHT-256 (q4_fmt=2) and check SIMT, TC, and B=1 TC!
+        EXTENSA_ASSERT_MSG(kernels::qsa_prep_qkv_rope_i8_window(
+                               d_qf, d_ki, d_vi, d_qn, d_kn, d_qo_rot, nullptr, nullptr, nullptr, nullptr,
+                               0, kT, h_q, h_kv, head_dim, n_rot, 1e-6f, 1e7, nullptr, err, kv_nvfp4),
+                           err.c_str());
+        const float* q_rot_win = d_qo_rot + static_cast<size_t>(kT - kW) * h_q * head_dim;
+        EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
+                               q_rot_win, nullptr, nullptr, nullptr, nullptr, qf_win, d_out_i4_ref,
+                               base_p, kW, h_q, h_kv, head_dim, nullptr, err, nullptr, 0, kv_nvfp4, nullptr, 0u, 0u),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
+                               q_rot_win, nullptr, nullptr, nullptr, nullptr, qf_win, d_out_i4_tc,
+                               base_p, kW, h_q, h_kv, head_dim, nullptr, err, nullptr, 0, kv_nvfp4, d_split, 0u, kSplitFloats),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<float> onv_simt(kW * h_q * head_dim), onv_tc(kW * h_q * head_dim);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(onv_simt.data(), d_out_i4_ref, onv_simt.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(onv_tc.data(), d_out_i4_tc, onv_tc.size() * 4ull, err), err.c_str());
+
+        const float* q_rot_1 = q_rot_win + static_cast<size_t>(kW - 1u) * h_q * head_dim;
+        const float* qf_1 = qf_win + static_cast<size_t>(kW - 1u) * h_q * 2u * head_dim;
+        EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated(
+                               q_rot_1, nullptr, nullptr, nullptr, nullptr, qf_1, nullptr, d_out_i4_tc,
+                               static_cast<int32_t>(kT), h_q, h_kv, head_dim, nullptr, err, kv_nvfp4, d_split, kSplitFloats),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<float> onv_b1(h_q * head_dim);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(onv_b1.data(), d_out_i4_tc, onv_b1.size() * 4ull, err), err.c_str());
+        std::vector<float> onv_simt_last(onv_simt.end() - h_q * head_dim, onv_simt.end());
+
+        for (float v : onv_tc) EXTENSA_ASSERT(std::isfinite(v));
+        for (float v : onv_b1) EXTENSA_ASSERT(std::isfinite(v));
+        const double e_tc_simt = rel_rmse(onv_tc, onv_simt);
+        const double e_b1_simt = rel_rmse(onv_b1, onv_simt_last);
+        const double e_nv_vs_i8 = rel_rmse(onv_tc, oi8);
+        const double e_i4_vs_i8 = rel_rmse(oi4, oi8);
+        std::printf("[PASS] nvfp4_g16_rht256_kv_parity (tc_vs_simt=%.4f, b1_vs_simt=%.4f, nvfp4_vs_i8=%.4f < int4_vs_i8=%.4f)\n",
+                    e_tc_simt, e_b1_simt, e_nv_vs_i8, e_i4_vs_i8);
+        EXTENSA_ASSERT(e_tc_simt < 3e-2 && e_b1_simt < 3e-2);
+        EXTENSA_ASSERT(e_nv_vs_i8 < e_i4_vs_i8);
+    }
 }
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE

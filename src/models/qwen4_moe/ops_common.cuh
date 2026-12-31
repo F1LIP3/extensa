@@ -223,6 +223,112 @@ __device__ __forceinline__ float decode_i4_nib(uint32_t pk, uint32_t shift) {
     return static_cast<float>((nib & 8u) ? -mag : mag);
 }
 
+// Unsigned E5M3 (top 8 bits of non-negative IEEE-754 FP16, codes 0..247 -> 0 or [7.63e-6 .. 61440]).
+__device__ __forceinline__ uint16_t ue5m3_to_f16_bits(uint8_t u) {
+    return static_cast<uint16_t>(u) << 7;
+}
+
+__device__ __forceinline__ float ue5m3_to_f32(uint8_t u) {
+    return f16_to_f32(ue5m3_to_f16_bits(u));
+}
+
+__device__ __forceinline__ int f32_to_ue5m3_code(float s) {
+    const __half h = __float2half(fminf(fmaxf(s, 0.0f), 61440.0f));
+    const uint16_t bits = *reinterpret_cast<const uint16_t*>(&h);
+    const int u = static_cast<int>((bits + 64u) >> 7);
+    return max(1, min(247, u));
+}
+
+// Exact E2M1 nibble ({0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6}) -> float32 (3 integer ops, 0 LUT).
+__device__ __forceinline__ float decode_e2m1_nib(uint32_t pk, uint32_t shift) {
+    const uint32_t nib = (pk >> shift) & 0xFu;
+    const uint32_t m2 = (0xC8643210u >> ((nib & 7u) << 2)) & 0xFu;
+    const float mag = static_cast<float>(m2) * 0.5f;
+    return (nib & 8u) ? -mag : mag;
+}
+
+// Convert a packed pair of group-16 UE5M3 scales (lo | hi<<8) to the FP16 bit pattern of max(lo, hi).
+__device__ __forceinline__ uint16_t ue5m3_pair_max_f16(uint16_t pair) {
+    const uint8_t u0 = static_cast<uint8_t>(pair & 0xFFu);
+    const uint8_t u1 = static_cast<uint8_t>(pair >> 8);
+    return ue5m3_to_f16_bits(u0 > u1 ? u0 : u1);
+}
+
+__device__ __forceinline__ uint4 ue5m3_uint4_to_f16max(uint4 sc) {
+    auto cvt2 = [](uint32_t w) -> uint32_t {
+        return static_cast<uint32_t>(ue5m3_pair_max_f16(static_cast<uint16_t>(w & 0xFFFFu))) |
+               (static_cast<uint32_t>(ue5m3_pair_max_f16(static_cast<uint16_t>(w >> 16))) << 16);
+    };
+    return make_uint4(cvt2(sc.x), cvt2(sc.y), cvt2(sc.z), cvt2(sc.w));
+}
+
+// Branchless scale ratio ue5m3(u_self) / max(ue5m3(u_lo), ue5m3(u_hi)) broadcast to FP16x2.
+// Zero warp divergence even when lo/hi lanes in the same warp have unequal scales.
+__device__ __forceinline__ __half2 ue5m3_pair_ratio_h2(uint16_t sc_pair, bool is_hi_half) {
+    const uint32_t u0 = sc_pair & 0xFFu;
+    const uint32_t u1 = sc_pair >> 8;
+    const uint32_t u_self = is_hi_half ? u1 : u0;
+    const uint32_t u_max = (u0 > u1) ? u0 : u1;
+    const uint32_t u_den = (u_max != 0u) ? u_max : 120u;  // 120 << 7 = 0x3C00 (1.0h)
+    const float f_self = ue5m3_to_f32(static_cast<uint8_t>(u_self));
+    const float f_den = ue5m3_to_f32(static_cast<uint8_t>(u_den));
+    const float r = (u_max == 0u) ? 0.0f : ((u_self == u_max) ? 1.0f : __fdividef(f_self, f_den));
+    return __float2half2_rn(r);
+}
+
+// Convert a packed uint32_t of 8 E2M1 nibbles (all in one 16-dim half of a 32-dim group) into
+// 8 FP8-E4M3 bytes (uint2) normalized against max(u_lo, u_hi) for a single outer K=32 FP16 scale.
+// Uses native sm_120a cvt.rn.f16x2.e2m1x2 + __hmul2 + cvt.rn.satfinite.e4m3x2.f16x2 (0 divergence!).
+__device__ __forceinline__ uint2 nvfp4x8_pair_to_fp8x8(uint32_t pk, uint16_t sc_pair, bool is_hi_half) {
+    const __half2 r_h2 = ue5m3_pair_ratio_h2(sc_pair, is_hi_half);
+    uint32_t h[4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
+    asm("{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+        "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+        "}"
+        : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
+        : "r"(pk));
+#else
+    const __half2_raw h0 = ::extensa::ops::fp4x2_e2m1_to_halfraw2(static_cast<uint8_t>(pk & 0xFFu));
+    const __half2_raw h1 = ::extensa::ops::fp4x2_e2m1_to_halfraw2(static_cast<uint8_t>((pk >> 8) & 0xFFu));
+    const __half2_raw h2 = ::extensa::ops::fp4x2_e2m1_to_halfraw2(static_cast<uint8_t>((pk >> 16) & 0xFFu));
+    const __half2_raw h3 = ::extensa::ops::fp4x2_e2m1_to_halfraw2(static_cast<uint8_t>(pk >> 24));
+    h[0] = *reinterpret_cast<const uint32_t*>(&h0);
+    h[1] = *reinterpret_cast<const uint32_t*>(&h1);
+    h[2] = *reinterpret_cast<const uint32_t*>(&h2);
+    h[3] = *reinterpret_cast<const uint32_t*>(&h3);
+#endif
+    const __half2 s0 = __hmul2(*reinterpret_cast<const __half2*>(&h[0]), r_h2);
+    const __half2 s1 = __hmul2(*reinterpret_cast<const __half2*>(&h[1]), r_h2);
+    const __half2 s2 = __hmul2(*reinterpret_cast<const __half2*>(&h[2]), r_h2);
+    const __half2 s3 = __hmul2(*reinterpret_cast<const __half2*>(&h[3]), r_h2);
+    const uint32_t p0 = static_cast<uint32_t>(
+        __nv_cvt_halfraw2_to_fp8x2(*reinterpret_cast<const __half2_raw*>(&s0), __NV_SATFINITE, __NV_E4M3));
+    const uint32_t p1 = static_cast<uint32_t>(
+        __nv_cvt_halfraw2_to_fp8x2(*reinterpret_cast<const __half2_raw*>(&s1), __NV_SATFINITE, __NV_E4M3));
+    const uint32_t p2 = static_cast<uint32_t>(
+        __nv_cvt_halfraw2_to_fp8x2(*reinterpret_cast<const __half2_raw*>(&s2), __NV_SATFINITE, __NV_E4M3));
+    const uint32_t p3 = static_cast<uint32_t>(
+        __nv_cvt_halfraw2_to_fp8x2(*reinterpret_cast<const __half2_raw*>(&s3), __NV_SATFINITE, __NV_E4M3));
+    return make_uint2(p0 | (p1 << 16), p2 | (p3 << 16));
+}
+
+// Broadcast the g32=(lane>>2) UE5M3 scale pair for token `tok_lane` (0..3) from lane `tok_lane`'s uint4.
+__device__ __forceinline__ uint16_t shfl_sc_pair_for_lane(uint4 sc_reg, uint32_t tok_lane, uint32_t lane) {
+    const uint32_t wx = __shfl_sync(0xffffffffu, sc_reg.x, static_cast<int>(tok_lane));
+    const uint32_t wy = __shfl_sync(0xffffffffu, sc_reg.y, static_cast<int>(tok_lane));
+    const uint32_t wz = __shfl_sync(0xffffffffu, sc_reg.z, static_cast<int>(tok_lane));
+    const uint32_t ww = __shfl_sync(0xffffffffu, sc_reg.w, static_cast<int>(tok_lane));
+    const uint32_t g32 = lane >> 2;
+    const uint32_t src_w = (g32 < 2u) ? wx : ((g32 < 4u) ? wy : ((g32 < 6u) ? wz : ww));
+    return (g32 & 1u) ? static_cast<uint16_t>(src_w >> 16) : static_cast<uint16_t>(src_w & 0xFFFFu);
+}
+
 inline bool check_launch(const char* name, std::string& err) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

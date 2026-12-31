@@ -147,6 +147,106 @@ __device__ __forceinline__ void quantize_256_i4_group32(const float val,
     }
 }
 
+// Deterministic SplitMix64 sign for orthogonal 256-point Randomized Walsh-Hadamard Transform (RHT-256).
+__device__ __forceinline__ float rht256_sign(uint32_t tid) {
+    uint64_t z = static_cast<uint64_t>(tid) + 0x5248543235365F31ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z = z ^ (z >> 31);
+    return (z & 1ull) ? -1.0f : 1.0f;
+}
+
+// Exact orthogonal RHT-256 across 256 threads reusing caller's float buf[256] (0 bank conflicts, 2 barriers).
+// Applied identically to Q and K so (Q R)(K R)^T = Q K^T identically with zero output changes.
+__device__ __forceinline__ float rht256_block_256(float val, uint32_t tid, float* buf) {
+    val *= rht256_sign(tid);
+#pragma unroll
+    for (uint32_t off = 1u; off <= 16u; off <<= 1) {
+        const float peer = __shfl_xor_sync(0xffffffffu, val, static_cast<int>(off));
+        val = (tid & off) ? (peer - val) : (val + peer);
+    }
+    __syncthreads();  // ensure caller's prior reads of buf[256] (e.g. RoPE) are complete
+    buf[tid] = val;
+    __syncthreads();
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    float sum = 0.0f;
+#pragma unroll
+    for (uint32_t w = 0u; w < 8u; ++w) {
+        const float v = buf[w * 32u + lane];
+        sum += (__popc(wid & w) & 1) ? -v : v;
+    }
+    return sum * 0.0625f;  // 1 / sqrt(256)
+}
+
+__device__ __forceinline__ uint32_t kv_f32_to_e2m1_nib(float x, float& qv) {
+    const uint32_t sgn = (x < 0.0f) ? 8u : 0u;
+    const float ax = fabsf(x);
+    uint32_t mag;
+    float mval;
+    if (ax < 0.25f)      { mag = 0u; mval = 0.0f; }
+    else if (ax < 0.75f) { mag = 1u; mval = 0.5f; }
+    else if (ax < 1.25f) { mag = 2u; mval = 1.0f; }
+    else if (ax < 1.75f) { mag = 3u; mval = 1.5f; }
+    else if (ax < 2.50f) { mag = 4u; mval = 2.0f; }
+    else if (ax < 3.50f) { mag = 5u; mval = 3.0f; }
+    else if (ax < 5.00f) { mag = 6u; mval = 4.0f; }
+    else                 { mag = 7u; mval = 6.0f; }
+    qv = sgn ? -mval : mval;
+    return sgn | mag;
+}
+
+// Group-16 NVFP4 (E2M1 nibbles + 16x UE5M3 1-byte scales = exact 144 B/head) with 10-code L2-MSE search.
+// Zero __syncthreads(), zero warp divergence (uniform 10-step loop across all 32 lanes).
+__device__ __forceinline__ void quantize_256_nvfp4_g16(const float val,
+                                                       uint32_t tid,
+                                                       uint8_t* dst_q4,
+                                                       uint8_t* dst_sc_u8) {
+    const uint32_t sub_lane = tid & 15u;
+    const uint32_t grp16 = tid >> 4;  // 0..15
+    float amax = fabsf(val);
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+
+    const bool nz = (amax > 0.0f);
+    const int u0 = nz ? f32_to_ue5m3_code(amax * (1.0f / 6.0f)) : 1;
+    int best_u = u0;
+    float best_mse = FLT_MAX;
+#pragma unroll
+    for (int d = -2; d <= 7; ++d) {
+        const int u = max(1, min(247, u0 + d));
+        const float sc = ue5m3_to_f32(static_cast<uint8_t>(u));
+        const float inv_sc = __frcp_rn(sc);
+        float qv = 0.0f;
+        (void) kv_f32_to_e2m1_nib(val * inv_sc, qv);
+        const float e = fmaf(qv, sc, -val);
+        float mse = e * e;
+        mse += __shfl_xor_sync(0xffffffffu, mse, 8);
+        mse += __shfl_xor_sync(0xffffffffu, mse, 4);
+        mse += __shfl_xor_sync(0xffffffffu, mse, 2);
+        mse += __shfl_xor_sync(0xffffffffu, mse, 1);
+        if (mse < best_mse) {
+            best_mse = mse;
+            best_u = u;
+        }
+    }
+    const uint8_t best_u8 = nz ? static_cast<uint8_t>(best_u) : 0u;
+    uint32_t nib = 0u;
+    if (nz) {
+        float qv = 0.0f;
+        nib = kv_f32_to_e2m1_nib(val * __frcp_rn(ue5m3_to_f32(best_u8)), qv);
+    }
+    if (sub_lane == 0u) {
+        dst_sc_u8[grp16] = best_u8;
+    }
+    const uint32_t nib_hi = __shfl_down_sync(0xffffffffu, nib, 1);
+    if ((tid & 1u) == 0u) {
+        dst_q4[tid >> 1] = static_cast<uint8_t>((nib_hi << 4) | (nib & 0xFu));
+    }
+}
+
 __device__ __forceinline__ const uint8_t* kv_layer_page_ro(QsaKvView kv, uint32_t page_id) {
     return kv.pages[page_id] + static_cast<size_t>(kv.layer_idx) * kv.layer_stride();
 }
@@ -247,20 +347,41 @@ __device__ __forceinline__ uint32_t qsa_vt_col_swiz(uint32_t dv, uint32_t col) {
     return col ^ (dv & 4u) ^ ((dv >> 3) & 7u);
 }
 
-// Transpose 4 tokens x 8 FP8-E4M3 V elements (packed as 4 x uint32 INT4) into 8 x uint32 (each = 4 tokens for 1 dim)
-// and store into s_vt[d_w4] with 0-way SMEM bank conflicts (4x fewer SMEM stores than scalar STS.U8!).
+// Transpose 4 tokens x 8 FP8-E4M3 V elements (packed as 4 x uint32 INT4 or NVFP4-g16) into 8 x uint32
+// (each = 4 tokens for 1 dim) and store into s_vt[d_w4] with 0-way SMEM bank conflicts.
 __device__ __forceinline__ void qsa_store_vt_blk4(uint32_t* __restrict__ s_vt_slice,
                                                   uint32_t d_loc0,
                                                   uint32_t b_idx,
                                                   uint32_t pv0,
                                                   uint32_t pv1,
                                                   uint32_t pv2,
-                                                  uint32_t pv3) {
-    // Low 4 dims (d_loc0 + 0..3)
-    const uint32_t u0 = int4x4_to_fp8x4(pv0 & 0xFFFFu);
-    const uint32_t u1 = int4x4_to_fp8x4(pv1 & 0xFFFFu);
-    const uint32_t u2 = int4x4_to_fp8x4(pv2 & 0xFFFFu);
-    const uint32_t u3 = int4x4_to_fp8x4(pv3 & 0xFFFFu);
+                                                  uint32_t pv3,
+                                                  bool nvfp4 = false,
+                                                  uint4 vsc_reg = make_uint4(0u, 0u, 0u, 0u),
+                                                  uint32_t lane = 0u) {
+    uint32_t u0, u1, u2, u3, h0, h1, h2, h3;
+    if (nvfp4) {
+        const bool is_hi = (lane & 2u) != 0u;
+        const uint16_t sp0 = shfl_sc_pair_for_lane(vsc_reg, 0u, lane);
+        const uint16_t sp1 = shfl_sc_pair_for_lane(vsc_reg, 1u, lane);
+        const uint16_t sp2 = shfl_sc_pair_for_lane(vsc_reg, 2u, lane);
+        const uint16_t sp3 = shfl_sc_pair_for_lane(vsc_reg, 3u, lane);
+        const uint2 q0 = nvfp4x8_pair_to_fp8x8(pv0, sp0, is_hi);
+        const uint2 q1 = nvfp4x8_pair_to_fp8x8(pv1, sp1, is_hi);
+        const uint2 q2 = nvfp4x8_pair_to_fp8x8(pv2, sp2, is_hi);
+        const uint2 q3 = nvfp4x8_pair_to_fp8x8(pv3, sp3, is_hi);
+        u0 = q0.x; u1 = q1.x; u2 = q2.x; u3 = q3.x;
+        h0 = q0.y; h1 = q1.y; h2 = q2.y; h3 = q3.y;
+    } else {
+        u0 = int4x4_to_fp8x4(pv0 & 0xFFFFu);
+        u1 = int4x4_to_fp8x4(pv1 & 0xFFFFu);
+        u2 = int4x4_to_fp8x4(pv2 & 0xFFFFu);
+        u3 = int4x4_to_fp8x4(pv3 & 0xFFFFu);
+        h0 = int4x4_to_fp8x4(pv0 >> 16);
+        h1 = int4x4_to_fp8x4(pv1 >> 16);
+        h2 = int4x4_to_fp8x4(pv2 >> 16);
+        h3 = int4x4_to_fp8x4(pv3 >> 16);
+    }
     const uint32_t a01 = __byte_perm(u0, u1, 0x5140u);
     const uint32_t a23 = __byte_perm(u2, u3, 0x5140u);
     const uint32_t b01 = __byte_perm(u0, u1, 0x7362u);
@@ -270,11 +391,6 @@ __device__ __forceinline__ void qsa_store_vt_blk4(uint32_t* __restrict__ s_vt_sl
     s_vt_slice[(d_loc0 + 2u) * 8u + qsa_vt_col_swiz(d_loc0 + 2u, b_idx)] = __byte_perm(b01, b23, 0x5410u);
     s_vt_slice[(d_loc0 + 3u) * 8u + qsa_vt_col_swiz(d_loc0 + 3u, b_idx)] = __byte_perm(b01, b23, 0x7632u);
 
-    // High 4 dims (d_loc0 + 4..7)
-    const uint32_t h0 = int4x4_to_fp8x4(pv0 >> 16);
-    const uint32_t h1 = int4x4_to_fp8x4(pv1 >> 16);
-    const uint32_t h2 = int4x4_to_fp8x4(pv2 >> 16);
-    const uint32_t h3 = int4x4_to_fp8x4(pv3 >> 16);
     const uint32_t c01 = __byte_perm(h0, h1, 0x5140u);
     const uint32_t c23 = __byte_perm(h2, h3, 0x5140u);
     const uint32_t d01 = __byte_perm(h0, h1, 0x7362u);

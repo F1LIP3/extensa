@@ -789,8 +789,8 @@ struct StagingUploader {
         out.data = static_cast<uint8_t*>(vram.alloc(out.data_bytes(), 256));
         out.group_scales = static_cast<uint8_t*>(vram.alloc(out.group_scale_bytes(), 256));
         out.row_scales = static_cast<float*>(vram.alloc(out.row_scale_bytes(), 256));
-        return ops::quantize_bf16_to_nvfp4_46(tmp_dev, out.data, out.group_scales, out.row_scales,
-                                              expected_rows, expected_cols, err);
+        return ops::quantize_bf16_to_nvfp4_mse(tmp_dev, out.data, out.group_scales, out.row_scales,
+                                               expected_rows, expected_cols, err);
     }
 
     bool load_q6_quant(const std::string& name, uint32_t expected_rows, uint32_t expected_cols,

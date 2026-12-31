@@ -1003,7 +1003,7 @@ bool DFly2Drafter::load(const std::string& drafter_dir,
             out.data = static_cast<uint8_t*>(weights_vram_.alloc(out.data_bytes(), 256));
             out.group_scales = static_cast<uint8_t*>(weights_vram_.alloc(out.group_scale_bytes(), 256));
             out.row_scales = static_cast<float*>(weights_vram_.alloc(out.row_scale_bytes(), 256));
-            return ops::quantize_bf16_to_nvfp4_46(tmp, out.data, out.group_scales, out.row_scales, rows, cols, err);
+            return ops::quantize_bf16_to_nvfp4_mse(tmp, out.data, out.group_scales, out.row_scales, rows, cols, err);
         };
 
         auto load_q6 = [&](const std::string& name, uint32_t rows, uint32_t cols, ops::Q6Matrix& out) -> bool {

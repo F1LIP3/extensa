@@ -967,13 +967,24 @@ qsa_prefill_dense_i4_tc_4q_kernel(const void* __restrict__ q_in,
     uint32_t kv_reg[4];
     uint4 sc_reg = make_uint4(0u, 0u, 0u, 0u);
     load_k_blk(0, kv_reg, sc_reg);
+    if (kv.q4_fmt != 0u) {
+        const bool is_hi = (lane & 2u) != 0u;
 #pragma unroll
-    for (int32_t j = 0; j < 4; ++j) {
-        *reinterpret_cast<uint2*>(&sm.kv.kv_tile.s_k[t_base + j][lane * 8u]) =
-            make_uint2(int4x4_to_fp8x4(kv_reg[j] & 0xFFFFu), int4x4_to_fp8x4(kv_reg[j] >> 16));
+        for (int32_t j = 0; j < 4; ++j) {
+            const uint16_t sp = shfl_sc_pair_for_lane(sc_reg, static_cast<uint32_t>(j), lane);
+            *reinterpret_cast<uint2*>(&sm.kv.kv_tile.s_k[t_base + j][lane * 8u]) =
+                nvfp4x8_pair_to_fp8x8(kv_reg[j], sp, is_hi);
+        }
+    } else {
+#pragma unroll
+        for (int32_t j = 0; j < 4; ++j) {
+            *reinterpret_cast<uint2*>(&sm.kv.kv_tile.s_k[t_base + j][lane * 8u]) =
+                make_uint2(int4x4_to_fp8x4(kv_reg[j] & 0xFFFFu), int4x4_to_fp8x4(kv_reg[j] >> 16));
+        }
     }
     if (lane < 4u) {
-        *reinterpret_cast<uint4*>(&sm.kv.s_ksc[t_base + static_cast<int32_t>(lane)][0]) = sc_reg;
+        *reinterpret_cast<uint4*>(&sm.kv.s_ksc[t_base + static_cast<int32_t>(lane)][0]) =
+            (kv.q4_fmt != 0u) ? ue5m3_uint4_to_f16max(sc_reg) : sc_reg;
     }
     load_v_blk(0, kv_reg, sc_reg);
     __syncthreads();
@@ -1061,9 +1072,11 @@ qsa_prefill_dense_i4_tc_4q_kernel(const void* __restrict__ q_in,
             }
             if (t8 == 0u) sm.kv.s_al[q_grp * 16u + sm_row] = alpha;
         }
-        qsa_store_vt_blk4(vt_dst, d_loc0, b_idx, kv_reg[0], kv_reg[1], kv_reg[2], kv_reg[3]);
+        qsa_store_vt_blk4(vt_dst, d_loc0, b_idx, kv_reg[0], kv_reg[1], kv_reg[2], kv_reg[3],
+                          kv.q4_fmt != 0u, sc_reg, lane);
         if (lane < 4u) {
-            *reinterpret_cast<uint4*>(&sm.kv.s_vsc[t_base + static_cast<int32_t>(lane)][0]) = sc_reg;
+            *reinterpret_cast<uint4*>(&sm.kv.s_vsc[t_base + static_cast<int32_t>(lane)][0]) =
+                (kv.q4_fmt != 0u) ? ue5m3_uint4_to_f16max(sc_reg) : sc_reg;
         }
         __syncthreads();  // s_vt, s_vsc, s_sp[q_grp][0], s_al all ready!
 
@@ -1201,13 +1214,24 @@ qsa_prefill_dense_i4_tc_4q_kernel(const void* __restrict__ q_in,
 
         // Step 4: Convert prefetched next K -> s_k/s_ksc and issue next V prefetch -> kv_reg/sc_reg!
         if (next_off < n_toks) {
+            if (kv.q4_fmt != 0u) {
+                const bool is_hi = (lane & 2u) != 0u;
 #pragma unroll
-            for (int32_t j = 0; j < 4; ++j) {
-                *reinterpret_cast<uint2*>(&sm.kv.kv_tile.s_k[t_base + j][lane * 8u]) =
-                    make_uint2(int4x4_to_fp8x4(kv_reg[j] & 0xFFFFu), int4x4_to_fp8x4(kv_reg[j] >> 16));
+                for (int32_t j = 0; j < 4; ++j) {
+                    const uint16_t sp = shfl_sc_pair_for_lane(sc_reg, static_cast<uint32_t>(j), lane);
+                    *reinterpret_cast<uint2*>(&sm.kv.kv_tile.s_k[t_base + j][lane * 8u]) =
+                        nvfp4x8_pair_to_fp8x8(kv_reg[j], sp, is_hi);
+                }
+            } else {
+#pragma unroll
+                for (int32_t j = 0; j < 4; ++j) {
+                    *reinterpret_cast<uint2*>(&sm.kv.kv_tile.s_k[t_base + j][lane * 8u]) =
+                        make_uint2(int4x4_to_fp8x4(kv_reg[j] & 0xFFFFu), int4x4_to_fp8x4(kv_reg[j] >> 16));
+                }
             }
             if (lane < 4u) {
-                *reinterpret_cast<uint4*>(&sm.kv.s_ksc[t_base + static_cast<int32_t>(lane)][0]) = sc_reg;
+                *reinterpret_cast<uint4*>(&sm.kv.s_ksc[t_base + static_cast<int32_t>(lane)][0]) =
+                    (kv.q4_fmt != 0u) ? ue5m3_uint4_to_f16max(sc_reg) : sc_reg;
             }
             load_v_blk(next_off, kv_reg, sc_reg);
             __syncthreads();
@@ -1668,13 +1692,24 @@ qsa_prefill_sparse_i4_tc_2q_v2_kernel(const void* __restrict__ q_in,
 #pragma unroll
         for (uint32_t step_b = 0u; step_b < 2u; ++step_b) {
             const uint32_t t_base = (d_grp + step_b * 4u) * 4u;
+            if (kv.q4_fmt != 0u) {
+                const bool is_hi = (lane & 2u) != 0u;
 #pragma unroll
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                *reinterpret_cast<uint2*>(&sm.kv.kv_tile.s_k[t_base + j][lane * 8u]) =
-                    make_uint2(int4x4_to_fp8x4(kv_reg[step_b][j] & 0xFFFFu), int4x4_to_fp8x4(kv_reg[step_b][j] >> 16));
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const uint16_t sp = shfl_sc_pair_for_lane(sc_reg[step_b], j, lane);
+                    *reinterpret_cast<uint2*>(&sm.kv.kv_tile.s_k[t_base + j][lane * 8u]) =
+                        nvfp4x8_pair_to_fp8x8(kv_reg[step_b][j], sp, is_hi);
+                }
+            } else {
+#pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    *reinterpret_cast<uint2*>(&sm.kv.kv_tile.s_k[t_base + j][lane * 8u]) =
+                        make_uint2(int4x4_to_fp8x4(kv_reg[step_b][j] & 0xFFFFu), int4x4_to_fp8x4(kv_reg[step_b][j] >> 16));
+                }
             }
             if (lane < 4u) {
-                *reinterpret_cast<uint4*>(&sm.kv.s_ksc[t_base + lane][0]) = sc_reg[step_b];
+                *reinterpret_cast<uint4*>(&sm.kv.s_ksc[t_base + lane][0]) =
+                    (kv.q4_fmt != 0u) ? ue5m3_uint4_to_f16max(sc_reg[step_b]) : sc_reg[step_b];
             }
         }
         load_v_tile(0u, cur_nb, kv_reg, sc_reg);
@@ -1796,9 +1831,11 @@ qsa_prefill_sparse_i4_tc_2q_v2_kernel(const void* __restrict__ q_in,
         for (uint32_t step_b = 0u; step_b < 2u; ++step_b) {
             const uint32_t b_idx = d_grp + step_b * 4u;
             qsa_store_vt_blk4(vt_dst, d_loc0, b_idx,
-                              kv_reg[step_b][0], kv_reg[step_b][1], kv_reg[step_b][2], kv_reg[step_b][3]);
+                              kv_reg[step_b][0], kv_reg[step_b][1], kv_reg[step_b][2], kv_reg[step_b][3],
+                              kv.q4_fmt != 0u, sc_reg[step_b], lane);
             if (lane < 4u) {
-                *reinterpret_cast<uint4*>(&sm.kv.s_vsc[b_idx * 4u + lane][0]) = sc_reg[step_b];
+                *reinterpret_cast<uint4*>(&sm.kv.s_vsc[b_idx * 4u + lane][0]) =
+                    (kv.q4_fmt != 0u) ? ue5m3_uint4_to_f16max(sc_reg[step_b]) : sc_reg[step_b];
             }
         }
         merge_next_tile(next_buf);
@@ -1943,13 +1980,24 @@ qsa_prefill_sparse_i4_tc_2q_v2_kernel(const void* __restrict__ q_in,
 #pragma unroll
             for (uint32_t step_b = 0u; step_b < 2u; ++step_b) {
                 const uint32_t t_base = (d_grp + step_b * 4u) * 4u;
+                if (kv.q4_fmt != 0u) {
+                    const bool is_hi = (lane & 2u) != 0u;
 #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    *reinterpret_cast<uint2*>(&sm.kv.kv_tile.s_k[t_base + j][lane * 8u]) =
-                        make_uint2(int4x4_to_fp8x4(kv_reg[step_b][j] & 0xFFFFu), int4x4_to_fp8x4(kv_reg[step_b][j] >> 16));
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        const uint16_t sp = shfl_sc_pair_for_lane(sc_reg[step_b], j, lane);
+                        *reinterpret_cast<uint2*>(&sm.kv.kv_tile.s_k[t_base + j][lane * 8u]) =
+                            nvfp4x8_pair_to_fp8x8(kv_reg[step_b][j], sp, is_hi);
+                    }
+                } else {
+#pragma unroll
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        *reinterpret_cast<uint2*>(&sm.kv.kv_tile.s_k[t_base + j][lane * 8u]) =
+                            make_uint2(int4x4_to_fp8x4(kv_reg[step_b][j] & 0xFFFFu), int4x4_to_fp8x4(kv_reg[step_b][j] >> 16));
+                    }
                 }
                 if (lane < 4u) {
-                    *reinterpret_cast<uint4*>(&sm.kv.s_ksc[t_base + lane][0]) = sc_reg[step_b];
+                    *reinterpret_cast<uint4*>(&sm.kv.s_ksc[t_base + lane][0]) =
+                        (kv.q4_fmt != 0u) ? ue5m3_uint4_to_f16max(sc_reg[step_b]) : sc_reg[step_b];
                 }
             }
             load_v_tile(cur_buf, cur_nb, kv_reg, sc_reg);
@@ -2040,11 +2088,33 @@ __device__ __forceinline__ void qsa_store_vt_blk4_bn64(uint32_t* __restrict__ s_
                                                        uint32_t pv0,
                                                        uint32_t pv1,
                                                        uint32_t pv2,
-                                                       uint32_t pv3) {
-    const uint32_t u0 = int4x4_to_fp8x4(pv0 & 0xFFFFu);
-    const uint32_t u1 = int4x4_to_fp8x4(pv1 & 0xFFFFu);
-    const uint32_t u2 = int4x4_to_fp8x4(pv2 & 0xFFFFu);
-    const uint32_t u3 = int4x4_to_fp8x4(pv3 & 0xFFFFu);
+                                                       uint32_t pv3,
+                                                       bool nvfp4 = false,
+                                                       uint4 vsc_reg = make_uint4(0u, 0u, 0u, 0u),
+                                                       uint32_t lane = 0u) {
+    uint32_t u0, u1, u2, u3, h0, h1, h2, h3;
+    if (nvfp4) {
+        const bool is_hi = (lane & 2u) != 0u;
+        const uint16_t sp0 = shfl_sc_pair_for_lane(vsc_reg, 0u, lane);
+        const uint16_t sp1 = shfl_sc_pair_for_lane(vsc_reg, 1u, lane);
+        const uint16_t sp2 = shfl_sc_pair_for_lane(vsc_reg, 2u, lane);
+        const uint16_t sp3 = shfl_sc_pair_for_lane(vsc_reg, 3u, lane);
+        const uint2 q0 = nvfp4x8_pair_to_fp8x8(pv0, sp0, is_hi);
+        const uint2 q1 = nvfp4x8_pair_to_fp8x8(pv1, sp1, is_hi);
+        const uint2 q2 = nvfp4x8_pair_to_fp8x8(pv2, sp2, is_hi);
+        const uint2 q3 = nvfp4x8_pair_to_fp8x8(pv3, sp3, is_hi);
+        u0 = q0.x; u1 = q1.x; u2 = q2.x; u3 = q3.x;
+        h0 = q0.y; h1 = q1.y; h2 = q2.y; h3 = q3.y;
+    } else {
+        u0 = int4x4_to_fp8x4(pv0 & 0xFFFFu);
+        u1 = int4x4_to_fp8x4(pv1 & 0xFFFFu);
+        u2 = int4x4_to_fp8x4(pv2 & 0xFFFFu);
+        u3 = int4x4_to_fp8x4(pv3 & 0xFFFFu);
+        h0 = int4x4_to_fp8x4(pv0 >> 16);
+        h1 = int4x4_to_fp8x4(pv1 >> 16);
+        h2 = int4x4_to_fp8x4(pv2 >> 16);
+        h3 = int4x4_to_fp8x4(pv3 >> 16);
+    }
     const uint32_t a01 = __byte_perm(u0, u1, 0x5140u);
     const uint32_t a23 = __byte_perm(u2, u3, 0x5140u);
     const uint32_t b01 = __byte_perm(u0, u1, 0x7362u);
@@ -2054,10 +2124,6 @@ __device__ __forceinline__ void qsa_store_vt_blk4_bn64(uint32_t* __restrict__ s_
     s_vt_slice[(d_loc0 + 2u) * 16u + qsa_vt_col_swiz_bn64(d_loc0 + 2u, b_idx)] = __byte_perm(b01, b23, 0x5410u);
     s_vt_slice[(d_loc0 + 3u) * 16u + qsa_vt_col_swiz_bn64(d_loc0 + 3u, b_idx)] = __byte_perm(b01, b23, 0x7632u);
 
-    const uint32_t h0 = int4x4_to_fp8x4(pv0 >> 16);
-    const uint32_t h1 = int4x4_to_fp8x4(pv1 >> 16);
-    const uint32_t h2 = int4x4_to_fp8x4(pv2 >> 16);
-    const uint32_t h3 = int4x4_to_fp8x4(pv3 >> 16);
     const uint32_t c01 = __byte_perm(h0, h1, 0x5140u);
     const uint32_t c23 = __byte_perm(h2, h3, 0x5140u);
     const uint32_t d01 = __byte_perm(h0, h1, 0x7362u);
@@ -2371,7 +2437,7 @@ qsa_prefill_sparse_i4_tc_4q_bn64_kernel(const void* __restrict__ q_in,
     };
 
     // 8 warps load 16 blocks (2 blocks = 8 tokens/warp). Writes K scales directly to disjoint transposed s_ksc!
-    auto load_k_tile = [&](uint32_t src_buf, int32_t nb_t, uint32_t pk_out[2][4]) {
+    auto load_k_tile = [&](uint32_t src_buf, int32_t nb_t, uint32_t pk_out[2][4], uint4 ksc_out[2]) {
 #pragma unroll
         for (uint32_t sb = 0u; sb < 2u; ++sb) {
             const uint32_t b_idx = wid + sb * 8u;
@@ -2420,15 +2486,17 @@ qsa_prefill_sparse_i4_tc_4q_bn64_kernel(const void* __restrict__ q_in,
                 pk_out[sb][0] = 0u; pk_out[sb][1] = 0u; pk_out[sb][2] = 0u; pk_out[sb][3] = 0u;
             }
             if (lane < 4u) {
+                ksc_out[sb] = ks;
+                const uint4 ks_f16 = (kv.q4_fmt != 0u) ? ue5m3_uint4_to_f16max(ks) : ks;
                 const uint32_t tok = b_idx * 4u + lane;
-                sm.kv.s_ksc[0][tok] = static_cast<uint16_t>(ks.x & 0xFFFFu);
-                sm.kv.s_ksc[1][tok] = static_cast<uint16_t>(ks.x >> 16);
-                sm.kv.s_ksc[2][tok] = static_cast<uint16_t>(ks.y & 0xFFFFu);
-                sm.kv.s_ksc[3][tok] = static_cast<uint16_t>(ks.y >> 16);
-                sm.kv.s_ksc[4][tok] = static_cast<uint16_t>(ks.z & 0xFFFFu);
-                sm.kv.s_ksc[5][tok] = static_cast<uint16_t>(ks.z >> 16);
-                sm.kv.s_ksc[6][tok] = static_cast<uint16_t>(ks.w & 0xFFFFu);
-                sm.kv.s_ksc[7][tok] = static_cast<uint16_t>(ks.w >> 16);
+                sm.kv.s_ksc[0][tok] = static_cast<uint16_t>(ks_f16.x & 0xFFFFu);
+                sm.kv.s_ksc[1][tok] = static_cast<uint16_t>(ks_f16.x >> 16);
+                sm.kv.s_ksc[2][tok] = static_cast<uint16_t>(ks_f16.y & 0xFFFFu);
+                sm.kv.s_ksc[3][tok] = static_cast<uint16_t>(ks_f16.y >> 16);
+                sm.kv.s_ksc[4][tok] = static_cast<uint16_t>(ks_f16.z & 0xFFFFu);
+                sm.kv.s_ksc[5][tok] = static_cast<uint16_t>(ks_f16.z >> 16);
+                sm.kv.s_ksc[6][tok] = static_cast<uint16_t>(ks_f16.w & 0xFFFFu);
+                sm.kv.s_ksc[7][tok] = static_cast<uint16_t>(ks_f16.w >> 16);
             }
         }
     };
@@ -2497,15 +2565,26 @@ qsa_prefill_sparse_i4_tc_4q_bn64_kernel(const void* __restrict__ q_in,
     uint32_t cur_buf = 0u;
     int32_t cur_nb = sm.kv.s_nb[0];
     if (cur_nb > 0) {
-        load_k_tile(0u, cur_nb, kv_reg);
+        load_k_tile(0u, cur_nb, kv_reg, vsc_reg);
 #pragma unroll
         for (uint32_t sb = 0u; sb < 2u; ++sb) {
             const uint32_t t_base = (wid + sb * 8u) * 4u;
+            if (kv.q4_fmt != 0u) {
+                const bool is_hi = (lane & 2u) != 0u;
 #pragma unroll
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                *reinterpret_cast<uint2*>(&sm.kv.u_k.s_k[0][0] +
-                                          qsa_swz256_b(t_base + j, lane >> 1) + ((lane & 1u) << 3)) =
-                    make_uint2(int4x4_to_fp8x4(kv_reg[sb][j] & 0xFFFFu), int4x4_to_fp8x4(kv_reg[sb][j] >> 16));
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const uint16_t sp = shfl_sc_pair_for_lane(vsc_reg[sb], j, lane);
+                    *reinterpret_cast<uint2*>(&sm.kv.u_k.s_k[0][0] +
+                                              qsa_swz256_b(t_base + j, lane >> 1) + ((lane & 1u) << 3)) =
+                        nvfp4x8_pair_to_fp8x8(kv_reg[sb][j], sp, is_hi);
+                }
+            } else {
+#pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    *reinterpret_cast<uint2*>(&sm.kv.u_k.s_k[0][0] +
+                                              qsa_swz256_b(t_base + j, lane >> 1) + ((lane & 1u) << 3)) =
+                        make_uint2(int4x4_to_fp8x4(kv_reg[sb][j] & 0xFFFFu), int4x4_to_fp8x4(kv_reg[sb][j] >> 16));
+                }
             }
         }
         load_v_tile(0u, cur_nb, kv_reg, vsc_reg);
@@ -2613,10 +2692,11 @@ qsa_prefill_sparse_i4_tc_4q_bn64_kernel(const void* __restrict__ q_in,
         for (uint32_t sb = 0u; sb < 2u; ++sb) {
             const uint32_t b_idx = wid + sb * 8u;
             qsa_store_vt_blk4_bn64(vt_dst, d_loc0, b_idx,
-                                   kv_reg[sb][0], kv_reg[sb][1], kv_reg[sb][2], kv_reg[sb][3]);
+                                   kv_reg[sb][0], kv_reg[sb][1], kv_reg[sb][2], kv_reg[sb][3],
+                                   kv.q4_fmt != 0u, vsc_reg[sb], lane);
             if (lane < 4u) {
                 const uint32_t tok = b_idx * 4u + lane;
-                const uint4 vs = vsc_reg[sb];
+                const uint4 vs = (kv.q4_fmt != 0u) ? ue5m3_uint4_to_f16max(vsc_reg[sb]) : vsc_reg[sb];
                 sm.kv.s_vsc[0][tok] = static_cast<uint16_t>(vs.x & 0xFFFFu);
                 sm.kv.s_vsc[1][tok] = static_cast<uint16_t>(vs.x >> 16);
                 sm.kv.s_vsc[2][tok] = static_cast<uint16_t>(vs.y & 0xFFFFu);
@@ -2703,10 +2783,10 @@ qsa_prefill_sparse_i4_tc_4q_bn64_kernel(const void* __restrict__ q_in,
             m_cur1 = nm1;
         }
 
-        // Step 3: Prefetch NEXT tile's K BEFORE PV (writes disjoint s_ksc directly -> ZERO sc_reg live across PV!).
+        // Step 3: Prefetch NEXT tile's K BEFORE PV (writes disjoint s_ksc directly; reuses dead vsc_reg for K scale pairs).
         const int32_t next_nb = sm.kv.s_nb[next_buf];
         if (next_nb > 0) {
-            load_k_tile(next_buf, next_nb, kv_reg);
+            load_k_tile(next_buf, next_nb, kv_reg, vsc_reg);
         }
 
         // PV across all 64 keys (d_grp = nw in 0..3 owns 64 dims = 2 group-32 slices!).
@@ -2871,11 +2951,22 @@ qsa_prefill_sparse_i4_tc_4q_bn64_kernel(const void* __restrict__ q_in,
 #pragma unroll
             for (uint32_t sb = 0u; sb < 2u; ++sb) {
                 const uint32_t t_base = (wid + sb * 8u) * 4u;
+                if (kv.q4_fmt != 0u) {
+                    const bool is_hi = (lane & 2u) != 0u;
 #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    *reinterpret_cast<uint2*>(&sm.kv.u_k.s_k[0][0] +
-                                              qsa_swz256_b(t_base + j, lane >> 1) + ((lane & 1u) << 3)) =
-                        make_uint2(int4x4_to_fp8x4(kv_reg[sb][j] & 0xFFFFu), int4x4_to_fp8x4(kv_reg[sb][j] >> 16));
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        const uint16_t sp = shfl_sc_pair_for_lane(vsc_reg[sb], j, lane);
+                        *reinterpret_cast<uint2*>(&sm.kv.u_k.s_k[0][0] +
+                                                  qsa_swz256_b(t_base + j, lane >> 1) + ((lane & 1u) << 3)) =
+                            nvfp4x8_pair_to_fp8x8(kv_reg[sb][j], sp, is_hi);
+                    }
+                } else {
+#pragma unroll
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        *reinterpret_cast<uint2*>(&sm.kv.u_k.s_k[0][0] +
+                                                  qsa_swz256_b(t_base + j, lane >> 1) + ((lane & 1u) << 3)) =
+                            make_uint2(int4x4_to_fp8x4(kv_reg[sb][j] & 0xFFFFu), int4x4_to_fp8x4(kv_reg[sb][j] >> 16));
+                    }
                 }
             }
             load_v_tile(cur_buf, cur_nb, kv_reg, vsc_reg);

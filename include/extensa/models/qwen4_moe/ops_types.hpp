@@ -106,8 +106,9 @@ struct QsaKvView {
     uint8_t* const* pages{nullptr};
     uint32_t layer_idx{0};
     uint8_t* const* idx_pages{nullptr};  // Non-null entry -> compact VRAM pooled-k page for spilled host KV page!
-    bool q4_kv{false};                   // True -> Sign-Magnitude Group-32 INT4 KV (4 expert slots/1K page)
+    bool q4_kv{false};                   // True -> 4-bit KV (4 expert slots/1K page, 144 B/head)
     bool idx_fp8{false};                 // True -> Group-4 FP8-E4M3 + FP16 scale K_idx (~0.32 MiB/1K page)
+    uint8_t q4_fmt{0u};                  // 0=INT4-g32, 1=NVFP4-g16 (UE5M3), 2=NVFP4-g16 + RHT-256 (Q/K)
 };
 #undef EXTENSA_QSA_HD
 

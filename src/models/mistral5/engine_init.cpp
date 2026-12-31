@@ -1152,9 +1152,9 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
                 w.rht128 ? gpu::quantize_bf16_to_nvfp4_46_rht128(ws_w_, w.nvfp4.data + row * (cols >> 1),
                                                                  w.nvfp4.group_scales + row * (cols >> 4),
                                                                  w.nvfp4.row_scales + row, n, cols, err)
-                         : gpu::quantize_bf16_to_nvfp4_46(ws_w_, w.nvfp4.data + row * (cols >> 1),
-                                                          w.nvfp4.group_scales + row * (cols >> 4),
-                                                          w.nvfp4.row_scales + row, n, cols, err);
+                         : gpu::quantize_bf16_to_nvfp4_mse(ws_w_, w.nvfp4.data + row * (cols >> 1),
+                                                           w.nvfp4.group_scales + row * (cols >> 4),
+                                                           w.nvfp4.row_scales + row, n, cols, err);
             if (!ok_fp4)
                 return false;
         }

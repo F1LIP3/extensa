@@ -239,7 +239,8 @@ public:
     bool read_live_kv_page(uint32_t page_idx, uint8_t* dst, std::string& err);
     bool write_live_kv_page(uint32_t page_idx, const uint8_t* src, std::string& err);
     kernels::QsaKvView kv_view(uint32_t qsa_layer) const {
-        return kernels::QsaKvView{seq_.d_kv_page_ptrs, qsa_layer, seq_.d_idx_page_ptrs, shared_.q4_kv, /*idx_fp8=*/true};
+        return kernels::QsaKvView{seq_.d_kv_page_ptrs, qsa_layer, seq_.d_idx_page_ptrs, shared_.q4_kv,
+                                  /*idx_fp8=*/true, shared_.q4_kv_fmt};
     }
     uint64_t kv_page_bytes() const { return kv_view(0u).page_bytes(); }
     uint64_t kv_layer_stride() const { return kv_view(0u).layer_stride(); }
@@ -417,6 +418,7 @@ private:
         RuntimeConfig cfg{};
         uint32_t max_ctx{4096};
         bool q4_kv{false};
+        uint8_t q4_kv_fmt{2u};  // 0=INT4-g32, 1=NVFP4-g16, 2=NVFP4-g16 + RHT-256 Q/K (default)
         bool gdn_state_fp16{true};
     };
 

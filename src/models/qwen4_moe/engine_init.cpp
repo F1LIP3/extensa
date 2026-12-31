@@ -613,6 +613,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     shared_.drafter = (drafter && drafter->is_loaded()) ? drafter : nullptr;
     shared_.max_ctx = max_ctx;
     shared_.q4_kv = q4_kv || (shared_.w != nullptr && shared_.w->q4_kv);
+    {
+        const int64_t fmt = extensa::env::parse_env_i64("EXTENSA_KV_Q4_FMT", 2, 0, 2, /*clamp=*/true);
+        shared_.q4_kv_fmt = static_cast<uint8_t>(fmt);
+    }
     // Read EXTENSA_UNIFIED_SPEC_GRAPH once here (before scratch allocation); never in the loop.
     unified_spec_graph_init();
 
