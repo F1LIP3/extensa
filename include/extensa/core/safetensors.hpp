@@ -55,6 +55,12 @@ struct ShardMapping {
     const uint8_t* mapped{nullptr};  // Only mapped on demand or when map_data=true
 };
 
+struct SafeTensorsCopySpan {
+    uint64_t file_off{0};
+    uint64_t nbytes{0};
+    uint8_t* dst{nullptr};
+};
+
 class SafeTensorsArchive {
 public:
     SafeTensorsArchive() = default;
@@ -81,6 +87,14 @@ public:
 
     // Direct pread into dst (useful for tiny tensors without mmap'ing a whole 5 GB shard).
     bool read_tensor(const TensorInfo& t, void* dst, std::string& err) const;
+
+    // Multi-threaded coalesced O_DIRECT shard reader (with automatic buffered pread / Win32 fallback).
+    // Saturates PCIe NVMe + LUKS kcryptd with 0 OS page-cache bloat and handles arbitrary unaligned offsets.
+    bool read_spans_parallel(uint32_t shard_index,
+                             bool allow_direct,
+                             std::vector<SafeTensorsCopySpan>& spans,
+                             uint32_t num_threads,
+                             std::string& err) const;
 
     const std::vector<ShardMapping>& shards() const { return shards_; }
     const std::vector<TensorInfo>& tensors() const { return tensors_; }

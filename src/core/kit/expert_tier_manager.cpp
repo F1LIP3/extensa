@@ -155,13 +155,15 @@ bool CompactRamArena::pick_drain_chunk(uint32_t max_cls_exclusive,
                                        std::span<const uint32_t> gid_last_hit_round,
                                        uint32_t current_round,
                                        uint32_t lock_rounds,
-                                       std::span<const uint32_t> protected_gids) const {
+                                       std::span<const uint32_t> protected_gids,
+                                       bool only_cold_chunks) const {
     out_resident_gids.clear();
     const uint32_t limit = std::min(max_cls_exclusive, kNumClasses);
     uint32_t best_cls = kNumClasses;
     size_t best_chunk = 0u;
     uint32_t best_cur_round = UINT32_MAX;
     uint32_t best_locked = UINT32_MAX;
+    uint32_t best_warm = UINT32_MAX;
     uint32_t best_live = UINT32_MAX;
 
     auto is_protected = [&](uint32_t g) -> bool {
@@ -172,7 +174,9 @@ bool CompactRamArena::pick_drain_chunk(uint32_t max_cls_exclusive,
     };
 
     // Never drain a chunk containing an active-batch protected expert; among remaining chunks,
-    // prefer fewest current-round residents, then fewest victim-locked residents, then fewest live slots.
+    // prefer fewest current-round residents, then fewest victim-locked residents, then fewest
+    // warm (ever-hit) residents, then fewest live slots. When `only_cold_chunks` is true, accept
+    // ONLY 100%-cold never-hit chunks so hot active-prompt experts are never displaced unnecessarily.
     for (uint32_t c = 0u; c < limit; ++c) {
         const auto& chunks = classes_[c].chunks;
         for (size_t ci = 0u; ci < chunks.size(); ++ci) {
@@ -181,6 +185,7 @@ bool CompactRamArena::pick_drain_chunk(uint32_t max_cls_exclusive,
             bool has_protected = false;
             uint32_t cur_round_cnt = 0u;
             uint32_t locked = 0u;
+            uint32_t warm_cnt = 0u;
             for (uint32_t owner : ch.owners) {
                 if (owner == kInvalidSlot) continue;
                 if (!protected_gids.empty() && is_protected(owner)) {
@@ -189,18 +194,23 @@ bool CompactRamArena::pick_drain_chunk(uint32_t max_cls_exclusive,
                 }
                 if (!gid_last_hit_round.empty() && owner < gid_last_hit_round.size()) {
                     const uint32_t last_r = gid_last_hit_round[owner];
+                    if (last_r > 0u) ++warm_cnt;
                     if (current_round > 0u && last_r == current_round) ++cur_round_cnt;
                     if (is_slot_victim_locked(last_r, current_round, lock_rounds)) ++locked;
                 }
             }
             if (has_protected) continue;
+            if (only_cold_chunks && (cur_round_cnt > 0u || locked > 0u || warm_cnt > 0u)) continue;
             const bool better =
                 (cur_round_cnt < best_cur_round) ||
                 (cur_round_cnt == best_cur_round && locked < best_locked) ||
-                (cur_round_cnt == best_cur_round && locked == best_locked && ch.live_slots < best_live);
+                (cur_round_cnt == best_cur_round && locked == best_locked && warm_cnt < best_warm) ||
+                (cur_round_cnt == best_cur_round && locked == best_locked && warm_cnt == best_warm &&
+                 ch.live_slots < best_live);
             if (better) {
                 best_cur_round = cur_round_cnt;
                 best_locked = locked;
+                best_warm = warm_cnt;
                 best_live = ch.live_slots;
                 best_cls = c;
                 best_chunk = ci;
@@ -1965,10 +1975,10 @@ bool ExpertTierManager::evict_specific_ram_gid(uint32_t victim_gid) {
     return true;
 }
 
-bool ExpertTierManager::evict_one_ram_victim(uint32_t min_class,
-                                             bool allow_locked_fallback,
-                                             std::span<const uint32_t> protected_gids) {
-    if (ram_resident_gids_.empty()) return false;
+size_t ExpertTierManager::find_ram_victim_pos(uint32_t min_class,
+                                              bool allow_locked_fallback,
+                                              std::span<const uint32_t> protected_gids) const {
+    if (ram_resident_gids_.empty()) return 0u;
     const size_t n = ram_resident_gids_.size();
     const size_t sample_step = (n > 64u) ? (n / 64u) : 1u;
 
@@ -2023,7 +2033,15 @@ bool ExpertTierManager::evict_one_ram_victim(uint32_t min_class,
             victim_pos = find_victim(1u, true, chosen_tier);
         }
     }
-    if (victim_pos >= n) return false;
+    return victim_pos;
+}
+
+bool ExpertTierManager::evict_one_ram_victim(uint32_t min_class,
+                                             bool allow_locked_fallback,
+                                             std::span<const uint32_t> protected_gids) {
+    if (ram_resident_gids_.empty()) return false;
+    const size_t victim_pos = find_ram_victim_pos(min_class, allow_locked_fallback, protected_gids);
+    if (victim_pos >= ram_resident_gids_.size()) return false;
     return evict_specific_ram_gid(ram_resident_gids_[victim_pos]);
 }
 
@@ -2040,8 +2058,44 @@ uint32_t ExpertTierManager::admit_compact_to_ram(uint32_t gid,
 
     uint32_t handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
     if (handle == CompactRamArena::kInvalidSlot) {
-        // Case 1: Prefer evicting an UNLOCKED non-protected victim from classes >= base_cls.
+        // Case 0: Check whether the coldest unlocked victim in classes >= base_cls is WARM
+        // (actively used in this session). If so, prefer reclaiming a 100%-cold never-hit startup
+        // chunk in smaller classes (< base_cls) instead of evicting a warm prompt expert!
+        size_t cand_pos = ram_resident_gids_.size();
+        bool cand_is_warm = false;
         if (ram_arena_.has_capacity_in_or_above(base_cls)) {
+            cand_pos = find_ram_victim_pos(base_cls, /*allow_locked_fallback=*/false, protected_gids);
+            if (cand_pos < ram_resident_gids_.size()) {
+                const uint32_t vg = ram_resident_gids_[cand_pos];
+                cand_is_warm = (gid_last_hit_round_[vg] > 0u && vram_policy_.expert_lrfu[vg] > 0.0f);
+            }
+        }
+        if (cand_is_warm && base_cls > 0u) {
+            const uint64_t need_bytes = ram_arena_.min_chunk_bytes_for_class(base_cls);
+            if (ram_arena_.budget_bytes() >= need_bytes) {
+                while (ram_arena_.allocated_bytes() + need_bytes > ram_arena_.budget_bytes()) {
+                    const uint64_t deficit = (ram_arena_.allocated_bytes() + need_bytes) - ram_arena_.budget_bytes();
+                    ram_arena_.reclaim_empty_chunks(deficit);
+                    if (ram_arena_.allocated_bytes() + need_bytes <= ram_arena_.budget_bytes()) break;
+                    if (!ram_arena_.pick_drain_chunk(base_cls, drain_gids_,
+                                                     gid_last_hit_round_, current_round_, cfg_.victim_lock_rounds,
+                                                     protected_gids, /*only_cold_chunks=*/true)) {
+                        break;
+                    }
+                    for (uint32_t dg : drain_gids_) {
+                        evict_specific_ram_gid(dg);
+                    }
+                    const uint64_t post_deficit =
+                        (ram_arena_.allocated_bytes() + need_bytes > ram_arena_.budget_bytes())
+                            ? ((ram_arena_.allocated_bytes() + need_bytes) - ram_arena_.budget_bytes())
+                            : 0ull;
+                    if (post_deficit > 0ull) ram_arena_.reclaim_empty_chunks(post_deficit);
+                }
+                handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
+            }
+        }
+        // Case 1: Evict an UNLOCKED non-protected victim from classes >= base_cls.
+        if (handle == CompactRamArena::kInvalidSlot && ram_arena_.has_capacity_in_or_above(base_cls)) {
             if (evict_one_ram_victim(base_cls, /*allow_locked_fallback=*/false, protected_gids)) {
                 handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
             }
@@ -2177,10 +2231,20 @@ void ExpertTierManager::plan_tail_promotions(uint32_t ssd_loads_this_round, std:
                                 : cfg_.steady_promote_moves;
     if (budget == 0u) return;
 
-    // Pick top-`budget` hottest RAM residents (partial selection, zero hot-path allocations).
+    // Pick top-`budget` hottest RAM residents (partial selection, zero hot-path allocations),
+    // and track the coldest RAM resident's LRFU so warm VRAM victims can demote to CompactRamArena
+    // during the idle post-round tail instead of hard-dropping to SSD when RAM still holds colder slots.
     promo_cands_.clear();
+    bool ram_has_cold_resident = false;
+    float min_ram_lrfu = 1e38f;
     for (uint32_t g : ram_resident_gids_) {
         const float sc = vram_policy_.expert_lrfu[g];
+        if (gid_last_hit_round_[g] == 0u || sc <= 0.0f) {
+            ram_has_cold_resident = true;
+            min_ram_lrfu = 0.0f;
+        } else if (sc < min_ram_lrfu) {
+            min_ram_lrfu = sc;
+        }
         if (sc > 0.0f) promo_cands_.push_back(PromoCand{g, sc});
     }
     if (promo_cands_.empty()) return;
@@ -2211,8 +2275,19 @@ void ExpertTierManager::plan_tail_promotions(uint32_t ssd_loads_this_round, std:
         if (victim_slot < 0) break;
         promo_popped_victims_.push_back(static_cast<uint32_t>(victim_slot));
         const int32_t ev_gid = vram_slot_to_gid_[static_cast<size_t>(victim_slot)];
+        bool demote_to_ram = !demote_to_ssd_;
+        if (!demote_to_ram && ev_gid >= 0) {
+            const uint32_t ev_u = static_cast<uint32_t>(ev_gid);
+            const float ev_score = vram_policy_.expert_lrfu[ev_u];
+            // Preserve actively-used VRAM victims in CompactRamArena when RAM still holds colder
+            // (or never-hit startup) experts — eliminating warm-working-set VRAM->SSD ping-pong!
+            if (gid_last_hit_round_[ev_u] > 0u && ev_score > 0.0f &&
+                (ram_has_cold_resident || ev_score > min_ram_lrfu)) {
+                demote_to_ram = true;
+            }
+        }
         out_moves.push_back(PromotionMove{
-            pgid, static_cast<uint32_t>(victim_slot), ev_gid, ram_handle_[pgid], !demote_to_ssd_});
+            pgid, static_cast<uint32_t>(victim_slot), ev_gid, ram_handle_[pgid], demote_to_ram});
     }
     // Restore popped victim slots back to the heap until commit_promotion() actually commits the swap!
     for (uint32_t vs : promo_popped_victims_) {

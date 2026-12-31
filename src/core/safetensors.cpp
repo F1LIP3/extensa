@@ -2,13 +2,15 @@
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/json.hpp"
+#include "extensa/core/win_compat.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <thread>
 #ifdef _WIN32
-#include "extensa/core/win_compat.hpp"
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -462,6 +464,221 @@ bool SafeTensorsArchive::read_tensor(const TensorInfo& t, void* dst, std::string
             return false;
         }
         done += static_cast<uint64_t>(n);
+    }
+    return true;
+#endif
+}
+
+bool SafeTensorsArchive::read_spans_parallel(uint32_t shard_index,
+                                             bool allow_direct,
+                                             std::vector<SafeTensorsCopySpan>& spans,
+                                             uint32_t num_threads,
+                                             std::string& err) const {
+    if (spans.empty()) return true;
+    if (shard_index >= shards_.size()) {
+        err = "read_spans_parallel: shard_index out of range";
+        return false;
+    }
+    const auto& shard = shards_[shard_index];
+    const uint64_t file_size = shard.file_size;
+    for (const auto& sp : spans) {
+        if (!sp.dst && sp.nbytes > 0) {
+            err = "read_spans_parallel: null destination pointer";
+            return false;
+        }
+        if (sp.file_off > file_size || sp.nbytes > file_size - sp.file_off) {
+            err = "read_spans_parallel: span exceeds shard file size";
+            return false;
+        }
+    }
+
+    std::sort(spans.begin(), spans.end(), [](const SafeTensorsCopySpan& a, const SafeTensorsCopySpan& b) {
+        return a.file_off < b.file_off;
+    });
+
+#ifdef _WIN32
+    (void) allow_direct;
+    constexpr uint32_t kMaxWinThreads = 6u;
+    const uint32_t nt = std::min<uint32_t>(
+        std::min<uint32_t>(std::max<uint32_t>(1u, num_threads), kMaxWinThreads),
+        static_cast<uint32_t>(spans.size()));
+    HANDLE h = static_cast<HANDLE>(shard.file_handle);
+    if (nt <= 1u) {
+        for (const auto& sp : spans) {
+            if (sp.nbytes == 0) continue;
+            if (!win32_pread_exact(h, sp.dst, sp.nbytes, sp.file_off, err)) return false;
+        }
+        return true;
+    }
+    std::atomic<size_t> next_i{0};
+    std::atomic<bool> failed{false};
+    std::atomic<bool> err_taken{false};
+    std::string first_err;
+    auto worker = [&]() {
+        while (!failed.load(std::memory_order_relaxed)) {
+            const size_t i = next_i.fetch_add(1, std::memory_order_relaxed);
+            if (i >= spans.size()) break;
+            if (spans[i].nbytes == 0) continue;
+            std::string lerr;
+            if (!win32_pread_exact(h, spans[i].dst, spans[i].nbytes, spans[i].file_off, lerr)) {
+                if (!err_taken.exchange(true, std::memory_order_acq_rel)) first_err = std::move(lerr);
+                failed.store(true, std::memory_order_release);
+                return;
+            }
+        }
+    };
+    std::vector<std::thread> ws;
+    ws.reserve(nt);
+    for (uint32_t ti = 0; ti < nt; ++ti) ws.emplace_back(worker);
+    for (auto& w : ws) w.join();
+    if (failed.load(std::memory_order_acquire)) {
+        err = first_err.empty() ? "read_spans_parallel failed on Windows" : first_err;
+        return false;
+    }
+    return true;
+#else
+    auto align_up_u64 = [](uint64_t x, uint64_t a) -> uint64_t {
+        return (x + (a - 1ull)) & ~(a - 1ull);
+    };
+
+    int fd_direct = -1;
+    if (allow_direct) {
+        fd_direct = ::open(shard.path.c_str(), O_RDONLY | O_DIRECT);
+    }
+    const bool using_direct = (fd_direct >= 0);
+    const int fd_buf = shard.fd;
+
+    constexpr uint64_t kAlign = 4096ull;
+    constexpr uint64_t kChunk = 4ull << 20;
+    constexpr uint64_t kMergeGap = 4ull << 20;
+
+    std::vector<std::pair<uint64_t, uint64_t>> segs;
+    {
+        uint64_t cs = spans[0].file_off;
+        uint64_t ce = spans[0].file_off + spans[0].nbytes;
+        for (size_t i = 1; i < spans.size(); ++i) {
+            const uint64_t ns = spans[i].file_off;
+            const uint64_t ne = ns + spans[i].nbytes;
+            if (ns <= ce + kMergeGap) {
+                if (ne > ce) ce = ne;
+            } else {
+                segs.emplace_back(cs, ce);
+                cs = ns;
+                ce = ne;
+            }
+        }
+        segs.emplace_back(cs, ce);
+    }
+
+    struct ChunkJob {
+        uint64_t off;
+        uint64_t len;
+        size_t first_span;
+    };
+    std::vector<ChunkJob> jobs;
+    size_t si = 0;
+    for (const auto& [ss, se] : segs) {
+        const uint64_t as = ss & ~(kAlign - 1ull);
+        const uint64_t ae = std::min(file_size, align_up_u64(se, kAlign));
+        for (uint64_t off = as; off < ae; off += kChunk) {
+            const uint64_t len = std::min(kChunk, ae - off);
+            while (si < spans.size() && spans[si].file_off + spans[si].nbytes <= off) ++si;
+            jobs.push_back(ChunkJob{off, len, si});
+        }
+    }
+
+    const uint32_t nt = std::min<uint32_t>(std::min<uint32_t>(std::max<uint32_t>(1u, num_threads), 6u),
+                                           std::max<uint32_t>(1u, static_cast<uint32_t>(jobs.size())));
+    std::atomic<size_t> next_job{0};
+    std::atomic<bool> failed{false};
+    std::atomic<bool> err_taken{false};
+    std::string first_err;
+    auto set_err = [&](const std::string& msg) {
+        if (!err_taken.exchange(true, std::memory_order_acq_rel)) first_err = msg;
+        failed.store(true, std::memory_order_release);
+    };
+
+    auto worker = [&]() {
+        auto* buf = static_cast<uint8_t*>(compat::aligned_alloc_bytes(kAlign, kChunk));
+        if (!buf) {
+            set_err("aligned_alloc_bytes failed for shard reader");
+            return;
+        }
+        struct BufGuard {
+            uint8_t* p;
+            ~BufGuard() { compat::aligned_free_bytes(p); }
+        } guard{buf};
+
+        while (!failed.load(std::memory_order_relaxed)) {
+            const size_t ji = next_job.fetch_add(1, std::memory_order_relaxed);
+            if (ji >= jobs.size()) break;
+            const auto& job = jobs[ji];
+            const uint64_t expect = std::min(job.len, file_size - job.off);
+            uint64_t got = 0;
+            bool ok = true;
+            if (using_direct) {
+                const uint64_t req = align_up_u64(expect, kAlign);
+                while (got < expect) {
+                    const uint64_t rem_req = (req > got) ? (req - got) : kAlign;
+                    const ssize_t n = ::pread(fd_direct, buf + got, static_cast<size_t>(rem_req),
+                                              static_cast<off_t>(job.off + got));
+                    if (n > 0) {
+                        got += static_cast<uint64_t>(n);
+                        continue;
+                    }
+                    if (n < 0 && errno == EINTR) continue;
+                    ok = false;
+                    break;
+                }
+            } else {
+                ok = false;
+            }
+            if (!ok) {
+                got = 0;
+                while (got < expect) {
+                    const ssize_t n = ::pread(fd_buf, buf + got, static_cast<size_t>(expect - got),
+                                              static_cast<off_t>(job.off + got));
+                    if (n > 0) {
+                        got += static_cast<uint64_t>(n);
+                        continue;
+                    }
+                    if (n < 0 && errno == EINTR) continue;
+                    set_err("pread failed on " + shard.path + ": " + std::strerror(errno));
+                    return;
+                }
+            }
+            const uint64_t got_end = job.off + std::min(got, expect);
+            for (size_t i = job.first_span; i < spans.size(); ++i) {
+                const auto& sp = spans[i];
+                if (sp.file_off >= got_end) break;
+                const uint64_t sp_end = sp.file_off + sp.nbytes;
+                if (sp_end <= job.off) continue;
+                const uint64_t ov_s = std::max(job.off, sp.file_off);
+                const uint64_t ov_e = std::min(got_end, sp_end);
+                std::memcpy(sp.dst + (ov_s - sp.file_off), buf + (ov_s - job.off),
+                            static_cast<size_t>(ov_e - ov_s));
+            }
+        }
+    };
+
+    if (nt <= 1u) {
+        worker();
+    } else {
+        std::vector<std::thread> ws;
+        ws.reserve(nt);
+        for (uint32_t ti = 0; ti < nt; ++ti) ws.emplace_back(worker);
+        for (auto& w : ws) w.join();
+    }
+
+    if (fd_direct >= 0) ::close(fd_direct);
+    if (!using_direct && fd_buf >= 0) {
+        for (const auto& [ss, se] : segs) {
+            evict_range_dontneed(shard_index, ss, se - ss);
+        }
+    }
+    if (failed.load(std::memory_order_acquire)) {
+        err = first_err.empty() ? ("read_spans_parallel failed on " + shard.path) : first_err;
+        return false;
     }
     return true;
 #endif

@@ -298,7 +298,10 @@ GuardrailDecision evaluate_guardrails(const GuardrailConfig& cfg,
             d.vram_state = PressureLevel::Hard;
             d.allow_vram_kv_expand = false;
             d.shed_hot_kv_to_host = true;
-            d.allow_gpu_vision_borrow = false;
+            // Borrowed-VRAM Vision Path 2 allocates 0 MiB via cudaMalloc (carving pre-allocated
+            // unpinned expert slots and reusing cuBLASLt workspace), so gate it only on the driver
+            // safety floor rather than the 300 MiB external-VRAM growth hard floor.
+            d.allow_gpu_vision_borrow = (probes.vram_free_bytes >= cfg.vram_vision_borrow_floor_bytes);
         } else if (probes.vram_free_bytes < soft_floor) {
             d.vram_state = PressureLevel::Soft;
             d.allow_vram_kv_expand = false;

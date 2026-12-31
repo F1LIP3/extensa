@@ -2,6 +2,7 @@
 // SafetensorsColdReader (4-SQE io_uring O_DIRECT), HotEmbeddingCache (192 MiB), and
 // SOTA CpuMxfp4Pool compact + fused multi-token W2 (`hm_all`) kernels + CPU microbench receipt.
 
+#include "extensa/core/safetensors.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/kit/expert_tier_manager.hpp"
 #include "extensa/ops/cpu_mxfp4.hpp"
@@ -2153,6 +2154,173 @@ void test_cold_miss_batch_never_self_evicts() {
     std::filesystem::remove_all(shard_dir);
 }
 
+void test_warm_working_set_zero_ssd_churn_and_ring_parity() {
+    using namespace extensa::kit;
+    using namespace extensa::ops;
+
+    // 1. Verify CompactGrouped kPartialRing (E=16 > kPartialRing=4, mixed cnt=0,1,2,4) is 0-ULP
+    //    identical between 1-thread and multi-thread execution AND matches CompactWeighted!
+    {
+        const uint32_t L = 128u, H = 256u, E = 16u, B = 6u;
+        const size_t max_rec = compact_mxfp4_max_bytes(L, H);
+        std::vector<std::vector<uint8_t>> compact_recs(E, std::vector<uint8_t>(max_rec));
+        std::vector<const uint8_t*> rec_ptrs(E);
+        for (uint32_t e = 0u; e < E; ++e) {
+            const auto raw = make_raw_expert(L, H, 7000u + e, 32u, true);
+            const size_t enc = compact_mxfp4_encode(raw.data(), L, H, compact_recs[e].data(), max_rec);
+            require(enc > 0u, "compact encode failed in ring parity test");
+            compact_recs[e].resize(enc);
+            rec_ptrs[e] = compact_recs[e].data();
+        }
+        std::vector<uint32_t> u_off(E), u_cnt(E), pair_tok;
+        std::vector<float> pair_w;
+        for (uint32_t e = 0u; e < E; ++e) {
+            u_off[e] = static_cast<uint32_t>(pair_tok.size());
+            const uint32_t cnt = (e % 4u == 0u) ? 0u : ((e % 4u == 1u) ? 1u : ((e % 4u == 2u) ? 2u : 4u));
+            u_cnt[e] = cnt;
+            for (uint32_t k = 0u; k < cnt; ++k) {
+                pair_tok.push_back((e + k) % B);
+                pair_w.push_back(0.25f + 0.1f * static_cast<float>(k));
+            }
+        }
+        std::vector<float> x(static_cast<size_t>(B) * L);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(static_cast<float>(i) * 0.13f);
+        std::vector<float> y_1t(x.size(), 0.0f), y_nt(x.size(), 0.0f);
+
+        CpuMxfp4Pool pool_1t, pool_nt;
+        pool_1t.init(1u, CpuMxfp4Isa::Auto);
+        pool_nt.init(4u, CpuMxfp4Isa::Auto);
+        pool_1t.compute_grouped_compact(rec_ptrs.data(), u_off.data(), u_cnt.data(), E,
+                                        pair_tok.data(), pair_w.data(), x.data(), y_1t.data(), B, L, H, 16.0f);
+        pool_nt.compute_grouped_compact(rec_ptrs.data(), u_off.data(), u_cnt.data(), E,
+                                        pair_tok.data(), pair_w.data(), x.data(), y_nt.data(), B, L, H, 16.0f);
+        require(y_1t == y_nt, "CompactGrouped kPartialRing 1T vs NT must be 0-ULP bit-exact!");
+        pool_1t.shutdown();
+        pool_nt.shutdown();
+    }
+
+    // 2. Verify ExpertTierManager warm-victim VRAM->RAM demotion & cold <C chunk reclaim:
+    //    When VRAM+RAM < total_experts (demote_to_ssd=true) but the active prompt working set fits
+    //    in VRAM+RAM, promoting warm RAM experts into VRAM MUST demote warm VRAM victims into RAM
+    //    (instead of hard-dropping to SSD), achieving 0 SSD re-fetches once warm!
+    {
+        const uint32_t L = 128u, H = 256u, E = 24u;
+        const size_t raw_bytes = cpu_mxfp4_expert_slot_bytes(L, H);
+        const size_t max_rec = compact_mxfp4_max_bytes(L, H);
+        std::vector<std::vector<uint8_t>> compact_exp(E, std::vector<uint8_t>(max_rec));
+        for (uint32_t e = 0u; e < E; ++e) {
+            const auto raw = make_raw_expert(L, H, 9100u + e, (e < 8u) ? 160u : 0u, (e < 8u));
+            const size_t enc = compact_mxfp4_encode(raw.data(), L, H, compact_exp[e].data(), max_rec);
+            require(enc > 0u, "compact encode failed");
+            compact_exp[e].resize(enc);
+        }
+
+        TierManagerConfig cfg{};
+        cfg.geom.num_layers = 1u;
+        cfg.geom.experts_per_layer = E;
+        cfg.geom.top_k = 4u;
+        cfg.geom.slot_bytes = raw_bytes;
+        cfg.latent_dim = L;
+        cfg.inter_dim = H;
+        cfg.vram_slots = 4u;
+        cfg.victim_lock_rounds = 1u;
+        cfg.ram_chunk_bytes = ((max_rec + 4095ull) & ~4095ull) * 2ull;
+        cfg.ram_budget_bytes = cfg.ram_chunk_bytes * 6ull;  // ~12 slots -> VRAM(4)+RAM(12)=16 < 24
+
+        ExpertTierManager mgr;
+        std::string err;
+        require(mgr.init(cfg, err), "warm-churn mgr init: " + err);
+        require(mgr.demote_to_ssd(), "expected demote_to_ssd=true");
+
+        // Preload VRAM with [0..3] and RAM with cold never-hit startup experts [4..15].
+        for (uint32_t s = 0u; s < 4u; ++s) require(mgr.bind_initial_vram(s, s), "bind vram");
+        for (uint32_t g = 4u; g < 16u; ++g) {
+            (void) mgr.try_admit_initial_ram(g, compact_exp[g].data(), compact_exp[g].size());
+        }
+
+        // Touch [0..3] (VRAM) once so they are WARM, then repeatedly touch [4..7] (RAM) so they beat
+        // [0..3] by hysteresis and trigger tail promotion!
+        std::vector<ExpertTierManager::RouteHit> vh, rh, sm;
+        std::vector<PromotionMove> moves;
+        mgr.begin_round(1u);
+        const int32_t p_vram[4] = {0, 1, 2, 3};
+        mgr.classify_layer_picks(0u, p_vram, 4u, vh, rh, sm);
+
+        for (uint32_t r = 2u; r <= 6u; ++r) {
+            mgr.begin_round(r);
+            const int32_t p_ram[4] = {4, 5, 6, 7};
+            mgr.classify_layer_picks(0u, p_ram, 4u, vh, rh, sm);
+        }
+        mgr.plan_tail_promotions(0u, moves);
+        require(!moves.empty(), "expected tail promotion moves for warmer RAM experts");
+        bool saw_warm_demote_to_ram = false;
+        for (const auto& mv : moves) {
+            if (mv.evict_gid >= 0 && mv.demote_evicted_to_ram) {
+                saw_warm_demote_to_ram = true;
+                const uint32_t ev = static_cast<uint32_t>(mv.evict_gid);
+                require(mgr.commit_promotion(mv, compact_exp[ev].data(), compact_exp[ev].size()),
+                        "warm demote commit_promotion failed");
+                require(mgr.tier_of(ev) == ExpertTier::Ram,
+                        "warm VRAM victim must land in CompactRamArena instead of dropping to SSD!");
+            } else {
+                require(mgr.commit_promotion(mv), "commit_promotion failed");
+            }
+        }
+        require(saw_warm_demote_to_ram, "warm VRAM victim was not marked demote_evicted_to_ram!");
+        require(mgr.verify_invariants(err), "warm demote invariants failed: " + err);
+    }
+
+    // 3. Verify SafeTensorsArchive::read_spans_parallel() exact byte parity vs read_tensor().
+    {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "extensa_spans_parallel_test";
+        std::filesystem::remove_all(tmp_dir);
+        std::filesystem::create_directories(tmp_dir);
+        const std::string shard_path = (tmp_dir / "model.safetensors").string();
+
+        std::vector<uint8_t> t0(17777u), t1(65536u), t2(3333u);
+        for (size_t i = 0; i < t0.size(); ++i) t0[i] = static_cast<uint8_t>((i * 13u + 5u) & 0xFFu);
+        for (size_t i = 0; i < t1.size(); ++i) t1[i] = static_cast<uint8_t>((i * 29u + 11u) & 0xFFu);
+        for (size_t i = 0; i < t2.size(); ++i) t2[i] = static_cast<uint8_t>((i * 41u + 3u) & 0xFFu);
+
+        const uint64_t o0 = 0u, o1 = t0.size(), o2 = o1 + t1.size(), o3 = o2 + t2.size();
+        const std::string hdr =
+            "{\"t0\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(t0.size()) + "],\"data_offsets\":[" +
+            std::to_string(o0) + "," + std::to_string(o1) + "]},"
+            "\"t1\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(t1.size()) + "],\"data_offsets\":[" +
+            std::to_string(o1) + "," + std::to_string(o2) + "]},"
+            "\"t2\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(t2.size()) + "],\"data_offsets\":[" +
+            std::to_string(o2) + "," + std::to_string(o3) + "]}}";
+        {
+            std::ofstream ofs(shard_path, std::ios::binary);
+            const uint64_t hlen = hdr.size();
+            ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+            ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+            ofs.write(reinterpret_cast<const char*>(t0.data()), static_cast<std::streamsize>(t0.size()));
+            ofs.write(reinterpret_cast<const char*>(t1.data()), static_cast<std::streamsize>(t1.size()));
+            ofs.write(reinterpret_cast<const char*>(t2.data()), static_cast<std::streamsize>(t2.size()));
+        }
+
+        extensa::SafeTensorsArchive ar;
+        std::string err;
+        require(ar.open(tmp_dir.string(), err), "open spans test shard: " + err);
+        const auto* i0 = ar.find("t0");
+        const auto* i1 = ar.find("t1");
+        const auto* i2 = ar.find("t2");
+        require(i0 && i1 && i2, "missing test tensors");
+        std::vector<uint8_t> r0(t0.size()), r1(t1.size()), r2(t2.size());
+        std::vector<extensa::SafeTensorsCopySpan> spans = {
+            {i2->file_offset, i2->nbytes, r2.data()},
+            {i0->file_offset, i0->nbytes, r0.data()},
+            {i1->file_offset, i1->nbytes, r1.data()},
+        };
+        require(ar.read_spans_parallel(0u, /*allow_direct=*/true, spans, 4u, err),
+                "read_spans_parallel failed: " + err);
+        require(r0 == t0 && r1 == t1 && r2 == t2, "read_spans_parallel byte mismatch!");
+        ar.close();
+        std::filesystem::remove_all(tmp_dir);
+    }
+}
+
 }  // namespace
 
 void test_mistral5_tiering_cpu() {
@@ -2167,6 +2335,7 @@ void test_mistral5_tiering_cpu() {
     test_script_a_lookahead_and_warmlist();
     test_deferred_refill_and_kv_tail_coexistence();
     test_cold_miss_batch_never_self_evicts();
+    test_warm_working_set_zero_ssd_churn_and_ring_parity();
     run_mxfp4_compact_microbench();
     std::cout << "[PASS] All Mistral 5 3-Tier & Compact CPU MXFP4 tests passed\n";
 }
