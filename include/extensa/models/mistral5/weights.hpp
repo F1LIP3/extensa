@@ -47,6 +47,14 @@ private:
 
 bool is_vision_tensor(std::string_view name);
 
+// True for ReLU^2-fed dense output projections eligible for coalesced col-major sparse-W2 packing
+// (shared_experts.w2.weight and ffn.ffn.w2.weight).
+bool is_relu2_down_proj_tensor(std::string_view name);
+
+// Reads EXTENSA_M5_SPARSE_W2 (default off). Opt-in toggle for coalesced col-major ReLU^2 sparse-W2
+// GPU kernels (A/B/B/A gated against >= +8% on B=1).
+bool m5_sparse_down_enabled();
+
 // The first six counts partition the archive: they add up to `total`.
 struct CheckpointInventory {
     uint64_t total{0};

@@ -75,6 +75,15 @@ bool is_vision_tensor(std::string_view name) {
     return false;
 }
 
+bool is_relu2_down_proj_tensor(std::string_view name) {
+    return name.ends_with("shared_experts.w2.weight") || name.ends_with("ffn.ffn.w2.weight");
+}
+
+bool m5_sparse_down_enabled() {
+    const char* env = std::getenv("EXTENSA_M5_SPARSE_W2");
+    return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
+}
+
 void CheckpointKeyMap::add(std::string name, TensorClass cls, DType dtype, uint32_t rows, uint32_t cols) {
     const uint32_t id = static_cast<uint32_t>(entries_.size());
     const bool inserted = entries_.try_emplace(std::move(name), Entry{cls, dtype, rows, cols, id}).second;

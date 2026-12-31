@@ -21,13 +21,20 @@ bool gemv_nvfp4_batch(const Nvfp4Matrix& w,
 
 // Bit-exact FP32-accumulated NVFP4 GEMV across B=1 and B=2..32+ (0-ULP identical per token regardless of B).
 // Uses L1-allocating L2::evict_first streaming weight loads and cooperative SMEM activation staging.
-// Requires cols % 16 == 0. Portable across sm_61..sm_120a.
+// When w.colmajor == true, dispatches coalesced col-major ReLU^2 sparse-W2 for B <= 4 and 0-ULP-matched
+// dense col-major for B = 5..32. Requires cols % 16 == 0. Portable across sm_61..sm_120a.
 bool gemv_nvfp4_batch_exact(const Nvfp4Matrix& w,
                             const float* x_dev,
                             float* y_dev,
                             uint32_t batch,
                             void* stream,
                             std::string& err);
+
+// In-place coalesced col-major repack for unrotated NVFP4-4/6 dense/shared W2 (zero extra VRAM, 0.000 KLD):
+// Repacks data [rows, cols/2] -> [cols, rows/2] and group_scales [rows, cols/16] -> [cols/16, rows].
+// Requires rows % 2 == 0 and cols % 16 == 0. Idempotent.
+bool nvfp4_repack_colmajor_inplace(Nvfp4Matrix& w, void* stream, std::string& err);
+bool nvfp4_is_colmajor(const Nvfp4Matrix& w);
 
 // Standalone warp-local RHT-128 activation rotation: y[b] = (1/sqrt(128)) * H_128 * diag(s) * x[b].
 // Zero SMEM, zero barriers, PDL-launched; requires cols % 128 == 0.

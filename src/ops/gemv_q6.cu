@@ -2867,12 +2867,336 @@ bool large_blackwell_decode() {
     return cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && (devices & (1ull << dev)) != 0;
 }
 
+namespace {
+
+// =============================================================================
+// Coalesced Col-Major ReLU^2 Sparse-W2 Q6_32 Kernels (0.000 KLD, 0-ULP B=1..32)
+// =============================================================================
+// In-place layout (EXACT same bytes = D * (H/1024) * 800 = H*D*25/32; requires D % 4 == 0, H % 1024 == 0):
+//   lo4 [H][D/2]   : low 4 bits of u6 for rows (2*k, 2*k+1) packed in 1 byte
+//   hi2 [H][D/4]   : high 2 bits of u6 for rows (4*k..4*k+3) packed in 1 byte
+//   gs  [H/32][D]  : exact FP8-E4M3 group scales per (group g = h/32, row r)
+// 4-warp Split-H (64 rows/CTA, RL=2 contiguous rows/lane -> exact 32B sector loads, 0 atomics):
+//   - Sparse kernel (B <= 4): warp __ballot_sync skips all-zero 32-groups & zero columns via ascending __ffs.
+//   - Dense col-major kernel (B = 5..32): tiles B in 4-token slices with the EXACT same 4-warp Split-H
+//     and ascending per-group-32 FMA order (skipping x == 0.0f) -> 0-ULP bit-identical across B=1..32!
+
+__device__ __forceinline__ uint32_t q6_extract_u6(const Q6Block1024Pod* sp, uint32_t in_blk) {
+    const uint32_t chk = in_blk >> 4;
+    const uint32_t lane16 = in_blk & 15u;
+    const uint32_t p = chk >> 3;
+    const uint32_t q_half = (chk >> 2) & 1u;
+    const uint32_t c = chk & 3u;
+    const uint2 lo = sp->lo[chk];
+    const uint32_t lo_w = (lane16 < 8u) ? lo.x : lo.y;
+    const uint2 hi_pair = sp->hi_pair[p * 4u + c];
+    const uint32_t hi_w = q_half ? hi_pair.y : hi_pair.x;
+    const uint32_t j = (lane16 & 7u) >> 1;
+    const uint32_t is_odd = lane16 & 1u;
+    const uint32_t lo_shift = (is_odd ? 16u : 0u) + j * 4u;
+    const uint32_t hi_shift = (is_odd ? 16u : 0u) + ((lane16 >= 8u) ? 8u : 0u) + j * 2u;
+    return ((lo_w >> lo_shift) & 0xFu) | (((hi_w >> hi_shift) & 3u) << 4);
+}
+
+__global__ void __launch_bounds__(64)
+q6_repack_colmajor_kernel(const Q6Block1024Pod* __restrict__ src_blks,
+                          uint8_t* __restrict__ dst_lo4,
+                          uint8_t* __restrict__ dst_hi2,
+                          uint8_t* __restrict__ dst_gs,
+                          uint32_t rows,
+                          uint32_t cols) {
+    const uint32_t r4 = (blockIdx.x * 64u + threadIdx.x) * 4u;
+    const uint32_t h = blockIdx.y;
+    if (r4 >= rows || h >= cols) return;
+    const uint32_t nblk = cols >> 10;
+    const uint32_t blk = h >> 10;
+    const uint32_t in_blk = h & 1023u;
+    const uint32_t g_in_blk = in_blk >> 5;
+
+    const Q6Block1024Pod* sp0 = src_blks + static_cast<size_t>(r4 + 0u) * nblk + blk;
+    const Q6Block1024Pod* sp1 = src_blks + static_cast<size_t>(r4 + 1u) * nblk + blk;
+    const Q6Block1024Pod* sp2 = src_blks + static_cast<size_t>(r4 + 2u) * nblk + blk;
+    const Q6Block1024Pod* sp3 = src_blks + static_cast<size_t>(r4 + 3u) * nblk + blk;
+
+    const uint32_t u0 = q6_extract_u6(sp0, in_blk);
+    const uint32_t u1 = q6_extract_u6(sp1, in_blk);
+    const uint32_t u2 = q6_extract_u6(sp2, in_blk);
+    const uint32_t u3 = q6_extract_u6(sp3, in_blk);
+
+    const size_t lo_off = static_cast<size_t>(h) * (rows >> 1) + (r4 >> 1);
+    dst_lo4[lo_off + 0u] = static_cast<uint8_t>((u0 & 0xFu) | ((u1 & 0xFu) << 4));
+    dst_lo4[lo_off + 1u] = static_cast<uint8_t>((u2 & 0xFu) | ((u3 & 0xFu) << 4));
+
+    const size_t hi_off = static_cast<size_t>(h) * (rows >> 2) + (r4 >> 2);
+    dst_hi2[hi_off] = static_cast<uint8_t>(
+        ((u0 >> 4) & 3u) | (((u1 >> 4) & 3u) << 2) | (((u2 >> 4) & 3u) << 4) | (((u3 >> 4) & 3u) << 6));
+
+    if ((h & 31u) == 0u) {
+        const size_t gs_off = static_cast<size_t>(h >> 5) * rows + r4;
+        dst_gs[gs_off + 0u] = sp0->gs[g_in_blk];
+        dst_gs[gs_off + 1u] = sp1->gs[g_in_blk];
+        dst_gs[gs_off + 2u] = sp2->gs[g_in_blk];
+        dst_gs[gs_off + 3u] = sp3->gs[g_in_blk];
+    }
+}
+
+template <int B, bool Sparse>
+__global__ void __launch_bounds__(128, 4)
+gemv_q6_colmajor_kernel(const uint8_t* __restrict__ lo4_base,
+                        const uint8_t* __restrict__ hi2_base,
+                        const uint8_t* __restrict__ gs_base,
+                        const float* __restrict__ r_scales,
+                        const float* __restrict__ x,
+                        float* __restrict__ y,
+                        uint32_t batch,
+                        uint32_t rows,
+                        uint32_t cols) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t b0 = Sparse ? 0u : (blockIdx.y * static_cast<uint32_t>(B));
+    const uint32_t b_cnt = Sparse ? static_cast<uint32_t>(B)
+                                  : ((batch - b0 < static_cast<uint32_t>(B)) ? (batch - b0) : static_cast<uint32_t>(B));
+
+    const uint32_t row0 = blockIdx.x * 64u;
+    const uint32_t r0 = row0 + lane * 2u;
+    const bool r_ok = (r0 + 1u < rows);
+    const uint32_t r0_s = r_ok ? r0 : 0u;
+    const uint32_t hi_shift = (r0_s & 2u) * 2u;  // 0 for (4k, 4k+1), 4 for (4k+2, 4k+3)
+
+    const uint32_t n_groups = cols >> 5;
+    const size_t lo_stride = static_cast<size_t>(rows >> 1);
+    const size_t hi_stride = static_cast<size_t>(rows >> 2);
+
+    float acc0[B];
+    float acc1[B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        acc0[b] = 0.0f;
+        acc1[b] = 0.0f;
+    }
+
+    for (uint32_t g = warp; g < n_groups; g += 4u) {
+        const uint32_t k_lane = (g << 5) + lane;
+        float xv[B];
+        bool nz = false;
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float v = (Sparse || static_cast<uint32_t>(b) < b_cnt)
+                                ? x[static_cast<size_t>(b0 + static_cast<uint32_t>(b)) * cols + k_lane]
+                                : 0.0f;
+            xv[b] = v;
+            if (v != 0.0f) nz = true;
+        }
+        uint32_t mask = __ballot_sync(0xffffffffu, nz);
+        if (mask == 0u) continue;
+
+        const size_t gs_off = static_cast<size_t>(g) * rows + r0_s;
+        const float sc0 = fp8_e4m3_to_f32(gs_base[gs_off + 0u]);
+        const float sc1 = fp8_e4m3_to_f32(gs_base[gs_off + 1u]);
+
+        float gsum0[B];
+        float gsum1[B];
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            gsum0[b] = 0.0f;
+            gsum1[b] = 0.0f;
+        }
+
+        if constexpr (Sparse) {
+            while (mask != 0u) {
+                const uint32_t j = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
+                mask &= (mask - 1u);
+                const uint32_t h = (g << 5) + j;
+                const uint8_t lo_b = lo4_base[static_cast<size_t>(h) * lo_stride + (r0_s >> 1)];
+                const uint8_t hi_b = static_cast<uint8_t>(
+                    (hi2_base[static_cast<size_t>(h) * hi_stride + (r0_s >> 2)] >> hi_shift) & 0xFu);
+                const float w0 = static_cast<float>(static_cast<int>((lo_b & 0xFu) | ((hi_b & 3u) << 4)) - 32);
+                const float w1 = static_cast<float>(static_cast<int>((lo_b >> 4) | (((hi_b >> 2) & 3u) << 4)) - 32);
+#pragma unroll
+                for (int b = 0; b < B; ++b) {
+                    const float xh = __shfl_sync(0xffffffffu, xv[b], static_cast<int>(j));
+                    if (xh != 0.0f) {
+                        gsum0[b] = fmaf(w0, xh, gsum0[b]);
+                        gsum1[b] = fmaf(w1, xh, gsum1[b]);
+                    }
+                }
+            }
+        } else {
+#pragma unroll 1
+            for (uint32_t j = 0u; j < 32u; ++j) {
+                const uint32_t h = (g << 5) + j;
+                const uint8_t lo_b = lo4_base[static_cast<size_t>(h) * lo_stride + (r0_s >> 1)];
+                const uint8_t hi_b = static_cast<uint8_t>(
+                    (hi2_base[static_cast<size_t>(h) * hi_stride + (r0_s >> 2)] >> hi_shift) & 0xFu);
+                const float w0 = static_cast<float>(static_cast<int>((lo_b & 0xFu) | ((hi_b & 3u) << 4)) - 32);
+                const float w1 = static_cast<float>(static_cast<int>((lo_b >> 4) | (((hi_b >> 2) & 3u) << 4)) - 32);
+#pragma unroll
+                for (int b = 0; b < B; ++b) {
+                    const float xh = __shfl_sync(0xffffffffu, xv[b], static_cast<int>(j));
+                    if (xh != 0.0f) {
+                        gsum0[b] = fmaf(w0, xh, gsum0[b]);
+                        gsum1[b] = fmaf(w1, xh, gsum1[b]);
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            acc0[b] = fmaf(gsum0[b], sc0, acc0[b]);
+            acc1[b] = fmaf(gsum1[b], sc1, acc1[b]);
+        }
+    }
+
+    __shared__ float s_red[4][B][64];
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        s_red[warp][b][lane * 2u + 0u] = acc0[b];
+        s_red[warp][b][lane * 2u + 1u] = acc1[b];
+    }
+    __syncthreads();
+
+    if (warp < b_cnt && r_ok) {
+        const uint32_t b = warp;
+        const float v0 = (s_red[0][b][lane * 2u + 0u] + s_red[1][b][lane * 2u + 0u]) +
+                         (s_red[2][b][lane * 2u + 0u] + s_red[3][b][lane * 2u + 0u]);
+        const float v1 = (s_red[0][b][lane * 2u + 1u] + s_red[1][b][lane * 2u + 1u]) +
+                         (s_red[2][b][lane * 2u + 1u] + s_red[3][b][lane * 2u + 1u]);
+        const size_t y_base = static_cast<size_t>(b0 + b) * rows + r0;
+        y[y_base + 0u] = v0 * r_scales[r0 + 0u];
+        y[y_base + 1u] = v1 * r_scales[r0 + 1u];
+    }
+}
+
+bool launch_gemv_q6_colmajor(const Q6Matrix& w,
+                             const float* x_dev,
+                             float* y_dev,
+                             uint32_t batch,
+                             cudaStream_t cs,
+                             std::string& err) {
+    if (batch == 0u || w.rows == 0u || w.cols == 0u) return true;
+    if ((w.rows & 3u) != 0u || (w.cols & 1023u) != 0u) {
+        err = "launch_gemv_q6_colmajor requires rows % 4 == 0 and cols % 1024 == 0";
+        return false;
+    }
+    const size_t lo_bytes = static_cast<size_t>(w.cols) * (w.rows >> 1);
+    const size_t hi_bytes = static_cast<size_t>(w.cols) * (w.rows >> 2);
+    const uint8_t* lo4 = w.blocks;
+    const uint8_t* hi2 = w.blocks + lo_bytes;
+    const uint8_t* gs = hi2 + hi_bytes;
+    const uint32_t row_blks = (w.rows + 63u) >> 6;
+
+    // Strict B <= 4 sparse cutoff for dense_ffn.w2 / shared.w2; B >= 5 uses 0-ULP-matched dense col-major.
+    switch (batch) {
+        case 1u:
+            gemv_q6_colmajor_kernel<1, true><<<dim3(row_blks), 128u, 0, cs>>>(
+                lo4, hi2, gs, w.row_scales, x_dev, y_dev, 1u, w.rows, w.cols);
+            break;
+        case 2u:
+            gemv_q6_colmajor_kernel<2, true><<<dim3(row_blks), 128u, 0, cs>>>(
+                lo4, hi2, gs, w.row_scales, x_dev, y_dev, 2u, w.rows, w.cols);
+            break;
+        case 3u:
+            gemv_q6_colmajor_kernel<3, true><<<dim3(row_blks), 128u, 0, cs>>>(
+                lo4, hi2, gs, w.row_scales, x_dev, y_dev, 3u, w.rows, w.cols);
+            break;
+        case 4u:
+            gemv_q6_colmajor_kernel<4, true><<<dim3(row_blks), 128u, 0, cs>>>(
+                lo4, hi2, gs, w.row_scales, x_dev, y_dev, 4u, w.rows, w.cols);
+            break;
+        default: {
+            const uint32_t b_tiles = (batch + 3u) >> 2;
+            gemv_q6_colmajor_kernel<4, false><<<dim3(row_blks, b_tiles), 128u, 0, cs>>>(
+                lo4, hi2, gs, w.row_scales, x_dev, y_dev, batch, w.rows, w.cols);
+            break;
+        }
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("gemv_q6_colmajor launch: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+std::atomic<int> g_q6_sparse_down_override{-1};
+
+}  // namespace
+
+bool q6_sparse_down_enabled() {
+    const int ov = g_q6_sparse_down_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* env_v = std::getenv("EXTENSA_M5_SPARSE_W2");
+        return env_v && env_v[0] != '\0' && std::atoi(env_v) != 0;
+    }();
+    return env_on;
+}
+
+void q6_sparse_down_set_override(int mode) {
+    g_q6_sparse_down_override.store(mode, std::memory_order_relaxed);
+}
+
+bool q6_is_colmajor(const Q6Matrix& w) {
+    return w.colmajor && w.blocks != nullptr && w.bf16_ref == nullptr;
+}
+
+bool q6_repack_colmajor_inplace(Q6Matrix& w, void* stream, std::string& err) {
+    if (w.rows == 0u || w.cols == 0u || w.blocks == nullptr || w.bf16_ref != nullptr || w.is_nvfp4()) return true;
+    if (w.colmajor) return true;  // Idempotent
+    if (q6_is_bitplane(w)) {
+        err = "q6_repack_colmajor_inplace cannot repack a bitplane Q6Matrix";
+        return false;
+    }
+    if ((w.rows & 3u) != 0u || (w.cols & 1023u) != 0u) {
+        err = "q6_repack_colmajor_inplace requires rows % 4 == 0 and cols % 1024 == 0";
+        return false;
+    }
+    const size_t total_bytes = static_cast<size_t>(w.data_bytes());
+    const size_t lo_bytes = static_cast<size_t>(w.cols) * (w.rows >> 1);
+    const size_t hi_bytes = static_cast<size_t>(w.cols) * (w.rows >> 2);
+    void* tmp_raw = nullptr;
+    if (cudaMalloc(&tmp_raw, total_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;  // Graceful fallback on ultra-tight VRAM: stay canonical row-major.
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    auto* dst = static_cast<uint8_t*>(tmp_raw);
+    const dim3 grid(((w.rows >> 2) + 63u) >> 6, w.cols);
+    q6_repack_colmajor_kernel<<<grid, 64u, 0, cs>>>(
+        reinterpret_cast<const Q6Block1024Pod*>(w.blocks),
+        dst,
+        dst + lo_bytes,
+        dst + lo_bytes + hi_bytes,
+        w.rows,
+        w.cols);
+    cudaError_t ce = cudaGetLastError();
+    if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(w.blocks, tmp_raw, total_bytes, cudaMemcpyDeviceToDevice, cs);
+    }
+    if (ce == cudaSuccess) {
+        ce = cudaStreamSynchronize(cs);
+    }
+    (void) cudaFree(tmp_raw);
+    if (ce != cudaSuccess) {
+        err = std::string("q6_repack_colmajor_inplace failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    w.colmajor = true;
+    return true;
+}
+
 bool gemv_q6(const Q6Matrix& w, const float* x_dev, float* y_dev, void* stream, std::string& err) {
     if (w.bf16_ref != nullptr) {
         return gemv_bf16(w.bf16_ref, x_dev, y_dev, w.rows, w.cols, stream, err);
     }
     if (w.is_nvfp4()) {
-        return gemv_nvfp4(w.as_nvfp4(), x_dev, y_dev, stream, err);
+        return w.colmajor ? gemv_nvfp4_batch_exact(w.as_nvfp4(), x_dev, y_dev, 1u, stream, err)
+                          : gemv_nvfp4(w.as_nvfp4(), x_dev, y_dev, stream, err);
+    }
+    if (w.colmajor) {
+        return launch_gemv_q6_colmajor(w, x_dev, y_dev, 1u, static_cast<cudaStream_t>(stream), err);
     }
     if ((w.cols & 1023u) != 0) {
         err = "gemv_q6 requires cols % 1024 == 0";
@@ -2937,7 +3261,11 @@ bool gemv_q6_batch(const Q6Matrix& w,
         return gemv_bf16_batch(w.bf16_ref, x_dev, y_dev, batch, w.rows, w.cols, stream, err);
     }
     if (w.is_nvfp4()) {
-        return gemv_nvfp4_batch(w.as_nvfp4(), x_dev, y_dev, batch, stream, err);
+        return w.colmajor ? gemv_nvfp4_batch_exact(w.as_nvfp4(), x_dev, y_dev, batch, stream, err)
+                          : gemv_nvfp4_batch(w.as_nvfp4(), x_dev, y_dev, batch, stream, err);
+    }
+    if (w.colmajor) {
+        return launch_gemv_q6_colmajor(w, x_dev, y_dev, batch, static_cast<cudaStream_t>(stream), err);
     }
     if (batch == 1) return gemv_q6(w, x_dev, y_dev, stream, err);
     if ((w.cols & 1023u) != 0) {
@@ -3075,6 +3403,9 @@ bool gemv_q6_batch_exact(const Q6Matrix& w,
     }
     if (w.is_nvfp4()) {
         return gemv_nvfp4_batch_exact(w.as_nvfp4(), x_dev, y_dev, batch, stream, err);
+    }
+    if (w.colmajor) {
+        return launch_gemv_q6_colmajor(w, x_dev, y_dev, batch, static_cast<cudaStream_t>(stream), err);
     }
     if (batch == 1u) {
         // Keep B == 1 routed 100% to the existing untouched gemv_q6_warp_kernel path.

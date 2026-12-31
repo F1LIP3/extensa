@@ -475,9 +475,64 @@ const char* dense_quant_mode_name(DenseQuantMode mode) {
     return "unknown";
 }
 
-bool m5_dense_s3_enabled() {
+uint32_t parse_dense_s3_mask(std::string_view spec) {
+    auto trim = [](std::string_view s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+            s.remove_prefix(1);
+        }
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+            s.remove_suffix(1);
+        }
+        return s;
+    };
+    auto lower_ascii = [](std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s) {
+            out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+        }
+        return out;
+    };
+
+    spec = trim(spec);
+    if (spec.empty()) return 0u;
+    const std::string whole = lower_ascii(spec);
+    if (whole == "0" || whole == "off" || whole == "false" || whole == "none") return 0u;
+    if (whole == "1" || whole == "on" || whole == "true" || whole == "all" || whole == "default") {
+        return static_cast<uint32_t>(DenseS3Mask::DefaultS3);
+    }
+
+    uint32_t mask = 0u;
+    size_t pos = 0u;
+    while (pos < whole.size()) {
+        const size_t comma = whole.find(',', pos);
+        const size_t end = (comma == std::string::npos) ? whole.size() : comma;
+        const std::string_view tok = trim(std::string_view(whole).substr(pos, end - pos));
+        if (tok == "shared_w2" || tok == "shared.w2" || tok == "shared_down" || tok == "shared") {
+            mask |= static_cast<uint32_t>(DenseS3Mask::SharedDown);
+        } else if (tok == "dense_w2" || tok == "dense.w2" || tok == "dense_down" || tok == "dense") {
+            mask |= static_cast<uint32_t>(DenseS3Mask::DenseDown);
+        } else if (tok == "gdp_wo" || tok == "gdp.wo") {
+            mask |= static_cast<uint32_t>(DenseS3Mask::GdpWo);
+        } else if (tok == "down_proj" || tok == "moe.down_proj" || tok == "moe_down") {
+            mask |= static_cast<uint32_t>(DenseS3Mask::MoeDownProj);
+        } else if (tok == "default" || tok == "all") {
+            mask |= static_cast<uint32_t>(DenseS3Mask::DefaultS3);
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1u;
+    }
+    return mask;
+}
+
+uint32_t m5_dense_s3_mask() {
     const char* env = std::getenv("EXTENSA_M5_DENSE_S3");
-    return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
+    if (env == nullptr || env[0] == '\0') return 0u;
+    return parse_dense_s3_mask(env);
+}
+
+bool m5_dense_s3_enabled() {
+    return m5_dense_s3_mask() != 0u;
 }
 
 DenseQuantMode default_s2_dense_mode() {
@@ -529,7 +584,8 @@ DenseFormat select_dense_format(DenseQuantMode mode,
                                 std::string_view tensor_name,
                                 DenseRole role,
                                 uint32_t cols,
-                                bool has_qscale) {
+                                bool has_qscale,
+                                uint32_t s3_mask) {
     if (mode != DenseQuantMode::SelectiveS2 && mode != DenseQuantMode::SelectiveS3) {
         return select_dense_format(mode, role, cols, has_qscale);
     }
@@ -545,21 +601,39 @@ DenseFormat select_dense_format(DenseQuantMode mode,
         return DenseFormat::Rht128Nvfp4;
     }
 
-    // S3 opt-in (EXTENSA_M5_DENSE_S3=1): extends NVFP4 to unrotated {shared.w2, dense.w2} (preserving ReLU^2 sparsity)
-    // and RHT-128 NVFP4 on {routed_expert_down_proj, gdp.wo (cols % 1024 != 0; DSA wo stays protected in Q6Block1024)}.
+    // S3 opt-in (EXTENSA_M5_DENSE_S3=1|<tokens>): unrotated NVFP4-4/6 on {shared.w2, dense.w2, gdp.wo}
+    // (preserving ReLU^2 sparsity and avoiding an extra RHT-128 launch on gdp.wo).
+    // moe.down_proj stays protected in Q6_32 by default unless explicitly opted in via "down_proj".
+    // DSA wo (cols % 1024 == 0), moe.up_proj, indexer, lm_head, and router gate always stay protected.
     if (mode == DenseQuantMode::SelectiveS3) {
-        if ((tensor_name.ends_with("shared_experts.w2.weight") || tensor_name.ends_with("ffn.ffn.w2.weight")) &&
-            (cols % 16u == 0u)) {
+        const uint32_t eff_mask = (s3_mask != 0u) ? s3_mask : static_cast<uint32_t>(DenseS3Mask::DefaultS3);
+        if ((eff_mask & static_cast<uint32_t>(DenseS3Mask::SharedDown)) != 0u &&
+            tensor_name.ends_with("shared_experts.w2.weight") && (cols % 16u == 0u)) {
             return DenseFormat::Nvfp4;
         }
-        if (tensor_name.ends_with("routed_expert_down_proj.weight") && (cols % 128u == 0u)) {
-            return DenseFormat::Rht128Nvfp4;
+        if ((eff_mask & static_cast<uint32_t>(DenseS3Mask::DenseDown)) != 0u &&
+            tensor_name.ends_with("ffn.ffn.w2.weight") && (cols % 16u == 0u)) {
+            return DenseFormat::Nvfp4;
         }
-        if (tensor_name.ends_with("attention.wo.weight") && (cols % 1024u != 0u) && (cols % 128u == 0u)) {
+        if ((eff_mask & static_cast<uint32_t>(DenseS3Mask::GdpWo)) != 0u &&
+            tensor_name.ends_with("attention.wo.weight") && (cols % 1024u != 0u) && (cols % 16u == 0u)) {
+            return DenseFormat::Nvfp4;
+        }
+        if ((eff_mask & static_cast<uint32_t>(DenseS3Mask::MoeDownProj)) != 0u &&
+            tensor_name.ends_with("routed_expert_down_proj.weight") && (cols % 128u == 0u)) {
             return DenseFormat::Rht128Nvfp4;
         }
     }
     return select_q6_compact_or_mxfp8(cols);
+}
+
+DenseFormat select_dense_format(DenseQuantMode mode,
+                                std::string_view tensor_name,
+                                DenseRole role,
+                                uint32_t cols,
+                                bool has_qscale) {
+    const uint32_t env_mask = (mode == DenseQuantMode::SelectiveS3) ? m5_dense_s3_mask() : 0u;
+    return select_dense_format(mode, tensor_name, role, cols, has_qscale, env_mask);
 }
 
 uint64_t dense_format_bytes(DenseFormat format, uint64_t rows, uint32_t cols) {

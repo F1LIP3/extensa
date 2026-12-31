@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 namespace extensa::ops {
@@ -229,6 +230,22 @@ void q6_fuse_inputs_set_override(int mode);
 bool lmhead_screen_topk_enabled();
 void lmhead_screen_topk_set_override(int mode);
 
+// Certified Cauchy-Schwarz weighted L2 residual norm screening (EXTENSA_LMHEAD_CS_SCREEN=auto|0|1, default auto):
+// Computes 1 MiB per-row en[r] + 12 KiB inv_d[k] inside q6_repack_bitplane_inplace for tight certified bounds.
+bool q6_lmhead_cs_screen_enabled();
+void q6_lmhead_cs_screen_set_override(int mode);
+bool q6_bitplane_has_cs_norms(const Q6Matrix& w);
+
+// Coalesced col-major ReLU^2 sparse-W2 layout for Q6_32 dense_ffn.w2 / shared.w2 (zero extra VRAM, 0.000 KLD):
+// Repacks Q6Matrix.blocks IN-PLACE from Q6Block1024Pod into [H][D/2] lo4 + [H][D/4] hi2 + [H/32][D] gs
+// (exact same bytes = D * (H/1024) * 800; requires rows % 4 == 0 and cols % 1024 == 0).
+// gemv_q6 / gemv_q6_batch / gemv_q6_batch_exact dispatch colmajor matrices transparently (sparse for B <= 4,
+// 0-ULP bit-identical dense col-major for B = 5..32; BlasContext dequant handles prefill transparently).
+bool q6_sparse_down_enabled();
+void q6_sparse_down_set_override(int mode);
+bool q6_repack_colmajor_inplace(Q6Matrix& w, void* stream, std::string& err);
+bool q6_is_colmajor(const Q6Matrix& w);
+
 // Scratch bytes required for bit-exact screened Q6_32 lm_head argmax/top-K (chunked at min(max_batch, 8)).
 uint64_t gemv_q6_lmhead_screen_scratch_bytes(uint32_t rows,
                                              uint32_t cols,
@@ -254,7 +271,12 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
 // establish a provable lower bound on the K-th exact logit; Pass 2 rescores ONLY surviving rows
 // (ub >= thr) using exact 4-warp Split-K FP16 TC dot products.
 // `scratch_dev` needs >= gemv_q6_lmhead_screen_scratch_bytes(w.rows, w.cols, min(batch, 8u), top_k).
-// Produces 100% bit-exact top-K IDs & logits vs unscreened gemv_q6_lmhead_topk_batch!
+// Produces 100% bit-exact top-K IDs & logits vs unscreened gemv_q6_lmhead_topk_batch when min_p_delta == -inf.
+// When min_p_delta is finite and negative (e.g., T * log(min_p) for T > 0, min_p = 0.005), applies certified
+// Cauchy-Schwarz min_p screening (0 certified mismatches on all tokens >= max_logit + min_p_delta, with exact
+// seed backfill when fewer than top_k rows survive and exact tail-certificate preservation when > top_k survive).
+// Automatically falls back to unscreened gemv_q6_lmhead_topk_batch when min_p_delta == -inf and
+// EXTENSA_LMHEAD_SCREEN_TOPK=0 (per DEAD_ENDS #15).
 bool gemv_q6_lmhead_screened_topk_batch(const Q6Matrix& w,
                                         const float* x_dev,
                                         uint32_t batch,
@@ -264,7 +286,8 @@ bool gemv_q6_lmhead_screened_topk_batch(const Q6Matrix& w,
                                         float* out_vals_dev,
                                         void* stream,
                                         std::string& err,
-                                        uint32_t* out_survivors_dev = nullptr);
+                                        uint32_t* out_survivors_dev = nullptr,
+                                        float min_p_delta = -std::numeric_limits<float>::infinity());
 
 // Fused 4-way Split-K Q6_32 down + 2-tile 64-block FP8 up Hyper-Connection Read (batch <= 8):
 //   1. hc_down_splitk_q6_tc_kernel: 4-way Split-K Q6_32 down[256, 8192] + fused block_inject (64+4=68 blocks, 2.6 waves on 26 SMs!).
