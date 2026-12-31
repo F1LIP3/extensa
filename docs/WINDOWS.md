@@ -1,6 +1,8 @@
 # Running Extensa on Windows
 
-Extensa builds and runs **natively on Windows 10/11 (x64)** using MSVC, NVCC, Ninja, and native Windows IOCP async I/O. Windows and Linux share the same C++20/CUDA engine and get every update together — prebuilt archives on [Releases](https://github.com/dialectmaterial/extensa/releases/latest) are Linux-only for now, so Windows users build from source.
+Extensa builds and runs **natively on Windows 10/11 (x64)** using MSVC, NVCC, Ninja, and native Windows IOCP async I/O. Windows and Linux share the same C++20/CUDA engine and get every update together.
+
+Prebuilt Windows x64 static (`/MT`) `.zip` archives (`sm_86` RTX 30, `sm_89` RTX 40, `sm_120a` RTX 50) are built by `.github/workflows/release.yml` and attached to [GitHub Releases](https://github.com/dialectmaterial/extensa/releases) (or available as workflow artifacts on `main`). Older GPUs (`sm_61` Pascal, `sm_75` Turing, `sm_80` Ampere) and custom builds compile from source below.
 
 > **Avoid WSL2 for inference.** Running the Linux binary inside WSL2 adds paravirtualized CUDA/WDDM overhead and much higher disk latency (especially across `/mnt/c`, where `O_DIRECT` is unavailable), which heavily throttles the 19.1 GiB per-layer embedding (PLE) stream and CPU↔GPU MoE overlap. Build natively on Windows instead.
 
@@ -12,13 +14,31 @@ Extensa builds and runs **natively on Windows 10/11 (x64)** using MSVC, NVCC, Ni
   - **Pascal (`sm_61`, GTX 10 series):** use CUDA Toolkit **12.x**; CUDA 13 can no longer compile for Pascal. Pass `--cuda-path` to `configure.py` if it picks another toolkit.
 - **CPU & RAM:** x86_64 CPU with `AVX2` + `FMA` + `F16C`. **32 GB RAM** is recommended for 8–16 GB GPUs (`--expert-store mmap` is Linux-only).
 - **Storage:** ~55 GB free on a **local NTFS NVMe SSD** (avoid HDDs, external USB drives, or network mounts — PLE rows stream from disk).
-- **Build tools:**
+- **Build tools (only needed if building from source):**
   - **Visual Studio 2022** (or Build Tools for VS 2022) with the **Desktop development with C++** workload. *(Note: CUDA 12.8's `cudafe++` fails against VS 2026 / MSVC 14.52 STL headers — use VS 2022.)*
   - **Python 3** (used only by `configure.py`, never at runtime).
   - **Ninja** (`winget install Ninja-build.Ninja` or `choco install ninja`).
   - **vcpkg** for PCRE2 (`git clone https://github.com/microsoft/vcpkg C:\vcpkg && C:\vcpkg\bootstrap-vcpkg.bat`).
 
-## 1. Build from source
+## 1. Install `extensa.exe`
+
+### Option A — Prebuilt Windows x64 `.zip` (RTX 30 / 40 / 50, no Visual Studio needed)
+
+Download the matching `extensa-windows-x86_64-sm_<arch>.zip` and `.zip.sha256` from [GitHub Releases](https://github.com/dialectmaterial/extensa/releases) (`sm_86` for RTX 30, `sm_89` for RTX 40, `sm_120a` for RTX 50). The archive ships a static `/MT` + static-PCRE2 binary, so the only runtime dependency is the matching NVIDIA driver and CUDA runtime + cuBLAS DLLs on `PATH` (`cudart64_12.dll` / `cublas64_12.dll` / `cublasLt64_12.dll` for `sm_86`/`sm_89`; `_13.dll` for `sm_120a`, included with the CUDA Toolkit).
+
+Verify and unpack in PowerShell:
+
+```powershell
+$pkg = "extensa-windows-x86_64-sm_89"  # or sm_86 / sm_120a
+$want = (Get-Content "$pkg.zip.sha256").Split()[0].ToLower()
+$got  = (Get-FileHash "$pkg.zip" -Algorithm SHA256).Hash.ToLower()
+if ($got -ne $want) { throw "SHA-256 mismatch: got $got, want $want" }
+Expand-Archive "$pkg.zip" -DestinationPath . -Force
+Set-Location $pkg
+.\extensa.exe --version
+```
+
+### Option B — Build from source (all NVIDIA GPUs `sm_61`–`sm_121a`)
 
 Open an **x64 Native Tools Command Prompt for VS 2022** (from the Start Menu) and run:
 
@@ -44,32 +64,35 @@ build\extensa-test.exe --cpu-only
 
 ## 2. Download weights
 
-Pull the raw Hugging Face safetensors directly onto your local NVMe SSD (no GGUF conversion needed; `--dflash` is optional but gives a large decode speedup):
+Pull the raw Hugging Face safetensors directly onto your local NVMe SSD (no GGUF conversion needed; `--dflash` gives a large lossless decode speedup and `--lora` adds the 45 MiB coding-agent adapter at 0 MiB extra VRAM):
 
 ```bat
-hf download RadixArk/Qwen4-35B-A3B-NVFP4   --local-dir C:\models\qwen4-nvfp4
-hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir C:\models\qwen4-dflash2
+hf download RadixArk/Qwen4-35B-A3B-NVFP4                  --local-dir C:\models\qwen4-nvfp4
+hf download dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2 --local-dir C:\models\qwen4-dflash2
+hf download dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA    --local-dir C:\models\qwen4-lora
 ```
 
 ## 3. Run Extensa
 
-Start the local OpenAI + Anthropic + Gemini API server:
+Start the local OpenAI + Anthropic + Gemini API server (replace `extensa.exe` with `build\extensa.exe` if you built from source; omit `--lora` to run the base model alone):
 
 ```bat
-build\extensa.exe serve C:\models\qwen4-nvfp4 ^
+extensa.exe serve C:\models\qwen4-nvfp4 ^
+  --lora C:\models\qwen4-lora ^
   --dflash C:\models\qwen4-dflash2 ^
-  --ctx 131072 --idle-sleep 300
+  --ctx 131072 --lazy-start --idle-sleep 300
 ```
 
 Or run a one-shot generation test:
 
 ```bat
-build\extensa.exe generate C:\models\qwen4-nvfp4 ^
+extensa.exe generate C:\models\qwen4-nvfp4 ^
+  --lora C:\models\qwen4-lora ^
   --dflash C:\models\qwen4-dflash2 ^
   --prompt "Write a C++20 lock-free ring buffer." --effort low --temp 0.0 --max-tokens 256
 ```
 
-Connect coding agents automatically with `build\extensa.exe setup <pi|omp|claude-code|codex|opencode> --ctx 131072 --apply` (omit `--apply` to preview first).
+Connect coding agents automatically with `extensa.exe setup <pi|omp|claude-code|codex|opencode> --ctx 131072 --apply` (omit `--apply` to preview first).
 
 ## Performance tips & troubleshooting on Windows
 

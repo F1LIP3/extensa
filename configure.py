@@ -65,7 +65,6 @@ CORE_CXX = [
     "src/core/kit/dflash2_drafter.cpp",
     "src/core/kit/cuda_graph_manager.cpp",
     "src/core/kit/moe_cache.cpp",
-    "src/core/kit/expert_tier_manager.cpp",
     "src/core/kit/prefix_cache_coordinator.cpp",
     "src/tokenizer/tiktoken_bpe.cpp",
     "src/server/json_grammar.cpp",
@@ -116,6 +115,7 @@ OPS_GROUPS = {
     },
     "mxfp4_moe": {
         "cxx": [
+            "src/core/kit/expert_tier_manager.cpp",
             "src/ops/cpu_mxfp4.cpp",
             "src/ops/cpu_mxfp4_avx2.cpp",
             "src/ops/cpu_mxfp4_avxvnni.cpp",
