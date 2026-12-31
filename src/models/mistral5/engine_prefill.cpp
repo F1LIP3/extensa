@@ -1648,6 +1648,8 @@ bool Mistral5Engine::dump_last_hidden_rows(std::span<const int32_t> tokens, cons
 
 bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err, CancelCheck cancel, bool* cancelled,
                               const BulkEmbedOverride* embed_override) {
+    if (!ensure_operable_state(err))
+        return false;
     const uint32_t n = static_cast<uint32_t>(tokens.size());
     const uint64_t d = cfg_.dim;
     for (auto token : tokens)
@@ -1655,6 +1657,7 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
             err = "token outside vocabulary";
             return false;
         }
+    MutationGuard mut_guard(engine_state_);
     logits_valid_ = false;
     // Demand-allocate KV pages BEFORE lending/vacating expert slots (carve_vram_tail requires vacated == 0).
     if (!ensure_kv_pages_for(static_cast<uint32_t>(history_.size()) + n, err))
@@ -1807,20 +1810,25 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
         }
     }
     if (!ok) {
-        // Recover cleanly via reset() (preserves parked 3-tier prefix without draining CompactRamArena).
+        // Recover cleanly via reset() (preserves parked 3-tier prefix without draining CompactRamArena);
+        // leave mut_guard uncommitted so engine_state_ is guaranteed Dirty even if reset() fails.
         reset(restore_err);
         return false;
     }
     history_.resize(before);
     history_.insert(history_.end(), tokens.begin(), tokens.end());
     stats_.tokens_processed += n;
+    mut_guard.commit();
     return true;
 }
 
 bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& err, CancelCheck cancel,
                                     bool* cancelled, bool capture_pre_tail_anchor) {
+    if (!ensure_operable_state(err))
+        return false;
     if (ids.empty())
         return true;
+    MutationGuard mut_guard(engine_state_);
     const uint32_t total_needed_tokens = static_cast<uint32_t>(history_.size() + ids.size());
     const uint32_t total_needed_pages =
         (total_needed_tokens + Mistral5KvPager::kPageTokens - 1u) / Mistral5KvPager::kPageTokens;
@@ -1950,18 +1958,27 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
     if (three_tier_compact_ && (ran_bulk || tier_mgr_.vacated_vram_count() > 0u) && !defer_refill &&
         !finish_3tier_bulk_refill(err))
         return false;
+    mut_guard.commit();
     return true;
 }
 
 bool Mistral5Engine::prefill(std::span<const int32_t> ids, std::string& err) {
+    if (engine_state_ == EngineState::Uninitialized) {
+        err = "Mistral5Engine is not initialized";
+        return false;
+    }
     if (ids.empty() || ids.size() > max_ctx()) {
         err = "empty or oversized prompt";
         return false;
     }
-    if (!reset(err) || !prefill_tokens(ids, err))
+    if (!reset(err))
+        return false;
+    MutationGuard mut_guard(engine_state_);
+    if (!prefill_tokens(ids, err))
         return false;
     if (cache_adapter_active_)
         cache_adapter_.note_live_history(history_);
+    mut_guard.commit();
     return true;
 }
 
@@ -1975,7 +1992,8 @@ server::CompactPrefixStatus Mistral5Engine::compact_prefix(const std::vector<int
     err.clear();
     if (cancel.is_cancelled())
         return Status::Preempted;
-    if (!cache_adapter_active_ || !cuda_is_healthy() || base_tokens.empty() || suffix_tokens.empty())
+    if (engine_state_ != EngineState::Clean || !cache_adapter_active_ || !cuda_is_healthy() ||
+        base_tokens.empty() || suffix_tokens.empty())
         return Status::Skipped;
     if (base_tokens.size() >= max_ctx() || suffix_tokens.size() >= max_ctx() - base_tokens.size())
         return Status::Skipped;
@@ -1991,7 +2009,6 @@ server::CompactPrefixStatus Mistral5Engine::compact_prefix(const std::vector<int
         return Status::Skipped;
     }
 
-    cache_adapter_.note_live_history(history_);
     const bool already_at_base = (history_.size() == base_tokens.size() &&
                                   std::equal(history_.begin(), history_.end(), base_tokens.begin()));
     if (!already_at_base) {
@@ -2001,6 +2018,11 @@ server::CompactPrefixStatus Mistral5Engine::compact_prefix(const std::vector<int
             !std::equal(base_tokens.begin(), base_tokens.end(), history_.begin())) {
             return Status::Skipped;
         }
+    }
+
+    MutationGuard mut_guard(engine_state_);
+    cache_adapter_.note_live_history(history_);
+    if (!already_at_base) {
         // Park the uncompacted live branch in RAM (deduped, 0 disk writes in Lazy mode) first.
         std::string park_err;
         if (!cache_adapter_.capture_checkpoint(history_, CheckpointPinRole::Normal, park_err)) {
@@ -2008,8 +2030,10 @@ server::CompactPrefixStatus Mistral5Engine::compact_prefix(const std::vector<int
             out_engine_dirty = true;
             return Status::Error;
         }
-        if (cancel.is_cancelled())
+        if (cancel.is_cancelled()) {
+            mut_guard.commit();
             return Status::Preempted;
+        }
 
         extensa::kit::PrefixLookupResult lres{};
         if (!cache_adapter_.lookup_and_restore(base_tokens, /*allow_exact=*/true, lres, err, {},
@@ -2024,6 +2048,7 @@ server::CompactPrefixStatus Mistral5Engine::compact_prefix(const std::vector<int
                 err = rerr;
                 return Status::Error;
             }
+            mut_guard.commit_as(EngineState::Clean);
             return Status::Skipped;
         }
         history_ = base_tokens;
@@ -2068,8 +2093,10 @@ server::CompactPrefixStatus Mistral5Engine::compact_prefix(const std::vector<int
         }
     }
 
-    if (cancel.is_cancelled())
+    if (cancel.is_cancelled()) {
+        mut_guard.commit();
         return Status::Preempted;
+    }
 
     bool cancelled = false;
     if (!prefill_tokens(suffix_tokens, err, cancel, &cancelled)) {
@@ -2079,17 +2106,21 @@ server::CompactPrefixStatus Mistral5Engine::compact_prefix(const std::vector<int
             err = rerr.empty() ? "post-cancel engine reset failed" : ("post-cancel engine reset failed: " + rerr);
             return Status::Error;
         }
+        mut_guard.commit_as(EngineState::Clean);
         return cancelled ? Status::Preempted : Status::Error;
     }
 
     cache_adapter_.note_live_history(history_);
-    if (cancel.is_cancelled())
+    if (cancel.is_cancelled()) {
+        mut_guard.commit();
         return Status::Compacted;
+    }
 
     if (!cache_adapter_.capture_checkpoint(history_, CheckpointPinRole::Normal, err)) {
         out_engine_dirty = true;
         return Status::Error;
     }
+    mut_guard.commit();
     return Status::Compacted;
 }
 
@@ -2099,6 +2130,10 @@ bool Mistral5Engine::prefill_cached(const std::vector<int32_t>& ids, uint32_t& c
     if (cancelled)
         *cancelled = false;
     cached = 0;
+    if (engine_state_ == EngineState::Uninitialized) {
+        err = "Mistral5Engine is not initialized";
+        return false;
+    }
     if (ids.empty() || ids.size() > max_ctx()) {
         err = "empty or oversized prompt";
         return false;
@@ -2109,6 +2144,16 @@ bool Mistral5Engine::prefill_cached(const std::vector<int32_t>& ids, uint32_t& c
         err = "prefill cancelled";
         return false;
     }
+
+    // If a prior turn left live GPU/KV state dirty (error or mid-prefill cancel),
+    // wipe live state & invalidate live KV epoch BEFORE prefix lookup so we never
+    // match ExactLive, rewind on corrupted live KV, or materialize dirty state.
+    if (engine_state_ == EngineState::Dirty) {
+        if (!reset(err))
+            return false;
+    }
+
+    MutationGuard mut_guard(engine_state_);
 
     // Track live LCP for /metrics diagnostics.
     size_t lcp = 0;
@@ -2125,7 +2170,10 @@ bool Mistral5Engine::prefill_cached(const std::vector<int32_t>& ids, uint32_t& c
             cached = static_cast<uint32_t>(history_.size());
         else if (!reset(err))
             return false;
-        return prefill_tokens(std::span(ids).subspan(cached), err, cancel, cancelled);
+        if (!prefill_tokens(std::span(ids).subspan(cached), err, cancel, cancelled))
+            return false;
+        mut_guard.commit();
+        return true;
     }
 
     cache_adapter_.note_live_history(history_);
@@ -2183,8 +2231,10 @@ bool Mistral5Engine::prefill_cached(const std::vector<int32_t>& ids, uint32_t& c
     }
 
     cached = lres.matched_tokens;
-    if (cached == ids.size())
+    if (cached == ids.size()) {
+        mut_guard.commit();
         return true;
+    }
 
     // Prefill remaining suffix with at most one Root checkpoint (sys_prefix_hint) and one intermediate
     // TurnAnchor (the latest historical turn boundary) so cold multi-turn prompts avoid extra expert passes.
@@ -2219,6 +2269,7 @@ bool Mistral5Engine::prefill_cached(const std::vector<int32_t>& ids, uint32_t& c
     // for ~4 ms turn-rewind & idle [THINK] compaction.
     if (!cache_adapter_.capture_turn_anchor(history_, err))
         return false;
+    mut_guard.commit();
     return true;
 }
 } // namespace extensa::models::mistral5

@@ -3,6 +3,7 @@
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/kit/moe_cache.hpp"
 #include "extensa/kit/prefix_cache_coordinator.hpp"
+#include "extensa/models/mistral5/engine.hpp"
 #include "extensa/models/mistral5/engine_cache.hpp"
 #include "extensa/models/mistral5/kv_pager.hpp"
 #include "extensa/server/anthropic_protocol.hpp"
@@ -1905,6 +1906,81 @@ void run_redteam_regression_tests() {
                                            nullptr, nullptr, err);
         EXTENSA_ASSERT(!ok);
         EXTENSA_ASSERT(err.find("host parking capacity") != std::string::npos);
+    }
+
+    // Mistral5Engine EngineState / MutationGuard lifecycle transitions and uninitialized guards.
+    {
+        using models::mistral5::EngineState;
+        using models::mistral5::Mistral5Engine;
+        using models::mistral5::MutationGuard;
+
+        EngineState st = EngineState::Clean;
+        {
+            MutationGuard g(st);
+            EXTENSA_ASSERT(st == EngineState::Mutating);
+            g.commit();
+        }
+        EXTENSA_ASSERT(st == EngineState::Clean);
+
+        // Uncommitted guard leaves state Dirty.
+        {
+            MutationGuard g(st);
+            EXTENSA_ASSERT(st == EngineState::Mutating);
+        }
+        EXTENSA_ASSERT(st == EngineState::Dirty);
+
+        // Nested guard: inner failure poisons outer so outer commit cannot clear Dirty.
+        st = EngineState::Clean;
+        {
+            MutationGuard outer(st);
+            EXTENSA_ASSERT(st == EngineState::Mutating);
+            {
+                MutationGuard inner(st);
+                EXTENSA_ASSERT(st == EngineState::Mutating);
+            }
+            EXTENSA_ASSERT(st == EngineState::Dirty);
+            outer.commit();
+        }
+        EXTENSA_ASSERT(st == EngineState::Dirty);
+
+        // Reset guard recovers Dirty -> Mutating -> Clean.
+        {
+            MutationGuard reset_g(st, EngineState::Clean);
+            EXTENSA_ASSERT(st == EngineState::Mutating);
+            reset_g.commit();
+        }
+        EXTENSA_ASSERT(st == EngineState::Clean);
+
+        // Explicit commit_as transitions cleanly from outer Mutating owner.
+        {
+            MutationGuard g(st);
+            g.commit_as(EngineState::Dirty);
+        }
+        EXTENSA_ASSERT(st == EngineState::Dirty);
+        {
+            MutationGuard g(st);
+            g.commit_as(EngineState::Clean);
+        }
+        EXTENSA_ASSERT(st == EngineState::Clean);
+
+        // Fresh uninitialized Mistral5Engine must reject mutating operations without UB.
+        Mistral5Engine uninit;
+        EXTENSA_ASSERT(uninit.engine_state() == EngineState::Uninitialized);
+        std::string err;
+        uint32_t cached = 0u;
+        std::vector<int32_t> prompt{1, 2, 3, 4};
+        std::vector<int32_t> out_toks;
+        std::vector<float> logits;
+        bool dirty = false;
+        EXTENSA_ASSERT(!uninit.reset(err));
+        EXTENSA_ASSERT(!uninit.prefill(prompt, err));
+        EXTENSA_ASSERT(!uninit.prefill_cached(prompt, cached, err));
+        EXTENSA_ASSERT(!uninit.forward_token(1, true, err));
+        EXTENSA_ASSERT(!uninit.copy_logits_to_host(logits, err));
+        EXTENSA_ASSERT(!uninit.speculative_step(1, 2, {}, {}, out_toks, err));
+        EXTENSA_ASSERT(uninit.compact_prefix({1, 2}, {3, 4}, {}, dirty, err) ==
+                       server::CompactPrefixStatus::Skipped);
+        EXTENSA_ASSERT(uninit.engine_state() == EngineState::Uninitialized);
     }
 }
 

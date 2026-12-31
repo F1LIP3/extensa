@@ -427,6 +427,7 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         err = "engine is already initialized";
         return false;
     }
+    engine_state_ = EngineState::Uninitialized;
     if (!load_config(dir, cfg_, err) || !ar.open(dir, err))
         return false;
     model_dir_ = dir;
@@ -1055,7 +1056,11 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
                  "[m5] init_ms: open=%.0f drafter=%.0f weights=%.0f store=%.0f total=%.0f\n",
                  ms_since(t_init0, t_open1), drafter_ms, ms_since(t_weights0, t_weights1),
                  ms_since(t_store0, t_store1), ms_since(t_init0, t_init1));
-    return reset(err);
+    if (!reset(err)) {
+        engine_state_ = EngineState::Uninitialized;
+        return false;
+    }
+    return true;
 }
 
 bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap& r, Mistral5LoraAdapter& adapter,
@@ -3226,10 +3231,17 @@ bool Mistral5Engine::restore_dflash_ring_host(const uint8_t* data, uint64_t byte
 }
 
 bool Mistral5Engine::reset(std::string& err) {
+    if (!stream_) {
+        err = "Mistral5Engine is not initialized";
+        return false;
+    }
+    MutationGuard mut_guard(engine_state_, EngineState::Clean);
     if (cpu_pending_) {
         cpu_.wait();
         cpu_pending_ = false;
     }
+    if (doorbell_.promote_in_flight && !drain_pending_promotions(err))
+        return false;
     if (!cuda_stream_sync(copy_stream_, err) || !cuda_stream_sync(moe_aux_stream_, err) ||
         !cuda_stream_sync(evict_stream_, err))
         return false;
@@ -3295,6 +3307,7 @@ bool Mistral5Engine::reset(std::string& err) {
     }
     if (cache_adapter_active_)
         cache_adapter_.invalidate_live_kv();
+    mut_guard.commit();
     return true;
 }
 
@@ -3444,7 +3457,13 @@ bool Mistral5Engine::configure_prefix_cache(const DiskPrefixCacheOptions& disk_o
 bool Mistral5Engine::flush_prefix_cache_for_sleep(std::string& err) {
     if (!cache_adapter_active_)
         return true;
-    cache_adapter_.note_live_history(history_);
+    if (engine_state_ == EngineState::Clean) {
+        cache_adapter_.note_live_history(history_);
+    } else {
+        // Never materialize or persist half-mutated/dirty live GPU state on sleep;
+        // still flush previously captured clean RAM checkpoints to disk.
+        cache_adapter_.invalidate_live_kv();
+    }
     return cache_adapter_.flush_for_idle_sleep(err);
 }
 

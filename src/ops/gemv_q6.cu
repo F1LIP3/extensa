@@ -7,6 +7,7 @@
 // Targets: sm_75+ FP16/FP8-TC decode & batch<=8 (PDL v2 on sm_120a; sm_61 falls back to gemv_sm61.cu).
 
 #include "gemv_q6_internal.cuh"
+#include "extensa/core/memory.hpp"
 #include "extensa/ops/gemm.hpp"
 #include "extensa/ops/l2.cuh"
 
@@ -2788,13 +2789,27 @@ struct Q6Dp4aStreamScratch {
 constexpr size_t kMaxQ6Dp4aScratchSlots = 16u;
 constexpr size_t kMinQ6Dp4aScratchBytes = 262144ull;  // 256 KiB: covers B=32, cols=6144 without reallocation
 std::mutex g_q6_dp4a_scratch_mu;
+uint64_t g_q6_dp4a_scratch_epoch = 0;
 Q6Dp4aStreamScratch g_q6_dp4a_scratch[kMaxQ6Dp4aScratchSlots]{};
 size_t g_q6_dp4a_scratch_count = 0;
+
+void clear_q6_dp4a_scratch_entries_locked(uint64_t epoch) {
+    for (size_t i = 0; i < g_q6_dp4a_scratch_count; ++i) {
+        g_q6_dp4a_scratch[i] = Q6Dp4aStreamScratch{};
+    }
+    g_q6_dp4a_scratch_count = 0;
+    g_q6_dp4a_scratch_epoch = epoch;
+}
 
 uint8_t* acquire_q6_dp4a_scratch(cudaStream_t cs, size_t needed, std::string* out_err = nullptr) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
+    const uint64_t cur_epoch = ::extensa::cuda_context_epoch();
     std::lock_guard<std::mutex> lk(g_q6_dp4a_scratch_mu);
+    if (g_q6_dp4a_scratch_epoch != cur_epoch) {
+        // Primary CUDA context was reset; drop dead device pointers without calling cudaFree.
+        clear_q6_dp4a_scratch_entries_locked(cur_epoch);
+    }
 
     Q6Dp4aStreamScratch* slot = nullptr;
     for (size_t i = 0; i < g_q6_dp4a_scratch_count; ++i) {
@@ -3892,7 +3907,13 @@ void release_q6_dp4a_scratch(void* stream) {
     int dev = -1;
     const bool has_cur = (cudaGetDevice(&dev) == cudaSuccess);
     auto cs = static_cast<cudaStream_t>(stream);
+    const uint64_t cur_epoch = ::extensa::cuda_context_epoch();
     std::lock_guard<std::mutex> lk(g_q6_dp4a_scratch_mu);
+    if (g_q6_dp4a_scratch_epoch != cur_epoch) {
+        // Primary CUDA context was reset; drop dead device pointers without calling cudaFree.
+        clear_q6_dp4a_scratch_entries_locked(cur_epoch);
+        return;
+    }
     for (size_t i = 0; i < g_q6_dp4a_scratch_count; ++i) {
         if (g_q6_dp4a_scratch[i].stream == cs && (!has_cur || g_q6_dp4a_scratch[i].device == dev)) {
             if (g_q6_dp4a_scratch[i].ptr != nullptr) {
@@ -3906,8 +3927,9 @@ void release_q6_dp4a_scratch(void* stream) {
 }
 
 void reset_q6_dp4a_scratch_state(bool free_device_mem) {
+    const uint64_t cur_epoch = ::extensa::cuda_context_epoch();
     std::lock_guard<std::mutex> lk(g_q6_dp4a_scratch_mu);
-    if (free_device_mem) {
+    if (free_device_mem && g_q6_dp4a_scratch_epoch == cur_epoch) {
         int cur_dev = -1;
         const bool has_cur = (cudaGetDevice(&cur_dev) == cudaSuccess);
         for (size_t i = 0; i < g_q6_dp4a_scratch_count; ++i) {
@@ -3918,10 +3940,7 @@ void reset_q6_dp4a_scratch_state(bool free_device_mem) {
             }
         }
     }
-    for (size_t i = 0; i < g_q6_dp4a_scratch_count; ++i) {
-        g_q6_dp4a_scratch[i] = Q6Dp4aStreamScratch{};
-    }
-    g_q6_dp4a_scratch_count = 0;
+    clear_q6_dp4a_scratch_entries_locked(cur_epoch);
 }
 
 bool quantize_f32_to_q8_1(const float* x_dev,

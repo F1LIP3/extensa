@@ -9,12 +9,16 @@
 //        tests/test_mistral5_dsa_res.cpp -o /tmp/test_mistral5_dsa_res -lcudart
 //   /tmp/test_mistral5_dsa_res
 
+#include "extensa/core/memory.hpp"
 #include "extensa/models/mistral5/ops_dsa.hpp"
 #include "extensa/models/mistral5/ops_wide_res.hpp"
+#include "extensa/ops/fp8_pack.hpp"
+#include "extensa/ops/gemv_q6.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1178,6 +1182,143 @@ void test_mistral5_dsa_res_kernels() {
     test_dsa_sparse_mqa();
 
     std::printf("[PASS] ALL MISTRAL 5 DSA & WIDE-RESIDUAL GPU PARITY TESTS PASSED!\n");
+}
+
+void test_cuda_context_reset_scratch_registries() {
+    using namespace extensa;
+    using namespace extensa::ops;
+
+    std::string err;
+    constexpr uint32_t kSeq = 10000u;
+    constexpr uint32_t kTopK = 2048u;
+    constexpr uint32_t kQ6Rows = 64u;
+    constexpr uint32_t kQ6Cols = 1024u;
+
+    // Deterministic scores and CPU gold top-k indices.
+    std::mt19937 rng(20261231u);
+    std::uniform_real_distribution<float> sdist(-5.0f, 5.0f);
+    std::vector<float> h_scores(kSeq);
+    for (uint32_t i = 0; i < kSeq; ++i) h_scores[i] = sdist(rng);
+    std::vector<uint32_t> gold_idx(kSeq);
+    std::iota(gold_idx.begin(), gold_idx.end(), 0u);
+    std::partial_sort(gold_idx.begin(), gold_idx.begin() + kTopK, gold_idx.end(), [&](uint32_t a, uint32_t b) {
+        if (h_scores[a] != h_scores[b]) return h_scores[a] > h_scores[b];
+        return a < b;
+    });
+    gold_idx.resize(kTopK);
+    std::sort(gold_idx.begin(), gold_idx.end());
+
+    // Deterministic Q6 matrix + input vector + CPU FP32 reference.
+    std::uniform_real_distribution<float> wdist(-0.25f, 0.25f);
+    std::vector<uint16_t> h_w_bf16(static_cast<size_t>(kQ6Rows) * kQ6Cols);
+    std::vector<float> h_x(kQ6Cols);
+    for (uint32_t c = 0; c < kQ6Cols; ++c) h_x[c] = wdist(rng);
+    std::vector<float> h_y_ref(kQ6Rows, 0.0f);
+    for (uint32_t r = 0; r < kQ6Rows; ++r) {
+        double acc = 0.0;
+        for (uint32_t c = 0; c < kQ6Cols; ++c) {
+            const float wv = wdist(rng);
+            const uint32_t bits = static_cast<uint32_t>(std::bit_cast<uint32_t>(wv));
+            const uint16_t bf = static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+            h_w_bf16[static_cast<size_t>(r) * kQ6Cols + c] = bf;
+            const float qv = std::bit_cast<float>(static_cast<uint32_t>(bf) << 16);
+            acc += static_cast<double>(qv) * static_cast<double>(h_x[c]);
+        }
+        h_y_ref[r] = static_cast<float>(acc);
+    }
+
+    auto verify_dsa_topk = [&](bool init_gvr, const char* phase) {
+        if (init_gvr) {
+            CHECK_OK(dsa_gvr_init_scratch(err));
+        }
+        DevBuf<float> d_scores(kSeq);
+        DevBuf<int32_t> d_sel(kTopK);
+        d_scores.upload(h_scores);
+        CHECK_OK(dsa_indexer_topk_gvr(d_scores.ptr, kSeq, d_sel.ptr, kSeq - 1u, 1u, kTopK, nullptr, nullptr, err));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        auto got = d_sel.download();
+        for (uint32_t i = 0; i < kTopK; ++i) {
+            CHECK_COND(got[i] == static_cast<int32_t>(gold_idx[i]),
+                       "%s: dsa_indexer_topk_gvr mismatch at %u (got=%d exp=%u)", phase, i, got[i], gold_idx[i]);
+        }
+    };
+
+    auto verify_q6_dp4a = [&](void* stream, const char* phase) {
+        const int prev_override = q6_dp4a_get_override();
+        struct RestoreOverride {
+            int prev;
+            ~RestoreOverride() { q6_dp4a_set_override(prev); }
+        } restore{prev_override};
+        q6_dp4a_set_override(1);
+
+        CHECK_OK(ensure_q6_dp4a_scratch(stream, 4u, kQ6Cols, err));
+        DevBuf<uint16_t> d_w_bf16(h_w_bf16.size());
+        d_w_bf16.upload(h_w_bf16);
+        const uint64_t nblk = static_cast<uint64_t>(kQ6Rows) * (kQ6Cols / 1024u);
+        DevBuf<uint8_t> d_blocks(nblk * 800u);
+        DevBuf<float> d_scales(kQ6Rows);
+        CHECK_OK(quantize_bf16_to_q6_32(d_w_bf16.ptr, d_blocks.ptr, d_scales.ptr, kQ6Rows, kQ6Cols, err));
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        Q6Matrix w{};
+        w.blocks = d_blocks.ptr;
+        w.row_scales = d_scales.ptr;
+        w.rows = kQ6Rows;
+        w.cols = kQ6Cols;
+
+        DevBuf<float> d_x(kQ6Cols);
+        DevBuf<float> d_y(kQ6Rows);
+        d_x.upload(h_x);
+        CHECK_OK(gemv_q6(w, d_x.ptr, d_y.ptr, stream, err));
+        CHECK_OK(cuda_stream_sync(stream, err));
+        auto got_y = d_y.download();
+        double dot = 0.0, ng = 0.0, nr = 0.0;
+        for (uint32_t r = 0; r < kQ6Rows; ++r) {
+            CHECK_COND(std::isfinite(got_y[r]), "%s: non-finite gemv_q6 output at row %u", phase, r);
+            dot += static_cast<double>(got_y[r]) * static_cast<double>(h_y_ref[r]);
+            ng += static_cast<double>(got_y[r]) * static_cast<double>(got_y[r]);
+            nr += static_cast<double>(h_y_ref[r]) * static_cast<double>(h_y_ref[r]);
+        }
+        const double cos_sim = dot / std::sqrt(ng * nr);
+        CHECK_COND(cos_sim > 0.995, "%s: gemv_q6 dp4a cos_sim=%.6f too low", phase, cos_sim);
+    };
+
+    // Phase 1: populate both DsaGvrScratchRegistry and g_q6_dp4a_scratch before idle-sleep reset.
+    void* stale_stream = nullptr;
+    {
+        void* s1 = nullptr;
+        CHECK_OK(cuda_stream_create(s1, err));
+        stale_stream = s1;
+        verify_dsa_topk(/*init_gvr=*/true, "pre-reset");
+        verify_q6_dp4a(s1, "pre-reset");
+        // Intentionally do NOT call release_q6_dp4a_scratch(s1) before reset, matching Qwen4/idle-sleep teardown.
+        cuda_stream_destroy(s1);
+    }
+
+    // Real CUDA primary-context reset (exact --idle-sleep path in src/main.cpp).
+    const uint64_t epoch_before = cuda_context_epoch();
+    CHECK_COND(cuda_device_reset(), "cuda_device_reset() failed");
+    CHECK_COND(cuda_context_epoch() == epoch_before + 1ull, "cuda_context_epoch() did not increment");
+
+    // Phase 2: wake from --idle-sleep.
+    // 2a. Stale release_q6_dp4a_scratch on dead stream handle must drop stale epoch without calling cudaFree.
+    release_q6_dp4a_scratch(stale_stream);
+    CHECK_COND(cudaGetLastError() == cudaSuccess, "stale release_q6_dp4a_scratch poisoned CUDA error state");
+
+    // 2b. Calling dsa_indexer_topk_gvr BEFORE dsa_gvr_init_scratch after reset must fall back safely (no dead ptr).
+    verify_dsa_topk(/*init_gvr=*/false, "post-reset-fallback");
+
+    // 2c. Re-initializing both scratch registries after reset must allocate fresh valid device pointers.
+    verify_dsa_topk(/*init_gvr=*/true, "post-reset-reinit");
+    {
+        void* s2 = nullptr;
+        CHECK_OK(cuda_stream_create(s2, err));
+        verify_q6_dp4a(s2, "post-reset-reinit");
+        release_q6_dp4a_scratch(s2);
+        cuda_stream_destroy(s2);
+    }
+
+    std::printf("[PASS] cuda_context_reset_scratch_registries (real cuda_device_reset() wake for DsaGvr + Q6Dp4a)\n");
 }
 
 #if !defined(EXTENSA_TEST_NO_MAIN) && !defined(EXTENSA_MODEL_MISTRAL5)

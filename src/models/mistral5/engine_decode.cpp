@@ -2326,13 +2326,34 @@ bool Mistral5Engine::run_graph(size_t begin, size_t end, uint32_t n, std::string
     return true;
 }
 
+bool Mistral5Engine::ensure_operable_state(std::string& err) const {
+    if (engine_state_ == EngineState::Uninitialized) {
+        err = "Mistral5Engine is not initialized";
+        return false;
+    }
+    if (engine_state_ == EngineState::Dirty) {
+        err = "Mistral5Engine is dirty after a failed or cancelled operation; call reset() or prefill() first";
+        return false;
+    }
+    return true;
+}
+
 bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::string& err) {
+    if (!ensure_operable_state(err))
+        return false;
     auto d = cfg_.dim;
     const uint32_t n = static_cast<uint32_t>(tokens.size());
     if (!n || n > chunk_ || n + history_.size() > max_ctx()) {
         err = "empty batch or context exceeded";
         return false;
     }
+    for (uint32_t j = 0; j < n; j++) {
+        if (uint32_t(tokens[j]) >= cfg_.vocab_size) {
+            err = "token outside vocabulary";
+            return false;
+        }
+    }
+    MutationGuard mut_guard(engine_state_);
     if (!doorbell_.init_attempted && !ensure_doorbell_and_graphs_init(err))
         return false;
     if (doorbell_.promote_in_flight && !drain_pending_promotions(err))
@@ -2348,6 +2369,7 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
             if (!run(tokens.subspan(off, step), want_logits, err))
                 return false;
         }
+        mut_guard.commit();
         return true;
     }
 
@@ -2501,10 +2523,13 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
                 (void)tier_mgr_.drain_ready_l3_lookahead();
                 tier_mgr_.observe_round_ssd_misses(round_ssd_misses_, n);
             }
-            const bool ok = serve_routes(0, true, err) &&
-                            (!logits || linear(head_, trunk_, device_logits_, n, err, stream_, &head_q8)) &&
-                            drain_pending_promotions(err);
-            return guard.finish(ok);
+            const bool ok = guard.finish(
+                serve_routes(0, true, err) &&
+                (!logits || linear(head_, trunk_, device_logits_, n, err, stream_, &head_q8)) &&
+                drain_pending_promotions(err));
+            if (ok)
+                mut_guard.commit();
+            return ok;
         }
         if (dflash2_active_ && dflash2_) {
             if (n <= extensa::kit::DFlash2Drafter::kMaxTapBatch &&
@@ -2541,10 +2566,18 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
     }
     stats_.tokens_processed += n;
     logits_valid_ = logits;
+    mut_guard.commit();
     return true;
 }
 
 bool Mistral5Engine::forward_token(int32_t id, bool logits, std::string& err) {
+    if (!ensure_operable_state(err))
+        return false;
+    if (uint32_t(id) >= cfg_.vocab_size || history_.size() >= max_ctx()) {
+        err = "invalid token or context exceeded";
+        return false;
+    }
+    MutationGuard mut_guard(engine_state_);
     if (!run({&id, 1}, logits, err))
         return false;
     if (three_tier_compact_) {
@@ -2556,10 +2589,13 @@ bool Mistral5Engine::forward_token(int32_t id, bool logits, std::string& err) {
         if (!run_tail_promotions(err))
             return false;
     }
+    mut_guard.commit();
     return true;
 }
 
 bool Mistral5Engine::copy_logits_to_host(std::vector<float>& row, std::string& err) {
+    if (!ensure_operable_state(err))
+        return false;
     if (!logits_valid_) {
         err = "no current logits";
         return false;
@@ -2710,69 +2746,81 @@ void Mistral5Engine::record_suffix_tokens(int32_t anchor, std::span<const int32_
 bool Mistral5Engine::forward_token_and_sample(int32_t id, const SamplingParams& p, const std::vector<int32_t>& recent,
                                               int32_t& result, std::string& err,
                                               const server::JsonGrammarRunner* grammar, server::ToolChoiceRunner* tc) {
-    if (can_screen(p) && !grammar && !tc) {
-        if (!forward_token(id, false, err))
-            return false;
-        const bool trunk_ready = dflash2_active_ || dfly2_active_;
-        const float* h_out = trunk_ready ? trunk_ : x_;
-        if (!trunk_ready &&
-            !wide_res_read_rmsnorm(h_, readout_, final_norm_, nullptr, x_, cfg_.dim, 1, cfg_.norm_eps, stream_, err))
-            return false;
-        const bool ok = q2_lmhead_active()
-                            ? q2_lmhead_topk(h_out, 1, 1, routes_, route_w_, err)
-                            : gpu::gemv_q6_lmhead_screened_argmax_batch(head_.q6, h_out, 1, screen_, routes_, stream_,
-                                                                        err);
-        if (!ok || !cuda_copy_d2h_async(&result, routes_, 4, stream_, err) || !finish_sync(err))
-            return false;
-        if (dflash2_active_ && dflash2_)
-            dflash2_->add_supplement_tokens(&result, 1u);
-        if (dfly2_active_ && dfly2_)
-            dfly2_->add_supplement_tokens(&result, 1u);
-        record_suffix_tokens(id, {&result, 1});
-        return true;
-    }
-    if (can_gpu_topk_sample(p) && !grammar && !tc) {
-        if (!forward_token(id, false, err))
-            return false;
-        const bool trunk_ready = dflash2_active_ || dfly2_active_;
-        const float* h_out = trunk_ready ? trunk_ : x_;
-        if (!trunk_ready &&
-            !wide_res_read_rmsnorm(h_, readout_, final_norm_, nullptr, x_, cfg_.dim, 1, cfg_.norm_eps, stream_, err))
-            return false;
-        const uint32_t topk_k =
-            std::min<uint32_t>(p.top_k > 0 ? static_cast<uint32_t>(p.top_k) : kSampleTopK, cfg_.vocab_size);
-        const float min_p_delta = (min_p_ > 0.0f && p.temperature > 0.0f)
-                                      ? (p.temperature * std::log(min_p_))
-                                      : -std::numeric_limits<float>::infinity();
-        if (!lmhead_topk_unscreened(h_out, 1u, topk_k, routes_, route_w_, err, min_p_delta) ||
-            !cuda_copy_d2h_async(topk_ids_.data(), routes_, sizeof(int32_t) * topk_k, stream_, err) ||
-            !cuda_copy_d2h_async(topk_vals_.data(), route_w_, sizeof(float) * topk_k, stream_, err) ||
-            !finish_sync(err))
-            return false;
-        if (!sample_topk_candidates(topk_ids_.data(), topk_vals_.data(), topk_k, cfg_.vocab_size, p, min_p_,
-                                    p.seed + history_.size(), result)) {
-            // Rare flat-entropy tail-certificate fallback: score full vocabulary for this row only.
-            if (!linear(head_, h_out, device_logits_, 1u, err) ||
-                !cuda_copy_d2h_async(logits_.data(), device_logits_, 4ull * cfg_.vocab_size, stream_, err) ||
-                !finish_sync(err) ||
-                !sample_row(p, recent, p.seed + history_.size(), result, err))
-                return false;
-        }
-        if (dflash2_active_ && dflash2_)
-            dflash2_->add_supplement_tokens(&result, 1u);
-        if (dfly2_active_ && dfly2_)
-            dfly2_->add_supplement_tokens(&result, 1u);
-        record_suffix_tokens(id, {&result, 1});
-        return true;
-    }
-    if (!forward_token(id, true, err) || !sample_next(p, recent, result, err, grammar, tc))
+    if (!ensure_operable_state(err))
         return false;
-    if (dflash2_active_ && dflash2_)
-        dflash2_->add_supplement_tokens(&result, 1u);
-    if (dfly2_active_ && dfly2_)
-        dfly2_->add_supplement_tokens(&result, 1u);
-    record_suffix_tokens(id, {&result, 1});
-    return true;
+    if (uint32_t(id) >= cfg_.vocab_size || history_.size() >= max_ctx()) {
+        err = "invalid token or context exceeded";
+        return false;
+    }
+    MutationGuard mut_guard(engine_state_);
+    const bool step_ok = [&]() -> bool {
+        if (can_screen(p) && !grammar && !tc) {
+            if (!forward_token(id, false, err))
+                return false;
+            const bool trunk_ready = dflash2_active_ || dfly2_active_;
+            const float* h_out = trunk_ready ? trunk_ : x_;
+            if (!trunk_ready &&
+                !wide_res_read_rmsnorm(h_, readout_, final_norm_, nullptr, x_, cfg_.dim, 1, cfg_.norm_eps, stream_, err))
+                return false;
+            const bool ok = q2_lmhead_active()
+                                ? q2_lmhead_topk(h_out, 1, 1, routes_, route_w_, err)
+                                : gpu::gemv_q6_lmhead_screened_argmax_batch(head_.q6, h_out, 1, screen_, routes_, stream_,
+                                                                            err);
+            if (!ok || !cuda_copy_d2h_async(&result, routes_, 4, stream_, err) || !finish_sync(err))
+                return false;
+            if (dflash2_active_ && dflash2_)
+                dflash2_->add_supplement_tokens(&result, 1u);
+            if (dfly2_active_ && dfly2_)
+                dfly2_->add_supplement_tokens(&result, 1u);
+            record_suffix_tokens(id, {&result, 1});
+            return true;
+        }
+        if (can_gpu_topk_sample(p) && !grammar && !tc) {
+            if (!forward_token(id, false, err))
+                return false;
+            const bool trunk_ready = dflash2_active_ || dfly2_active_;
+            const float* h_out = trunk_ready ? trunk_ : x_;
+            if (!trunk_ready &&
+                !wide_res_read_rmsnorm(h_, readout_, final_norm_, nullptr, x_, cfg_.dim, 1, cfg_.norm_eps, stream_, err))
+                return false;
+            const uint32_t topk_k =
+                std::min<uint32_t>(p.top_k > 0 ? static_cast<uint32_t>(p.top_k) : kSampleTopK, cfg_.vocab_size);
+            const float min_p_delta = (min_p_ > 0.0f && p.temperature > 0.0f)
+                                          ? (p.temperature * std::log(min_p_))
+                                          : -std::numeric_limits<float>::infinity();
+            if (!lmhead_topk_unscreened(h_out, 1u, topk_k, routes_, route_w_, err, min_p_delta) ||
+                !cuda_copy_d2h_async(topk_ids_.data(), routes_, sizeof(int32_t) * topk_k, stream_, err) ||
+                !cuda_copy_d2h_async(topk_vals_.data(), route_w_, sizeof(float) * topk_k, stream_, err) ||
+                !finish_sync(err))
+                return false;
+            if (!sample_topk_candidates(topk_ids_.data(), topk_vals_.data(), topk_k, cfg_.vocab_size, p, min_p_,
+                                        p.seed + history_.size(), result)) {
+                // Rare flat-entropy tail-certificate fallback: score full vocabulary for this row only.
+                if (!linear(head_, h_out, device_logits_, 1u, err) ||
+                    !cuda_copy_d2h_async(logits_.data(), device_logits_, 4ull * cfg_.vocab_size, stream_, err) ||
+                    !finish_sync(err) ||
+                    !sample_row(p, recent, p.seed + history_.size(), result, err))
+                    return false;
+            }
+            if (dflash2_active_ && dflash2_)
+                dflash2_->add_supplement_tokens(&result, 1u);
+            if (dfly2_active_ && dfly2_)
+                dfly2_->add_supplement_tokens(&result, 1u);
+            record_suffix_tokens(id, {&result, 1});
+            return true;
+        }
+        if (!forward_token(id, true, err) || !sample_next(p, recent, result, err, grammar, tc))
+            return false;
+        if (dflash2_active_ && dflash2_)
+            dflash2_->add_supplement_tokens(&result, 1u);
+        if (dfly2_active_ && dfly2_)
+            dfly2_->add_supplement_tokens(&result, 1u);
+        record_suffix_tokens(id, {&result, 1});
+        return true;
+    }();
+    if (step_ok)
+        mut_guard.commit();
+    return step_ok;
 }
 
 bool Mistral5Engine::sample_next(const SamplingParams& p, const std::vector<int32_t>& recent, int32_t& result,
@@ -3126,6 +3174,9 @@ bool Mistral5Engine::catchup(std::span<const int32_t> tokens, std::string& err, 
 bool Mistral5Engine::verify(std::span<const int32_t> window, const SamplingParams& p,
                             const std::vector<int32_t>& recent, std::vector<int32_t>& out, std::string& err,
                             bool drafted, bool used_suffix) {
+    if (!ensure_operable_state(err))
+        return false;
+    MutationGuard mut_guard(engine_state_);
     const bool argmax = can_screen(p);
     const bool gpu_topk = !argmax && can_gpu_topk_sample(p);
     const uint32_t topk_k =
@@ -3247,6 +3298,7 @@ bool Mistral5Engine::verify(std::span<const int32_t> window, const SamplingParam
         if (!run_tail_promotions(err))
             return false;
     }
+    mut_guard.commit();
     return true;
 }
 
@@ -3254,11 +3306,14 @@ bool Mistral5Engine::verify_dflash2(std::span<const int32_t> window, const Sampl
                                     const std::vector<int32_t>& recent,
                                     const extensa::kit::DFlash2DraftOutput& draft_out, uint32_t eff_k,
                                     std::vector<int32_t>& out, std::string& err) {
+    if (!ensure_operable_state(err))
+        return false;
     const uint32_t V = static_cast<uint32_t>(window.size());
     if (V == 0u || V > 16u) {
         err = "verify_dflash2: invalid window size";
         return false;
     }
+    MutationGuard mut_guard(engine_state_);
     const int32_t base_pos = current_pos();
     const bool is_greedy = (p.temperature <= 0.0f);
     const bool has_rep_pen = (p.repetition_penalty > 0.0f && p.repetition_penalty != 1.0f);
@@ -3585,6 +3640,7 @@ bool Mistral5Engine::verify_dflash2(std::span<const int32_t> window, const Sampl
         if (!run_tail_promotions(err))
             return false;
     }
+    mut_guard.commit();
     return true;
 }
 
@@ -3592,11 +3648,14 @@ bool Mistral5Engine::verify_dfly2(std::span<const int32_t> window, const Samplin
                                   const std::vector<int32_t>& recent,
                                   const extensa::kit::DFly2DraftOutput& draft_out, uint32_t eff_k,
                                   std::vector<int32_t>& out, std::string& err) {
+    if (!ensure_operable_state(err))
+        return false;
     const uint32_t V = static_cast<uint32_t>(window.size());
     if (V == 0u || V > 16u) {
         err = "verify_dfly2: invalid window size";
         return false;
     }
+    MutationGuard mut_guard(engine_state_);
     const int32_t base_pos = current_pos();
     const bool is_greedy = (p.temperature <= 0.0f);
     const bool has_rep_pen = (p.repetition_penalty > 0.0f && p.repetition_penalty != 1.0f);
@@ -3929,6 +3988,7 @@ bool Mistral5Engine::verify_dfly2(std::span<const int32_t> window, const Samplin
         if (!run_tail_promotions(err))
             return false;
     }
+    mut_guard.commit();
     return true;
 }
 
@@ -3982,12 +4042,16 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
                                       const std::vector<int32_t>& recent, std::vector<int32_t>& out, std::string& err,
                                       server::JsonGrammarRunner* grammar, server::ToolChoiceRunner* tc) {
     out.clear();
+    if (!ensure_operable_state(err))
+        return false;
     if (!remaining)
         return true;
     if (uint32_t(anchor) >= cfg_.vocab_size || history_.size() >= max_ctx()) {
         err = "invalid speculative anchor or context exceeded";
         return false;
     }
+    MutationGuard mut_guard(engine_state_);
+    const bool step_ok = [&]() -> bool {
     auto& sc = round_scratch();
     const auto start = SteadyClock::now();
     const uint32_t room = std::min(remaining, max_ctx() - uint32_t(history_.size())) - 1;
@@ -4513,5 +4577,9 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
         }
     }
     return true;
+    }();
+    if (step_ok)
+        mut_guard.commit();
+    return step_ok;
 }
 } // namespace extensa::models::mistral5

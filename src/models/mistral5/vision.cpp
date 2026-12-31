@@ -2025,8 +2025,17 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
                                                bool* out_cancelled) {
     out_cached_tokens = 0u;
     if (out_cancelled) *out_cancelled = false;
+    if (engine_state_ == EngineState::Uninitialized) {
+        err = "Mistral5Engine is not initialized";
+        return false;
+    }
     if (!has_vision()) {
         err = "Mistral 5 vision encoder is not available for this checkpoint";
+        return false;
+    }
+    if (cancel.is_cancelled()) {
+        if (out_cancelled) *out_cancelled = true;
+        err = "multimodal prefill cancelled";
         return false;
     }
 
@@ -2046,6 +2055,25 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
         err = "prompt exceeds context length after Pixtral image expansion";
         return false;
     }
+
+    // A Root system-prefix checkpoint is only valid strictly before the first image span
+    // (pure text, unexpanded coordinates == expanded coordinates, empty image_spans).
+    size_t first_vision_idx = out_expanded_ids.size();
+    for (const auto& sp : image_spans) {
+        first_vision_idx = std::min<size_t>(first_vision_idx, static_cast<size_t>(sp.start_pos));
+    }
+    if (sys_prefix_hint > first_vision_idx) {
+        sys_prefix_hint = 0u;
+    }
+
+    // If a prior turn left live GPU/KV state dirty (error or mid-prefill cancel),
+    // wipe live state & invalidate live KV epoch BEFORE prefix lookup so we never
+    // match ExactLive, rewind on corrupted live KV, or materialize dirty state.
+    if (engine_state_ == EngineState::Dirty) {
+        if (!reset(err)) return false;
+    }
+
+    MutationGuard mut_guard(engine_state_);
 
     // 2. Radix / live prefix lookup with ImageSpanKey validation (matching prefill_cached state refresh).
     uint32_t prefix_len = 0u;
@@ -2115,15 +2143,33 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
 
     out_cached_tokens = prefix_len;
     if (prefix_len >= out_expanded_ids.size()) {
+        mut_guard.commit();
         return true;
     }
 
-    // 3. Determine which images intersect the uncached suffix [prefix_len, out_expanded_ids.size()).
+    // 2b. Split and prefill pure-text system prefix BEFORE multimodal suffix so the Root
+    //     checkpoint captures exact GDP/KV state at pos == sys_prefix_hint with empty image_spans
+    //     (reusable by both future text and multimodal turns, never storing future post-image state).
+    uint32_t start = prefix_len;
+    if (cache_adapter_active_ && sys_prefix_hint >= 8u && sys_prefix_hint > start &&
+        sys_prefix_hint < out_expanded_ids.size()) {
+        if (!prefill_tokens(std::span<const int32_t>(out_expanded_ids).subspan(start, sys_prefix_hint - start),
+                            err, cancel, out_cancelled)) {
+            return false;
+        }
+        cache_adapter_.note_live_history(history_);
+        if (!cache_adapter_.capture_checkpoint(history_, CheckpointPinRole::Root, err)) {
+            return false;
+        }
+        start = sys_prefix_hint;
+    }
+
+    // 3. Determine which images intersect the uncached suffix [start, out_expanded_ids.size()).
     std::vector<PixtralEncodedImage> encoded(images.size());
     std::vector<bool> need_img(images.size(), false);
     for (size_t i = 0; i < image_spans.size(); ++i) {
         const uint32_t span_end = image_spans[i].start_pos + image_spans[i].token_count;
-        if (span_end > prefix_len) {
+        if (span_end > start) {
             need_img[i] = true;
         }
     }
@@ -2318,7 +2364,7 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
         const uint32_t s1 = s0 + image_spans[i].token_count;
         for (uint32_t pos = s0; pos < s1; ++pos) {
             if (out_expanded_ids[pos] == img_tok) {
-                if (pos >= prefix_len) {
+                if (pos >= start) {
                     img_pos_map[pos] = ImgEmbRef{static_cast<uint32_t>(i), row};
                 }
                 ++row;
@@ -2334,7 +2380,7 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
     if (!upload_slots(err)) return false;
 
     const uint32_t d = cfg_.dim;
-    uint32_t pos = prefix_len;
+    uint32_t pos = start;
     if (pos < total_len && !ensure_kv_pages_for(total_len, err)) return false;
 
     bool ran_bulk = false;
@@ -2639,20 +2685,13 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
 
     if (cache_adapter_active_) {
         cache_adapter_.note_live_history(history_);
-        if (sys_prefix_hint > 0u && sys_prefix_hint <= history_.size()) {
-            std::vector<int32_t> sys_toks(history_.begin(), history_.begin() + sys_prefix_hint);
-            std::string cache_err;
-            if (!cache_adapter_.capture_checkpoint(sys_toks, CheckpointPinRole::Root, cache_err, image_spans)) {
-                std::fprintf(stderr, "[vision] warning: Root checkpoint capture failed (%s)\n",
-                             cache_err.c_str());
-            }
-        }
         std::string anchor_err;
         if (!cache_adapter_.capture_turn_anchor(history_, anchor_err, image_spans)) {
             std::fprintf(stderr, "[vision] warning: end-of-prompt TurnAnchor capture failed (%s)\n",
                          anchor_err.c_str());
         }
     }
+    mut_guard.commit();
     return true;
 }
 

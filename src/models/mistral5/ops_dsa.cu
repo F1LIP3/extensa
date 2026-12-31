@@ -18,6 +18,7 @@
 // Targets: sm_61, sm_75, sm_86, sm_89, sm_120a.
 
 #include "extensa/models/mistral5/ops_dsa.hpp"
+#include "extensa/core/memory.hpp"
 #include "extensa/core/pdl.cuh"
 #include "extensa/ops/fp_unpack.cuh"
 
@@ -3447,6 +3448,7 @@ inline uint32_t choose_dsa_gvr_p(uint32_t batch, uint64_t max_seq) {
 // deadlock against in-flight resolve_slots_m5_kernel and R4 post-init VRAM budget drift).
 struct DsaGvrScratchRegistry {
     std::mutex mu;
+    uint64_t epoch{0};
     std::unordered_map<int, DsaGvrRowState*> per_dev;
 };
 
@@ -3458,8 +3460,15 @@ inline DsaGvrScratchRegistry& dsa_gvr_scratch_registry() {
 inline DsaGvrRowState* get_preallocated_gvr_scratch() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
+    const uint64_t cur_epoch = ::extensa::cuda_context_epoch();
     auto& reg = dsa_gvr_scratch_registry();
     std::lock_guard<std::mutex> lk(reg.mu);
+    if (reg.epoch != cur_epoch) {
+        // Primary CUDA context was reset; drop dead device pointers without calling cudaFree.
+        reg.per_dev.clear();
+        reg.epoch = cur_epoch;
+        return nullptr;
+    }
     const auto it = reg.per_dev.find(dev);
     return (it != reg.per_dev.end()) ? it->second : nullptr;
 }
@@ -3693,8 +3702,14 @@ bool dsa_gvr_init_scratch(std::string& err) {
         err = std::string("dsa_gvr_init_scratch: cudaGetDevice: ") + cudaGetErrorString(e);
         return false;
     }
+    const uint64_t cur_epoch = ::extensa::cuda_context_epoch();
     auto& reg = dsa_gvr_scratch_registry();
     std::lock_guard<std::mutex> lk(reg.mu);
+    if (reg.epoch != cur_epoch) {
+        // Primary CUDA context was reset; drop dead device pointers without calling cudaFree.
+        reg.per_dev.clear();
+        reg.epoch = cur_epoch;
+    }
     if (reg.per_dev.find(dev) != reg.per_dev.end()) return true;
     DsaGvrRowState* ptr = nullptr;
     e = cudaMalloc(&ptr, static_cast<size_t>(kDsaGvrMaxLazyRows) * sizeof(DsaGvrRowState));

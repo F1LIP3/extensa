@@ -89,6 +89,7 @@ void test_mistral5_dflash2_kit();
 void test_mistral5_dfly2();
 void test_mistral5_gdp_kernels();
 void test_mistral5_dsa_res_kernels();
+void test_cuda_context_reset_scratch_registries();
 void test_mistral5_mxfp4_moe_kernels();
 void test_mistral5_nvme_kv_spill_gpu();
 void test_mistral5_fp4_prefill();
@@ -306,6 +307,9 @@ constexpr TestCase cases[] = {
     test_case<test_real_qwen4_lora_adapter>("real_qwen4_lora_adapter", TestDomain::Gpu),
     test_case<test_real_expert_store_parity>("real_expert_store_parity", TestDomain::Gpu),
     test_case<test_real_qwen4_idle_think_compact>("real_qwen4_idle_think_compact", TestDomain::Gpu, true),
+#endif
+#ifdef EXTENSA_MODEL_MISTRAL5
+    test_case<test_cuda_context_reset_scratch_registries>("cuda_context_reset_scratch_registries", TestDomain::Gpu),
 #endif
 };
 

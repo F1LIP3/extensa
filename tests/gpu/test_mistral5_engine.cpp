@@ -1540,6 +1540,348 @@ void dflash2_tlwu_parity_test(const fs::path& dir) {
     EXTENSA_ASSERT(trace_a == trace_b);
     std::printf("[PASS] M5 synthetic tlwu DFlash2 load + tap + T=0 & T=1.0/min_p=0.005 verify parity\n");
 }
+
+void engine_state_dirty_recovery_test(const fs::path& dir) {
+    Env serial("EXTENSA_M5_SERIAL_MOE"), dma("EXTENSA_CPU_OFF_ON_FAST_LINK"),
+        bulk("EXTENSA_M5_BULK_PREFILL"), graph("EXTENSA_DECODE_GRAPH");
+    compat::set_env(serial.key, "0");
+    compat::set_env(dma.key, "1");
+    compat::set_env(bulk.key, "0");
+    compat::set_env(graph.key, "0");
+
+    const fs::path pc_dir = dir / "dirty-recovery-pc";
+    EXTENSA_ASSERT(fs::create_directories(pc_dir));
+
+    std::vector<int32_t> sys_prefix;
+    for (int32_t i = 0; i < 16; ++i)
+        sys_prefix.push_back(25 + i * 7);
+    std::vector<int32_t> prompt_a = sys_prefix;
+    std::vector<int32_t> prompt_b = sys_prefix;
+    for (int32_t i = 0; i < 32; ++i) {
+        prompt_a.push_back(300 + i * 5);
+        prompt_b.push_back(700 + i * 3);
+    }
+
+    std::string err;
+    EngineOptions opt;
+    opt.ctx_tokens = 256;
+    opt.chunk_tokens = 16;
+    opt.draft_k = 0;
+    opt.dense_mode = DenseQuantMode::SelectiveS2;
+    opt.elastic_kv = true;
+    opt.cache_slots = 60;
+    opt.prefix_cache_opts.dir = pc_dir.string();
+    opt.prefix_cache_opts.disk_budget_bytes = 32ull << 20;
+    opt.prefix_cache_opts.min_persist_tokens = 8u;
+    opt.prefix_cache_opts.min_free_disk_bytes = 0ull;
+    opt.prefix_cache_opts.write_mode = DiskPrefixCacheWriteMode::Lazy;
+    opt.prefix_cache_ram_bytes = 64ull << 20;
+
+    // Clean cold baseline logits for prompt_b.
+    std::vector<float> gold_b;
+    {
+        Mistral5Engine ref_eng;
+        ref_eng.set_deterministic_prefill(true);
+        EXTENSA_ASSERT_MSG(ref_eng.init(dir.string(), opt, err), err.c_str());
+        EXTENSA_ASSERT(ref_eng.engine_state() == EngineState::Clean);
+        EXTENSA_ASSERT_MSG(ref_eng.prefill(prompt_b, err) && ref_eng.copy_logits_to_host(gold_b, err), err.c_str());
+        EXTENSA_ASSERT(ref_eng.engine_state() == EngineState::Clean);
+    }
+
+    Mistral5Engine eng;
+    eng.set_deterministic_prefill(true);
+    EXTENSA_ASSERT(eng.engine_state() == EngineState::Uninitialized);
+    EXTENSA_ASSERT_MSG(eng.init(dir.string(), opt, err), err.c_str());
+    EXTENSA_ASSERT(eng.engine_state() == EngineState::Clean);
+
+    // Pre-mutation validation failure (oversized prompt) must NOT dirty a clean engine.
+    {
+        std::vector<int32_t> too_long(opt.ctx_tokens + 4u, 7);
+        uint32_t c = 0u;
+        EXTENSA_ASSERT(!eng.prefill_cached(too_long, c, err));
+        EXTENSA_ASSERT(eng.engine_state() == EngineState::Clean);
+    }
+
+    // Cancel mid-prefill AFTER Root checkpoint (16 tokens) and 1 suffix chunk have run:
+    //   call 1: prefill_cached entry check -> false
+    //   call 2: prefill_tokens(sys_prefix, 16) chunk 0 -> false (Root captured!)
+    //   call 3: prefill_tokens(suffix, 32) chunk 0 (16 tok) -> false (live GPU mutated to 32 tok!)
+    //   call 4: prefill_tokens(suffix, 32) chunk 1 -> true (cancelled mid-prefill!)
+    struct StepCancel {
+        int calls{0};
+        int cancel_at{4};
+    } sc{};
+    CancelCheck cancel{[](void* raw) -> bool {
+        auto* s = static_cast<StepCancel*>(raw);
+        return (++s->calls) >= s->cancel_at;
+    }, &sc};
+
+    uint32_t cached_a = 0u;
+    bool was_cancelled = false;
+    EXTENSA_ASSERT(!eng.prefill_cached(prompt_a, cached_a, err, /*sys_prefix_hint=*/16u, {}, cancel, &was_cancelled));
+    EXTENSA_ASSERT(was_cancelled);
+    EXTENSA_ASSERT(eng.engine_state() == EngineState::Dirty);
+
+    // While Dirty, decode/logits/speculative ops MUST fail and compact_prefix MUST skip.
+    std::vector<float> bad_logits;
+    std::vector<int32_t> spec_out;
+    int32_t sampled = -1;
+    bool compact_dirty = false;
+    EXTENSA_ASSERT(!eng.forward_token(7, true, err));
+    EXTENSA_ASSERT(err.find("dirty") != std::string::npos);
+    EXTENSA_ASSERT(!eng.forward_token_and_sample(7, {}, prompt_a, sampled, err));
+    EXTENSA_ASSERT(!eng.speculative_step(7, 2, {}, prompt_a, spec_out, err));
+    EXTENSA_ASSERT(!eng.copy_logits_to_host(bad_logits, err));
+    EXTENSA_ASSERT(eng.compact_prefix(sys_prefix, {99, 100}, {}, compact_dirty, err) ==
+                   server::CompactPrefixStatus::Skipped);
+    EXTENSA_ASSERT(eng.engine_state() == EngineState::Dirty);
+
+    // flush_prefix_cache_for_sleep() while Dirty MUST invalidate live state rather than persisting
+    // the half-prefilled 32-token live prompt to disk, while still flushing the clean 16-token Root.
+    EXTENSA_ASSERT_MSG(eng.flush_prefix_cache_for_sleep(err), err.c_str());
+    EXTENSA_ASSERT(eng.engine_state() == EngineState::Dirty);
+
+    // Next prefill_cached() auto-resets Dirty state, hits the clean 16-token Root checkpoint (NOT ExactLive
+    // or corrupted live KV), and produces bit-exact logits matching a fresh cold engine.
+    uint32_t cached_b = 0u;
+    EXTENSA_ASSERT_MSG(eng.prefill_cached(prompt_b, cached_b, err, /*sys_prefix_hint=*/16u), err.c_str());
+    EXTENSA_ASSERT(eng.engine_state() == EngineState::Clean);
+    EXTENSA_ASSERT(cached_b == 16u);
+    EXTENSA_ASSERT(eng.radix_lcp() == 16);
+
+    std::vector<float> got_b;
+    EXTENSA_ASSERT_MSG(eng.copy_logits_to_host(got_b, err), err.c_str());
+    EXTENSA_ASSERT(count_f32_bit_diffs(got_b.data(), gold_b.data(), gold_b.size()) == 0u);
+    std::printf("[PASS] M5 EngineState/MutationGuard dirty cancel containment + Root recovery (0 bit diffs)\n");
+}
+
+void write_synthetic_pixtral_shard(const fs::path& shard_path, uint32_t text_dim) {
+    constexpr uint32_t kD = 128u, kF = 256u, kL = 1u, kP = 4u, kM = 2u;
+    struct TensorSpec {
+        std::string name;
+        std::vector<int64_t> shape;
+        std::vector<uint16_t> data;
+    };
+    std::vector<TensorSpec> specs;
+    auto add_tensor = [&](const std::string& name, std::vector<int64_t> shape, float scale, uint32_t seed) {
+        int64_t n = 1;
+        for (int64_t d : shape)
+            n *= d;
+        std::vector<uint16_t> vals(static_cast<size_t>(n));
+        uint64_t st = 0x9E3779B97F4A7C15ull ^ seed;
+        for (int64_t i = 0; i < n; ++i) {
+            st ^= st >> 12;
+            st ^= st << 25;
+            st ^= st >> 27;
+            const float u = static_cast<float>((st * 0x2545F4914F6CDD1Dull) >> 40) / 16777216.0f;
+            vals[static_cast<size_t>(i)] = round_f32_to_bf16((2.0f * u - 1.0f) * scale);
+        }
+        specs.push_back({name, std::move(shape), std::move(vals)});
+    };
+
+    add_tensor("vision_encoder.patch_conv.weight", {kD, 3, kP, kP}, 0.08f, 1u);
+    add_tensor("vision_encoder.ln_pre.weight", {kD}, 0.2f, 2u);
+    for (uint32_t l = 0u; l < kL; ++l) {
+        const std::string pfx = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
+        add_tensor(pfx + "attention_norm.weight", {kD}, 0.2f, 10u + l * 20u);
+        add_tensor(pfx + "attention.wq.weight", {kD, kD}, 0.06f, 11u + l * 20u);
+        add_tensor(pfx + "attention.wk.weight", {kD, kD}, 0.06f, 12u + l * 20u);
+        add_tensor(pfx + "attention.wv.weight", {kD, kD}, 0.06f, 13u + l * 20u);
+        add_tensor(pfx + "attention.wo.weight", {kD, kD}, 0.06f, 14u + l * 20u);
+        add_tensor(pfx + "ffn_norm.weight", {kD}, 0.2f, 15u + l * 20u);
+        add_tensor(pfx + "feed_forward.w1.weight", {kF, kD}, 0.05f, 16u + l * 20u);
+        add_tensor(pfx + "feed_forward.w2.weight", {kD, kF}, 0.05f, 17u + l * 20u);
+        add_tensor(pfx + "feed_forward.w3.weight", {kF, kD}, 0.05f, 18u + l * 20u);
+    }
+    add_tensor("pre_mm_projector_norm.weight", {kD}, 0.2f, 90u);
+    add_tensor("patch_merger.merging_layer.weight", {kD, kD * kM * kM}, 0.04f, 91u);
+    add_tensor("vision_language_adapter.w_in.weight", {text_dim, kD}, 0.05f, 92u);
+    add_tensor("vision_language_adapter.w_out.weight", {text_dim, text_dim}, 0.05f, 93u);
+
+    std::string header = "{";
+    uint64_t off = 0u;
+    for (size_t i = 0; i < specs.size(); ++i) {
+        if (i)
+            header += ",";
+        const uint64_t nbytes = specs[i].data.size() * sizeof(uint16_t);
+        header += "\"" + specs[i].name + "\":{\"dtype\":\"BF16\",\"shape\":[";
+        for (size_t j = 0; j < specs[i].shape.size(); ++j) {
+            if (j)
+                header += ",";
+            header += std::to_string(specs[i].shape[j]);
+        }
+        header += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nbytes) + "]}";
+        off += nbytes;
+    }
+    header += "}";
+    while (header.size() % 8)
+        header += " ";
+    const uint64_t hlen = header.size();
+    std::ofstream sf(shard_path, std::ios::binary);
+    sf.write(reinterpret_cast<const char*>(&hlen), 8);
+    sf.write(header.data(), static_cast<std::streamsize>(header.size()));
+    for (const auto& sp : specs) {
+        sf.write(reinterpret_cast<const char*>(sp.data.data()),
+                 static_cast<std::streamsize>(sp.data.size() * sizeof(uint16_t)));
+    }
+    sf.close();
+    EXTENSA_ASSERT(sf);
+}
+
+void multimodal_root_checkpoint_test(const fs::path& s2_dir) {
+    Env serial("EXTENSA_M5_SERIAL_MOE"), dma("EXTENSA_CPU_OFF_ON_FAST_LINK"),
+        bulk("EXTENSA_M5_BULK_PREFILL"), graph("EXTENSA_DECODE_GRAPH");
+    compat::set_env(serial.key, "0");
+    compat::set_env(dma.key, "1");
+    compat::set_env(bulk.key, "0");
+    compat::set_env(graph.key, "0");
+
+    const fs::path mm_dir = s2_dir / "mm-root-ckpt";
+    EXTENSA_ASSERT(fs::create_directories(mm_dir));
+    fs::copy_file(s2_dir / "consolidated-00001-of-00001.safetensors",
+                  mm_dir / "consolidated-00001-of-00001.safetensors");
+    write_synthetic_pixtral_shard(mm_dir / "vision-00002.safetensors", /*text_dim=*/1024u);
+    {
+        std::string params_str(s2_suite_params);
+        const size_t pos = params_str.rfind('}');
+        EXTENSA_ASSERT(pos != std::string::npos);
+        params_str.insert(pos, R"(,"vision_encoder":{"hidden_size":128,"intermediate_size":256,)"
+                               R"("num_hidden_layers":1,"num_attention_heads":2,"num_channels":3,)"
+                               R"("patch_size":4,"spatial_merge_size":2,"max_image_size":64,)"
+                               R"("rope_theta":10000.0,"add_pre_mm_projector_layer_norm":true,)"
+                               R"("projector_gelu_tanh_approximate":true,"image_token_id":10,)"
+                               R"("image_break_token_id":12,"image_end_token_id":13})");
+        std::ofstream pf(mm_dir / "params.json", std::ios::binary);
+        pf << params_str;
+        EXTENSA_ASSERT(pf);
+    }
+
+    auto make_image = [](uint32_t seed) {
+        RgbImage img;
+        img.width = 16u;
+        img.height = 16u;
+        img.pixels.resize(16u * 16u * 3u);
+        for (size_t i = 0; i < img.pixels.size(); ++i)
+            img.pixels[i] = static_cast<uint8_t>((i * (37u + seed * 13u) + seed * 71u) & 0xFFu);
+        return img;
+    };
+    const RgbImage img_a = make_image(1u);
+    const RgbImage img_b = make_image(2u);
+
+    // 16-token pure-text system prefix (matches chunk_tokens=16 for bit-exact parity; avoids vision IDs 10/12/13).
+    const std::vector<int32_t> sys_toks{21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36};
+    std::vector<int32_t> mm_prompt_a = sys_toks;
+    mm_prompt_a.insert(mm_prompt_a.end(), {10, 101, 102, 103, 104});
+    std::vector<int32_t> text_prompt_b = sys_toks;
+    text_prompt_b.insert(text_prompt_b.end(), {201, 202, 203, 204, 205, 206});
+    std::vector<int32_t> mm_prompt_c = sys_toks;
+    mm_prompt_c.insert(mm_prompt_c.end(), {10, 301, 302, 303, 304});
+    std::vector<int32_t> mm_prompt_d = sys_toks;
+    mm_prompt_d.insert(mm_prompt_d.end(), {10, 401, 402, 403, 404});
+
+    std::string err;
+    EngineOptions opt;
+    opt.ctx_tokens = 256;
+    opt.chunk_tokens = 16;
+    opt.draft_k = 0;
+    opt.dense_mode = DenseQuantMode::SelectiveS2;
+    opt.elastic_kv = true;
+    opt.cache_slots = 60;
+    opt.prefix_cache_ram_bytes = 64ull << 20;
+
+    // Cold ground-truth logits for pure-text Turn 2, img_b Turn 3, and img_a Turn 4.
+    std::vector<float> gold_text_b, gold_mm_c, gold_mm_d;
+    {
+        Mistral5Engine ref;
+        ref.set_deterministic_prefill(true);
+        EXTENSA_ASSERT_MSG(ref.init(mm_dir.string(), opt, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ref.init_vision(mm_dir.string(), err), err.c_str());
+        EXTENSA_ASSERT_MSG(ref.prefill(text_prompt_b, err) && ref.copy_logits_to_host(gold_text_b, err), err.c_str());
+
+        std::vector<int32_t> exp;
+        uint32_t cached = 0u;
+        EXTENSA_ASSERT_MSG(ref.reset(err) && ref.clear_prefix_cache(false, &err), err.c_str());
+        EXTENSA_ASSERT_MSG(ref.prefill_multimodal_cached(mm_prompt_c, {img_b}, exp, cached, err, 0u) &&
+                               ref.copy_logits_to_host(gold_mm_c, err),
+                           err.c_str());
+
+        EXTENSA_ASSERT_MSG(ref.reset(err) && ref.clear_prefix_cache(false, &err), err.c_str());
+        EXTENSA_ASSERT_MSG(ref.prefill_multimodal_cached(mm_prompt_d, {img_a}, exp, cached, err, 0u) &&
+                               ref.copy_logits_to_host(gold_mm_d, err),
+                           err.c_str());
+    }
+
+    Mistral5Engine eng;
+    eng.set_deterministic_prefill(true);
+    EXTENSA_ASSERT_MSG(eng.init(mm_dir.string(), opt, err), err.c_str());
+    EXTENSA_ASSERT_MSG(eng.init_vision(mm_dir.string(), err), err.c_str());
+
+    // Turn 1: Multimodal prompt A with sys_prefix_hint = 16 -> must capture pure-text Root at pos=16.
+    std::vector<int32_t> exp_a;
+    uint32_t cached_a = 0u;
+    EXTENSA_ASSERT_MSG(eng.prefill_multimodal_cached(mm_prompt_a, {img_a}, exp_a, cached_a, err,
+                                                     /*sys_prefix_hint=*/16u),
+                       err.c_str());
+    EXTENSA_ASSERT(cached_a == 0u && eng.engine_state() == EngineState::Clean);
+
+    // Turn 2: Pure-text prompt B sharing sys_toks[0..16) MUST hit the Root checkpoint bit-exactly.
+    uint32_t cached_b = 0u;
+    std::vector<float> got_text_b;
+    EXTENSA_ASSERT_MSG(eng.prefill_cached(text_prompt_b, cached_b, err, /*sys_prefix_hint=*/16u) &&
+                           eng.copy_logits_to_host(got_text_b, err),
+                       err.c_str());
+    EXTENSA_ASSERT(cached_b == 16u && eng.radix_lcp() == 16);
+    EXTENSA_ASSERT(count_f32_bit_diffs(got_text_b.data(), gold_text_b.data(), gold_text_b.size()) == 0u);
+
+    // Turn 3: Multimodal prompt C with DIFFERENT image B MUST hit the pure-text Root bit-exactly.
+    std::vector<int32_t> exp_c;
+    uint32_t cached_c = 0u;
+    std::vector<float> got_mm_c;
+    EXTENSA_ASSERT_MSG(eng.prefill_multimodal_cached(mm_prompt_c, {img_b}, exp_c, cached_c, err,
+                                                     /*sys_prefix_hint=*/16u) &&
+                           eng.copy_logits_to_host(got_mm_c, err),
+                       err.c_str());
+    EXTENSA_ASSERT(cached_c == 16u && eng.radix_lcp() == 16);
+    EXTENSA_ASSERT(count_f32_bit_diffs(got_mm_c.data(), gold_mm_c.data(), gold_mm_c.size()) == 0u);
+
+    // Turn 4: Multimodal prompt D with SAME image A + sys_prefix_hint > first_vision_idx (clamped to 0)
+    //         still hits the pure-text Root and matches cold gold bit-exactly.
+    std::vector<int32_t> exp_d;
+    uint32_t cached_d = 0u;
+    std::vector<float> got_mm_d;
+    EXTENSA_ASSERT_MSG(eng.prefill_multimodal_cached(mm_prompt_d, {img_a}, exp_d, cached_d, err,
+                                                     /*sys_prefix_hint=*/20u) &&
+                           eng.copy_logits_to_host(got_mm_d, err),
+                       err.c_str());
+    EXTENSA_ASSERT(cached_d == 16u);
+    EXTENSA_ASSERT(count_f32_bit_diffs(got_mm_d.data(), gold_mm_d.data(), gold_mm_d.size()) == 0u);
+
+    // Turn 5: Mid-multimodal cancellation marks engine Dirty and next multimodal turn auto-recovers cleanly.
+    struct MmCancel {
+        int calls{0};
+    } mc{};
+    CancelCheck mm_cancel{[](void* raw) -> bool {
+        auto* c = static_cast<MmCancel*>(raw);
+        return (++c->calls) >= 2;  // allow entry check, cancel during image encode / chunk loop
+    }, &mc};
+    std::vector<int32_t> exp_cancel;
+    uint32_t cached_cancel = 0u;
+    bool mm_was_cancelled = false;
+    EXTENSA_ASSERT(!eng.prefill_multimodal_cached(mm_prompt_c, {img_b}, exp_cancel, cached_cancel, err,
+                                                  /*sys_prefix_hint=*/16u, mm_cancel, &mm_was_cancelled));
+    EXTENSA_ASSERT(mm_was_cancelled && eng.engine_state() == EngineState::Dirty);
+    EXTENSA_ASSERT(!eng.forward_token(7, true, err));
+
+    std::vector<float> got_recover;
+    EXTENSA_ASSERT_MSG(eng.prefill_multimodal_cached(mm_prompt_c, {img_b}, exp_c, cached_c, err,
+                                                     /*sys_prefix_hint=*/16u) &&
+                           eng.copy_logits_to_host(got_recover, err),
+                       err.c_str());
+    EXTENSA_ASSERT(eng.engine_state() == EngineState::Clean && cached_c == 16u);
+    EXTENSA_ASSERT(count_f32_bit_diffs(got_recover.data(), gold_mm_c.data(), gold_mm_c.size()) == 0u);
+
+    std::printf("[PASS] M5 multimodal Root checkpoint bit-exact parity & dirty recovery (text, imgB, imgA: 0 bit diffs)\n");
+}
 } // namespace
 
 void test_mistral5_engine() {
@@ -1647,6 +1989,8 @@ void test_mistral5_engine() {
     run_prepared_wsw_canary_test(s2_dir);
     elastic_kv_paging_test(s2_dir);
     radix_prefix_cache_test(s2_dir);
+    engine_state_dirty_recovery_test(s2_dir);
+    multimodal_root_checkpoint_test(s2_dir);
     hot_k_q2_mtp_parity_test(s2_dir);
     dflash2_tlwu_parity_test(s2_dir);
     fs::remove_all(dir);

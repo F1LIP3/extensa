@@ -35,6 +35,48 @@
 #include "extensa/server/engine_iface.hpp"
 
 namespace extensa::models::mistral5 {
+
+// Explicit live GPU/KV/GDP state lifecycle (mirrors Qwen4Engine::EngineState).
+enum class EngineState : uint8_t {
+    Uninitialized = 0,
+    Clean,     // Live GDP/DSA/KV/drafter state matches history_ exactly
+    Mutating,  // Mid-mutation (prefill/forward/verify/restore/reset in progress)
+    Dirty,     // Partial/failed/cancelled mutation — MUST reset() before reuse or checkpointing
+};
+
+// Nested-safe RAII guard for GPU/KV state mutations. Any early/error return before commit() leaves state Dirty.
+class MutationGuard {
+  public:
+    explicit MutationGuard(EngineState& state, EngineState success_state = EngineState::Clean) noexcept
+        : state_(&state), success_state_(success_state), owned_(state != EngineState::Mutating) {
+        if (owned_) *state_ = EngineState::Mutating;
+    }
+    MutationGuard(const MutationGuard&) = delete;
+    MutationGuard& operator=(const MutationGuard&) = delete;
+    ~MutationGuard() {
+        if (state_ != nullptr) *state_ = EngineState::Dirty;
+    }
+
+    void commit() noexcept {
+        if (state_ != nullptr) {
+            if (owned_ && *state_ == EngineState::Mutating) *state_ = success_state_;
+            state_ = nullptr;
+        }
+    }
+
+    void commit_as(EngineState s) noexcept {
+        if (state_ != nullptr) {
+            if (owned_) *state_ = s;
+            state_ = nullptr;
+        }
+    }
+
+  private:
+    EngineState* state_{nullptr};
+    EngineState success_state_{EngineState::Clean};
+    bool owned_{true};
+};
+
 struct EngineOptions {
     uint32_t ctx_tokens = 16384;
     uint32_t cache_slots = UINT32_MAX;
@@ -71,6 +113,7 @@ class Mistral5Engine {
     bool init(const std::string&, const EngineOptions&, std::string&);
     const Mistral5MemoryPlan& plan() const { return plan_; }
     const Mistral5Config& config() const { return cfg_; }
+    EngineState engine_state() const noexcept { return engine_state_; }
     uint32_t max_ctx() const { return plan_.ctx_tokens; }
     int32_t current_pos() const { return static_cast<int32_t>(history_.size()); }
     uint32_t active_expert_slots() const { return plan_.expert_cache_slots; }
@@ -193,6 +236,7 @@ class Mistral5Engine {
     bool capture_dflash_ring_host(std::vector<uint8_t>& out_ring, std::string& err);
     bool restore_dflash_ring_host(const uint8_t* data, uint64_t bytes, std::string& err);
     uint64_t workspace(uint8_t*);
+    bool ensure_operable_state(std::string& err) const;
     bool linear(const Matrix&, const float*, float*, uint32_t, std::string&, void* stream = nullptr,
                 const extensa::ops::Q8_1Vec* x_q8 = nullptr, const float* x_rht = nullptr);
     bool run(std::span<const int32_t>, bool, std::string&);
@@ -346,6 +390,7 @@ class Mistral5Engine {
     uint32_t* pin_pair_pos_{nullptr};
     float* pin_pair_w_{nullptr};
     bool serial_{}, dma_{}, cpu_pending_{}, logits_valid_{}, deterministic_prefill_{};
+    EngineState engine_state_{EngineState::Uninitialized};
     // Opt-in hybrid cold-miss execution (EXTENSA_M5_DMA_CPU_MISS): DMA mode keeps its pinned host
     // store and VRAM expert cache, but cold misses are computed on the CPU pool next to GPU hits.
     bool dma_cpu_miss_{};
