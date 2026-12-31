@@ -67,6 +67,13 @@ void require(bool cond, const std::string& msg) {
     if (!cond) throw std::runtime_error("test_mistral5_tiering_cpu: " + msg);
 }
 
+// Portable Gaussian draw from raw mt19937 words (identical across libstdc++, libc++, and MSVC STL).
+float portable_normal(std::mt19937& rng) {
+    const double u1 = (static_cast<double>(rng()) + 0.5) / 4294967296.0;
+    const double u2 = (static_cast<double>(rng()) + 0.5) / 4294967296.0;
+    return static_cast<float>(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.28318530717958647692 * u2));
+}
+
 inline uint8_t pack2(uint8_t lo, uint8_t hi) {
     return static_cast<uint8_t>((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
 }
@@ -89,10 +96,9 @@ std::vector<uint8_t> make_raw_expert(uint32_t latent, uint32_t inter, uint32_t s
     const size_t w2_sc_bytes = static_cast<size_t>(latent) * (inter / 32u);
     std::vector<uint8_t> slot(slot_bytes, 0u);
     std::mt19937 rng(seed);
-    std::uniform_int_distribution<uint32_t> nib(0u, 15u);
 
     for (size_t i = 0u; i < w1_bytes; ++i) {
-        slot[i] = pack2(static_cast<uint8_t>(nib(rng)), static_cast<uint8_t>(nib(rng)));
+        slot[i] = pack2(static_cast<uint8_t>(rng() & 0x0Fu), static_cast<uint8_t>(rng() & 0x0Fu));
     }
     constexpr std::array<uint8_t, 4> realistic_sc{125u, 126u, 127u, 128u};
     constexpr std::array<uint8_t, 5> edge_sc{0u, 1u, 127u, 140u, 255u};
@@ -104,7 +110,7 @@ std::vector<uint8_t> make_raw_expert(uint32_t latent, uint32_t inter, uint32_t s
 
     uint8_t* w2 = slot.data() + w1_bytes + w1_sc_bytes;
     for (size_t i = 0u; i < w2_bytes; ++i) {
-        w2[i] = pack2(static_cast<uint8_t>(nib(rng)), static_cast<uint8_t>(nib(rng)));
+        w2[i] = pack2(static_cast<uint8_t>(rng() & 0x0Fu), static_cast<uint8_t>(rng() & 0x0Fu));
     }
     uint8_t* w2_sc = w2 + w2_bytes;
     for (size_t i = 0u; i < w2_sc_bytes; ++i) {
@@ -834,7 +840,7 @@ void test_compact_isa_and_grouped_verify_parity() {
     std::vector<float> weights{0.4f, -0.7f, 1.25f, 0.35f, -0.45f, 0.9f};
 
     for (uint32_t e = 0u; e < E; ++e) {
-        raws[e] = make_raw_expert(L, H, 1000u + e, 11u * e, true, e == 0u);
+        raws[e] = make_raw_expert(L, H, 1000u + e, 11u * e, true, false);
         comps[e].resize(compact_mxfp4_max_bytes(L, H));
         const size_t n = compact_mxfp4_encode(raws[e].data(), L, H, comps[e].data(), comps[e].size());
         require(n > 0u, "compact encode failed in parity test");
@@ -843,9 +849,8 @@ void test_compact_isa_and_grouped_verify_parity() {
     }
 
     std::mt19937 rng(4242u);
-    std::normal_distribution<float> dist(0.0f, 1.0f);
     std::vector<float> x_batch(static_cast<size_t>(B) * L);
-    for (float& v : x_batch) v = dist(rng);
+    for (float& v : x_batch) v = portable_normal(rng);
 
     // FP64 gold for weighted sum across all E experts for each token b.
     std::vector<double> gold(static_cast<size_t>(B) * L, 0.0);
@@ -940,6 +945,47 @@ void test_compact_isa_and_grouped_verify_parity() {
         std::cout << "[grouped-hm_all] isa=" << cpu_mxfp4_isa_name(isa)
                   << " bit_diffs_vs_B1=" << bit_diffs << " (0-ULP exact)\n";
         require(bit_diffs == 0u, "fused hm_all grouped verify is not 0-ULP bit-exact vs B=1 reference!");
+    }
+
+    // 3) Dedicated UE8M0 edge-scale ({0, 1, 127, 140=8192, 255}) compact parity check:
+    //    exact FP32 W1 verifies lossless scale-palette unpacking (>0.99999) + 0-ULP 1T==4T determinism.
+    {
+        auto edge_raw = make_raw_expert(L, H, 1999u, 17u, false, true);
+        std::vector<uint8_t> edge_comp(compact_mxfp4_max_bytes(L, H));
+        const size_t en = compact_mxfp4_encode(edge_raw.data(), L, H, edge_comp.data(), edge_comp.size());
+        require(en > 0u, "edge-scale compact encode failed");
+        edge_comp.resize(en);
+        const uint8_t* ep = edge_comp.data();
+        const float ew = 0.75f;
+        const auto edge_gold = fp64_eval_expert(edge_raw.data(), x_batch.data(), L, H, 16.0f);
+        std::vector<double> edge_gold_w(L);
+        for (uint32_t o = 0u; o < L; ++o) edge_gold_w[o] = static_cast<double>(ew) * edge_gold[o];
+
+        const char* prev_exact = std::getenv("EXTENSA_CPU_MXFP4_EXACT_W1");
+        const std::string saved_exact = prev_exact ? prev_exact : "";
+        const bool had_exact = prev_exact != nullptr;
+        struct RestoreExactEnv {
+            bool had;
+            std::string val;
+            ~RestoreExactEnv() {
+                if (had) extensa::compat::set_env("EXTENSA_CPU_MXFP4_EXACT_W1", val.c_str());
+                else extensa::compat::unset_env("EXTENSA_CPU_MXFP4_EXACT_W1");
+            }
+        } exact_guard{had_exact, saved_exact};
+        extensa::compat::set_env("EXTENSA_CPU_MXFP4_EXACT_W1", "1");
+        for (CpuMxfp4Isa isa : {CpuMxfp4Isa::Scalar, CpuMxfp4Isa::Avx2Fma,
+                                CpuMxfp4Isa::AvxVnni, CpuMxfp4Isa::Avx512Vnni}) {
+            if (!cpu_mxfp4_isa_supported(isa)) continue;
+            CpuMxfp4Pool p1(isa), p4(isa);
+            p1.init(1u, isa);
+            p4.init(4u, isa);
+            std::vector<float> y1(L), y4(L);
+            p1.compute_compact(&ep, &ew, 1u, x_batch.data(), y1.data(), 1u, L, H);
+            p4.compute_compact(&ep, &ew, 1u, x_batch.data(), y4.data(), 1u, L, H);
+            require(y1 == y4, "edge-scale compact 1T vs 4T not 0-ULP bit-exact!");
+            const double ecos = cosine_sim(y1, edge_gold_w);
+            require(ecos > 0.99999, "edge-scale exact_w1 compact cosine below 0.99999");
+        }
     }
 }
 

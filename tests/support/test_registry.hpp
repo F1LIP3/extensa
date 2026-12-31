@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <span>
 #include <string_view>
 
@@ -83,10 +84,24 @@ inline int run_tests(int argc, char** argv, std::span<const TestCase> cases,
         std::printf("[RUN] [%s] %s\n", tag, test.name);
         std::fflush(stdout);
         const auto start = std::chrono::steady_clock::now();
-        const bool ok = test.run();
+        bool ok = false;
+        try {
+            ok = test.run();
+        } catch (const std::exception& e) {
+            std::fflush(stdout);
+            std::fprintf(stderr, "[ERROR] %s threw std::exception: %s\n", test.name, e.what());
+            std::fflush(stderr);
+            ok = false;
+        } catch (...) {
+            std::fflush(stdout);
+            std::fprintf(stderr, "[ERROR] %s threw unknown exception\n", test.name);
+            std::fflush(stderr);
+            ok = false;
+        }
         const auto elapsed = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start);
         std::printf("[%s] %s (%.3f ms)\n", ok ? "PASS" : "FAIL", test.name, elapsed.count());
+        std::fflush(stdout);
         if (ok) ++passed;
     }
 

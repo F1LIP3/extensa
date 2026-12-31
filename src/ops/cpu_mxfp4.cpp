@@ -1776,6 +1776,8 @@ bool cpu_mxfp4_isa_supported(CpuMxfp4Isa isa) {
     cpu_nvfp4_detail::query_cpuid(7u, 0u, eax7, ebx7, ecx7, edx7);
     const bool has_avx2 = (ebx7 & (1u << 5)) != 0u;
     const bool has_avx512f = (ebx7 & (1u << 16)) != 0u;
+    const bool has_avx512dq = (ebx7 & (1u << 17)) != 0u;
+    const bool has_avx512cd = (ebx7 & (1u << 28)) != 0u;
     const bool has_avx512bw = (ebx7 & (1u << 30)) != 0u;
     const bool has_avx512vl = (ebx7 & (1u << 31)) != 0u;
     const bool has_avx512vnni = (ecx7 & (1u << 11)) != 0u;
@@ -1791,7 +1793,8 @@ bool cpu_mxfp4_isa_supported(CpuMxfp4Isa isa) {
         case CpuMxfp4Isa::AvxVnni:
             return has_avx2 && has_avx_vnni;
         case CpuMxfp4Isa::Avx512Vnni:
-            return os_avx512 && has_avx512f && has_avx512bw && has_avx512vl && has_avx512vnni;
+            return os_avx512 && has_avx512f && has_avx512dq && has_avx512cd &&
+                   has_avx512bw && has_avx512vl && has_avx512vnni;
         default:
             return false;
     }

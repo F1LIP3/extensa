@@ -1600,6 +1600,15 @@ bool SafetensorsColdReader::fetch_raw_canonical_parallel(const uint32_t* gids,
 
     auto win_worker = [](uint32_t, uint8_t*, void* raw) {
         auto& c = *static_cast<WinCtx*>(raw);
+        std::vector<HANDLE> local_handles(c.self->shard_paths_.size(), INVALID_HANDLE_VALUE);
+        struct HandleCloser {
+            std::vector<HANDLE>& hs;
+            ~HandleCloser() {
+                for (HANDLE h : hs) {
+                    if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+                }
+            }
+        } closer{local_handles};
         while (!c.failed.load(std::memory_order_relaxed)) {
             if (c.cancel && c.cancel->load(std::memory_order_acquire)) {
                 if (!c.err_taken.exchange(true, std::memory_order_acq_rel)) c.first_err = "prefill cancelled";
@@ -1609,7 +1618,19 @@ bool SafetensorsColdReader::fetch_raw_canonical_parallel(const uint32_t* gids,
             const size_t idx = c.next_i.fetch_add(1u, std::memory_order_relaxed);
             if (idx >= c.spans->size()) break;
             const ParSpan& sp = (*c.spans)[idx];
-            HANDLE h = static_cast<HANDLE>(c.self->buffered_handles_[sp.shard_idx]);
+            HANDLE h = local_handles[sp.shard_idx];
+            if (h == INVALID_HANDLE_VALUE) {
+                h = ::CreateFileA(c.self->shard_paths_[sp.shard_idx].c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                if (h == INVALID_HANDLE_VALUE) {
+                    if (!c.err_taken.exchange(true, std::memory_order_acq_rel)) {
+                        c.first_err = "SafetensorsColdReader::fetch_raw_canonical_parallel: CreateFileA failed";
+                    }
+                    c.failed.store(true, std::memory_order_release);
+                    return;
+                }
+                local_handles[sp.shard_idx] = h;
+            }
             size_t done = 0u;
             while (done < sp.nbytes) {
                 const uint64_t cur_off = sp.file_off + done;

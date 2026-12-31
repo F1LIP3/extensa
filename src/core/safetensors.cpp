@@ -678,12 +678,25 @@ bool SafeTensorsArchive::read_spans_parallel(uint32_t shard_index,
     std::atomic<bool> err_taken{false};
     std::string first_err;
     auto worker = [&]() {
+        HANDLE wh = ::CreateFileA(shard.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (wh == INVALID_HANDLE_VALUE) {
+            if (!err_taken.exchange(true, std::memory_order_acq_rel)) {
+                first_err = "CreateFileA(" + shard.path + ") failed: " + compat::win32_error_string(::GetLastError());
+            }
+            failed.store(true, std::memory_order_release);
+            return;
+        }
+        struct HandleGuard {
+            HANDLE h;
+            ~HandleGuard() { ::CloseHandle(h); }
+        } guard{wh};
         while (!failed.load(std::memory_order_relaxed)) {
             const size_t i = next_i.fetch_add(1, std::memory_order_relaxed);
             if (i >= spans.size()) break;
             if (spans[i].nbytes == 0) continue;
             std::string lerr;
-            if (!win32_pread_exact(h, spans[i].dst, spans[i].nbytes, spans[i].file_off, lerr)) {
+            if (!win32_pread_exact(wh, spans[i].dst, spans[i].nbytes, spans[i].file_off, lerr)) {
                 if (!err_taken.exchange(true, std::memory_order_acq_rel)) first_err = std::move(lerr);
                 failed.store(true, std::memory_order_release);
                 return;
