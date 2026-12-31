@@ -346,6 +346,70 @@ bool SafeTensorsArchive::open(const std::string& model_dir, std::string& err) {
     return true;
 }
 
+bool SafeTensorsArchive::open_preindexed(const std::vector<std::string>& shard_paths,
+                                         std::vector<TensorInfo> tensors,
+                                         std::string& err) {
+    close();
+    shards_.reserve(shard_paths.size());
+    for (const auto& path : shard_paths) {
+        ShardMapping sm;
+        sm.path = path;
+#ifdef _WIN32
+        HANDLE h = ::CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            err = "CreateFileA(" + path + ") failed: " + compat::win32_error_string(::GetLastError());
+            close();
+            return false;
+        }
+        LARGE_INTEGER fsz{};
+        if (!::GetFileSizeEx(h, &fsz) || fsz.QuadPart < 0) {
+            const DWORD gle = ::GetLastError();
+            ::CloseHandle(h);
+            err = "GetFileSizeEx(" + path + ") failed: " + compat::win32_error_string(gle);
+            close();
+            return false;
+        }
+        sm.file_handle = static_cast<void*>(h);
+        sm.file_size = static_cast<uint64_t>(fsz.QuadPart);
+#else
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            err = "open(" + path + ") failed: " + std::strerror(errno);
+            close();
+            return false;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0) {
+            const int saved = errno;
+            ::close(fd);
+            err = "fstat(" + path + ") failed: " + std::strerror(saved);
+            close();
+            return false;
+        }
+        sm.fd = fd;
+        sm.file_size = static_cast<uint64_t>(st.st_size);
+#endif
+        shards_.push_back(std::move(sm));
+    }
+
+    tensors_ = std::move(tensors);
+    index_.reserve(tensors_.size());
+    total_tensor_bytes_ = 0;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(tensors_.size()); ++i) {
+        const auto& t = tensors_[i];
+        if (t.shard_index >= shards_.size() || t.file_offset > shards_[t.shard_index].file_size ||
+            t.nbytes > shards_[t.shard_index].file_size - t.file_offset) {
+            err = "open_preindexed: tensor span out of range for " + t.name;
+            close();
+            return false;
+        }
+        index_.emplace(t.name, i);
+        total_tensor_bytes_ += t.nbytes;
+    }
+    return true;
+}
+
 bool SafeTensorsArchive::map_shard(uint32_t shard_index, std::string& err, bool willneed) {
     EXTENSA_ASSERT(shard_index < shards_.size());
     auto& s = shards_[shard_index];

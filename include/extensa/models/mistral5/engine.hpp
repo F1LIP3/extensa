@@ -230,6 +230,8 @@ class Mistral5Engine {
                     const server::JsonGrammarRunner* = nullptr, server::ToolChoiceRunner* = nullptr);
     bool shared_ffn(const Block&, uint32_t, std::string&);
     bool route(const Block&, const float*, uint32_t, uint32_t, std::string&);
+    bool route_begin_eager_3tier(const Block&, const float*, uint32_t, uint32_t, std::string&);
+    bool route_finish_eager_3tier(uint32_t, uint32_t, std::string&);
     bool route_hybrid_verify(uint32_t base, uint32_t layer, uint32_t n, std::string& err);
     bool ensure_doorbell_and_graphs_init(std::string& err);
     bool queue_doorbell_experts(const Block& b, const float* x, uint32_t layer, uint32_t n, std::string& err);
@@ -263,7 +265,12 @@ class Mistral5Engine {
     bool reclaim_slots(std::string&);
     bool lend_slots_3tier(uint32_t count, std::string& err);
     bool finish_3tier_bulk_refill(std::string& err);
-    bool run_bulk(std::span<const int32_t>, std::string&, CancelCheck, bool*);
+    struct BulkEmbedOverride {
+        const uint16_t* (*get_row)(void* ctx, uint32_t rel_idx){nullptr};
+        void* ctx{nullptr};
+    };
+    bool run_bulk(std::span<const int32_t>, std::string&, CancelCheck, bool*,
+                  const BulkEmbedOverride* embed_override = nullptr);
     struct PreparedMatrix {
         uint32_t rows{}, cols{};
         bool fp8{};
@@ -299,7 +306,22 @@ class Mistral5Engine {
     IoUringStore io_;
     extensa::ops::CpuMxfp4Pool cpu_;
     extensa::ops::BlasContext blas_;
-    void *stream_{}, *moe_aux_stream_{}, *copy_stream_{}, *evict_stream_{}, *ready_{}, *done_{}, *copied_{}, *evicted_{};
+    void *stream_{}, *moe_aux_stream_{}, *copy_stream_{}, *evict_stream_{}, *ready_{}, *done_{}, *copied_{},
+        *evicted_{}, *route_ready_{};
+    // Small pre-allocated pinned staging arena (~320 KiB) for eager 3-tier decode D2H/H2D
+    // (eliminates ~252 pageable host staging bounces per decode round).
+    PinnedArena decode_pin_;
+    uint32_t decode_pin_rows_{0u};
+    int32_t* pin_ids_{nullptr};
+    float* pin_weights_{nullptr};
+    float* pin_host_x_{nullptr};
+    float* pin_partial_{nullptr};
+    const uint8_t** pin_gpu_slots_{nullptr};
+    uint32_t* pin_gpu_off_{nullptr};
+    uint32_t* pin_gpu_cnt_{nullptr};
+    uint32_t* pin_pair_tok_{nullptr};
+    uint32_t* pin_pair_pos_{nullptr};
+    float* pin_pair_w_{nullptr};
     bool serial_{}, dma_{}, cpu_pending_{}, logits_valid_{}, deterministic_prefill_{};
     // Opt-in hybrid cold-miss execution (EXTENSA_M5_DMA_CPU_MISS): DMA mode keeps its pinned host
     // store and VRAM expert cache, but cold misses are computed on the CPU pool next to GPU hits.
@@ -401,6 +423,13 @@ class Mistral5Engine {
     static constexpr uint32_t kDraftTopK = 16, kSampleTopK = 64, kMaxWindow = 32, kGateRounds = 16;
     static constexpr uint32_t kQ2LmheadMaxBatch = 8, kQ2LmheadMaxCand = 512;
     extensa::kit::LookupDrafterAdapter lookup_drafter_;
+    extensa::kit::ShadowViewSam shadow_sam_;
+    extensa::kit::SamSkipController sam_skip_greedy_{};
+    extensa::kit::SamSkipController sam_skip_stoch_{};
+    std::string model_dir_;
+    std::shared_ptr<extensa::tokenizer::TiktokenTokenizer> shadow_tok_;
+    bool shadow_tok_attempted_{false};
+    const extensa::tokenizer::TiktokenTokenizer* ensure_shadow_tokenizer();
     extensa::kit::CrossRequestSuffixCache suffix_cache_{};
     std::string suffix_cache_path_;
     uint32_t suffix_cache_save_interval_{64u};
@@ -510,5 +539,8 @@ class Mistral5Engine {
   private:
     bool host_ram_experts_disabled() const noexcept;
     std::unique_ptr<PixtralVisionEncoder> vision_;
+    bool vision_index_cached_{false};
+    std::vector<std::string> cached_vision_shards_;
+    std::vector<TensorInfo> cached_vision_tensors_;
 };
 } // namespace extensa::models::mistral5

@@ -5,6 +5,7 @@
 #include "extensa/ops/philox.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/tool_choice.hpp"
+#include "extensa/tokenizer/tiktoken_bpe.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -33,6 +34,8 @@ struct DecodeRoundScratch {
     double nvme_miss_ms{0.0};
     SteadyClock::time_point cpu_submit_ts{};
     bool cpu_timer_active{false};
+    bool route_uses_pin{false};
+    bool cpu_partial_in_pin{false};
 
     std::vector<extensa::kit::ExpertTierManager::RouteHit> vram_hits;
     std::vector<extensa::kit::ExpertTierManager::RouteHit> ram_hits;
@@ -393,6 +396,58 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
     return linear(b.wo, out_, delta_, n, err);
 }
 
+bool Mistral5Engine::route_begin_eager_3tier(const Block& b, const float* x, uint32_t /*layer*/, uint32_t n,
+                                             std::string& err) {
+    const auto& m = cfg_.moe;
+    gpu::Q8_1Vec rq{};
+    const gpu::Q8_1Vec* rq_ptr = nullptr;
+    if (&b != &mtp_ && x == route_x_ && !bulk_n_ && route_x_q8_buf_ && gpu::q6_dp4a_enabled() &&
+        (n == 1u || (verifying_ && n <= 8u))) {
+        rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, n, cfg_.dim, false);
+        rq_ptr = &rq;
+    }
+    const float* rx_rht = (&b != &mtp_ && x == route_x_ && !bulk_n_) ? route_x_rht_ : nullptr;
+    const auto space =
+        m.router_bias_space == RouterBiasSpace::Score ? ops::RouterBiasSpace::Score : ops::RouterBiasSpace::Logit;
+    const size_t need_pairs = static_cast<size_t>(n) * m.top_k;
+    const size_t need_x = static_cast<size_t>(n) * m.expert_latent_dim;
+    const bool use_pin = (pin_ids_ != nullptr && n <= decode_pin_rows_);
+    round_scratch().route_uses_pin = use_pin;
+
+    int32_t* ids_dst = use_pin ? pin_ids_ : ids_.data();
+    float* w_dst = use_pin ? pin_weights_ : weights_.data();
+    float* x_dst = use_pin ? pin_host_x_ : host_x_.data();
+    if (!use_pin) {
+        if (ids_.size() < need_pairs)
+            ids_.resize(need_pairs);
+        if (weights_.size() < need_pairs)
+            weights_.resize(need_pairs);
+        if (host_x_.size() < need_x)
+            host_x_.resize(need_x);
+        ids_dst = ids_.data();
+        w_dst = weights_.data();
+        x_dst = host_x_.data();
+    }
+    if (!ops::router_gemv_topk_m5(b.gate, b.bias, x, router_, routes_, route_w_, n, m.num_experts, m.top_k, cfg_.dim,
+                                  space, m.routed_scale, stream_, err) ||
+        !linear(b.down, x, latent_, n, err, stream_, rq_ptr, rx_rht) ||
+        !cuda_copy_d2h_async(ids_dst, routes_, 4ull * need_pairs, stream_, err) ||
+        !cuda_copy_d2h_async(w_dst, route_w_, 4ull * need_pairs, stream_, err) ||
+        !cuda_copy_d2h_async(x_dst, latent_, 4ull * need_x, stream_, err) ||
+        !cuda_event_record(route_ready_, stream_, err))
+        return false;
+    return true;
+}
+
+bool Mistral5Engine::route_finish_eager_3tier(uint32_t layer, uint32_t n, std::string& err) {
+    // Wait ONLY for router + b.down + pinned D2H to finish while GPU concurrently executes
+    // mix_gdp/mix_dsa + wide_write_dual_read_rmsnorm + shared_ffn on stream_!
+    if (!cuda_event_sync(route_ready_, err))
+        return false;
+    const uint32_t base = cfg_.expert_slot_id(layer, 0);
+    return route_hybrid_verify(base, layer, n, err);
+}
+
 bool Mistral5Engine::route(const Block& b, const float* x, uint32_t layer, uint32_t n, std::string& err) {
     if (&b == &mtp_ && mtp_hot_quant_active_ && mtp_hot_plan_.format != MtpExpertQuantFormat::MxFp4)
         return mtp_route_hot_q2_q3(x, err);
@@ -412,6 +467,7 @@ bool Mistral5Engine::route(const Block& b, const float* x, uint32_t layer, uint3
     const auto space =
         m.router_bias_space == RouterBiasSpace::Score ? ops::RouterBiasSpace::Score : ops::RouterBiasSpace::Logit;
     const size_t need_pairs = static_cast<size_t>(n) * m.top_k;
+    round_scratch().route_uses_pin = false;
     if (weights_.size() < need_pairs)
         weights_.resize(need_pairs);
     if (!ops::router_gemv_topk_m5(b.gate, b.bias, x, router_, routes_, route_w_, n, m.num_experts, m.top_k, cfg_.dim,
@@ -461,6 +517,8 @@ bool Mistral5Engine::route_hybrid_verify(uint32_t base, uint32_t layer, uint32_t
     const bool single_tile = (n <= tile_cap);
     auto s = moe_aux_stream_;
     auto& sc = round_scratch();
+    const bool use_pin = sc.route_uses_pin && single_tile && pin_ids_ != nullptr && n <= decode_pin_rows_;
+    sc.cpu_partial_in_pin = false;
 
     if (three_tier_compact_ && ram_resident_mask_.size() < E)
         ram_resident_mask_.resize(E);
@@ -468,8 +526,8 @@ bool Mistral5Engine::route_hybrid_verify(uint32_t base, uint32_t layer, uint32_t
     for (uint32_t t = 0u; t < n; t += tile_cap) {
         const uint32_t rows = std::min(tile_cap, n - t);
         const uint32_t pairs = rows * k;
-        const int32_t* ids_tile = ids_.data() + static_cast<size_t>(t) * k;
-        const float* weights_tile = weights_.data() + static_cast<size_t>(t) * k;
+        const int32_t* ids_tile = (use_pin ? pin_ids_ : ids_.data()) + static_cast<size_t>(t) * k;
+        const float* weights_tile = (use_pin ? pin_weights_ : weights_.data()) + static_cast<size_t>(t) * k;
 
         if (!single_tile && (three_tier_compact_ || !dma_ || dma_cpu_miss_)) {
             const size_t need_x = static_cast<size_t>(rows) * L;
@@ -518,15 +576,32 @@ bool Mistral5Engine::route_hybrid_verify(uint32_t base, uint32_t layer, uint32_t
                 sc.inv_pair_pos[orig] = dst;
                 sc.hit_weights[orig] = hybrid_route_plan_.gpu_pair_w[dst];
             }
-            if (!cuda_copy_h2d_async(unique_, hybrid_route_plan_.gpu_unique_slots.data(),
-                                     sizeof(const uint8_t*) * u_gpu, s, err) ||
-                !cuda_copy_h2d_async(off_, hybrid_route_plan_.gpu_unique_off.data(), sizeof(uint32_t) * u_gpu, s, err) ||
-                !cuda_copy_h2d_async(count_, hybrid_route_plan_.gpu_unique_cnt.data(), sizeof(uint32_t) * u_gpu, s,
-                                     err) ||
-                !cuda_copy_h2d_async(pair_tok_, hybrid_route_plan_.gpu_pair_tok.data(), sizeof(uint32_t) * gpu_pairs, s,
-                                     err) ||
-                !cuda_copy_h2d_async(pair_pos_, sc.inv_pair_pos.data(), sizeof(uint32_t) * pairs, s, err) ||
-                !cuda_copy_h2d_async(pair_w_, sc.hit_weights.data(), sizeof(float) * pairs, s, err) ||
+            const void* src_slots = hybrid_route_plan_.gpu_unique_slots.data();
+            const void* src_off = hybrid_route_plan_.gpu_unique_off.data();
+            const void* src_cnt = hybrid_route_plan_.gpu_unique_cnt.data();
+            const void* src_ptok = hybrid_route_plan_.gpu_pair_tok.data();
+            const void* src_ppos = sc.inv_pair_pos.data();
+            const void* src_pw = sc.hit_weights.data();
+            if (use_pin && pin_gpu_slots_ != nullptr) {
+                std::memcpy(pin_gpu_slots_, src_slots, sizeof(const uint8_t*) * u_gpu);
+                std::memcpy(pin_gpu_off_, src_off, sizeof(uint32_t) * u_gpu);
+                std::memcpy(pin_gpu_cnt_, src_cnt, sizeof(uint32_t) * u_gpu);
+                std::memcpy(pin_pair_tok_, src_ptok, sizeof(uint32_t) * gpu_pairs);
+                std::memcpy(pin_pair_pos_, src_ppos, sizeof(uint32_t) * pairs);
+                std::memcpy(pin_pair_w_, src_pw, sizeof(float) * pairs);
+                src_slots = pin_gpu_slots_;
+                src_off = pin_gpu_off_;
+                src_cnt = pin_gpu_cnt_;
+                src_ptok = pin_pair_tok_;
+                src_ppos = pin_pair_pos_;
+                src_pw = pin_pair_w_;
+            }
+            if (!cuda_copy_h2d_async(unique_, src_slots, sizeof(const uint8_t*) * u_gpu, s, err) ||
+                !cuda_copy_h2d_async(off_, src_off, sizeof(uint32_t) * u_gpu, s, err) ||
+                !cuda_copy_h2d_async(count_, src_cnt, sizeof(uint32_t) * u_gpu, s, err) ||
+                !cuda_copy_h2d_async(pair_tok_, src_ptok, sizeof(uint32_t) * gpu_pairs, s, err) ||
+                !cuda_copy_h2d_async(pair_pos_, src_ppos, sizeof(uint32_t) * pairs, s, err) ||
+                !cuda_copy_h2d_async(pair_w_, src_pw, sizeof(float) * pairs, s, err) ||
                 !gpu::mxfp4_experts_grouped_decode_tc(unique_, off_, count_, u_gpu, pair_tok_, pair_pos_, pair_w_,
                                                       lat_src, experts_, gpu_dst, rows, k, layout_,
                                                       cfg_.squared_relu_tanh_clamp_scale, s, err, true, nullptr))
@@ -571,16 +646,22 @@ bool Mistral5Engine::route_hybrid_verify(uint32_t base, uint32_t layer, uint32_t
                 }
 
                 const size_t out_floats = static_cast<size_t>(rows) * L;
-                if (partial_.size() < out_floats)
-                    partial_.resize(out_floats);
+                const float* cpu_x_src = use_pin ? pin_host_x_ : host_x_.data();
+                float* cpu_y_dst = (use_pin && single_tile && pin_partial_ != nullptr) ? pin_partial_ : partial_.data();
+                if (!use_pin || !single_tile || pin_partial_ == nullptr) {
+                    if (partial_.size() < out_floats)
+                        partial_.resize(out_floats);
+                    cpu_y_dst = partial_.data();
+                }
 
                 if (single_tile && u_cpu <= gpu::kCpuMxfp4MaxGroupedExperts) {
                     sc.cpu_submit_ts = SteadyClock::now();
                     sc.cpu_timer_active = true;
+                    sc.cpu_partial_in_pin = (cpu_y_dst == pin_partial_);
                     cpu_.submit_grouped_compact(
                         cpu_compact_ptrs_.data(), hybrid_route_plan_.cpu_unique_off.data(),
                         hybrid_route_plan_.cpu_unique_cnt.data(), u_cpu, hybrid_route_plan_.cpu_pair_tok.data(),
-                        hybrid_route_plan_.cpu_pair_w.data(), host_x_.data(), partial_.data(), rows, L, I,
+                        hybrid_route_plan_.cpu_pair_w.data(), cpu_x_src, cpu_y_dst, rows, L, I,
                         cfg_.squared_relu_tanh_clamp_scale);
                     cpu_pending_ = true;
                     if (serial_) {
@@ -589,24 +670,25 @@ bool Mistral5Engine::route_hybrid_verify(uint32_t base, uint32_t layer, uint32_t
                     }
                 } else {
                     const auto t_cpu0 = SteadyClock::now();
-                    std::fill_n(partial_.data(), out_floats, 0.0f);
+                    std::fill_n(cpu_y_dst, out_floats, 0.0f);
                     sc.cpu_chunk_partial.resize(out_floats);
                     for (uint32_t u0 = 0u; u0 < u_cpu; u0 += gpu::kCpuMxfp4MaxGroupedExperts) {
                         const uint32_t uc = std::min(gpu::kCpuMxfp4MaxGroupedExperts, u_cpu - u0);
-                        float* chunk_dst = (u0 == 0u) ? partial_.data() : sc.cpu_chunk_partial.data();
+                        float* chunk_dst = (u0 == 0u) ? cpu_y_dst : sc.cpu_chunk_partial.data();
                         cpu_.compute_grouped_compact(
                             cpu_compact_ptrs_.data() + u0, hybrid_route_plan_.cpu_unique_off.data() + u0,
                             hybrid_route_plan_.cpu_unique_cnt.data() + u0, uc,
                             hybrid_route_plan_.cpu_pair_tok.data(), hybrid_route_plan_.cpu_pair_w.data(),
-                            host_x_.data(), chunk_dst, rows, L, I, cfg_.squared_relu_tanh_clamp_scale);
+                            cpu_x_src, chunk_dst, rows, L, I, cfg_.squared_relu_tanh_clamp_scale);
                         if (u0 > 0u) {
                             for (size_t i = 0u; i < out_floats; ++i)
-                                partial_[i] += sc.cpu_chunk_partial[i];
+                                cpu_y_dst[i] += sc.cpu_chunk_partial[i];
                         }
                     }
                     sc.cpu_miss_ms +=
                         std::chrono::duration<double, std::milli>(SteadyClock::now() - t_cpu0).count();
                     if (single_tile) {
+                        sc.cpu_partial_in_pin = (cpu_y_dst == pin_partial_);
                         cpu_pending_ = true;
                     } else {
                         // Tiled short-prefill fallback: fold CPU partial into gpu_dst in exact FP32.
@@ -616,7 +698,7 @@ bool Mistral5Engine::route_hybrid_verify(uint32_t base, uint32_t layer, uint32_t
                             !cuda_stream_sync(s, err))
                             return false;
                         for (size_t i = 0u; i < out_floats; ++i)
-                            sc.gpu_tile_host[i] += partial_[i];
+                            sc.gpu_tile_host[i] += cpu_y_dst[i];
                         if (!cuda_copy_h2d_async(gpu_dst, sc.gpu_tile_host.data(), 4ull * out_floats, s, err))
                             return false;
                     }
@@ -729,8 +811,10 @@ bool Mistral5Engine::route_hybrid_verify(uint32_t base, uint32_t layer, uint32_t
     }
 
     if (three_tier_compact_ && single_tile && layer < cfg_.num_moe_layers) {
-        sc.record_layer_picks(layer, ids_.data(), n * k);
-        if (tier_mgr_.l3_lookahead_active() && layer + 3u < cfg_.num_moe_layers &&
+        sc.record_layer_picks(layer, use_pin ? pin_ids_ : ids_.data(), n * k);
+        // Only submit background L-3 lookahead when active SSD misses occurred in this round;
+        // when the working set is already warm (0 SSD misses), avoid waking background NVMe/CodecPool contention.
+        if (round_ssd_misses_ > 0u && tier_mgr_.l3_lookahead_active() && layer + 3u < cfg_.num_moe_layers &&
             layer + 3u < DecodeRoundScratch::kMaxLookaheadLayers && sc.prev_layer_cnt[layer + 3u] > 0u) {
             (void)tier_mgr_.submit_l3_lookahead(layer + 3u, sc.prev_layer_ids[layer + 3u].data(),
                                                 sc.prev_layer_cnt[layer + 3u]);
@@ -958,6 +1042,10 @@ bool Mistral5Engine::finish_doorbell_moe(const Block& b, size_t block_idx, uint3
         return false;
 
     auto up = b.up.bf ? b.up.bf : b.up_exact;
+    if (!up && b.up.q6_256.blocks && n <= 16u && (b.up.q6_256.cols % 256u == 0u)) {
+        return gpu::gemv_q6_256_batch_exact(b.up.q6_256, normalized_, x_, n, stream_, err) &&
+               vision_ops::add_residual_f32(x_, delta_, static_cast<uint64_t>(n) * cfg_.dim, stream_, err);
+    }
     if (!up) {
         if (b.up.mx.data) {
             if (!blas_.dequant_mxfp8_to_bf16(b.up.mx, ws_w_, stream_, err))
@@ -1032,7 +1120,7 @@ bool Mistral5Engine::pump_doorbell_layers(size_t begin, size_t end, uint32_t n, 
         sc.record_layer_picks(layer, ids_ptr, pairs);
 
         auto issue_layer_lookahead = [&]() {
-            if (tier_mgr_.l3_lookahead_active() && layer + 3u < cfg_.num_moe_layers &&
+            if (round_ssd_misses_ > 0u && tier_mgr_.l3_lookahead_active() && layer + 3u < cfg_.num_moe_layers &&
                 layer + 3u < DecodeRoundScratch::kMaxLookaheadLayers && sc.prev_layer_cnt[layer + 3u] > 0u) {
                 (void)tier_mgr_.submit_l3_lookahead(layer + 3u, sc.prev_layer_ids[layer + 3u].data(),
                                                     sc.prev_layer_cnt[layer + 3u]);
@@ -1161,11 +1249,14 @@ bool Mistral5Engine::launch_tail_promotions_async(void* wait_stream, std::string
 
     const uint32_t active_slots = tier_mgr_.active_vram_slots();
     uint32_t batch_cnt = 0u;
+    bool skipped_warm_demote = false;
     for (const auto& mv : promo_moves_) {
         if (batch_cnt >= kDoorbellPromoMaxMoves)
             break;
-        if (mv.demote_evicted_to_ram)
+        if (mv.demote_evicted_to_ram) {
+            skipped_warm_demote = true;
             continue;
+        }
         if (mv.promote_gid >= slots_.size() || mv.vram_slot >= active_slots)
             continue;
         if (tier_mgr_.tier_of(mv.promote_gid) != extensa::kit::ExpertTier::Ram)
@@ -1194,7 +1285,8 @@ bool Mistral5Engine::launch_tail_promotions_async(void* wait_stream, std::string
         doorbell_.promote_pending[batch_cnt++] = PendingPromoteMove{mv, live_handle, 0u};
     }
     if (batch_cnt == 0u) {
-        promoted_this_round_ = true;
+        if (!skipped_warm_demote)
+            promoted_this_round_ = true;
         return true;
     }
 
@@ -1864,15 +1956,24 @@ bool Mistral5Engine::finish_moe(const Block& b, uint32_t n, std::string& err, si
             if (nw > 0u)
                 cpu_.set_warm_list(warm_recs, nw);
         }
-        if (!cuda_copy_h2d_async(cpu_out_, partial_.data(), 4ull * n * layout_.latent_dim, stream_, err))
+        const float* partial_src = (sc.cpu_partial_in_pin && pin_partial_ != nullptr) ? pin_partial_ : partial_.data();
+        sc.cpu_partial_in_pin = false;
+        if (!cuda_copy_h2d_async(cpu_out_, partial_src, 4ull * n * layout_.latent_dim, stream_, err))
             return false;
         cpu = cpu_out_;
     }
     if ((n == 1 || verifying_ || three_tier_compact_ || (&b == &mtp_ && mtp_hot_quant_active_)) &&
         !cuda_stream_wait_event(stream_, done_, err))
         return false;
-    // The epilogue consumes BF16 weights. Expand only this layer's packed up projection (supports Q6_256/NVFP4/Q6/MXFP8).
+    // Direct Q6_256 up-projection epilogue for decode/verify (n <= 16): eliminates 28x per-round
+    // Q6_256 -> BF16 ws_w_ dequantization + 6 MiB BF16 write/readback (-336 MiB/round GDDR7, 0.000 KLD!).
     auto up = b.up.bf ? b.up.bf : b.up_exact;
+    if (!up && b.up.q6_256.blocks && n <= 16u && (b.up.q6_256.cols % 256u == 0u)) {
+        return ops::moe_latent_sum_rmsnorm_m5(gpu_, cpu, nullptr, b.latent_norm, normalized_, n,
+                                              layout_.latent_dim, cfg_.norm_eps, stream_, err) &&
+               gpu::gemv_q6_256_batch_exact(b.up.q6_256, normalized_, x_, n, stream_, err) &&
+               vision_ops::add_residual_f32(x_, delta_, static_cast<uint64_t>(n) * cfg_.dim, stream_, err);
+    }
     if (!up) {
         if (b.up.mx.data) {
             if (!blas_.dequant_mxfp8_to_bf16(b.up.mx, ws_w_, stream_, err))
@@ -1985,8 +2086,17 @@ bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
         if (!record_dflash2_block_tap(j, x_, n, err))
             return false;
     }
-    if (moe && !route(b, route_x_, desc.moe_index, n, err))
+    const uint32_t eager_tile_cap =
+        std::max<uint32_t>(1u, std::min<uint32_t>(window_rows(), gpu::kCpuMxfp4MaxVerifyBatch));
+    const bool eager_3tier_overlap =
+        moe && three_tier_compact_ && !doorbell_capturing_ && !gpu_route_ && !serial_ && !bulk_n_ &&
+        (n <= eager_tile_cap) && (route_ready_ != nullptr);
+    if (eager_3tier_overlap) {
+        if (!route_begin_eager_3tier(b, route_x_, desc.moe_index, n, err))
+            return false;
+    } else if (moe && !route(b, route_x_, desc.moe_index, n, err)) {
         return false;
+    }
     if (!(b.state ? mix_gdp(b, n, err) : mix_dsa(b, n, current_pos(), err)))
         return false;
     if (desc.ffn == FfnKind::None)
@@ -2016,6 +2126,8 @@ bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
             return false;
     }
     if (!shared_ffn(b, n, err))
+        return false;
+    if (eager_3tier_overlap && !route_finish_eager_3tier(desc.moe_index, n, err))
         return false;
     if (moe && !finish_moe(b, n, err, j, desc.moe_index))
         return false;
@@ -3426,33 +3538,97 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
     auto& cost_model = is_stoch ? spec_cost_stoch_ : spec_cost_greedy_;
     std::array<int32_t, kMaxWindow> window{anchor};
 
-    // 1. Zero-GPU-cost LookupDrafter + CrossRequestSuffixCache (unlocked across ALL 8/12/16/32 GB tiers!).
+    // 1. Zero-GPU-cost LookupDrafter + Engine-owned ShadowViewSam + CrossRequestSuffixCache
+    //    (works ahead of DFlash2, DFly2, MTP, and plain decode across all 8/12/16/32 GB tiers!).
+    auto& sam_ctrl = is_stoch ? sam_skip_stoch_ : sam_skip_greedy_;
+    if (sam_ctrl.prompt_len == 0u && !history_.empty())
+        sam_ctrl.prompt_len = history_.size();
+    const bool sam_skip_on = extensa::kit::SamSkipController::env_enabled();
+    const uint32_t sam_min = extensa::kit::SamSkipController::env_min_match();
+    const bool sam_min_explicit = extensa::kit::SamSkipController::env_min_match_explicit();
+
     if (draft && suffix_enabled_ && window_rows() > 1u) {
         const auto slots = std::span(window).subspan(1, std::min(room, window_rows() - 1u));
         if (uint32_t copied = lookup_drafter_.draft(history_, anchor, slots)) {
+            const uint32_t match_len = std::max(copied, lookup_drafter_.last_match_score());
             bool take_lookup = true;
-            if (dflash2_active_ && dflash2_) {
-                auto& sam_ctrl = dflash2_->sam_skip(is_stoch);
+            if (dflash2_active_) {
                 if (is_stoch) {
-                    take_lookup = (copied >= 4u) &&
-                                  sam_ctrl.should_skip(copied, 5u, /*stochastic=*/true, history_.size());
+                    // Pass true suffix match_len (not level_=0 budget-capped copied <= 4!) to avoid
+                    // permanently deadlocking LookupDrafter at T > 0!
+                    take_lookup = sam_skip_on && (copied >= 3u) &&
+                                  sam_ctrl.should_skip(match_len, sam_min, /*stochastic=*/true, history_.size(),
+                                                       sam_min_explicit, /*from_prompt=*/true);
                 } else {
-                    take_lookup = (copied >= 3u);
+                    take_lookup = sam_skip_on &&
+                                  (copied >= 3u || (copied >= 2u && match_len >= sam_min)) &&
+                                  sam_ctrl.should_skip(match_len, sam_min, /*stochastic=*/false, history_.size(),
+                                                       sam_min_explicit, /*from_prompt=*/true);
                 }
             }
             if (take_lookup) {
-                // Align to captured verify graph buckets (V=8 avoids 9-row TC boundary; V=16 aligns level_==1).
+                // Always align V=9 -> V=8 and V=17 -> V=16 so 8 GB never crosses the N=8 FP16-TC tile stair!
                 copied = kernels::align_lookup_draft_for_verify_bucket(
-                    copied, verify_graph_ ? verify_graph_max_batch_ : 8u);
+                    copied, std::max<uint32_t>(16u, verify_graph_ ? verify_graph_max_batch_ : 16u));
                 sc.reset_timers();
                 if (!verify(std::span(window).first(copied + 1u), p, recent, out, err, false, /*used_suffix=*/true))
                     return false;
                 const uint32_t accepted = static_cast<uint32_t>(out.size() - 1u);
                 lookup_drafter_.report(copied, accepted);
+                sam_ctrl.observe_skip(copied, accepted);
                 if (dflash2_active_ && dflash2_)
                     dflash2_->sam_skip(is_stoch).observe_skip(copied, accepted);
                 record_suffix_tokens(anchor, out);
                 return true;
+            }
+        }
+        // Engine-owned Shadow-View SAM (JSON-escaped write_file, unified diff +/-, re-indentation,
+        // degree 0..3 numeric progressions): works ahead of both DFlash2 and DFly2!
+        if (sam_skip_on && !slots.empty() && history_.size() >= 12u) {
+            if (const auto* shadow_tok = ensure_shadow_tokenizer()) {
+                const uint32_t max_out = std::min<uint32_t>(static_cast<uint32_t>(slots.size()), 15u);
+                if (max_out >= 3u) {
+                    std::array<int32_t, 16> shadow_cand{};
+                    const auto sh_prop = shadow_sam_.propose_tokens(
+                        history_.data(), history_.size(), anchor, shadow_cand.data(), max_out,
+                        [shadow_tok](int32_t id) { return shadow_tok->decode_token(id); },
+                        [shadow_tok](std::string_view sv) { return shadow_tok->encode(sv, /*allow_special=*/false); },
+                        extensa::kit::kTekkenStopTokenId, extensa::kit::kTekkenStopTokenId, sam_ctrl.prompt_len);
+                    if (sh_prop.kind != extensa::kit::ShadowViewSam::MatchKind::None && sh_prop.count >= 3u) {
+                        const uint32_t equiv_match_toks = std::max<uint32_t>(sh_prop.count, sh_prop.match_bytes / 4u);
+                        const bool stoch_shadow_ok =
+                            !is_stoch ||
+                            (sh_prop.match_bytes >= 32u && sh_prop.count >= 4u &&
+                             static_cast<float>(sh_prop.count) * 0.70f >
+                                 std::max(2.0f, cost_model.expected_accepted_ema()));
+                        if (stoch_shadow_ok &&
+                            sam_ctrl.should_skip(equiv_match_toks, sam_min, is_stoch, history_.size(),
+                                                 sam_min_explicit, sh_prop.from_prompt)) {
+                            const uint32_t base_cap = std::min<uint32_t>(window_rows(), 16u);
+                            const uint32_t target_cap = sam_ctrl.max_skip_verify_window(
+                                equiv_match_toks, sam_min, is_stoch, base_cap, 16u, sh_prop.from_prompt);
+                            uint32_t take = std::min<uint32_t>(
+                                sh_prop.count,
+                                std::min<uint32_t>(static_cast<uint32_t>(slots.size()),
+                                                   target_cap > 1u ? (target_cap - 1u) : 0u));
+                            take = kernels::align_lookup_draft_for_verify_bucket(take, 16u);
+                            if (take >= 3u) {
+                                for (uint32_t k = 0u; k < take; ++k)
+                                    window[1u + k] = shadow_cand[k];
+                                sc.reset_timers();
+                                if (!verify(std::span(window).first(take + 1u), p, recent, out, err, false,
+                                            /*used_suffix=*/true))
+                                    return false;
+                                const uint32_t accepted = static_cast<uint32_t>(out.size() - 1u);
+                                sam_ctrl.observe_skip(take, accepted);
+                                if (dflash2_active_ && dflash2_)
+                                    dflash2_->sam_skip(is_stoch).observe_skip(take, accepted);
+                                record_suffix_tokens(anchor, out);
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
         }
         // Cross-request persistent/repo-seeded suffix cache fallthrough (windows 8 & 4, lossless at T=0 and T>0).
@@ -3480,8 +3656,7 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
                 }
                 if (take_prop) {
                     uint32_t take = std::min<uint32_t>(prop.count, static_cast<uint32_t>(slots.size()));
-                    if (take + 1u == 9u)
-                        take = 7u;
+                    take = kernels::align_lookup_draft_for_verify_bucket(take, 16u);
                     sc.reset_timers();
                     if (!verify(std::span(window).first(take + 1u), p, recent, out, err, false, /*used_suffix=*/true))
                         return false;
@@ -3613,6 +3788,7 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
             cost_model.observe_round(chosen_W, n_draft_verify, matched_drafts, draft_probs.data(), draft_ms, verify_ms,
                                      static_cast<float>(sc.cpu_miss_ms), /*update_acceptance=*/true,
                                      static_cast<float>(sc.nvme_miss_ms));
+            sam_ctrl.tick_dflash_round();
             dflash2_->sam_skip(is_stoch).tick_dflash_round();
             record_suffix_tokens(anchor, out);
             return true;

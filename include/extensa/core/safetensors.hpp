@@ -72,6 +72,10 @@ public:
     // Scans all model-*.safetensors (or model.safetensors) headers in model_dir.
     // Does NOT map file bodies into virtual address space until map_shard() is called.
     bool open(const std::string& model_dir, std::string& err);
+    // Open pre-indexed shard files & tensor metadata directly without re-parsing JSON headers.
+    bool open_preindexed(const std::vector<std::string>& shard_paths,
+                         std::vector<TensorInfo> tensors,
+                         std::string& err);
     void close();
 
     // Lazily mmap a shard read-only (MADV_SEQUENTIAL, plus MADV_WILLNEED when willneed=true). Safe to call repeatedly.

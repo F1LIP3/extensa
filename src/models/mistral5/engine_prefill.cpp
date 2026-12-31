@@ -1087,7 +1087,8 @@ bool Mistral5Engine::dump_last_hidden_rows(std::span<const int32_t> tokens, cons
     return hidden_writer_.flush_header(err);
 }
 
-bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err, CancelCheck cancel, bool* cancelled) {
+bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err, CancelCheck cancel, bool* cancelled,
+                              const BulkEmbedOverride* embed_override) {
     const uint32_t n = static_cast<uint32_t>(tokens.size());
     const uint64_t d = cfg_.dim;
     for (auto token : tokens)
@@ -1127,13 +1128,24 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
         for (uint32_t t = 0; t < n; t += kBulkRows) {
             const uint32_t rows = std::min(kBulkRows, n - t);
             if (hot_embed_active_) {
-                embed_tile_ids.resize(rows);
-                for (uint32_t j = 0; j < rows; ++j)
-                    embed_tile_ids[j] = static_cast<uint32_t>(tokens[t + j]);
-                if (!hot_embed_.prefetch_rows(embed_tile_ids.data(), rows, err))
+                embed_tile_ids.clear();
+                for (uint32_t j = 0; j < rows; ++j) {
+                    if (embed_override && embed_override->get_row &&
+                        embed_override->get_row(embed_override->ctx, t + j) != nullptr)
+                        continue;
+                    embed_tile_ids.push_back(static_cast<uint32_t>(tokens[t + j]));
+                }
+                if (!embed_tile_ids.empty() &&
+                    !hot_embed_.prefetch_rows(embed_tile_ids.data(), static_cast<uint32_t>(embed_tile_ids.size()), err))
                     return false;
             }
             for (uint32_t j = 0; j < rows; ++j) {
+                if (embed_override && embed_override->get_row) {
+                    if (const uint16_t* ov = embed_override->get_row(embed_override->ctx, t + j)) {
+                        std::memcpy(input.data() + size_t(j) * d, ov, size_t(d) * sizeof(uint16_t));
+                        continue;
+                    }
+                }
                 if (!fetch_embed_row(tokens[t + j], input.data() + size_t(j) * d, err))
                     return false;
             }
@@ -1407,6 +1419,9 @@ server::CompactPrefixStatus Mistral5Engine::compact_prefix(const std::vector<int
         history_ = base_tokens;
         logits_valid_ = false;
         lookup_drafter_.clear();
+        shadow_sam_.reset();
+        sam_skip_greedy_.reset();
+        sam_skip_stoch_.reset();
         adaptive_.reset();
         mtp_anchor_cached_ = false;
         if (mtp_hot_quant_active_) {
@@ -1514,6 +1529,9 @@ bool Mistral5Engine::prefill_cached(const std::vector<int32_t>& ids, uint32_t& c
         history_.assign(ids.begin(), ids.begin() + lres.matched_tokens);
         logits_valid_ = false;
         lookup_drafter_.clear();
+        shadow_sam_.reset();
+        sam_skip_greedy_.reset();
+        sam_skip_stoch_.reset();
         adaptive_.reset();
         mtp_anchor_cached_ = false;
         if (mtp_hot_quant_active_) {

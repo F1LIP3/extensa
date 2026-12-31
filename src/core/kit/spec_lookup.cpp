@@ -226,8 +226,10 @@ int32_t LookupDrafter::at(size_t abs, size_t end, const int32_t* draft_buf) cons
   return abs < end ? ring_[abs & mask_] : draft_buf[abs - end];
 }
 
-int LookupDrafter::draft(int max_draft, int32_t* out_tokens, uint8_t* out_strategy) const {
+int LookupDrafter::draft(int max_draft, int32_t* out_tokens, uint8_t* out_strategy,
+                         int* out_score) const {
   if (out_strategy) *out_strategy = static_cast<uint8_t>(LookupStrategy::kNone);
+  if (out_score) *out_score = 0;
   if (!out_tokens || max_draft <= 0 || count_ < 3) return 0;
   const int cap = std::min(max_draft, kMaxDraft);
   const int budget = std::min(cap, kBudget[level_]);
@@ -265,6 +267,7 @@ int LookupDrafter::draft(int max_draft, int32_t* out_tokens, uint8_t* out_strate
   if (best_count > 0) {
     std::memcpy(out_tokens, scratch_a_, sizeof(int32_t) * static_cast<size_t>(best_count));
     if (out_strategy) *out_strategy = best_strategy;
+    if (out_score) *out_score = best_score;
   }
   return best_count;
 }

@@ -729,6 +729,69 @@ bool PixtralVisionEncoder::init(const std::string& model_dir, uint32_t text_hidd
     return true;
 }
 
+bool PixtralVisionEncoder::init_preindexed(const std::string& model_dir,
+                                           uint32_t text_hidden_size,
+                                           const std::vector<std::string>& shard_paths,
+                                           std::vector<TensorInfo> vision_tensors,
+                                           std::string& err) {
+    model_dir_ = model_dir;
+    device_mode_ = resolve_vision_device_mode();
+    archive_.close();
+    archive_open_ = false;
+    cfg_ = PixtralVisionConfig{};
+
+    if (!load_pixtral_vision_config(model_dir, text_hidden_size, cfg_, err)) {
+        return false;
+    }
+    if (vision_tensors.empty() || shard_paths.empty()) {
+        cfg_.has_vision = false;
+        return true;
+    }
+    if (!archive_.open_preindexed(shard_paths, std::move(vision_tensors), err)) {
+        return false;
+    }
+    archive_open_ = true;
+
+    const bool has_tensors =
+        archive_.find("vision_encoder.patch_conv.weight") != nullptr &&
+        archive_.find("vision_encoder.ln_pre.weight") != nullptr &&
+        archive_.find("vision_encoder.transformer.layers.0.attention.wq.weight") != nullptr &&
+        archive_.find("patch_merger.merging_layer.weight") != nullptr &&
+        archive_.find("vision_language_adapter.w_in.weight") != nullptr &&
+        archive_.find("vision_language_adapter.w_out.weight") != nullptr;
+
+    if (!has_tensors) {
+        cfg_.has_vision = false;
+        return true;
+    }
+
+    cfg_.has_vision = true;
+    if (const auto* pc = archive_.find("vision_encoder.patch_conv.weight"); pc && pc->shape.size() == 4u) {
+        cfg_.hidden_size = static_cast<uint32_t>(pc->shape[0]);
+        cfg_.num_channels = static_cast<uint32_t>(pc->shape[1]);
+        cfg_.patch_size = static_cast<uint32_t>(pc->shape[2]);
+    }
+    if (const auto* w1 = archive_.find("vision_encoder.transformer.layers.0.feed_forward.w1.weight");
+        w1 && w1->shape.size() == 2u) {
+        cfg_.intermediate_size = static_cast<uint32_t>(w1->shape[0]);
+    }
+    if (const auto* wout = archive_.find("vision_language_adapter.w_out.weight");
+        wout && wout->shape.size() == 2u) {
+        cfg_.text_hidden_size = static_cast<uint32_t>(wout->shape[0]);
+    }
+    uint32_t layers = 0;
+    while (archive_.find("vision_encoder.transformer.layers." + std::to_string(layers) + ".attention.wq.weight") !=
+           nullptr) {
+        ++layers;
+    }
+    if (layers > 0u) cfg_.num_hidden_layers = layers;
+    if (cfg_.num_attention_heads > 0u && cfg_.hidden_size % cfg_.num_attention_heads == 0u) {
+        cfg_.head_dim = cfg_.hidden_size / cfg_.num_attention_heads;
+    }
+    cfg_.pre_mm_projector_norm = archive_.find("pre_mm_projector_norm.weight") != nullptr;
+    return true;
+}
+
 PixtralVisionStats PixtralVisionEncoder::stats() const {
     PixtralVisionStats st{};
     st.enabled = is_available();
@@ -1825,7 +1888,13 @@ bool Mistral5Engine::init_vision(const std::string& model_dir, std::string& err)
     if (!vision_) {
         vision_ = std::make_unique<PixtralVisionEncoder>();
     }
-    if (!vision_->init(model_dir, cfg_.dim, err)) {
+    bool ok = false;
+    if (vision_index_cached_ && model_dir == model_dir_) {
+        ok = vision_->init_preindexed(model_dir, cfg_.dim, cached_vision_shards_, cached_vision_tensors_, err);
+    } else {
+        ok = vision_->init(model_dir, cfg_.dim, err);
+    }
+    if (!ok) {
         vision_.reset();
         return false;
     }
@@ -1915,6 +1984,9 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
             history_.assign(out_expanded_ids.begin(), out_expanded_ids.begin() + prefix_len);
             logits_valid_ = false;
             lookup_drafter_.clear();
+            shadow_sam_.reset();
+            sam_skip_greedy_.reset();
+            sam_skip_stoch_.reset();
             adaptive_.reset();
             mtp_anchor_cached_ = false;
             if (mtp_hot_quant_active_) {
@@ -2162,23 +2234,92 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
         }
     }
 
-    // 6. Sync dev_slots_ on GPU after any borrowed-VRAM restore and run uncached suffix chunks.
+    // 6. Sync dev_slots_ on GPU after any borrowed-VRAM restore and run uncached suffix:
+    //    Demand-allocate KV/Indexer pages BEFORE any bulk vacation (matching prefill_tokens()),
+    //    then use 3-tier bulk_experts() (run_bulk) for suffixes > kBulkMinTokens (e.g. 560x560 =
+    //    449 tok runs 448 tok in 1 single GPU bulk pass -> ~1-2 s instead of ~38 s!), leaving the
+    //    final 1 token for the regular path so device_logits_ / logits_valid_ are populated cleanly.
     if (!upload_slots(err)) return false;
 
     const uint32_t d = cfg_.dim;
+    uint32_t pos = prefix_len;
+    if (pos < total_len && !ensure_kv_pages_for(total_len, err)) return false;
+
+    bool ran_bulk = false;
+    struct BulkFailGuard {
+        Mistral5Engine* self;
+        bool* ran_bulk;
+        bool armed{true};
+        ~BulkFailGuard() {
+            if (armed && *ran_bulk && self->three_tier_compact_) {
+                std::string rerr;
+                self->tier_mgr_.set_refill_ssd_cap_override(0u);
+                (void)self->finish_3tier_bulk_refill(rerr);
+            }
+        }
+    } bulk_fail_guard{this, &ran_bulk, true};
+
+    if (total_len - pos > kBulkMinTokens) {
+        uint32_t eff_bulk_max = bulk_max_;
+        if (eff_bulk_max && three_tier_compact_) {
+            const uint32_t cur_pinned = static_cast<uint32_t>(
+                std::count(pinned_slot_.begin(), pinned_slot_.end(), uint8_t{1u}));
+            const uint32_t cur_active = tier_mgr_.active_vram_slots();
+            const uint32_t cur_avail = cur_active > cur_pinned ? (cur_active - cur_pinned) : 0u;
+            while (eff_bulk_max >= kBulkMinTokens && bulk_slots(eff_bulk_max) > cur_avail) {
+                eff_bulk_max >>= 1;
+            }
+            if (eff_bulk_max < kBulkMinTokens) eff_bulk_max = 0u;
+        }
+        if (eff_bulk_max >= kBulkMinTokens) {
+            struct MmBulkCtx {
+                uint32_t base_pos;
+                uint32_t dim;
+                const std::unordered_map<uint32_t, ImgEmbRef>* pos_map;
+                const std::vector<PixtralEncodedImage>* enc;
+            };
+            while (total_len - pos > kBulkMinTokens) {
+                uint32_t bn = std::min<uint32_t>(eff_bulk_max, total_len - pos - 1u);
+                if (bn % kBulkRows == 1u) --bn;
+                if (bn < kBulkMinTokens) break;
+                MmBulkCtx ctx{pos, d, &img_pos_map, &encoded};
+                BulkEmbedOverride ov{};
+                ov.ctx = &ctx;
+                ov.get_row = [](void* raw_ctx, uint32_t rel_idx) -> const uint16_t* {
+                    const auto* c = static_cast<const MmBulkCtx*>(raw_ctx);
+                    if (auto it = c->pos_map->find(c->base_pos + rel_idx); it != c->pos_map->end()) {
+                        const auto& e = (*c->enc)[it->second.img_idx];
+                        return e.embeddings_bf16.data() + static_cast<size_t>(it->second.emb_row) * c->dim;
+                    }
+                    return nullptr;
+                };
+                if (!run_bulk(std::span<const int32_t>(out_expanded_ids.data() + pos, bn), err, cancel,
+                              out_cancelled, &ov)) {
+                    return false;
+                }
+                ran_bulk = true;
+                pos += bn;
+            }
+            // Refresh device slot table after bulk vacation before running the final tail token(s).
+            if (!upload_slots(err)) return false;
+        }
+    }
+
     uint32_t step_chunk = std::max<uint32_t>(1u, chunk_);
     if (dflash2_active_ && dflash2_) {
         step_chunk = std::min<uint32_t>(step_chunk, extensa::kit::DFlash2Drafter::kMaxTapBatch);
     }
-    for (uint32_t pos = prefix_len; pos < total_len;) {
+    for (; pos < total_len;) {
         if (cancel.is_cancelled()) {
             if (out_cancelled) *out_cancelled = true;
             err = "multimodal prefill cancelled";
             return false;
         }
         const uint32_t n = std::min<uint32_t>(step_chunk, total_len - pos);
-        if (!ensure_kv_pages_for(static_cast<uint32_t>(history_.size()) + n, err)) return false;
-        if (!upload_slots(err)) return false;
+        if (!ensure_kv_pages_for(static_cast<uint32_t>(history_.size()) + n, err) ||
+            !upload_slots(err)) {
+            return false;
+        }
 
         ++decode_round_id_;
         if (three_tier_compact_) {
@@ -2282,11 +2423,21 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
             abort_routes();
             return false;
         }
+        if (dflash2_active_ && dflash2_) {
+            dflash2_->add_supplement_tokens(chunk_span.data(), n);
+        }
 
         history_.insert(history_.end(), out_expanded_ids.begin() + pos, out_expanded_ids.begin() + pos + n);
         stats_.tokens_processed += n;
         logits_valid_ = is_last_chunk;
         pos += n;
+    }
+    if (!cuda_stream_sync(stream_, err)) return false;
+    bulk_fail_guard.armed = false;
+    const char* defer_env = std::getenv("EXTENSA_M5_DEFER_REFILL");
+    const bool defer_refill = (!defer_env || !*defer_env || std::atoi(defer_env) != 0);
+    if (ran_bulk && three_tier_compact_ && !defer_refill && !finish_3tier_bulk_refill(err)) {
+        return false;
     }
 
     if (cache_adapter_active_) {
