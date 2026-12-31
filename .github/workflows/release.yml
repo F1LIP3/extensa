@@ -164,7 +164,7 @@ jobs:
             cublas: 'cudart64_12.dll and cublas64_12.dll/cublasLt64_12.dll'
           - arch: '120a'
             cuda: '13.1.0'
-            sub_packages: '["nvcc", "cudart", "crt", "thrust", "cublas", "cublas_dev"]'
+            sub_packages: '["nvcc", "nvvm", "nvptxcompiler", "crt", "cudart", "thrust", "cublas", "cublas_dev"]'
             gpu: 'NVIDIA RTX 50 series / consumer Blackwell (compute capability 12.0 only)'
             driver: '580'
             cublas: 'cudart64_13.dll and cublas64_13.dll/cublasLt64_13.dll'
