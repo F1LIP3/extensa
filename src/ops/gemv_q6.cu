@@ -3947,6 +3947,23 @@ void reset_q6_dp4a_scratch_state(bool free_device_mem) {
     clear_q6_dp4a_scratch_entries_locked(cur_epoch);
 }
 
+bool q6_dp4a_has_scratch_for_test(void* stream) {
+    if (stream == nullptr) return false;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    const uint64_t cur_epoch = ::extensa::cuda_context_epoch();
+    auto cs = static_cast<cudaStream_t>(stream);
+    std::lock_guard<std::mutex> lk(g_q6_dp4a_scratch_mu);
+    if (g_q6_dp4a_scratch_epoch != cur_epoch) return false;
+    for (size_t i = 0; i < g_q6_dp4a_scratch_count; ++i) {
+        if (g_q6_dp4a_scratch[i].device == dev && g_q6_dp4a_scratch[i].stream == cs &&
+            g_q6_dp4a_scratch[i].ptr != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool quantize_f32_to_q8_1(const float* x_dev,
                           int8_t* out_q8_dev,
                           float* out_sc_dev,

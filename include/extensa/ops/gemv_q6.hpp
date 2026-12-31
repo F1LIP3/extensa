@@ -136,6 +136,7 @@ inline bool gemv_q6_dp4a_prequant(const Q6Matrix& w,
 bool ensure_q6_dp4a_scratch(void* stream, uint32_t max_batch, uint32_t max_cols, std::string& err);
 void release_q6_dp4a_scratch(void* stream, uint64_t expected_epoch = 0);
 void reset_q6_dp4a_scratch_state(bool free_device_mem = false);
+bool q6_dp4a_has_scratch_for_test(void* stream);
 
 // Fused multi-projection GDN input decode GEMV (1 launch instead of 3 -> -60 launches/round!):
 //   y_qkv = w_qkv @ x,  y_z = w_z @ x,  y_a = w_in_a_bf16 @ x,  y_b = w_in_b_bf16 @ x

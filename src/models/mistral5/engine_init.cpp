@@ -144,9 +144,12 @@ Mistral5Engine::~Mistral5Engine() {
         cpu_.wait();
     cpu_.shutdown();
     std::string ignored;
-    for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_, scan_stream_})
-        if (s)
-            cuda_stream_sync(s, ignored);
+    const bool same_cuda_ctx = (cuda_epoch_ == 0ull || cuda_epoch_ == cuda_context_epoch());
+    if (same_cuda_ctx) {
+        for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_, scan_stream_})
+            if (s)
+                cuda_stream_sync(s, ignored);
+    }
     cache_adapter_.close();
     cache_adapter_active_ = false;
     kv_pager_.release();
@@ -171,15 +174,17 @@ Mistral5Engine::~Mistral5Engine() {
     if (head_.q6.blocks)
         gpu::q6_unregister_bitplane(head_.q6.blocks);
     blas_.release();
-    for (auto e : {ready_, done_, copied_, evicted_, route_ready_, bulk_ready_[0], bulk_ready_[1], bulk_done_[0],
-                   bulk_done_[1], down_done_, scan_ready_[0], scan_ready_[1], scan_done_[0], scan_done_[1]})
-        if (e)
-            cuda_event_destroy(e);
-    for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_, scan_stream_})
-        if (s) {
-            gpu::release_q6_dp4a_scratch(s, cuda_epoch_);
-            cuda_stream_destroy(s);
-        }
+    if (same_cuda_ctx) {
+        for (auto e : {ready_, done_, copied_, evicted_, route_ready_, bulk_ready_[0], bulk_ready_[1], bulk_done_[0],
+                       bulk_done_[1], down_done_, scan_ready_[0], scan_ready_[1], scan_done_[0], scan_done_[1]})
+            if (e)
+                cuda_event_destroy(e);
+        for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_, scan_stream_})
+            if (s) {
+                gpu::release_q6_dp4a_scratch(s, cuda_epoch_);
+                cuda_stream_destroy(s);
+            }
+    }
 }
 
 // Run once to size, then again with the allocated base. Auxiliary MoE work has
@@ -3462,14 +3467,23 @@ bool Mistral5Engine::configure_prefix_cache(const DiskPrefixCacheOptions& disk_o
 bool Mistral5Engine::flush_prefix_cache_for_sleep(std::string& err) {
     if (!cache_adapter_active_)
         return true;
-    if (engine_state_ == EngineState::Clean) {
+    const bool was_clean = (engine_state_ == EngineState::Clean);
+    if (was_clean) {
         cache_adapter_.note_live_history(history_);
     } else {
         // Never materialize or persist half-mutated/dirty live GPU state on sleep;
         // still flush previously captured clean RAM checkpoints to disk.
         cache_adapter_.invalidate_live_kv();
     }
-    return cache_adapter_.flush_for_idle_sleep(err);
+    if (!cache_adapter_.flush_for_idle_sleep(err))
+        return false;
+    // flush_for_idle_sleep() cleared coordinator live_tokens_/live_image_spans_ and bumped the
+    // live KV epoch. Reset live engine state when Clean so a live engine (e.g. after RAM guardrail
+    // flush or POST /v1/cache/flush) stays in sync with the coordinator, reclaims live KV pages,
+    // and can never re-note stale multimodal history_ as pure text on the next request.
+    if (was_clean && !reset(err))
+        return false;
+    return true;
 }
 
 const extensa::tokenizer::TiktokenTokenizer* Mistral5Engine::ensure_shadow_tokenizer() {

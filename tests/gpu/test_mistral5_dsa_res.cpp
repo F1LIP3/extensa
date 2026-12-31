@@ -1314,11 +1314,14 @@ void test_cuda_context_reset_scratch_registries() {
         void* s2 = nullptr;
         CHECK_OK(cuda_stream_create(s2, err));
         verify_q6_dp4a(s2, "post-reset-reinit");
+        CHECK_COND(q6_dp4a_has_scratch_for_test(s2), "expected s2 Q6 DP4A scratch slot to be active");
         // Delayed teardown carrying the pre-reset epoch must NOT free a live (possibly recycled) stream handle.
         release_q6_dp4a_scratch(s2, epoch_before);
         CHECK_COND(cudaGetLastError() == cudaSuccess, "stale-epoch release_q6_dp4a_scratch poisoned CUDA error state");
+        CHECK_COND(q6_dp4a_has_scratch_for_test(s2), "stale-epoch release unexpectedly freed live s2 scratch");
         verify_q6_dp4a(s2, "post-stale-epoch-release");
         release_q6_dp4a_scratch(s2, cuda_context_epoch());
+        CHECK_COND(!q6_dp4a_has_scratch_for_test(s2), "current-epoch release did not free s2 scratch");
         cuda_stream_destroy(s2);
     }
 

@@ -1911,6 +1911,20 @@ void multimodal_root_checkpoint_test(const fs::path& s2_dir) {
     EXTENSA_ASSERT(eng.engine_state() == EngineState::Clean && cached_c == 16u);
     EXTENSA_ASSERT(count_f32_bit_diffs(got_recover.data(), gold_mm_c.data(), gold_mm_c.size()) == 0u);
 
+    // Turn 6: RAM guardrail flush after a multimodal turn MUST reset live engine state so a subsequent
+    // pure-text prompt sharing expanded token IDs cannot reuse or materialize multimodal GDP/KV as text.
+    GuardrailDecision gd_flush{};
+    gd_flush.flush_radix_to_disk = true;
+    EXTENSA_ASSERT_MSG(eng.apply_guardrails_pressure(gd_flush, err), err.c_str());
+    EXTENSA_ASSERT(eng.engine_state() == EngineState::Clean && eng.current_pos() == 0);
+    {
+        // Even if a pure-text prompt repeats the exact expanded multimodal token IDs from Turn 5,
+        // it must only hit the pure-text 16-token Root (never ExactLive or a text-labeled multimodal node).
+        uint32_t cached_text_same_ids = 0u;
+        EXTENSA_ASSERT_MSG(eng.prefill_cached(exp_c, cached_text_same_ids, err, /*sys_prefix_hint=*/16u), err.c_str());
+        EXTENSA_ASSERT(cached_text_same_ids == 16u);
+    }
+
     std::printf("[PASS] M5 multimodal Root checkpoint bit-exact parity & dirty recovery (text, imgB, imgA: 0 bit diffs)\n");
 }
 } // namespace
