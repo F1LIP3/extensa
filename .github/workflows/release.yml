@@ -236,7 +236,8 @@ jobs:
       - name: Check binary version and compiled models
         shell: bash
         run: |
-          export PATH="$CUDA_PATH/bin/x64:$CUDA_PATH/bin:$PATH"
+          cuda_unix=$(cygpath -u "$CUDA_PATH")
+          export PATH="$cuda_unix/bin/x64:$cuda_unix/bin:$PATH"
           ver_line=$(./build/extensa.exe --version | tr -d '\r' | head -n 1)
           echo "$ver_line"
           models=$(printf '%s\n' "$ver_line" | sed -n 's/.*\[models=\([^]]*\)\].*/\1/p')
