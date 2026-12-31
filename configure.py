@@ -127,6 +127,7 @@ OPS_GROUPS = {
         "cu": [
             "src/ops/gemv_moe_mxfp4.cu",
             "src/ops/gemv_moe_mxfp4_decode_tc.cu",
+            "src/ops/gemm_blackwell_mxfp4.cu",
         ],
         "define": "EXTENSA_OPS_MXFP4_MOE=1",
     },
@@ -184,6 +185,7 @@ TEST_CXX_BY_MODEL = {
         "tests/gpu/test_mistral5_doorbell.cpp",
         "tests/gpu/test_mistral5_dsa_res.cpp",
         "tests/gpu/test_mistral5_engine.cpp",
+        "tests/gpu/test_mistral5_fp4_prefill.cpp",
         "tests/gpu/test_mistral5_gdp.cpp",
         "tests/gpu/test_mistral5_mxfp4_moe.cpp",
         "tests/gpu/test_mistral5_nvme_kv_spill.cpp",

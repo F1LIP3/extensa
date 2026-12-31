@@ -1,5 +1,6 @@
 #include "extensa/models/mistral5/engine.hpp"
 #include "extensa/models/mistral5/ops_moe_m5.hpp"
+#include "extensa/ops/gemm_blackwell_mxfp4.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -420,6 +421,21 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
         ram_items.reserve(kBulkStage);
     }
 
+    const uint32_t l_dim = m.expert_latent_dim;
+    const uint32_t i_dim = m.expert_hidden_dim;
+    const gpu::MxFp4Path grouped_path =
+        (bulk_path_ == gpu::MxFp4Path::PortableW4A16)
+            ? gpu::MxFp4Path::PortableW4A16
+            : ((gpu::mxfp4_prefill_moe_v2_enabled() && (l_dim % 128u == 0u) && (i_dim % 128u == 0u))
+                   ? gpu::MxFp4Path::BlackwellW4A8
+                   : gpu::MxFp4Path::Auto);
+    const uint64_t avail_experts_bytes =
+        gpu::mxfp4_grouped_scratch_bytes(bulk_n_ ? bulk_n_ : n, limit, l_dim, i_dim, grouped_path);
+    const bool use_w4a4_moe =
+        (n >= kBulkMinTokens) && (bulk_path_ != gpu::MxFp4Path::PortableW4A16) &&
+        gpu::m5_prefill_fp4_moe_enabled() && ((l_dim & 127u) == 0u) && ((i_dim & 127u) == 0u) &&
+        (gpu::mxfp4_prefill_w4a4_scratch_bytes(n, limit, m.num_experts, l_dim, i_dim) <= avail_experts_bytes);
+
     for (size_t j = 0; j < waves.size(); ++j) {
         const auto& w = waves[j];
         const uint32_t buf = (bulk_wave_ + j + 1) & 1;
@@ -523,11 +539,17 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
                     return false;
             }
         }
-        if (!gpu::mxfp4_experts_batch_grouped(unique_ + w.entry, off_ + w.entry, count_ + w.entry, w.entries,
-                                              pair_tok_ + w.pair, pair_w_ + w.pair, latent_, experts_, gpu_, n,
-                                              w.pairs, layout_, cfg_.squared_relu_tanh_clamp_scale, s, err,
-                                              bulk_path_, j == 0, nullptr, j > 0, det_acc_) ||
-            (w.colds && !cuda_event_record(bulk_done_[buf], s, err)))
+        const bool wave_ok =
+            use_w4a4_moe
+                ? gpu::mxfp4_experts_batch_grouped_w4a4(unique_ + w.entry, off_ + w.entry, count_ + w.entry, w.entries,
+                                                        pair_tok_ + w.pair, pair_w_ + w.pair, latent_, experts_, gpu_,
+                                                        n, w.pairs, layout_, cfg_.squared_relu_tanh_clamp_scale, s, err,
+                                                        j == 0, nullptr, j > 0, det_acc_)
+                : gpu::mxfp4_experts_batch_grouped(unique_ + w.entry, off_ + w.entry, count_ + w.entry, w.entries,
+                                                   pair_tok_ + w.pair, pair_w_ + w.pair, latent_, experts_, gpu_, n,
+                                                   w.pairs, layout_, cfg_.squared_relu_tanh_clamp_scale, s, err,
+                                                   bulk_path_, j == 0, nullptr, j > 0, det_acc_);
+        if (!wave_ok || (w.colds && !cuda_event_record(bulk_done_[buf], s, err)))
             return false;
     }
     if (det_acc_ && !gpu::mxfp4_det_acc_finalize_f32(det_acc_, gpu_, uint64_t(n) * m.expert_latent_dim, s, err))
@@ -546,6 +568,16 @@ bool Mistral5Engine::prepare_bulk_matrix(const Matrix& w, bool is_qat, uint64_t&
     if (blas_.is_sm61()) {
         out.fallback = &w;
         return true;
+    }
+    // Native sm_120a scale_vec::4X NVFP4 prefill (+ TMA) consumes 0 bytes of ws_w_ and reads
+    // row-major Nvfp4Matrix weights directly (strictly prefill-only; tail count < 64 falls back to linear()).
+    if (w.nvfp4.data && !w.nvfp4.colmajor && !verifying_ && ((w.cols & 127u) == 0u) && ((w.rows & 15u) == 0u) &&
+        gpu::m5_prefill_fp4_dense_enabled()) {
+        const auto fp4_mode = gpu::m5_prefill_fp4_mode();
+        if (fp4_mode != gpu::M5PrefillFp4Mode::Auto || prefill_fp8_dense_ != PrefillFp8DenseMode::Off) {
+            out.fallback = &w;
+            return true;
+        }
     }
     auto* base = reinterpret_cast<uint8_t*>(ws_w_);
     auto align256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
@@ -628,6 +660,20 @@ bool Mistral5Engine::prepare_bulk_matrix(const Matrix& w, bool is_qat, uint64_t&
 bool Mistral5Engine::run_prepared(const PreparedMatrix& pm, const float* x_f32, float* y_f32, uint32_t count,
                                   std::string& err, const uint8_t* x_fp8, const float* x_sc,
                                   const uint16_t* x_bf16) {
+    // Native sm_120a scale_vec::4X NVFP4 dense prefill (+ fused RHT-128 & TMA): strictly prefill-only
+    // (count >= 64, !verifying_, caller not holding shared x_fp8/x_bf16 inside ws_x_).
+    if (pm.fallback && pm.fallback->nvfp4.data && !pm.fallback->nvfp4.colmajor && count >= 64u && !verifying_ &&
+        !blas_.is_sm61() && x_fp8 == nullptr && x_bf16 == nullptr && ((pm.cols & 127u) == 0u) &&
+        ((pm.rows & 15u) == 0u) && gpu::m5_prefill_fp4_dense_enabled() &&
+        gpu::nvfp4_prefill_act_scratch_bytes(count, pm.cols) <= 2ull * ws_x_elements_) {
+        const auto fp4_mode = gpu::m5_prefill_fp4_mode();
+        if (fp4_mode != gpu::M5PrefillFp4Mode::Auto || prefill_fp8_dense_ != PrefillFp8DenseMode::Off) {
+            const bool apply_rht = pm.rht128 && (x_f32 != x_rht_);
+            return gpu::nvfp4_prefill_dense_gemm(pm.fallback->nvfp4, x_f32, apply_rht,
+                                                 reinterpret_cast<uint8_t*>(ws_x_), ws_x_sc_, y_f32, count, stream_,
+                                                 err);
+        }
+    }
     // Rotate activations via RHT-128 when the weight is RHT-128 packed and caller did not already
     // supply pre-rotated activations (x_f32 == x_rht_ or pre-quantized x_fp8/x_bf16).
     if (pm.rht128 && x_fp8 == nullptr && x_bf16 == nullptr && x_f32 != x_rht_) {
@@ -771,6 +817,15 @@ bool Mistral5Engine::bulk_dsa(const Block& b, uint32_t n, std::string& err) {
         !prepare_bulk_matrix(b.ik, false, cur, cap, pm_ik, err))
         return false;
     const bool qkv_rht = pm_wq.rht128 && pm_wk.rht128 && pm_wv.rht128;
+    const bool fp4_dense_ok =
+        !verifying_ && !blas_.is_sm61() && gpu::m5_prefill_fp4_dense_enabled() &&
+        (gpu::m5_prefill_fp4_mode() != gpu::M5PrefillFp4Mode::Auto ||
+         prefill_fp8_dense_ != PrefillFp8DenseMode::Off);
+    auto is_native_nvfp4 = [&](const PreparedMatrix& pm, uint32_t cnt) {
+        return fp4_dense_ok && cnt >= 64u && pm.fallback && pm.fallback->nvfp4.data && !pm.fallback->nvfp4.colmajor &&
+               ((pm.cols & 127u) == 0u) && ((pm.rows & 15u) == 0u) &&
+               gpu::nvfp4_prefill_act_scratch_bytes(cnt, pm.cols) <= 2ull * ws_x_elements_;
+    };
 
     for (uint32_t t = 0; t < n; t += kBulkRows) {
         const uint32_t count = std::min(kBulkRows, n - t);
@@ -789,7 +844,26 @@ bool Mistral5Engine::bulk_dsa(const Block& b, uint32_t n, std::string& err) {
                 return false;
         }
 
-        if (qkv_rht) {
+        const bool qkv_same_rht = (pm_wq.rht128 == pm_wk.rht128) && (pm_wk.rht128 == pm_wv.rht128);
+        if (qkv_same_rht && is_native_nvfp4(pm_wk, count) && is_native_nvfp4(pm_wv, count) &&
+            is_native_nvfp4(pm_wq, count)) {
+            // Single-read fused RHT-128 (when qkv_rht) + NVFP4 quantize shared across wk/wv/wq!
+            auto* x_fp4 = reinterpret_cast<uint8_t*>(ws_x_);
+            const uint64_t x_data_bytes = (static_cast<uint64_t>(count) * (d >> 1) + 255ull) & ~255ull;
+            uint8_t* x_gsc = x_fp4 + x_data_bytes;
+            if (!gpu::nvfp4_quantize_act_f32_prefill(x_, x_fp4, x_gsc, ws_x_sc_, count, static_cast<uint32_t>(d),
+                                                     qkv_rht, s, err) ||
+                !gpu::nvfp4_prefill_dense_gemm_prequant(pm_wk.fallback->nvfp4, x_fp4, x_gsc, ws_x_sc_, k_, count, s,
+                                                        err) ||
+                !gpu::nvfp4_prefill_dense_gemm_prequant(pm_wv.fallback->nvfp4, x_fp4, x_gsc, ws_x_sc_, v_, count, s,
+                                                        err) ||
+                !dsa_kv_append(k_, v_, false, kv_view, pos, count, s, err) ||
+                !gpu::nvfp4_prefill_dense_gemm_prequant(pm_wq.fallback->nvfp4, x_fp4, x_gsc, ws_x_sc_, q_, count, s,
+                                                        err) ||
+                !run_prepared(pm_ik, x_, ik_, count, err) ||
+                !dsa_indexer_append_k(ik_, false, b.kgamma, b.kbias, idx_view, pos, count, dsa.indexer_eps, s, err))
+                return false;
+        } else if (qkv_rht) {
             // Rotate x_ ONCE into x_rht_ and share its quantized representation across wk/wv/wq;
             // keep unrotated x_ for pm_ik, dsa_layernorm, and dsa_indexer_weights_proj_f32!
             if (!x_rht_ || !gpu::rht128_rotate_f32(x_, x_rht_, count, static_cast<uint32_t>(d), s, err))
