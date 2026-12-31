@@ -20,6 +20,38 @@ def git_revision():
         return "unknown"
 
 
+def local_header_closure(src):
+    """Transitive closure of local (quoted) #includes of a source file.
+
+    MSVC's /showIncludes notes are localized on non-English toolchains, so
+    `deps = msvc` silently records nothing there; attaching the closure as
+    order-only inputs keeps incremental builds correct on every locale.
+    """
+    root = Path(__file__).resolve().parent
+    inc_re = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
+    seen, queue = set(), [src]
+    while queue:
+        cur = queue.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        path = root / cur
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for inc in inc_re.findall(text):
+            for base in (path.parent, root / "include"):
+                cand = os.path.normpath(os.path.join(str(base), inc))
+                if os.path.isfile(cand):
+                    rel = os.path.relpath(cand, str(root)).replace(os.sep, "/")
+                    if rel not in seen:
+                        queue.append(rel)
+                    break
+    seen.discard(src)
+    return sorted(seen)
+
+
 CORE_CXX = [
     "src/core/json.cpp",
     "src/core/agent_setup.cpp",
@@ -404,29 +436,33 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, exper
         "",
     ]
 
+    def ord_deps(src):
+        hdrs = local_header_closure(src)
+        return " | " + " ".join(hdrs) if hdrs else ""
+
     lib_objs = []
     for src in cxx_sources:
         obj = f"build/obj/{src}.obj"
         lib_objs.append(obj)
-        lines.append(f"build {obj}: cxx {src}")
+        lines.append(f"build {obj}: cxx {src}" + ord_deps(src))
     for src in cu_sources:
         obj = f"build/obj/{src}.obj"
         lib_objs.append(obj)
-        lines.append(f"build {obj}: cu {src}")
+        lines.append(f"build {obj}: cu {src}" + ord_deps(src))
 
     main_obj = "build/obj/src/main.cpp.obj"
-    lines.append(f"build {main_obj}: cxx src/main.cpp")
+    lines.append(f"build {main_obj}: cxx src/main.cpp" + ord_deps("src/main.cpp"))
     lines.append(f'  cxxflags = $cxxflags /DEXTENSA_REVISION=\\"{git_revision()}\\"')
     test_objs = []
     for src in TEST_CXX:
         obj = f"build/obj/{src}.obj"
         test_objs.append(obj)
-        lines.append(f"build {obj}: cxx {src}")
+        lines.append(f"build {obj}: cxx {src}" + ord_deps(src))
     for m in models:
         for src in TEST_CU_BY_MODEL.get(m, []):
             obj = f"build/obj/{src}.obj"
             test_objs.append(obj)
-            lines.append(f"build {obj}: cu {src}")
+            lines.append(f"build {obj}: cu {src}" + ord_deps(src))
     lines.append("")
     lines.append(f"build build/extensa.exe: link {main_obj} {' '.join(lib_objs)}")
     lines.append(f"build build/extensa-test.exe: link {' '.join(test_objs)} {' '.join(lib_objs)}")
