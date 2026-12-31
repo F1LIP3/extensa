@@ -1717,6 +1717,93 @@ void run_redteam_regression_tests() {
         pager.release();
     }
 
+    // Multimodal pre-tail TurnAnchor at the last complete image-span boundary before a trailing image span
+    // (when an image span straddles N-1, capturing at sp.start_pos enables TurnAnchorRewind on exact repeat!).
+    {
+        Mistral5KvPagerConfig kcfg;
+        kcfg.max_ctx_tokens = 2048u;
+        kcfg.num_dsa_layers = 2u;
+        kcfg.mtp_enabled = false;
+        kcfg.hot_vram_window_pages = 2u;
+        kcfg.allow_host_mapped_kv = true;
+        kcfg.allow_nvme_spill = false;
+        MockKvMemoryBackend mem;
+        mem.init(/*slots=*/64u, /*sbytes=*/3342336ull);
+        Mistral5KvPager pager;
+        std::string err;
+        EXTENSA_ASSERT(pager.init(kcfg, mem.ops(), err));
+        EXTENSA_ASSERT(pager.ensure_pages(2u, err));
+
+        struct MmStateEng {
+            std::vector<uint8_t> gdp{std::vector<uint8_t>(4096u, 0x11u)};
+            uint32_t resets{0u};
+        } seng;
+        Mistral5StateOps sops{};
+        sops.ctx = &seng;
+        sops.capture_gdp_state = [](void* c, std::vector<uint8_t>& out, std::string&) {
+            out = static_cast<MmStateEng*>(c)->gdp;
+            return true;
+        };
+        sops.restore_gdp_state = [](void* c, const uint8_t* s, uint64_t n, int32_t, std::string&) {
+            static_cast<MmStateEng*>(c)->gdp.assign(s, s + n);
+            return true;
+        };
+        sops.reset_live_state = [](void* c, std::string&) {
+            ++static_cast<MmStateEng*>(c)->resets;
+            return true;
+        };
+        Mistral5CacheConfig ccfg;
+        ccfg.gdp_state_bytes = seng.gdp.size();
+        ccfg.dflash_ring_bytes = 0u;
+        ccfg.include_mtp_in_pages = false;
+        Mistral5CacheAdapter adapter;
+        EXTENSA_ASSERT(adapter.configure(ccfg, &pager, sops, err));
+
+        // Prompt [0..500): text [0..20), img1 [20..200), text [200..250), img2 [250..500) (straddles N-1=499!).
+        std::vector<int32_t> prompt(500u);
+        std::iota(prompt.begin(), prompt.end(), 5000);
+        const std::vector<ImageSpanKey> all_spans = {
+            {20u, 180u, 0x1111ull, 0x2222ull},
+            {250u, 250u, 0x3333ull, 0x4444ull},
+        };
+        const std::vector<ImageSpanKey> pre_tail_spans = {all_spans[0]};
+        std::vector<int32_t> pre_tail_boundary(prompt.begin(), prompt.begin() + 250);
+
+        std::fill(seng.gdp.begin(), seng.gdp.end(), 0x55u);
+        adapter.note_live_history(pre_tail_boundary);
+        EXTENSA_ASSERT(adapter.capture_turn_anchor(pre_tail_boundary, err, pre_tail_spans));
+
+        std::fill(seng.gdp.begin(), seng.gdp.end(), 0x88u);
+        adapter.note_live_history(prompt);
+        EXTENSA_ASSERT(adapter.capture_turn_anchor(prompt, err, all_spans));
+
+        std::vector<int32_t> after_gen = prompt;
+        for (int32_t t = 0; t < 32; ++t) after_gen.push_back(80000 + t);
+        std::fill(seng.gdp.begin(), seng.gdp.end(), 0xAAu);
+        adapter.note_live_history(after_gen);
+
+        // Exact repeat (allow_exact=false) with matching image spans MUST hit TurnAnchorRewind at 250 (0 resets!).
+        kit::PrefixLookupResult mm_rep{};
+        EXTENSA_ASSERT(adapter.lookup_and_restore(prompt, /*allow_exact=*/false, mm_rep, err, all_spans, false));
+        EXTENSA_ASSERT(mm_rep.mode == kit::PrefixCacheHitMode::TurnAnchorRewind);
+        EXTENSA_ASSERT(mm_rep.matched_tokens == 250u);
+        EXTENSA_ASSERT(seng.resets == 0u);
+        EXTENSA_ASSERT(seng.gdp.front() == 0x55u);
+
+        // Repeat with DIFFERENT img1 hash MUST NOT falsely hit the 250 anchor!
+        const std::vector<ImageSpanKey> diff_spans = {
+            {20u, 180u, 0x9999ull, 0x8888ull},
+            {250u, 250u, 0x3333ull, 0x4444ull},
+        };
+        adapter.note_live_history(after_gen);
+        kit::PrefixLookupResult mm_diff{};
+        EXTENSA_ASSERT(adapter.lookup_and_restore(prompt, /*allow_exact=*/false, mm_diff, err, diff_spans, false));
+        EXTENSA_ASSERT(mm_diff.mode == kit::PrefixCacheHitMode::Cold);
+
+        adapter.close();
+        pager.release();
+    }
+
     // SlotLender::lend_prefix must reject requests exceeding host_parking_capacity() cleanly without OOB.
     {
         kit::SlotLender lender;

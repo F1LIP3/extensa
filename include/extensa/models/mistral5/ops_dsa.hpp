@@ -254,10 +254,13 @@ bool dsa_kv_dequant_fp8_to_bf16_range(DsaKvView fp8_kv,
 // Bit-exact 0-ULP gather of [start_row .. start_row + num_rows - 1] rows from any FP8 KV view
 // (contiguous or paged, interleaved Fp8_528 or split Fp8_528_Split, VRAM or host-mapped) into
 // a contiguous VRAM Fp8_528_Split view (`dst_split_view`, has_host_pages == false).
+// Enforces overflow-safe start_row + num_rows validation against explicit dst_cap_rows and src_cap_rows.
 bool dsa_kv_gather_fp8_to_split_range(DsaKvView src_fp8_kv,
                                       DsaKvView dst_split_view,
                                       uint64_t start_row,
                                       uint64_t num_rows,
+                                      uint64_t dst_cap_rows,
+                                      uint64_t src_cap_rows,
                                       void* stream,
                                       std::string& err);
 

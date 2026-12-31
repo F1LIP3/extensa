@@ -262,12 +262,14 @@ void check_s2_and_elastic_vram_budgets(const m5::Mistral5Config& cfg) {
         const char* name;
         uint64_t vram_gib;
         uint32_t expected_hot_pages;
+        m5::DenseQuantMode expected_dense_mode;
     };
     constexpr TierSpec kTiers[] = {
-        {"RTX 5060 8GB", 8, 8},
-        {"RTX 4070 12GB", 12, 16},
-        {"RTX 5070 Ti 16GB", 16, 32},
-        {"RTX 5090 32GB", 32, 64},
+        {"RTX 5060 8GB", 8, 8, m5::DenseQuantMode::SelectiveS2},
+        {"RTX 4070 12GB", 12, 16, m5::DenseQuantMode::SelectiveS2},
+        {"RTX 5070 Ti 16GB", 16, 32, m5::DenseQuantMode::SelectiveS2},
+        {"RTX 4090 24GB", 24, 64, m5::DenseQuantMode::HybridQ6MxFp8},
+        {"RTX 5090 32GB", 32, 64, m5::DenseQuantMode::HybridQ6MxFp8},
     };
 
     for (const auto& t : kTiers) {
@@ -289,17 +291,22 @@ void check_s2_and_elastic_vram_budgets(const m5::Mistral5Config& cfg) {
         const auto elastic = m5::compute_memory_plan(cfg, dev, elastic_opts);
 
         EXTENSA_ASSERT(elastic.fits);
-        EXTENSA_ASSERT(elastic.dense_mode == m5::DenseQuantMode::SelectiveS2);
-        EXTENSA_ASSERT(!elastic.gdp_state_fp16);  // FP32 GDP state default under S2/elastic
+        EXTENSA_ASSERT(elastic.dense_mode == t.expected_dense_mode);
+        EXTENSA_ASSERT(!elastic.gdp_state_fp16);  // FP32 GDP state default under elastic KV
         EXTENSA_ASSERT(elastic.hot_kv_pages == t.expected_hot_pages);
         EXTENSA_ASSERT(elastic.kv_pages == 128u);
         EXTENSA_ASSERT(elastic.kv_vram_bytes < legacy.kv_vram_bytes);
         EXTENSA_ASSERT(elastic.host_kv_bytes > 0u);
-        EXTENSA_ASSERT(elastic.expert_cache_slots > legacy.expert_cache_slots + 180u);
+        if (t.expected_dense_mode == m5::DenseQuantMode::SelectiveS2) {
+            EXTENSA_ASSERT(elastic.expert_cache_slots > legacy.expert_cache_slots + 180u);
+        } else {
+            // Hybrid on >= 20 GiB still recovers VRAM slots from elastic host-mapped KV pages.
+            EXTENSA_ASSERT(elastic.expert_cache_slots > legacy.expert_cache_slots + 70u);
+        }
 
-        std::printf("[mistral5_s2_plan] %s @128K: dense=%.1f MiB, hot_kv=%u/%u pg (%.1f MiB VRAM + %.1f MiB HostKV), "
+        std::printf("[mistral5_s2_plan] %s @128K: mode=%s dense=%.1f MiB, hot_kv=%u/%u pg (%.1f MiB VRAM + %.1f MiB HostKV), "
                     "slots=%u (+%u vs legacy %u)\n",
-                    t.name,
+                    t.name, m5::dense_quant_mode_name(elastic.dense_mode),
                     static_cast<double>(elastic.dense_vram_bytes) / (1024.0 * 1024.0),
                     elastic.hot_kv_pages, elastic.kv_pages,
                     static_cast<double>(elastic.kv_vram_bytes) / (1024.0 * 1024.0),
@@ -307,6 +314,34 @@ void check_s2_and_elastic_vram_budgets(const m5::Mistral5Config& cfg) {
                     elastic.expert_cache_slots,
                     elastic.expert_cache_slots - legacy.expert_cache_slots,
                     legacy.expert_cache_slots);
+    }
+
+    // Verify 20 GiB boundary, explicit dense-mode overrides, and EXTENSA_M5_DENSE_S3 opt-in on 8 & 32 GiB.
+    EXTENSA_ASSERT(m5::default_auto_dense_mode(19ull << 30) == m5::DenseQuantMode::SelectiveS2);
+    EXTENSA_ASSERT(m5::default_auto_dense_mode(20ull << 30) == m5::DenseQuantMode::HybridQ6MxFp8);
+    {
+        extensa::DeviceInfo dev32;
+        dev32.name = "RTX 5090 32GB";
+        dev32.vram_total_bytes = 32ull << 30;
+        m5::MemoryPlanOptions o;
+        o.ctx_tokens = 131072;
+        o.host_ram_bytes = 96ull << 30;
+        o.elastic_kv = true;
+        o.host_mapped_kv = true;
+
+        o.dense_mode = m5::DenseQuantMode::SelectiveS2;
+        EXTENSA_ASSERT(m5::compute_memory_plan(cfg, dev32, o).dense_mode == m5::DenseQuantMode::SelectiveS2);
+        o.dense_mode = m5::DenseQuantMode::CheckpointNative;
+        EXTENSA_ASSERT(m5::compute_memory_plan(cfg, dev32, o).dense_mode == m5::DenseQuantMode::CheckpointNative);
+        o.dense_mode = m5::DenseQuantMode::HybridQ6MxFp8;
+        EXTENSA_ASSERT(m5::compute_memory_plan(cfg, dev32, o).dense_mode == m5::DenseQuantMode::HybridQ6MxFp8);
+
+        o.dense_mode.reset();
+        set_env_var("EXTENSA_M5_DENSE_S3", "1");
+        EXTENSA_ASSERT(m5::default_auto_dense_mode(8ull << 30) == m5::DenseQuantMode::SelectiveS3);
+        EXTENSA_ASSERT(m5::default_auto_dense_mode(32ull << 30) == m5::DenseQuantMode::SelectiveS3);
+        EXTENSA_ASSERT(m5::compute_memory_plan(cfg, dev32, o).dense_mode == m5::DenseQuantMode::SelectiveS3);
+        set_env_var("EXTENSA_M5_DENSE_S3", nullptr);
     }
 }
 

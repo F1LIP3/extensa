@@ -109,6 +109,9 @@ bool PrefixCacheCoordinator::capture_turn_anchor(const std::vector<int32_t>& tok
                                                  std::string& err,
                                                  const std::vector<ImageSpanKey>& image_spans) {
     if (tokens.empty() || ops.capture_state == nullptr) return true;
+    if (tokens == live_tokens_) {
+        live_image_spans_ = image_spans;
+    }
     if (cfg_.max_turn_anchors == 0u) return true;
 
     // Never overwrite a full materialized checkpoint with a state-only anchor at the same position
@@ -176,6 +179,9 @@ bool PrefixCacheCoordinator::capture_checkpoint_impl(const std::vector<int32_t>&
                                                      const std::vector<ImageSpanKey>& image_spans,
                                                      const PrefixCheckpoint* protect_ckpt) {
     if (tokens.empty() || ops.capture_state == nullptr || ops.export_kv_page == nullptr) return true;
+    if (tokens == live_tokens_) {
+        live_image_spans_ = image_spans;
+    }
     // Never overwrite the exact radix node of a protected incoming restore target.
     if (protect_ckpt != nullptr && protect_ckpt->tokens == tokens) return true;
     const uint32_t num_pages = pages_for_tokens(static_cast<uint32_t>(tokens.size()));

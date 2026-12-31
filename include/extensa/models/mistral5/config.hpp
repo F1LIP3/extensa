@@ -249,6 +249,11 @@ uint32_t parse_dense_s3_mask(std::string_view spec);
 uint32_t m5_dense_s3_mask();
 bool m5_dense_s3_enabled();
 DenseQuantMode default_s2_dense_mode();
+// VRAM-gated `--dense-mode auto` selector (when elastic_kv is enabled):
+// - Explicit EXTENSA_M5_DENSE_S3 opt-in selects SelectiveS3 on any GPU.
+// - total_vram_bytes >= kAutoHybridMinVramBytes (20 GiB; e.g. 24-32 GB GPUs): HybridQ6MxFp8 (KLD <= 0.025 vs BF16).
+// - Sub-VRAM GPUs (< 20 GiB; e.g. 8/12/16 GB): SelectiveS2 (-558 MiB / +174 VRAM expert slots).
+DenseQuantMode default_auto_dense_mode(uint64_t total_vram_bytes);
 
 DenseFormat select_dense_format(DenseQuantMode mode, DenseRole role, uint32_t cols, bool has_qscale);
 DenseFormat select_dense_format(DenseQuantMode mode,
@@ -274,12 +279,13 @@ enum class HostExpertTier : uint8_t {
     ThreeTierMmapNvme,  // VRAM + page cache + NVMe-backed expert store
 };
 
-inline constexpr uint64_t kSmallVramBytes = 12ull << 30;  // at or below: Hybrid Q6 and FP16 GDP state by default
+inline constexpr uint64_t kSmallVramBytes = 12ull << 30;          // at or below: Hybrid Q6 and FP16 GDP state by default
+inline constexpr uint64_t kAutoHybridMinVramBytes = 20ull << 30;  // at or above: auto dense mode selects Hybrid (KLD <= 0.025)
 inline constexpr uint32_t kKvPageTokens = 1024;
 
 struct MemoryPlanOptions {
     uint32_t ctx_tokens{32768};
-    std::optional<DenseQuantMode> dense_mode;  // unset: Hybrid (legacy) or S2/S3 (when elastic_kv is set)
+    std::optional<DenseQuantMode> dense_mode;  // unset: Hybrid (legacy or >= 20 GiB) or S2/S3 (elastic_kv & < 20 GiB)
     std::optional<bool> gdp_state_fp16;        // unset: FP16 at or below 12 GiB (legacy); FP32 when elastic_kv is set
     bool enable_mtp{false};                    // adds MTP dense weights, MTP KV and 512 expert slots to the pool
     uint64_t host_ram_bytes{0};                // total host RAM; 0 selects the three-tier store

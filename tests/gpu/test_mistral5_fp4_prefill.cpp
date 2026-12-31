@@ -212,6 +212,49 @@ void check_env_and_guards() {
                "colmajor or null matrix must be rejected");
     CHECK_COND(!err.empty(), "rejected call must populate err");
 
+    // Verify 16-byte alignment guard on x_data_dev and w.data with valid device buffers offset by 8 bytes
+    // across BOTH TMA (force_cpasync=false) and cp.async (force_cpasync=true) paths.
+    {
+        constexpr uint32_t kGuardBatch = 64u;
+        constexpr uint32_t kGuardRows = 128u;
+        constexpr uint32_t kGuardCols = 128u;
+        uint8_t *d_xd = nullptr, *d_xgs = nullptr, *d_wd = nullptr, *d_wgs = nullptr;
+        float *d_xrs = nullptr, *d_wrs = nullptr, *d_y = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_xd, kGuardBatch * (kGuardCols >> 1) + 16u));
+        CHECK_CUDA(cudaMalloc(&d_xgs, kGuardBatch * (kGuardCols >> 4) + 16u));
+        CHECK_CUDA(cudaMalloc(&d_wd, kGuardRows * (kGuardCols >> 1) + 16u));
+        CHECK_CUDA(cudaMalloc(&d_wgs, kGuardRows * (kGuardCols >> 4) + 16u));
+        CHECK_CUDA(cudaMalloc(&d_xrs, kGuardBatch * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_wrs, kGuardRows * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_y, kGuardBatch * kGuardRows * sizeof(float)));
+
+        for (bool force_cp : {false, true}) {
+            ops::Nvfp4Matrix w_aligned{d_wd, d_wgs, d_wrs, kGuardRows, kGuardCols, false};
+            err.clear();
+            CHECK_COND(!ops::nvfp4_prefill_dense_gemm_prequant(w_aligned, d_xd + 8u, d_xgs, d_xrs, d_y, kGuardBatch,
+                                                               nullptr, err, force_cp),
+                       "8B-misaligned x_data_dev must be rejected (force_cpasync=%d)", force_cp ? 1 : 0);
+            CHECK_COND(err.find("16-byte aligned") != std::string::npos,
+                       "unexpected error for misaligned x_data_dev: %s", err.c_str());
+
+            ops::Nvfp4Matrix w_misaligned{d_wd + 8u, d_wgs, d_wrs, kGuardRows, kGuardCols, false};
+            err.clear();
+            CHECK_COND(!ops::nvfp4_prefill_dense_gemm_prequant(w_misaligned, d_xd, d_xgs, d_xrs, d_y, kGuardBatch,
+                                                               nullptr, err, force_cp),
+                       "8B-misaligned w.data must be rejected (force_cpasync=%d)", force_cp ? 1 : 0);
+            CHECK_COND(err.find("16-byte aligned") != std::string::npos,
+                       "unexpected error for misaligned w.data: %s", err.c_str());
+        }
+
+        CHECK_CUDA(cudaFree(d_xd));
+        CHECK_CUDA(cudaFree(d_xgs));
+        CHECK_CUDA(cudaFree(d_wd));
+        CHECK_CUDA(cudaFree(d_wgs));
+        CHECK_CUDA(cudaFree(d_xrs));
+        CHECK_CUDA(cudaFree(d_wrs));
+        CHECK_CUDA(cudaFree(d_y));
+    }
+
     std::printf("[fp4_prefill] PASS env toggle & argument guards\n");
 }
 
@@ -1141,10 +1184,32 @@ void check_dsa_kv_gather_fp8_parity() {
     dst_view.has_host_pages = false;
 
     std::string err;
+    const uint64_t src_cap_rows = static_cast<uint64_t>(kNumPages) * kPageTok;
+    const uint64_t dst_cap_rows = static_cast<uint64_t>(kSeqLen);
+    // Overflow & capacity bounds guards must fail closed without launching a kernel.
+    CHECK_COND(!dsa_kv_gather_fp8_to_split_range(src_view, dst_view, UINT64_MAX - 4ull, 8ull,
+                                                 dst_cap_rows, src_cap_rows, nullptr, err),
+               "overflowing start_row + num_rows must be rejected");
+    CHECK_COND(!dsa_kv_gather_fp8_to_split_range(src_view, dst_view, 0ull, dst_cap_rows + 1ull,
+                                                 dst_cap_rows, src_cap_rows, nullptr, err),
+               "end_row > dst_cap_rows must be rejected");
+    CHECK_COND(!dsa_kv_gather_fp8_to_split_range(src_view, dst_view, 0ull, kPrefix,
+                                                 dst_cap_rows, kPrefix - 1ull, nullptr, err),
+               "end_row > src_cap_rows must be rejected");
+    {
+        DsaKvView bad_dst = dst_view;
+        bad_dst.split_scale_offset_bytes = (dst_cap_rows - 1ull) * sizeof(DsaFp8KvCodes);
+        CHECK_COND(!dsa_kv_gather_fp8_to_split_range(src_view, bad_dst, 0ull, kPrefix,
+                                                     dst_cap_rows, src_cap_rows, nullptr, err),
+                   "undersized dst split_scale_offset_bytes must be rejected");
+    }
+    err.clear();
+
     // Append prefix [0..kPrefix) to host-mapped paged cache, gather into VRAM dst_view,
     // then append [kPrefix..kSeqLen) directly to both views (exact engine bulk_dsa flow).
     CHECK_OK(dsa_kv_append(d_k, d_v, false, src_view, 0ull, kPrefix, nullptr, err));
-    CHECK_OK(dsa_kv_gather_fp8_to_split_range(src_view, dst_view, 0ull, kPrefix, nullptr, err));
+    CHECK_OK(dsa_kv_gather_fp8_to_split_range(src_view, dst_view, 0ull, kPrefix,
+                                              dst_cap_rows, src_cap_rows, nullptr, err));
     CHECK_OK(dsa_kv_append(d_k + static_cast<size_t>(kPrefix) * kDsaHeadDim,
                            d_v + static_cast<size_t>(kPrefix) * kDsaHeadDim,
                            false, src_view, kPrefix, kNewTok, nullptr, err));

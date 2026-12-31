@@ -1367,7 +1367,7 @@ inline bool encode_nvfp4_tma_2d(PFN_cuTensorMapEncodeTiled_v12000 fn,
 
 #endif  // EXTENSA_MXFP4_HAVE_TMA
 
-// Identical-math cp.async.cg 16B fallback when TMA is unavailable, unaligned, or forced in tests.
+// Identical-math cp.async.cg 16B fallback when TMA is unavailable or forced in tests (requires 16B alignment).
 __global__ void __launch_bounds__(256, 2)
 gemm_nvfp4_cpasync_kernel(const uint8_t* __restrict__ x_data,
                           const uint8_t* __restrict__ x_gs,
@@ -1751,10 +1751,6 @@ bool nvfp4_prefill_dense_gemm_prequant(const Nvfp4Matrix& w,
                                        std::string& err,
                                        bool force_cpasync) {
     if (batch == 0u || w.rows == 0u || w.cols == 0u) return true;
-    if (!nvfp4_prefill_w4a4_supported()) {
-        err = "nvfp4_prefill_dense_gemm_prequant: requires sm_120a GPU and binary";
-        return false;
-    }
     if (w.colmajor) {
         err = "nvfp4_prefill_dense_gemm_prequant: colmajor Nvfp4Matrix is not supported";
         return false;
@@ -1767,11 +1763,20 @@ bool nvfp4_prefill_dense_gemm_prequant(const Nvfp4Matrix& w,
         err = "nvfp4_prefill_dense_gemm_prequant: requires cols % 128 == 0 and rows % 16 == 0";
         return false;
     }
+    if ((reinterpret_cast<uintptr_t>(x_data_dev) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(w.data) & 15u) != 0u) {
+        err = "nvfp4_prefill_dense_gemm_prequant: x_data_dev and w.data must be 16-byte aligned";
+        return false;
+    }
     if ((reinterpret_cast<uintptr_t>(x_gscales_dev) & 7u) != 0u ||
         (reinterpret_cast<uintptr_t>(w.group_scales) & 7u) != 0u ||
         (reinterpret_cast<uintptr_t>(w.row_scales) & 7u) != 0u ||
         (reinterpret_cast<uintptr_t>(y_f32_dev) & 7u) != 0u) {
         err = "nvfp4_prefill_dense_gemm_prequant: group_scales, row_scales, and output pointers must be 8-byte aligned";
+        return false;
+    }
+    if (!nvfp4_prefill_w4a4_supported()) {
+        err = "nvfp4_prefill_dense_gemm_prequant: requires sm_120a GPU and binary";
         return false;
     }
 

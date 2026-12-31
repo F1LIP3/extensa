@@ -2350,80 +2350,60 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
         }
     } bulk_fail_guard{this, &ran_bulk, true};
 
-    if (total_len - pos > kBulkMinTokens) {
-        uint32_t eff_bulk_max = bulk_max_;
-        if (eff_bulk_max && three_tier_compact_) {
-            const uint32_t cur_pinned = static_cast<uint32_t>(
-                std::count(pinned_slot_.begin(), pinned_slot_.end(), uint8_t{1u}));
-            const uint32_t cur_active = tier_mgr_.active_vram_slots();
-            const uint32_t cur_avail = cur_active > cur_pinned ? (cur_active - cur_pinned) : 0u;
-            while (eff_bulk_max >= kBulkMinTokens && bulk_slots(eff_bulk_max) > cur_avail) {
-                eff_bulk_max >>= 1;
-            }
-            if (eff_bulk_max < kBulkMinTokens) eff_bulk_max = 0u;
-        }
-        if (eff_bulk_max >= kBulkMinTokens) {
-            struct MmBulkCtx {
-                uint32_t base_pos;
-                uint32_t dim;
-                const std::unordered_map<uint32_t, ImgEmbRef>* pos_map;
-                const std::vector<PixtralEncodedImage>* enc;
-            };
-            while (total_len - pos > kBulkMinTokens) {
-                uint32_t bn = std::min<uint32_t>(eff_bulk_max, total_len - pos - 1u);
-                if (bn % bulk_dense_rows() == 1u) --bn;
-                if (bn < kBulkMinTokens) break;
-                MmBulkCtx ctx{pos, d, &img_pos_map, &encoded};
-                BulkEmbedOverride ov{};
-                ov.ctx = &ctx;
-                ov.get_row = [](void* raw_ctx, uint32_t rel_idx) -> const uint16_t* {
-                    const auto* c = static_cast<const MmBulkCtx*>(raw_ctx);
-                    if (auto it = c->pos_map->find(c->base_pos + rel_idx); it != c->pos_map->end()) {
-                        const auto& e = (*c->enc)[it->second.img_idx];
-                        return e.embeddings_bf16.data() + static_cast<size_t>(it->second.emb_row) * c->dim;
-                    }
-                    return nullptr;
-                };
-                if (!run_bulk(std::span<const int32_t>(out_expanded_ids.data() + pos, bn), err, cancel,
-                              out_cancelled, &ov)) {
-                    return false;
-                }
-                ran_bulk = true;
-                pos += bn;
-            }
-            // Refresh device slot table after bulk vacation before running the final tail token(s).
-            if (!upload_slots(err)) return false;
-            if (ran_bulk && cache_adapter_active_ && pos < total_len && !history_.empty()) {
-                bool straddles = false;
-                std::vector<ImageSpanKey> pre_tail_spans;
-                for (const auto& sp : image_spans) {
-                    const uint64_t sp_end = static_cast<uint64_t>(sp.start_pos) + sp.token_count;
-                    if (sp_end <= history_.size()) {
-                        pre_tail_spans.push_back(sp);
-                    } else if (sp.start_pos < history_.size()) {
-                        straddles = true;
-                        break;
-                    }
-                }
-                if (!straddles) {
-                    cache_adapter_.note_live_history(history_);
-                    (void) cache_adapter_.capture_turn_anchor(history_, err, pre_tail_spans);
-                }
-            }
-        }
-    }
-
     uint32_t step_chunk = std::max<uint32_t>(1u, chunk_);
     if (dflash2_active_ && dflash2_) {
         step_chunk = std::min<uint32_t>(step_chunk, extensa::kit::DFlash2Drafter::kMaxTapBatch);
     }
-    for (; pos < total_len;) {
+
+    // Last complete image-span boundary strictly before total_len so pre-tail TurnAnchor capture
+    // never straddles an incomplete image span and never silently skips capture on straddle.
+    auto last_complete_boundary_before = [&](uint32_t limit) -> uint32_t {
+        uint32_t b = limit;
+        for (;;) {
+            bool moved = false;
+            for (const auto& sp : image_spans) {
+                const uint64_t sp_end = static_cast<uint64_t>(sp.start_pos) + sp.token_count;
+                if (sp.start_pos < b && static_cast<uint64_t>(b) < sp_end) {
+                    b = sp.start_pos;
+                    moved = true;
+                    break;
+                }
+            }
+            if (!moved) break;
+        }
+        return b;
+    };
+    const uint32_t pre_tail_target = (total_len > 1u) ? last_complete_boundary_before(total_len - 1u) : 0u;
+    bool pre_tail_captured = false;
+    auto try_capture_pre_tail_anchor = [&]() {
+        if (pre_tail_captured || !cache_adapter_active_ || history_.empty() || history_.size() >= total_len) {
+            return;
+        }
+        std::vector<ImageSpanKey> pre_tail_spans;
+        for (const auto& sp : image_spans) {
+            const uint64_t sp_end = static_cast<uint64_t>(sp.start_pos) + sp.token_count;
+            if (sp_end <= history_.size()) {
+                pre_tail_spans.push_back(sp);
+            } else if (sp.start_pos < history_.size()) {
+                return;  // Mid-image boundary; wait for a complete span boundary.
+            }
+        }
+        cache_adapter_.note_live_history(history_);
+        std::string anchor_err;
+        if (!cache_adapter_.capture_turn_anchor(history_, anchor_err, pre_tail_spans)) {
+            std::fprintf(stderr, "[vision] warning: pre-tail TurnAnchor capture failed (%s)\n",
+                         anchor_err.c_str());
+        }
+        pre_tail_captured = true;
+    };
+
+    auto run_mm_chunk = [&](uint32_t n) -> bool {
+        if (n == 0u) return true;
         if (cancel.is_cancelled()) {
             if (out_cancelled) *out_cancelled = true;
             err = "multimodal prefill cancelled";
             return false;
         }
-        const uint32_t n = std::min<uint32_t>(step_chunk, total_len - pos);
         if (!ensure_kv_pages_for(static_cast<uint32_t>(history_.size()) + n, err) ||
             !upload_slots(err)) {
             return false;
@@ -2551,6 +2531,102 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
         stats_.tokens_processed += n;
         logits_valid_ = is_last_chunk;
         pos += n;
+        return true;
+    };
+
+    auto advance_non_bulk_to = [&](uint32_t target_pos) -> bool {
+        while (pos < target_pos) {
+            const uint32_t n = std::min<uint32_t>(step_chunk, target_pos - pos);
+            if (!run_mm_chunk(n)) return false;
+        }
+        return true;
+    };
+
+    if (pre_tail_target > 0u && pos == pre_tail_target) {
+        try_capture_pre_tail_anchor();
+    }
+
+    if (total_len - pos > kBulkMinTokens) {
+        uint32_t eff_bulk_max = bulk_max_;
+        if (eff_bulk_max && three_tier_compact_) {
+            const uint32_t cur_pinned = static_cast<uint32_t>(
+                std::count(pinned_slot_.begin(), pinned_slot_.end(), uint8_t{1u}));
+            const uint32_t cur_active = tier_mgr_.active_vram_slots();
+            const uint32_t cur_avail = cur_active > cur_pinned ? (cur_active - cur_pinned) : 0u;
+            while (eff_bulk_max >= kBulkMinTokens && bulk_slots(eff_bulk_max) > cur_avail) {
+                eff_bulk_max >>= 1;
+            }
+            if (eff_bulk_max < kBulkMinTokens) eff_bulk_max = 0u;
+        }
+        if (eff_bulk_max >= kBulkMinTokens) {
+            struct MmBulkCtx {
+                uint32_t base_pos;
+                uint32_t dim;
+                const std::unordered_map<uint32_t, ImgEmbRef>* pos_map;
+                const std::vector<PixtralEncodedImage>* enc;
+            };
+            while (total_len - pos > kBulkMinTokens) {
+                uint32_t bn = std::min<uint32_t>(eff_bulk_max, total_len - pos - 1u);
+                if (!pre_tail_captured && cache_adapter_active_ &&
+                    pre_tail_target > pos && pre_tail_target < total_len - 1u &&
+                    pos + bn > pre_tail_target) {
+                    const uint32_t dist = pre_tail_target - pos;
+                    if (dist < kBulkMinTokens) {
+                        if (ran_bulk && !upload_slots(err)) return false;
+                        if (!advance_non_bulk_to(pre_tail_target)) return false;
+                        try_capture_pre_tail_anchor();
+                        continue;
+                    }
+                    bn = dist;
+                }
+                if (bn % bulk_dense_rows() == 1u) --bn;
+                if (bn < kBulkMinTokens) {
+                    if (!pre_tail_captured && cache_adapter_active_ &&
+                        pre_tail_target > pos && pre_tail_target < total_len - 1u) {
+                        if (ran_bulk && !upload_slots(err)) return false;
+                        if (!advance_non_bulk_to(pre_tail_target)) return false;
+                        try_capture_pre_tail_anchor();
+                        continue;
+                    }
+                    break;
+                }
+                MmBulkCtx ctx{pos, d, &img_pos_map, &encoded};
+                BulkEmbedOverride ov{};
+                ov.ctx = &ctx;
+                ov.get_row = [](void* raw_ctx, uint32_t rel_idx) -> const uint16_t* {
+                    const auto* c = static_cast<const MmBulkCtx*>(raw_ctx);
+                    if (auto it = c->pos_map->find(c->base_pos + rel_idx); it != c->pos_map->end()) {
+                        const auto& e = (*c->enc)[it->second.img_idx];
+                        return e.embeddings_bf16.data() + static_cast<size_t>(it->second.emb_row) * c->dim;
+                    }
+                    return nullptr;
+                };
+                if (!run_bulk(std::span<const int32_t>(out_expanded_ids.data() + pos, bn), err, cancel,
+                              out_cancelled, &ov)) {
+                    return false;
+                }
+                ran_bulk = true;
+                pos += bn;
+                if (!pre_tail_captured && pos == pre_tail_target) {
+                    try_capture_pre_tail_anchor();
+                }
+            }
+            // Refresh device slot table after bulk vacation before running the final tail token(s).
+            if (!upload_slots(err)) return false;
+            try_capture_pre_tail_anchor();
+        }
+    }
+
+    for (; pos < total_len;) {
+        uint32_t n = std::min<uint32_t>(step_chunk, total_len - pos);
+        if (!pre_tail_captured && cache_adapter_active_ &&
+            pre_tail_target > pos && pos + n > pre_tail_target) {
+            n = pre_tail_target - pos;
+        }
+        if (!run_mm_chunk(n)) return false;
+        if (!pre_tail_captured && pos == pre_tail_target) {
+            try_capture_pre_tail_anchor();
+        }
     }
     if (!finish_sync(err)) return false;
     bulk_fail_guard.armed = false;
@@ -2564,9 +2640,17 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
         cache_adapter_.note_live_history(history_);
         if (sys_prefix_hint > 0u && sys_prefix_hint <= history_.size()) {
             std::vector<int32_t> sys_toks(history_.begin(), history_.begin() + sys_prefix_hint);
-            (void) cache_adapter_.capture_checkpoint(sys_toks, CheckpointPinRole::Root, err, image_spans);
+            std::string cache_err;
+            if (!cache_adapter_.capture_checkpoint(sys_toks, CheckpointPinRole::Root, cache_err, image_spans)) {
+                std::fprintf(stderr, "[vision] warning: Root checkpoint capture failed (%s)\n",
+                             cache_err.c_str());
+            }
         }
-        (void) cache_adapter_.capture_turn_anchor(history_, err, image_spans);
+        std::string anchor_err;
+        if (!cache_adapter_.capture_turn_anchor(history_, anchor_err, image_spans)) {
+            std::fprintf(stderr, "[vision] warning: end-of-prompt TurnAnchor capture failed (%s)\n",
+                         anchor_err.c_str());
+        }
     }
     return true;
 }

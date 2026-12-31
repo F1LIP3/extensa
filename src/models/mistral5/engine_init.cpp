@@ -532,8 +532,8 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     dfly2_state_pos_ = -1;
     dfly2_supp_synced_len_ = 0u;
     spec_window_ = std::clamp<uint32_t>(opts.spec_window ? opts.spec_window : 8u, 2u, kMaxWindow);
-    const DenseQuantMode expected_dense_mode =
-        opts.dense_mode.value_or(elastic_kv_ ? default_s2_dense_mode() : DenseQuantMode::HybridQ6MxFp8);
+    const DenseQuantMode expected_dense_mode = opts.dense_mode.value_or(
+        elastic_kv_ ? default_auto_dense_mode(dev.vram_total_bytes) : DenseQuantMode::HybridQ6MxFp8);
     if (!opts.dflash_dir.empty()) {
         std::string df_err;
         extensa::kit::DrafterDetection det{};

@@ -1288,8 +1288,13 @@ bool Mistral5Engine::bulk_dsa(const Block& b, uint32_t n, std::string& err) {
         gather_kv_view.format = DsaKvFormat::Fp8_528_Split;
         gather_kv_view.split_scale_offset_bytes = split_scale_off;
         gather_kv_view.has_host_pages = false;
+        const uint64_t src_cap_rows =
+            kv_pager_active_
+                ? static_cast<uint64_t>(kv_pager_.allocated_pages()) * Mistral5KvPager::kPageTokens
+                : static_cast<uint64_t>(max_ctx());
         if (base_pos0 > 0ull &&
-            !dsa_kv_gather_fp8_to_split_range(kv_view, gather_kv_view, 0ull, base_pos0, s, err))
+            !dsa_kv_gather_fp8_to_split_range(kv_view, gather_kv_view, 0ull, base_pos0,
+                                              max_seq_layer, src_cap_rows, s, err))
             return false;
     }
 
@@ -1889,20 +1894,28 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
                 return false;
             ran_bulk = true;
         } else {
-            if (capture_pre_tail_anchor && ran_bulk && cache_adapter_active_ && !history_.empty()) {
-                // Capture a 0-KV GDP turn anchor right before the final tail token(s) so an identical
-                // repeat of this prompt (after generation appends tokens and lookup uses allow_exact=false)
-                // hits TurnAnchorRewind instead of resetting live KV and re-prefilling from 0.
-                cache_adapter_.note_live_history(history_);
-                if (!cache_adapter_.capture_turn_anchor(history_, err)) {
-                    cleanup_bulk_on_fail();
-                    return false;
-                }
-                capture_pre_tail_anchor = false;
-            }
             // Keep non-bulk run() batches <= kMaxTapBatch (32) when DFlash2 tap capture is active.
             if (dflash2_active_ && dflash2_)
                 n = std::min<size_t>(n, extensa::kit::DFlash2Drafter::kMaxTapBatch);
+            if (capture_pre_tail_anchor && cache_adapter_active_ && n == ids.size() && ids.size() > 1u &&
+                history_.empty()) {
+                // Single-chunk non-bulk prompt: leave the final token as the tail so the pre-tail
+                // TurnAnchor captures cleanly before the tail even when run_bulk() never ran.
+                n = ids.size() - 1u;
+            }
+            if (capture_pre_tail_anchor && cache_adapter_active_ && n == ids.size() && !history_.empty()) {
+                // Capture a 0-KV GDP turn anchor right before the final tail token(s) so an identical
+                // repeat of this prompt (after generation appends tokens and lookup uses allow_exact=false)
+                // hits TurnAnchorRewind instead of resetting live KV and re-prefilling from 0.
+                // Best-effort: log and continue on failure so an optional cache capture never fails a request.
+                cache_adapter_.note_live_history(history_);
+                std::string anchor_err;
+                if (!cache_adapter_.capture_turn_anchor(history_, anchor_err)) {
+                    std::fprintf(stderr, "[m5] warning: pre-tail TurnAnchor capture failed (%s)\n",
+                                 anchor_err.c_str());
+                }
+                capture_pre_tail_anchor = false;
+            }
             if (!run(ids.first(n), n == ids.size(), err)) {
                 cleanup_bulk_on_fail();
                 return false;

@@ -333,6 +333,7 @@ void verify_nvfp4_colmajor_sparse_down() {
         check_bit_exact_f32(h_ref, h_got, kRows, B, "nvfp4_colmajor_exact_parity");
     }
 
+#if defined(EXTENSA_OPS_NVFP4_MOE)
     // Also verify gemv_nvfp4() and gemv_nvfp4_batch() honor w.colmajor bit-identically.
     {
         CHECK_CUDA(cudaMemset(d_y_col, 0, 4u * kRows * sizeof(float)));
@@ -351,6 +352,7 @@ void verify_nvfp4_colmajor_sparse_down() {
         std::vector<float> h_r4(h_b1_all.begin(), h_b1_all.begin() + static_cast<ptrdiff_t>(4u * kRows));
         check_bit_exact_f32(h_r4, h_g4, kRows, 4u, "nvfp4_colmajor_gemv_nvfp4_batch");
     }
+#endif
 
     CHECK_CUDA(cudaFree(d_dq_sc_b));
     CHECK_CUDA(cudaFree(d_dq_sc_a));

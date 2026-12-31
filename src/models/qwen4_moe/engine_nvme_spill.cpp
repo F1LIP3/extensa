@@ -100,6 +100,9 @@ bool Qwen4Engine::open_nvme_spill_file(std::string& err) {
     (void) ::unlink(path.c_str());  // Crash-safe: OS reclaims space automatically on close or process exit.
 #ifdef __linux__
     (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+    if (nvme_linux_reader_.drain_failed()) {
+        nvme_stage_quarantined_ = true;
+    }
     nvme_linux_reader_.close();
     nvme_write_evict_.reset();
 #endif
@@ -114,6 +117,9 @@ void Qwen4Engine::close_nvme_spill_file() {
     extensa::nvme_win32_close_spill_file(nvme_spill_handle_);
 #else
 #ifdef __linux__
+    if (nvme_linux_reader_.drain_failed()) {
+        nvme_stage_quarantined_ = true;
+    }
     nvme_linux_reader_.close();
     nvme_write_evict_.reset();
 #endif
@@ -123,6 +129,11 @@ void Qwen4Engine::close_nvme_spill_file() {
     }
 #endif
     nvme_spill_dir_.clear();
+    if (nvme_stage_quarantined_) {
+        // Quarantine affected staging buffers without freeing or recycling them so any
+        // lingering kernel io-wq worker can never write into freed or reused memory.
+        release_nvme_stage_chunks();
+    }
 }
 
 #ifdef __linux__
@@ -153,9 +164,14 @@ bool NvmeLinuxBatchReader::read_batch(int fd, const NvmeReadSlice* slices, uint3
     for (uint32_t i = 0u; i < count; ++i) {
         core_slices[i] = extensa::NvmeReadSlice{slices[i].file_off, slices[i].dst_ptr, slices[i].nbytes};
     }
-    return extensa::nvme_linux_read_batch(ring_, ring_failed_, nullptr, timeout_ms_, uring_batches_,
-                                          pread_fallbacks_, fd, core_slices, count, evict_page_cache,
-                                          /*direct_io=*/false, err);
+    bool drain_failed = false;
+    const bool ok = extensa::nvme_linux_read_batch(ring_, ring_failed_, &drain_failed, timeout_ms_, uring_batches_,
+                                                   pread_fallbacks_, fd, core_slices, count, evict_page_cache,
+                                                   /*direct_io=*/false, err);
+    if (drain_failed) {
+        ring_failed_ = true;
+    }
+    return ok;
 }
 #endif
 
@@ -259,10 +275,17 @@ bool Qwen4Engine::alloc_nvme_stage_chunk(std::string& err) {
 }
 
 void Qwen4Engine::release_nvme_stage_chunks() {
-    for (auto& ch : nvme_stage_chunks_) {
-        if (ch.host_ptr) {
-            cuda_free_pinned_small(ch.host_ptr);
-            ch.host_ptr = nullptr;
+#if !defined(_WIN32) && defined(__linux__)
+    if (nvme_linux_reader_.drain_failed()) {
+        nvme_stage_quarantined_ = true;
+    }
+#endif
+    if (!nvme_stage_quarantined_) {
+        for (auto& ch : nvme_stage_chunks_) {
+            if (ch.host_ptr) {
+                cuda_free_pinned_small(ch.host_ptr);
+                ch.host_ptr = nullptr;
+            }
         }
     }
     nvme_stage_chunks_.clear();
@@ -270,6 +293,7 @@ void Qwen4Engine::release_nvme_stage_chunks() {
     std::fill(nvme_page_layer_to_slot_.begin(), nvme_page_layer_to_slot_.end(), -1);
     nvme_lru_tick_ = 0;
     nvme_stage_gen_ = 0;
+    nvme_stage_quarantined_ = false;
 }
 
 bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
@@ -282,6 +306,10 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
     using KV = kernels::QsaKvView;
     if (seq_.nvme_spilled_pages == 0u) return true;
     EXTENSA_ASSERT(qsa_layer < S::kNumQsaLayers);
+    if (nvme_stage_quarantined_) {
+        err = "Qwen4Engine::stage_nvme_kv_pages: NVMe staging pool quarantined after io_uring drain failure; reset() required";
+        return false;
+    }
 
     uint64_t needed_mask[16]{};
     if (d_cells != nullptr && count > 0u) {
@@ -404,13 +432,24 @@ bool Qwen4Engine::stage_nvme_kv_pages(uint32_t qsa_layer,
 #elif defined(__linux__)
         for (uint32_t base = 0u; base < n_read_miss; base += kNvmeSpillUringQd) {
             const uint32_t cnt = std::min<uint32_t>(kNvmeSpillUringQd, n_read_miss - base);
-            NvmeReadSlice slices[kNvmeSpillUringQd];
+            extensa::NvmeReadSlice slices[kNvmeSpillUringQd];
             for (uint32_t i = 0u; i < cnt; ++i) {
-                slices[i] = NvmeReadSlice{pending[base + i].file_off, pending[base + i].dst_ptr, layer_stride};
+                slices[i] = extensa::NvmeReadSlice{pending[base + i].file_off, pending[base + i].dst_ptr, layer_stride};
             }
             if (!nvme_linux_reader_.read_batch(nvme_spill_fd_, slices, cnt,
                                                /*evict_page_cache=*/true, err)) {
                 nvme_stage_phase_b_rollback(pending, n_read_miss, nvme_stage_slots_);
+                if (nvme_linux_reader_.drain_failed()) {
+                    nvme_stage_quarantined_ = true;
+                }
+                // Push any Phase-A victim nullifications in h_kv_page_ptrs to d_kv_page_ptrs so
+                // the GPU never holds a stale pointer to an evicted/partially overwritten slot.
+                std::string sync_err;
+                if (cuda_copy_h2d_async(seq_.d_kv_page_ptrs, seq_.h_kv_page_ptrs,
+                                        static_cast<uint64_t>(seq_.allocated_kv_pages) * sizeof(uint8_t*),
+                                        dev_.stream, sync_err)) {
+                    (void) cuda_stream_sync(dev_.stream, sync_err);
+                }
                 return false;
             }
         }

@@ -2,6 +2,7 @@
 
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/core/memory.hpp"
+#include "extensa/core/nvme_kv_spill.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/core/runtime_config.hpp"
 #include "extensa/core/sampling.hpp"
@@ -742,7 +743,7 @@ private:
 #else
     int nvme_spill_fd_{-1};
 #ifdef __linux__
-    NvmeLinuxBatchReader nvme_linux_reader_;
+    ::extensa::NvmeLinuxBatchReader nvme_linux_reader_;
     NvmeWriteEvictTracker nvme_write_evict_;
 #endif
 #endif
@@ -751,6 +752,7 @@ private:
     std::vector<int32_t> nvme_page_layer_to_slot_;
     uint64_t nvme_lru_tick_{0};
     uint64_t nvme_stage_gen_{0};
+    bool nvme_stage_quarantined_{false};
     std::string nvme_spill_dir_;
     std::vector<int32_t> h_nvme_cells_buf_;
     std::vector<uint8_t> h_nvme_spill_bounce_;

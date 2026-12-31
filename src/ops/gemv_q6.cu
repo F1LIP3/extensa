@@ -3192,8 +3192,12 @@ bool gemv_q6(const Q6Matrix& w, const float* x_dev, float* y_dev, void* stream, 
         return gemv_bf16(w.bf16_ref, x_dev, y_dev, w.rows, w.cols, stream, err);
     }
     if (w.is_nvfp4()) {
+#if defined(EXTENSA_OPS_NVFP4_MOE)
         return w.colmajor ? gemv_nvfp4_batch_exact(w.as_nvfp4(), x_dev, y_dev, 1u, stream, err)
                           : gemv_nvfp4(w.as_nvfp4(), x_dev, y_dev, stream, err);
+#else
+        return gemv_nvfp4_batch_exact(w.as_nvfp4(), x_dev, y_dev, 1u, stream, err);
+#endif
     }
     if (w.colmajor) {
         return launch_gemv_q6_colmajor(w, x_dev, y_dev, 1u, static_cast<cudaStream_t>(stream), err);
@@ -3261,8 +3265,12 @@ bool gemv_q6_batch(const Q6Matrix& w,
         return gemv_bf16_batch(w.bf16_ref, x_dev, y_dev, batch, w.rows, w.cols, stream, err);
     }
     if (w.is_nvfp4()) {
+#if defined(EXTENSA_OPS_NVFP4_MOE)
         return w.colmajor ? gemv_nvfp4_batch_exact(w.as_nvfp4(), x_dev, y_dev, batch, stream, err)
                           : gemv_nvfp4_batch(w.as_nvfp4(), x_dev, y_dev, batch, stream, err);
+#else
+        return gemv_nvfp4_batch_exact(w.as_nvfp4(), x_dev, y_dev, batch, stream, err);
+#endif
     }
     if (w.colmajor) {
         return launch_gemv_q6_colmajor(w, x_dev, y_dev, batch, static_cast<cudaStream_t>(stream), err);

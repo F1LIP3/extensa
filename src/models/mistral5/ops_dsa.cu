@@ -3908,8 +3908,19 @@ bool dsa_kv_gather_fp8_to_split_range(DsaKvView src_fp8_kv,
                                       DsaKvView dst_split_view,
                                       uint64_t start_row,
                                       uint64_t num_rows,
+                                      uint64_t dst_cap_rows,
+                                      uint64_t src_cap_rows,
                                       void* stream,
                                       std::string& err) {
+    if (num_rows > UINT64_MAX - start_row) {
+        err = "dsa_kv_gather_fp8_to_split_range: start_row + num_rows overflow";
+        return false;
+    }
+    const uint64_t end_row = start_row + num_rows;
+    if (end_row > src_cap_rows || end_row > dst_cap_rows) {
+        err = "dsa_kv_gather_fp8_to_split_range: row range exceeds src_cap_rows or dst_cap_rows";
+        return false;
+    }
     if (num_rows == 0ull) return true;
     if ((src_fp8_kv.contiguous == nullptr && src_fp8_kv.pages == nullptr) ||
         !is_fp8_kv_format(src_fp8_kv.format) ||
@@ -3921,6 +3932,30 @@ bool dsa_kv_gather_fp8_to_split_range(DsaKvView src_fp8_kv,
     if (!validate_fp8_split_view(src_fp8_kv, "dsa_kv_gather_fp8_to_split_range(src)", err) ||
         !validate_fp8_split_view(dst_split_view, "dsa_kv_gather_fp8_to_split_range(dst)", err)) {
         return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(dst_split_view.contiguous) & 15u) != 0u ||
+        (dst_split_view.split_scale_offset_bytes & 15u) != 0u) {
+        err = "dsa_kv_gather_fp8_to_split_range: dst_split_view must be 16-byte aligned";
+        return false;
+    }
+    if (dst_cap_rows > UINT64_MAX / sizeof(DsaFp8KvCodes) ||
+        dst_split_view.split_scale_offset_bytes < dst_cap_rows * sizeof(DsaFp8KvCodes)) {
+        err = "dsa_kv_gather_fp8_to_split_range: dst split_scale_offset_bytes too small for dst_cap_rows";
+        return false;
+    }
+    if (src_fp8_kv.pages == nullptr && src_fp8_kv.format == DsaKvFormat::Fp8_528_Split) {
+        if (end_row > UINT64_MAX / sizeof(DsaFp8KvCodes) ||
+            src_fp8_kv.split_scale_offset_bytes < end_row * sizeof(DsaFp8KvCodes)) {
+            err = "dsa_kv_gather_fp8_to_split_range: src split_scale_offset_bytes too small for row range";
+            return false;
+        }
+    } else if (src_fp8_kv.pages != nullptr) {
+        if (src_fp8_kv.page_shift >= 32u ||
+            src_fp8_kv.page_mask != ((1u << src_fp8_kv.page_shift) - 1u) ||
+            src_fp8_kv.layer_stride_bytes < (1ull << src_fp8_kv.page_shift) * sizeof(DsaFp8KvRow)) {
+            err = "dsa_kv_gather_fp8_to_split_range: invalid paged src_fp8_kv layout";
+            return false;
+        }
     }
     const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(num_rows, 4096ull));
     dsa_kv_gather_fp8_to_split_kernel<<<gx, 32u, 0, static_cast<cudaStream_t>(stream)>>>(

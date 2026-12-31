@@ -539,6 +539,12 @@ DenseQuantMode default_s2_dense_mode() {
     return m5_dense_s3_enabled() ? DenseQuantMode::SelectiveS3 : DenseQuantMode::SelectiveS2;
 }
 
+DenseQuantMode default_auto_dense_mode(uint64_t total_vram_bytes) {
+    if (m5_dense_s3_enabled()) return DenseQuantMode::SelectiveS3;
+    if (total_vram_bytes >= kAutoHybridMinVramBytes) return DenseQuantMode::HybridQ6MxFp8;
+    return DenseQuantMode::SelectiveS2;
+}
+
 namespace {
 
 DenseFormat select_q6_compact_or_mxfp8(uint32_t cols) {
@@ -666,7 +672,8 @@ Mistral5MemoryPlan compute_memory_plan(const Mistral5Config& cfg, const DeviceIn
     EXTENSA_ASSERT_MSG(!cfg.blocks.empty(), "compute_memory_plan needs a parsed config");
     const bool small_gpu = dev.vram_total_bytes <= kSmallVramBytes;
     Mistral5MemoryPlan p;
-    p.dense_mode = opts.dense_mode.value_or(opts.elastic_kv ? default_s2_dense_mode() : DenseQuantMode::HybridQ6MxFp8);
+    p.dense_mode = opts.dense_mode.value_or(
+        opts.elastic_kv ? default_auto_dense_mode(dev.vram_total_bytes) : DenseQuantMode::HybridQ6MxFp8);
     p.gdp_state_fp16 = opts.gdp_state_fp16.value_or(opts.elastic_kv ? false : small_gpu);
     p.mtp_enabled = opts.enable_mtp && cfg.mtp.n_layers > 0;
     p.ctx_tokens = std::min(opts.ctx_tokens, cfg.max_position_embeddings);
