@@ -134,13 +134,21 @@ uint32_t Mistral5Engine::bulk_slots(uint32_t n) {
 // Move the experts out of the first `count` unpinned cache slots (past any prefix pinned slots).
 // The LRU order is untouched, so reclaim_slots() restores the exact previous state.
 bool Mistral5Engine::lend_slots(uint32_t count, std::string& err) {
+    if (!cold_index_.empty() && (!lender_.has_host_parking() || count > lender_.host_parking_capacity())) {
+        err = "lend_slots: requested slots exceed cold-only host parking capacity";
+        return false;
+    }
+    if (!cuda_stream_sync(stream_, err) || !cuda_stream_sync(moe_aux_stream_, err))
+        return false;
     const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
     const uint32_t pinned = static_cast<uint32_t>(
         std::count(pinned_slot_.begin(), pinned_slot_.end(), uint8_t{1u}));
     uint8_t* unpinned_base = cache_.base() + static_cast<uint64_t>(pinned) * layout_.slot_bytes;
     const uint32_t first = lender_.has_host_parking() ? (spare_host_base_ + uint32_t(spare_vram_.size())) : 0u;
-    return lender_.lend_prefix(unpinned_base, count, layout_.slot_bytes, stride, first, host_.host_base(),
-                               slots_, cold_index_, copy_stream_, evict_stream_, err);
+    const bool ok = lender_.lend_prefix(unpinned_base, count, layout_.slot_bytes, stride, first, host_.host_base(),
+                                        slots_, cold_index_, copy_stream_, evict_stream_, err);
+    slots_dirty_ = true;
+    return ok;
 }
 
 bool Mistral5Engine::reclaim_slots(std::string& err) {
@@ -150,7 +158,10 @@ bool Mistral5Engine::reclaim_slots(std::string& err) {
         return finish_3tier_bulk_refill(err);
     }
     const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
-    return lender_.reclaim_prefix(layout_.slot_bytes, stride, host_.host_base(), slots_, cold_index_, copy_stream_, err);
+    const bool ok =
+        lender_.reclaim_prefix(layout_.slot_bytes, stride, host_.host_base(), slots_, cold_index_, copy_stream_, err);
+    slots_dirty_ = true;
+    return ok;
 }
 
 // 3-tier bulk-prefill slot vacation (vacate_drop=true -> 0 D2H traffic!).
@@ -957,7 +968,7 @@ bool Mistral5Engine::prepare_bulk_matrix(const Matrix& w, bool is_qat, uint64_t&
         return true;
     }
     // Native sm_120a scale_vec::4X NVFP4 prefill (+ TMA) consumes 0 bytes of ws_w_ and reads
-    // row-major Nvfp4Matrix weights directly (strictly prefill-only; tail count < 64 falls back to linear()).
+    // row-major Nvfp4Matrix weights directly (strictly prefill-only; tail count < 64 uses ws_w_-free GEMV).
     if (w.nvfp4.data && !w.nvfp4.colmajor && !verifying_ && ((w.cols & 127u) == 0u) && ((w.rows & 15u) == 0u) &&
         gpu::m5_prefill_fp4_dense_enabled()) {
         const auto fp4_mode = gpu::m5_prefill_fp4_mode();
@@ -1047,6 +1058,8 @@ bool Mistral5Engine::prepare_bulk_matrix(const Matrix& w, bool is_qat, uint64_t&
 bool Mistral5Engine::run_prepared(const PreparedMatrix& pm, const float* x_f32, float* y_f32, uint32_t count,
                                   std::string& err, const uint8_t* x_fp8, const float* x_sc,
                                   const uint16_t* x_bf16) {
+    if (count == 0u)
+        return true;
     // Native sm_120a scale_vec::4X NVFP4 dense prefill (+ fused RHT-128 & TMA): strictly prefill-only
     // (count >= 64, !verifying_, caller not holding shared x_fp8/x_bf16 inside ws_x_).
     if (pm.fallback && pm.fallback->nvfp4.data && !pm.fallback->nvfp4.colmajor && count >= 64u && !verifying_ &&
@@ -1062,14 +1075,59 @@ bool Mistral5Engine::run_prepared(const PreparedMatrix& pm, const float* x_f32, 
         }
     }
     // Rotate activations via RHT-128 when the weight is RHT-128 packed and caller did not already
-    // supply pre-rotated activations (x_f32 == x_rht_ or pre-quantized x_fp8/x_bf16).
-    if (pm.rht128 && x_fp8 == nullptr && x_bf16 == nullptr && x_f32 != x_rht_) {
-        if (!x_rht_ || !gpu::rht128_rotate_f32(x_f32, x_rht_, count, pm.cols, stream_, err))
+    // supply pre-rotated activations (x_f32 == x_rht_, or pre-quantized x_fp8/x_bf16 for hoisted mats).
+    const bool need_rht = pm.rht128 && x_f32 != x_rht_ &&
+                          (pm.fallback != nullptr || (x_fp8 == nullptr && x_bf16 == nullptr));
+    if (need_rht) {
+        if (!x_rht_ || pm.cols > std::max<uint32_t>(cfg_.dim, g_.z_dim())) {
+            err = "run_prepared: missing or undersized RHT-128 activation scratch";
+            return false;
+        }
+        if (!gpu::rht128_rotate_f32(x_f32, x_rht_, count, pm.cols, stream_, err))
             return false;
         x_f32 = x_rht_;
     }
-    if (pm.fallback)
-        return linear(*pm.fallback, x_f32, y_f32, count, err, nullptr, nullptr, pm.rht128 ? x_f32 : nullptr);
+    if (pm.fallback) {
+        const Matrix& w = *pm.fallback;
+        if (blas_.is_sm61()) {
+            // On sm_61, prepare_bulk_matrix() never hoists weights into ws_w_, and BlasContext
+            // uses its own sm_61 SGEMM staging buffer rather than ws_w_.
+            return linear(w, x_f32, y_f32, count, err, nullptr, nullptr, pm.rht128 ? x_f32 : nullptr);
+        }
+        // Never invoke linear() -> blas_.gemm_*_batch(..., ws_w_, ...) on non-sm_61 GPUs: sibling
+        // PreparedMatrix entries in the same layer own live hoisted weights/scales in ws_w_ starting
+        // at offset 0. Every fallback path below touches 0 bytes of ws_w_ (and 0 bytes of ws_x_ when
+        // the caller holds shared x_fp8/x_bf16 inside ws_x_).
+        if (w.nvfp4.data) {
+            return gpu::gemv_nvfp4_batch_exact(w.nvfp4, x_f32, y_f32, count, stream_, err);
+        }
+        if (w.bf) {
+            if (x_bf16 != nullptr)
+                return blas_.gemm_bf16_raw(w.bf, x_bf16, y_f32, count, w.rows, w.cols, stream_, err);
+            if (x_fp8 == nullptr)
+                return blas_.gemm_bf16_batch(w.bf, x_f32, y_f32, count, w.rows, w.cols, ws_x_, stream_, err);
+            return gpu::gemv_bf16_batch_exact(w.bf, x_f32, y_f32, count, w.rows, w.cols, stream_, err);
+        }
+        if (w.mx.data) {
+            return gpu::gemv_mxfp8_batch(w.mx, x_f32, y_f32, count, stream_, err);
+        }
+        if (w.q6_256.blocks) {
+            return gpu::gemv_q6_256_batch_exact(w.q6_256, x_f32, y_f32, count, stream_, err);
+        }
+        if (w.q6.blocks) {
+            // Chunk to <= 32 rows so optional DP4A scratch stays bounded even if ws_w_ overflowed on a large tile.
+            constexpr uint32_t kQ6FallbackChunk = 32u;
+            for (uint32_t off = 0u; off < count; off += kQ6FallbackChunk) {
+                const uint32_t chunk = std::min(kQ6FallbackChunk, count - off);
+                if (!gpu::gemv_q6_batch_exact(w.q6, x_f32 + static_cast<size_t>(off) * w.cols,
+                                              y_f32 + static_cast<size_t>(off) * w.rows, chunk, stream_, err))
+                    return false;
+            }
+            return true;
+        }
+        err = "run_prepared: unsupported fallback matrix format";
+        return false;
+    }
     if (pm.fp8) {
         if (!x_fp8) {
             auto* dst_fp8 = reinterpret_cast<uint8_t*>(ws_x_);
@@ -1755,7 +1813,7 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
 }
 
 bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& err, CancelCheck cancel,
-                                    bool* cancelled) {
+                                    bool* cancelled, bool capture_pre_tail_anchor) {
     if (ids.empty())
         return true;
     const uint32_t total_needed_tokens = static_cast<uint32_t>(history_.size() + ids.size());
@@ -1831,6 +1889,17 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
                 return false;
             ran_bulk = true;
         } else {
+            if (capture_pre_tail_anchor && ran_bulk && cache_adapter_active_ && !history_.empty()) {
+                // Capture a 0-KV GDP turn anchor right before the final tail token(s) so an identical
+                // repeat of this prompt (after generation appends tokens and lookup uses allow_exact=false)
+                // hits TurnAnchorRewind instead of resetting live KV and re-prefilling from 0.
+                cache_adapter_.note_live_history(history_);
+                if (!cache_adapter_.capture_turn_anchor(history_, err)) {
+                    cleanup_bulk_on_fail();
+                    return false;
+                }
+                capture_pre_tail_anchor = false;
+            }
             // Keep non-bulk run() batches <= kMaxTapBatch (32) when DFlash2 tap capture is active.
             if (dflash2_active_ && dflash2_)
                 n = std::min<size_t>(n, extensa::kit::DFlash2Drafter::kMaxTapBatch);
@@ -1857,7 +1926,7 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
         }
         ids = ids.subspan(n);
     }
-    if (!cuda_stream_sync(stream_, err)) {
+    if (!finish_sync(err)) {
         cleanup_bulk_on_fail();
         return false;
     }
@@ -2130,7 +2199,7 @@ bool Mistral5Engine::prefill_cached(const std::vector<int32_t>& ids, uint32_t& c
         start = last_turn_hint;
     }
 
-    if (!prefill_tokens(std::span(ids).subspan(start), err, cancel, cancelled))
+    if (!prefill_tokens(std::span(ids).subspan(start), err, cancel, cancelled, /*capture_pre_tail_anchor=*/true))
         return false;
     cache_adapter_.note_live_history(history_);
     // Capture a lightweight 30.19 MiB GDP-only turn anchor (0 B KV duped) at the completed prompt

@@ -275,7 +275,8 @@ class Mistral5Engine {
     bool run_swaps(uint32_t, uint32_t, void*, std::string&);
     bool finish_moe(const Block&, uint32_t, std::string&, size_t block_idx = SIZE_MAX,
                     uint32_t moe_layer = UINT32_MAX);
-    bool prefill_tokens(std::span<const int32_t>, std::string&, CancelCheck = {}, bool* = nullptr);
+    bool prefill_tokens(std::span<const int32_t>, std::string&, CancelCheck = {}, bool* = nullptr,
+                        bool capture_pre_tail_anchor = false);
     uint32_t bulk_dense_rows() const noexcept { return three_tier_compact_ ? kBulkRows3Tier : kBulkRows; }
     uint64_t bulk_entries_cap(uint32_t max_tokens) const noexcept {
         return uint64_t(cfg_.moe.num_experts) + (uint64_t(max_tokens) * cfg_.moe.top_k) / kBulkPairs + 1ull;

@@ -1,6 +1,7 @@
 #include "extensa/core/assert.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/mistral5/engine.hpp"
+#include "extensa/ops/gemm_blackwell_mxfp4.hpp"
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -125,6 +126,204 @@ struct MtpEngineTest {
             cm->configure_hybrid_tier(/*draft_ms=*/0.0f, /*gpu_fixed_ms=*/20.0f, /*gpu_var_ms=*/0.0f,
                                       /*cpu_unit_ms=*/0.0f, /*shadow_ms=*/20.0f);
         }
+    }
+    static void verify_run_prepared_preserves_ws_w(Mistral5Engine& e, uint32_t count, bool expect_s3_nvfp4,
+                                                   bool expect_mxfp8) {
+        EXTENSA_ASSERT(count >= 1u && count <= e.chunk_);
+        EXTENSA_ASSERT(e.ws_w_ != nullptr && e.ws_elements_ > 0ull);
+        EXTENSA_ASSERT(e.blocks_.size() >= 3u);
+        std::string err;
+        const uint64_t ws_w_bytes = 2ull * e.ws_elements_;
+        const uint64_t ws_x_bytes = 2ull * e.ws_x_elements_;
+        const std::vector<uint8_t> w_canary(ws_w_bytes, 0xA5u);
+        const std::vector<uint8_t> x_canary(ws_x_bytes, 0x5Au);
+        std::vector<uint8_t> w_readback(ws_w_bytes);
+        std::vector<uint8_t> x_readback(ws_x_bytes);
+
+        // Seed deterministic non-trivial activations with outliers across x_, out_, and hidden_.
+        const uint32_t dim = e.cfg_.dim;
+        std::mt19937 rng(4136u + count);
+        std::normal_distribution<float> dist(0.0f, 0.75f);
+        std::vector<float> h_x(static_cast<size_t>(count) * dim);
+        for (size_t i = 0u; i < h_x.size(); ++i)
+            h_x[i] = dist(rng);
+        for (uint32_t r = 0u; r < count; ++r)
+            h_x[static_cast<size_t>(r) * dim + ((r * 19u) % dim)] = (r & 1u) ? 11.5f : -12.0f;
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(e.x_, h_x.data(), h_x.size() * sizeof(float), err) &&
+                               cuda_copy_h2d(e.out_, h_x.data(), h_x.size() * sizeof(float), err) &&
+                               cuda_copy_h2d(e.hidden_, h_x.data(), h_x.size() * sizeof(float), err),
+                           err.c_str());
+
+        auto check_output = [](const std::vector<float>& got, const std::vector<float>& ref, double min_cos,
+                               float max_abs_tol, float max_rel_tol = 0.0f) {
+            EXTENSA_ASSERT(got.size() == ref.size() && !got.empty());
+            double dot = 0.0, ng = 0.0, nr = 0.0;
+            float max_abs = 0.0f;
+            float max_ref = 0.0f;
+            for (size_t i = 0u; i < got.size(); ++i) {
+                EXTENSA_ASSERT(std::isfinite(got[i]) && std::isfinite(ref[i]));
+                dot += static_cast<double>(got[i]) * static_cast<double>(ref[i]);
+                ng += static_cast<double>(got[i]) * static_cast<double>(got[i]);
+                nr += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+                max_abs = std::max(max_abs, std::abs(got[i] - ref[i]));
+                max_ref = std::max(max_ref, std::abs(ref[i]));
+            }
+            const double cos_sim = (ng > 0.0 && nr > 0.0) ? (dot / std::sqrt(ng * nr)) : 0.0;
+            const float eff_tol = std::max(max_abs_tol, max_rel_tol * max_ref);
+            EXTENSA_ASSERT(cos_sim >= min_cos && max_abs <= eff_tol);
+        };
+
+        auto compute_b1_ref = [&](const Mistral5Engine::Matrix& w, const float* x_dev, float* y_dev,
+                                  uint32_t rows_cnt, std::vector<float>& out_ref) {
+            out_ref.resize(static_cast<size_t>(rows_cnt) * w.rows);
+            for (uint32_t r = 0u; r < rows_cnt; ++r) {
+                EXTENSA_ASSERT_MSG(
+                    e.linear(w, x_dev + static_cast<size_t>(r) * w.cols, y_dev + static_cast<size_t>(r) * w.rows, 1u,
+                             err),
+                    err.c_str());
+            }
+            EXTENSA_ASSERT_MSG(cuda_stream_sync(e.stream_, err) &&
+                                   cuda_copy_d2h(out_ref.data(), y_dev, out_ref.size() * sizeof(float), err),
+                               err.c_str());
+        };
+
+        auto check_fallback = [&](const Mistral5Engine::Matrix& w, const float* x_dev, float* y_dev,
+                                  uint32_t rows_cnt, bool prerotate_x_rht, bool protect_ws_x) {
+            std::vector<float> y_ref;
+            compute_b1_ref(w, x_dev, y_dev, rows_cnt, y_ref);
+
+            const float* call_x = x_dev;
+            if (prerotate_x_rht && w.rht128) {
+                EXTENSA_ASSERT(e.x_rht_ != nullptr);
+                EXTENSA_ASSERT_MSG(extensa::ops::rht128_rotate_f32(x_dev, e.x_rht_, rows_cnt, w.cols, e.stream_, err),
+                                   err.c_str());
+                call_x = e.x_rht_;
+            }
+
+            EXTENSA_ASSERT_MSG(cuda_stream_sync(e.stream_, err) &&
+                                   cuda_copy_h2d(e.ws_w_, w_canary.data(), ws_w_bytes, err) &&
+                                   cuda_memset_zero(y_dev, static_cast<uint64_t>(rows_cnt) * w.rows * sizeof(float),
+                                                    err),
+                               err.c_str());
+            const uint8_t* x_fp8 = nullptr;
+            const float* x_sc = nullptr;
+            if (protect_ws_x) {
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d(e.ws_x_, x_canary.data(), ws_x_bytes, err), err.c_str());
+                x_fp8 = reinterpret_cast<const uint8_t*>(e.ws_x_);
+                x_sc = e.ws_x_sc_;
+            }
+
+            Mistral5Engine::PreparedMatrix pm{};
+            pm.rows = w.rows;
+            pm.cols = w.cols;
+            pm.rht128 = w.rht128;
+            pm.fallback = &w;
+            EXTENSA_ASSERT_MSG(e.run_prepared(pm, call_x, y_dev, rows_cnt, err, x_fp8, x_sc, nullptr) &&
+                                   cuda_stream_sync(e.stream_, err) &&
+                                   cuda_copy_d2h(w_readback.data(), e.ws_w_, ws_w_bytes, err),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(w_readback == w_canary, "run_prepared fallback clobbered ws_w_ canary!");
+            if (protect_ws_x) {
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(x_readback.data(), e.ws_x_, ws_x_bytes, err), err.c_str());
+                EXTENSA_ASSERT_MSG(x_readback == x_canary, "run_prepared fallback clobbered ws_x_ canary!");
+            }
+
+            std::vector<float> y_got(static_cast<size_t>(rows_cnt) * w.rows);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(y_got.data(), y_dev, y_got.size() * sizeof(float), err), err.c_str());
+            if (w.bf != nullptr && !protect_ws_x) {
+                // gemm_bf16_batch rounds FP32 activations to BF16 before GEMM vs FP32 exact B=1 ref.
+                check_output(y_got, y_ref, 0.999, 0.05f, 0.05f);
+            } else {
+                check_output(y_got, y_ref, 0.99999, 1e-4f);
+            }
+        };
+
+        const auto& b0 = e.blocks_[0];
+        const auto& b2 = e.blocks_[2];
+
+        if (expect_mxfp8) {
+            EXTENSA_ASSERT(b2.wq.mx.data != nullptr);
+            check_fallback(b2.wq, e.x_, e.q_, count, false, false);
+            check_fallback(b2.wq, e.x_, e.q_, count, false, true);
+            return;
+        }
+
+        if (expect_s3_nvfp4) {
+            EXTENSA_ASSERT(b0.wo.nvfp4.data != nullptr && !b0.wo.rht128);
+            EXTENSA_ASSERT(b0.w2.nvfp4.data != nullptr && !b0.w2.rht128);
+            check_fallback(b0.wo, e.out_, e.delta_, count, false, false);
+            check_fallback(b0.w2, e.hidden_, e.delta_, count, false, true);
+            return;
+        }
+
+        // 1. S2 direct fallback canary checks across EVERY matrix format (RHT-128 NVFP4, Q6_1024, Q6_256, BF16).
+        EXTENSA_ASSERT(b0.qkv_gate.nvfp4.data != nullptr && b0.qkv_gate.rht128);
+        EXTENSA_ASSERT(b2.wq.nvfp4.data != nullptr && b2.wq.rht128);
+        EXTENSA_ASSERT(b0.w2.q6.blocks != nullptr);
+        EXTENSA_ASSERT(b0.wo.q6_256.blocks != nullptr);
+        EXTENSA_ASSERT(b0.decay_beta.bf != nullptr);
+
+        for (uint32_t tail_n : {1u, count, 63u}) {
+            check_fallback(b0.qkv_gate, e.x_, e.q_, tail_n, false, false);
+        }
+        check_fallback(b2.wq, e.x_, e.q_, count, false, true);
+        check_fallback(b2.wq, e.x_, e.q_, count, true, true);
+        check_fallback(b0.w2, e.hidden_, e.delta_, count, false, true);
+        check_fallback(b0.wo, e.out_, e.delta_, count, false, true);
+        check_fallback(b0.decay_beta, e.x_, e.ab_, count, false, false);
+        check_fallback(b0.decay_beta, e.x_, e.ab_, count, false, true);
+
+        // 2. Realistic layer prepare_bulk_matrix() + run_prepared(count=40) hoisting check (DSA + GDP).
+        auto check_layer_hoisted_tail = [&](const Mistral5Engine::Matrix& nvfp4_w, const float* x_fp4, float* y_fp4,
+                                            const Mistral5Engine::Matrix& hoisted_w, bool hoisted_is_qat,
+                                            const float* x_hoist, float* y_hoist) {
+            uint64_t cur = 0ull;
+            const uint64_t cap = ws_w_bytes;
+            Mistral5Engine::PreparedMatrix pm_fp4, pm_hoisted;
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(e.ws_w_, w_canary.data(), ws_w_bytes, err) &&
+                                   e.prepare_bulk_matrix(nvfp4_w, true, cur, cap, pm_fp4, err) &&
+                                   e.prepare_bulk_matrix(hoisted_w, hoisted_is_qat, cur, cap, pm_hoisted, err) &&
+                                   cuda_stream_sync(e.stream_, err),
+                               err.c_str());
+            if (!e.blas_.is_sm61() && extensa::ops::nvfp4_prefill_w4a4_supported() &&
+                extensa::ops::m5_prefill_fp4_dense_enabled()) {
+                EXTENSA_ASSERT(pm_fp4.fallback == &nvfp4_w);
+                EXTENSA_ASSERT(pm_hoisted.fallback == nullptr && cur > 0ull);
+            }
+            std::vector<uint8_t> snap(ws_w_bytes);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(snap.data(), e.ws_w_, ws_w_bytes, err), err.c_str());
+
+            std::vector<float> ref_fp4, ref_hoist;
+            compute_b1_ref(nvfp4_w, x_fp4, y_fp4, count, ref_fp4);
+            compute_b1_ref(hoisted_w, x_hoist, y_hoist, count, ref_hoist);
+
+            EXTENSA_ASSERT_MSG(cuda_memset_zero(y_fp4, static_cast<uint64_t>(count) * nvfp4_w.rows * sizeof(float),
+                                                err) &&
+                                   cuda_memset_zero(y_hoist,
+                                                    static_cast<uint64_t>(count) * hoisted_w.rows * sizeof(float),
+                                                    err) &&
+                                   e.run_prepared(pm_fp4, x_fp4, y_fp4, count, err) &&
+                                   cuda_stream_sync(e.stream_, err) &&
+                                   cuda_copy_d2h(w_readback.data(), e.ws_w_, ws_w_bytes, err),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(w_readback == snap,
+                               "run_prepared(nvfp4, count=40) corrupted hoisted sibling matrix in ws_w_!");
+
+            EXTENSA_ASSERT_MSG(e.run_prepared(pm_hoisted, x_hoist, y_hoist, count, err) &&
+                                   cuda_stream_sync(e.stream_, err),
+                               err.c_str());
+            std::vector<float> got_fp4(static_cast<size_t>(count) * nvfp4_w.rows);
+            std::vector<float> got_hoist(static_cast<size_t>(count) * hoisted_w.rows);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_fp4.data(), y_fp4, got_fp4.size() * sizeof(float), err) &&
+                                   cuda_copy_d2h(got_hoist.data(), y_hoist, got_hoist.size() * sizeof(float), err),
+                               err.c_str());
+            check_output(got_fp4, ref_fp4, 0.99999, 1e-4f);
+            check_output(got_hoist, ref_hoist, 0.985, 0.25f, 0.20f);
+        };
+
+        check_layer_hoisted_tail(b2.wq, e.x_, e.q_, b2.wo, true, e.out_, e.delta_);
+        check_layer_hoisted_tail(b2.wk, e.x_, e.k_, b2.ik, false, e.x_, e.ik_);
+        check_layer_hoisted_tail(b0.qkv_gate, e.x_, e.q_, b0.wo, false, e.out_, e.delta_);
     }
 };
 } // namespace extensa::models::mistral5
@@ -827,6 +1026,72 @@ void s2_rht_q6_256_parity_test(const fs::path& dir) {
     std::printf("[PASS] M5 S2/S3 RHT-128 + Q6_256 forward & 0-ULP B=1 vs B=4 verify parity\n");
 }
 
+void run_prepared_wsw_canary_test(const fs::path& dir) {
+    Env serial("EXTENSA_M5_SERIAL_MOE"), dma("EXTENSA_CPU_OFF_ON_FAST_LINK"),
+        fp4("EXTENSA_M5_PREFILL_FP4"), fp8("EXTENSA_M5_PREFILL_FP8_DENSE"), graph("EXTENSA_DECODE_GRAPH");
+    compat::set_env(serial.key, "0");
+    compat::set_env(dma.key, "1");
+    compat::set_env(fp4.key, "auto");
+    compat::set_env(fp8.key, "all");
+    compat::set_env(graph.key, "0");
+
+    std::string err;
+    EngineOptions opt;
+    opt.ctx_tokens = 128;
+    opt.chunk_tokens = 64;
+    opt.draft_k = 0;
+    opt.elastic_kv = false;
+
+    // 1. S2 engine: verify count = 40 (and 1, 63) across NVFP4 RHT-128, Q6_1024, Q6_256, BF16,
+    //    plus real prepare_bulk_matrix() hoisted sibling preservation in ws_w_.
+    opt.dense_mode = DenseQuantMode::SelectiveS2;
+    Mistral5Engine s2_eng;
+    EXTENSA_ASSERT_MSG(s2_eng.init(dir.string(), opt, err), err.c_str());
+    MtpEngineTest::verify_run_prepared_preserves_ws_w(s2_eng, 40u, /*expect_s3_nvfp4=*/false,
+                                                      /*expect_mxfp8=*/false);
+
+    // 2. S3 engine: verify unrotated NVFP4 (row-major gdp.wo & dense.w2) leaves ws_w_ 100% intact.
+    opt.dense_mode = DenseQuantMode::SelectiveS3;
+    Mistral5Engine s3_eng;
+    EXTENSA_ASSERT_MSG(s3_eng.init(dir.string(), opt, err), err.c_str());
+    MtpEngineTest::verify_run_prepared_preserves_ws_w(s3_eng, 40u, /*expect_s3_nvfp4=*/true,
+                                                      /*expect_mxfp8=*/false);
+
+    // 3. AllMxFp8 engine: verify MXFP8 fallback path leaves ws_w_ and ws_x_ 100% intact.
+    opt.dense_mode = DenseQuantMode::AllMxFp8;
+    Mistral5Engine mx_eng;
+    EXTENSA_ASSERT_MSG(mx_eng.init(dir.string(), opt, err), err.c_str());
+    MtpEngineTest::verify_run_prepared_preserves_ws_w(mx_eng, 40u, /*expect_s3_nvfp4=*/false,
+                                                      /*expect_mxfp8=*/true);
+
+    // 4. End-to-end 40-token prefill under FP4=dense vs sequential B=1 decode: finite & accurate logits.
+    compat::set_env(fp4.key, "dense");
+    std::vector<int32_t> prompt40(40u);
+    for (uint32_t i = 0u; i < 40u; ++i)
+        prompt40[i] = static_cast<int32_t>((i * 37u + 11u) % 2048u);
+    std::vector<float> pf_logits, dec_logits;
+    EXTENSA_ASSERT_MSG(s2_eng.prefill(prompt40, err) && s2_eng.copy_logits_to_host(pf_logits, err), err.c_str());
+    EXTENSA_ASSERT_MSG(s2_eng.prefill({prompt40.data(), 1}, err), err.c_str());
+    for (size_t i = 1; i < prompt40.size(); ++i)
+        EXTENSA_ASSERT_MSG(s2_eng.forward_token(prompt40[i], i + 1 == prompt40.size(), err), err.c_str());
+    EXTENSA_ASSERT_MSG(s2_eng.copy_logits_to_host(dec_logits, err), err.c_str());
+
+    double dot = 0.0, np = 0.0, nd = 0.0;
+    for (size_t i = 0; i < pf_logits.size(); ++i) {
+        EXTENSA_ASSERT(std::isfinite(pf_logits[i]) && std::isfinite(dec_logits[i]));
+        dot += static_cast<double>(pf_logits[i]) * static_cast<double>(dec_logits[i]);
+        np += static_cast<double>(pf_logits[i]) * static_cast<double>(pf_logits[i]);
+        nd += static_cast<double>(dec_logits[i]) * static_cast<double>(dec_logits[i]);
+    }
+    const double cos_sim = dot / std::sqrt(np * nd);
+    const auto top = [](const std::vector<float>& v) {
+        return static_cast<int32_t>(std::max_element(v.begin(), v.end()) - v.begin());
+    };
+    EXTENSA_ASSERT(cos_sim > 0.999 && top(pf_logits) == top(dec_logits));
+    std::printf("[PASS] M5 run_prepared(count=40) ws_w_ canary + all-format fallback + finite logits (cos=%.6f)\n",
+                cos_sim);
+}
+
 void elastic_kv_paging_test(const fs::path& dir) {
     Env serial("EXTENSA_M5_SERIAL_MOE"), dma("EXTENSA_CPU_OFF_ON_FAST_LINK"),
         bulk("EXTENSA_M5_BULK_PREFILL"), graph("EXTENSA_DECODE_GRAPH");
@@ -1379,9 +1644,20 @@ void test_mistral5_engine() {
     EXTENSA_ASSERT(fs::create_directory(s2_dir));
     write_s2_suite_checkpoint(s2_dir);
     s2_rht_q6_256_parity_test(s2_dir);
+    run_prepared_wsw_canary_test(s2_dir);
     elastic_kv_paging_test(s2_dir);
     radix_prefix_cache_test(s2_dir);
     hot_k_q2_mtp_parity_test(s2_dir);
     dflash2_tlwu_parity_test(s2_dir);
+    fs::remove_all(dir);
+}
+
+void run_mistral5_prefill_wsw_canary_standalone() {
+    auto dir = fs::temp_directory_path() /
+               ("extensa-m5-wsw-canary-" +
+                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    EXTENSA_ASSERT(fs::create_directory(dir));
+    write_s2_suite_checkpoint(dir);
+    run_prepared_wsw_canary_test(dir);
     fs::remove_all(dir);
 }

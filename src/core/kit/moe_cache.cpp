@@ -256,6 +256,10 @@ bool SlotLender::lend_prefix(uint8_t* cache_base,
                              void* copy_stream,
                              void* evict_stream,
                              std::string& err) {
+    if (!lent_host_.empty() && count > lent_host_.size()) {
+        err = "SlotLender::lend_prefix: requested slots exceed host parking capacity";
+        return false;
+    }
     if (!cuda_stream_sync(copy_stream, err) || !cuda_stream_sync(evict_stream, err)) return false;
     plan_lend(cache_base, count, slot_bytes, std::span<const uint8_t* const>(slots.data(), slots.size()));
     if (!lent_host_.empty()) {

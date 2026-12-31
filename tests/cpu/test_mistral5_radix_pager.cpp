@@ -1,6 +1,7 @@
 #include "extensa/core/assert.hpp"
 #include "extensa/core/disk_prefix_cache.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
+#include "extensa/kit/moe_cache.hpp"
 #include "extensa/kit/prefix_cache_coordinator.hpp"
 #include "extensa/models/mistral5/engine_cache.hpp"
 #include "extensa/models/mistral5/kv_pager.hpp"
@@ -1620,6 +1621,114 @@ void run_redteam_regression_tests() {
         EXTENSA_ASSERT(deng.ring.size() == 2048u && deng.ring.front() == 0x5Au && deng.ring.back() == 0x5Au);
         adapter.close();
         pager.release();
+    }
+
+    // Exact-repeat TurnAnchorRewind via pre-tail TurnAnchor (N-1) alongside end-of-prompt TurnAnchor (N).
+    {
+        Mistral5KvPagerConfig kcfg;
+        kcfg.max_ctx_tokens = 4096u;
+        kcfg.num_dsa_layers = 2u;
+        kcfg.mtp_enabled = false;
+        kcfg.hot_vram_window_pages = 2u;
+        kcfg.allow_host_mapped_kv = true;
+        kcfg.allow_nvme_spill = false;
+        MockKvMemoryBackend mem;
+        mem.init(/*slots=*/64u, /*sbytes=*/3342336ull);
+        Mistral5KvPager pager;
+        std::string err;
+        EXTENSA_ASSERT(pager.init(kcfg, mem.ops(), err));
+        EXTENSA_ASSERT(pager.ensure_pages(4u, err));  // 2 VRAM + 2 host-paged KV
+
+        struct StateEng {
+            std::vector<uint8_t> gdp{std::vector<uint8_t>(4096u, 0x11u)};
+            uint32_t resets{0u};
+        } seng;
+        Mistral5StateOps sops{};
+        sops.ctx = &seng;
+        sops.capture_gdp_state = [](void* c, std::vector<uint8_t>& out, std::string&) {
+            out = static_cast<StateEng*>(c)->gdp;
+            return true;
+        };
+        sops.restore_gdp_state = [](void* c, const uint8_t* s, uint64_t n, int32_t, std::string&) {
+            static_cast<StateEng*>(c)->gdp.assign(s, s + n);
+            return true;
+        };
+        sops.reset_live_state = [](void* c, std::string&) {
+            ++static_cast<StateEng*>(c)->resets;
+            return true;
+        };
+        Mistral5CacheConfig ccfg;
+        ccfg.gdp_state_bytes = seng.gdp.size();
+        ccfg.dflash_ring_bytes = 0u;
+        ccfg.include_mtp_in_pages = false;
+        Mistral5CacheAdapter adapter;
+        EXTENSA_ASSERT(adapter.configure(ccfg, &pager, sops, err));
+
+        // Turn 1: prompt of 3100 tokens spans VRAM + host KV pages; capture pre-tail (3099) and end (3100).
+        std::vector<int32_t> prompt(3100u);
+        std::iota(prompt.begin(), prompt.end(), 1000);
+        std::vector<int32_t> pre_tail(prompt.begin(), prompt.end() - 1);
+        std::fill(seng.gdp.begin(), seng.gdp.end(), 0x42u);
+        adapter.note_live_history(pre_tail);
+        EXTENSA_ASSERT(adapter.capture_turn_anchor(pre_tail, err));
+        std::fill(seng.gdp.begin(), seng.gdp.end(), 0x77u);
+        adapter.note_live_history(prompt);
+        EXTENSA_ASSERT(adapter.capture_turn_anchor(prompt, err));
+
+        // Generation appends 64 tokens so live_tokens_.size() == 3164 > prompt.size().
+        std::vector<int32_t> after_gen = prompt;
+        for (int32_t t = 0; t < 64; ++t) after_gen.push_back(90000 + t);
+        std::fill(seng.gdp.begin(), seng.gdp.end(), 0x99u);
+        adapter.note_live_history(after_gen);
+
+        // Turn 2 (exact repeat of prompt with allow_exact=false): must hit TurnAnchorRewind at N-1 (3099)
+        // with 0 resets and 0 KV copies, NOT cold miss with cached=0!
+        kit::PrefixLookupResult rep_res{};
+        EXTENSA_ASSERT(adapter.lookup_and_restore(prompt, /*allow_exact=*/false, rep_res, err));
+        EXTENSA_ASSERT(rep_res.mode == kit::PrefixCacheHitMode::TurnAnchorRewind);
+        EXTENSA_ASSERT(rep_res.matched_tokens == 3099u);
+        EXTENSA_ASSERT(!rep_res.restored_kv);
+        EXTENSA_ASSERT(seng.resets == 0u);
+        EXTENSA_ASSERT(seng.gdp.front() == 0x42u);
+
+        // Re-prefill final token -> re-capture end anchor at 3100, then verify exact compact_prefix
+        // (allow_exact=true) hits 3100 and multi-turn continuation (>3100) hits 3100 too.
+        std::fill(seng.gdp.begin(), seng.gdp.end(), 0x77u);
+        adapter.note_live_history(prompt);
+        EXTENSA_ASSERT(adapter.capture_turn_anchor(prompt, err));
+        adapter.note_live_history(after_gen);
+
+        kit::PrefixLookupResult exact_res{};
+        EXTENSA_ASSERT(adapter.lookup_and_restore(prompt, /*allow_exact=*/true, exact_res, err, {}, false));
+        EXTENSA_ASSERT(exact_res.mode == kit::PrefixCacheHitMode::TurnAnchorRewind);
+        EXTENSA_ASSERT(exact_res.matched_tokens == 3100u);
+        EXTENSA_ASSERT(seng.gdp.front() == 0x77u);
+
+        std::vector<int32_t> cont = prompt;
+        cont.push_back(77777);
+        kit::PrefixLookupResult cont_res{};
+        adapter.note_live_history(after_gen);
+        EXTENSA_ASSERT(adapter.lookup_and_restore(cont, /*allow_exact=*/false, cont_res, err));
+        EXTENSA_ASSERT(cont_res.mode == kit::PrefixCacheHitMode::TurnAnchorRewind);
+        EXTENSA_ASSERT(cont_res.matched_tokens == 3100u);
+        EXTENSA_ASSERT(seng.resets == 0u);
+
+        adapter.close();
+        pager.release();
+    }
+
+    // SlotLender::lend_prefix must reject requests exceeding host_parking_capacity() cleanly without OOB.
+    {
+        kit::SlotLender lender;
+        lender.init_host_parking(4u);
+        EXTENSA_ASSERT(lender.has_host_parking() && lender.host_parking_capacity() == 4u);
+        std::vector<const uint8_t*> slots(8u, nullptr);
+        std::vector<uint32_t> cold_idx(8u, 0u);
+        std::string err;
+        const bool ok = lender.lend_prefix(nullptr, /*count=*/5u, 4096u, 4096u, 0u, nullptr, slots, cold_idx,
+                                           nullptr, nullptr, err);
+        EXTENSA_ASSERT(!ok);
+        EXTENSA_ASSERT(err.find("host parking capacity") != std::string::npos);
     }
 }
 

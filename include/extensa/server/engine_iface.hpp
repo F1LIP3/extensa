@@ -29,8 +29,8 @@ struct RawImagePayload {
 
 struct VisionMetricsStats {
     bool enabled{false};
-    std::string device_mode{"auto"};
-    std::string last_device{"none"};
+    std::string device_mode;
+    std::string last_device;
     uint64_t images_encoded{0};
     uint64_t cache_hits{0};
     double last_encode_ms{0.0};

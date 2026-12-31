@@ -13,6 +13,7 @@
 #include "extensa/ops/gemm.hpp"
 #include "extensa/ops/gemm_blackwell_mxfp4.hpp"
 #include "extensa/ops/gemv_moe_mxfp4.hpp"
+#include "extensa/ops/gemv_nvfp4.hpp"
 #include "extensa/ops/rht128.cuh"
 
 #include <cuda_fp8.h>
@@ -1186,12 +1187,114 @@ void check_dsa_kv_gather_fp8_parity() {
     for (uint32_t p = 0u; p < kNumPages; ++p) CHECK_CUDA(cudaFreeHost(h_pages[p]));
 }
 
+// Regression test for tail bulk-prefill batches 1 <= count < 64 (e.g. 4136 % 512 = 40):
+// verifies rht128_rotate_f32 + gemv_nvfp4_batch_exact across row-major RHT-128, row-major plain,
+// and col-major plain NVFP4 weights matches B=1 bit-for-bit (0-ULP) and FP64 BF16 reference.
+void check_dense_nvfp4_tail_batch40() {
+    constexpr uint32_t kRows = 256u;
+    constexpr uint32_t kCols = 1024u;
+    constexpr uint32_t kMaxBatch = 63u;
+
+    std::mt19937 rng(41360u);
+    std::normal_distribution<float> w_dist(0.0f, 0.05f);
+    std::normal_distribution<float> x_dist(0.0f, 0.9f);
+
+    std::vector<uint16_t> h_w_bf16(static_cast<size_t>(kRows) * kCols);
+    std::vector<float> h_x(static_cast<size_t>(kMaxBatch) * kCols);
+    for (auto& v : h_w_bf16) v = host_f32_to_bf16(w_dist(rng));
+    for (float& v : h_x) v = x_dist(rng);
+    for (uint32_t b = 0u; b < kMaxBatch; ++b) {
+        h_x[static_cast<size_t>(b) * kCols + ((b * 13u) % kCols)] = (b & 1u) ? 12.0f : -11.5f;
+    }
+
+    uint16_t* d_w_bf16 = nullptr;
+    uint8_t *d_wd = nullptr, *d_wgs = nullptr;
+    float *d_wrs = nullptr, *d_x = nullptr, *d_xr = nullptr, *d_y_b1 = nullptr, *d_y = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_w_bf16, h_w_bf16.size() * sizeof(uint16_t)));
+    CHECK_CUDA(cudaMalloc(&d_wd, static_cast<size_t>(kRows) * (kCols >> 1)));
+    CHECK_CUDA(cudaMalloc(&d_wgs, static_cast<size_t>(kRows) * (kCols >> 4)));
+    CHECK_CUDA(cudaMalloc(&d_wrs, kRows * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_xr, h_x.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_y_b1, static_cast<size_t>(kMaxBatch) * kRows * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_y, static_cast<size_t>(kMaxBatch) * kRows * sizeof(float)));
+
+    CHECK_CUDA(cudaMemcpy(d_w_bf16, h_w_bf16.data(), h_w_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    std::string err;
+    for (int variant = 0; variant < 3; ++variant) {
+        const bool use_rht = (variant == 0);
+        const bool use_colmajor = (variant == 2);
+        if (use_rht) {
+            CHECK_OK(ops::quantize_bf16_to_nvfp4_46_rht128(d_w_bf16, d_wd, d_wgs, d_wrs, kRows, kCols, err));
+            CHECK_OK(ops::rht128_rotate_f32(d_x, d_xr, kMaxBatch, kCols, nullptr, err));
+        } else {
+            CHECK_OK(ops::quantize_bf16_to_nvfp4_46(d_w_bf16, d_wd, d_wgs, d_wrs, kRows, kCols, err));
+        }
+        ops::Nvfp4Matrix w{d_wd, d_wgs, d_wrs, kRows, kCols, false};
+        if (use_colmajor) {
+            CHECK_OK(ops::nvfp4_repack_colmajor_inplace(w, nullptr, err));
+            CHECK_COND(w.colmajor, "expected colmajor NVFP4 matrix");
+        }
+        const float* x_in = use_rht ? d_xr : d_x;
+        for (uint32_t b = 0u; b < kMaxBatch; ++b) {
+            CHECK_OK(ops::gemv_nvfp4_batch_exact(w, x_in + static_cast<size_t>(b) * kCols,
+                                                 d_y_b1 + static_cast<size_t>(b) * kRows, 1u, nullptr, err));
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<float> h_b1(static_cast<size_t>(kMaxBatch) * kRows);
+        CHECK_CUDA(cudaMemcpy(h_b1.data(), d_y_b1, h_b1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        for (uint32_t batch : {1u, 39u, 40u, 63u}) {
+            CHECK_CUDA(cudaMemset(d_y, 0, static_cast<size_t>(batch) * kRows * sizeof(float)));
+            CHECK_OK(ops::gemv_nvfp4_batch_exact(w, x_in, d_y, batch, nullptr, err));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            std::vector<float> h_got(static_cast<size_t>(batch) * kRows);
+            CHECK_CUDA(cudaMemcpy(h_got.data(), d_y, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (float v : h_got) CHECK_COND(std::isfinite(v), "non-finite tail NVFP4 output");
+            const size_t diffs = count_bit_diffs(h_got.data(), h_b1.data(), h_got.size());
+            CHECK_COND(diffs == 0u, "tail NVFP4 variant=%d B=%u bit_diffs=%zu vs B=1", variant, batch, diffs);
+            if (batch == 40u) {
+                std::vector<float> h_ref(static_cast<size_t>(batch) * kRows);
+                for (uint32_t t = 0u; t < batch; ++t) {
+                    for (uint32_t r = 0u; r < kRows; ++r) {
+                        double acc = 0.0;
+                        const float* xr = h_x.data() + static_cast<size_t>(t) * kCols;
+                        const uint16_t* wr = h_w_bf16.data() + static_cast<size_t>(r) * kCols;
+                        for (uint32_t c = 0u; c < kCols; ++c) {
+                            acc += static_cast<double>(xr[c]) * static_cast<double>(host_bf16_to_f32(wr[c]));
+                        }
+                        h_ref[static_cast<size_t>(t) * kRows + r] = static_cast<float>(acc);
+                    }
+                }
+                const double cos_sim = cosine_similarity(h_got, h_ref);
+                CHECK_COND(cos_sim >= 0.990, "tail NVFP4 variant=%d B=40 cos=%.6f < 0.990", variant, cos_sim);
+            }
+        }
+    }
+
+    CHECK_CUDA(cudaFree(d_w_bf16));
+    CHECK_CUDA(cudaFree(d_wd));
+    CHECK_CUDA(cudaFree(d_wgs));
+    CHECK_CUDA(cudaFree(d_wrs));
+    CHECK_CUDA(cudaFree(d_x));
+    CHECK_CUDA(cudaFree(d_xr));
+    CHECK_CUDA(cudaFree(d_y_b1));
+    CHECK_CUDA(cudaFree(d_y));
+    std::printf("[fp4_prefill] PASS dense NVFP4 tail B={1,39,40,63} (rht128/plain/colmajor 0-ULP vs B=1)\n");
+}
+
 }  // namespace
+
+void run_mistral5_prefill_wsw_canary_standalone();
 
 void test_mistral5_fp4_prefill() {
     check_env_and_guards();
     check_mxfp4_quant_accuracy();
     check_dsa_kv_gather_fp8_parity();
+    check_dense_nvfp4_tail_batch40();
+    run_mistral5_prefill_wsw_canary_standalone();
 
     if (!ops::mxfp4_prefill_w4a4_supported() || !ops::nvfp4_prefill_w4a4_supported()) {
         std::printf("[fp4_prefill] SKIP sm_120a mxf4nvf4 kernels (not running on Blackwell sm_120a)\n");

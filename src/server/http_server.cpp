@@ -323,9 +323,9 @@ std::string format_metrics_json(const ServeEngine* eng, const ServerConfig& cfg,
     out += "},\"vision\":{\"enabled\":";
     out += st.vision.enabled ? "true" : "false";
     out += ",\"device_mode\":\"";
-    out += json_escape(st.vision.device_mode);
+    out += json_escape(st.vision.device_mode.empty() ? std::string_view("auto") : std::string_view(st.vision.device_mode));
     out += "\",\"last_device\":\"";
-    out += json_escape(st.vision.last_device);
+    out += json_escape(st.vision.last_device.empty() ? std::string_view("none") : std::string_view(st.vision.last_device));
     out += "\",\"images_encoded\":";
     out += std::to_string(st.vision.images_encoded);
     out += ",\"cache_hits\":";
@@ -370,6 +370,9 @@ void request_server_stop() {
     std::lock_guard<std::mutex> lk(g_stop_wake_mu);
     if (g_stop_wake_fn) g_stop_wake_fn();
 }
+
+Metrics::Metrics(const ServerHooks& h, const ServerConfig& c) : hooks(h), cfg(c) {}
+Metrics::~Metrics() = default;
 
 void Metrics::publish(bool sleep_failed) {
     // A subsequent wake can choose a different cap. Never reuse stale stats.

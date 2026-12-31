@@ -1298,6 +1298,10 @@ int serve_mistral5(const std::string& dir, m5::EngineOptions opt, bool prefix_ca
                    const std::string& suffix_cache_path, const std::string& suffix_seed_dir,
                    std::string& err) {
     using namespace extensa;
+    // Mistral 5's GPU-routed decode spins in a routing kernel waiting on the host; CUDA lazy module
+    // loading synchronizes the device on first kernel launch and deadlocks it. CUDA reads this once at
+    // runtime/driver startup, so set EAGER before cudaDeviceGetPCIBusId() or any other CUDA API call.
+    compat::set_env("CUDA_MODULE_LOADING", "EAGER");
     if (!prefix_cache_explicit) {
         const std::string target_dir =
             !opt.prefix_cache_opts.dir.empty() ? opt.prefix_cache_opts.dir : default_prefix_cache_dir();
@@ -1682,6 +1686,8 @@ int main(int argc, char** argv) {
     }
     if (arch == ModelArch::Mistral5) {
 #ifdef EXTENSA_MODEL_MISTRAL5
+        // Ensure CUDA starts with EAGER module loading before any Mistral 5 path touches the runtime.
+        compat::set_env("CUDA_MODULE_LOADING", "EAGER");
         if ((opts.cmd == "generate" || opts.cmd == "dump-logits") && opts.prompt.empty() &&
             pretokenized_ids.empty() && opts.image_paths.empty()) {
             std::fprintf(stderr, "Mistral 5 requires a prompt, prompt IDs, or --image\n");

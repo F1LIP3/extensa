@@ -2132,6 +2132,12 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
         std::count(pinned_slot_.begin(), pinned_slot_.end(), uint8_t{1u}));
     const uint32_t active_slots = three_tier_compact_ ? tier_mgr_.active_vram_slots() : active_expert_slots();
     const uint32_t unpinned_slots = (active_slots > pinned_count) ? (active_slots - pinned_count) : 0u;
+    uint32_t max_borrow_slots = unpinned_slots;
+    if (!three_tier_compact_ && !cold_index_.empty()) {
+        max_borrow_slots = lender_.has_host_parking()
+                               ? std::min<uint32_t>(unpinned_slots, lender_.host_parking_capacity())
+                               : 0u;
+    }
     const bool ram_backed_restore = three_tier_compact_ || !host_ram_experts_disabled();
 
     // 4. Encode any uncached images (8-entry 64 MiB LRU -> Path 2 Borrowed-VRAM GPU -> Path 1 Zero-VRAM CPU).
@@ -2153,11 +2159,11 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
                 ? static_cast<uint32_t>((ws_bytes + layout_.slot_bytes - 1ull) / layout_.slot_bytes)
                 : 0u;
         const VisionDeviceMode dev =
-            vision_->select_device(unpinned_slots, ram_backed_restore, gsnap.decision, need_slots);
+            vision_->select_device(max_borrow_slots, ram_backed_restore, gsnap.decision, need_slots);
 
         const auto t0 = std::chrono::steady_clock::now();
         bool ok = false;
-        if (dev == VisionDeviceMode::Gpu && need_slots > 0u && need_slots <= unpinned_slots) {
+        if (dev == VisionDeviceMode::Gpu && need_slots > 0u && need_slots <= max_borrow_slots) {
             if (three_tier_compact_) {
                 // Flush any pending deferred bulk refill before borrowing unpinned prefix slots.
                 if (pending_post_ingest_refill_ || tier_mgr_.vacated_vram_count() > 0u) {
@@ -2275,8 +2281,8 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
             // Log why GPU Path 2 was skipped or failed before falling back to Path 1 Zero-VRAM CPU.
             if (dev != VisionDeviceMode::Gpu) {
                 std::fprintf(stderr,
-                             "[vision] Path 2 GPU skipped (unpinned=%u need=%u ram_restore=%d vram_borrow_ok=%d); using CPU\n",
-                             unpinned_slots, need_slots, ram_backed_restore ? 1 : 0,
+                             "[vision] Path 2 GPU skipped (unpinned=%u borrow_cap=%u need=%u ram_restore=%d vram_borrow_ok=%d); using CPU\n",
+                             unpinned_slots, max_borrow_slots, need_slots, ram_backed_restore ? 1 : 0,
                              gsnap.decision.allow_gpu_vision_borrow ? 1 : 0);
             } else {
                 std::fprintf(stderr, "[vision] Path 2 GPU failed (%s); falling back to CPU\n",
@@ -2387,6 +2393,23 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
             }
             // Refresh device slot table after bulk vacation before running the final tail token(s).
             if (!upload_slots(err)) return false;
+            if (ran_bulk && cache_adapter_active_ && pos < total_len && !history_.empty()) {
+                bool straddles = false;
+                std::vector<ImageSpanKey> pre_tail_spans;
+                for (const auto& sp : image_spans) {
+                    const uint64_t sp_end = static_cast<uint64_t>(sp.start_pos) + sp.token_count;
+                    if (sp_end <= history_.size()) {
+                        pre_tail_spans.push_back(sp);
+                    } else if (sp.start_pos < history_.size()) {
+                        straddles = true;
+                        break;
+                    }
+                }
+                if (!straddles) {
+                    cache_adapter_.note_live_history(history_);
+                    (void) cache_adapter_.capture_turn_anchor(history_, err, pre_tail_spans);
+                }
+            }
         }
     }
 
@@ -2435,6 +2458,8 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
         if (!blocks_.empty()) {
             const auto& b0 = blocks_[0];
             const bool moe0 = (cfg_.blocks[0].ffn == FfnKind::Moe);
+            const bool emit_q8 = !bulk_n_ && x_q8_buf_ && route_x_q8_buf_ && extensa::ops::q6_dp4a_enabled() &&
+                                 (n == 1u || (verifying_ && n <= 8u));
             const bool rht0 = x_rht_ && !bulk_n_ &&
                               (b0.qkv_gate.rht128 || b0.wq.rht128 || b0.wk.rht128 || b0.wv.rht128);
             kernels::WideWriteDualReadParams p{};
@@ -2444,12 +2469,22 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
             p.eps1 = cfg_.norm_eps;
             p.out1_f32 = x_;
             if (rht0) p.out1_rht128_f32 = x_rht_;
+            if (emit_q8) {
+                auto xq = extensa::ops::q8_1_vec_from_buf(x_q8_buf_, n, d, false);
+                p.out1_q8 = xq.q;
+                p.out1_q8_sc = xq.sc;
+            }
             if (moe0) {
                 p.read2_logits = b0.shortcut;
                 p.gamma2 = b0.pre_norm;
                 p.eps2 = cfg_.norm_eps;
                 p.out2_f32 = route_x_;
                 if (route_x_rht_ && !bulk_n_ && b0.down.rht128) p.out2_rht128_f32 = route_x_rht_;
+                if (emit_q8) {
+                    auto rq = extensa::ops::q8_1_vec_from_buf(route_x_q8_buf_, n, d, false);
+                    p.out2_q8 = rq.q;
+                    p.out2_q8_sc = rq.sc;
+                }
             }
             p.dim = d;
             p.batch = n;
@@ -2517,7 +2552,7 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
         logits_valid_ = is_last_chunk;
         pos += n;
     }
-    if (!cuda_stream_sync(stream_, err)) return false;
+    if (!finish_sync(err)) return false;
     bulk_fail_guard.armed = false;
     const char* defer_env = std::getenv("EXTENSA_M5_DEFER_REFILL");
     const bool defer_refill = (!defer_env || !*defer_env || std::atoi(defer_env) != 0);

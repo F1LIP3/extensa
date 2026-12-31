@@ -167,6 +167,9 @@ struct RecentRequestRecord {
 struct Metrics {
     static constexpr size_t kMaxRecentRequests = 20u;
 
+    Metrics(const ServerHooks& h, const ServerConfig& c);
+    ~Metrics();
+
     const ServerHooks& hooks;
     const ServerConfig& cfg;
     std::atomic<std::shared_ptr<const MetricsSnapshot>> snapshot{};
