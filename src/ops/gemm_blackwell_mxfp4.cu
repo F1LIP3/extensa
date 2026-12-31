@@ -115,39 +115,21 @@ __device__ __forceinline__ float warp_sum_f32(float v) {
     return v;
 }
 
-// Signed E2M1 nibble + dequantized value (magnitudes {0, 0.5, 1, 1.5, 2, 3, 4, 6}).
+// Branchless signed E2M1 nibble + dequantized value (magnitudes {0, 0.5, 1, 1.5, 2, 3, 4, 6}).
 __device__ __forceinline__ uint8_t f32_to_e2m1_signed(float x, float& q_val) {
     const uint8_t sign = (x < 0.0f) ? 8u : 0u;
     const float ax = fabsf(x);
-    uint8_t mag;
-    float mval;
-    if (ax < 0.25f) {
-        mag = 0u;
-        mval = 0.0f;
-    } else if (ax < 0.75f) {
-        mag = 1u;
-        mval = 0.5f;
-    } else if (ax < 1.25f) {
-        mag = 2u;
-        mval = 1.0f;
-    } else if (ax < 1.75f) {
-        mag = 3u;
-        mval = 1.5f;
-    } else if (ax < 2.50f) {
-        mag = 4u;
-        mval = 2.0f;
-    } else if (ax < 3.50f) {
-        mag = 5u;
-        mval = 3.0f;
-    } else if (ax < 5.00f) {
-        mag = 6u;
-        mval = 4.0f;
-    } else {
-        mag = 7u;
-        mval = 6.0f;
-    }
+    uint32_t mag = 0u;
+    float mval = 0.0f;
+    if (ax >= 0.25f) { mag = 1u; mval = 0.5f; }
+    if (ax >= 0.75f) { mag = 2u; mval = 1.0f; }
+    if (ax >= 1.25f) { mag = 3u; mval = 1.5f; }
+    if (ax >= 1.75f) { mag = 4u; mval = 2.0f; }
+    if (ax >= 2.50f) { mag = 5u; mval = 3.0f; }
+    if (ax >= 3.50f) { mag = 6u; mval = 4.0f; }
+    if (ax >= 5.00f) { mag = 7u; mval = 6.0f; }
     q_val = sign ? -mval : mval;
-    return sign | mag;
+    return static_cast<uint8_t>(sign | mag);
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -166,38 +148,19 @@ __device__ __forceinline__ float clamped_relu2_f32(float x, float clamp_scale, f
     return y * y;
 }
 
-// Non-negative E2M1 nibble + dequantized value (for Clamped ReLU^2 outputs >= 0).
+// Branchless non-negative E2M1 nibble + dequantized value (for Clamped ReLU^2 outputs >= 0).
 __device__ __forceinline__ uint8_t f32_to_e2m1_nonneg(float ax, float& q_val) {
-    if (ax < 0.25f) {
-        q_val = 0.0f;
-        return 0u;
-    }
-    if (ax < 0.75f) {
-        q_val = 0.5f;
-        return 1u;
-    }
-    if (ax < 1.25f) {
-        q_val = 1.0f;
-        return 2u;
-    }
-    if (ax < 1.75f) {
-        q_val = 1.5f;
-        return 3u;
-    }
-    if (ax < 2.50f) {
-        q_val = 2.0f;
-        return 4u;
-    }
-    if (ax < 3.50f) {
-        q_val = 3.0f;
-        return 5u;
-    }
-    if (ax < 5.00f) {
-        q_val = 4.0f;
-        return 6u;
-    }
-    q_val = 6.0f;
-    return 7u;
+    uint32_t mag = 0u;
+    float mval = 0.0f;
+    if (ax >= 0.25f) { mag = 1u; mval = 0.5f; }
+    if (ax >= 0.75f) { mag = 2u; mval = 1.0f; }
+    if (ax >= 1.25f) { mag = 3u; mval = 1.5f; }
+    if (ax >= 1.75f) { mag = 4u; mval = 2.0f; }
+    if (ax >= 2.50f) { mag = 5u; mval = 3.0f; }
+    if (ax >= 3.50f) { mag = 6u; mval = 4.0f; }
+    if (ax >= 5.00f) { mag = 7u; mval = 6.0f; }
+    q_val = mval;
+    return static_cast<uint8_t>(mag);
 }
 
 // Exact 64-bit signed fixed-point (scale 2^26) accumulation matching gemv_moe_mxfp4.cu.
@@ -669,59 +632,44 @@ mxfp4_w4a4_w1_relu2_kernel(const uint8_t* const* __restrict__ unique_slots,
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8, 32));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16, 32));
 
-        uint8_t e_best = 127u;
-        uint32_t n0 = 0u, n1 = 0u, n2 = 0u, n3 = 0u;
-        if (amax > 0.0f) {
-            const float ratio = fmaxf(amax * (1.0f / 6.0f), 1e-30f);
-            const int e0 = max(1, min(253, static_cast<int>((__float_as_uint(ratio) + 0x007FFFFFu) >> 23)));
-            const int e1 = max(1, e0 - 1);
-            const float s0 = ue8m0_to_f32(static_cast<uint8_t>(e0));
-            const float inv0 = ue8m0_to_f32(static_cast<uint8_t>(254 - e0));
-            float q00, q01, q02, q03;
-            const uint8_t c00 = f32_to_e2m1_nonneg(v0 * inv0, q00);
-            const uint8_t c01 = f32_to_e2m1_nonneg(v1 * inv0, q01);
-            const uint8_t c02 = f32_to_e2m1_nonneg(v2 * inv0, q02);
-            const uint8_t c03 = f32_to_e2m1_nonneg(v3 * inv0, q03);
-            const float d00 = q00 * s0 - v0, d01 = q01 * s0 - v1, d02 = q02 * s0 - v2, d03 = q03 * s0 - v3;
-            float mse0 = d00 * d00 + d01 * d01 + d02 * d02 + d03 * d03;
-            mse0 += __shfl_xor_sync(0xffffffffu, mse0, 4, 32);
-            mse0 += __shfl_xor_sync(0xffffffffu, mse0, 8, 32);
-            mse0 += __shfl_xor_sync(0xffffffffu, mse0, 16, 32);
+        // Fully convergent across all 32 lanes (all 4 mc tokens execute every __shfl_xor_sync together,
+        // avoiding undefined divergent 0xffffffff mask when partial/zero tokens coexist with active tokens).
+        const bool nz = (amax > 0.0f);
+        const float ratio = nz ? fmaxf(amax * (1.0f / 6.0f), 1e-30f) : 1.0f;
+        const int e0 = nz ? max(1, min(253, static_cast<int>((__float_as_uint(ratio) + 0x007FFFFFu) >> 23))) : 127;
+        const int e1 = max(1, e0 - 1);
+        const float s0 = ue8m0_to_f32(static_cast<uint8_t>(e0));
+        const float inv0 = nz ? ue8m0_to_f32(static_cast<uint8_t>(254 - e0)) : 0.0f;
+        float q00, q01, q02, q03;
+        const uint8_t c00 = f32_to_e2m1_nonneg(v0 * inv0, q00);
+        const uint8_t c01 = f32_to_e2m1_nonneg(v1 * inv0, q01);
+        const uint8_t c02 = f32_to_e2m1_nonneg(v2 * inv0, q02);
+        const uint8_t c03 = f32_to_e2m1_nonneg(v3 * inv0, q03);
+        const float d00 = q00 * s0 - v0, d01 = q01 * s0 - v1, d02 = q02 * s0 - v2, d03 = q03 * s0 - v3;
+        float mse0 = d00 * d00 + d01 * d01 + d02 * d02 + d03 * d03;
+        mse0 += __shfl_xor_sync(0xffffffffu, mse0, 4, 32);
+        mse0 += __shfl_xor_sync(0xffffffffu, mse0, 8, 32);
+        mse0 += __shfl_xor_sync(0xffffffffu, mse0, 16, 32);
 
-            if (e1 != e0) {
-                const float s1 = ue8m0_to_f32(static_cast<uint8_t>(e1));
-                const float inv1 = ue8m0_to_f32(static_cast<uint8_t>(254 - e1));
-                float q10, q11, q12, q13;
-                const uint8_t c10 = f32_to_e2m1_nonneg(v0 * inv1, q10);
-                const uint8_t c11 = f32_to_e2m1_nonneg(v1 * inv1, q11);
-                const uint8_t c12 = f32_to_e2m1_nonneg(v2 * inv1, q12);
-                const uint8_t c13 = f32_to_e2m1_nonneg(v3 * inv1, q13);
-                const float d10 = q10 * s1 - v0, d11 = q11 * s1 - v1, d12 = q12 * s1 - v2, d13 = q13 * s1 - v3;
-                float mse1 = d10 * d10 + d11 * d11 + d12 * d12 + d13 * d13;
-                mse1 += __shfl_xor_sync(0xffffffffu, mse1, 4, 32);
-                mse1 += __shfl_xor_sync(0xffffffffu, mse1, 8, 32);
-                mse1 += __shfl_xor_sync(0xffffffffu, mse1, 16, 32);
-                if (mse1 < mse0) {
-                    e_best = static_cast<uint8_t>(e1);
-                    n0 = c10;
-                    n1 = c11;
-                    n2 = c12;
-                    n3 = c13;
-                } else {
-                    e_best = static_cast<uint8_t>(e0);
-                    n0 = c00;
-                    n1 = c01;
-                    n2 = c02;
-                    n3 = c03;
-                }
-            } else {
-                e_best = static_cast<uint8_t>(e0);
-                n0 = c00;
-                n1 = c01;
-                n2 = c02;
-                n3 = c03;
-            }
-        }
+        const float s1 = ue8m0_to_f32(static_cast<uint8_t>(e1));
+        const float inv1 = nz ? ue8m0_to_f32(static_cast<uint8_t>(254 - e1)) : 0.0f;
+        float q10, q11, q12, q13;
+        const uint8_t c10 = f32_to_e2m1_nonneg(v0 * inv1, q10);
+        const uint8_t c11 = f32_to_e2m1_nonneg(v1 * inv1, q11);
+        const uint8_t c12 = f32_to_e2m1_nonneg(v2 * inv1, q12);
+        const uint8_t c13 = f32_to_e2m1_nonneg(v3 * inv1, q13);
+        const float d10 = q10 * s1 - v0, d11 = q11 * s1 - v1, d12 = q12 * s1 - v2, d13 = q13 * s1 - v3;
+        float mse1 = d10 * d10 + d11 * d11 + d12 * d12 + d13 * d13;
+        mse1 += __shfl_xor_sync(0xffffffffu, mse1, 4, 32);
+        mse1 += __shfl_xor_sync(0xffffffffu, mse1, 8, 32);
+        mse1 += __shfl_xor_sync(0xffffffffu, mse1, 16, 32);
+
+        const bool use_e1 = nz && (e1 != e0) && (mse1 < mse0);
+        const uint8_t e_best = nz ? static_cast<uint8_t>(use_e1 ? e1 : e0) : 127u;
+        const uint32_t n0 = nz ? static_cast<uint32_t>(use_e1 ? c10 : c00) : 0u;
+        const uint32_t n1 = nz ? static_cast<uint32_t>(use_e1 ? c11 : c01) : 0u;
+        const uint32_t n2 = nz ? static_cast<uint32_t>(use_e1 ? c12 : c02) : 0u;
+        const uint32_t n3 = nz ? static_cast<uint32_t>(use_e1 ? c13 : c03) : 0u;
 
         // Pair (mg, mg+1) nibbles into 4 bytes per even mg lane, then transpose into contiguous uint4 on mg==0.
         const uint32_t p0 = __shfl_xor_sync(0xffffffffu, n0, 4, 32);
@@ -995,50 +943,41 @@ __device__ __forceinline__ void quantize_nvfp4_group16_4lanes(float4 v,
     gamax = fmaxf(gamax, __shfl_xor_sync(0xffffffffu, gamax, 1, 32));
     gamax = fmaxf(gamax, __shfl_xor_sync(0xffffffffu, gamax, 2, 32));
 
-    uint8_t gs_byte = 0u;
-    uint32_t n0 = 0u, n1 = 0u, n2 = 0u, n3 = 0u;
-    if (gamax > 0.0f) {
-        const __nv_fp8_e4m3 s6_q(fminf(gamax * (1.0f / 6.0f), kFp8E4M3Max));
-        const __nv_fp8_e4m3 s4_q(fminf(gamax * 0.25f, kFp8E4M3Max));
-        const float s6 = static_cast<float>(s6_q);
-        const float s4 = static_cast<float>(s4_q);
-        const float inv6 = (s6 > 0.0f) ? (1.0f / s6) : 0.0f;
-        const float inv4 = (s4 > 0.0f) ? (1.0f / s4) : 0.0f;
+    // Fully convergent across all 32 lanes (all 8 group-16s in the warp execute every shuffle together).
+    const bool nz = (gamax > 0.0f);
+    const __nv_fp8_e4m3 s6_q(nz ? fminf(gamax * (1.0f / 6.0f), kFp8E4M3Max) : 0.0f);
+    const __nv_fp8_e4m3 s4_q(nz ? fminf(gamax * 0.25f, kFp8E4M3Max) : 0.0f);
+    const float s6 = static_cast<float>(s6_q);
+    const float s4 = static_cast<float>(s4_q);
+    const float inv6 = (s6 > 0.0f) ? (1.0f / s6) : 0.0f;
+    const float inv4 = (s4 > 0.0f) ? (1.0f / s4) : 0.0f;
 
-        float q60, q61, q62, q63;
-        const uint8_t c60 = f32_to_e2m1_signed(x0 * inv6, q60);
-        const uint8_t c61 = f32_to_e2m1_signed(x1 * inv6, q61);
-        const uint8_t c62 = f32_to_e2m1_signed(x2 * inv6, q62);
-        const uint8_t c63 = f32_to_e2m1_signed(x3 * inv6, q63);
-        const float e60 = q60 * s6 - x0, e61 = q61 * s6 - x1, e62 = q62 * s6 - x2, e63 = q63 * s6 - x3;
-        float mse6 = e60 * e60 + e61 * e61 + e62 * e62 + e63 * e63;
-        mse6 += __shfl_xor_sync(0xffffffffu, mse6, 1, 32);
-        mse6 += __shfl_xor_sync(0xffffffffu, mse6, 2, 32);
+    float q60, q61, q62, q63;
+    const uint8_t c60 = f32_to_e2m1_signed(x0 * inv6, q60);
+    const uint8_t c61 = f32_to_e2m1_signed(x1 * inv6, q61);
+    const uint8_t c62 = f32_to_e2m1_signed(x2 * inv6, q62);
+    const uint8_t c63 = f32_to_e2m1_signed(x3 * inv6, q63);
+    const float e60 = q60 * s6 - x0, e61 = q61 * s6 - x1, e62 = q62 * s6 - x2, e63 = q63 * s6 - x3;
+    float mse6 = e60 * e60 + e61 * e61 + e62 * e62 + e63 * e63;
+    mse6 += __shfl_xor_sync(0xffffffffu, mse6, 1, 32);
+    mse6 += __shfl_xor_sync(0xffffffffu, mse6, 2, 32);
 
-        float q40, q41, q42, q43;
-        const uint8_t c40 = f32_to_e2m1_signed(x0 * inv4, q40);
-        const uint8_t c41 = f32_to_e2m1_signed(x1 * inv4, q41);
-        const uint8_t c42 = f32_to_e2m1_signed(x2 * inv4, q42);
-        const uint8_t c43 = f32_to_e2m1_signed(x3 * inv4, q43);
-        const float e40 = q40 * s4 - x0, e41 = q41 * s4 - x1, e42 = q42 * s4 - x2, e43 = q43 * s4 - x3;
-        float mse4 = e40 * e40 + e41 * e41 + e42 * e42 + e43 * e43;
-        mse4 += __shfl_xor_sync(0xffffffffu, mse4, 1, 32);
-        mse4 += __shfl_xor_sync(0xffffffffu, mse4, 2, 32);
+    float q40, q41, q42, q43;
+    const uint8_t c40 = f32_to_e2m1_signed(x0 * inv4, q40);
+    const uint8_t c41 = f32_to_e2m1_signed(x1 * inv4, q41);
+    const uint8_t c42 = f32_to_e2m1_signed(x2 * inv4, q42);
+    const uint8_t c43 = f32_to_e2m1_signed(x3 * inv4, q43);
+    const float e40 = q40 * s4 - x0, e41 = q41 * s4 - x1, e42 = q42 * s4 - x2, e43 = q43 * s4 - x3;
+    float mse4 = e40 * e40 + e41 * e41 + e42 * e42 + e43 * e43;
+    mse4 += __shfl_xor_sync(0xffffffffu, mse4, 1, 32);
+    mse4 += __shfl_xor_sync(0xffffffffu, mse4, 2, 32);
 
-        if (mse4 < mse6) {
-            gs_byte = s4_q.__x;
-            n0 = c40;
-            n1 = c41;
-            n2 = c42;
-            n3 = c43;
-        } else {
-            gs_byte = s6_q.__x;
-            n0 = c60;
-            n1 = c61;
-            n2 = c62;
-            n3 = c63;
-        }
-    }
+    const bool use4 = nz && (mse4 < mse6);
+    const uint8_t gs_byte = nz ? (use4 ? s4_q.__x : s6_q.__x) : 0u;
+    const uint32_t n0 = nz ? static_cast<uint32_t>(use4 ? c40 : c60) : 0u;
+    const uint32_t n1 = nz ? static_cast<uint32_t>(use4 ? c41 : c61) : 0u;
+    const uint32_t n2 = nz ? static_cast<uint32_t>(use4 ? c42 : c62) : 0u;
+    const uint32_t n3 = nz ? static_cast<uint32_t>(use4 ? c43 : c63) : 0u;
 
     if (active) {
         const uint16_t packed2 = static_cast<uint16_t>((n0 | (n1 << 4)) | ((n2 | (n3 << 4)) << 8));

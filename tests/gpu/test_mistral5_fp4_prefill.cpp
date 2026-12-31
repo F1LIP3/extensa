@@ -475,6 +475,24 @@ void check_moe_exact_indexing_parity() {
         }
     }
     const double cos_exact_w4a4 = cosine_similarity(h_fp4, h_gold_w4a4);
+    if (!(cos_exact_w4a4 > 0.99999)) {
+        std::vector<float> t0_g(h_fp4.begin(), h_fp4.begin() + 128u * kL);
+        std::vector<float> t0_r(h_gold_w4a4.begin(), h_gold_w4a4.begin() + 128u * kL);
+        std::vector<float> t1_g(h_fp4.begin() + 128u * kL, h_fp4.end());
+        std::vector<float> t1_r(h_gold_w4a4.begin() + 128u * kL, h_gold_w4a4.end());
+        std::fprintf(stderr, "DIAG exact_w4a4: full=%.8f tok[0..127]=%.8f tok[128..134]=%.8f\n",
+                     cos_exact_w4a4, cosine_similarity(t0_g, t0_r), cosine_similarity(t1_g, t1_r));
+        int printed = 0;
+        for (uint32_t t = 0u; t < kBatch && printed < 6; ++t) {
+            for (uint32_t c = 0u; c < kL && printed < 6; ++c) {
+                const float g = h_fp4[t * kL + c], r = h_gold_w4a4[t * kL + c];
+                if (std::fabs(g - r) > 0.05f * (1.0f + std::fabs(r))) {
+                    std::fprintf(stderr, "  diff tok=%u col=%u gpu=%.6f cpu=%.6f\n", t, c, g, r);
+                    ++printed;
+                }
+            }
+        }
+    }
     CHECK_COND(cos_exact_w4a4 > 0.99999, "GPU W4A4 vs exact CPU W4A4 simulation cos=%.8f", cos_exact_w4a4);
 
     CHECK_CUDA(cudaFree(d_s0));
