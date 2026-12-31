@@ -86,6 +86,7 @@ void test_mistral5_dflash2_kit();
 void test_mistral5_gdp_kernels();
 void test_mistral5_dsa_res_kernels();
 void test_mistral5_mxfp4_moe_kernels();
+void test_mistral5_fp4_prefill();
 void test_mistral5_engine();
 void test_mistral5_rht_nvfp4();
 void test_mistral5_doorbell_gpu();
@@ -237,6 +238,7 @@ constexpr TestCase cases[] = {
     test_case<test_mistral5_gdp_kernels>("mistral5_gdp_kernels", TestDomain::Gpu),
     test_case<test_mistral5_dsa_res_kernels>("mistral5_dsa_res_kernels", TestDomain::Gpu),
     test_case<test_mistral5_mxfp4_moe_kernels>("mistral5_mxfp4_moe_kernels", TestDomain::Gpu),
+    test_case<test_mistral5_fp4_prefill>("mistral5_fp4_prefill", TestDomain::Gpu),
     test_case<test_mistral5_engine>("mistral5_engine", TestDomain::Gpu),
     test_case<test_mistral5_rht_nvfp4>("mistral5_rht_nvfp4", TestDomain::Gpu),
     test_case<test_mistral5_doorbell_gpu>("mistral5_doorbell_gpu", TestDomain::Gpu),
