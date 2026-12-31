@@ -116,6 +116,15 @@ struct MtpEngineTest {
     static bool restore_dflash_ring(Mistral5Engine& e, const std::vector<uint8_t>& data, std::string& err) {
         return e.restore_dflash_ring_host(data.data(), data.size(), err);
     }
+    static void seed_dflash2_cost_priors(Mistral5Engine& e) {
+        // Synthetic 5-block target runs faster than 2-layer DFlash2 (~0.5ms vs ~1.0ms); seed realistic
+        // cost priors so SpecCostModel consistently exercises full B=8 verify_dflash2() without timing jitter.
+        for (auto* cm : {&e.spec_cost_greedy_, &e.spec_cost_stoch_}) {
+            cm->reset_all();
+            cm->configure_hybrid_tier(/*draft_ms=*/0.0f, /*gpu_fixed_ms=*/20.0f, /*gpu_var_ms=*/0.0f,
+                                      /*cpu_unit_ms=*/0.0f, /*shadow_ms=*/20.0f);
+        }
+    }
 };
 } // namespace extensa::models::mistral5
 namespace {
@@ -622,7 +631,8 @@ void write_synthetic_tlwu_dflash2(const fs::path& df_dir) {
         "conv_kernel_size": 2,
         "conv_group_size": 16,
         "selector_rank": 256,
-        "selector_top_k": 32
+        "selector_top_k": 32,
+        "output_multiplier": 6.0
       }
     })";
     {
@@ -833,10 +843,10 @@ void elastic_kv_paging_test(const fs::path& dir) {
     opt.cache_slots = 60;  // < 64 experts so all slots are unpinned for tail KV carving
 
     Mistral5Engine elastic_eng, vram_eng;
-    EXTENSA_ASSERT_MSG(elastic_eng.init(dir.string(), opt, err), err.c_str());
-    EXTENSA_ASSERT_MSG(vram_eng.init(dir.string(), opt, err), err.c_str());
     elastic_eng.set_deterministic_prefill(true);
     vram_eng.set_deterministic_prefill(true);
+    EXTENSA_ASSERT_MSG(elastic_eng.init(dir.string(), opt, err), err.c_str());
+    EXTENSA_ASSERT_MSG(vram_eng.init(dir.string(), opt, err), err.c_str());
 
     // 1. 0 MiB static KV at startup.
     EXTENSA_ASSERT(MtpEngineTest::kv_pager_active(elastic_eng));
@@ -943,8 +953,8 @@ void radix_prefix_cache_test(const fs::path& dir) {
     std::vector<float> gold_b, gold_b_ext;
     {
         Mistral5Engine ref_eng;
-        EXTENSA_ASSERT_MSG(ref_eng.init(dir.string(), ref_opt, err), err.c_str());
         ref_eng.set_deterministic_prefill(true);
+        EXTENSA_ASSERT_MSG(ref_eng.init(dir.string(), ref_opt, err), err.c_str());
         EXTENSA_ASSERT_MSG(ref_eng.prefill(prompt_b, err) && ref_eng.copy_logits_to_host(gold_b, err), err.c_str());
         EXTENSA_ASSERT_MSG(ref_eng.prefill(prompt_b_ext, err) && ref_eng.copy_logits_to_host(gold_b_ext, err),
                            err.c_str());
@@ -961,8 +971,8 @@ void radix_prefix_cache_test(const fs::path& dir) {
 
     {
         Mistral5Engine eng;
-        EXTENSA_ASSERT_MSG(eng.init(dir.string(), cache_opt, err), err.c_str());
         eng.set_deterministic_prefill(true);
+        EXTENSA_ASSERT_MSG(eng.init(dir.string(), cache_opt, err), err.c_str());
         EXTENSA_ASSERT_MSG(eng.configure_prefix_cache(cache_opt.prefix_cache_opts, kModelFp, err), err.c_str());
 
         auto se = server::bind_serve_engine(&eng);
@@ -987,8 +997,8 @@ void radix_prefix_cache_test(const fs::path& dir) {
     // 3. Cold restart restore from NVMe v3 disk cache -> bit-exact logits + compact_prefix facade check.
     {
         Mistral5Engine woken;
-        EXTENSA_ASSERT_MSG(woken.init(dir.string(), cache_opt, err), err.c_str());
         woken.set_deterministic_prefill(true);
+        EXTENSA_ASSERT_MSG(woken.init(dir.string(), cache_opt, err), err.c_str());
         EXTENSA_ASSERT_MSG(woken.configure_prefix_cache(cache_opt.prefix_cache_opts, kModelFp, err), err.c_str());
 
         uint32_t cached_disk = 0u;
@@ -1169,6 +1179,7 @@ void dflash2_tlwu_parity_test(const fs::path& dir) {
     std::vector<int32_t> recent{anchor};
     std::vector<int32_t> emitted;
     for (int round = 0; round < 10; ++round) {
+        MtpEngineTest::seed_dflash2_cost_priors(df_eng);
         EXTENSA_ASSERT_MSG(se.speculative_step(anchor, 8, greedy_sp, recent, emitted, err), err.c_str());
         EXTENSA_ASSERT(!emitted.empty());
         for (int32_t t : emitted) {
@@ -1182,7 +1193,7 @@ void dflash2_tlwu_parity_test(const fs::path& dir) {
         }
     }
     EXTENSA_ASSERT(df_eng.current_pos() == plain_eng.current_pos());
-    EXTENSA_ASSERT(se.stats().spec_rounds >= 10u && se.stats().spec_drafted > 0u);
+    EXTENSA_ASSERT(se.stats().spec_rounds == 10u && se.stats().spec_drafted >= 10u);
     {
         std::vector<float> df_log, pl_log;
         EXTENSA_ASSERT_MSG(df_eng.forward_token(anchor, true, err) && df_eng.copy_logits_to_host(df_log, err) &&
@@ -1220,6 +1231,7 @@ void dflash2_tlwu_parity_test(const fs::path& dir) {
         std::vector<int32_t> trace{cur};
         std::vector<int32_t> step_toks;
         for (int round = 0; round < 8; ++round) {
+            MtpEngineTest::seed_dflash2_cost_priors(eng);
             EXTENSA_ASSERT_MSG(eng.speculative_step(cur, 8, stoch_sp, trace, step_toks, err), err.c_str());
             EXTENSA_ASSERT(!step_toks.empty());
             for (int32_t t : step_toks) {
@@ -1238,6 +1250,7 @@ void dflash2_tlwu_parity_test(const fs::path& dir) {
                 cur = t;
             }
         }
+        EXTENSA_ASSERT(eng.stats().spec_rounds == 8u && eng.stats().spec_drafted >= 8u);
         return trace;
     };
 
