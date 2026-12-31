@@ -20,6 +20,7 @@
 #include "extensa/models/mistral5/lora.hpp"
 #include "extensa/models/mistral5/ops_gdp.hpp"
 #include "extensa/models/mistral5/ops_dsa.hpp"
+#include "extensa/models/mistral5/ops_doorbell.hpp"
 #include "extensa/models/mistral5/ops_moe_m5.hpp"
 #include "extensa/ops/cpu_mxfp4.hpp"
 #include "extensa/ops/gemm.hpp"
@@ -105,6 +106,10 @@ class Mistral5Engine {
                                   const server::JsonGrammarRunner* grammar = nullptr,
                                   server::ToolChoiceRunner* tc = nullptr);
     uint64_t graph_replays() const { return graphs_.total_replays(); }
+    bool doorbell_graph_active() const noexcept { return doorbell_graph_; }
+    uint32_t verify_graph_max_batch() const noexcept { return verify_graph_max_batch_; }
+    uint64_t graph_pool_used_bytes() const noexcept { return doorbell_.pool_budget.used_bytes(); }
+    uint64_t graph_pool_cap_bytes() const noexcept { return doorbell_.pool_budget.cap_bytes(); }
     const server::ServeEngineStats& stats() const { return stats_; }
     RadixCacheStats radix_cache_stats() const {
         return cache_adapter_active_ ? cache_adapter_.radix_cache_stats() : RadixCacheStats{};
@@ -224,6 +229,13 @@ class Mistral5Engine {
     bool shared_ffn(const Block&, uint32_t, std::string&);
     bool route(const Block&, const float*, uint32_t, uint32_t, std::string&);
     bool route_hybrid_verify(uint32_t base, uint32_t layer, uint32_t n, std::string& err);
+    bool ensure_doorbell_and_graphs_init(std::string& err);
+    bool queue_doorbell_experts(const Block& b, const float* x, uint32_t layer, uint32_t n, std::string& err);
+    bool finish_doorbell_moe(const Block& b, size_t block_idx, uint32_t layer, uint32_t n, std::string& err);
+    bool pump_doorbell_layers(size_t begin, size_t end, uint32_t n, uint32_t gen, std::string& err);
+    bool launch_tail_promotions_async(void* wait_stream, std::string& err);
+    bool drain_pending_promotions(std::string& err);
+    kernels::DoorbellAheadArg next_block_ahead_arg(size_t block_idx) const noexcept;
     bool run_tail_promotions(std::string& err);
     bool run_block(size_t, uint32_t, std::string&);
     bool run_graph(size_t, size_t, uint32_t, std::string&);
@@ -240,7 +252,8 @@ class Mistral5Engine {
     void lru_touch(uint32_t);
     void plan_swap(uint32_t);
     bool run_swaps(uint32_t, uint32_t, void*, std::string&);
-    bool finish_moe(const Block&, uint32_t, std::string&);
+    bool finish_moe(const Block&, uint32_t, std::string&, size_t block_idx = SIZE_MAX,
+                    uint32_t moe_layer = UINT32_MAX);
     bool prefill_tokens(std::span<const int32_t>, std::string&, CancelCheck = {}, bool* = nullptr);
     uint64_t bulk_bytes(uint32_t);
     uint32_t bulk_slots(uint32_t);
@@ -319,20 +332,27 @@ class Mistral5Engine {
     uint32_t *dev_dummy_mail_{}, *dev_dummy_ctrl_{}; // VRAM-only sink for fully-resident pinned layers
     std::vector<uint8_t> fully_resident_, pinned_slot_; // per-layer and per-expert permanent VRAM pins
     extensa::kit::GpuRouteMailbox mailbox_;
-    // CUDA graphs over consecutive blocks (including dynamic-pos dense DSA), managed by kit::CudaGraphManager.
-    static constexpr uint32_t kVerifyGraphMaxBatch = 8;
+    // CUDA graphs over consecutive blocks (including dynamic-pos dense DSA & hybrid doorbell),
+    // managed by kit::CudaGraphManager with bounded per-tier VRAM pool caps (DEAD_ENDS #8 / #39).
+    static constexpr uint32_t kVerifyGraphMaxBatch = 32;
     static constexpr uint32_t kMaxGraphSegments = 64;
     static constexpr size_t kMaxGraphBuckets = 32;
     struct GraphKey {
         uint32_t batch{0};
         uint8_t dsa_mode{0};  // 0 = GDP-only, 1 = dense DSA single-split (pos+n <= 256), 2 = dense DSA split-K
         bool verifying{false};
+        bool doorbell{false};
         bool operator==(const GraphKey& o) const {
-            return batch == o.batch && dsa_mode == o.dsa_mode && verifying == o.verifying;
+            return batch == o.batch && dsa_mode == o.dsa_mode && verifying == o.verifying &&
+                   doorbell == o.doorbell;
         }
     };
     bool graph_{}, verify_graph_{}, dsa_graph_active_{};
+    bool doorbell_graph_{false}, doorbell_capturing_{false}, promoted_this_round_{false};
     uint8_t dsa_graph_mode_{0};
+    uint32_t verify_graph_max_batch_{8u};
+    uint32_t active_doorbell_gen_{0u};
+    kernels::DoorbellGraphState doorbell_;
     extensa::kit::CudaGraphManager<GraphKey, extensa::kit::StandardGraphParams, kMaxGraphSegments, 1u> graphs_;
     // Bulk prefill runs up to kBulkTokens through one layer at a time, so each cold expert crosses PCIe once per
     // pass. Its workspace is borrowed from a contiguous run of expert cache slots and returned afterwards.
