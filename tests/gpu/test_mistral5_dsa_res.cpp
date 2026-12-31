@@ -1314,7 +1314,11 @@ void test_cuda_context_reset_scratch_registries() {
         void* s2 = nullptr;
         CHECK_OK(cuda_stream_create(s2, err));
         verify_q6_dp4a(s2, "post-reset-reinit");
-        release_q6_dp4a_scratch(s2);
+        // Delayed teardown carrying the pre-reset epoch must NOT free a live (possibly recycled) stream handle.
+        release_q6_dp4a_scratch(s2, epoch_before);
+        CHECK_COND(cudaGetLastError() == cudaSuccess, "stale-epoch release_q6_dp4a_scratch poisoned CUDA error state");
+        verify_q6_dp4a(s2, "post-stale-epoch-release");
+        release_q6_dp4a_scratch(s2, cuda_context_epoch());
         cuda_stream_destroy(s2);
     }
 

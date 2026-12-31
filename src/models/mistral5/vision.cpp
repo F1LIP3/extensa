@@ -2001,8 +2001,7 @@ bool Mistral5Engine::clear_prefix_cache(bool clear_disk, std::string* err) {
 
 bool Mistral5Engine::apply_guardrails_pressure(const GuardrailDecision& gd, std::string& err) {
     if (gd.flush_radix_to_disk && cache_adapter_active_) {
-        uint32_t flushed = 0u;
-        if (!cache_adapter_.flush_for_idle_sleep(err, &flushed)) {
+        if (!flush_prefix_cache_for_sleep(err)) {
             return false;
         }
     }

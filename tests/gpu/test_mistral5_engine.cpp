@@ -1577,82 +1577,113 @@ void engine_state_dirty_recovery_test(const fs::path& dir) {
     opt.prefix_cache_opts.write_mode = DiskPrefixCacheWriteMode::Lazy;
     opt.prefix_cache_ram_bytes = 64ull << 20;
 
-    // Clean cold baseline logits for prompt_b.
-    std::vector<float> gold_b;
+    // Clean cold baseline logits for prompt_b and post-decode prompt_b + {88, 99}.
+    std::vector<float> gold_b, gold_b_post_decode;
     {
         Mistral5Engine ref_eng;
         ref_eng.set_deterministic_prefill(true);
         EXTENSA_ASSERT_MSG(ref_eng.init(dir.string(), opt, err), err.c_str());
         EXTENSA_ASSERT(ref_eng.engine_state() == EngineState::Clean);
         EXTENSA_ASSERT_MSG(ref_eng.prefill(prompt_b, err) && ref_eng.copy_logits_to_host(gold_b, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ref_eng.forward_token(88, false, err) && ref_eng.forward_token(99, true, err) &&
+                               ref_eng.copy_logits_to_host(gold_b_post_decode, err),
+                           err.c_str());
         EXTENSA_ASSERT(ref_eng.engine_state() == EngineState::Clean);
     }
 
-    Mistral5Engine eng;
-    eng.set_deterministic_prefill(true);
-    EXTENSA_ASSERT(eng.engine_state() == EngineState::Uninitialized);
-    EXTENSA_ASSERT_MSG(eng.init(dir.string(), opt, err), err.c_str());
-    EXTENSA_ASSERT(eng.engine_state() == EngineState::Clean);
-
-    // Pre-mutation validation failure (oversized prompt) must NOT dirty a clean engine.
     {
-        std::vector<int32_t> too_long(opt.ctx_tokens + 4u, 7);
-        uint32_t c = 0u;
-        EXTENSA_ASSERT(!eng.prefill_cached(too_long, c, err));
+        Mistral5Engine eng;
+        eng.set_deterministic_prefill(true);
+        EXTENSA_ASSERT(eng.engine_state() == EngineState::Uninitialized);
+        EXTENSA_ASSERT_MSG(eng.init(dir.string(), opt, err), err.c_str());
         EXTENSA_ASSERT(eng.engine_state() == EngineState::Clean);
+
+        // Pre-mutation validation failure (oversized prompt) must NOT dirty a clean engine.
+        {
+            std::vector<int32_t> too_long(opt.ctx_tokens + 4u, 7);
+            uint32_t c = 0u;
+            EXTENSA_ASSERT(!eng.prefill_cached(too_long, c, err));
+            EXTENSA_ASSERT(eng.engine_state() == EngineState::Clean);
+        }
+
+        // Cancel mid-prefill AFTER Root checkpoint (16 tokens) and 1 suffix chunk have run:
+        //   call 1: prefill_cached entry check -> false
+        //   call 2: prefill_tokens(sys_prefix, 16) chunk 0 -> false (Root captured!)
+        //   call 3: prefill_tokens(suffix, 32) chunk 0 (16 tok) -> false (live GPU mutated to 32 tok!)
+        //   call 4: prefill_tokens(suffix, 32) chunk 1 -> true (cancelled mid-prefill!)
+        struct StepCancel {
+            int calls{0};
+            int cancel_at{4};
+        } sc{};
+        CancelCheck cancel{[](void* raw) -> bool {
+            auto* s = static_cast<StepCancel*>(raw);
+            return (++s->calls) >= s->cancel_at;
+        }, &sc};
+
+        uint32_t cached_a = 0u;
+        bool was_cancelled = false;
+        EXTENSA_ASSERT(!eng.prefill_cached(prompt_a, cached_a, err, /*sys_prefix_hint=*/16u, {}, cancel,
+                                           &was_cancelled));
+        EXTENSA_ASSERT(was_cancelled);
+        EXTENSA_ASSERT(eng.engine_state() == EngineState::Dirty);
+
+        // While Dirty, decode/logits/speculative ops MUST fail and compact_prefix MUST skip.
+        std::vector<float> bad_logits;
+        std::vector<int32_t> spec_out;
+        int32_t sampled = -1;
+        bool compact_dirty = false;
+        EXTENSA_ASSERT(!eng.forward_token(7, true, err));
+        EXTENSA_ASSERT(err.find("dirty") != std::string::npos);
+        EXTENSA_ASSERT(!eng.forward_token_and_sample(7, {}, prompt_a, sampled, err));
+        EXTENSA_ASSERT(!eng.speculative_step(7, 2, {}, prompt_a, spec_out, err));
+        EXTENSA_ASSERT(!eng.copy_logits_to_host(bad_logits, err));
+        EXTENSA_ASSERT(eng.compact_prefix(sys_prefix, {99, 100}, {}, compact_dirty, err) ==
+                       server::CompactPrefixStatus::Skipped);
+        EXTENSA_ASSERT(eng.engine_state() == EngineState::Dirty);
+
+        // flush_prefix_cache_for_sleep() and apply_guardrails_pressure(flush_radix_to_disk) while Dirty
+        // MUST invalidate live state rather than persisting the half-prefilled 32-token live prompt to disk,
+        // while still flushing the clean 16-token Root.
+        GuardrailDecision gd_flush{};
+        gd_flush.flush_radix_to_disk = true;
+        EXTENSA_ASSERT_MSG(eng.apply_guardrails_pressure(gd_flush, err), err.c_str());
+        EXTENSA_ASSERT_MSG(eng.flush_prefix_cache_for_sleep(err), err.c_str());
+        EXTENSA_ASSERT(eng.engine_state() == EngineState::Dirty);
+
+        // Next prefill_cached() auto-resets Dirty state, hits the clean 16-token Root checkpoint (NOT ExactLive
+        // or corrupted live KV), and produces bit-exact logits matching a fresh cold engine.
+        uint32_t cached_b = 0u;
+        EXTENSA_ASSERT_MSG(eng.prefill_cached(prompt_b, cached_b, err, /*sys_prefix_hint=*/16u), err.c_str());
+        EXTENSA_ASSERT(eng.engine_state() == EngineState::Clean);
+        EXTENSA_ASSERT(cached_b == 16u);
+        EXTENSA_ASSERT(eng.radix_lcp() == 16);
+
+        std::vector<float> got_b;
+        EXTENSA_ASSERT_MSG(eng.copy_logits_to_host(got_b, err), err.c_str());
+        EXTENSA_ASSERT(count_f32_bit_diffs(got_b.data(), gold_b.data(), gold_b.size()) == 0u);
+
+        // Post-decode guardrail RAM pressure flush MUST note updated live history (49 tokens, not stale 48)
+        // so restoring from disk matches post-decode GDP state bit-exactly.
+        EXTENSA_ASSERT_MSG(eng.forward_token(88, true, err), err.c_str());
+        EXTENSA_ASSERT_MSG(eng.apply_guardrails_pressure(gd_flush, err), err.c_str());
     }
-
-    // Cancel mid-prefill AFTER Root checkpoint (16 tokens) and 1 suffix chunk have run:
-    //   call 1: prefill_cached entry check -> false
-    //   call 2: prefill_tokens(sys_prefix, 16) chunk 0 -> false (Root captured!)
-    //   call 3: prefill_tokens(suffix, 32) chunk 0 (16 tok) -> false (live GPU mutated to 32 tok!)
-    //   call 4: prefill_tokens(suffix, 32) chunk 1 -> true (cancelled mid-prefill!)
-    struct StepCancel {
-        int calls{0};
-        int cancel_at{4};
-    } sc{};
-    CancelCheck cancel{[](void* raw) -> bool {
-        auto* s = static_cast<StepCancel*>(raw);
-        return (++s->calls) >= s->cancel_at;
-    }, &sc};
-
-    uint32_t cached_a = 0u;
-    bool was_cancelled = false;
-    EXTENSA_ASSERT(!eng.prefill_cached(prompt_a, cached_a, err, /*sys_prefix_hint=*/16u, {}, cancel, &was_cancelled));
-    EXTENSA_ASSERT(was_cancelled);
-    EXTENSA_ASSERT(eng.engine_state() == EngineState::Dirty);
-
-    // While Dirty, decode/logits/speculative ops MUST fail and compact_prefix MUST skip.
-    std::vector<float> bad_logits;
-    std::vector<int32_t> spec_out;
-    int32_t sampled = -1;
-    bool compact_dirty = false;
-    EXTENSA_ASSERT(!eng.forward_token(7, true, err));
-    EXTENSA_ASSERT(err.find("dirty") != std::string::npos);
-    EXTENSA_ASSERT(!eng.forward_token_and_sample(7, {}, prompt_a, sampled, err));
-    EXTENSA_ASSERT(!eng.speculative_step(7, 2, {}, prompt_a, spec_out, err));
-    EXTENSA_ASSERT(!eng.copy_logits_to_host(bad_logits, err));
-    EXTENSA_ASSERT(eng.compact_prefix(sys_prefix, {99, 100}, {}, compact_dirty, err) ==
-                   server::CompactPrefixStatus::Skipped);
-    EXTENSA_ASSERT(eng.engine_state() == EngineState::Dirty);
-
-    // flush_prefix_cache_for_sleep() while Dirty MUST invalidate live state rather than persisting
-    // the half-prefilled 32-token live prompt to disk, while still flushing the clean 16-token Root.
-    EXTENSA_ASSERT_MSG(eng.flush_prefix_cache_for_sleep(err), err.c_str());
-    EXTENSA_ASSERT(eng.engine_state() == EngineState::Dirty);
-
-    // Next prefill_cached() auto-resets Dirty state, hits the clean 16-token Root checkpoint (NOT ExactLive
-    // or corrupted live KV), and produces bit-exact logits matching a fresh cold engine.
-    uint32_t cached_b = 0u;
-    EXTENSA_ASSERT_MSG(eng.prefill_cached(prompt_b, cached_b, err, /*sys_prefix_hint=*/16u), err.c_str());
-    EXTENSA_ASSERT(eng.engine_state() == EngineState::Clean);
-    EXTENSA_ASSERT(cached_b == 16u);
-    EXTENSA_ASSERT(eng.radix_lcp() == 16);
-
-    std::vector<float> got_b;
-    EXTENSA_ASSERT_MSG(eng.copy_logits_to_host(got_b, err), err.c_str());
-    EXTENSA_ASSERT(count_f32_bit_diffs(got_b.data(), gold_b.data(), gold_b.size()) == 0u);
-    std::printf("[PASS] M5 EngineState/MutationGuard dirty cancel containment + Root recovery (0 bit diffs)\n");
+    {
+        Mistral5Engine woke;
+        woke.set_deterministic_prefill(true);
+        EXTENSA_ASSERT_MSG(woke.init(dir.string(), opt, err), err.c_str());
+        std::vector<int32_t> prompt_b_ext = prompt_b;
+        prompt_b_ext.push_back(88);
+        prompt_b_ext.push_back(99);
+        uint32_t cached_ext = 0u;
+        std::vector<float> got_post_decode;
+        EXTENSA_ASSERT_MSG(woke.prefill_cached(prompt_b_ext, cached_ext, err) &&
+                               woke.copy_logits_to_host(got_post_decode, err),
+                           err.c_str());
+        EXTENSA_ASSERT(cached_ext == 49u);
+        EXTENSA_ASSERT(count_f32_bit_diffs(got_post_decode.data(), gold_b_post_decode.data(),
+                                           gold_b_post_decode.size()) == 0u);
+    }
+    std::printf("[PASS] M5 EngineState/MutationGuard dirty cancel containment, Root & guardrail post-decode recovery (0 bit diffs)\n");
 }
 
 void write_synthetic_pixtral_shard(const fs::path& shard_path, uint32_t text_dim) {

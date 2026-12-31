@@ -177,7 +177,7 @@ Mistral5Engine::~Mistral5Engine() {
             cuda_event_destroy(e);
     for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_, scan_stream_})
         if (s) {
-            gpu::release_q6_dp4a_scratch(s);
+            gpu::release_q6_dp4a_scratch(s, cuda_epoch_);
             cuda_stream_destroy(s);
         }
 }
@@ -427,6 +427,8 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         err = "engine is already initialized";
         return false;
     }
+    initialized_ = false;
+    cuda_epoch_ = 0ull;
     engine_state_ = EngineState::Uninitialized;
     if (!load_config(dir, cfg_, err) || !ar.open(dir, err))
         return false;
@@ -487,6 +489,7 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     if (!query_device_info(0, dev, err))
         return false;
     gpu::cache_decode_grid_hint();
+    cuda_epoch_ = cuda_context_epoch();
     if (!cuda_stream_create(stream_, err, -1) ||
         !cuda_stream_create(moe_aux_stream_, err) || !cuda_stream_create(copy_stream_, err) ||
         !cuda_stream_create(evict_stream_, err) || !cuda_stream_create(scan_stream_, err, -1) ||
@@ -1056,7 +1059,9 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
                  "[m5] init_ms: open=%.0f drafter=%.0f weights=%.0f store=%.0f total=%.0f\n",
                  ms_since(t_init0, t_open1), drafter_ms, ms_since(t_weights0, t_weights1),
                  ms_since(t_store0, t_store1), ms_since(t_init0, t_init1));
+    initialized_ = true;
     if (!reset(err)) {
+        initialized_ = false;
         engine_state_ = EngineState::Uninitialized;
         return false;
     }
@@ -3231,7 +3236,7 @@ bool Mistral5Engine::restore_dflash_ring_host(const uint8_t* data, uint64_t byte
 }
 
 bool Mistral5Engine::reset(std::string& err) {
-    if (!stream_) {
+    if (!initialized_ || !stream_) {
         err = "Mistral5Engine is not initialized";
         return false;
     }

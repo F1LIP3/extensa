@@ -3902,12 +3902,16 @@ bool ensure_q6_dp4a_scratch(void* stream, uint32_t max_batch, uint32_t max_cols,
     return true;
 }
 
-void release_q6_dp4a_scratch(void* stream) {
+void release_q6_dp4a_scratch(void* stream, uint64_t expected_epoch) {
     if (stream == nullptr) return;
+    const uint64_t cur_epoch = ::extensa::cuda_context_epoch();
+    if (expected_epoch != 0ull && expected_epoch != cur_epoch) {
+        // Delayed teardown from a pre-reset CUDA context must never free a recycled stream handle in cur_epoch.
+        return;
+    }
     int dev = -1;
     const bool has_cur = (cudaGetDevice(&dev) == cudaSuccess);
     auto cs = static_cast<cudaStream_t>(stream);
-    const uint64_t cur_epoch = ::extensa::cuda_context_epoch();
     std::lock_guard<std::mutex> lk(g_q6_dp4a_scratch_mu);
     if (g_q6_dp4a_scratch_epoch != cur_epoch) {
         // Primary CUDA context was reset; drop dead device pointers without calling cudaFree.

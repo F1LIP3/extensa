@@ -389,7 +389,8 @@ class Mistral5Engine {
     uint32_t* pin_pair_tok_{nullptr};
     uint32_t* pin_pair_pos_{nullptr};
     float* pin_pair_w_{nullptr};
-    bool serial_{}, dma_{}, cpu_pending_{}, logits_valid_{}, deterministic_prefill_{};
+    bool serial_{}, dma_{}, cpu_pending_{}, logits_valid_{}, deterministic_prefill_{}, initialized_{};
+    uint64_t cuda_epoch_{0ull};
     EngineState engine_state_{EngineState::Uninitialized};
     // Opt-in hybrid cold-miss execution (EXTENSA_M5_DMA_CPU_MISS): DMA mode keeps its pinned host
     // store and VRAM expert cache, but cold misses are computed on the CPU pool next to GPU hits.
