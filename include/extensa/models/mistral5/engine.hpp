@@ -1,12 +1,18 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <memory>
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/kit/cuda_graph_manager.hpp"
+#include "extensa/kit/dflash2_drafter.hpp"
+#include "extensa/kit/expert_tier_manager.hpp"
 #include "extensa/kit/moe_cache.hpp"
 #include "extensa/kit/moe_mailbox.hpp"
+#include "extensa/kit/spec_cost.hpp"
 #include "extensa/kit/spec_lookup.hpp"
 #include "extensa/kit/workspace_binder.hpp"
+#include "extensa/models/mistral5/engine_cache.hpp"
+#include "extensa/models/mistral5/kv_pager.hpp"
 #include "extensa/models/mistral5/weights.hpp"
 #include "extensa/models/mistral5/hidden_dump.hpp"
 #include "extensa/models/mistral5/mtp.hpp"
@@ -20,6 +26,7 @@
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/gemv_moe_mxfp4.hpp"
 #include "extensa/ops/gemv_moe_mxfp4_decode_tc.hpp"
+#include "extensa/ops/gemv_nvfp4.hpp"
 #include "extensa/ops/gemv_q6_batch32.hpp"
 #include "extensa/ops/gemv_q2_lmhead.hpp"
 #include "extensa/server/engine_iface.hpp"
@@ -32,13 +39,18 @@ struct EngineOptions {
     std::optional<DenseQuantMode> dense_mode;
     ExpertStoreOptions expert_store;
     bool bf16_kv = false;
+    bool elastic_kv = true;
     float min_p = 0;
     std::string lora_dir;
     float lora_scale = 1;
     bool lora_partial = false;
     std::optional<uint32_t> draft_k; // absent: auto, 0: disabled
+    std::string dflash_dir;
+    uint32_t spec_window = 8;
     float min_draft_prob = 0.52f; // tuned for batched verify; overridable via EXTENSA_M5_MIN_DRAFT_PROB
     uint64_t headroom_bytes = 256ull << 20;
+    DiskPrefixCacheOptions prefix_cache_opts;
+    uint64_t prefix_cache_ram_bytes = 512ull << 20;
     // Resident experts in LRU order: read at init, written on destruction. Empty disables either side.
     std::string warm_profile_in, warm_profile_out;
     // Optional EXTMTP01 hidden-state dump path populated during Mistral 5 prefill.
@@ -47,6 +59,7 @@ struct EngineOptions {
 
 class Mistral5Engine {
   public:
+    Mistral5Engine() { dflash2_block_tap_slot_.fill(-1); }
     ~Mistral5Engine();
     bool init(const std::string&, const EngineOptions&, std::string&);
     const Mistral5MemoryPlan& plan() const { return plan_; }
@@ -54,8 +67,10 @@ class Mistral5Engine {
     uint32_t max_ctx() const { return plan_.ctx_tokens; }
     int32_t current_pos() const { return static_cast<int32_t>(history_.size()); }
     uint32_t active_expert_slots() const { return plan_.expert_cache_slots; }
-    // Suffix/lookup drafts stay available when MTP is disabled or gated off.
-    bool has_drafter() const { return plan_.mtp_enabled || suffix_enabled_; }
+    bool dflash2_active() const { return dflash2_active_; }
+    bool three_tier_compact() const { return three_tier_compact_; }
+    // Suffix/lookup drafts stay available when MTP/DFlash2 are disabled or gated off.
+    bool has_drafter() const { return dflash2_active_ || plan_.mtp_enabled || suffix_enabled_; }
     void set_deterministic_prefill(bool enabled) { deterministic_prefill_ = enabled; }
     bool deterministic_prefill() const { return deterministic_prefill_; }
     void set_dump_last_hidden(std::string path) { dump_last_hidden_path_ = std::move(path); }
@@ -91,9 +106,21 @@ class Mistral5Engine {
                                   server::ToolChoiceRunner* tc = nullptr);
     uint64_t graph_replays() const { return graphs_.total_replays(); }
     const server::ServeEngineStats& stats() const { return stats_; }
-    RadixCacheStats radix_cache_stats() const { return {}; }
+    RadixCacheStats radix_cache_stats() const {
+        return cache_adapter_active_ ? cache_adapter_.radix_cache_stats() : RadixCacheStats{};
+    }
     uint32_t kv_page_tokens() const { return kKvPageTokens; }
-    uint32_t kv_vram_cap_pages() const { return plan_.kv_pages; }
+    uint32_t kv_vram_cap_pages() const { return kv_pager_active_ ? kv_pager_.hot_vram_window() : plan_.hot_kv_pages; }
+    uint32_t kv_spill_pages() const { return kv_pager_active_ ? kv_pager_.stats().host_kv_pages : 0u; }
+    int32_t live_lcp() const { return live_lcp_; }
+    int32_t radix_lcp() const { return radix_lcp_; }
+    bool configure_prefix_cache(const DiskPrefixCacheOptions& disk_opts, uint64_t model_fingerprint, std::string& err);
+    bool flush_prefix_cache_for_sleep(std::string& err);
+    server::CompactPrefixStatus compact_prefix(const std::vector<int32_t>& base_tokens,
+                                               const std::vector<int32_t>& suffix_tokens,
+                                               CancelCheck cancel,
+                                               bool& out_engine_dirty,
+                                               std::string& err);
     bool reset(std::string&);
     bool reset_state(std::string& err) { return reset(err); }
     bool prefill(std::span<const int32_t>, std::string&);
@@ -115,7 +142,10 @@ class Mistral5Engine {
         uint16_t* bf{};
         extensa::ops::MxFp8Matrix mx{};
         extensa::ops::Q6Matrix q6{};
+        extensa::ops::Q6_256Matrix q6_256{};
+        extensa::ops::Nvfp4Matrix nvfp4{};
         extensa::ops::Q2LmheadMatrix q2{};
+        bool rht128{false};
     };
     struct Connection {
         float *read{}, *write{}, *retention{}, *norm{};
@@ -132,17 +162,33 @@ class Mistral5Engine {
     };
     bool load_weights(const SafeTensorsArchive&, const WeightMap&, Mistral5LoraAdapter&, std::string&);
     bool init_store(const SafeTensorsArchive&, const std::string&, const EngineOptions&, std::string&);
+    bool init_mtp_hot_experts(const SafeTensorsArchive&, std::string&);
+    bool fetch_embed_row(int32_t token_id, uint16_t* dst_bf16, std::string& err);
+    static bool dflash2_fetch_embed_cb(void* ctx, int32_t token_id, uint16_t* dst_bf16);
+    kernels::DsaKvView block_kv_view(const Block& b, uint32_t dsa_index) const noexcept;
+    kernels::DsaIdxKvView block_idx_view(const Block& b, uint32_t dsa_index) const noexcept;
+    kernels::DsaKvView mtp_kv_view() const noexcept;
+    kernels::DsaIdxKvView mtp_idx_view() const noexcept;
+    bool ensure_kv_pages_for(uint32_t needed_tokens, std::string& err);
+    uint8_t* carve_kv_tail_slots(uint32_t num_slots);
+    void reclaim_kv_tail_slots();
+    bool capture_gdp_state_host(std::vector<uint8_t>& out_state, std::string& err);
+    bool restore_gdp_state_host(const uint8_t* state, uint64_t bytes, int32_t pos, std::string& err);
+    bool capture_dflash_ring_host(std::vector<uint8_t>& out_ring, std::string& err);
+    bool restore_dflash_ring_host(const uint8_t* data, uint64_t bytes, std::string& err);
     uint64_t workspace(uint8_t*);
     bool linear(const Matrix&, const float*, float*, uint32_t, std::string&, void* stream = nullptr,
-                const extensa::ops::Q8_1Vec* x_q8 = nullptr);
+                const extensa::ops::Q8_1Vec* x_q8 = nullptr, const float* x_rht = nullptr);
     bool run(std::span<const int32_t>, bool, std::string&);
     bool mix_gdp(const Block&, uint32_t, std::string&);
     bool mix_dsa(const Block&, uint32_t, uint32_t, std::string&, bool keys_only = false);
     bool mtp_step(int32_t, uint32_t, const float*, MtpStepMode, std::string&);
+    bool mtp_route_hot_q2_q3(const float* x, std::string& err);
+    bool maybe_slide_mtp_kv_ring(uint32_t& pos_in_ring, std::string& err);
     bool catchup(std::span<const int32_t>, std::string&, bool drafted = false, bool exact = false);
     bool greedy(const float*, uint32_t, std::string&);
     bool mtp_active() const { return plan_.mtp_enabled && !gated_; }
-    bool verify_enabled() const { return plan_.mtp_enabled || suffix_enabled_; }
+    bool verify_enabled() const { return dflash2_active_ || plan_.mtp_enabled || suffix_enabled_; }
     // Rows of the largest verify window. One route mailbox must hold every row's experts.
     uint32_t window_rows() const {
         if (!verify_enabled())
@@ -151,8 +197,12 @@ class Mistral5Engine {
             cfg_.moe.top_k ? std::max(1u, (extensa::models::mistral5::ops::kRouteMailboxWords - 1u) / cfg_.moe.top_k)
                            : 1u;
         const uint32_t mtp_rows = plan_.mtp_enabled ? drafter_.max_depth() + 1u : 1u;
+        const uint32_t dflash_rows =
+            (dflash2_active_ && dflash2_)
+                ? std::min<uint32_t>(kMaxWindow, std::max<uint32_t>(dflash2_->active_block_size(), spec_window_))
+                : 1u;
         const uint32_t lookup_rows = suffix_enabled_ ? std::min(kMaxWindow, max_mail_rows) : 1u;
-        return std::max(mtp_rows, lookup_rows);
+        return std::max({mtp_rows, dflash_rows, lookup_rows});
     }
     uint32_t score_rows() const { return max_ctx() > 32768u ? 64u : kScoreRows; }
     bool q2_lmhead_active() const { return head_.q2.codes != nullptr && q2_ws_ != nullptr; }
@@ -164,10 +214,17 @@ class Mistral5Engine {
     bool draft_token(int32_t&, float&, std::string&);
     bool verify(std::span<const int32_t>, const SamplingParams&, const std::vector<int32_t>&, std::vector<int32_t>&,
                 std::string&, bool drafted = false, bool used_suffix = false);
+    bool verify_dflash2(std::span<const int32_t> window, const SamplingParams& p, const std::vector<int32_t>& recent,
+                        const extensa::kit::DFlash2DraftOutput& draft_out, uint32_t eff_k,
+                        std::vector<int32_t>& out, std::string& err);
+    bool record_dflash2_block_tap(size_t block_idx, const float* x_dev, uint32_t n, std::string& err);
+    bool record_dflash2_final_tap(const float* trunk_dev, uint32_t n, std::string& err);
     bool sample_row(const SamplingParams&, std::span<const int32_t>, uint64_t, int32_t&, std::string&,
                     const server::JsonGrammarRunner* = nullptr, server::ToolChoiceRunner* = nullptr);
     bool shared_ffn(const Block&, uint32_t, std::string&);
     bool route(const Block&, const float*, uint32_t, uint32_t, std::string&);
+    bool route_hybrid_verify(uint32_t base, uint32_t layer, uint32_t n, std::string& err);
+    bool run_tail_promotions(std::string& err);
     bool run_block(size_t, uint32_t, std::string&);
     bool run_graph(size_t, size_t, uint32_t, std::string&);
     bool decode_experts(uint32_t, std::string&);
@@ -189,10 +246,13 @@ class Mistral5Engine {
     uint32_t bulk_slots(uint32_t);
     bool lend_slots(uint32_t, std::string&);
     bool reclaim_slots(std::string&);
+    bool lend_slots_3tier(uint32_t count, std::string& err);
+    bool finish_3tier_bulk_refill(std::string& err);
     bool run_bulk(std::span<const int32_t>, std::string&, CancelCheck, bool*);
     struct PreparedMatrix {
         uint32_t rows{}, cols{};
         bool fp8{};
+        bool rht128{};
         const uint16_t* bf{};
         const uint8_t* fp8_w{};
         const float* fp8_w_scales{};
@@ -351,6 +411,57 @@ class Mistral5Engine {
     uint32_t *off_{}, *count_{}, *pair_tok_{}, *pair_pos_{}, *num_unique_{};
     float* pair_w_{};
     void *wy_{}, *routing_{}, *experts_{}, *screen_{}, *split_{}, *q2_ws_{}, *x_q8_buf_{}, *route_x_q8_buf_{};
+    float *x_rht_{}, *route_x_rht_{}, *bulk_dflash_taps_{};
+    uint32_t bulk_dflash_tap_rows_{0u};
+    extensa::kit::BlockVerifyResult* d_block_verify_res_{nullptr};
+
+    // Exclusive 3-tier compact RAM arena, cold safetensors reader, and hot-32K embedding cache.
+    bool three_tier_compact_{false}, hot_embed_active_{false};
+    uint32_t decode_round_id_{0u}, round_ssd_misses_{0u};
+    extensa::kit::ExpertTierManager tier_mgr_;
+    extensa::kit::SafetensorsColdReader cold_reader_;
+    extensa::kit::HotEmbeddingCache hot_embed_;
+    std::vector<uint8_t> ram_resident_mask_;
+    std::vector<const uint8_t*> cpu_compact_ptrs_;
+    std::vector<uint32_t> miss_gids_scratch_, miss_handles_scratch_;
+    std::vector<extensa::kit::PromotionMove> promo_moves_;
+    std::vector<uint8_t> promo_expand_buf_;
+    PinnedArena bulk_compact_stage_;
+    std::vector<uint32_t> prefill_prompt_hits_;
+    bool pending_post_ingest_refill_{false};
+    uint32_t post_ingest_decode_tokens_{0u};
+    std::vector<extensa::kit::PostIngestRefillItem> post_ingest_plan_;
+
+    // Elastic demand-paged KV + unified Radix/NVMe prefix cache adapter.
+    bool elastic_kv_{false}, kv_pager_active_{false}, cache_adapter_active_{false};
+    int32_t live_lcp_{-1}, radix_lcp_{-1};
+    uint64_t model_fingerprint_{0ull};
+    DiskPrefixCacheOptions prefix_cache_opts_{};
+    uint64_t prefix_cache_ram_bytes_{512ull << 20};
+    Mistral5KvPager kv_pager_;
+    Mistral5CacheAdapter cache_adapter_;
+    uint32_t kv_tail_carved_slots_{0u}, kv_tail_first_slot_{0u};
+
+    // Model-agnostic DFlash2 drafter, SSD-aware SpecCostModel, and batched hybrid route plan.
+    bool dflash2_active_{false};
+    uint32_t spec_window_{8u};
+    std::unique_ptr<extensa::kit::DFlash2Drafter> dflash2_;
+    std::vector<extensa::kit::Mistral5TapPoint> dflash2_taps_;
+    std::array<int8_t, 64> dflash2_block_tap_slot_{};
+    int8_t dflash2_final_tap_slot_{-1};
+    extensa::kit::SpecCostModel spec_cost_greedy_{};
+    extensa::kit::SpecCostModel spec_cost_stoch_{};
+    HybridVerifyRoutePlan hybrid_route_plan_{};
+
+    // Hot-K quantized MTP experts (Q2_32/Q3_32) and bounded 32K FP8 MTP KV ring.
+    bool mtp_hot_quant_active_{false};
+    MtpHotExpertPlan mtp_hot_plan_{};
+    VramArena mtp_hot_vram_;
+    const uint8_t** mtp_hot_slots_dev_{nullptr};
+    const uint8_t** mtp_active_ptrs_dev_{nullptr};
+    std::vector<const uint8_t*> mtp_hot_slots_host_;
+    uint32_t mtp_kv_ring_len_{0u}, mtp_kv_ring_base_pos_{0u};
+
     std::string dump_last_hidden_path_;
     MtpHiddenWriter hidden_writer_;
     VramArena hidden_dump_scratch_;

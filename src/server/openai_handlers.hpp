@@ -20,7 +20,8 @@ void handle_chat_completions(InferenceSocket fd,
                              const ServerConfig& cfg,
                              bool& out_engine_dirty,
                              Metrics& metrics,
-                             std::optional<PendingThinkCompact>& out_pending_compact);
+                             std::optional<PendingThinkCompact>& out_pending_compact,
+                             TurnContinuationTracker* tracker = nullptr);
 
 void handle_openai_responses(InferenceSocket fd,
                              const std::string& body,
@@ -29,6 +30,7 @@ void handle_openai_responses(InferenceSocket fd,
                              const ServerConfig& cfg,
                              bool& out_engine_dirty,
                              Metrics& metrics,
-                             std::optional<PendingThinkCompact>& out_pending_compact);
+                             std::optional<PendingThinkCompact>& out_pending_compact,
+                             TurnContinuationTracker* tracker = nullptr);
 
 }  // namespace extensa::server

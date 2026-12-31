@@ -31,6 +31,16 @@ bool gemv_q6_batch_exact(const Q6Matrix& w,
                          void* stream,
                          std::string& err);
 
+// Q6_256Matrix is defined in extensa/ops/fp8_pack.hpp.
+// Single-token and bit-exact batched (B=1..32+) Q6_256 GEMV (0-ULP bit-identical across B=1 and B=2..32).
+bool gemv_q6_256(const Q6_256Matrix& w, const float* x_dev, float* y_dev, void* stream, std::string& err);
+bool gemv_q6_256_batch_exact(const Q6_256Matrix& w,
+                             const float* x_dev,
+                             float* y_dev,
+                             uint32_t batch,
+                             void* stream,
+                             std::string& err);
+
 // Opt-in q8_1 INT8-activation __dp4a Q6_32 dense GEMV (EXTENSA_Q6_DP4A=0|1, default 0):
 // Uses per-32 symmetric INT8 + FP32 scale activations with 4x __dp4a per 16 Q6 weights
 // in gemv_q6 (B=1) and gemv_q6_batch_exact (B=2..32+).

@@ -123,6 +123,7 @@ struct WideWriteDualReadParams {
     int8_t* out1_q8 = nullptr;                   // optional [batch, dim] per-32 symmetric INT8 (Q8_1)
     float* out1_q8_sc = nullptr;                 // optional [batch, dim/32] FP32 Q8_1 scale (required if out1_q8 != nullptr)
     int32_t* out1_q8_sum = nullptr;              // optional [batch, dim/32] exact 32*sum(q) for zero-overhead Q6 bias fold
+    float* out1_rht128_f32 = nullptr;            // optional [batch, dim] RHT-128 rotated FP32 Read 1 (requires dim % 128 == 0)
 
     // Read 2 (optional: shortcut_moe_reader + shortcut_moe_pre_norm; skipped if read2_logits == nullptr):
     const float* read2_logits = nullptr;         // [num_streams] FP32
@@ -134,6 +135,7 @@ struct WideWriteDualReadParams {
     int8_t* out2_q8 = nullptr;                   // optional [batch, dim] per-32 symmetric INT8 (Q8_1)
     float* out2_q8_sc = nullptr;                 // optional [batch, dim/32] FP32 Q8_1 scale (required if out2_q8 != nullptr)
     int32_t* out2_q8_sum = nullptr;              // optional [batch, dim/32] exact 32*sum(q) for zero-overhead Q6 bias fold
+    float* out2_rht128_f32 = nullptr;            // optional [batch, dim] RHT-128 rotated FP32 Read 2 (requires dim % 128 == 0)
 
     bool gamma_is_bf16 = false;
     uint32_t dim = 3072u;

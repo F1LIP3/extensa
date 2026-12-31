@@ -19,6 +19,25 @@ bool gemv_nvfp4_batch(const Nvfp4Matrix& w,
                       void* stream,
                       std::string& err);
 
+// Bit-exact FP32-accumulated NVFP4 GEMV across B=1 and B=2..32+ (0-ULP identical per token regardless of B).
+// Uses L1-allocating L2::evict_first streaming weight loads and cooperative SMEM activation staging.
+// Requires cols % 16 == 0. Portable across sm_61..sm_120a.
+bool gemv_nvfp4_batch_exact(const Nvfp4Matrix& w,
+                            const float* x_dev,
+                            float* y_dev,
+                            uint32_t batch,
+                            void* stream,
+                            std::string& err);
+
+// Standalone warp-local RHT-128 activation rotation: y[b] = (1/sqrt(128)) * H_128 * diag(s) * x[b].
+// Zero SMEM, zero barriers, PDL-launched; requires cols % 128 == 0.
+bool rht128_rotate_f32(const float* x_dev,
+                       float* y_dev,
+                       uint32_t batch,
+                       uint32_t cols,
+                       void* stream,
+                       std::string& err);
+
 // Fused NVFP4 (4/6) Gate + Up + SwiGLU for 1 <= batch (DFlash2 MLP: eliminates 10 launches + 3.84 MB traffic/round):
 //   out[b, r] = silu(W_gate[r] @ x[b]) * (W_up[r] @ x[b])
 bool gemv_nvfp4_gate_up_swiglu_batch(const Nvfp4Matrix& gate_w,

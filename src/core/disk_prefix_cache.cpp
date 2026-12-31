@@ -161,6 +161,31 @@ bool flush_disk_prompt(RadixPrefixCache& ram, DiskPrefixCache& disk, std::string
     return true;
 }
 
+void DiskPrefixCache::clear() {
+    if (!enabled_) return;
+    committed_prompt_.clear();
+    pending_prompt_.clear();
+    while (!entries_.empty()) {
+        remove_entry_at(entries_.size() - 1u, /*unlink_file=*/true);
+    }
+    std::error_code ec;
+    const std::string pdir = pages_dir();
+    for (const auto& ent : std::filesystem::directory_iterator(pdir, ec)) {
+        if (!ent.is_regular_file(ec)) continue;
+        const std::string name = ent.path().filename().string();
+        if (name.find(".tmp.") != std::string::npos) continue;
+        std::error_code rec;
+        if (std::filesystem::remove(ent.path(), rec)) {
+            ++pages_gc_deleted_;
+        }
+    }
+    page_refcounts_.clear();
+    manifest_disk_bytes_ = 0;
+    page_disk_bytes_ = 0;
+    total_disk_bytes_ = 0;
+    lru_seq_ = 0;
+}
+
 void DiskPrefixCache::close() {
     committed_prompt_.clear();
     pending_prompt_.clear();
@@ -288,6 +313,12 @@ bool DiskPrefixCache::write_page_file_atomic(const PageKey& key, const uint8_t* 
         err = "kvpg fdatasync failed: " + errno_str();
         return false;
     }
+#ifdef __linux__
+    // Drop clean written pages from Linux page cache so lazy NVMe flushes never push kswapd on 32 GB hosts.
+    if (key.bytes >= (1ull << 20)) {
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+#endif
     if (::close(fd) != 0) {
         ::unlink(tmp_path.c_str());
         err = "kvpg close failed: " + errno_str();

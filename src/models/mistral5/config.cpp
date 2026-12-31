@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 namespace extensa::models::mistral5 {
 
@@ -468,9 +469,46 @@ const char* dense_quant_mode_name(DenseQuantMode mode) {
         case DenseQuantMode::CheckpointNative: return "checkpoint-native";
         case DenseQuantMode::AllMxFp8: return "all-mxfp8";
         case DenseQuantMode::HybridQ6MxFp8: return "hybrid-q6-mxfp8";
+        case DenseQuantMode::SelectiveS2: return "selective-s2";
+        case DenseQuantMode::SelectiveS3: return "selective-s3";
     }
     return "unknown";
 }
+
+bool m5_dense_s3_enabled() {
+    const char* env = std::getenv("EXTENSA_M5_DENSE_S3");
+    return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
+}
+
+DenseQuantMode default_s2_dense_mode() {
+    return m5_dense_s3_enabled() ? DenseQuantMode::SelectiveS3 : DenseQuantMode::SelectiveS2;
+}
+
+namespace {
+
+DenseFormat select_q6_compact_or_mxfp8(uint32_t cols) {
+    if (cols % 1024u == 0u) return DenseFormat::Q6Block1024;
+    if (cols % 256u == 0u) return DenseFormat::Q6Block256;
+    return DenseFormat::MxFp8;
+}
+
+bool is_s2_rht128_projection(std::string_view name) {
+    return name.ends_with("attention.wq.weight") ||
+           name.ends_with("attention.wk.weight") ||
+           name.ends_with("attention.wv.weight") ||
+           name.ends_with("attention.wo_gate.weight") ||
+           name.ends_with("shared_experts.w1.weight") ||
+           name.ends_with("ffn.ffn.w1.weight");
+}
+
+uint32_t default_hot_kv_pages_for_vram(uint64_t total_vram_bytes) {
+    if (total_vram_bytes <= (10ull << 30)) return 8u;
+    if (total_vram_bytes <= (14ull << 30)) return 16u;
+    if (total_vram_bytes <= (20ull << 30)) return 32u;
+    return 64u;
+}
+
+}  // namespace
 
 DenseFormat select_dense_format(DenseQuantMode mode, DenseRole role, uint32_t cols, bool has_qscale) {
     if (role == DenseRole::CastF32) return DenseFormat::F32;
@@ -481,8 +519,47 @@ DenseFormat select_dense_format(DenseQuantMode mode, DenseRole role, uint32_t co
         case DenseQuantMode::CheckpointNative: return has_qscale ? DenseFormat::MxFp8 : DenseFormat::Bf16;
         case DenseQuantMode::AllMxFp8: return DenseFormat::MxFp8;
         case DenseQuantMode::HybridQ6MxFp8: return cols % 1024 == 0 ? DenseFormat::Q6Block1024 : DenseFormat::MxFp8;
+        case DenseQuantMode::SelectiveS2:
+        case DenseQuantMode::SelectiveS3: return select_q6_compact_or_mxfp8(cols);
     }
     return DenseFormat::Bf16;
+}
+
+DenseFormat select_dense_format(DenseQuantMode mode,
+                                std::string_view tensor_name,
+                                DenseRole role,
+                                uint32_t cols,
+                                bool has_qscale) {
+    if (mode != DenseQuantMode::SelectiveS2 && mode != DenseQuantMode::SelectiveS3) {
+        return select_dense_format(mode, role, cols, has_qscale);
+    }
+    if (role == DenseRole::CastF32) return DenseFormat::F32;
+    if (role == DenseRole::ExactBf16 || role == DenseRole::HostEmbedding || role == DenseRole::RouterGate) {
+        return DenseFormat::Bf16;
+    }
+    if (cols == 0u || cols % 32u != 0u) return DenseFormat::Bf16;
+
+    // S2 baseline: RHT-128 NVFP4 on input-side projections fed by RMSNorm (zero extra launch via fused RHT-128).
+    // Protects moe.down_proj, dsa.wo, shared.w2, dense.w2, indexer, lm_head in Q6Block1024, and gdp.wo/moe.up_proj in Q6Block256.
+    if (is_s2_rht128_projection(tensor_name) && (cols % 128u == 0u)) {
+        return DenseFormat::Rht128Nvfp4;
+    }
+
+    // S3 opt-in (EXTENSA_M5_DENSE_S3=1): extends NVFP4 to unrotated {shared.w2, dense.w2} (preserving ReLU^2 sparsity)
+    // and RHT-128 NVFP4 on {routed_expert_down_proj, gdp.wo (cols % 1024 != 0; DSA wo stays protected in Q6Block1024)}.
+    if (mode == DenseQuantMode::SelectiveS3) {
+        if ((tensor_name.ends_with("shared_experts.w2.weight") || tensor_name.ends_with("ffn.ffn.w2.weight")) &&
+            (cols % 16u == 0u)) {
+            return DenseFormat::Nvfp4;
+        }
+        if (tensor_name.ends_with("routed_expert_down_proj.weight") && (cols % 128u == 0u)) {
+            return DenseFormat::Rht128Nvfp4;
+        }
+        if (tensor_name.ends_with("attention.wo.weight") && (cols % 1024u != 0u) && (cols % 128u == 0u)) {
+            return DenseFormat::Rht128Nvfp4;
+        }
+    }
+    return select_q6_compact_or_mxfp8(cols);
 }
 
 uint64_t dense_format_bytes(DenseFormat format, uint64_t rows, uint32_t cols) {
@@ -492,6 +569,9 @@ uint64_t dense_format_bytes(DenseFormat format, uint64_t rows, uint32_t cols) {
         case DenseFormat::F32: return rows * c * 4;
         case DenseFormat::MxFp8: return rows * (c + c / 32);
         case DenseFormat::Q6Block1024: return rows * (c / 1024 * 800 + sizeof(float));
+        case DenseFormat::Q6Block256: return rows * (c / 256 * 200 + sizeof(float));
+        case DenseFormat::Nvfp4:
+        case DenseFormat::Rht128Nvfp4: return rows * (c / 2 + c / 16 + sizeof(float));
     }
     return 0;
 }
@@ -500,7 +580,8 @@ uint64_t dense_vram_bytes(const Mistral5Config& cfg, DenseQuantMode mode, bool m
     uint64_t total = 0;
     for (const auto& t : dense_tensor_specs(cfg)) {
         if (t.mtp != mtp || t.role == DenseRole::HostEmbedding) continue;
-        total += align_up(dense_format_bytes(select_dense_format(mode, t.role, t.cols, t.has_qscale), t.rows, t.cols), 256);
+        total += align_up(
+            dense_format_bytes(select_dense_format(mode, t.name, t.role, t.cols, t.has_qscale), t.rows, t.cols), 256);
     }
     return total;
 }
@@ -511,8 +592,8 @@ Mistral5MemoryPlan compute_memory_plan(const Mistral5Config& cfg, const DeviceIn
     EXTENSA_ASSERT_MSG(!cfg.blocks.empty(), "compute_memory_plan needs a parsed config");
     const bool small_gpu = dev.vram_total_bytes <= kSmallVramBytes;
     Mistral5MemoryPlan p;
-    p.dense_mode = opts.dense_mode.value_or(DenseQuantMode::HybridQ6MxFp8);
-    p.gdp_state_fp16 = opts.gdp_state_fp16.value_or(small_gpu);
+    p.dense_mode = opts.dense_mode.value_or(opts.elastic_kv ? default_s2_dense_mode() : DenseQuantMode::HybridQ6MxFp8);
+    p.gdp_state_fp16 = opts.gdp_state_fp16.value_or(opts.elastic_kv ? false : small_gpu);
     p.mtp_enabled = opts.enable_mtp && cfg.mtp.n_layers > 0;
     p.ctx_tokens = std::min(opts.ctx_tokens, cfg.max_position_embeddings);
 
@@ -528,14 +609,30 @@ Mistral5MemoryPlan compute_memory_plan(const Mistral5Config& cfg, const DeviceIn
     p.gdp_state_vram_bytes = cfg.gdp_state_bytes(p.gdp_state_fp16);
 
     const uint64_t main_kv = cfg.dsa.fp8_kv_cache ? cfg.dsa_fp8_kv_bytes_per_tok() : cfg.dsa_bf16_kv_bytes_per_tok();
-    uint64_t kv_per_tok = cfg.num_dsa_layers * (main_kv + cfg.dsa_idx_k_bytes_per_tok());
+    uint64_t kv_data_per_tok = cfg.num_dsa_layers * main_kv;
+    uint64_t idx_per_tok = cfg.num_dsa_layers * cfg.dsa_idx_k_bytes_per_tok();
     if (p.mtp_enabled) {
         const uint64_t mtp_kv = cfg.mtp.fp8_kv_cache ? cfg.dsa_fp8_kv_bytes_per_tok() : cfg.mtp_bf16_kv_bytes_per_tok();
-        kv_per_tok += cfg.mtp.n_layers * (mtp_kv + cfg.mtp.indexer_dim + sizeof(float));
+        kv_data_per_tok += cfg.mtp.n_layers * mtp_kv;
+        idx_per_tok += cfg.mtp.n_layers * (cfg.mtp.indexer_dim + sizeof(float));
     }
-    p.kv_page_bytes = kv_per_tok * kKvPageTokens;
+    const uint64_t kv_data_page_bytes = kv_data_per_tok * kKvPageTokens;
+    const uint64_t idx_page_bytes = idx_per_tok * kKvPageTokens;
+    p.kv_page_bytes = kv_data_page_bytes + idx_page_bytes;
     p.kv_pages = static_cast<uint32_t>((static_cast<uint64_t>(p.ctx_tokens) + kKvPageTokens - 1) / kKvPageTokens);
-    p.kv_vram_bytes = p.kv_page_bytes * p.kv_pages;
+    p.kv_indexer_vram_bytes = idx_page_bytes * p.kv_pages;
+
+    if (opts.elastic_kv) {
+        const uint32_t cap = opts.hot_kv_pages > 0u ? opts.hot_kv_pages : default_hot_kv_pages_for_vram(dev.vram_total_bytes);
+        p.hot_kv_pages = std::min(cap, p.kv_pages);
+        p.kv_vram_bytes = kv_data_page_bytes * p.hot_kv_pages + p.kv_indexer_vram_bytes;
+        const uint32_t overflow_pages = p.kv_pages - p.hot_kv_pages;
+        p.host_kv_bytes = opts.host_mapped_kv ? (kv_data_page_bytes * overflow_pages) : 0ull;
+    } else {
+        p.hot_kv_pages = p.kv_pages;
+        p.kv_vram_bytes = p.kv_page_bytes * p.kv_pages;
+        p.host_kv_bytes = 0ull;
+    }
 
     p.expert_slot_bytes = cfg.expert_slot_bytes();
     p.total_expert_slots = cfg.total_routed_slots(p.mtp_enabled);
@@ -549,7 +646,7 @@ Mistral5MemoryPlan compute_memory_plan(const Mistral5Config& cfg, const DeviceIn
 
     p.host_experts_bytes = p.total_expert_slots * p.expert_slot_bytes;
     p.host_embed_bytes = static_cast<uint64_t>(cfg.vocab_size) * cfg.dim * 2;
-    const uint64_t host_need = p.host_experts_bytes + p.host_embed_bytes + opts.host_headroom_bytes;
+    const uint64_t host_need = p.host_experts_bytes + p.host_embed_bytes + p.host_kv_bytes + opts.host_headroom_bytes;
     p.host_tier = opts.host_ram_bytes >= host_need ? HostExpertTier::TwoTierRamPinned : HostExpertTier::ThreeTierMmapNvme;
     return p;
 }

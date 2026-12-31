@@ -83,6 +83,16 @@ public:
                        void* stream,
                        std::string& err);
 
+    // Y[B, rows] = X[B, cols] @ (Q6_256(W) * fp8(group_scales) * row_scales)^T
+    bool gemm_q6_256_batch(const Q6_256Matrix& w,
+                           const float* x_f32_dev,
+                           float* y_f32_dev,
+                           uint32_t batch,
+                           uint16_t* w_bf16_scratch,
+                           uint16_t* x_bf16_scratch,
+                           void* stream,
+                           std::string& err);
+
     // Y[B, rows] = X[B, cols] @ W_bf16[rows, cols]^T
     bool gemm_bf16_batch(const uint16_t* w_bf16_dev,
                          const float* x_f32_dev,
@@ -96,6 +106,8 @@ public:
 
     // Dequant-once / pre-converted BF16 Tensor Core helpers (eliminates 11x redundant per-tile weight unpacks in prefill!):
     bool dequant_q6_to_bf16(const Q6Matrix& w, uint16_t* dst_bf16, void* stream, std::string& err);
+    bool dequant_q6_256_to_bf16(const Q6_256Matrix& w, uint16_t* dst_bf16, void* stream, std::string& err);
+    bool dequant_nvfp4_to_bf16(const Nvfp4Matrix& w, uint16_t* dst_bf16, void* stream, std::string& err);
     bool dequant_fp8_to_bf16(const Fp8Matrix& w, uint16_t* dst_bf16, void* stream, std::string& err);
     bool dequant_mxfp8_to_bf16(const MxFp8Matrix& w, uint16_t* dst_bf16, void* stream, std::string& err);
     bool convert_f32_to_bf16(const float* src_f32, uint16_t* dst_bf16, uint32_t numel, void* stream, std::string& err);
@@ -124,6 +136,12 @@ public:
     bool fp8_tc_supported() const { return cc_ >= 89 && lt_handle_ != nullptr; }
 
     bool dequant_q6_to_fp8(const Q6Matrix& w, uint8_t* dst_fp8, void* stream, std::string& err);
+    bool dequant_q6_256_to_fp8(const Q6_256Matrix& w, uint8_t* dst_fp8, void* stream, std::string& err);
+    bool dequant_nvfp4_to_fp8(const Nvfp4Matrix& w,
+                              uint8_t* dst_fp8,
+                              float* dst_row_scales,
+                              void* stream,
+                              std::string& err);
     bool dequant_mxfp8_to_fp8(const MxFp8Matrix& w,
                               uint8_t* dst_fp8,
                               float* dst_row_scales,

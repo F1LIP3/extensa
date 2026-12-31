@@ -1,4 +1,5 @@
 #include "extensa/models/mistral5/mtp_fast_draft.hpp"
+#include "extensa/models/mistral5/mtp.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -285,6 +286,181 @@ uint32_t MtpAdaptiveDepth::optimal_max_depth() const {
         }
     }
     return best_depth;
+}
+
+// ---------------------------------------------------------------------------
+// Batched Hybrid Verify Route Planner / Deduplicator
+// ---------------------------------------------------------------------------
+
+void HybridVerifyRoutePlan::reserve(uint32_t max_batch, uint32_t max_top_k, uint32_t num_experts) {
+    const size_t max_pairs = static_cast<size_t>(max_batch) * max_top_k;
+    const size_t max_u = std::min<size_t>(max_pairs, num_experts);
+    gpu_unique_slots.reserve(max_u);
+    gpu_unique_experts.reserve(max_u);
+    gpu_unique_off.reserve(max_u);
+    gpu_unique_cnt.reserve(max_u);
+    gpu_pair_tok.reserve(max_pairs);
+    gpu_pair_pos.reserve(max_pairs);
+    gpu_pair_w.reserve(max_pairs);
+
+    cpu_unique_experts.reserve(max_u);
+    cpu_unique_off.reserve(max_u);
+    cpu_unique_cnt.reserve(max_u);
+    cpu_pair_tok.reserve(max_pairs);
+    cpu_pair_w.reserve(max_pairs);
+    nvme_unique_experts.reserve(max_u);
+
+    expert_to_group.assign(num_experts, -1);
+    group_counts.reserve(max_u);
+    group_cursor.reserve(max_u);
+    touched_gpu.reserve(max_u);
+    touched_cpu.reserve(max_u);
+}
+
+void HybridVerifyRoutePlan::clear() {
+    gpu_unique_slots.clear();
+    gpu_unique_experts.clear();
+    gpu_unique_off.clear();
+    gpu_unique_cnt.clear();
+    gpu_pair_tok.clear();
+    gpu_pair_pos.clear();
+    gpu_pair_w.clear();
+
+    cpu_unique_experts.clear();
+    cpu_unique_off.clear();
+    cpu_unique_cnt.clear();
+    cpu_pair_tok.clear();
+    cpu_pair_w.clear();
+    nvme_unique_experts.clear();
+
+    touched_gpu.clear();
+    touched_cpu.clear();
+    batch = 0u;
+    top_k = 0u;
+    total_pairs = 0u;
+    gpu_hit_pairs = 0u;
+    cpu_miss_pairs = 0u;
+    dedup_saved_gpu_evals = 0u;
+    dedup_saved_cpu_evals = 0u;
+}
+
+bool plan_hybrid_verify_routes(uint32_t batch,
+                               uint32_t top_k,
+                               uint32_t num_experts,
+                               const int32_t* route_ids,
+                               const float* route_weights,
+                               const uint8_t* const* gpu_layer_slots,
+                               const uint8_t* ram_resident_mask,
+                               HybridVerifyRoutePlan& out,
+                               std::string& err) {
+    out.clear();
+    if (batch == 0u || top_k == 0u) return true;
+    if (!route_ids || !route_weights || !gpu_layer_slots || num_experts == 0u) {
+        err = "plan_hybrid_verify_routes: null input pointer or zero experts";
+        return false;
+    }
+    if (out.expert_to_group.size() < num_experts) {
+        out.expert_to_group.assign(num_experts, -1);
+    }
+    out.batch = batch;
+    out.top_k = top_k;
+    out.total_pairs = batch * top_k;
+
+    // Pass 1: count occurrences per expert and split into GPU hits vs CPU cold misses.
+    // We use `expert_to_group` temporarily as an occurrence counter (0 = unseen) after clearing touched entries.
+    // Keep expert_to_group initialized to -1 on exit so subsequent calls are O(pairs), not O(num_experts).
+    out.group_counts.clear();
+    for (uint32_t p = 0u; p < out.total_pairs; ++p) {
+        const int32_t eid = route_ids[p];
+        if (eid < 0 || static_cast<uint32_t>(eid) >= num_experts) {
+            for (uint32_t e : out.touched_gpu) out.expert_to_group[e] = -1;
+            for (uint32_t e : out.touched_cpu) out.expert_to_group[e] = -1;
+            err = "plan_hybrid_verify_routes: expert id out of range";
+            return false;
+        }
+        const uint32_t e = static_cast<uint32_t>(eid);
+        const bool on_gpu = (gpu_layer_slots[e] != nullptr);
+        if (out.expert_to_group[e] < 0) {
+            out.expert_to_group[e] = static_cast<int32_t>(out.group_counts.size());
+            out.group_counts.push_back(1u);
+            if (on_gpu) out.touched_gpu.push_back(e);
+            else out.touched_cpu.push_back(e);
+        } else {
+            ++out.group_counts[static_cast<size_t>(out.expert_to_group[e])];
+        }
+        if (on_gpu) ++out.gpu_hit_pairs;
+        else ++out.cpu_miss_pairs;
+    }
+
+    // Canonical ascending expert-ID ordering guarantees deterministic grouping and accumulation!
+    std::sort(out.touched_gpu.begin(), out.touched_gpu.end());
+    std::sort(out.touched_cpu.begin(), out.touched_cpu.end());
+
+    // Build GPU unique tables and remap expert_to_group[e] -> GPU group index (0..Ug-1).
+    out.group_cursor.clear();
+    uint32_t gpu_off = 0u;
+    for (uint32_t e : out.touched_gpu) {
+        const uint32_t cnt = out.group_counts[static_cast<size_t>(out.expert_to_group[e])];
+        const uint32_t gid = static_cast<uint32_t>(out.gpu_unique_experts.size());
+        out.gpu_unique_experts.push_back(e);
+        out.gpu_unique_slots.push_back(gpu_layer_slots[e]);
+        out.gpu_unique_off.push_back(gpu_off);
+        out.gpu_unique_cnt.push_back(cnt);
+        out.group_cursor.push_back(gpu_off);
+        out.expert_to_group[e] = static_cast<int32_t>(gid);
+        gpu_off += cnt;
+    }
+    const uint32_t gpu_groups = static_cast<uint32_t>(out.gpu_unique_experts.size());
+    uint32_t cpu_off = 0u;
+    for (uint32_t e : out.touched_cpu) {
+        const uint32_t cnt = out.group_counts[static_cast<size_t>(out.expert_to_group[e])];
+        const uint32_t cid = static_cast<uint32_t>(out.cpu_unique_experts.size());
+        out.cpu_unique_experts.push_back(e);
+        out.cpu_unique_off.push_back(cpu_off);
+        out.cpu_unique_cnt.push_back(cnt);
+        if (ram_resident_mask != nullptr && ram_resident_mask[e] == 0u) {
+            out.nvme_unique_experts.push_back(e);
+        }
+        out.group_cursor.push_back(cpu_off);
+        out.expert_to_group[e] = static_cast<int32_t>(gpu_groups + cid);
+        cpu_off += cnt;
+    }
+
+    // Pass 2: scatter token pairs in ascending (tok, pos) order into deduplicated slices.
+    out.gpu_pair_tok.resize(out.gpu_hit_pairs);
+    out.gpu_pair_pos.resize(out.gpu_hit_pairs);
+    out.gpu_pair_w.resize(out.gpu_hit_pairs);
+    out.cpu_pair_tok.resize(out.cpu_miss_pairs);
+    out.cpu_pair_w.resize(out.cpu_miss_pairs);
+
+    for (uint32_t tok = 0u; tok < batch; ++tok) {
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            const uint32_t p = tok * top_k + k;
+            const uint32_t e = static_cast<uint32_t>(route_ids[p]);
+            const uint32_t slot = static_cast<uint32_t>(out.expert_to_group[e]);
+            const uint32_t dst = out.group_cursor[slot]++;
+            if (slot < gpu_groups) {
+                out.gpu_pair_tok[dst] = tok;
+                out.gpu_pair_pos[dst] = k;
+                out.gpu_pair_w[dst] = route_weights[p];
+            } else {
+                out.cpu_pair_tok[dst] = tok;
+                out.cpu_pair_w[dst] = route_weights[p];
+            }
+        }
+    }
+
+    out.dedup_saved_gpu_evals = (out.gpu_hit_pairs > out.gpu_unique_experts.size())
+        ? (out.gpu_hit_pairs - static_cast<uint32_t>(out.gpu_unique_experts.size()))
+        : 0u;
+    out.dedup_saved_cpu_evals = (out.cpu_miss_pairs > out.cpu_unique_experts.size())
+        ? (out.cpu_miss_pairs - static_cast<uint32_t>(out.cpu_unique_experts.size()))
+        : 0u;
+
+    // Reset touched entries back to -1 in O(unique) time.
+    for (uint32_t e : out.touched_gpu) out.expert_to_group[e] = -1;
+    for (uint32_t e : out.touched_cpu) out.expert_to_group[e] = -1;
+    return true;
 }
 
 }  // namespace extensa::models::mistral5

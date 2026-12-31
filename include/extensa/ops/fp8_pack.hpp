@@ -31,6 +31,18 @@ bool quantize_bf16_to_nvfp4_46(const void* src_bf16_dev,
                                uint32_t cols,
                                std::string& err);
 
+// Quantize a [rows, cols] BF16 matrix on device into RHT-128 rotated NVFP4 using Four-over-Six
+// per-group MSE search: applies deterministic SplitMix64 sign flip + normalized 128-point FWHT
+// along input columns before per-16 Four-over-Six NVFP4 packing.
+// Requires cols % 128 == 0.
+bool quantize_bf16_to_nvfp4_46_rht128(const void* src_bf16_dev,
+                                      uint8_t* dst_data_dev,
+                                      uint8_t* dst_group_scales_dev,
+                                      float* dst_row_scales_dev,
+                                      uint32_t rows,
+                                      uint32_t cols,
+                                      std::string& err);
+
 // Quantize a [rows, cols] BF16 matrix on device into NVFP4 using exact 10-code E4M3 per-group L2 MSE search
 // (strictly <= Four-over-Six MSE; used for lossless Blackwell dense packing of shared_expert / QSA / HC).
 // Requires cols % 16 == 0.
@@ -147,6 +159,21 @@ bool quantize_bf16_to_q6_32(const void* src_bf16_dev,
                             uint32_t rows,
                             uint32_t cols,
                             std::string& err);
+
+// Q6_256 (6-bit uniform signed [-31..+31], group=32 FP8-E4M3 scales, 200 B / 256 weights + F32 row scale):
+// Covers projections with cols % 256 == 0 (e.g. Mistral 5 gdp.wo cols=1536, moe.up_proj cols=768).
+struct Q6_256Matrix {
+    uint8_t* blocks{nullptr};    // [rows, (cols / 256) * 200] packed Q6Block256
+    float* row_scales{nullptr};  // [rows] F32
+    uint32_t rows{0};
+    uint32_t cols{0};
+    uint16_t* bf16_ref{nullptr}; // optional unquantized BF16 reference
+
+    uint64_t row_bytes() const { return static_cast<uint64_t>(cols >> 8) * 200ull; }
+    uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * row_bytes(); }
+    uint64_t row_scale_bytes() const { return static_cast<uint64_t>(rows) * sizeof(float); }
+};
+static_assert(std::is_trivially_copyable_v<Q6_256Matrix>, "Q6_256Matrix must remain trivially copyable");
 
 // Quantize a [rows, cols] BF16 matrix on device into compact Q6Block256 (200 B / 256 w = 25/32 B/w,
 // 8 groups of 32 weights with FP8-E4M3 group scales + per-row F32 scale; requires cols % 256 == 0).

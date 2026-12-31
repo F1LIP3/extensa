@@ -3,6 +3,7 @@
 import argparse
 import glob
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -59,12 +60,16 @@ CORE_CXX = [
     "src/core/kit/suffix_cache_persist.cpp",
     "src/core/kit/spec_cost.cpp",
     "src/core/kit/spec_tree.cpp",
+    "src/core/kit/dflash2_drafter.cpp",
     "src/core/kit/cuda_graph_manager.cpp",
     "src/core/kit/moe_cache.cpp",
+    "src/core/kit/expert_tier_manager.cpp",
+    "src/core/kit/prefix_cache_coordinator.cpp",
     "src/tokenizer/tiktoken_bpe.cpp",
     "src/server/json_grammar.cpp",
     *HTTP_SERVER_CXX,
     "src/server/tool_calling.cpp",
+    "src/server/tool_json_canon.cpp",
     "src/server/mistral_protocol.cpp",
     "src/server/anthropic_protocol.cpp",
     "src/server/gemini_protocol.cpp",
@@ -74,6 +79,7 @@ CORE_CU = [
     "src/core/memory.cu",
     "src/core/kit/lora_merger_ops.cu",
     "src/core/kit/spec_verify.cu",
+    "src/core/kit/dflash2_drafter_ops.cu",
 ]
 
 # Modular Blackwell/CUDA kernel groups opted into per model via MODEL_SOURCES[m]["ops_groups"].
@@ -89,6 +95,7 @@ OPS_GROUPS = {
             "src/ops/sampling_ops.cu",
             "src/ops/moe_routing.cu",
             "src/ops/fp8_pack.cu",
+            "src/ops/gemv_dense_nvfp4.cu",
             "src/ops/gemv_fp8_bf16.cu",
             "src/ops/gemv_q6.cu",
             "src/ops/gemv_q6_lmhead.cu",
@@ -100,7 +107,6 @@ OPS_GROUPS = {
     "nvfp4_moe": {
         "cxx": [],
         "cu": [
-            "src/ops/gemv_dense_nvfp4.cu",
             "src/ops/gemv_moe_nvfp4_decode.cu",
             "src/ops/gemv_moe_nvfp4_prefill.cu",
         ],
@@ -109,6 +115,9 @@ OPS_GROUPS = {
     "mxfp4_moe": {
         "cxx": [
             "src/ops/cpu_mxfp4.cpp",
+            "src/ops/cpu_mxfp4_avx2.cpp",
+            "src/ops/cpu_mxfp4_avxvnni.cpp",
+            "src/ops/cpu_mxfp4_avx512.cpp",
         ],
         "cu": [
             "src/ops/gemv_moe_mxfp4.cu",
@@ -152,14 +161,20 @@ TEST_CXX_BY_MODEL = {
         "tests/cpu/test_m5_suffix_cache.cpp",
         "tests/cpu/test_mistral5_config_weights.cpp",
         "tests/cpu/test_mistral5_cpu_mxfp4.cpp",
+        "tests/cpu/test_mistral5_tiering_cpu.cpp",
         "tests/cpu/test_mistral5_lookup_drafter.cpp",
         "tests/cpu/test_mistral5_mtp_fast_draft.cpp",
         "tests/cpu/test_mistral5_mtp_lora.cpp",
+        "tests/cpu/test_mistral5_radix_pager.cpp",
+        "tests/cpu/test_mistral5_s2_plan.cpp",
+        "tests/cpu/test_mistral5_spec_decode.cpp",
         "tests/cpu/test_mistral5_tekken.cpp",
+        "tests/gpu/test_mistral5_dflash2_kit.cpp",
         "tests/gpu/test_mistral5_dsa_res.cpp",
         "tests/gpu/test_mistral5_engine.cpp",
         "tests/gpu/test_mistral5_gdp.cpp",
         "tests/gpu/test_mistral5_mxfp4_moe.cpp",
+        "tests/gpu/test_mistral5_rht_nvfp4.cpp",
     ],
     "qwen4_moe": [
         "tests/cpu/test_nvme_spill.cpp",
@@ -209,11 +224,14 @@ MODEL_SOURCES = {
             "src/models/mistral5/engine_init.cpp",
             "src/models/mistral5/engine_decode.cpp",
             "src/models/mistral5/engine_prefill.cpp",
+            "src/models/mistral5/engine_kv_pager.cpp",
+            "src/models/mistral5/engine_cache.cpp",
         ],
         "cu": [
             "src/models/mistral5/ops_gdp.cu",
             "src/models/mistral5/ops_dsa.cu",
             "src/models/mistral5/ops_wide_res.cu",
+            "src/models/mistral5/ops_mtp_q2.cu",
         ],
         "define": "EXTENSA_MODEL_MISTRAL5=1",
     },
@@ -588,6 +606,8 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, exper
         app_lib_objs.append(obj)
         test_lib_objs.append(obj)
         lines.append(f"build {obj}: cxx {src}")
+        if src == "src/ops/cpu_mxfp4_avx512.cpp":
+            lines.append("  cxxflags = $cxxflags /arch:AVX512")
     for src in cu_sources:
         obj = f"build/obj/{src}.obj"
         lines.append(f"build {obj}: cu {src}")
@@ -727,12 +747,20 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
 
     app_lib_objs = []
     test_lib_objs = []
+    is_x86 = platform.machine().lower() in ("x86_64", "amd64")
     sm61_stub_needed = (args.cuda_arch != "61") and ("src/ops/gemv_sm61.cu" in cu_sources)
     for src in cxx_sources:
         obj = f"build/obj/{src}.o"
         app_lib_objs.append(obj)
         test_lib_objs.append(obj)
         lines.append(f"build {obj}: cxx {src}")
+        if is_x86:
+            if src == "src/ops/cpu_mxfp4_avx2.cpp":
+                lines.append("  cxxflags = $cxxflags -mavx2 -mfma -mf16c")
+            elif src == "src/ops/cpu_mxfp4_avxvnni.cpp":
+                lines.append("  cxxflags = $cxxflags -mavx2 -mfma -mf16c -mavxvnni")
+            elif src == "src/ops/cpu_mxfp4_avx512.cpp":
+                lines.append("  cxxflags = $cxxflags -mavx512f -mavx512bw -mavx512vl -mavx512vnni")
     for src in cu_sources:
         obj = f"build/obj/{src}.o"
         lines.append(f"build {obj}: cu {src}")
@@ -815,6 +843,7 @@ def generate_vulkan(args, target_os):
             "src/server/mistral_protocol.cpp",
             "src/server/json_grammar.cpp",
             "src/server/tool_calling.cpp",
+            "src/server/tool_json_canon.cpp",
             *PREFIX_CACHE_CXX,
             *AGENT_SETUP_CXX,
         ] + engine
@@ -844,6 +873,7 @@ def generate_vulkan(args, target_os):
             "include/extensa/server/engine_iface.hpp "
             "include/extensa/server/http_server.hpp include/extensa/server/json_grammar.hpp "
             "include/extensa/server/stop_filter.hpp include/extensa/server/tool_calling.hpp "
+            "include/extensa/server/tool_json_canon.hpp "
             "include/extensa/server/tool_choice.hpp include/extensa/models/qwen4_moe/vk_engine.hpp "
             "include/extensa/models/qwen4_moe/lora.hpp include/extensa/kit/lora_merger.hpp src/ops/vk_api.hpp "
             "src/ops/vk_igpu_nvfp4_spv.hpp src/ops/vk_router_spv.hpp "

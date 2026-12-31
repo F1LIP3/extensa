@@ -1,4 +1,6 @@
 #include "gemv_common.cuh"
+#include "extensa/ops/l2.cuh"
+#include "extensa/ops/rht128.cuh"
 
 namespace extensa::ops {
 using namespace detail;
@@ -829,6 +831,328 @@ bool shared_expert_fused_nvfp4_batch(const Nvfp4Matrix& gate_w,
         if (use_pdl_v2) return dispatch(std::true_type{}, std::true_type{});
         return dispatch(std::true_type{}, std::false_type{});
     }
+}
+
+namespace {
+
+// Warp-local RHT-128 activation rotation kernel: 8 warps/CTA = 1,024 elements/CTA, 0 SMEM, 0 barriers.
+__global__ void __launch_bounds__(256)
+rht128_rotate_f32_kernel(const float* __restrict__ x,
+                         float* __restrict__ y,
+                         uint32_t batch,
+                         uint32_t cols) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_chunks = cols >> 7;
+    const uint32_t ch = blockIdx.x * 8u + wid;
+    const uint32_t b = blockIdx.y;
+    if (b >= batch || ch >= n_chunks) return;
+
+    ::extensa::pdl_wait();
+    const uint32_t base = ch << 7;
+    const size_t off = static_cast<size_t>(b) * cols + base + (lane << 2);
+    const float4 v = ld_coherent_f4(x + off);
+    const float4 r = rht128_warp_f4(v, base, lane);
+    *reinterpret_cast<float4*>(y + off) = r;
+    ::extensa::pdl_trigger();
+}
+
+// Decode 8 E2M1 nibbles (1x uint32 word) into 8 exact FP32 values (0-ULP portable across sm_61..sm_120a).
+__device__ __forceinline__ void decode_e2m1x8_f32(uint32_t w,
+                                                  float& f0, float& f1, float& f2, float& f3,
+                                                  float& f4, float& f5, float& f6, float& f7) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    uint32_t o[4];
+    dense_f16x2_from_e2m1x4(w, o);
+    const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&o[0]));
+    const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&o[1]));
+    const float2 a2 = __half22float2(*reinterpret_cast<const __half2*>(&o[2]));
+    const float2 a3 = __half22float2(*reinterpret_cast<const __half2*>(&o[3]));
+    f0 = a0.x; f1 = a0.y; f2 = a1.x; f3 = a1.y;
+    f4 = a2.x; f5 = a2.y; f6 = a3.x; f7 = a3.y;
+#else
+    auto nib = [](uint32_t n) -> float {
+        const float mag_lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+        const float m = mag_lut[n & 7u];
+        return (n & 8u) ? -m : m;
+    };
+    f0 = nib((w >> 0) & 15u);  f1 = nib((w >> 4) & 15u);
+    f2 = nib((w >> 8) & 15u);  f3 = nib((w >> 12) & 15u);
+    f4 = nib((w >> 16) & 15u); f5 = nib((w >> 20) & 15u);
+    f6 = nib((w >> 24) & 15u); f7 = nib((w >> 28) & 15u);
+#endif
+}
+
+// Bit-exact FP32-accumulated NVFP4 GEMV across B=1..8 (0-ULP identical for every token regardless of B).
+// Each warp owns 1 output row; 512-col activation tiles are cooperatively staged into SMEM once per CTA.
+template <int B, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+gemv_nvfp4_warp_batch_exact_kernel(const uint8_t* __restrict__ w_data,
+                                   const uint8_t* __restrict__ w_gs,
+                                   const float* __restrict__ r_scales,
+                                   const float* __restrict__ x,
+                                   float* __restrict__ y,
+                                   uint32_t rows,
+                                   uint32_t cols) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row = blockIdx.x * static_cast<uint32_t>(WARPS) + wid;
+    const bool row_ok = (row < rows);
+    const uint32_t num_groups = cols >> 4;
+    const uint32_t n_tiles = (num_groups + 31u) >> 5;  // 512-col tiles
+
+    const uint8_t* row_w = row_ok ? (w_data + static_cast<size_t>(row) * (cols >> 1)) : nullptr;
+    const uint8_t* row_gs = row_ok ? (w_gs + static_cast<size_t>(row) * num_groups) : nullptr;
+    const uint64_t pol_first = l2::policy<l2::Evict::first>();
+
+    __shared__ alignas(16) float s_x[B][512];
+    float acc[B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) acc[b] = 0.0f;
+
+    for (uint32_t t = 0u; t < n_tiles; ++t) {
+        const uint32_t k_base = t << 9;  // t * 512
+        const uint32_t k_rem = (cols > k_base) ? min(512u, cols - k_base) : 0u;
+        const uint32_t k_rem4 = k_rem >> 2;
+        for (uint32_t idx = tid; idx < static_cast<uint32_t>(B) * 128u; idx += static_cast<uint32_t>(WARPS * 32)) {
+            const uint32_t b = idx >> 7;
+            const uint32_t c4 = idx & 127u;
+            float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (c4 < k_rem4) {
+                xv = *reinterpret_cast<const float4*>(x + static_cast<size_t>(b) * cols + k_base + (c4 << 2));
+            }
+            *reinterpret_cast<float4*>(&s_x[b][c4 << 2]) = xv;
+        }
+        __syncthreads();
+
+        const uint32_t g = (t << 5) + lane;
+        if (row_ok && g < num_groups) {
+            const uint2 wq = l2::ld_stream_u2<l2::Evict::first>(row_w + (static_cast<size_t>(g) << 3), pol_first);
+            const float gs = fp8_e4m3_to_f32(row_gs[g]);
+            const uint32_t xoff = lane << 4;
+
+            float f0, f1, f2, f3, f4, f5, f6, f7;
+            decode_e2m1x8_f32(wq.x, f0, f1, f2, f3, f4, f5, f6, f7);
+            float d[B];
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                const float4 x0 = *reinterpret_cast<const float4*>(&s_x[b][xoff + 0u]);
+                const float4 x1 = *reinterpret_cast<const float4*>(&s_x[b][xoff + 4u]);
+                d[b] = fmaf(f7, x1.w, fmaf(f6, x1.z, fmaf(f5, x1.y, fmaf(f4, x1.x,
+                       fmaf(f3, x0.w, fmaf(f2, x0.z, fmaf(f1, x0.y, f0 * x0.x)))))));
+            }
+            decode_e2m1x8_f32(wq.y, f0, f1, f2, f3, f4, f5, f6, f7);
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                const float4 x2 = *reinterpret_cast<const float4*>(&s_x[b][xoff + 8u]);
+                const float4 x3 = *reinterpret_cast<const float4*>(&s_x[b][xoff + 12u]);
+                const float d1 = fmaf(f7, x3.w, fmaf(f6, x3.z, fmaf(f5, x3.y, fmaf(f4, x3.x,
+                                 fmaf(f3, x2.w, fmaf(f2, x2.z, fmaf(f1, x2.y, f0 * x2.x)))))));
+                acc[b] = fmaf(d[b] + d1, gs, acc[b]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row_ok) {
+        const float rsc = (lane == 0u) ? r_scales[row] : 0.0f;
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float sum = warp_sum(acc[b]);
+            if (lane == 0u) y[static_cast<size_t>(b) * rows + row] = sum * rsc;
+        }
+    }
+}
+
+template <int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+gemv_nvfp4_warp_batch_exact_tiled_kernel(const uint8_t* __restrict__ w_data,
+                                         const uint8_t* __restrict__ w_gs,
+                                         const float* __restrict__ r_scales,
+                                         const float* __restrict__ x,
+                                         float* __restrict__ y,
+                                         uint32_t batch,
+                                         uint32_t rows,
+                                         uint32_t cols,
+                                         uint32_t n_btiles) {
+    const uint32_t btile = blockIdx.x % n_btiles;
+    const uint32_t row_blk = blockIdx.x / n_btiles;
+    const uint32_t b0 = btile << 3;
+    const uint32_t b_cnt = min(8u, batch - b0);
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row = row_blk * static_cast<uint32_t>(WARPS) + wid;
+    const bool row_ok = (row < rows);
+    const uint32_t num_groups = cols >> 4;
+    const uint32_t n_ktiles = (num_groups + 31u) >> 5;
+
+    const uint8_t* row_w = row_ok ? (w_data + static_cast<size_t>(row) * (cols >> 1)) : nullptr;
+    const uint8_t* row_gs = row_ok ? (w_gs + static_cast<size_t>(row) * num_groups) : nullptr;
+    const uint64_t pol_first = l2::policy<l2::Evict::first>();
+
+    __shared__ alignas(16) float s_x[8][512];
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint32_t t = 0u; t < n_ktiles; ++t) {
+        const uint32_t k_base = t << 9;
+        const uint32_t k_rem = (cols > k_base) ? min(512u, cols - k_base) : 0u;
+        const uint32_t k_rem4 = k_rem >> 2;
+        for (uint32_t idx = tid; idx < 8u * 128u; idx += static_cast<uint32_t>(WARPS * 32)) {
+            const uint32_t b = idx >> 7;
+            const uint32_t c4 = idx & 127u;
+            float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (b < b_cnt && c4 < k_rem4) {
+                xv = *reinterpret_cast<const float4*>(x + static_cast<size_t>(b0 + b) * cols + k_base + (c4 << 2));
+            }
+            *reinterpret_cast<float4*>(&s_x[b][c4 << 2]) = xv;
+        }
+        __syncthreads();
+
+        const uint32_t g = (t << 5) + lane;
+        if (row_ok && g < num_groups) {
+            const uint2 wq = l2::ld_stream_u2<l2::Evict::first>(row_w + (static_cast<size_t>(g) << 3), pol_first);
+            const float gs = fp8_e4m3_to_f32(row_gs[g]);
+            const uint32_t xoff = lane << 4;
+
+            float f0, f1, f2, f3, f4, f5, f6, f7;
+            decode_e2m1x8_f32(wq.x, f0, f1, f2, f3, f4, f5, f6, f7);
+            float d[8];
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const float4 x0 = *reinterpret_cast<const float4*>(&s_x[b][xoff + 0u]);
+                const float4 x1 = *reinterpret_cast<const float4*>(&s_x[b][xoff + 4u]);
+                d[b] = fmaf(f7, x1.w, fmaf(f6, x1.z, fmaf(f5, x1.y, fmaf(f4, x1.x,
+                       fmaf(f3, x0.w, fmaf(f2, x0.z, fmaf(f1, x0.y, f0 * x0.x)))))));
+            }
+            decode_e2m1x8_f32(wq.y, f0, f1, f2, f3, f4, f5, f6, f7);
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const float4 x2 = *reinterpret_cast<const float4*>(&s_x[b][xoff + 8u]);
+                const float4 x3 = *reinterpret_cast<const float4*>(&s_x[b][xoff + 12u]);
+                const float d1 = fmaf(f7, x3.w, fmaf(f6, x3.z, fmaf(f5, x3.y, fmaf(f4, x3.x,
+                                 fmaf(f3, x2.w, fmaf(f2, x2.z, fmaf(f1, x2.y, f0 * x2.x)))))));
+                acc[b] = fmaf(d[b] + d1, gs, acc[b]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row_ok) {
+        const float rsc = (lane == 0u) ? r_scales[row] : 0.0f;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            if (static_cast<uint32_t>(b) < b_cnt) {
+                const float sum = warp_sum(acc[b]);
+                if (lane == 0u) y[static_cast<size_t>(b0 + static_cast<uint32_t>(b)) * rows + row] = sum * rsc;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+bool rht128_rotate_f32(const float* x_dev,
+                       float* y_dev,
+                       uint32_t batch,
+                       uint32_t cols,
+                       void* stream,
+                       std::string& err) {
+    if (batch == 0u || cols == 0u) return true;
+    if (x_dev == nullptr || y_dev == nullptr || (cols & 127u) != 0u) {
+        err = "rht128_rotate_f32 requires non-null pointers and cols % 128 == 0";
+        return false;
+    }
+    if (((reinterpret_cast<uintptr_t>(x_dev) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(y_dev) & 15u) != 0u)) {
+        err = "rht128_rotate_f32 requires 16-byte aligned x_dev and y_dev";
+        return false;
+    }
+    const uint32_t n_chunks = cols >> 7;
+    const dim3 grid((n_chunks + 7u) >> 3, batch);
+    return ::extensa::pdl_launch("rht128_rotate_f32", err, rht128_rotate_f32_kernel,
+                                 grid, dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                                 x_dev, y_dev, batch, cols);
+}
+
+bool gemv_nvfp4_batch_exact(const Nvfp4Matrix& w,
+                            const float* x_dev,
+                            float* y_dev,
+                            uint32_t batch,
+                            void* stream,
+                            std::string& err) {
+    if (batch == 0u || w.rows == 0u || w.cols == 0u) return true;
+    if ((w.cols & 15u) != 0u || w.data == nullptr || w.group_scales == nullptr ||
+        w.row_scales == nullptr || x_dev == nullptr || y_dev == nullptr) {
+        err = "gemv_nvfp4_batch_exact requires non-null pointers and cols % 16 == 0";
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(x_dev) & 15u) != 0u) {
+        err = "gemv_nvfp4_batch_exact requires 16-byte aligned x_dev";
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(w.data) & 7u) != 0u) {
+        err = "gemv_nvfp4_batch_exact requires 8-byte aligned w.data";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    auto launch = [&]<int WARPS>() -> bool {
+        const uint32_t rblks = (w.rows + static_cast<uint32_t>(WARPS) - 1u) / static_cast<uint32_t>(WARPS);
+        const dim3 blk(static_cast<uint32_t>(WARPS * 32));
+        switch (batch) {
+            case 1u:
+                gemv_nvfp4_warp_batch_exact_kernel<1, WARPS><<<dim3(rblks), blk, 0, cs>>>(
+                    w.data, w.group_scales, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+                break;
+            case 2u:
+                gemv_nvfp4_warp_batch_exact_kernel<2, WARPS><<<dim3(rblks), blk, 0, cs>>>(
+                    w.data, w.group_scales, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+                break;
+            case 3u:
+                gemv_nvfp4_warp_batch_exact_kernel<3, WARPS><<<dim3(rblks), blk, 0, cs>>>(
+                    w.data, w.group_scales, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+                break;
+            case 4u:
+                gemv_nvfp4_warp_batch_exact_kernel<4, WARPS><<<dim3(rblks), blk, 0, cs>>>(
+                    w.data, w.group_scales, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+                break;
+            case 5u:
+                gemv_nvfp4_warp_batch_exact_kernel<5, WARPS><<<dim3(rblks), blk, 0, cs>>>(
+                    w.data, w.group_scales, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+                break;
+            case 6u:
+                gemv_nvfp4_warp_batch_exact_kernel<6, WARPS><<<dim3(rblks), blk, 0, cs>>>(
+                    w.data, w.group_scales, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+                break;
+            case 7u:
+                gemv_nvfp4_warp_batch_exact_kernel<7, WARPS><<<dim3(rblks), blk, 0, cs>>>(
+                    w.data, w.group_scales, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+                break;
+            case 8u:
+                gemv_nvfp4_warp_batch_exact_kernel<8, WARPS><<<dim3(rblks), blk, 0, cs>>>(
+                    w.data, w.group_scales, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+                break;
+            default: {
+                const uint32_t n_btiles = (batch + 7u) >> 3;
+                gemv_nvfp4_warp_batch_exact_tiled_kernel<WARPS><<<dim3(rblks * n_btiles), blk, 0, cs>>>(
+                    w.data, w.group_scales, w.row_scales, x_dev, y_dev, batch, w.rows, w.cols, n_btiles);
+                break;
+            }
+        }
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("gemv_nvfp4_batch_exact launch: ") + cudaGetErrorString(e);
+            return false;
+        }
+        return true;
+    };
+    if (w.rows >= 2048u) {
+        return launch.template operator()<8>();
+    }
+    return launch.template operator()<4>();
 }
 
 }  // namespace extensa::ops

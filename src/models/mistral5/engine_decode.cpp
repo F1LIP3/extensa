@@ -2,14 +2,19 @@
 #include "extensa/models/mistral5/ops_moe_m5.hpp"
 #include "extensa/core/spec_rej_log.hpp"
 #include "extensa/ops/gemv.hpp"
+#include "extensa/ops/philox.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/tool_choice.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
-#include <cstdio>
-#include <cmath>
-#include <random>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <utility>
 #include <cuda_runtime.h>
 
 namespace extensa::models::mistral5 {
@@ -17,43 +22,214 @@ using namespace kernels;
 namespace gpu = extensa::ops;
 using extensa::kit::RouteGuard;
 
+namespace {
+
+using SteadyClock = std::chrono::steady_clock;
+
+// Zero-allocation per-thread scratch & round-timing state for 3-tier hybrid verify,
+// tail promotions, and full-vocab stochastic fallback verification.
+struct DecodeRoundScratch {
+    double cpu_miss_ms{0.0};
+    double nvme_miss_ms{0.0};
+    SteadyClock::time_point cpu_submit_ts{};
+    bool cpu_timer_active{false};
+
+    std::vector<extensa::kit::ExpertTierManager::RouteHit> vram_hits;
+    std::vector<extensa::kit::ExpertTierManager::RouteHit> ram_hits;
+    std::vector<extensa::kit::ExpertTierManager::RouteHit> ssd_misses;
+    std::vector<uint32_t> inv_pair_pos;
+    std::vector<float> hit_weights;
+    std::vector<uint32_t> wave_pair_tok;
+    std::vector<float> cpu_chunk_partial;
+    std::vector<float> gpu_tile_host;
+    std::vector<uint8_t> evict_raw_buf;
+    std::vector<uint8_t> evict_compact_buf;
+    std::vector<std::pair<int32_t, float>> target_dist;
+
+    void reset_timers() noexcept {
+        cpu_miss_ms = 0.0;
+        nvme_miss_ms = 0.0;
+        cpu_timer_active = false;
+    }
+
+    void finish_cpu_timer() noexcept {
+        if (cpu_timer_active) {
+            cpu_miss_ms += std::chrono::duration<double, std::milli>(SteadyClock::now() - cpu_submit_ts).count();
+            cpu_timer_active = false;
+        }
+    }
+};
+
+DecodeRoundScratch& round_scratch() {
+    thread_local DecodeRoundScratch scratch;
+    return scratch;
+}
+
+double lookup_draft_q_prob(const extensa::kit::DraftPosDist* draft_dists,
+                           const int32_t* draft_ids,
+                           bool has_stoch_draft,
+                           uint32_t r,
+                           int32_t tok_id) {
+    if (!has_stoch_draft || draft_dists == nullptr)
+        return (tok_id == draft_ids[r]) ? 1.0 : 0.0;
+    const auto& qd = draft_dists[r];
+    const uint32_t cnt = std::min<uint32_t>(qd.count, extensa::kit::DraftPosDist::kMaxK);
+    if (cnt == 0u)
+        return (tok_id == draft_ids[r]) ? 1.0 : 0.0;
+    double sum_all = 0.0;
+    double s = 0.0;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        const double p = static_cast<double>(qd.probs[i]);
+        sum_all += p;
+        if (qd.ids[i] == tok_id)
+            s += p;
+    }
+    return (sum_all > 0.0) ? (s / sum_all) : 0.0;
+}
+
+bool build_exact_target_dist(std::vector<float>& logits,
+                             std::vector<int32_t>& order,
+                             uint32_t vocab_size,
+                             const SamplingParams& p,
+                             float min_p,
+                             std::span<const int32_t> recent,
+                             std::vector<std::pair<int32_t, float>>& out_dist,
+                             std::string& err) {
+    out_dist.clear();
+    if (p.repetition_penalty > 0.0f && p.repetition_penalty != 1.0f) {
+        for (int32_t token : recent) {
+            if (static_cast<uint32_t>(token) < vocab_size) {
+                float& value = logits[static_cast<size_t>(token)];
+                value *= (value < 0.0f) ? p.repetition_penalty : (1.0f / p.repetition_penalty);
+            }
+        }
+    }
+    size_t count = 0u;
+    for (int32_t id = 0; id < static_cast<int32_t>(vocab_size); ++id) {
+        if (std::isfinite(logits[static_cast<size_t>(id)]))
+            order[count++] = id;
+    }
+    if (count == 0u) {
+        err = "no allowed finite logits";
+        return false;
+    }
+    auto cmp = [&](int32_t a, int32_t b) {
+        const float la = logits[static_cast<size_t>(a)];
+        const float lb = logits[static_cast<size_t>(b)];
+        return la == lb ? a < b : la > lb;
+    };
+    auto first = order.begin();
+    if (p.temperature <= 0.0f) {
+        const int32_t best = *std::min_element(first, first + static_cast<std::ptrdiff_t>(count), cmp);
+        out_dist.emplace_back(best, 1.0f);
+        return true;
+    }
+    if (min_p > 0.0f) {
+        const float peak_raw =
+            logits[static_cast<size_t>(*std::min_element(first, first + static_cast<std::ptrdiff_t>(count), cmp))];
+        const float floor_logit = peak_raw + p.temperature * std::log(min_p) - 1e-3f;
+        count = static_cast<size_t>(
+            std::partition(first, first + static_cast<std::ptrdiff_t>(count),
+                           [&](int32_t id) { return logits[static_cast<size_t>(id)] >= floor_logit; }) -
+            first);
+    }
+    size_t k = (p.top_k > 0) ? std::min<size_t>(count, static_cast<size_t>(p.top_k)) : count;
+    std::partial_sort(first, first + static_cast<std::ptrdiff_t>(k),
+                      first + static_cast<std::ptrdiff_t>(count), cmp);
+    const float peak = logits[static_cast<size_t>(order[0])];
+    const float inv_t = 1.0f / std::max(p.temperature, 1e-6f);
+    double sum = 0.0;
+    for (size_t j = 0u; j < k; ++j) {
+        float& v = logits[static_cast<size_t>(order[j])];
+        v = std::exp((v - peak) * inv_t);
+        if (min_p > 0.0f && v < min_p && j > 0u) {
+            k = j;
+            break;
+        }
+        sum += static_cast<double>(v);
+    }
+    double mass = 0.0;
+    size_t keep = 0u;
+    do {
+        mass += static_cast<double>(logits[static_cast<size_t>(order[keep++])]);
+    } while (keep < k && mass < static_cast<double>(p.top_p) * sum);
+    const double inv_mass = (mass > 0.0) ? (1.0 / mass) : (1.0 / static_cast<double>(std::max<size_t>(1u, keep)));
+    out_dist.reserve(keep);
+    for (size_t j = 0u; j < keep; ++j) {
+        const int32_t id = order[j];
+        out_dist.emplace_back(id, static_cast<float>(static_cast<double>(logits[static_cast<size_t>(id)]) * inv_mass));
+    }
+    return true;
+}
+
+}  // namespace
+
 bool Mistral5Engine::linear(const Matrix& w, const float* x, float* y, uint32_t n, std::string& err,
-                            void* stream, const gpu::Q8_1Vec* x_q8) {
+                            void* stream, const gpu::Q8_1Vec* x_q8, const float* x_rht) {
     auto s = stream ? stream : stream_;
+    const float* x_in = x;
+    if (w.rht128) {
+        if (x_rht != nullptr) {
+            x_in = x_rht;
+        } else {
+            float* rot_dst = (s == moe_aux_stream_) ? route_x_rht_ : x_rht_;
+            if (!rot_dst || w.cols > cfg_.dim) {
+                err = "linear: missing RHT-128 activation scratch buffer";
+                return false;
+            }
+            if (!gpu::rht128_rotate_f32(x, rot_dst, n, w.cols, s, err))
+                return false;
+            x_in = rot_dst;
+        }
+    }
     if (n == 1) {
         if (w.bf)
-            return gpu::gemv_bf16(w.bf, x, y, w.rows, w.cols, s, err);
+            return gpu::gemv_bf16(w.bf, x_in, y, w.rows, w.cols, s, err);
         if (w.mx.data)
-            return gpu::gemv_mxfp8(w.mx, x, y, s, err);
-        if (x_q8 && x_q8->q && w.q6.blocks && !gpu::q6_is_bitplane(w.q6) && gpu::q6_dp4a_enabled())
+            return gpu::gemv_mxfp8(w.mx, x_in, y, s, err);
+        if (w.q6_256.blocks)
+            return gpu::gemv_q6_256_batch_exact(w.q6_256, x_in, y, 1u, s, err);
+        if (w.nvfp4.data)
+            return gpu::gemv_nvfp4_batch_exact(w.nvfp4, x_in, y, 1u, s, err);
+        if (x_q8 && x_q8->q && !w.rht128 && w.q6.blocks && !gpu::q6_is_bitplane(w.q6) && gpu::q6_dp4a_enabled())
             return gpu::gemv_q6_dp4a_prequant(w.q6, *x_q8, y, 1u, s, err);
-        return gpu::gemv_q6(w.q6, x, y, s, err);
+        return gpu::gemv_q6(w.q6, x_in, y, s, err);
     }
     // A verify window must preserve bit-identical FP32 outputs vs B=1 decode across B=2..32:
     // Mistral 5's BF16 wide residual (1 ULP = 3.9e-3) turns even ~2e-7 TC rounding drift into
     // discrete BF16 ULP flips that avalanche across 72 layers x 32 steps on free-form text.
-    // SMEM-staged gemv_q6_batch_exact & gemv_bf16_batch_exact are bit-identical to B=1 decode.
+    // SMEM-staged exact batch kernels are 0-ULP bit-identical to B=1 decode.
     if (verifying_) {
         if (w.bf)
-            return gpu::gemv_bf16_batch_exact(w.bf, x, y, n, w.rows, w.cols, s, err);
+            return gpu::gemv_bf16_batch_exact(w.bf, x_in, y, n, w.rows, w.cols, s, err);
+        if (w.q6_256.blocks)
+            return gpu::gemv_q6_256_batch_exact(w.q6_256, x_in, y, n, s, err);
+        if (w.nvfp4.data)
+            return gpu::gemv_nvfp4_batch_exact(w.nvfp4, x_in, y, n, s, err);
         if (w.q6.blocks) {
-            if (n <= 8u && x_q8 && x_q8->q && !gpu::q6_is_bitplane(w.q6) && gpu::q6_dp4a_enabled())
+            if (n <= 8u && x_q8 && x_q8->q && !w.rht128 && !gpu::q6_is_bitplane(w.q6) && gpu::q6_dp4a_enabled())
                 return gpu::gemv_q6_dp4a_prequant(w.q6, *x_q8, y, n, s, err);
-            return gpu::gemv_q6_batch_exact(w.q6, x, y, n, s, err);
+            return gpu::gemv_q6_batch_exact(w.q6, x_in, y, n, s, err);
         }
         // This batch kernel runs the single-row arithmetic for each row. Small wide matrices use another one.
         if (w.mx.data && !(w.rows <= 512 && w.cols >= 2048))
-            return gpu::gemv_mxfp8_batch(w.mx, x, y, n, s, err);
-        for (uint32_t row = 0; row < n; ++row)
-            if (!linear(w, x + size_t(row) * w.cols, y + size_t(row) * w.rows, 1, err, stream))
+            return gpu::gemv_mxfp8_batch(w.mx, x_in, y, n, s, err);
+        for (uint32_t row = 0; row < n; ++row) {
+            const float* row_rht = w.rht128 ? (x_in + size_t(row) * w.cols) : nullptr;
+            if (!linear(w, x + size_t(row) * w.cols, y + size_t(row) * w.rows, 1, err, stream, nullptr, row_rht))
                 return false;
+        }
         return true;
     }
     if (w.bf)
-        return blas_.gemm_bf16_batch(w.bf, x, y, n, w.rows, w.cols, ws_x_, stream_, err);
+        return blas_.gemm_bf16_batch(w.bf, x_in, y, n, w.rows, w.cols, ws_x_, s, err);
     if (w.mx.data)
-        return blas_.gemm_mxfp8_batch(w.mx, x, y, n, ws_w_, ws_x_, stream_, err);
-    return blas_.gemm_q6_batch(w.q6, x, y, n, ws_w_, ws_x_, stream_, err);
+        return blas_.gemm_mxfp8_batch(w.mx, x_in, y, n, ws_w_, ws_x_, s, err);
+    if (w.q6_256.blocks)
+        return blas_.gemm_q6_256_batch(w.q6_256, x_in, y, n, ws_w_, ws_x_, s, err);
+    if (w.nvfp4.data)
+        return blas_.gemm_nvfp4_batch(w.nvfp4, x_in, y, n, ws_w_, ws_x_, s, err);
+    return blas_.gemm_q6_batch(w.q6, x_in, y, n, ws_w_, ws_x_, s, err);
 }
 
 bool Mistral5Engine::mix_gdp(const Block& b, uint32_t n, std::string& err) {
@@ -72,7 +248,9 @@ bool Mistral5Engine::mix_gdp(const Block& b, uint32_t n, std::string& err) {
         xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, cfg_.dim, false);
         xq_ptr = &xq;
     }
-    if (!linear(b.qkv_gate, x_, qkv, n, err, nullptr, xq_ptr) || !linear(b.decay_beta, x_, decay, n, err))
+    const float* xr = (!bulk_n_ && b.qkv_gate.rht128) ? x_rht_ : nullptr;
+    // b.qkv_gate uses fused RHT-128 x_rht_ (0 extra launches); b.decay_beta MUST stay unrotated x_.
+    if (!linear(b.qkv_gate, x_, qkv, n, err, nullptr, xq_ptr, xr) || !linear(b.decay_beta, x_, decay, n, err))
         return false;
     if (n == 1 || verifying_) {
         if (!gdp_decode_fused(b.state, b.ring, b.conv, qkv, decay, beta, b.alog, b.dt, z, b.onorm, out_, g_, n, stride, ab,
@@ -85,30 +263,56 @@ bool Mistral5Engine::mix_gdp(const Block& b, uint32_t n, std::string& err) {
                             ab, ab, stride, g_.z_dim(), true, stream_, err))
             return false;
     }
+    if (b.wo.rht128) {
+        // out_ is dead after b.wo; warp-synchronous in-place RHT-128 supports arbitrary z_dim % 128 == 0.
+        if (!gpu::rht128_rotate_f32(out_, out_, n, b.wo.cols, stream_, err))
+            return false;
+        return linear(b.wo, out_, delta_, n, err, nullptr, nullptr, out_);
+    }
     return linear(b.wo, out_, delta_, n, err);
 }
 
 bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::string& err, bool keys_only) {
     const auto& d = cfg_.dsa;
-    auto topk = &b == &mtp_ ? cfg_.mtp.topk : cfg_.dsa.topk;
-    auto heads = &b == &mtp_ ? cfg_.mtp.indexer_heads : cfg_.dsa.indexer_heads;
+    const bool is_mtp = (&b == &mtp_);
+    const uint32_t topk = is_mtp ? cfg_.mtp.topk : cfg_.dsa.topk;
+    const uint32_t heads = is_mtp ? cfg_.mtp.indexer_heads : cfg_.dsa.indexer_heads;
     auto s = stream_;
+    // Query live KV/Indexer views on every call so ops_dsa.cu sees dynamic has_host_pages + Fp8_528_Split.
+    uint32_t dsa_idx = b.kv.layer_idx;
+    if (!is_mtp && !blocks_.empty()) {
+        const ptrdiff_t diff = &b - blocks_.data();
+        if (diff >= 0 && static_cast<size_t>(diff) < cfg_.blocks.size())
+            dsa_idx = cfg_.blocks[static_cast<size_t>(diff)].dsa_index;
+    }
+    const kernels::DsaKvView kv_view = is_mtp ? mtp_kv_view() : block_kv_view(b, dsa_idx);
+    const kernels::DsaIdxKvView idx_view = is_mtp ? mtp_idx_view() : block_idx_view(b, dsa_idx);
+
     gpu::Q8_1Vec xq{};
     const gpu::Q8_1Vec* xq_ptr = nullptr;
-    if (&b != &mtp_ && !bulk_n_ && x_q8_buf_ && gpu::q6_dp4a_enabled() && (n == 1u || (verifying_ && n <= 8u))) {
+    if (!is_mtp && !bulk_n_ && x_q8_buf_ && gpu::q6_dp4a_enabled() && (n == 1u || (verifying_ && n <= 8u))) {
         xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, cfg_.dim, false);
         xq_ptr = &xq;
     }
-    const int32_t* dyn_pos = (capturing_ && dsa_graph_active_ && &b != &mtp_ && graphs_.device_params())
+    const float* xr = (!is_mtp && !bulk_n_) ? x_rht_ : nullptr;
+    if (is_mtp && x_rht_ && (b.wk.rht128 || b.wv.rht128 || (!keys_only && b.wq.rht128))) {
+        if (!gpu::rht128_rotate_f32(x_, x_rht_, n, cfg_.dim, s, err))
+            return false;
+        xr = x_rht_;
+    }
+    const int32_t* dyn_pos = (capturing_ && dsa_graph_active_ && !is_mtp && graphs_.device_params())
                                  ? &graphs_.device_params()->base_pos
                                  : nullptr;
-    if (!linear(b.wk, x_, k_, n, err, nullptr, xq_ptr) || !linear(b.wv, x_, v_, n, err, nullptr, xq_ptr) ||
-        !dsa_kv_append(k_, v_, false, b.kv, pos, n, s, err, dyn_pos) || !linear(b.ik, x_, ik_, n, err, nullptr, xq_ptr) ||
-        !dsa_indexer_append_k(ik_, false, b.kgamma, b.kbias, b.index, pos, n, d.indexer_eps, s, err, dyn_pos))
+    // wk/wv/wq use rotated xr when rht128; ik, q_input_norm, iq, and idx_weights MUST use unrotated x_.
+    if (!linear(b.wk, x_, k_, n, err, nullptr, xq_ptr, xr) ||
+        !linear(b.wv, x_, v_, n, err, nullptr, xq_ptr, xr) ||
+        !dsa_kv_append(k_, v_, false, kv_view, pos, n, s, err, dyn_pos) ||
+        !linear(b.ik, x_, ik_, n, err, nullptr, xq_ptr) ||
+        !dsa_indexer_append_k(ik_, false, b.kgamma, b.kbias, idx_view, pos, n, d.indexer_eps, s, err, dyn_pos))
         return false;
     if (keys_only)
         return true;
-    if (!linear(b.wq, x_, q_, n, err, nullptr, xq_ptr))
+    if (!linear(b.wq, x_, q_, n, err, nullptr, xq_ptr, xr))
         return false;
     const int32_t* selection = nullptr;
     if (pos + n > topk) {
@@ -121,8 +325,8 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
         for (uint32_t t = 0; t < n; t += srows) {
             const uint32_t rows = std::min(srows, n - t);
             auto select = [&] {
-                const bool by_row = n == 1 || verifying_;
-                if (!by_row || pos + n < kTiledSelectMinSeq)
+                const bool use_tiled_select = (n == 1 || verifying_);
+                if (!use_tiled_select || pos + n < kTiledSelectMinSeq)
                     return dsa_indexer_topk_select(scores_, max_ctx(), selected_ + size_t(t) * topk, pos + t, rows,
                                                    topk, s, err);
                 for (uint32_t j = 0; j < rows; ++j) {
@@ -136,7 +340,7 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
                 }
                 return true;
             };
-            if (!dsa_indexer_score_fp8(fp8_ + size_t(t) * heads * 128, scaled_ + size_t(t) * heads, b.index, scores_,
+            if (!dsa_indexer_score_fp8(fp8_ + size_t(t) * heads * 128, scaled_ + size_t(t) * heads, idx_view, scores_,
                                        max_ctx(), pos + t, rows, heads, topk, s, err) ||
                 !select())
                 return false;
@@ -146,51 +350,77 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
     if (n == 1 || verifying_) {
         if (dyn_pos != nullptr) {
             const uint32_t splits = (dsa_graph_mode_ == 2u) ? kDsaSplits : 1u;
-            if (!dsa_mqa_decode(q_, false, b.kv, nullptr, out_, false, pos, n, d.n_heads, topk,
+            if (!dsa_mqa_decode(q_, false, kv_view, nullptr, out_, false, pos, n, d.n_heads, topk,
                                 kDsaDefaultSoftmaxScale, split_, splits, s, err, dyn_pos))
                 return false;
         } else {
             // A window crossing the split threshold needs both single-token reduction orders.
             const uint32_t prefix = pos < kDsaSplitMinPos ? std::min(n, kDsaSplitMinPos - pos) : 0u;
-            if (prefix && !dsa_mqa_decode(q_, false, b.kv, selection, out_, false, pos, prefix, d.n_heads, topk,
+            if (prefix && !dsa_mqa_decode(q_, false, kv_view, selection, out_, false, pos, prefix, d.n_heads, topk,
                                           kDsaDefaultSoftmaxScale, split_, 1, s, err))
                 return false;
             if (prefix < n) {
                 const size_t offset = size_t(prefix) * d.n_heads * kDsaHeadDim;
                 const auto* indices = selection ? selection + size_t(prefix) * topk : nullptr;
-                if (!dsa_mqa_decode(q_ + offset, false, b.kv, indices, out_ + offset, false, pos + prefix, n - prefix,
+                if (!dsa_mqa_decode(q_ + offset, false, kv_view, indices, out_ + offset, false, pos + prefix, n - prefix,
                                     d.n_heads, topk, kDsaDefaultSoftmaxScale, split_, kDsaSplits, s, err))
                     return false;
             }
         }
-    } else if (!dsa_mqa_prefill(q_, false, b.kv, selection, out_, false, pos, n, d.n_heads, topk,
+    } else if (!dsa_mqa_prefill(q_, false, kv_view, selection, out_, false, pos, n, d.n_heads, topk,
                                 kDsaDefaultSoftmaxScale, bulk_n_ ? kv_ws_ : nullptr, s, err))
         return false;
+    if (b.wo.rht128) {
+        if (!gpu::rht128_rotate_f32(out_, out_, n, b.wo.cols, s, err))
+            return false;
+        return linear(b.wo, out_, delta_, n, err, nullptr, nullptr, out_);
+    }
     return linear(b.wo, out_, delta_, n, err);
 }
 
 bool Mistral5Engine::route(const Block& b, const float* x, uint32_t layer, uint32_t n, std::string& err) {
+    if (&b == &mtp_ && mtp_hot_quant_active_ && mtp_hot_plan_.format != MtpExpertQuantFormat::MxFp4)
+        return mtp_route_hot_q2_q3(x, err);
     if (gpu_route_ && (n == 1 || verifying_))
         return queue_experts(b, x, layer, n, err);
-    // Row-wise host verification copies only FP32 shortcut rows. MTP uses its own RMSNorm.
-    gpu::Q8_1Vec rq{};
-    if (n == 1 && !verifying_ && &b != &mtp_ && x == route_x_ && route_x_q8_buf_ && gpu::q6_dp4a_enabled())
-        rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, 1, cfg_.dim, false);
     auto& m = cfg_.moe;
-    auto space =
+    gpu::Q8_1Vec rq{};
+    const gpu::Q8_1Vec* rq_ptr = nullptr;
+    if (&b != &mtp_ && x == route_x_ && !bulk_n_ && route_x_q8_buf_ && gpu::q6_dp4a_enabled() &&
+        (n == 1u || (verifying_ && n <= 8u))) {
+        rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, n, cfg_.dim, false);
+        rq_ptr = &rq;
+    }
+    const float* rx_rht = (&b != &mtp_ && x == route_x_ && !bulk_n_) ? route_x_rht_ : nullptr;
+    const auto space =
         m.router_bias_space == RouterBiasSpace::Score ? ops::RouterBiasSpace::Score : ops::RouterBiasSpace::Logit;
+    const size_t need_pairs = static_cast<size_t>(n) * m.top_k;
+    if (weights_.size() < need_pairs)
+        weights_.resize(need_pairs);
     if (!ops::router_gemv_topk_m5(b.gate, b.bias, x, router_, routes_, route_w_, n, m.num_experts, m.top_k, cfg_.dim,
                                   space, m.routed_scale, stream_, err) ||
-        !linear(b.down, x, latent_, n, err, stream_, &rq) ||
-        !cuda_copy_d2h_async(ids_.data(), routes_, 4 * n * m.top_k, stream_, err))
+        !linear(b.down, x, latent_, n, err, stream_, rq_ptr, rx_rht) ||
+        !cuda_copy_d2h_async(ids_.data(), routes_, 4ull * need_pairs, stream_, err))
         return false;
-    if (n == 1 &&
-        (!cuda_copy_d2h_async(weights_.data(), route_w_, 4 * m.top_k, stream_, err) ||
-         (!dma_ && !cuda_copy_d2h_async(host_x_.data(), latent_, 4 * m.expert_latent_dim, stream_, err))))
-        return false;
+    const bool use_hybrid_batch = three_tier_compact_ || (verifying_ && !gpu_route_);
+    if (use_hybrid_batch || n == 1u) {
+        if (!cuda_copy_d2h_async(weights_.data(), route_w_, 4ull * need_pairs, stream_, err))
+            return false;
+        const uint32_t tile_cap = std::max<uint32_t>(1u, std::min<uint32_t>(window_rows(), gpu::kCpuMxfp4MaxVerifyBatch));
+        const bool need_host_x = (three_tier_compact_ || !dma_ || dma_cpu_miss_) && (n <= tile_cap);
+        if (need_host_x) {
+            const size_t need_x = static_cast<size_t>(n) * m.expert_latent_dim;
+            if (host_x_.size() < need_x)
+                host_x_.resize(need_x);
+            if (!cuda_copy_d2h_async(host_x_.data(), latent_, 4ull * need_x, stream_, err))
+                return false;
+        }
+    }
     if (!cuda_stream_sync(stream_, err))
         return false;
-    auto base = cfg_.expert_slot_id(layer, 0);
+    const uint32_t base = cfg_.expert_slot_id(layer, 0);
+    if (use_hybrid_batch)
+        return route_hybrid_verify(base, layer, n, err);
     for (uint32_t j = 0; j < n * m.top_k; j++) {
         if (uint32_t(ids_[j]) >= m.num_experts) {
             err = "invalid router index";
@@ -202,6 +432,478 @@ bool Mistral5Engine::route(const Block& b, const float* x, uint32_t layer, uint3
             ++stats_.expert_cache_misses;
     }
     return n == 1 ? decode_experts(base, err) : grouped_experts(base, n, err);
+}
+
+bool Mistral5Engine::route_hybrid_verify(uint32_t base, uint32_t layer, uint32_t n, std::string& err) {
+    const auto& m = cfg_.moe;
+    const uint32_t k = m.top_k;
+    const uint32_t E = m.num_experts;
+    const uint32_t L = layout_.latent_dim;
+    const uint32_t I = layout_.expert_hidden_dim;
+    const uint32_t tile_cap = std::max<uint32_t>(1u, std::min<uint32_t>(window_rows(), gpu::kCpuMxfp4MaxVerifyBatch));
+    const bool single_tile = (n <= tile_cap);
+    auto s = moe_aux_stream_;
+    auto& sc = round_scratch();
+
+    if (three_tier_compact_ && ram_resident_mask_.size() < E)
+        ram_resident_mask_.resize(E);
+
+    for (uint32_t t = 0u; t < n; t += tile_cap) {
+        const uint32_t rows = std::min(tile_cap, n - t);
+        const uint32_t pairs = rows * k;
+        const int32_t* ids_tile = ids_.data() + static_cast<size_t>(t) * k;
+        const float* weights_tile = weights_.data() + static_cast<size_t>(t) * k;
+
+        if (!single_tile && (three_tier_compact_ || !dma_ || dma_cpu_miss_)) {
+            const size_t need_x = static_cast<size_t>(rows) * L;
+            if (host_x_.size() < need_x)
+                host_x_.resize(need_x);
+            if (!cuda_copy_d2h_async(host_x_.data(), latent_ + static_cast<size_t>(t) * L, 4ull * need_x, stream_,
+                                     err) ||
+                !cuda_stream_sync(stream_, err))
+                return false;
+        }
+
+        const uint8_t* ram_mask_ptr = nullptr;
+        if (three_tier_compact_) {
+            for (uint32_t e = 0u; e < E; ++e)
+                ram_resident_mask_[e] = (tier_mgr_.tier_of(base + e) == extensa::kit::ExpertTier::Ram) ? 1u : 0u;
+            ram_mask_ptr = ram_resident_mask_.data();
+        }
+
+        if (!plan_hybrid_verify_routes(rows, k, E, ids_tile, weights_tile, slots_.data() + base, ram_mask_ptr,
+                                       hybrid_route_plan_, err))
+            return false;
+
+        if (three_tier_compact_) {
+            tier_mgr_.classify_layer_picks(layer, ids_tile, pairs, sc.vram_hits, sc.ram_hits, sc.ssd_misses);
+        }
+
+        stats_.expert_cache_hits += hybrid_route_plan_.gpu_hit_pairs;
+        stats_.expert_cache_misses += hybrid_route_plan_.cpu_miss_pairs;
+        stats_.decode_expert_hits += hybrid_route_plan_.gpu_hit_pairs;
+        stats_.decode_expert_misses += hybrid_route_plan_.cpu_miss_pairs;
+
+        // 1. Launch GPU-resident hits FIRST on moe_aux_stream_ so they overlap NVMe + CPU misses + mixer!
+        const uint32_t u_gpu = static_cast<uint32_t>(hybrid_route_plan_.gpu_unique_slots.size());
+        const uint32_t gpu_pairs = hybrid_route_plan_.gpu_hit_pairs;
+        float* gpu_dst = gpu_ + static_cast<size_t>(t) * L;
+        const float* lat_src = latent_ + static_cast<size_t>(t) * L;
+
+        if (u_gpu > 0u && gpu_pairs > 0u) {
+            sc.inv_pair_pos.assign(pairs, 0u);
+            sc.hit_weights.assign(pairs, 0.0f);
+            for (uint32_t dst = 0u; dst < gpu_pairs; ++dst) {
+                const uint32_t tok = hybrid_route_plan_.gpu_pair_tok[dst];
+                const uint32_t k_ord = hybrid_route_plan_.gpu_pair_pos[dst];
+                const uint32_t orig = tok * k + k_ord;
+                sc.inv_pair_pos[orig] = dst;
+                sc.hit_weights[orig] = hybrid_route_plan_.gpu_pair_w[dst];
+            }
+            if (!cuda_copy_h2d_async(unique_, hybrid_route_plan_.gpu_unique_slots.data(),
+                                     sizeof(const uint8_t*) * u_gpu, s, err) ||
+                !cuda_copy_h2d_async(off_, hybrid_route_plan_.gpu_unique_off.data(), sizeof(uint32_t) * u_gpu, s, err) ||
+                !cuda_copy_h2d_async(count_, hybrid_route_plan_.gpu_unique_cnt.data(), sizeof(uint32_t) * u_gpu, s,
+                                     err) ||
+                !cuda_copy_h2d_async(pair_tok_, hybrid_route_plan_.gpu_pair_tok.data(), sizeof(uint32_t) * gpu_pairs, s,
+                                     err) ||
+                !cuda_copy_h2d_async(pair_pos_, sc.inv_pair_pos.data(), sizeof(uint32_t) * pairs, s, err) ||
+                !cuda_copy_h2d_async(pair_w_, sc.hit_weights.data(), sizeof(float) * pairs, s, err) ||
+                !gpu::mxfp4_experts_grouped_decode_tc(unique_, off_, count_, u_gpu, pair_tok_, pair_pos_, pair_w_,
+                                                      lat_src, experts_, gpu_dst, rows, k, layout_,
+                                                      cfg_.squared_relu_tanh_clamp_scale, s, err, true, nullptr))
+                return false;
+        } else {
+            if (!cuda_memset_zero_async(gpu_dst, 4ull * rows * L, s, err))
+                return false;
+        }
+
+        // 2. Execute cold misses (3-tier Compact RAM + batched NVMe cold reader, or legacy raw host fallback).
+        const uint32_t u_cpu = static_cast<uint32_t>(hybrid_route_plan_.cpu_unique_experts.size());
+        if (u_cpu > 0u) {
+            if (three_tier_compact_) {
+                if (!hybrid_route_plan_.nvme_unique_experts.empty()) {
+                    const uint32_t n_miss = static_cast<uint32_t>(hybrid_route_plan_.nvme_unique_experts.size());
+                    miss_gids_scratch_.resize(n_miss);
+                    for (uint32_t i = 0u; i < n_miss; ++i)
+                        miss_gids_scratch_[i] = base + hybrid_route_plan_.nvme_unique_experts[i];
+                    const auto t_nvme0 = SteadyClock::now();
+                    if (!tier_mgr_.fetch_and_admit_cold_misses(cold_reader_, miss_gids_scratch_.data(), n_miss,
+                                                               miss_handles_scratch_, err))
+                        return false;
+                    sc.nvme_miss_ms +=
+                        std::chrono::duration<double, std::milli>(SteadyClock::now() - t_nvme0).count();
+                    round_ssd_misses_ += n_miss;
+                }
+                cpu_compact_ptrs_.resize(u_cpu);
+                for (uint32_t u = 0u; u < u_cpu; ++u) {
+                    const uint32_t gid = base + hybrid_route_plan_.cpu_unique_experts[u];
+                    const uint8_t* ptr = tier_mgr_.ram_record_ptr(gid);
+                    if (!ptr) {
+                        // Tiny-arena safety net: re-admit if a concurrent batch exceeded arena capacity.
+                        if (!tier_mgr_.fetch_and_admit_cold_misses(cold_reader_, &gid, 1u, miss_handles_scratch_, err))
+                            return false;
+                        ptr = tier_mgr_.ram_record_ptr(gid);
+                        if (!ptr) {
+                            err = "route_hybrid_verify: compact RAM pointer missing after admission";
+                            return false;
+                        }
+                    }
+                    cpu_compact_ptrs_[u] = ptr;
+                }
+
+                const size_t out_floats = static_cast<size_t>(rows) * L;
+                if (partial_.size() < out_floats)
+                    partial_.resize(out_floats);
+
+                if (single_tile && u_cpu <= gpu::kCpuMxfp4MaxGroupedExperts) {
+                    sc.cpu_submit_ts = SteadyClock::now();
+                    sc.cpu_timer_active = true;
+                    cpu_.submit_grouped_compact(
+                        cpu_compact_ptrs_.data(), hybrid_route_plan_.cpu_unique_off.data(),
+                        hybrid_route_plan_.cpu_unique_cnt.data(), u_cpu, hybrid_route_plan_.cpu_pair_tok.data(),
+                        hybrid_route_plan_.cpu_pair_w.data(), host_x_.data(), partial_.data(), rows, L, I,
+                        cfg_.squared_relu_tanh_clamp_scale);
+                    cpu_pending_ = true;
+                    if (serial_) {
+                        cpu_.wait();
+                        sc.finish_cpu_timer();
+                    }
+                } else {
+                    const auto t_cpu0 = SteadyClock::now();
+                    std::fill_n(partial_.data(), out_floats, 0.0f);
+                    sc.cpu_chunk_partial.resize(out_floats);
+                    for (uint32_t u0 = 0u; u0 < u_cpu; u0 += gpu::kCpuMxfp4MaxGroupedExperts) {
+                        const uint32_t uc = std::min(gpu::kCpuMxfp4MaxGroupedExperts, u_cpu - u0);
+                        float* chunk_dst = (u0 == 0u) ? partial_.data() : sc.cpu_chunk_partial.data();
+                        cpu_.compute_grouped_compact(
+                            cpu_compact_ptrs_.data() + u0, hybrid_route_plan_.cpu_unique_off.data() + u0,
+                            hybrid_route_plan_.cpu_unique_cnt.data() + u0, uc,
+                            hybrid_route_plan_.cpu_pair_tok.data(), hybrid_route_plan_.cpu_pair_w.data(),
+                            host_x_.data(), chunk_dst, rows, L, I, cfg_.squared_relu_tanh_clamp_scale);
+                        if (u0 > 0u) {
+                            for (size_t i = 0u; i < out_floats; ++i)
+                                partial_[i] += sc.cpu_chunk_partial[i];
+                        }
+                    }
+                    sc.cpu_miss_ms +=
+                        std::chrono::duration<double, std::milli>(SteadyClock::now() - t_cpu0).count();
+                    if (single_tile) {
+                        cpu_pending_ = true;
+                    } else {
+                        // Tiled short-prefill fallback: fold CPU partial into gpu_dst in exact FP32.
+                        sc.gpu_tile_host.resize(out_floats);
+                        if (!cuda_stream_sync(s, err) ||
+                            !cuda_copy_d2h_async(sc.gpu_tile_host.data(), gpu_dst, 4ull * out_floats, s, err) ||
+                            !cuda_stream_sync(s, err))
+                            return false;
+                        for (size_t i = 0u; i < out_floats; ++i)
+                            sc.gpu_tile_host[i] += partial_[i];
+                        if (!cuda_copy_h2d_async(gpu_dst, sc.gpu_tile_host.data(), 4ull * out_floats, s, err))
+                            return false;
+                    }
+                }
+            } else {
+                // Legacy non-3-tier hybrid verify (!gpu_route_, raw canonical host slots in host_).
+                const bool cpu_miss = !dma_ || dma_cpu_miss_;
+                if (cpu_miss) {
+                    if (dma_ && lru_ && !cuda_stream_sync(evict_stream_, err))
+                        return false;
+                    const size_t out_floats = static_cast<size_t>(rows) * L;
+                    if (partial_.size() < out_floats)
+                        partial_.resize(out_floats);
+                    std::fill_n(partial_.data(), out_floats, 0.0f);
+                    sc.cpu_chunk_partial.resize(L);
+                    const auto t_cpu0 = SteadyClock::now();
+                    for (uint32_t row = 0u; row < rows; ++row) {
+                        uint32_t rmiss = 0u;
+                        for (uint32_t j = 0u; j < k; ++j) {
+                            const uint32_t id = base + static_cast<uint32_t>(ids_tile[row * k + j]);
+                            if (!slots_[id]) {
+                                cold_[rmiss] = id;
+                                miss_weights_[rmiss++] = weights_tile[row * k + j];
+                            }
+                        }
+                        if (rmiss == 0u)
+                            continue;
+                        if (!stage_slots(rmiss, nullptr, err))
+                            return false;
+                        cpu_.compute_experts(misses_.data(), layout_.slot_bytes, miss_weights_.data(), rmiss,
+                                             host_x_.data() + static_cast<size_t>(row) * L,
+                                             partial_.data() + static_cast<size_t>(row) * L, 1u, L, I,
+                                             cfg_.squared_relu_tanh_clamp_scale);
+                    }
+                    sc.cpu_miss_ms +=
+                        std::chrono::duration<double, std::milli>(SteadyClock::now() - t_cpu0).count();
+                    if (single_tile) {
+                        cpu_pending_ = true;
+                    } else {
+                        sc.gpu_tile_host.resize(out_floats);
+                        if (!cuda_stream_sync(s, err) ||
+                            !cuda_copy_d2h_async(sc.gpu_tile_host.data(), gpu_dst, 4ull * out_floats, s, err) ||
+                            !cuda_stream_sync(s, err))
+                            return false;
+                        for (size_t i = 0u; i < out_floats; ++i)
+                            sc.gpu_tile_host[i] += partial_[i];
+                        if (!cuda_copy_h2d_async(gpu_dst, sc.gpu_tile_host.data(), 4ull * out_floats, s, err))
+                            return false;
+                    }
+                } else {
+                    // Pure DMA without gpu_route_: stage cold experts in <= top_k waves via grouped decode TC.
+                    for (uint32_t u0 = 0u; u0 < u_cpu; u0 += k) {
+                        const uint32_t uc = std::min(k, u_cpu - u0);
+                        for (uint32_t c = 0u; c < uc; ++c)
+                            cold_[c] = base + hybrid_route_plan_.cpu_unique_experts[u0 + c];
+                        if (u0 > 0u && !cuda_stream_sync(s, err))
+                            return false;
+                        if (!stage_slots(uc, copy_stream_, err) ||
+                            !cuda_event_record(ready_, copy_stream_, err) ||
+                            !cuda_stream_wait_event(s, ready_, err))
+                            return false;
+                        uint32_t wave_pairs = 0u;
+                        sc.inv_pair_pos.assign(pairs, 0u);
+                        sc.hit_weights.assign(pairs, 0.0f);
+                        std::array<const uint8_t*, gpu::kCpuMxfp4MaxExperts> w_slots{};
+                        std::array<uint32_t, gpu::kCpuMxfp4MaxExperts> w_off{};
+                        std::array<uint32_t, gpu::kCpuMxfp4MaxExperts> w_cnt{};
+                        sc.wave_pair_tok.clear();
+                        for (uint32_t c = 0u; c < uc; ++c) {
+                            w_slots[c] = lru_ ? spare_vram_[c] : (stage_ + c * layout_.slot_bytes);
+                            w_off[c] = wave_pairs;
+                            const uint32_t orig_off = hybrid_route_plan_.cpu_unique_off[u0 + c];
+                            const uint32_t cnt = hybrid_route_plan_.cpu_unique_cnt[u0 + c];
+                            w_cnt[c] = cnt;
+                            const uint32_t eid = hybrid_route_plan_.cpu_unique_experts[u0 + c];
+                            for (uint32_t i = 0u; i < cnt; ++i) {
+                                const uint32_t tok = hybrid_route_plan_.cpu_pair_tok[orig_off + i];
+                                sc.wave_pair_tok.push_back(tok);
+                                for (uint32_t kk = 0u; kk < k; ++kk) {
+                                    if (static_cast<uint32_t>(ids_tile[tok * k + kk]) == eid &&
+                                        sc.hit_weights[tok * k + kk] == 0.0f) {
+                                        sc.inv_pair_pos[tok * k + kk] = wave_pairs;
+                                        sc.hit_weights[tok * k + kk] = hybrid_route_plan_.cpu_pair_w[orig_off + i];
+                                        break;
+                                    }
+                                }
+                                ++wave_pairs;
+                            }
+                        }
+                        if (wave_pairs > 0u) {
+                            const bool zero_wave = (u0 == 0u && gpu_pairs == 0u);
+                            if (!cuda_copy_h2d_async(unique_, w_slots.data(), sizeof(const uint8_t*) * uc, s, err) ||
+                                !cuda_copy_h2d_async(off_, w_off.data(), sizeof(uint32_t) * uc, s, err) ||
+                                !cuda_copy_h2d_async(count_, w_cnt.data(), sizeof(uint32_t) * uc, s, err) ||
+                                !cuda_copy_h2d_async(pair_tok_, sc.wave_pair_tok.data(),
+                                                     sizeof(uint32_t) * wave_pairs, s, err) ||
+                                !cuda_copy_h2d_async(pair_pos_, sc.inv_pair_pos.data(), sizeof(uint32_t) * pairs, s,
+                                                     err) ||
+                                !cuda_copy_h2d_async(pair_w_, sc.hit_weights.data(), sizeof(float) * pairs, s, err) ||
+                                !gpu::mxfp4_experts_grouped_decode_tc(
+                                    unique_, off_, count_, uc, pair_tok_, pair_pos_, pair_w_, lat_src, experts_,
+                                    gpu_dst, rows, k, layout_, cfg_.squared_relu_tanh_clamp_scale, s, err, zero_wave,
+                                    nullptr))
+                                return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return cuda_event_record(done_, s, err) && (!serial_ || cuda_event_sync(done_, err));
+}
+
+bool Mistral5Engine::run_tail_promotions(std::string& err) {
+    if (!three_tier_compact_ || tier_mgr_.active_vram_slots() == 0u || !cache_.base())
+        return true;
+    tier_mgr_.plan_tail_promotions(round_ssd_misses_, promo_moves_);
+    if (promo_moves_.empty())
+        return true;
+    // Idle-tail invariant (DEAD_ENDS #2): wait for all MoE work to finish before touching VRAM slots.
+    if (!cuda_stream_sync(moe_aux_stream_, err))
+        return false;
+
+    struct ValidPromo {
+        extensa::kit::PromotionMove mv;
+        uint32_t live_handle;
+        uint8_t expanded{0u};
+    };
+    std::array<ValidPromo, 16u> batch{};
+    uint32_t batch_cnt = 0u;
+    const uint32_t active_slots = tier_mgr_.active_vram_slots();
+    for (const auto& mv : promo_moves_) {
+        if (batch_cnt >= batch.size())
+            break;
+        if (mv.promote_gid >= slots_.size() || mv.vram_slot >= active_slots)
+            continue;
+        if (tier_mgr_.tier_of(mv.promote_gid) != extensa::kit::ExpertTier::Ram)
+            continue;
+        if (mv.evict_gid >= 0) {
+            const uint32_t ev_u = static_cast<uint32_t>(mv.evict_gid);
+            if (ev_u >= slots_.size() ||
+                tier_mgr_.tier_of(ev_u) != extensa::kit::ExpertTier::Vram ||
+                tier_mgr_.vram_slot_of(ev_u) != static_cast<int32_t>(mv.vram_slot) ||
+                (ev_u < pinned_slot_.size() && pinned_slot_[ev_u] != 0u))
+                continue;
+        }
+        bool dup = false;
+        for (uint32_t k = 0u; k < batch_cnt; ++k) {
+            if (batch[k].mv.promote_gid == mv.promote_gid || batch[k].mv.vram_slot == mv.vram_slot) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup)
+            continue;
+        const uint32_t live_handle = tier_mgr_.ram_handle_of(mv.promote_gid);
+        if (live_handle == extensa::kit::CompactRamArena::kInvalidSlot)
+            continue;
+        batch[batch_cnt++] = ValidPromo{mv, live_handle, 0u};
+    }
+    if (batch_cnt == 0u)
+        return true;
+
+    // Expand all validated promotion candidates in parallel into pinned staging (or fallback buffer).
+    uint8_t* expand_base = nullptr;
+    const size_t need_bytes = static_cast<size_t>(batch_cnt) * layout_.slot_bytes;
+    if (bulk_compact_stage_.host_base() && batch_cnt <= kBulkStage) {
+        if (!cuda_stream_sync(copy_stream_, err))
+            return false;
+        expand_base = bulk_compact_stage_.host_base();
+    } else {
+        if (promo_expand_buf_.size() < need_bytes)
+            promo_expand_buf_.resize(need_bytes);
+        expand_base = promo_expand_buf_.data();
+    }
+
+    cold_reader_.parallel_for(batch_cnt, [&](uint32_t i) {
+        uint8_t* dst = expand_base + static_cast<size_t>(i) * layout_.slot_bytes;
+        if (tier_mgr_.ram_arena().expand_to_canonical(batch[i].live_handle, dst, layout_.slot_bytes))
+            batch[i].expanded = 1u;
+    });
+
+    auto& sc = round_scratch();
+    // Fast path (demote_to_ssd == true, all 8/12/16 GB tiers): pipeline all H2D copies in one sync!
+    bool any_demote_to_ram = false;
+    for (uint32_t i = 0u; i < batch_cnt; ++i) {
+        if (batch[i].expanded && batch[i].mv.evict_gid >= 0 && batch[i].mv.demote_evicted_to_ram) {
+            any_demote_to_ram = true;
+            break;
+        }
+    }
+
+    if (!any_demote_to_ram) {
+        uint32_t queued = 0u;
+        for (uint32_t i = 0u; i < batch_cnt; ++i) {
+            if (!batch[i].expanded)
+                continue;
+            uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(batch[i].mv.vram_slot) * layout_.slot_bytes;
+            const uint8_t* host_src = expand_base + static_cast<size_t>(i) * layout_.slot_bytes;
+            if (!cuda_copy_h2d_async(vram_dst, host_src, layout_.slot_bytes, copy_stream_, err)) {
+                for (uint32_t j = 0u; j <= i; ++j) {
+                    if (batch[j].expanded && batch[j].mv.evict_gid >= 0 &&
+                        static_cast<size_t>(batch[j].mv.evict_gid) < slots_.size())
+                        slots_[static_cast<size_t>(batch[j].mv.evict_gid)] = nullptr;
+                }
+                slots_dirty_ = true;
+                return false;
+            }
+            ++queued;
+        }
+        if (queued == 0u)
+            return true;
+        if (!cuda_stream_sync(copy_stream_, err)) {
+            for (uint32_t j = 0u; j < batch_cnt; ++j) {
+                if (batch[j].expanded && batch[j].mv.evict_gid >= 0 &&
+                    static_cast<size_t>(batch[j].mv.evict_gid) < slots_.size())
+                    slots_[static_cast<size_t>(batch[j].mv.evict_gid)] = nullptr;
+            }
+            slots_dirty_ = true;
+            return false;
+        }
+        for (uint32_t i = 0u; i < batch_cnt; ++i) {
+            if (!batch[i].expanded)
+                continue;
+            auto live_mv = batch[i].mv;
+            live_mv.ram_handle = batch[i].live_handle;
+            uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(live_mv.vram_slot) * layout_.slot_bytes;
+            if (!tier_mgr_.commit_promotion(live_mv, nullptr, 0u)) {
+                for (uint32_t j = i; j < batch_cnt; ++j) {
+                    if (batch[j].expanded && batch[j].mv.evict_gid >= 0 &&
+                        static_cast<size_t>(batch[j].mv.evict_gid) < slots_.size())
+                        slots_[static_cast<size_t>(batch[j].mv.evict_gid)] = nullptr;
+                }
+                slots_dirty_ = true;
+                err = "run_tail_promotions: commit_promotion failed after VRAM slot overwrite";
+                return false;
+            }
+            if (live_mv.evict_gid >= 0 && static_cast<size_t>(live_mv.evict_gid) < slots_.size())
+                slots_[static_cast<size_t>(live_mv.evict_gid)] = nullptr;
+            slots_[live_mv.promote_gid] = vram_dst;
+            slots_dirty_ = true;
+        }
+        return true;
+    }
+
+    // Rare path (!demote_to_ssd, 32 GB+ host holding all experts): D2H + compact demote per move.
+    for (uint32_t i = 0u; i < batch_cnt; ++i) {
+        if (!batch[i].expanded)
+            continue;
+        const auto& mv = batch[i].mv;
+        // Re-verify RAM residency & handle before touching VRAM: a prior iteration's
+        // commit_promotion -> admit_compact_to_ram(ev_gid) may drain a chunk containing mv.promote_gid.
+        if (tier_mgr_.tier_of(mv.promote_gid) != extensa::kit::ExpertTier::Ram)
+            continue;
+        const uint32_t live_handle = tier_mgr_.ram_handle_of(mv.promote_gid);
+        if (live_handle == extensa::kit::CompactRamArena::kInvalidSlot)
+            continue;
+        if (mv.evict_gid >= 0) {
+            const uint32_t ev_u = static_cast<uint32_t>(mv.evict_gid);
+            if (tier_mgr_.tier_of(ev_u) != extensa::kit::ExpertTier::Vram ||
+                tier_mgr_.vram_slot_of(ev_u) != static_cast<int32_t>(mv.vram_slot) ||
+                (ev_u < pinned_slot_.size() && pinned_slot_[ev_u] != 0u))
+                continue;
+        }
+        uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(mv.vram_slot) * layout_.slot_bytes;
+        const uint8_t* host_src = expand_base + static_cast<size_t>(i) * layout_.slot_bytes;
+        const uint8_t* evicted_compact_ptr = nullptr;
+        size_t evicted_compact_bytes = 0u;
+        if (mv.evict_gid >= 0 && mv.demote_evicted_to_ram) {
+            if (sc.evict_raw_buf.size() < layout_.slot_bytes)
+                sc.evict_raw_buf.resize(layout_.slot_bytes);
+            const size_t max_rec = gpu::compact_mxfp4_max_bytes(layout_.latent_dim, layout_.expert_hidden_dim);
+            if (sc.evict_compact_buf.size() < max_rec)
+                sc.evict_compact_buf.resize(max_rec);
+            if (!cuda_copy_d2h(sc.evict_raw_buf.data(), vram_dst, layout_.slot_bytes, err))
+                return false;
+            evicted_compact_bytes = gpu::compact_mxfp4_encode(
+                sc.evict_raw_buf.data(), layout_.latent_dim, layout_.expert_hidden_dim, sc.evict_compact_buf.data(),
+                sc.evict_compact_buf.size());
+            if (evicted_compact_bytes > 0u)
+                evicted_compact_ptr = sc.evict_compact_buf.data();
+        }
+        if (!cuda_copy_h2d_async(vram_dst, host_src, layout_.slot_bytes, copy_stream_, err) ||
+            !cuda_stream_sync(copy_stream_, err)) {
+            if (mv.evict_gid >= 0 && static_cast<size_t>(mv.evict_gid) < slots_.size())
+                slots_[static_cast<size_t>(mv.evict_gid)] = nullptr;
+            slots_dirty_ = true;
+            return false;
+        }
+        auto live_mv = mv;
+        live_mv.ram_handle = live_handle;
+        if (!tier_mgr_.commit_promotion(live_mv, evicted_compact_ptr, evicted_compact_bytes)) {
+            if (mv.evict_gid >= 0 && static_cast<size_t>(mv.evict_gid) < slots_.size())
+                slots_[static_cast<size_t>(mv.evict_gid)] = nullptr;
+            slots_dirty_ = true;
+            err = "run_tail_promotions: commit_promotion failed after VRAM slot overwrite";
+            return false;
+        }
+        if (mv.evict_gid >= 0 && static_cast<size_t>(mv.evict_gid) < slots_.size())
+            slots_[static_cast<size_t>(mv.evict_gid)] = nullptr;
+        slots_[mv.promote_gid] = vram_dst;
+        slots_dirty_ = true;
+    }
+    return true;
 }
 
 // A null destination stream means the CPU consumes the cold slots directly.
@@ -311,23 +1013,13 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
     const uint32_t k = m.top_k;
     const auto space =
         m.router_bias_space == RouterBiasSpace::Score ? ops::RouterBiasSpace::Score : ops::RouterBiasSpace::Logit;
-    // Hybrid cold-miss mode (EXTENSA_M5_DMA_CPU_MISS): cold experts are computed on the CPU pool
-    // next to GPU-resident hits, so GPU-resolved routing - which stalls the GPU on PCIe weight
-    // DMA - is retired. From the next route() call on, single tokens take the host-routed path
-    // (and verify windows go row by row) exactly like plain hybrid mode, while the pinned host
-    // store and the VRAM expert cache keep serving hits. Re-enter route() with GPU routing disabled.
-    // Never fires mid-verify-window: windows route all rows at once (n > 1), and flipping
-    // gpu_route_ between blocks would mismatch the route_x_/shortcut_rows_ prep buffers.
     if (dma_cpu_miss_ && n == 1 && !verifying_ && cpu_.num_threads()) {
         if (capturing_) {
-            // Host routing synchronizes the stream, which capture forbids; run_graph() disables
-            // graphs and re-runs the blocks eagerly, where route() takes the host branch.
             gpu_route_ = false;
             graph_ = verify_graph_ = false;
             err = "hybrid CPU cold-miss decode cannot run inside CUDA graph capture";
             return false;
         }
-        // Drain routes queued under GPU-resolved routing before retiring it (normally empty).
         if (!serve_routes(0, true, err))
             return false;
         gpu_route_ = false;
@@ -336,12 +1028,8 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
     }
     auto s = moe_aux_stream_;
     const bool resident_layer = layer < fully_resident_.size() && fully_resident_[layer] != 0u;
-    // A captured layer is queued by run_graph() each time it is launched.
-    // Fully-resident pinned layers resolve directly in VRAM via dev_slots_ and skip the host mailbox entirely.
     if (!capturing_) {
         if (!resident_layer) {
-            // The mailbox holds one route: serve this layer's previous one before posting the next.
-            // A verify window launches several times more kernels per layer.
             const size_t limit = (n <= kVerifyGraphMaxBatch ? kMaxQueuedRoutes : kMaxQueuedRoutes / 2) - 1;
             const size_t keep = mailbox_.keep_budget_for_layer(layer, limit);
             if (!serve_routes(keep, true, err))
@@ -353,14 +1041,15 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
     gpu::Q8_1Vec rq{};
     const gpu::Q8_1Vec* rq_ptr = nullptr;
     if (&b != &mtp_ && x == route_x_ && !bulk_n_ && route_x_q8_buf_ && gpu::q6_dp4a_enabled() &&
-        (n == 1u || (verifying_ && n <= 8u)) && !(verifying_ && !gpu_route_)) {
+        (n == 1u || (verifying_ && n <= 8u))) {
         rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, n, cfg_.dim, false);
         rq_ptr = &rq;
     }
+    const float* rx_rht = (&b != &mtp_ && x == route_x_ && !bulk_n_) ? route_x_rht_ : nullptr;
     if (!cuda_event_record(ready_, stream_, err) || !cuda_stream_wait_event(s, ready_, err) ||
         !ops::router_gemv_topk_m5(b.gate, b.bias, x, router_, routes_, route_w_, n, m.num_experts, k, cfg_.dim, space,
                                   m.routed_scale, s, err) ||
-        !linear(b.down, x, latent_, n, err, s, rq_ptr))
+        !linear(b.down, x, latent_, n, err, s, rq_ptr, rx_rht))
         return false;
     uint32_t* mailbox_ptr = resident_layer ? dev_dummy_mail_ : mailbox_.dev_slot(layer);
     uint32_t* control_ptr = resident_layer ? dev_dummy_ctrl_ : mailbox_.dev_control();
@@ -468,6 +1157,11 @@ bool Mistral5Engine::finish_sync(std::string& err) {
 
 // Release kernels still waiting for an expert after a failure, so that stream syncs cannot hang.
 void Mistral5Engine::abort_routes() {
+    if (cpu_pending_) {
+        cpu_.wait();
+        cpu_pending_ = false;
+        round_scratch().finish_cpu_timer();
+    }
     if (!gpu_route_)
         return;
     mailbox_.abort_and_sync({moe_aux_stream_, stream_, copy_stream_});
@@ -498,16 +1192,11 @@ bool Mistral5Engine::decode_experts(uint32_t base, std::string& err) {
     if (hits && !launch(hits, weights_.data(), true))
         return false;
     if (miss) {
-        // Hybrid cold-miss mode computes misses on the CPU pool even in DMA mode; only the
-        // small input/output vectors cross PCIe, never the multi-MB expert weights.
         const bool cpu_miss = !dma_ || dma_cpu_miss_;
         if (cpu_miss && dma_ && lru_ && !cuda_stream_sync(evict_stream_, err))
-            // LRU admissions write evicted experts back into host slots on the evict stream;
-            // let those land before the pool reads cold slots directly.
             return false;
         if (cpu_miss && dma_ &&
             !cuda_copy_d2h_async(host_x_.data(), latent_, 4 * layout_.latent_dim, stream_, err))
-            // route() fetches the latent input only in plain hybrid mode; DMA mode fetches it here.
             return false;
         if (!stage_slots(miss, cpu_miss ? nullptr : copy_stream_, err))
             return false;
@@ -520,13 +1209,18 @@ bool Mistral5Engine::decode_experts(uint32_t base, std::string& err) {
                 !launch(miss, miss_weights_.data(), !hits))
                 return false;
         } else {
+            auto& sc = round_scratch();
+            sc.cpu_submit_ts = SteadyClock::now();
+            sc.cpu_timer_active = true;
             cpu_.submit(misses_.data(), layout_.slot_bytes, miss_weights_.data(), miss, host_x_.data(), partial_.data(),
                         1, layout_.latent_dim, layout_.expert_hidden_dim, cfg_.squared_relu_tanh_clamp_scale);
             cpu_pending_ = true;
             if (!hits && !cuda_memset_zero_async(gpu_, 4 * layout_.latent_dim, s, err))
                 return false;
-            if (serial_)
+            if (serial_) {
                 cpu_.wait();
+                sc.finish_cpu_timer();
+            }
         }
     }
     return cuda_event_record(done_, s, err) && (!serial_ || cuda_event_sync(done_, err));
@@ -537,39 +1231,73 @@ bool Mistral5Engine::finish_moe(const Block& b, uint32_t n, std::string& err) {
     if (cpu_pending_) {
         cpu_.wait();
         cpu_pending_ = false;
-        if (!cuda_copy_h2d_async(cpu_out_, partial_.data(), 4 * layout_.latent_dim, stream_, err))
+        round_scratch().finish_cpu_timer();
+        if (!cuda_copy_h2d_async(cpu_out_, partial_.data(), 4ull * n * layout_.latent_dim, stream_, err))
             return false;
         cpu = cpu_out_;
     }
-    if ((n == 1 || verifying_) && !cuda_stream_wait_event(stream_, done_, err))
+    if ((n == 1 || verifying_ || three_tier_compact_ || (&b == &mtp_ && mtp_hot_quant_active_)) &&
+        !cuda_stream_wait_event(stream_, done_, err))
         return false;
-    // The epilogue consumes BF16 weights. Expand only this layer's packed up projection.
+    // The epilogue consumes BF16 weights. Expand only this layer's packed up projection (supports Q6_256/NVFP4/Q6/MXFP8).
     auto up = b.up.bf ? b.up.bf : b.up_exact;
     if (!up) {
         if (b.up.mx.data) {
             if (!blas_.dequant_mxfp8_to_bf16(b.up.mx, ws_w_, stream_, err))
                 return false;
-        } else if (!blas_.dequant_q6_to_bf16(b.up.q6, ws_w_, stream_, err))
+        } else if (b.up.q6_256.blocks) {
+            if (!blas_.dequant_q6_256_to_bf16(b.up.q6_256, ws_w_, stream_, err))
+                return false;
+        } else if (b.up.nvfp4.data) {
+            if (!blas_.dequant_nvfp4_to_bf16(b.up.nvfp4, ws_w_, stream_, err))
+                return false;
+        } else if (!blas_.dequant_q6_to_bf16(b.up.q6, ws_w_, stream_, err)) {
             return false;
+        }
         up = ws_w_;
     }
     return ops::moe_latent_epilogue_m5(gpu_, cpu, nullptr, b.latent_norm, up, delta_, normalized_, x_, n,
                                        layout_.latent_dim, cfg_.dim, cfg_.norm_eps, stream_, err);
 }
 
+bool Mistral5Engine::record_dflash2_block_tap(size_t block_idx, const float* x_dev, uint32_t n, std::string& err) {
+    if (!dflash2_active_ || !dflash2_ || !x_dev || n == 0u || block_idx >= dflash2_block_tap_slot_.size())
+        return true;
+    const int8_t slot = dflash2_block_tap_slot_[block_idx];
+    if (slot < 0)
+        return true;
+    if (n > extensa::kit::DFlash2Drafter::kMaxTapBatch)
+        return true;
+    return dflash2_->record_tap(x_dev, n, static_cast<uint32_t>(slot), stream_, err);
+}
+
+bool Mistral5Engine::record_dflash2_final_tap(const float* trunk_dev, uint32_t n, std::string& err) {
+    if (!dflash2_active_ || !dflash2_ || !trunk_dev || n == 0u || dflash2_final_tap_slot_ < 0)
+        return true;
+    if (n > extensa::kit::DFlash2Drafter::kMaxTapBatch)
+        return true;
+    return dflash2_->record_tap(trunk_dev, n, static_cast<uint32_t>(dflash2_final_tap_slot_), stream_, err);
+}
+
 bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
     auto d = cfg_.dim;
     auto& b = blocks_[j];
     auto& desc = cfg_.blocks[j];
-    bool moe = desc.ffn == FfnKind::Moe;
-    // Without GPU routing, a window's rows take turns through the single-token expert path.
-    const bool by_row = verifying_ && !gpu_route_;
+    const bool moe = (desc.ffn == FfnKind::Moe);
     const bool emit_q8 = !bulk_n_ && x_q8_buf_ && route_x_q8_buf_ && gpu::q6_dp4a_enabled() &&
                          (n == 1u || (verifying_ && n <= 8u));
-    auto write_and_prep_next = [&](const Connection& w_conn, const float* w_delta) {
+    auto needs_mixer_rht = [](const Block& blk) {
+        return blk.qkv_gate.rht128 || blk.wq.rht128 || blk.wk.rht128 || blk.wv.rht128;
+    };
+    const bool block_readout_tap =
+        dflash2_active_ && dflash2_ &&
+        dflash2_->config().tap_mode == extensa::kit::DFlash2TapMode::BlockReadout &&
+        j < dflash2_block_tap_slot_.size() && dflash2_block_tap_slot_[j] >= 0;
+
+    auto write_and_prep_next = [&](const Connection& w_conn, const float* w_delta) -> bool {
         if (j + 1 < blocks_.size()) {
             const auto& nb = blocks_[j + 1];
-            const bool next_moe = cfg_.blocks[j + 1].ffn == FfnKind::Moe;
+            const bool next_moe = (cfg_.blocks[j + 1].ffn == FfnKind::Moe);
             WideWriteDualReadParams p{};
             p.H_bf16 = h_;
             p.delta_a = w_delta;
@@ -581,6 +1309,8 @@ bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
             p.gamma1 = nb.mix.norm;
             p.eps1 = cfg_.norm_eps;
             p.out1_f32 = x_;
+            if (x_rht_ && !bulk_n_ && needs_mixer_rht(nb))
+                p.out1_rht128_f32 = x_rht_;
             if (emit_q8) {
                 auto xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, d, false);
                 p.out1_q8 = xq.q;
@@ -590,8 +1320,10 @@ bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
                 p.read2_logits = nb.shortcut;
                 p.gamma2 = nb.pre_norm;
                 p.eps2 = cfg_.norm_eps;
-                p.out2_f32 = by_row ? shortcut_rows_ : route_x_;
-                if (emit_q8 && !by_row) {
+                p.out2_f32 = route_x_;
+                if (route_x_rht_ && !bulk_n_ && nb.down.rht128)
+                    p.out2_rht128_f32 = route_x_rht_;
+                if (emit_q8) {
                     auto rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, n, d, false);
                     p.out2_q8 = rq.q;
                     p.out2_q8_sc = rq.sc;
@@ -599,14 +1331,29 @@ bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
             }
             p.dim = d;
             p.batch = n;
-            return wide_write_dual_read_rmsnorm(p, stream_, err);
+            if (!wide_write_dual_read_rmsnorm(p, stream_, err))
+                return false;
+        } else if (!wide_res_write(h_, w_delta, nullptr, false, w_conn.write, w_conn.retention, d, n,
+                                   cfg_.wide_residual.retention_max_forget, stream_, err)) {
+            return false;
         }
-        return wide_res_write(h_, w_delta, nullptr, false, w_conn.write, w_conn.retention, d, n,
-                              cfg_.wide_residual.retention_max_forget, stream_, err);
+        if (block_readout_tap) {
+            if (!wide_res_read_rmsnorm(h_, readout_, final_norm_, nullptr, norm_, d, n, cfg_.norm_eps, stream_, err) ||
+                !record_dflash2_block_tap(j, norm_, n, err))
+                return false;
+        }
+        return true;
     };
+
     verify_layer_ = desc.gdp_index;
-    // Entry invariant: x_ holds b.mix read+RMSNorm, and (if moe) route_x_/shortcut_rows_ holds shortcut read+RMSNorm.
-    if (moe && !by_row && !route(b, route_x_, desc.moe_index, n, err))
+    // Entry invariant: x_ holds unrotated b.mix read+RMSNorm, x_rht_ holds fused RHT-128 rotated x_ (if needed),
+    // and (if moe) route_x_ / route_x_rht_ hold shortcut read+RMSNorm.
+    if (dflash2_active_ && dflash2_ &&
+        dflash2_->config().tap_mode != extensa::kit::DFlash2TapMode::BlockReadout) {
+        if (!record_dflash2_block_tap(j, x_, n, err))
+            return false;
+    }
+    if (moe && !route(b, route_x_, desc.moe_index, n, err))
         return false;
     if (!(b.state ? mix_gdp(b, n, err) : mix_dsa(b, n, current_pos(), err)))
         return false;
@@ -624,6 +1371,8 @@ bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
         p.gamma1 = b.ffn.norm;
         p.eps1 = cfg_.norm_eps;
         p.out1_f32 = x_;
+        if (x_rht_ && !bulk_n_ && b.w1.rht128)
+            p.out1_rht128_f32 = x_rht_;
         if (emit_q8) {
             auto xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, d, false);
             p.out1_q8 = xq.q;
@@ -636,20 +1385,6 @@ bool Mistral5Engine::run_block(size_t j, uint32_t n, std::string& err) {
     }
     if (!shared_ffn(b, n, err))
         return false;
-    if (moe && by_row) {
-        // Preserve decode's hot/cold split and accumulation order for each row.
-        if (!cuda_copy_d2d_async(shared_rows_, delta_, 4ull * n * d, stream_, err))
-            return false;
-        for (uint32_t row = 0; row < n; ++row) {
-            if (!cuda_copy_d2d_async(route_x_, shortcut_rows_ + row * d, 4ull * d, stream_, err) ||
-                !route(b, route_x_, desc.moe_index, 1, err) ||
-                !cuda_copy_d2d_async(delta_, shared_rows_ + row * d, 4ull * d, stream_, err) ||
-                !finish_moe(b, 1, err) ||
-                !cuda_copy_d2d_async(shortcut_rows_ + row * d, x_, 4ull * d, stream_, err))
-                return false;
-        }
-        return write_and_prep_next(b.ffn, shortcut_rows_);
-    }
     if (moe && !finish_moe(b, n, err))
         return false;
     return write_and_prep_next(b.ffn, moe ? x_ : delta_);
@@ -685,6 +1420,13 @@ bool Mistral5Engine::run_graph(size_t begin, size_t end, uint32_t n, std::string
     }
     if (!serve_routes(cap - std::min(cap, layers), true, err) || !upload_slots(err))
         return false;
+
+    if (kv_pager_active_)
+        kv_pager_.begin_graph_step();
+    RouteGuard end_graph_guard{[this] {
+        if (kv_pager_active_)
+            kv_pager_.end_graph_step();
+    }};
 
     const uint64_t replays_before = graphs_.total_replays();
     auto record_fn = [&](std::string& e) -> bool {
@@ -727,17 +1469,47 @@ bool Mistral5Engine::run_graph(size_t begin, size_t end, uint32_t n, std::string
 
 bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::string& err) {
     auto d = cfg_.dim;
-    uint32_t n = tokens.size();
+    const uint32_t n = static_cast<uint32_t>(tokens.size());
     if (!n || n > chunk_ || n + history_.size() > max_ctx()) {
         err = "empty batch or context exceeded";
         return false;
     }
+    // Keep short non-bulk prefill chunks <= DFlash2Drafter::kMaxTapBatch (32) so every prompt token's
+    // taps populate the DFlash2 sliding-window KV ring cleanly without truncation.
+    if (dflash2_active_ && dflash2_ && !verifying_ && dump_last_hidden_path_.empty() &&
+        n > extensa::kit::DFlash2Drafter::kMaxTapBatch) {
+        for (size_t off = 0u; off < tokens.size(); off += extensa::kit::DFlash2Drafter::kMaxTapBatch) {
+            const size_t step = std::min<size_t>(extensa::kit::DFlash2Drafter::kMaxTapBatch, tokens.size() - off);
+            const bool want_logits = logits && (off + step == tokens.size());
+            if (!run(tokens.subspan(off, step), want_logits, err))
+                return false;
+        }
+        return true;
+    }
+
+    // Flush any deferred DFlash2 commit BEFORE block 0 overwrites d_taps_.
+    if (dflash2_active_ && dflash2_ && dflash2_->has_pending_commit()) {
+        if (!dflash2_->flush_pending_commit(stream_, err))
+            return false;
+    }
+
+    // Demand-allocate elastic KV + Indexer pages strictly at the step boundary (never mid-graph!).
+    if (!ensure_kv_pages_for(static_cast<uint32_t>(history_.size()) + n, err))
+        return false;
+
+    ++decode_round_id_;
+    if (three_tier_compact_) {
+        tier_mgr_.begin_round(decode_round_id_);
+        round_ssd_misses_ = 0u;
+    }
+
     for (uint32_t j = 0; j < n; j++) {
         if (uint32_t(tokens[j]) >= cfg_.vocab_size) {
             err = "token outside vocabulary";
             return false;
         }
-        std::copy_n(embedding_.data() + size_t(tokens[j]) * d, d, input_.data() + size_t(j) * d);
+        if (!fetch_embed_row(tokens[j], input_.data() + size_t(j) * d, err))
+            return false;
     }
     logits_valid_ = false;
     RouteGuard guard{[this] { abort_routes(); }};
@@ -746,16 +1518,19 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
         return false;
     if (!blocks_.empty()) {
         const auto& b0 = blocks_[0];
-        const bool moe0 = cfg_.blocks[0].ffn == FfnKind::Moe;
-        const bool by_row = verifying_ && !gpu_route_;
+        const bool moe0 = (cfg_.blocks[0].ffn == FfnKind::Moe);
         const bool emit_q8 = !bulk_n_ && x_q8_buf_ && route_x_q8_buf_ && gpu::q6_dp4a_enabled() &&
                              (n == 1u || (verifying_ && n <= 8u));
+        const bool rht0 = x_rht_ && !bulk_n_ &&
+                          (b0.qkv_gate.rht128 || b0.wq.rht128 || b0.wk.rht128 || b0.wv.rht128);
         WideWriteDualReadParams p{};
         p.H_bf16 = h_;
         p.read1_logits = b0.mix.read;
         p.gamma1 = b0.mix.norm;
         p.eps1 = cfg_.norm_eps;
         p.out1_f32 = x_;
+        if (rht0)
+            p.out1_rht128_f32 = x_rht_;
         if (emit_q8) {
             auto xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, d, false);
             p.out1_q8 = xq.q;
@@ -765,8 +1540,10 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
             p.read2_logits = b0.shortcut;
             p.gamma2 = b0.pre_norm;
             p.eps2 = cfg_.norm_eps;
-            p.out2_f32 = by_row ? shortcut_rows_ : route_x_;
-            if (emit_q8 && !by_row) {
+            p.out2_f32 = route_x_;
+            if (route_x_rht_ && !bulk_n_ && b0.down.rht128)
+                p.out2_rht128_f32 = route_x_rht_;
+            if (emit_q8) {
                 auto rq = gpu::q8_1_vec_from_buf(route_x_q8_buf_, n, d, false);
                 p.out2_q8 = rq.q;
                 p.out2_q8_sc = rq.sc;
@@ -782,7 +1559,8 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
                            graphs_.is_initialized();
     const uint32_t pos_now = static_cast<uint32_t>(current_pos());
     const bool dense_dsa_ok = can_graph && (pos_now + n <= cfg_.dsa.topk) &&
-                              ((pos_now + n <= kDsaSplitMinPos) || (pos_now >= kDsaSplitMinPos));
+                              ((pos_now + n <= kDsaSplitMinPos) || (pos_now >= kDsaSplitMinPos)) &&
+                              !(kv_pager_active_ && kv_pager_.any_host_kv_page());
     dsa_graph_active_ = dense_dsa_ok;
     dsa_graph_mode_ = dense_dsa_ok ? ((pos_now >= kDsaSplitMinPos) ? 2u : 1u) : 0u;
     if (dsa_graph_active_) {
@@ -822,21 +1600,31 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
     // Catchup can overwrite scratch before the head runs. Only fuse a direct readout.
     gpu::Q8_1Vec head_q8{};
     const uint32_t head_rows = verifying_ ? n : 1u;
-    if (logits && (verifying_ || !mtp_active()) && head_rows <= 8 && x_q8_buf_ && head_.q6.blocks &&
-        gpu::q6_dp4a_enabled() && !gpu::q6_is_bitplane(head_.q6))
+    if (logits && (verifying_ || (!mtp_active() && !dflash2_active_)) && head_rows <= 8 && x_q8_buf_ &&
+        head_.q6.blocks && gpu::q6_dp4a_enabled() && !gpu::q6_is_bitplane(head_.q6))
         head_q8 = gpu::q8_1_vec_from_buf(x_q8_buf_, head_rows, d, false);
     auto readout = [&](const uint16_t* h, float* dst, uint32_t rows) {
         return wide_res_read_rmsnorm(h, readout_, final_norm_, nullptr, dst, d, rows, cfg_.norm_eps, stream_, err,
                                      kDefaultWideResStreams, {}, head_q8.q, head_q8.sc);
     };
-    if (verifying_ || mtp_active()) {
+    if (verifying_ || mtp_active() || dflash2_active_) {
         if (!readout(h_, trunk_, n))
+            return false;
+        if (dflash2_active_ && !record_dflash2_final_tap(trunk_, n, err))
             return false;
         if (verifying_)
             return guard.finish(serve_routes(0, true, err) &&
                                 (!logits || linear(head_, trunk_, device_logits_, n, err, stream_, &head_q8)));
-        if (!catchup(tokens, err) || (logits && !linear(head_, last_hidden_, device_logits_, 1, err)))
-            return false;
+        if (dflash2_active_ && dflash2_) {
+            if (n <= extensa::kit::DFlash2Drafter::kMaxTapBatch &&
+                !dflash2_->defer_commit(n, current_pos(), stream_, err))
+                return false;
+            if (logits && !linear(head_, trunk_ + size_t(n - 1u) * d, device_logits_, 1, err))
+                return false;
+        } else if (mtp_active()) {
+            if (!catchup(tokens, err) || (logits && !linear(head_, last_hidden_, device_logits_, 1, err)))
+                return false;
+        }
     } else if (logits && (!readout(h_ + 3ull * (n - 1) * d, x_, 1) ||
                           !linear(head_, x_, device_logits_, 1, err, stream_, &head_q8)))
         return false;
@@ -848,7 +1636,21 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
     return true;
 }
 
-bool Mistral5Engine::forward_token(int32_t id, bool logits, std::string& err) { return run({&id, 1}, logits, err); }
+bool Mistral5Engine::forward_token(int32_t id, bool logits, std::string& err) {
+    if (!run({&id, 1}, logits, err))
+        return false;
+    if (three_tier_compact_) {
+        if (pending_post_ingest_refill_) {
+            ++post_ingest_decode_tokens_;
+            if (post_ingest_decode_tokens_ >= 2u && !finish_3tier_bulk_refill(err))
+                return false;
+        }
+        if (!run_tail_promotions(err))
+            return false;
+    }
+    return true;
+}
+
 bool Mistral5Engine::copy_logits_to_host(std::vector<float>& row, std::string& err) {
     if (!logits_valid_) {
         err = "no current logits";
@@ -997,25 +1799,33 @@ bool Mistral5Engine::forward_token_and_sample(int32_t id, const SamplingParams& 
                                               int32_t& result, std::string& err,
                                               const server::JsonGrammarRunner* grammar, server::ToolChoiceRunner* tc) {
     if (can_screen(p) && !grammar && !tc) {
-        if (!forward_token(id, false, err) ||
+        if (!forward_token(id, false, err))
+            return false;
+        const float* h_out = dflash2_active_ ? trunk_ : x_;
+        if (!dflash2_active_ &&
             !wide_res_read_rmsnorm(h_, readout_, final_norm_, nullptr, x_, cfg_.dim, 1, cfg_.norm_eps, stream_, err))
             return false;
         const bool ok = q2_lmhead_active()
-                            ? q2_lmhead_topk(x_, 1, 1, routes_, route_w_, err)
-                            : gpu::gemv_q6_lmhead_screened_argmax_batch(head_.q6, x_, 1, screen_, routes_, stream_,
+                            ? q2_lmhead_topk(h_out, 1, 1, routes_, route_w_, err)
+                            : gpu::gemv_q6_lmhead_screened_argmax_batch(head_.q6, h_out, 1, screen_, routes_, stream_,
                                                                         err);
         if (!ok || !cuda_copy_d2h_async(&result, routes_, 4, stream_, err) || !finish_sync(err))
             return false;
+        if (dflash2_active_ && dflash2_)
+            dflash2_->add_supplement_tokens(&result, 1u);
         record_suffix_tokens(id, {&result, 1});
         return true;
     }
     if (can_gpu_topk_sample(p) && !grammar && !tc) {
-        if (!forward_token(id, false, err) ||
+        if (!forward_token(id, false, err))
+            return false;
+        const float* h_out = dflash2_active_ ? trunk_ : x_;
+        if (!dflash2_active_ &&
             !wide_res_read_rmsnorm(h_, readout_, final_norm_, nullptr, x_, cfg_.dim, 1, cfg_.norm_eps, stream_, err))
             return false;
         const uint32_t topk_k =
             std::min<uint32_t>(p.top_k > 0 ? static_cast<uint32_t>(p.top_k) : kSampleTopK, cfg_.vocab_size);
-        if (!lmhead_topk_unscreened(x_, 1u, topk_k, routes_, route_w_, err) ||
+        if (!lmhead_topk_unscreened(h_out, 1u, topk_k, routes_, route_w_, err) ||
             !cuda_copy_d2h_async(topk_ids_.data(), routes_, sizeof(int32_t) * topk_k, stream_, err) ||
             !cuda_copy_d2h_async(topk_vals_.data(), route_w_, sizeof(float) * topk_k, stream_, err) ||
             !finish_sync(err))
@@ -1023,17 +1833,21 @@ bool Mistral5Engine::forward_token_and_sample(int32_t id, const SamplingParams& 
         if (!sample_topk_candidates(topk_ids_.data(), topk_vals_.data(), topk_k, cfg_.vocab_size, p, min_p_,
                                     p.seed + history_.size(), result)) {
             // Rare flat-entropy tail-certificate fallback: score full vocabulary for this row only.
-            if (!linear(head_, x_, device_logits_, 1u, err) ||
+            if (!linear(head_, h_out, device_logits_, 1u, err) ||
                 !cuda_copy_d2h_async(logits_.data(), device_logits_, 4ull * cfg_.vocab_size, stream_, err) ||
                 !finish_sync(err) ||
                 !sample_row(p, recent, p.seed + history_.size(), result, err))
                 return false;
         }
+        if (dflash2_active_ && dflash2_)
+            dflash2_->add_supplement_tokens(&result, 1u);
         record_suffix_tokens(id, {&result, 1});
         return true;
     }
     if (!forward_token(id, true, err) || !sample_next(p, recent, result, err, grammar, tc))
         return false;
+    if (dflash2_active_ && dflash2_)
+        dflash2_->add_supplement_tokens(&result, 1u);
     record_suffix_tokens(id, {&result, 1});
     return true;
 }
@@ -1134,6 +1948,7 @@ bool Mistral5Engine::sample_row(const SamplingParams& p, std::span<const int32_t
                                 server::ToolChoiceRunner* tc) {
     return sample_logits_cpu(logits_, order_, p, min_p_, recent, seed, result, err, grammar, tc);
 }
+
 bool Mistral5Engine::shared_ffn(const Block& b, uint32_t n, std::string& err) {
     gpu::Q8_1Vec xq{};
     const gpu::Q8_1Vec* xq_ptr = nullptr;
@@ -1141,14 +1956,130 @@ bool Mistral5Engine::shared_ffn(const Block& b, uint32_t n, std::string& err) {
         xq = gpu::q8_1_vec_from_buf(x_q8_buf_, n, cfg_.dim, false);
         xq_ptr = &xq;
     }
-    return linear(b.w1, x_, hidden_, n, err, nullptr, xq_ptr) &&
+    const float* xr = (&b != &mtp_ && !bulk_n_ && b.w1.rht128) ? x_rht_ : nullptr;
+    return linear(b.w1, x_, hidden_, n, err, nullptr, xq_ptr, xr) &&
            ops::clamped_relu2_f32(hidden_, hidden_, size_t(n) * b.w1.rows, cfg_.squared_relu_tanh_clamp_scale, stream_,
                                   err) &&
            linear(b.w2, hidden_, delta_, n, err);
 }
 
+bool Mistral5Engine::mtp_route_hot_q2_q3(const float* x, std::string& err) {
+    const auto& m = cfg_.moe;
+    const uint32_t k = m.top_k;
+    const auto space =
+        m.router_bias_space == RouterBiasSpace::Score ? ops::RouterBiasSpace::Score : ops::RouterBiasSpace::Logit;
+    auto s = moe_aux_stream_;
+
+    if (mtp_hot_slots_host_.empty() && mtp_hot_slots_dev_ != nullptr) {
+        mtp_hot_slots_host_.assign(m.num_experts, nullptr);
+        if (!cuda_copy_d2h(mtp_hot_slots_host_.data(), mtp_hot_slots_dev_,
+                           sizeof(const uint8_t*) * m.num_experts, err))
+            return false;
+    }
+    if (!cuda_event_record(ready_, stream_, err) || !cuda_stream_wait_event(s, ready_, err) ||
+        !ops::router_gemv_topk_m5(mtp_.gate, mtp_.bias, x, router_, routes_, route_w_, 1u, m.num_experts, k, cfg_.dim,
+                                  space, m.routed_scale, s, err) ||
+        !linear(mtp_.down, x, latent_, 1u, err, s) ||
+        !cuda_copy_d2h_async(ids_.data(), routes_, sizeof(int32_t) * k, s, err) ||
+        !cuda_stream_sync(s, err))
+        return false;
+
+    uint32_t hits = 0u;
+    for (uint32_t j = 0u; j < k; ++j) {
+        const uint32_t eid = static_cast<uint32_t>(ids_[j]);
+        if (eid >= m.num_experts) {
+            err = "mtp_route_hot_q2_q3: invalid router index";
+            return false;
+        }
+        const uint8_t* ptr = (eid < mtp_hot_slots_host_.size()) ? mtp_hot_slots_host_[eid] : nullptr;
+        table_[j] = ptr;
+        if (ptr != nullptr)
+            ++hits;
+    }
+    stats_.decode_expert_hits += hits;
+    stats_.decode_expert_misses += (k - hits);
+
+    if (hits == 0u) {
+        if (!cuda_memset_zero_async(gpu_, sizeof(float) * layout_.latent_dim, s, err))
+            return false;
+        return cuda_event_record(done_, s, err) && (!serial_ || cuda_event_sync(done_, err));
+    }
+
+    const uint8_t** ptrs_dev = mtp_active_ptrs_dev_ ? mtp_active_ptrs_dev_ : slot_table_;
+    if (!cuda_copy_h2d_async(ptrs_dev, table_.data(), sizeof(const uint8_t*) * k, s, err))
+        return false;
+
+    const bool ok = (mtp_hot_plan_.format == MtpExpertQuantFormat::Q3_32)
+                        ? mtp_hot_experts_q3_gpu(ptrs_dev, route_w_, latent_, static_cast<float*>(experts_), gpu_, 1u,
+                                                 k, layout_.latent_dim, layout_.expert_hidden_dim,
+                                                 cfg_.squared_relu_tanh_clamp_scale, s, err)
+                        : mtp_hot_experts_q2_gpu(ptrs_dev, route_w_, latent_, static_cast<float*>(experts_), gpu_, 1u,
+                                                 k, layout_.latent_dim, layout_.expert_hidden_dim,
+                                                 cfg_.squared_relu_tanh_clamp_scale, s, err);
+    if (!ok)
+        return false;
+    return cuda_event_record(done_, s, err) && (!serial_ || cuda_event_sync(done_, err));
+}
+
+bool Mistral5Engine::maybe_slide_mtp_kv_ring(uint32_t& pos_in_ring, std::string& err) {
+    const uint32_t cap = mtp_hot_plan_.kv_ring.capacity_tokens;
+    if (cap == 0u || cap >= max_ctx())
+        return true;
+    const auto kv_view = mtp_kv_view();
+    const auto idx_view = mtp_idx_view();
+    if (kv_view.pages != nullptr || kv_view.contiguous == nullptr || idx_view.contiguous == nullptr)
+        return true;
+    if (pos_in_ring < mtp_kv_ring_base_pos_) {
+        mtp_kv_ring_base_pos_ = 0u;
+        mtp_kv_ring_len_ = 0u;
+    }
+    uint32_t rel = pos_in_ring - mtp_kv_ring_base_pos_;
+    while (mtp_hot_plan_.kv_ring.needs_slide(rel)) {
+        const uint32_t keep = mtp_hot_plan_.kv_ring.slide_keep_count();
+        const uint32_t drop = mtp_hot_plan_.kv_ring.slide_drop_count();
+        if (drop == 0u || keep > drop) {
+            err = "maybe_slide_mtp_kv_ring: invalid ring capacity";
+            return false;
+        }
+        if (kv_view.format == DsaKvFormat::Fp8_528_Split) {
+            if (!cuda_copy_d2d_async(kv_view.contiguous,
+                                     kv_view.contiguous + uint64_t(drop) * sizeof(DsaFp8KvCodes),
+                                     uint64_t(keep) * sizeof(DsaFp8KvCodes), stream_, err) ||
+                !cuda_copy_d2d_async(kv_view.contiguous + kv_view.split_scale_offset_bytes,
+                                     kv_view.contiguous + kv_view.split_scale_offset_bytes +
+                                         uint64_t(drop) * sizeof(DsaFp8KvScales),
+                                     uint64_t(keep) * sizeof(DsaFp8KvScales), stream_, err))
+                return false;
+        } else {
+            const uint64_t row_bytes =
+                (kv_view.format == DsaKvFormat::Bf16_1024) ? sizeof(DsaBf16KvRow) : sizeof(DsaFp8KvRow);
+            if (!cuda_copy_d2d_async(kv_view.contiguous, kv_view.contiguous + uint64_t(drop) * row_bytes,
+                                     uint64_t(keep) * row_bytes, stream_, err))
+                return false;
+        }
+        if (!cuda_copy_d2d_async(idx_view.contiguous,
+                                 idx_view.contiguous + uint64_t(drop) * sizeof(DsaIdxKRow),
+                                 uint64_t(keep) * sizeof(DsaIdxKRow), stream_, err))
+            return false;
+        mtp_kv_ring_base_pos_ += drop;
+        rel = pos_in_ring - mtp_kv_ring_base_pos_;
+        mtp_kv_ring_len_ = keep;
+    }
+    pos_in_ring = rel;
+    if (rel + 1u > mtp_kv_ring_len_)
+        mtp_kv_ring_len_ = rel + 1u;
+    return true;
+}
+
 bool Mistral5Engine::mtp_step(int32_t token, uint32_t pos, const float* previous, MtpStepMode mode, std::string& err) {
     auto d = cfg_.dim;
+    if (mtp_kv_view().pages != nullptr) {
+        if (!ensure_kv_pages_for(pos + 1u, err))
+            return false;
+    }
+    uint32_t ring_pos = pos;
+    if (!maybe_slide_mtp_kv_ring(ring_pos, err))
+        return false;
     RouteGuard guard{[this] { abort_routes(); }};
     auto rms = [&](const float* in, const float* gamma, float* dst) {
         return ops::moe_latent_sum_rmsnorm_m5(in, nullptr, gamma, nullptr, dst, 1, d, cfg_.norm_eps, stream_, err);
@@ -1158,18 +2089,19 @@ bool Mistral5Engine::mtp_step(int32_t token, uint32_t pos, const float* previous
         return wide_res_write(emb_, residual_, src, false, mtp_zero_f32_, mtp_zero_f32_, d, 1, 2.0f, stream_, err, 1u,
                               residual_);
     };
-    if (!cuda_copy_h2d_async(emb_, embedding_.data() + size_t(token) * d, 2ull * d, stream_, err) ||
+    if (!fetch_embed_row(token, input_.data(), err) ||
+        !cuda_copy_h2d_async(emb_, input_.data(), 2ull * d, stream_, err) ||
         !blas_.convert_bf16_to_f32(emb_, x_, d, stream_, err) || !rms(x_, norm_e_, concat_) ||
         !rms(previous, norm_h_, concat_ + d) || !linear(mtp_linear_, concat_, residual_, 1, err) ||
         !rms(residual_, mtp_.mix.norm, x_))
         return false;
     if (mode == MtpStepMode::KeysOnly)
-        return guard.finish(mix_dsa(mtp_, 1, pos, err, true));
-    bool shortcut = cfg_.mtp.shortcut_moe;
+        return guard.finish(mix_dsa(mtp_, 1, ring_pos, err, true));
+    const bool shortcut = cfg_.mtp.shortcut_moe;
     if (shortcut && (!rms(residual_, mtp_.pre_norm, route_x_) || !route(mtp_, route_x_, cfg_.num_moe_layers, 1, err)))
         return false;
     return guard.finish(
-        mix_dsa(mtp_, 1, pos, err) && add(delta_) && rms(residual_, mtp_.ffn.norm, x_) &&
+        mix_dsa(mtp_, 1, ring_pos, err) && add(delta_) && rms(residual_, mtp_.ffn.norm, x_) &&
         (shortcut || route(mtp_, x_, cfg_.num_moe_layers, 1, err)) && shared_ffn(mtp_, 1, err) &&
         finish_moe(mtp_, 1, err) &&
         ops::moe_latent_sum_rmsnorm_m5(residual_, x_, mtp_norm_, nullptr, draft_hidden_, 1, d, cfg_.norm_eps, stream_,
@@ -1192,9 +2124,13 @@ bool Mistral5Engine::catchup(std::span<const int32_t> tokens, std::string& err, 
     mtp_anchor_cached_ = false;
     const size_t total = tokens.size() > start ? tokens.size() - start : 0;
     const uint32_t d = cfg_.dim;
+    if (total > 0u && mtp_kv_view().pages != nullptr) {
+        if (!ensure_kv_pages_for(static_cast<uint32_t>(history_.size() + start + total), err))
+            return false;
+    }
     if (total == 1) {
-        if (!mtp_step(tokens[start], history_.size() + start - 1, start ? trunk_ + (start - 1) * d : last_hidden_,
-                      MtpStepMode::KeysOnly, err))
+        if (!mtp_step(tokens[start], static_cast<uint32_t>(history_.size() + start - 1),
+                      start ? trunk_ + (start - 1) * d : last_hidden_, MtpStepMode::KeysOnly, err))
             return false;
     } else if (total > 1) {
         const bool saved_verifying = verifying_;
@@ -1204,12 +2140,20 @@ bool Mistral5Engine::catchup(std::span<const int32_t> tokens, std::string& err, 
         const uint32_t tile_max = std::min<uint32_t>(chunk_, bulk_n_ ? kBulkRows : chunk_);
         auto cs = static_cast<cudaStream_t>(stream_);
         const size_t row_bytes = size_t(d) * sizeof(float);
-        for (size_t off = 0; off < total; off += tile_max) {
-            const uint32_t tile = uint32_t(std::min<size_t>(tile_max, total - off));
+        const uint32_t ring_cap = mtp_hot_plan_.kv_ring.capacity_tokens;
+        const bool bounded_ring = (ring_cap > 0u && ring_cap < max_ctx() && mtp_kv_view().pages == nullptr);
+        for (size_t off = 0; off < total;) {
+            uint32_t tile = uint32_t(std::min<size_t>(tile_max, total - off));
+            uint32_t ring_pos = uint32_t(history_.size() + start + off - 1);
+            if (!maybe_slide_mtp_kv_ring(ring_pos, err))
+                return false;
+            if (bounded_ring && ring_pos + tile > ring_cap)
+                tile = ring_cap - ring_pos;
             if (off && !cuda_stream_sync(stream_, err))
                 return false;
             for (uint32_t r = 0; r < tile; ++r)
-                std::copy_n(embedding_.data() + size_t(tokens[start + off + r]) * d, d, input_.data() + size_t(r) * d);
+                if (!fetch_embed_row(tokens[start + off + r], input_.data() + size_t(r) * d, err))
+                    return false;
             if (!cuda_copy_h2d_async(emb_, input_.data(), 2ull * tile * d, stream_, err) ||
                 !blas_.convert_bf16_to_f32(emb_, x_, tile * d, stream_, err) ||
                 !ops::moe_latent_sum_rmsnorm_m5(x_, nullptr, norm_e_, nullptr, delta_, tile, d, cfg_.norm_eps, stream_,
@@ -1244,8 +2188,11 @@ bool Mistral5Engine::catchup(std::span<const int32_t> tokens, std::string& err, 
             if (!linear(mtp_linear_, hidden_, delta_, tile, err) ||
                 !ops::moe_latent_sum_rmsnorm_m5(delta_, nullptr, mtp_.mix.norm, nullptr, x_, tile, d, cfg_.norm_eps,
                                                 stream_, err) ||
-                !mix_dsa(mtp_, tile, uint32_t(history_.size() + start + off - 1), err, true))
+                !mix_dsa(mtp_, tile, ring_pos, err, true))
                 return false;
+            if (bounded_ring && ring_pos + tile > mtp_kv_ring_len_)
+                mtp_kv_ring_len_ = ring_pos + tile;
+            off += tile;
         }
         verifying_ = saved_verifying;
         restore_verify.armed = false;
@@ -1265,9 +2212,9 @@ bool Mistral5Engine::verify(std::span<const int32_t> window, const SamplingParam
     verifying_ = true;
     bool ok = run(window, need_full_logits, err);
     if (ok && argmax)
-        ok = greedy(trunk_, window.size(), err);
+        ok = greedy(trunk_, static_cast<uint32_t>(window.size()), err);
     else if (ok && gpu_topk)
-        ok = lmhead_topk_unscreened(trunk_, window.size(), topk_k, routes_, route_w_, err) &&
+        ok = lmhead_topk_unscreened(trunk_, static_cast<uint32_t>(window.size()), topk_k, routes_, route_w_, err) &&
              cuda_copy_d2h_async(topk_ids_.data(), routes_, sizeof(int32_t) * window.size() * topk_k, stream_, err) &&
              cuda_copy_d2h_async(topk_vals_.data(), route_w_, sizeof(float) * window.size() * topk_k, stream_, err) &&
              finish_sync(err);
@@ -1276,7 +2223,7 @@ bool Mistral5Engine::verify(std::span<const int32_t> window, const SamplingParam
         return false;
     recent_.assign(recent.begin(), recent.end());
     out.clear();
-    // A greedy proposal is a point mass q(d)=1. A single target draw accepts d
+    // A deterministic proposal is a point mass q(d)=1. A single target draw accepts d
     // with probability p(d); on rejection it already has law (p-q)+ / (1-p(d)).
     // Reusing the ordinary per-position seed also preserves stochastic replay.
     for (size_t j = 0; j < window.size(); ++j) {
@@ -1302,7 +2249,7 @@ bool Mistral5Engine::verify(std::span<const int32_t> window, const SamplingParam
             break;
         recent_.push_back(token);
     }
-    uint32_t count = out.size();
+    const uint32_t count = static_cast<uint32_t>(out.size());
     if (cfg_.num_gdp_layers) {
         const uint32_t stride = g_.qkv_channels() + g_.z_dim(), ab = 4u * g_.h_v;
         if (!gdp_conv_replay_commit_all_layers(gdp_states_base_, gdp_state_stride_, gdp_rings_base_, gdp_ring_stride_,
@@ -1311,13 +2258,17 @@ bool Mistral5Engine::verify(std::span<const int32_t> window, const SamplingParam
                                                count, stride, ab, ab, 0, stream_, err))
             return false;
     }
+    if (dflash2_active_ && dflash2_) {
+        if (!dflash2_->defer_commit(count, current_pos(), stream_, err))
+            return false;
+        dflash2_->add_supplement_tokens(out.data(), count);
+    }
     if (mtp_active() && !catchup(window.first(count), err, drafted, true))
         return false;
     if (need_full_logits && count > 1 &&
         !cuda_copy_d2d_async(device_logits_, device_logits_ + size_t(count - 1) * cfg_.vocab_size,
                              4ull * cfg_.vocab_size, stream_, err))
         return false;
-    // Opt-in rejection-trace logging (EXTENSA_SPEC_LOG_PATH) before advancing history_.
     if (extensa::core::SpecRejLog::enabled()) {
         const uint32_t draft_len = static_cast<uint32_t>(window.size() - 1);
         if (draft_len >= 1u) {
@@ -1339,6 +2290,349 @@ bool Mistral5Engine::verify(std::span<const int32_t> window, const SamplingParam
     ++stats_.spec_rounds;
     stats_.spec_drafted += window.size() - 1;
     stats_.spec_accepted += count - 1;
+    if (three_tier_compact_) {
+        if (pending_post_ingest_refill_) {
+            post_ingest_decode_tokens_ += count;
+            if (post_ingest_decode_tokens_ >= 2u && !finish_3tier_bulk_refill(err))
+                return false;
+        }
+        if (!run_tail_promotions(err))
+            return false;
+    }
+    return true;
+}
+
+bool Mistral5Engine::verify_dflash2(std::span<const int32_t> window, const SamplingParams& p,
+                                    const std::vector<int32_t>& recent,
+                                    const extensa::kit::DFlash2DraftOutput& draft_out, uint32_t eff_k,
+                                    std::vector<int32_t>& out, std::string& err) {
+    const uint32_t V = static_cast<uint32_t>(window.size());
+    if (V == 0u || V > 16u) {
+        err = "verify_dflash2: invalid window size";
+        return false;
+    }
+    const int32_t base_pos = current_pos();
+    const bool is_greedy = (p.temperature <= 0.0f);
+    const bool has_rep_pen = (p.repetition_penalty > 0.0f && p.repetition_penalty != 1.0f);
+    const bool use_screen_argmax = is_greedy && can_screen(p);
+    const bool use_gpu_topk = !is_greedy && can_gpu_topk_sample(p);
+    const uint32_t topk_k =
+        use_gpu_topk
+            ? std::min<uint32_t>(
+                  std::max<uint32_t>(1u, (p.top_k > 0) ? static_cast<uint32_t>(p.top_k) : eff_k),
+                  std::min<uint32_t>(kSampleTopK, cfg_.vocab_size))
+            : 0u;
+    bool need_full_logits = !(use_screen_argmax || use_gpu_topk);
+
+    verifying_ = true;
+    bool ok = run(window, need_full_logits, err);
+    if (ok && use_screen_argmax)
+        ok = greedy(trunk_, V, err);
+    else if (ok && use_gpu_topk)
+        ok = lmhead_topk_unscreened(trunk_, V, topk_k, routes_, route_w_, err);
+    verifying_ = false;
+    if (!ok)
+        return false;
+
+    extensa::kit::BlockVerifyResult res{};
+    constexpr int32_t kEos = extensa::kit::kTekkenStopTokenId;
+    const uint32_t n_draft = V - 1u;
+    const int32_t* draft_ids = (V > 1u) ? (window.data() + 1) : nullptr;
+
+    if (use_screen_argmax) {
+        // Exact T=0 greedy parity with plain B=1 decode.
+        uint32_t matched = 0u;
+        int32_t bonus_tok = -1;
+        for (uint32_t r = 0u; r < n_draft; ++r) {
+            if (draft_ids[r] == ids_[r]) {
+                ++matched;
+            } else {
+                bonus_tok = ids_[r];
+                break;
+            }
+        }
+        if (bonus_tok < 0)
+            bonus_tok = ids_[n_draft];
+        res.matched_drafts = matched;
+        res.accepted = matched + 1u;
+        res.bonus_tok = bonus_tok;
+        for (uint32_t i = 0u; i < matched; ++i) {
+            res.emitted_tokens[i] = draft_ids[i];
+            if (draft_ids[i] == kEos) {
+                res.matched_drafts = i + 1u;
+                res.accepted = i + 1u;
+                res.bonus_tok = -1;
+                res.stopped_on_eos = 1u;
+                break;
+            }
+        }
+        if (!res.stopped_on_eos) {
+            res.emitted_tokens[matched] = bonus_tok;
+            if (bonus_tok == kEos)
+                res.stopped_on_eos = 1u;
+        }
+    } else if (is_greedy) {
+        // Full-vocab greedy (e.g. non-bitplane lm_head or repetition_penalty != 1).
+        recent_.assign(recent.begin(), recent.end());
+        uint32_t matched = 0u;
+        int32_t bonus_tok = -1;
+        for (uint32_t j = 0u; j < V; ++j) {
+            int32_t tok = 0;
+            if (!cuda_copy_d2h_async(logits_.data(), device_logits_ + size_t(j) * cfg_.vocab_size,
+                                     4ull * cfg_.vocab_size, stream_, err) ||
+                !finish_sync(err) || !sample_row(p, recent_, p.seed + history_.size() + j + 1, tok, err))
+                return false;
+            if (j < n_draft && tok == draft_ids[j]) {
+                res.emitted_tokens[matched++] = tok;
+                recent_.push_back(tok);
+                if (tok == kEos) {
+                    res.matched_drafts = matched;
+                    res.accepted = matched;
+                    res.bonus_tok = -1;
+                    res.stopped_on_eos = 1u;
+                    break;
+                }
+            } else {
+                bonus_tok = tok;
+                res.matched_drafts = matched;
+                res.accepted = matched + 1u;
+                res.bonus_tok = bonus_tok;
+                res.emitted_tokens[matched] = bonus_tok;
+                if (bonus_tok == kEos)
+                    res.stopped_on_eos = 1u;
+                break;
+            }
+        }
+    } else {
+        // Stochastic T > 0 lossless verification (Sun et al. Block Verification with min_p + top_p + top_k).
+        bool topk_cert_ok = false;
+        if (use_gpu_topk) {
+            const bool need_tail_cert = (p.top_k == 0 && topk_k < cfg_.vocab_size);
+            const bool can_run_gpu_verify =
+                draft_out.gpu_stoch_used && d_block_verify_res_ != nullptr && dflash2_ &&
+                dflash2_->draft_dists_dev() != nullptr && selected_ != nullptr;
+            if (!need_tail_cert && can_run_gpu_verify) {
+                // Exact top-K (no tail cert needed): run Sun Block Verification 100% on GPU!
+                int32_t* draft_ids_dev = selected_;
+                if (n_draft > 0u &&
+                    !cuda_copy_h2d_async(draft_ids_dev, draft_ids, sizeof(int32_t) * n_draft, stream_, err))
+                    return false;
+                if (!extensa::kit::verify_accept_block_min_p_gpu(
+                        routes_, route_w_, V, topk_k, (n_draft > 0u) ? draft_ids_dev : nullptr,
+                        dflash2_->draft_dists_dev(), /*has_stoch_draft=*/true, /*use_block_verify=*/true,
+                        p.temperature, p.top_p, min_p_, p.seed, base_pos, kEos, kEos, d_block_verify_res_, stream_,
+                        err) ||
+                    !cuda_copy_d2h_async(&res, d_block_verify_res_, sizeof(res), stream_, err) ||
+                    !finish_sync(err))
+                    return false;
+                topk_cert_ok = true;
+            } else {
+                // Copy compact top-K (<= 8 KiB) to host and verify the exact mathematical min_p tail certificate.
+                if (!cuda_copy_d2h_async(topk_ids_.data(), routes_, sizeof(int32_t) * V * topk_k, stream_, err) ||
+                    !cuda_copy_d2h_async(topk_vals_.data(), route_w_, sizeof(float) * V * topk_k, stream_, err) ||
+                    !finish_sync(err))
+                    return false;
+                topk_cert_ok = true;
+                for (uint32_t r = 0u; r < V && topk_cert_ok; ++r) {
+                    const float* rvals = topk_vals_.data() + static_cast<size_t>(r) * topk_k;
+                    for (uint32_t c = 0u; c < topk_k; ++c) {
+                        if (!std::isfinite(rvals[c])) {
+                            topk_cert_ok = false;
+                            break;
+                        }
+                    }
+                    if (topk_cert_ok && need_tail_cert) {
+                        const float tail_prob = std::exp((rvals[topk_k - 1u] - rvals[0]) / p.temperature);
+                        if (!(tail_prob < min_p_))
+                            topk_cert_ok = false;
+                    }
+                }
+                if (topk_cert_ok) {
+                    if (can_run_gpu_verify) {
+                        int32_t* draft_ids_dev = selected_;
+                        if (n_draft > 0u &&
+                            !cuda_copy_h2d_async(draft_ids_dev, draft_ids, sizeof(int32_t) * n_draft, stream_, err))
+                            return false;
+                        if (!extensa::kit::verify_accept_block_min_p_gpu(
+                                routes_, route_w_, V, topk_k, (n_draft > 0u) ? draft_ids_dev : nullptr,
+                                dflash2_->draft_dists_dev(), /*has_stoch_draft=*/true, /*use_block_verify=*/true,
+                                p.temperature, p.top_p, min_p_, p.seed, base_pos, kEos, kEos, d_block_verify_res_,
+                                stream_, err) ||
+                            !cuda_copy_d2h_async(&res, d_block_verify_res_, sizeof(res), stream_, err) ||
+                            !finish_sync(err))
+                            return false;
+                    } else {
+                        std::array<extensa::kit::DraftPosDist, 16> copied_dists{};
+                        const extensa::kit::DraftPosDist* host_dists_ptr = draft_out.host_dists;
+                        if (host_dists_ptr == nullptr && draft_out.gpu_stoch_used && dflash2_ &&
+                            dflash2_->draft_dists_dev() && n_draft > 0u) {
+                            if (!cuda_copy_d2h_async(copied_dists.data(), dflash2_->draft_dists_dev(),
+                                                     sizeof(extensa::kit::DraftPosDist) * n_draft, stream_, err) ||
+                                !finish_sync(err))
+                                return false;
+                            host_dists_ptr = copied_dists.data();
+                        }
+                        res = extensa::kit::verify_accept_block_min_p_cpu(
+                            topk_ids_.data(), topk_vals_.data(), V, topk_k, draft_ids, host_dists_ptr,
+                            /*has_stoch_draft=*/host_dists_ptr != nullptr, /*use_block_verify=*/true, p.temperature,
+                            p.top_p, min_p_, p.seed, base_pos, kEos, kEos);
+                    }
+                }
+            }
+        }
+
+        if (!topk_cert_ok) {
+            // Exact full-vocabulary lossless stochastic verification (flat-entropy tail-cert miss,
+            // non-Q6 head, top_k > 64, min_p == 0, or repetition_penalty != 1).
+            // When `run()` did not compute full logits, evaluate lm_head on demand per row (n=1,
+            // 0-ULP exact, never invoking blas_.gemm_q6_batch on full vocab into ws_w_).
+            std::array<extensa::kit::DraftPosDist, 16> copied_dists{};
+            const extensa::kit::DraftPosDist* host_dists_ptr = draft_out.host_dists;
+            if (host_dists_ptr == nullptr && draft_out.gpu_stoch_used && dflash2_ &&
+                dflash2_->draft_dists_dev() && n_draft > 0u) {
+                if (!cuda_copy_d2h_async(copied_dists.data(), dflash2_->draft_dists_dev(),
+                                         sizeof(extensa::kit::DraftPosDist) * n_draft, stream_, err) ||
+                    !finish_sync(err))
+                    return false;
+                host_dists_ptr = copied_dists.data();
+            }
+            const bool has_stoch_draft = (host_dists_ptr != nullptr);
+            recent_.assign(recent.begin(), recent.end());
+            auto& sc = round_scratch();
+            uint32_t matched = 0u;
+            int32_t bonus_tok = -1;
+            for (uint32_t r = 0u; r < V; ++r) {
+                const float* row_logits_dev = device_logits_ + size_t(r) * cfg_.vocab_size;
+                if (!need_full_logits) {
+                    if (!linear(head_, trunk_ + size_t(r) * cfg_.dim, device_logits_, 1u, err))
+                        return false;
+                    row_logits_dev = device_logits_;
+                }
+                if (!cuda_copy_d2h_async(logits_.data(), row_logits_dev, 4ull * cfg_.vocab_size, stream_, err) ||
+                    !finish_sync(err) ||
+                    !build_exact_target_dist(logits_, order_, cfg_.vocab_size, p, min_p_, recent_, sc.target_dist,
+                                             err))
+                    return false;
+                const uint32_t sample_pos = static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(r));
+                if (r == n_draft) {
+                    double draw = static_cast<double>(gpu::philox_u01(p.seed, sample_pos, gpu::kPhiloxBonus));
+                    bonus_tok = sc.target_dist.back().first;
+                    for (const auto& [tid, prob] : sc.target_dist) {
+                        draw -= static_cast<double>(prob);
+                        if (draw <= 0.0) {
+                            bonus_tok = tid;
+                            break;
+                        }
+                    }
+                    break;
+                }
+                const int32_t d = draft_ids[r];
+                double pd = 0.0;
+                for (const auto& [tid, prob] : sc.target_dist) {
+                    if (tid == d) {
+                        pd = static_cast<double>(prob);
+                        break;
+                    }
+                }
+                const double qd = lookup_draft_q_prob(host_dists_ptr, draft_ids, has_stoch_draft, r, d);
+                const double accept_prob = (qd > 0.0) ? std::min(1.0, pd / qd) : std::min(1.0, pd);
+                if (static_cast<double>(gpu::philox_u01(p.seed, sample_pos, gpu::kPhiloxAccept)) < accept_prob) {
+                    ++matched;
+                    if (has_rep_pen)
+                        recent_.push_back(d);
+                } else {
+                    double rem = 0.0;
+                    for (const auto& [tid, prob] : sc.target_dist) {
+                        const double qx = lookup_draft_q_prob(host_dists_ptr, draft_ids, has_stoch_draft, r, tid);
+                        const double diff = static_cast<double>(prob) - qx;
+                        if (diff > 0.0)
+                            rem += diff;
+                    }
+                    bonus_tok = d;
+                    if (rem > 0.0) {
+                        double draw =
+                            static_cast<double>(gpu::philox_u01(p.seed, sample_pos, gpu::kPhiloxCorrect)) * rem;
+                        for (const auto& [tid, prob] : sc.target_dist) {
+                            const double qx =
+                                lookup_draft_q_prob(host_dists_ptr, draft_ids, has_stoch_draft, r, tid);
+                            const double diff = static_cast<double>(prob) - qx;
+                            if (diff <= 0.0)
+                                continue;
+                            bonus_tok = tid;
+                            draw -= diff;
+                            if (draw <= 0.0)
+                                break;
+                        }
+                    }
+                    break;
+                }
+            }
+            res.matched_drafts = matched;
+            res.accepted = matched + 1u;
+            res.bonus_tok = bonus_tok;
+            for (uint32_t i = 0u; i < matched; ++i) {
+                res.emitted_tokens[i] = draft_ids[i];
+                if (draft_ids[i] == kEos) {
+                    res.matched_drafts = i + 1u;
+                    res.accepted = i + 1u;
+                    res.bonus_tok = -1;
+                    res.stopped_on_eos = 1u;
+                    break;
+                }
+            }
+            if (!res.stopped_on_eos) {
+                res.emitted_tokens[matched] = bonus_tok;
+                if (bonus_tok == kEos)
+                    res.stopped_on_eos = 1u;
+            }
+        }
+    }
+
+    if (res.accepted == 0u || res.accepted > V) {
+        err = "verify_dflash2: invalid accepted token count";
+        return false;
+    }
+    const uint32_t count = res.accepted;
+    out.assign(res.emitted_tokens, res.emitted_tokens + count);
+
+    if (cfg_.num_gdp_layers) {
+        const uint32_t stride = g_.qkv_channels() + g_.z_dim(), ab = 4u * g_.h_v;
+        if (!gdp_conv_replay_commit_all_layers(gdp_states_base_, gdp_state_stride_, gdp_rings_base_, gdp_ring_stride_,
+                                               gdp_conv_ptrs_, verify_qkv_, verify_ab_, verify_ab_ + g_.h_v,
+                                               gdp_alog_ptrs_, gdp_dt_ptrs_, g_, cfg_.num_gdp_layers, window_rows(),
+                                               count, stride, ab, ab, 0, stream_, err))
+            return false;
+    }
+    // Commit ONLY the `count` accepted target taps to DFlash2's KV ring (rejected tokens rolled back!).
+    if (dflash2_active_ && dflash2_) {
+        if (!dflash2_->defer_commit(count, base_pos, stream_, err))
+            return false;
+        dflash2_->add_supplement_tokens(out.data(), count);
+    }
+    if (need_full_logits && count > 1u &&
+        !cuda_copy_d2d_async(device_logits_, device_logits_ + size_t(count - 1u) * cfg_.vocab_size,
+                             4ull * cfg_.vocab_size, stream_, err))
+        return false;
+    if (extensa::core::SpecRejLog::enabled() && n_draft >= 1u) {
+        const uint32_t matched = std::min<uint32_t>(res.matched_drafts, n_draft);
+        extensa::core::SpecRejLog::record_round(static_cast<int64_t>(base_pos), window[0], matched, n_draft, 0u,
+                                                res.stopped_on_eos != 0u);
+    }
+    history_.insert(history_.end(), window.begin(), window.begin() + count);
+    logits_valid_ = need_full_logits;
+    stats_.tokens_processed += count;
+    ++stats_.spec_rounds;
+    stats_.spec_drafted += n_draft;
+    stats_.spec_accepted += std::min<uint32_t>(res.matched_drafts, n_draft);
+    if (three_tier_compact_) {
+        if (pending_post_ingest_refill_) {
+            post_ingest_decode_tokens_ += count;
+            if (post_ingest_decode_tokens_ >= 2u && !finish_3tier_bulk_refill(err))
+                return false;
+        }
+        if (!run_tail_promotions(err))
+            return false;
+    }
     return true;
 }
 
@@ -1398,19 +2692,42 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
         err = "invalid speculative anchor or context exceeded";
         return false;
     }
-    using Clock = std::chrono::steady_clock;
-    auto start = Clock::now();
+    auto& sc = round_scratch();
+    const auto start = SteadyClock::now();
     const uint32_t room = std::min(remaining, max_ctx() - uint32_t(history_.size())) - 1;
     const bool draft = has_drafter() && room && !history_.empty() && !grammar && !tc;
+    const bool is_stoch = (p.temperature > 0.0f);
+    auto& cost_model = is_stoch ? spec_cost_stoch_ : spec_cost_greedy_;
     std::array<int32_t, kMaxWindow> window{anchor};
-    if (draft && suffix_enabled_ && gpu_route_) {
-        const auto slots = std::span(window).subspan(1, std::min(room, window_rows() - 1));
-        if (const uint32_t copied = lookup_drafter_.draft(history_, anchor, slots)) {
-            if (!verify(std::span(window).first(copied + 1), p, recent, out, err, false, /*used_suffix=*/true))
-                return false;
-            lookup_drafter_.report(copied, out.size() - 1);
-            record_suffix_tokens(anchor, out);
-            return true;
+
+    // 1. Zero-GPU-cost LookupDrafter + CrossRequestSuffixCache (unlocked across ALL 8/12/16/32 GB tiers!).
+    if (draft && suffix_enabled_ && window_rows() > 1u) {
+        const auto slots = std::span(window).subspan(1, std::min(room, window_rows() - 1u));
+        if (uint32_t copied = lookup_drafter_.draft(history_, anchor, slots)) {
+            bool take_lookup = true;
+            if (dflash2_active_ && dflash2_) {
+                auto& sam_ctrl = dflash2_->sam_skip(is_stoch);
+                if (is_stoch) {
+                    take_lookup = (copied >= 4u) &&
+                                  sam_ctrl.should_skip(copied, 5u, /*stochastic=*/true, history_.size());
+                } else {
+                    take_lookup = (copied >= 3u);
+                }
+            }
+            if (take_lookup) {
+                // Avoid crossing the N=8 TC tile boundary for a single 9th token.
+                if (copied + 1u == 9u)
+                    copied = 7u;
+                sc.reset_timers();
+                if (!verify(std::span(window).first(copied + 1u), p, recent, out, err, false, /*used_suffix=*/true))
+                    return false;
+                const uint32_t accepted = static_cast<uint32_t>(out.size() - 1u);
+                lookup_drafter_.report(copied, accepted);
+                if (dflash2_active_ && dflash2_)
+                    dflash2_->sam_skip(is_stoch).observe_skip(copied, accepted);
+                record_suffix_tokens(anchor, out);
+                return true;
+            }
         }
         // Cross-request persistent/repo-seeded suffix cache fallthrough (windows 8 & 4, lossless at T=0 and T>0).
         if (suffix_cache_.is_enabled() && !slots.empty()) {
@@ -1424,12 +2741,23 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
                 const auto prop = suffix_cache_.propose(
                     suffix_ctx.data(), tail_hist + 1u, slots.data(), static_cast<uint32_t>(slots.size()),
                     extensa::kit::kTekkenStopTokenId, extensa::kit::kTekkenStopTokenId);
-                const bool take_prop = mtp_active()
-                                           ? (prop.count >= 2u && (prop.match_len >= 8u || prop.expected_accepted >= 1.5f))
-                                           : (prop.count >= 1u);
+                bool take_prop = false;
+                if (dflash2_active_ && dflash2_) {
+                    take_prop = is_stoch
+                                    ? (prop.count >= 3u &&
+                                       prop.expected_accepted > std::max(2.0f, cost_model.expected_accepted_ema()))
+                                    : (prop.count >= 3u && (prop.match_len >= 8u || prop.expected_accepted >= 1.5f));
+                } else {
+                    take_prop = mtp_active()
+                                    ? (prop.count >= 2u && (prop.match_len >= 8u || prop.expected_accepted >= 1.5f))
+                                    : (prop.count >= 1u);
+                }
                 if (take_prop) {
-                    if (!verify(std::span(window).first(prop.count + 1u), p, recent, out, err, false,
-                                /*used_suffix=*/true))
+                    uint32_t take = std::min<uint32_t>(prop.count, static_cast<uint32_t>(slots.size()));
+                    if (take + 1u == 9u)
+                        take = 7u;
+                    sc.reset_timers();
+                    if (!verify(std::span(window).first(take + 1u), p, recent, out, err, false, /*used_suffix=*/true))
                         return false;
                     suffix_cache_.observe(out.data(), static_cast<uint32_t>(out.size()));
                     record_suffix_tokens(anchor, out);
@@ -1438,19 +2766,174 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
             }
         }
     }
+
+    // 2. Model-agnostic kit::DFlash2Drafter + SSD-aware SpecCostModel (min_V=1 candidate included).
+    if (draft && dflash2_active_ && dflash2_ && dflash2_->is_loaded() && head_.q6.blocks != nullptr) {
+        const auto& df_cfg = dflash2_->config();
+        const uint32_t spec_cap = std::max<uint32_t>(2u, spec_window_);
+        const uint32_t max_V =
+            std::min<uint32_t>({room + 1u, window_rows(), df_cfg.block_size, spec_cap, 16u});
+        const bool can_run_df =
+            (max_V >= 2u) &&
+            (df_cfg.is_causal ||
+             (df_cfg.block_size >= 2u && df_cfg.block_size <= 16u && (df_cfg.block_size - 1u) <= window_rows()));
+        if (can_run_df) {
+            // Pre-draft plain-decode bypass when SSD spikes or collapsing acceptance make W=1 optimal
+            // (re-probe periodically every 16 rounds so DFlash2 recovers immediately on regime shifts).
+            const bool pre_bypass =
+                (cost_model.cost_obs >= 4u) &&
+                (cost_model.choose_verify_window(nullptr, max_V, /*min_V=*/1u, is_stoch) <= 1u) &&
+                ((decode_round_id_ & 15u) != 0u);
+            if (pre_bypass) {
+                sc.reset_timers();
+                const auto t_p0 = SteadyClock::now();
+                int32_t next = 0;
+                if (!forward_token_and_sample(anchor, p, recent, next, err, grammar, tc))
+                    return false;
+                const float plain_ms = static_cast<float>(
+                    std::chrono::duration<double, std::milli>(SteadyClock::now() - t_p0).count());
+                cost_model.observe_plain_step(plain_ms, static_cast<float>(sc.nvme_miss_ms));
+                out.push_back(next);
+                return true;
+            }
+
+            extensa::kit::DFlash2DraftRequest req{};
+            req.anchor_tok = anchor;
+            req.pos = current_pos();
+            req.exec_block_size = df_cfg.is_causal ? max_V : df_cfg.block_size;
+            if (req.exec_block_size < 2u)
+                req.exec_block_size = 2u;
+            req.temperature = is_stoch ? p.temperature : 0.0f;
+            req.top_p = p.top_p;
+            req.min_p = min_p_;
+            req.target_top_k = (p.top_k > 0)
+                                   ? std::min<uint32_t>(static_cast<uint32_t>(p.top_k), df_cfg.selector_top_k)
+                                   : df_cfg.selector_top_k;
+            req.seed = p.seed;
+            // Fixed entropy-bucketed draft temperature shaping (DEAD_ENDS #13: fixed 0.60 / 0.90).
+            req.beta_low_h = 0.60f;
+            req.beta_high_h = 0.90f;
+
+            extensa::kit::DFlash2TargetView target{};
+            target.lm_head = &head_.q6;
+            if (!hot_embed_active_ && !embedding_.empty()) {
+                target.host_embed_table = embedding_.data();
+                target.embed_vocab_size = cfg_.vocab_size;
+            } else {
+                target.fetch_embed_row = &Mistral5Engine::dflash2_fetch_embed_cb;
+                target.fetch_ctx = this;
+            }
+
+            std::array<int32_t, 16> draft_tokens{};
+            std::array<float, 16> draft_probs{};
+            std::array<float, 16> draft_conf{};
+            std::array<extensa::kit::DraftPosDist, 16> host_dists{};
+            extensa::kit::DFlash2DraftOutput draft_out{};
+            draft_out.draft_tokens = draft_tokens.data();
+            draft_out.draft_probs = draft_probs.data();
+            draft_out.draft_conf = draft_conf.data();
+            draft_out.host_dists = (is_stoch && !dflash2_->using_gpu_selector()) ? host_dists.data() : nullptr;
+
+            const auto t_d0 = SteadyClock::now();
+            if (!dflash2_->draft(req, target, device_logits_, stream_, draft_out, err))
+                return false;
+            const float draft_ms =
+                static_cast<float>(std::chrono::duration<double, std::milli>(SteadyClock::now() - t_d0).count());
+
+            const uint32_t cand_max_V = std::min<uint32_t>(max_V, req.exec_block_size);
+            // Once draft() has executed, draft_ms is a sunk cost (pre_bypass above already accounts
+            // for draft_overhead_ms). Force min_V=2 on initial calibration (cost_obs < 2) and periodic
+            // re-probe rounds so SpecCostModel always observes live verify timings & acceptance.
+            const bool must_probe = (cost_model.cost_obs < 2u) || ((decode_round_id_ & 15u) == 0u);
+            auto post_draft_cost = cost_model;
+            post_draft_cost.draft_overhead_ms = 0.0f;
+            const uint32_t chosen_W = post_draft_cost.choose_verify_window(
+                draft_probs.data(), cand_max_V, /*min_V=*/must_probe ? 2u : 1u, is_stoch);
+            if (chosen_W <= 1u) {
+                sc.reset_timers();
+                const auto t_p0 = SteadyClock::now();
+                int32_t next = 0;
+                if (!forward_token_and_sample(anchor, p, recent, next, err, grammar, tc))
+                    return false;
+                const float plain_ms = static_cast<float>(
+                    std::chrono::duration<double, std::milli>(SteadyClock::now() - t_p0).count());
+                cost_model.observe_plain_step(plain_ms, static_cast<float>(sc.nvme_miss_ms));
+                out.push_back(next);
+                return true;
+            }
+
+            for (uint32_t i = 0u; i + 1u < chosen_W; ++i)
+                window[1u + i] = draft_tokens[i];
+            const uint32_t eff_k = is_stoch
+                                       ? ((p.top_k > 0) ? std::min<uint32_t>(static_cast<uint32_t>(p.top_k), kSampleTopK)
+                                                        : kSampleTopK)
+                                       : 1u;
+            sc.reset_timers();
+            const auto t_v0 = SteadyClock::now();
+            if (!verify_dflash2(std::span(window).first(chosen_W), p, recent, draft_out, eff_k, out, err))
+                return false;
+            const float verify_ms =
+                static_cast<float>(std::chrono::duration<double, std::milli>(SteadyClock::now() - t_v0).count());
+            const uint32_t n_draft_verify = chosen_W - 1u;
+            const bool stopped_on_draft_eos =
+                !out.empty() && out.back() == extensa::kit::kTekkenStopTokenId &&
+                out.size() <= n_draft_verify && out.back() == window[out.size()];
+            const uint32_t matched_drafts =
+                out.empty() ? 0u
+                            : std::min<uint32_t>(
+                                  stopped_on_draft_eos ? static_cast<uint32_t>(out.size())
+                                                       : static_cast<uint32_t>(out.size() - 1u),
+                                  n_draft_verify);
+            cost_model.observe_round(chosen_W, n_draft_verify, matched_drafts, draft_probs.data(), draft_ms, verify_ms,
+                                     static_cast<float>(sc.cpu_miss_ms), /*update_acceptance=*/true,
+                                     static_cast<float>(sc.nvme_miss_ms));
+            dflash2_->sam_skip(is_stoch).tick_dflash_round();
+            record_suffix_tokens(anchor, out);
+            return true;
+        }
+    }
+
+    // 3. Native Hot-K Q2/Q3 (or full MXFP4) MTP drafter + plain decode fallback.
     if (!draft || !mtp_active() || (automatic_ && adaptive_.consume_cooldown_step())) {
-        int32_t next;
+        sc.reset_timers();
+        const auto t_p0 = SteadyClock::now();
+        int32_t next = 0;
         if (!forward_token_and_sample(anchor, p, recent, next, err, grammar, tc))
             return false;
+        if (three_tier_compact_) {
+            const float plain_ms =
+                static_cast<float>(std::chrono::duration<double, std::milli>(SteadyClock::now() - t_p0).count());
+            cost_model.observe_plain_step(plain_ms, static_cast<float>(sc.nvme_miss_ms));
+        }
         out.push_back(next);
         return true;
     }
+
+    if (three_tier_compact_ && automatic_ && cost_model.cost_obs >= 4u) {
+        const uint32_t max_mtp_V = std::min<uint32_t>(room + 1u, drafter_.max_depth() + 1u);
+        if (cost_model.choose_verify_window(nullptr, max_mtp_V, /*min_V=*/1u, is_stoch) <= 1u &&
+            ((decode_round_id_ & 15u) != 0u)) {
+            sc.reset_timers();
+            const auto t_p0 = SteadyClock::now();
+            int32_t next = 0;
+            if (!forward_token_and_sample(anchor, p, recent, next, err, grammar, tc))
+                return false;
+            const float plain_ms =
+                static_cast<float>(std::chrono::duration<double, std::milli>(SteadyClock::now() - t_p0).count());
+            cost_model.observe_plain_step(plain_ms, static_cast<float>(sc.nvme_miss_ms));
+            out.push_back(next);
+            return true;
+        }
+    }
+
     const uint32_t k = std::min(room, drafter_.max_depth());
     uint32_t n = 0;
     float cum_prob = 1.0f;
+    std::array<float, 4> mtp_probs{};
+    const auto t_d0 = SteadyClock::now();
     while (n < k) {
-        if (!mtp_step(window[n], history_.size() - 1 + n, n ? draft_hidden_ : last_hidden_, MtpStepMode::FullDraft,
-                      err))
+        if (!mtp_step(window[n], static_cast<uint32_t>(history_.size() - 1 + n), n ? draft_hidden_ : last_hidden_,
+                      MtpStepMode::FullDraft, err))
             return false;
         float prob = 0;
         if (!draft_token(window[n + 1], prob, err))
@@ -1459,30 +2942,52 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
         if (automatic_) {
             if (!adaptive_.should_keep_draft(n, prob, cum_prob))
                 break;
+            if (n < mtp_probs.size())
+                mtp_probs[n] = prob;
             ++n;
             if (n < k && !adaptive_.should_chain_next(n, cum_prob))
                 break;
         } else {
             if (!drafter_.should_continue(prob))
                 break;
+            if (n < mtp_probs.size())
+                mtp_probs[n] = prob;
             ++n;
         }
     }
+    const float draft_ms =
+        static_cast<float>(std::chrono::duration<double, std::milli>(SteadyClock::now() - t_d0).count());
     if (!n) {
         // Nothing worth verifying. mtp_step(FullDraft) already wrote the MTP KV/indexer row
         // for anchor at history_.size() - 1, so skip the duplicate KeysOnly step in catchup().
         out.resize(1);
         mtp_anchor_cached_ = true;
         RouteGuard clear_cached{[this] { mtp_anchor_cached_ = false; }};
+        sc.reset_timers();
+        const auto t_p0 = SteadyClock::now();
         if (!forward_token_and_sample(anchor, p, recent, out[0], err))
             return false;
         clear_cached.armed = false;
+        if (three_tier_compact_) {
+            const float plain_ms =
+                static_cast<float>(std::chrono::duration<double, std::milli>(SteadyClock::now() - t_p0).count());
+            cost_model.observe_plain_step(plain_ms, static_cast<float>(sc.nvme_miss_ms));
+        }
     } else {
+        sc.reset_timers();
+        const auto t_v0 = SteadyClock::now();
         if (!verify(std::span(window).first(n + 1), p, recent, out, err, true, /*used_suffix=*/false))
             return false;
+        const float verify_ms =
+            static_cast<float>(std::chrono::duration<double, std::milli>(SteadyClock::now() - t_v0).count());
         record_suffix_tokens(anchor, out);
+        if (three_tier_compact_) {
+            cost_model.observe_round(n + 1u, n, static_cast<uint32_t>(out.size() - 1u), mtp_probs.data(), draft_ms,
+                                     verify_ms, static_cast<float>(sc.cpu_miss_ms), /*update_acceptance=*/true,
+                                     static_cast<float>(sc.nvme_miss_ms));
+        }
         if (automatic_) {
-            const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            const double elapsed = std::chrono::duration<double, std::milli>(SteadyClock::now() - start).count();
             adaptive_.report_round(n, static_cast<uint32_t>(out.size() - 1), elapsed);
         }
     }

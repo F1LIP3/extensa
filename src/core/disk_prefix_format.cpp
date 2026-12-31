@@ -437,6 +437,12 @@ KvpgReadStatus read_and_verify_kvpg_file(const std::string& page_path,
     bool hit_eof = false;
     const bool ok = pread_full(fd, dst, expected_bytes, 0, &hit_eof);
     const int saved_errno = errno;
+#ifdef __linux__
+    // Avoid polluting the Linux page cache with multi-MB .kvpg pages on 32 GB hosts running a large expert arena.
+    if (ok && expected_bytes >= (1ull << 20)) {
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+#endif
     ::close(fd);
     if (!ok) {
         if (hit_eof) {

@@ -218,12 +218,31 @@ enum class DenseQuantMode : uint8_t {
     CheckpointNative,  // MXFP8 where the checkpoint has qscale_weight, BF16 elsewhere
     AllMxFp8,          // every 2-D projection, router included, as MXFP8
     HybridQ6MxFp8,     // Q6Block1024 when cols % 1024 == 0, MXFP8 otherwise, router in BF16
+    SelectiveS2,       // S2 default: RHT-128 NVFP4 on {gdp.wqkvg, dsa.wqkv, shared.w1, dense.w1}; Q6_1024/Q6_256 elsewhere (moe.down_proj protected in Q6_1024)
+    SelectiveS3,       // S3 opt-in (EXTENSA_M5_DENSE_S3=1): S2 + unrotated NVFP4 {shared.w2, dense.w2} + RHT-128 NVFP4 {moe.down_proj, gdp.wo}
 };
 
-enum class DenseFormat : uint8_t { Bf16, F32, MxFp8, Q6Block1024 };
+enum class DenseFormat : uint8_t {
+    Bf16,
+    F32,
+    MxFp8,
+    Q6Block1024,
+    Q6Block256,
+    Nvfp4,
+    Rht128Nvfp4,
+};
 
 const char* dense_quant_mode_name(DenseQuantMode mode);
+// Reads EXTENSA_M5_DENSE_S3 (default off). When enabled, default_s2_dense_mode() promotes to SelectiveS3.
+bool m5_dense_s3_enabled();
+DenseQuantMode default_s2_dense_mode();
+
 DenseFormat select_dense_format(DenseQuantMode mode, DenseRole role, uint32_t cols, bool has_qscale);
+DenseFormat select_dense_format(DenseQuantMode mode,
+                                std::string_view tensor_name,
+                                DenseRole role,
+                                uint32_t cols,
+                                bool has_qscale);
 // Bytes of a [rows, cols] tensor in `format`, including block and row scales.
 uint64_t dense_format_bytes(DenseFormat format, uint64_t rows, uint32_t cols);
 // 256-byte-aligned sum over all dense tensors that live in VRAM.
@@ -241,12 +260,16 @@ inline constexpr uint32_t kKvPageTokens = 1024;
 
 struct MemoryPlanOptions {
     uint32_t ctx_tokens{32768};
-    std::optional<DenseQuantMode> dense_mode;  // unset: Hybrid at or below 12 GiB VRAM, AllMxFp8 above
-    std::optional<bool> gdp_state_fp16;        // unset: FP16 at or below 12 GiB VRAM, FP32 above
+    std::optional<DenseQuantMode> dense_mode;  // unset: Hybrid (legacy) or S2/S3 (when elastic_kv is set)
+    std::optional<bool> gdp_state_fp16;        // unset: FP16 at or below 12 GiB (legacy); FP32 when elastic_kv is set
     bool enable_mtp{false};                    // adds MTP dense weights, MTP KV and 512 expert slots to the pool
     uint64_t host_ram_bytes{0};                // total host RAM; 0 selects the three-tier store
     uint64_t host_headroom_bytes{6ull << 30};  // OS, prefix cache and process
     uint64_t vram_headroom_bytes{256ull << 20};
+    // Elastic demand-paged + host-mapped KV planning (opt-in; defaults keep legacy static full-ctx planning):
+    bool elastic_kv{false};                    // cap VRAM KV at hot_kv_pages; keep indexer K in VRAM for full ctx_tokens
+    uint32_t hot_kv_pages{0};                  // 0 = auto by VRAM tier (8/16/32/64 for <=8/<=12/<=16/>16 GiB)
+    bool host_mapped_kv{false};                // overflow KV pages above hot_kv_pages reside in pinned host RAM
 };
 
 struct Mistral5MemoryPlan {
@@ -276,6 +299,11 @@ struct Mistral5MemoryPlan {
 
     uint64_t host_experts_bytes{0};
     uint64_t host_embed_bytes{0};
+
+    // Elastic / host-mapped KV breakdown:
+    uint32_t hot_kv_pages{0};          // KV data pages kept hot in VRAM (== kv_pages for static plans)
+    uint64_t kv_indexer_vram_bytes{0}; // VRAM-resident indexer K for full ctx_tokens
+    uint64_t host_kv_bytes{0};         // overflow KV data pages mapped in pinned host RAM (0 when !host_mapped_kv)
 
     uint64_t fixed_vram_bytes() const {
         return context_vram_bytes + headroom_vram_bytes + dense_vram_bytes + mtp_dense_vram_bytes +

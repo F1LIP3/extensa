@@ -107,6 +107,9 @@ public:
 
     void close();
 
+    // Remove all cached manifests and .kvpg page files while keeping the cache directory open and usable.
+    void clear();
+
     bool enabled() const { return enabled_; }
     uint32_t min_persist_tokens() const { return opts_.min_persist_tokens; }
     uint64_t disk_budget_bytes() const { return opts_.disk_budget_bytes; }

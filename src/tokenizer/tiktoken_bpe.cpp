@@ -571,7 +571,7 @@ bool TiktokenTokenizer::load_tekken(const std::string& path, std::string& patter
     chat_format_.tool_call_id_id = kTekCallId;
     chat_format_.image_id = kTekImg;
     chat_format_.num_leading_specials = static_cast<int32_t>(num_special);
-    chat_format_.supports_idle_think_compact = false;
+    chat_format_.supports_idle_think_compact = true;
     return true;
 }
 

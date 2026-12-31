@@ -251,8 +251,61 @@ __device__ __forceinline__ DsaFp8KvRow* kv_fp8_row_rw(const DsaKvView& v, uint64
     return reinterpret_cast<DsaFp8KvRow*>(v.contiguous + pos * sizeof(DsaFp8KvRow));
 }
 
-__device__ __forceinline__ const DsaFp8KvRow* kv_fp8_row_ro(const DsaKvView& v, uint64_t pos) {
-    return kv_fp8_row_rw(v, pos);
+struct DsaFp8PtrsRw {
+    uint8_t* codes;  // [512]: k0[128], k1[128], v0[128], v1[128] (16B aligned)
+    float* scales;   // [4]: s_k0, s_k1, s_v0, s_v1 (16B aligned)
+};
+
+struct DsaFp8PtrsRo {
+    const uint8_t* codes;
+    const float* scales;
+};
+
+__device__ __forceinline__ DsaFp8PtrsRw kv_fp8_ptrs_rw(const DsaKvView& v, uint64_t pos) {
+    static_assert(offsetof(DsaFp8KvRow, k0) == 0u && offsetof(DsaFp8KvRow, k1) == 128u &&
+                      offsetof(DsaFp8KvRow, v0) == 256u && offsetof(DsaFp8KvRow, v1) == 384u &&
+                      offsetof(DsaFp8KvRow, s_k0) == 512u && offsetof(DsaFp8KvRow, s_v0) == 520u,
+                  "DsaFp8KvRow contiguous 16B-aligned layout required");
+    static_assert(offsetof(DsaFp8KvCodes, k0) == 0u && offsetof(DsaFp8KvCodes, k1) == 128u &&
+                      offsetof(DsaFp8KvCodes, v0) == 256u && offsetof(DsaFp8KvCodes, v1) == 384u &&
+                      offsetof(DsaFp8KvScales, s_k0) == 0u && offsetof(DsaFp8KvScales, s_v0) == 8u,
+                  "DsaFp8KvCodes/Scales contiguous 16B-aligned layout required");
+    if (v.format == DsaKvFormat::Fp8_528_Split) {
+        if (v.pages != nullptr) {
+            const uint64_t pg_id = pos >> v.page_shift;
+            const uint64_t loc = pos & static_cast<uint64_t>(v.page_mask);
+            uint8_t* base = v.pages[pg_id] + static_cast<uint64_t>(v.layer_idx) * v.layer_stride_bytes;
+            const uint64_t scale_off = (v.split_scale_offset_bytes != 0ull)
+                                           ? v.split_scale_offset_bytes
+                                           : ((1ull << v.page_shift) * sizeof(DsaFp8KvCodes));
+            auto* c = reinterpret_cast<DsaFp8KvCodes*>(base + loc * sizeof(DsaFp8KvCodes));
+            auto* s = reinterpret_cast<DsaFp8KvScales*>(base + scale_off + loc * sizeof(DsaFp8KvScales));
+            return DsaFp8PtrsRw{c->k0, &s->s_k0};
+        }
+        auto* c = reinterpret_cast<DsaFp8KvCodes*>(v.contiguous + pos * sizeof(DsaFp8KvCodes));
+        auto* s = reinterpret_cast<DsaFp8KvScales*>(v.contiguous + v.split_scale_offset_bytes +
+                                                    pos * sizeof(DsaFp8KvScales));
+        return DsaFp8PtrsRw{c->k0, &s->s_k0};
+    }
+    DsaFp8KvRow* row = kv_fp8_row_rw(v, pos);
+    return DsaFp8PtrsRw{row->k0, &row->s_k0};
+}
+
+__device__ __forceinline__ DsaFp8PtrsRo kv_fp8_ptrs_ro(const DsaKvView& v, uint64_t pos) {
+    const DsaFp8PtrsRw p = kv_fp8_ptrs_rw(v, pos);
+    return DsaFp8PtrsRo{p.codes, p.scales};
+}
+
+inline bool is_fp8_kv_format(DsaKvFormat fmt) {
+    return fmt == DsaKvFormat::Fp8_528 || fmt == DsaKvFormat::Fp8_528_Split;
+}
+
+inline bool validate_fp8_split_view(const DsaKvView& v, const char* fn, std::string& err) {
+    if (v.format == DsaKvFormat::Fp8_528_Split && v.pages == nullptr && v.split_scale_offset_bytes == 0ull) {
+        err = std::string(fn) + ": Fp8_528_Split contiguous view requires split_scale_offset_bytes > 0";
+        return false;
+    }
+    return true;
 }
 
 __device__ __forceinline__ DsaBf16KvRow* kv_bf16_row_rw(const DsaKvView& v, uint64_t pos) {
@@ -2098,7 +2151,7 @@ __global__ void dsa_kv_append_fp8_kernel(const void* __restrict__ k_in,
     ::extensa::pdl_wait();
 
     const uint64_t eff_base = base_pos_dev ? static_cast<uint64_t>(*base_pos_dev) : base_pos;
-    DsaFp8KvRow* row = kv_fp8_row_rw(kv, eff_base + t);
+    const DsaFp8PtrsRw dst = kv_fp8_ptrs_rw(kv, eff_base + t);
 
     // K halves
     const float kv_val = load_elem<InBf16>(k_in, t * kDsaHeadDim + tid);
@@ -2110,13 +2163,8 @@ __global__ void dsa_kv_append_fp8_kernel(const void* __restrict__ k_in,
     float sk, inv_sk;
     upward_pow2_fp8_scale(k_amax, kDsaKvAmaxFloor, sk, inv_sk);
     const uint8_t qk = quantize_f32_to_fp8_e4m3(kv_val, inv_sk);
-    if (half == 0u) {
-        row->k0[loc] = qk;
-        if (loc == 0u) row->s_k0 = sk;
-    } else {
-        row->k1[loc] = qk;
-        if (loc == 0u) row->s_k1 = sk;
-    }
+    dst.codes[tid] = qk;
+    if (loc == 0u) dst.scales[half] = sk;
     __syncthreads();
 
     // V halves
@@ -2128,13 +2176,8 @@ __global__ void dsa_kv_append_fp8_kernel(const void* __restrict__ k_in,
     float sv, inv_sv;
     upward_pow2_fp8_scale(v_amax, kDsaKvAmaxFloor, sv, inv_sv);
     const uint8_t qv = quantize_f32_to_fp8_e4m3(vv_val, inv_sv);
-    if (half == 0u) {
-        row->v0[loc] = qv;
-        if (loc == 0u) row->s_v0 = sv;
-    } else {
-        row->v1[loc] = qv;
-        if (loc == 0u) row->s_v1 = sv;
-    }
+    dst.codes[256u + tid] = qv;
+    if (loc == 0u) dst.scales[2u + half] = sv;
     ::extensa::pdl_trigger();
 }
 
@@ -2168,15 +2211,14 @@ __global__ void dsa_kv_dequant_fp8_to_bf16_kernel(DsaKvView fp8_kv,
                                                   uint64_t num_rows) {
     const uint32_t tid = threadIdx.x;  // 0..255
     const uint32_t half = tid >> 7;
-    const uint32_t loc = tid & 127u;
     for (uint64_t off = blockIdx.x; off < num_rows; off += static_cast<uint64_t>(gridDim.x)) {
         const uint64_t r = start_row + off;
-        const DsaFp8KvRow* src = kv_fp8_row_ro(fp8_kv, r);
+        const DsaFp8PtrsRo src = kv_fp8_ptrs_ro(fp8_kv, r);
         DsaBf16KvRow* dst = bf16_ws + r;
-        const float sk = (half == 0u) ? src->s_k0 : src->s_k1;
-        const float sv = (half == 0u) ? src->s_v0 : src->s_v1;
-        const uint8_t kb = (half == 0u) ? src->k0[loc] : src->k1[loc];
-        const uint8_t vb = (half == 0u) ? src->v0[loc] : src->v1[loc];
+        const float sk = src.scales[half];
+        const float sv = src.scales[2u + half];
+        const uint8_t kb = src.codes[tid];
+        const uint8_t vb = src.codes[256u + tid];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
         const float kf = ::extensa::ops::fp8_e4m3_to_f32_fast(kb) * sk;
         const float vf = ::extensa::ops::fp8_e4m3_to_f32_fast(vb) * sv;
@@ -2296,13 +2338,13 @@ dsa_mqa_warp_kernel(const void* __restrict__ q_in,
         } else {
             if (lane == 0u) sm.fp8.valid[wid] = valid_row ? 1u : 0u;
             if (valid_row) {
-                const DsaFp8KvRow* row = kv_fp8_row_ro(kv, kv_pos);
-                const uint8_t* k_src = reinterpret_cast<const uint8_t*>(row->k0) + d0;
-                const uint8_t* v_src = reinterpret_cast<const uint8_t*>(row->v0) + d0;
+                const DsaFp8PtrsRo src = kv_fp8_ptrs_ro(kv, kv_pos);
+                const uint8_t* k_src = src.codes + d0;
+                const uint8_t* v_src = src.codes + 256u + d0;
                 *reinterpret_cast<uint2*>(&sm.fp8.k[wid][d0]) = *reinterpret_cast<const uint2*>(k_src);
                 *reinterpret_cast<uint2*>(&sm.fp8.v[wid][d0]) = *reinterpret_cast<const uint2*>(v_src);
                 if (lane == 0u) {
-                    *reinterpret_cast<float4*>(sm.fp8.sc[wid]) = *reinterpret_cast<const float4*>(&row->s_k0);
+                    *reinterpret_cast<float4*>(sm.fp8.sc[wid]) = *reinterpret_cast<const float4*>(src.scales);
                 }
             }
         }
@@ -2925,12 +2967,13 @@ dsa_mqa_prefill_bf16_tc_v2_kernel(const void* __restrict__ q_in,
 }
 
 // ============================================================================
-// 10c. Direct 528 B/tok FP8-KV Tensor-Core MQA Prefill (sm_80+: cp.async.cg + ldmatrix.trans)
-//      Reads 528 B/tok DsaFp8KvRow directly (eliminates dsa_kv_dequant_fp8_to_bf16 & 134 MiB BF16 L2 spill!),
-//      unpacks FP8->FP16 losslessly (1 hw instr/2 elems on sm_89+), factors s_k0/s_k1 & s_v0/s_v1 outside
+// 10c. Direct 528 B/tok FP8-KV Tensor-Core MQA Prefill (sm_80+: cp.async.cg + ldmatrix.trans,
+//      with UseCpAsync=false coalesced uint4/float2 fallback for host-mapped PCIe UVA pages).
+//      Supports both interleaved DsaKvFormat::Fp8_528 and split sub-page DsaKvFormat::Fp8_528_Split.
+//      Unpacks FP8->FP16 losslessly (1 hw instr/2 elems on sm_89+), factors s_k0/s_k1 & s_v0/s_v1 outside
 //      FP16-TC mma.m16n8k16.f16 (10-bit mantissa -> ~2e-4 max error vs FP64 gold), 45.7 KiB <= 48 KiB SMEM!
 // ============================================================================
-template <bool QBf16, bool OutBf16>
+template <bool QBf16, bool OutBf16, bool UseCpAsync = true>
 __global__ void __launch_bounds__(128, 2)
 dsa_mqa_prefill_fp8_tc_kernel(const void* __restrict__ q_in,
                               DsaKvView fp8_kv,
@@ -3041,9 +3084,16 @@ dsa_mqa_prefill_fp8_tc_kernel(const void* __restrict__ q_in,
             if (c16 == 0u) sm.valid[buf][r] = ok ? 1u : 0u;
             uint8_t* dst = &sm.k_fp8[r][c16 * 16u];
             if (ok) {
-                const DsaFp8KvRow* row = kv_fp8_row_ro(fp8_kv, kv_pos);
-                dsa_cp_async_16b_cg(dst, row->k0 + c16 * 16u);
-                if (c16 == 0u) dsa_cp_async_8b_ca(&sm.ksc[buf][r][0], &row->s_k0);
+                const DsaFp8PtrsRo src = kv_fp8_ptrs_ro(fp8_kv, kv_pos);
+                if constexpr (UseCpAsync) {
+                    dsa_cp_async_16b_cg(dst, src.codes + c16 * 16u);
+                    if (c16 == 0u) dsa_cp_async_8b_ca(&sm.ksc[buf][r][0], src.scales);
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src.codes + c16 * 16u);
+                    if (c16 == 0u) {
+                        *reinterpret_cast<float2*>(&sm.ksc[buf][r][0]) = *reinterpret_cast<const float2*>(src.scales);
+                    }
+                }
             } else {
                 *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
                 if (c16 == 0u) {
@@ -3052,7 +3102,7 @@ dsa_mqa_prefill_fp8_tc_kernel(const void* __restrict__ q_in,
                 }
             }
         }
-        dsa_cp_async_commit();
+        if constexpr (UseCpAsync) dsa_cp_async_commit();
     };
 
     auto issue_v_async = [&](uint64_t t_base, uint32_t buf) {
@@ -3063,9 +3113,17 @@ dsa_mqa_prefill_fp8_tc_kernel(const void* __restrict__ q_in,
             const bool ok = resolve_kv(t_base + r, kv_pos);
             uint8_t* dst = &sm.v_fp8[r][c16 * 16u];
             if (ok) {
-                const DsaFp8KvRow* row = kv_fp8_row_ro(fp8_kv, kv_pos);
-                dsa_cp_async_16b_cg(dst, row->v0 + c16 * 16u);
-                if (c16 == 0u) dsa_cp_async_8b_ca(&sm.vsc[buf][r][0], &row->s_v0);
+                const DsaFp8PtrsRo src = kv_fp8_ptrs_ro(fp8_kv, kv_pos);
+                if constexpr (UseCpAsync) {
+                    dsa_cp_async_16b_cg(dst, src.codes + 256u + c16 * 16u);
+                    if (c16 == 0u) dsa_cp_async_8b_ca(&sm.vsc[buf][r][0], src.scales + 2u);
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src.codes + 256u + c16 * 16u);
+                    if (c16 == 0u) {
+                        *reinterpret_cast<float2*>(&sm.vsc[buf][r][0]) =
+                            *reinterpret_cast<const float2*>(src.scales + 2u);
+                    }
+                }
             } else {
                 *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
                 if (c16 == 0u) {
@@ -3074,7 +3132,7 @@ dsa_mqa_prefill_fp8_tc_kernel(const void* __restrict__ q_in,
                 }
             }
         }
-        dsa_cp_async_commit();
+        if constexpr (UseCpAsync) dsa_cp_async_commit();
     };
 
     auto fp8x4_to_f16x4_u2 = [](uint32_t u) -> uint2 {
@@ -3107,7 +3165,7 @@ dsa_mqa_prefill_fp8_tc_kernel(const void* __restrict__ q_in,
     if (total_kv > 0ull) {
         issue_k_async(0ull, 0u);
         issue_v_async(0ull, 0u);
-        dsa_cp_async_wait1();
+        if constexpr (UseCpAsync) dsa_cp_async_wait1();
         __syncthreads();
         unpack_fp8_to_swiz_f16(sm.k_fp8);
         __syncthreads();
@@ -3156,7 +3214,7 @@ dsa_mqa_prefill_fp8_tc_kernel(const void* __restrict__ q_in,
             sm.scores[grp + 8u][c1] = v1 ? (fmaf(h0_3, sk1_0, h1_3 * sk1_1) * qsc_hi) : -FLT_MAX;
 
             // 2. Wait for current tile's V in sm.v_fp8 & finish QK^T reads of sm.kv_f16.
-            dsa_cp_async_wait0();
+            if constexpr (UseCpAsync) dsa_cp_async_wait0();
             __syncthreads();
 
             // 3. Prefetch NEXT tile's K into sm.k_fp8 + online softmax (with factored s_v0/s_v1) + unpack V!
@@ -3244,7 +3302,7 @@ dsa_mqa_prefill_fp8_tc_kernel(const void* __restrict__ q_in,
 
             // 5. Wait for next tile's K in sm.k_fp8 & unpack -> sm.kv_f16 (next V stays in flight!).
             if (next_base < total_kv) {
-                dsa_cp_async_wait1();
+                if constexpr (UseCpAsync) dsa_cp_async_wait1();
                 __syncthreads();
                 unpack_fp8_to_swiz_f16(sm.k_fp8);
                 __syncthreads();
@@ -3780,8 +3838,9 @@ bool dsa_kv_append(const void* k_in_dev,
         err = "dsa_kv_append: null pointer";
         return false;
     }
+    if (!validate_fp8_split_view(kv, "dsa_kv_append", err)) return false;
     auto s = static_cast<cudaStream_t>(stream);
-    if (kv.format == DsaKvFormat::Fp8_528) {
+    if (is_fp8_kv_format(kv.format)) {
         if (kv_in_is_bf16) {
             dsa_kv_append_fp8_kernel<true><<<batch, kDsaHeadDim, 0, s>>>(k_in_dev, v_in_dev, kv, base_pos, base_pos_dev);
         } else {
@@ -3805,10 +3864,11 @@ bool dsa_kv_dequant_fp8_to_bf16_range(DsaKvView fp8_kv,
                                       std::string& err) {
     if (num_rows == 0ull) return true;
     if (bf16_ws_dev == nullptr || (fp8_kv.contiguous == nullptr && fp8_kv.pages == nullptr) ||
-        fp8_kv.format != DsaKvFormat::Fp8_528) {
+        !is_fp8_kv_format(fp8_kv.format)) {
         err = "dsa_kv_dequant_fp8_to_bf16: invalid argument";
         return false;
     }
+    if (!validate_fp8_split_view(fp8_kv, "dsa_kv_dequant_fp8_to_bf16", err)) return false;
     const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(num_rows, 65535ull));
     dsa_kv_dequant_fp8_to_bf16_kernel<<<gx, kDsaHeadDim, 0, static_cast<cudaStream_t>(stream)>>>(
         fp8_kv, bf16_ws_dev, start_row, num_rows);
@@ -3844,6 +3904,7 @@ bool dsa_mqa_decode(const void* q_dev,
         err = "dsa_mqa_decode: null pointer";
         return false;
     }
+    if (!validate_fp8_split_view(kv, "dsa_mqa_decode", err)) return false;
 
     const uint64_t max_seq = base_pos + static_cast<uint64_t>(batch);
     const uint64_t eff_kv = (selected_indices_dev != nullptr && topk > 0u && max_seq > topk)
@@ -4014,32 +4075,47 @@ bool dsa_mqa_prefill_fp8_tc(const void* q_dev,
                             std::string& err) {
     if (batch == 0u || h_q == 0u) return true;
     if (q_dev == nullptr || out_dev == nullptr || (fp8_kv.contiguous == nullptr && fp8_kv.pages == nullptr) ||
-        fp8_kv.format != DsaKvFormat::Fp8_528) {
+        !is_fp8_kv_format(fp8_kv.format)) {
         err = "dsa_mqa_prefill_fp8_tc: invalid argument or non-FP8 kv view";
         return false;
     }
+    if (!validate_fp8_split_view(fp8_kv, "dsa_mqa_prefill_fp8_tc", err)) return false;
     if (dsa_device_sm() < 80) {
         return dsa_mqa_prefill_fp8_direct(q_dev, q_is_bf16, fp8_kv, selected_indices_dev, out_dev, out_is_bf16,
                                           base_pos, batch, h_q, topk, softmax_scale, stream, err);
     }
     const dim3 grid((h_q + 15u) / 16u, batch);
     auto s = static_cast<cudaStream_t>(stream);
-    if (q_is_bf16 && out_is_bf16) {
-        return ::extensa::pdl_launch("dsa_mqa_prefill_fp8_tc", err, dsa_mqa_prefill_fp8_tc_kernel<true, true>,
+    auto launch = [&]<bool UseCpAsync>() -> bool {
+        if (q_is_bf16 && out_is_bf16) {
+            return ::extensa::pdl_launch("dsa_mqa_prefill_fp8_tc", err,
+                                         dsa_mqa_prefill_fp8_tc_kernel<true, true, UseCpAsync>,
+                                         grid, dim3(128u), 0, s,
+                                         q_dev, fp8_kv, selected_indices_dev, out_dev, base_pos, h_q, topk,
+                                         softmax_scale);
+        } else if (q_is_bf16 && !out_is_bf16) {
+            return ::extensa::pdl_launch("dsa_mqa_prefill_fp8_tc", err,
+                                         dsa_mqa_prefill_fp8_tc_kernel<true, false, UseCpAsync>,
+                                         grid, dim3(128u), 0, s,
+                                         q_dev, fp8_kv, selected_indices_dev, out_dev, base_pos, h_q, topk,
+                                         softmax_scale);
+        } else if (!q_is_bf16 && out_is_bf16) {
+            return ::extensa::pdl_launch("dsa_mqa_prefill_fp8_tc", err,
+                                         dsa_mqa_prefill_fp8_tc_kernel<false, true, UseCpAsync>,
+                                         grid, dim3(128u), 0, s,
+                                         q_dev, fp8_kv, selected_indices_dev, out_dev, base_pos, h_q, topk,
+                                         softmax_scale);
+        }
+        return ::extensa::pdl_launch("dsa_mqa_prefill_fp8_tc", err,
+                                     dsa_mqa_prefill_fp8_tc_kernel<false, false, UseCpAsync>,
                                      grid, dim3(128u), 0, s,
-                                     q_dev, fp8_kv, selected_indices_dev, out_dev, base_pos, h_q, topk, softmax_scale);
-    } else if (q_is_bf16 && !out_is_bf16) {
-        return ::extensa::pdl_launch("dsa_mqa_prefill_fp8_tc", err, dsa_mqa_prefill_fp8_tc_kernel<true, false>,
-                                     grid, dim3(128u), 0, s,
-                                     q_dev, fp8_kv, selected_indices_dev, out_dev, base_pos, h_q, topk, softmax_scale);
-    } else if (!q_is_bf16 && out_is_bf16) {
-        return ::extensa::pdl_launch("dsa_mqa_prefill_fp8_tc", err, dsa_mqa_prefill_fp8_tc_kernel<false, true>,
-                                     grid, dim3(128u), 0, s,
-                                     q_dev, fp8_kv, selected_indices_dev, out_dev, base_pos, h_q, topk, softmax_scale);
+                                     q_dev, fp8_kv, selected_indices_dev, out_dev, base_pos, h_q, topk,
+                                     softmax_scale);
+    };
+    if (fp8_kv.has_host_pages) {
+        return launch.template operator()<false>();
     }
-    return ::extensa::pdl_launch("dsa_mqa_prefill_fp8_tc", err, dsa_mqa_prefill_fp8_tc_kernel<false, false>,
-                                 grid, dim3(128u), 0, s,
-                                 q_dev, fp8_kv, selected_indices_dev, out_dev, base_pos, h_q, topk, softmax_scale);
+    return launch.template operator()<true>();
 }
 
 bool dsa_mqa_prefill(const void* q_dev,
@@ -4060,6 +4136,10 @@ bool dsa_mqa_prefill(const void* q_dev,
     if (kv.format == DsaKvFormat::Bf16_1024) {
         return dsa_mqa_prefill_bf16(q_dev, q_is_bf16, kv, selected_indices_dev, out_dev, out_is_bf16,
                                     base_pos, batch, h_q, topk, softmax_scale, stream, err);
+    }
+    if (kv.has_host_pages && batch <= 16u) {
+        return dsa_mqa_prefill_fp8_direct(q_dev, q_is_bf16, kv, selected_indices_dev, out_dev, out_is_bf16,
+                                          base_pos, batch, h_q, topk, softmax_scale, stream, err);
     }
     if (use_m5_dsa_tc_prefill() && dsa_device_sm() >= 80) {
         return dsa_mqa_prefill_fp8_tc(q_dev, q_is_bf16, kv, selected_indices_dev, out_dev, out_is_bf16,
