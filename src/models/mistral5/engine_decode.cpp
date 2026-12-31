@@ -361,6 +361,27 @@ bool Mistral5Engine::mix_dsa(const Block& b, uint32_t n, uint32_t pos, std::stri
                 return false;
         }
         selection = selected_;
+        // Capture sparse top-K indexer snapshot for DFly2's aliased target_index_layer blocks.
+        if (!is_mtp && dfly2_active_ && !blocks_.empty()) {
+            const ptrdiff_t bdiff = &b - blocks_.data();
+            if (bdiff >= 0 && static_cast<size_t>(bdiff) < dfly2_block_sel_slot_.size()) {
+                const int8_t slot = dfly2_block_sel_slot_[static_cast<size_t>(bdiff)];
+                if (slot >= 0) {
+                    if (verifying_ && dfly2_sel_work_ != nullptr) {
+                        const uint32_t win = window_rows();
+                        if (n <= win &&
+                            !cuda_copy_d2d_async(dfly2_sel_work_ + static_cast<size_t>(slot) * win * topk,
+                                                 selected_, static_cast<uint64_t>(n) * topk * sizeof(int32_t), s, err))
+                            return false;
+                    } else if (!verifying_ && dfly2_sel_snap_ != nullptr) {
+                        if (!cuda_copy_d2d_async(dfly2_sel_snap_ + static_cast<size_t>(slot) * topk,
+                                                 selected_ + static_cast<size_t>(n - 1u) * topk,
+                                                 static_cast<uint64_t>(topk) * sizeof(int32_t), s, err))
+                            return false;
+                    }
+                }
+            }
+        }
     }
     if (n == 1 || verifying_) {
         if (dyn_pos != nullptr) {
@@ -2295,14 +2316,14 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
     // Catchup can overwrite scratch before the head runs. Only fuse a direct readout.
     gpu::Q8_1Vec head_q8{};
     const uint32_t head_rows = verifying_ ? n : 1u;
-    if (logits && (verifying_ || (!mtp_active() && !dflash2_active_)) && head_rows <= 8 && x_q8_buf_ &&
-        head_.q6.blocks && gpu::q6_dp4a_enabled() && !gpu::q6_is_bitplane(head_.q6))
+    if (logits && (verifying_ || (!mtp_active() && !dflash2_active_ && !dfly2_active_)) && head_rows <= 8 &&
+        x_q8_buf_ && head_.q6.blocks && gpu::q6_dp4a_enabled() && !gpu::q6_is_bitplane(head_.q6))
         head_q8 = gpu::q8_1_vec_from_buf(x_q8_buf_, head_rows, d, false);
     auto readout = [&](const uint16_t* h, float* dst, uint32_t rows) {
         return wide_res_read_rmsnorm(h, readout_, final_norm_, nullptr, dst, d, rows, cfg_.norm_eps, stream_, err,
                                      kDefaultWideResStreams, {}, head_q8.q, head_q8.sc);
     };
-    if (verifying_ || mtp_active() || dflash2_active_) {
+    if (verifying_ || mtp_active() || dflash2_active_ || dfly2_active_) {
         if (!readout(h_, trunk_, n))
             return false;
         if (dflash2_active_ && !record_dflash2_final_tap(trunk_, n, err))
@@ -2324,6 +2345,12 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
                 return false;
             if (logits && !linear(head_, trunk_ + size_t(n - 1u) * d, device_logits_, 1, err))
                 return false;
+        } else if (dfly2_active_ && dfly2_) {
+            if (last_hidden_ &&
+                !cuda_copy_d2d_async(last_hidden_, trunk_ + size_t(n - 1u) * d, 4ull * d, stream_, err))
+                return false;
+            if (logits && !linear(head_, trunk_ + size_t(n - 1u) * d, device_logits_, 1, err))
+                return false;
         } else if (mtp_active()) {
             if (!drain_pending_promotions(err) || !catchup(tokens, err) ||
                 (logits && !linear(head_, last_hidden_, device_logits_, 1, err)))
@@ -2341,6 +2368,10 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
     if (!guard.finish(serve_routes(0, true, err) && drain_pending_promotions(err)))
         return false;
     history_.insert(history_.end(), tokens.begin(), tokens.end());
+    if (dfly2_active_ && dfly2_) {
+        dfly2_state_pos_ = static_cast<int32_t>(history_.size());
+        dfly2_->add_supplement_tokens(tokens.data(), n);
+    }
     stats_.tokens_processed += n;
     logits_valid_ = logits;
     return true;
@@ -2515,8 +2546,9 @@ bool Mistral5Engine::forward_token_and_sample(int32_t id, const SamplingParams& 
     if (can_screen(p) && !grammar && !tc) {
         if (!forward_token(id, false, err))
             return false;
-        const float* h_out = dflash2_active_ ? trunk_ : x_;
-        if (!dflash2_active_ &&
+        const bool trunk_ready = dflash2_active_ || dfly2_active_;
+        const float* h_out = trunk_ready ? trunk_ : x_;
+        if (!trunk_ready &&
             !wide_res_read_rmsnorm(h_, readout_, final_norm_, nullptr, x_, cfg_.dim, 1, cfg_.norm_eps, stream_, err))
             return false;
         const bool ok = q2_lmhead_active()
@@ -2527,14 +2559,17 @@ bool Mistral5Engine::forward_token_and_sample(int32_t id, const SamplingParams& 
             return false;
         if (dflash2_active_ && dflash2_)
             dflash2_->add_supplement_tokens(&result, 1u);
+        if (dfly2_active_ && dfly2_)
+            dfly2_->add_supplement_tokens(&result, 1u);
         record_suffix_tokens(id, {&result, 1});
         return true;
     }
     if (can_gpu_topk_sample(p) && !grammar && !tc) {
         if (!forward_token(id, false, err))
             return false;
-        const float* h_out = dflash2_active_ ? trunk_ : x_;
-        if (!dflash2_active_ &&
+        const bool trunk_ready = dflash2_active_ || dfly2_active_;
+        const float* h_out = trunk_ready ? trunk_ : x_;
+        if (!trunk_ready &&
             !wide_res_read_rmsnorm(h_, readout_, final_norm_, nullptr, x_, cfg_.dim, 1, cfg_.norm_eps, stream_, err))
             return false;
         const uint32_t topk_k =
@@ -2558,6 +2593,8 @@ bool Mistral5Engine::forward_token_and_sample(int32_t id, const SamplingParams& 
         }
         if (dflash2_active_ && dflash2_)
             dflash2_->add_supplement_tokens(&result, 1u);
+        if (dfly2_active_ && dfly2_)
+            dfly2_->add_supplement_tokens(&result, 1u);
         record_suffix_tokens(id, {&result, 1});
         return true;
     }
@@ -2565,6 +2602,8 @@ bool Mistral5Engine::forward_token_and_sample(int32_t id, const SamplingParams& 
         return false;
     if (dflash2_active_ && dflash2_)
         dflash2_->add_supplement_tokens(&result, 1u);
+    if (dfly2_active_ && dfly2_)
+        dfly2_->add_supplement_tokens(&result, 1u);
     record_suffix_tokens(id, {&result, 1});
     return true;
 }
@@ -2985,6 +3024,24 @@ bool Mistral5Engine::verify(std::span<const int32_t> window, const SamplingParam
             return false;
         dflash2_->add_supplement_tokens(out.data(), count);
     }
+    if (dfly2_active_ && dfly2_) {
+        if (last_hidden_ &&
+            !cuda_copy_d2d_async(last_hidden_, trunk_ + size_t(count - 1u) * cfg_.dim, 4ull * cfg_.dim, stream_, err))
+            return false;
+        if (static_cast<uint32_t>(history_.size()) + count > cfg_.dsa.topk &&
+            dfly2_sel_work_ != nullptr && dfly2_sel_snap_ != nullptr) {
+            const uint32_t win = window_rows();
+            const uint32_t topk = cfg_.dsa.topk;
+            for (uint32_t slot = 0u; slot < dfly2_num_sel_slots_; ++slot) {
+                if (!cuda_copy_d2d_async(
+                        dfly2_sel_snap_ + static_cast<size_t>(slot) * topk,
+                        dfly2_sel_work_ + (static_cast<size_t>(slot) * win + (count - 1u)) * topk,
+                        static_cast<uint64_t>(topk) * sizeof(int32_t), stream_, err))
+                    return false;
+            }
+        }
+        dfly2_->add_supplement_tokens(out.data(), count);
+    }
     if (mtp_active() && !catchup(window.first(count), err, drafted, true))
         return false;
     if (need_full_logits && count > 1 &&
@@ -3007,6 +3064,8 @@ bool Mistral5Engine::verify(std::span<const int32_t> window, const SamplingParam
         }
     }
     history_.insert(history_.end(), window.begin(), window.begin() + count);
+    if (dfly2_active_ && dfly2_)
+        dfly2_state_pos_ = static_cast<int32_t>(history_.size());
     logits_valid_ = need_full_logits;
     stats_.tokens_processed += count;
     ++stats_.spec_rounds;
@@ -3362,6 +3421,350 @@ bool Mistral5Engine::verify_dflash2(std::span<const int32_t> window, const Sampl
     return true;
 }
 
+bool Mistral5Engine::verify_dfly2(std::span<const int32_t> window, const SamplingParams& p,
+                                  const std::vector<int32_t>& recent,
+                                  const extensa::kit::DFly2DraftOutput& draft_out, uint32_t eff_k,
+                                  std::vector<int32_t>& out, std::string& err) {
+    const uint32_t V = static_cast<uint32_t>(window.size());
+    if (V == 0u || V > 16u) {
+        err = "verify_dfly2: invalid window size";
+        return false;
+    }
+    const int32_t base_pos = current_pos();
+    const bool is_greedy = (p.temperature <= 0.0f);
+    const bool has_rep_pen = (p.repetition_penalty > 0.0f && p.repetition_penalty != 1.0f);
+    const bool use_screen_argmax = is_greedy && can_screen(p);
+    const bool use_gpu_topk = !is_greedy && can_gpu_topk_sample(p);
+    const uint32_t topk_k =
+        use_gpu_topk
+            ? std::min<uint32_t>(
+                  std::max<uint32_t>(1u, (p.top_k > 0) ? static_cast<uint32_t>(p.top_k) : eff_k),
+                  std::min<uint32_t>(kSampleTopK, cfg_.vocab_size))
+            : 0u;
+    bool need_full_logits = !(use_screen_argmax || use_gpu_topk);
+
+    verifying_ = true;
+    bool ok = run(window, need_full_logits, err);
+    if (ok && use_screen_argmax)
+        ok = greedy(trunk_, V, err);
+    else if (ok && use_gpu_topk) {
+        const float min_p_delta = (min_p_ > 0.0f && p.temperature > 0.0f)
+                                      ? (p.temperature * std::log(min_p_))
+                                      : -std::numeric_limits<float>::infinity();
+        ok = lmhead_topk_unscreened(trunk_, V, topk_k, routes_, route_w_, err, min_p_delta);
+    }
+    verifying_ = false;
+    if (!ok)
+        return false;
+
+    extensa::kit::BlockVerifyResult res{};
+    constexpr int32_t kEos = extensa::kit::kTekkenStopTokenId;
+    const uint32_t n_draft = V - 1u;
+    const int32_t* draft_ids = (V > 1u) ? (window.data() + 1) : nullptr;
+
+    if (use_screen_argmax) {
+        uint32_t matched = 0u;
+        int32_t bonus_tok = -1;
+        for (uint32_t r = 0u; r < n_draft; ++r) {
+            if (draft_ids[r] == ids_[r]) {
+                ++matched;
+            } else {
+                bonus_tok = ids_[r];
+                break;
+            }
+        }
+        if (bonus_tok < 0)
+            bonus_tok = ids_[n_draft];
+        res.matched_drafts = matched;
+        res.accepted = matched + 1u;
+        res.bonus_tok = bonus_tok;
+        for (uint32_t i = 0u; i < matched; ++i) {
+            res.emitted_tokens[i] = draft_ids[i];
+            if (draft_ids[i] == kEos) {
+                res.matched_drafts = i + 1u;
+                res.accepted = i + 1u;
+                res.bonus_tok = -1;
+                res.stopped_on_eos = 1u;
+                break;
+            }
+        }
+        if (!res.stopped_on_eos) {
+            res.emitted_tokens[matched] = bonus_tok;
+            if (bonus_tok == kEos)
+                res.stopped_on_eos = 1u;
+        }
+    } else if (is_greedy) {
+        recent_.assign(recent.begin(), recent.end());
+        uint32_t matched = 0u;
+        int32_t bonus_tok = -1;
+        for (uint32_t j = 0u; j < V; ++j) {
+            int32_t tok = 0;
+            if (!cuda_copy_d2h_async(logits_.data(), device_logits_ + size_t(j) * cfg_.vocab_size,
+                                     4ull * cfg_.vocab_size, stream_, err) ||
+                !finish_sync(err) || !sample_row(p, recent_, p.seed + history_.size() + j + 1, tok, err))
+                return false;
+            if (j < n_draft && tok == draft_ids[j]) {
+                res.emitted_tokens[matched++] = tok;
+                recent_.push_back(tok);
+                if (tok == kEos) {
+                    res.matched_drafts = matched;
+                    res.accepted = matched;
+                    res.bonus_tok = -1;
+                    res.stopped_on_eos = 1u;
+                    break;
+                }
+            } else {
+                bonus_tok = tok;
+                res.matched_drafts = matched;
+                res.accepted = matched + 1u;
+                res.bonus_tok = bonus_tok;
+                res.emitted_tokens[matched] = bonus_tok;
+                if (bonus_tok == kEos)
+                    res.stopped_on_eos = 1u;
+                break;
+            }
+        }
+    } else {
+        bool topk_cert_ok = false;
+        if (use_gpu_topk) {
+            const bool need_tail_cert = (p.top_k == 0 && topk_k < cfg_.vocab_size);
+            const bool can_run_gpu_verify =
+                draft_out.gpu_stoch_used && d_block_verify_res_ != nullptr && dfly2_ &&
+                dfly2_->draft_dists_dev() != nullptr && selected_ != nullptr;
+            if (!need_tail_cert && can_run_gpu_verify) {
+                int32_t* draft_ids_dev = selected_;
+                if (n_draft > 0u &&
+                    !cuda_copy_h2d_async(draft_ids_dev, draft_ids, sizeof(int32_t) * n_draft, stream_, err))
+                    return false;
+                if (!extensa::kit::verify_accept_block_min_p_gpu(
+                        routes_, route_w_, V, topk_k, (n_draft > 0u) ? draft_ids_dev : nullptr,
+                        dfly2_->draft_dists_dev(), /*has_stoch_draft=*/true, /*use_block_verify=*/true,
+                        p.temperature, p.top_p, min_p_, p.seed, base_pos, kEos, kEos, d_block_verify_res_, stream_,
+                        err) ||
+                    !cuda_copy_d2h_async(&res, d_block_verify_res_, sizeof(res), stream_, err) ||
+                    !finish_sync(err))
+                    return false;
+                topk_cert_ok = true;
+            } else {
+                if (!cuda_copy_d2h_async(topk_ids_.data(), routes_, sizeof(int32_t) * V * topk_k, stream_, err) ||
+                    !cuda_copy_d2h_async(topk_vals_.data(), route_w_, sizeof(float) * V * topk_k, stream_, err) ||
+                    !finish_sync(err))
+                    return false;
+                topk_cert_ok = true;
+                for (uint32_t r = 0u; r < V && topk_cert_ok; ++r) {
+                    const float* rvals = topk_vals_.data() + static_cast<size_t>(r) * topk_k;
+                    for (uint32_t c = 0u; c < topk_k; ++c) {
+                        if (!std::isfinite(rvals[c])) {
+                            topk_cert_ok = false;
+                            break;
+                        }
+                    }
+                    if (topk_cert_ok && need_tail_cert) {
+                        const float tail_prob = std::exp((rvals[topk_k - 1u] - rvals[0]) / p.temperature);
+                        if (!(tail_prob < min_p_))
+                            topk_cert_ok = false;
+                    }
+                }
+                if (topk_cert_ok) {
+                    if (can_run_gpu_verify) {
+                        int32_t* draft_ids_dev = selected_;
+                        if (n_draft > 0u &&
+                            !cuda_copy_h2d_async(draft_ids_dev, draft_ids, sizeof(int32_t) * n_draft, stream_, err))
+                            return false;
+                        if (!extensa::kit::verify_accept_block_min_p_gpu(
+                                routes_, route_w_, V, topk_k, (n_draft > 0u) ? draft_ids_dev : nullptr,
+                                dfly2_->draft_dists_dev(), /*has_stoch_draft=*/true, /*use_block_verify=*/true,
+                                p.temperature, p.top_p, min_p_, p.seed, base_pos, kEos, kEos, d_block_verify_res_,
+                                stream_, err) ||
+                            !cuda_copy_d2h_async(&res, d_block_verify_res_, sizeof(res), stream_, err) ||
+                            !finish_sync(err))
+                            return false;
+                    } else {
+                        std::array<extensa::kit::DraftPosDist, 16> copied_dists{};
+                        const extensa::kit::DraftPosDist* host_dists_ptr = draft_out.host_dists;
+                        if (host_dists_ptr == nullptr && draft_out.gpu_stoch_used && dfly2_ &&
+                            dfly2_->draft_dists_dev() && n_draft > 0u) {
+                            if (!cuda_copy_d2h_async(copied_dists.data(), dfly2_->draft_dists_dev(),
+                                                     sizeof(extensa::kit::DraftPosDist) * n_draft, stream_, err) ||
+                                !finish_sync(err))
+                                return false;
+                            host_dists_ptr = copied_dists.data();
+                        }
+                        res = extensa::kit::verify_accept_block_min_p_cpu(
+                            topk_ids_.data(), topk_vals_.data(), V, topk_k, draft_ids, host_dists_ptr,
+                            /*has_stoch_draft=*/host_dists_ptr != nullptr, /*use_block_verify=*/true, p.temperature,
+                            p.top_p, min_p_, p.seed, base_pos, kEos, kEos);
+                    }
+                }
+            }
+        }
+
+        if (!topk_cert_ok) {
+            std::array<extensa::kit::DraftPosDist, 16> copied_dists{};
+            const extensa::kit::DraftPosDist* host_dists_ptr = draft_out.host_dists;
+            if (host_dists_ptr == nullptr && draft_out.gpu_stoch_used && dfly2_ &&
+                dfly2_->draft_dists_dev() && n_draft > 0u) {
+                if (!cuda_copy_d2h_async(copied_dists.data(), dfly2_->draft_dists_dev(),
+                                         sizeof(extensa::kit::DraftPosDist) * n_draft, stream_, err) ||
+                    !finish_sync(err))
+                    return false;
+                host_dists_ptr = copied_dists.data();
+            }
+            const bool has_stoch_draft = (host_dists_ptr != nullptr);
+            recent_.assign(recent.begin(), recent.end());
+            auto& sc = round_scratch();
+            uint32_t matched = 0u;
+            int32_t bonus_tok = -1;
+            for (uint32_t r = 0u; r < V; ++r) {
+                const float* row_logits_dev = device_logits_ + size_t(r) * cfg_.vocab_size;
+                if (!need_full_logits) {
+                    if (!linear(head_, trunk_ + size_t(r) * cfg_.dim, device_logits_, 1u, err))
+                        return false;
+                    row_logits_dev = device_logits_;
+                }
+                if (!cuda_copy_d2h_async(logits_.data(), row_logits_dev, 4ull * cfg_.vocab_size, stream_, err) ||
+                    !finish_sync(err) ||
+                    !build_exact_target_dist(logits_, order_, cfg_.vocab_size, p, min_p_, recent_, sc.target_dist,
+                                             err))
+                    return false;
+                const uint32_t sample_pos = static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(r));
+                if (r == n_draft) {
+                    double draw = static_cast<double>(gpu::philox_u01(p.seed, sample_pos, gpu::kPhiloxBonus));
+                    bonus_tok = sc.target_dist.back().first;
+                    for (const auto& [tid, prob] : sc.target_dist) {
+                        draw -= static_cast<double>(prob);
+                        if (draw <= 0.0) {
+                            bonus_tok = tid;
+                            break;
+                        }
+                    }
+                    break;
+                }
+                const int32_t d = draft_ids[r];
+                double pd = 0.0;
+                for (const auto& [tid, prob] : sc.target_dist) {
+                    if (tid == d) {
+                        pd = static_cast<double>(prob);
+                        break;
+                    }
+                }
+                const double qd = lookup_draft_q_prob(host_dists_ptr, draft_ids, has_stoch_draft, r, d);
+                const double accept_prob = (qd > 0.0) ? std::min(1.0, pd / qd) : std::min(1.0, pd);
+                if (static_cast<double>(gpu::philox_u01(p.seed, sample_pos, gpu::kPhiloxAccept)) < accept_prob) {
+                    ++matched;
+                    if (has_rep_pen)
+                        recent_.push_back(d);
+                } else {
+                    double rem = 0.0;
+                    for (const auto& [tid, prob] : sc.target_dist) {
+                        const double qx = lookup_draft_q_prob(host_dists_ptr, draft_ids, has_stoch_draft, r, tid);
+                        const double diff = static_cast<double>(prob) - qx;
+                        if (diff > 0.0)
+                            rem += diff;
+                    }
+                    bonus_tok = d;
+                    if (rem > 0.0) {
+                        double draw =
+                            static_cast<double>(gpu::philox_u01(p.seed, sample_pos, gpu::kPhiloxCorrect)) * rem;
+                        for (const auto& [tid, prob] : sc.target_dist) {
+                            const double qx =
+                                lookup_draft_q_prob(host_dists_ptr, draft_ids, has_stoch_draft, r, tid);
+                            const double diff = static_cast<double>(prob) - qx;
+                            if (diff <= 0.0)
+                                continue;
+                            bonus_tok = tid;
+                            draw -= diff;
+                            if (draw <= 0.0)
+                                break;
+                        }
+                    }
+                    break;
+                }
+            }
+            res.matched_drafts = matched;
+            res.accepted = matched + 1u;
+            res.bonus_tok = bonus_tok;
+            for (uint32_t i = 0u; i < matched; ++i) {
+                res.emitted_tokens[i] = draft_ids[i];
+                if (draft_ids[i] == kEos) {
+                    res.matched_drafts = i + 1u;
+                    res.accepted = i + 1u;
+                    res.bonus_tok = -1;
+                    res.stopped_on_eos = 1u;
+                    break;
+                }
+            }
+            if (!res.stopped_on_eos) {
+                res.emitted_tokens[matched] = bonus_tok;
+                if (bonus_tok == kEos)
+                    res.stopped_on_eos = 1u;
+            }
+        }
+    }
+
+    if (res.accepted == 0u || res.accepted > V) {
+        err = "verify_dfly2: invalid accepted token count";
+        return false;
+    }
+    const uint32_t count = res.accepted;
+    out.assign(res.emitted_tokens, res.emitted_tokens + count);
+
+    if (cfg_.num_gdp_layers) {
+        const uint32_t stride = g_.qkv_channels() + g_.z_dim(), ab = 4u * g_.h_v;
+        if (!gdp_conv_replay_commit_all_layers(gdp_states_base_, gdp_state_stride_, gdp_rings_base_, gdp_ring_stride_,
+                                               gdp_conv_ptrs_, verify_qkv_, verify_ab_, verify_ab_ + g_.h_v,
+                                               gdp_alog_ptrs_, gdp_dt_ptrs_, g_, cfg_.num_gdp_layers, window_rows(),
+                                               count, stride, ab, ab, 0, stream_, err))
+            return false;
+    }
+    // Refresh DFly2 target_hidden (row count - 1) and sparse selected_ snapshot (row count - 1) — 0 KV writes!
+    if (dfly2_active_ && dfly2_) {
+        if (last_hidden_ &&
+            !cuda_copy_d2d_async(last_hidden_, trunk_ + size_t(count - 1u) * cfg_.dim, 4ull * cfg_.dim, stream_, err))
+            return false;
+        if (static_cast<uint32_t>(base_pos) + count > cfg_.dsa.topk &&
+            dfly2_sel_work_ != nullptr && dfly2_sel_snap_ != nullptr) {
+            const uint32_t win = window_rows();
+            const uint32_t topk = cfg_.dsa.topk;
+            for (uint32_t slot = 0u; slot < dfly2_num_sel_slots_; ++slot) {
+                if (!cuda_copy_d2d_async(
+                        dfly2_sel_snap_ + static_cast<size_t>(slot) * topk,
+                        dfly2_sel_work_ + (static_cast<size_t>(slot) * win + (count - 1u)) * topk,
+                        static_cast<uint64_t>(topk) * sizeof(int32_t), stream_, err))
+                    return false;
+            }
+        }
+        dfly2_->add_supplement_tokens(out.data(), count);
+    }
+    if (need_full_logits && count > 1u &&
+        !cuda_copy_d2d_async(device_logits_, device_logits_ + size_t(count - 1u) * cfg_.vocab_size,
+                             4ull * cfg_.vocab_size, stream_, err))
+        return false;
+    if (extensa::core::SpecRejLog::enabled() && n_draft >= 1u) {
+        const uint32_t matched = std::min<uint32_t>(res.matched_drafts, n_draft);
+        extensa::core::SpecRejLog::record_round(static_cast<int64_t>(base_pos), window[0], matched, n_draft, 0u,
+                                                res.stopped_on_eos != 0u);
+    }
+    history_.insert(history_.end(), window.begin(), window.begin() + count);
+    if (dfly2_active_ && dfly2_)
+        dfly2_state_pos_ = static_cast<int32_t>(history_.size());
+    logits_valid_ = need_full_logits;
+    stats_.tokens_processed += count;
+    ++stats_.spec_rounds;
+    stats_.spec_drafted += n_draft;
+    stats_.spec_accepted += std::min<uint32_t>(res.matched_drafts, n_draft);
+    if (three_tier_compact_) {
+        if (pending_post_ingest_refill_) {
+            post_ingest_decode_tokens_ += count;
+            if (post_ingest_decode_tokens_ >= 2u && !finish_3tier_bulk_refill(err))
+                return false;
+        }
+        if (!run_tail_promotions(err))
+            return false;
+    }
+    return true;
+}
+
 // Pick the draft from the MTP hidden state. The probability is exact without the Q6 head, otherwise it is relative
 // to the best kDraftTopK tokens, which overestimates it slightly.
 bool Mistral5Engine::draft_token(int32_t& token, float& prob, std::string& err) {
@@ -3439,6 +3842,14 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
                 } else {
                     take_lookup = (copied >= 3u);
                 }
+            } else if (dfly2_active_ && dfly2_) {
+                auto& sam_ctrl = dfly2_->sam_skip(is_stoch);
+                if (is_stoch) {
+                    take_lookup = (copied >= 4u) &&
+                                  sam_ctrl.should_skip(copied, 5u, /*stochastic=*/true, history_.size());
+                } else {
+                    take_lookup = (copied >= 3u);
+                }
             }
             if (take_lookup) {
                 // Align to captured verify graph buckets (V=8 avoids 9-row TC boundary; V=16 aligns level_==1).
@@ -3451,6 +3862,8 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
                 lookup_drafter_.report(copied, accepted);
                 if (dflash2_active_ && dflash2_)
                     dflash2_->sam_skip(is_stoch).observe_skip(copied, accepted);
+                else if (dfly2_active_ && dfly2_)
+                    dfly2_->sam_skip(is_stoch).observe_skip(copied, accepted);
                 record_suffix_tokens(anchor, out);
                 return true;
             }
@@ -3468,7 +3881,7 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
                     suffix_ctx.data(), tail_hist + 1u, slots.data(), static_cast<uint32_t>(slots.size()),
                     extensa::kit::kTekkenStopTokenId, extensa::kit::kTekkenStopTokenId);
                 bool take_prop = false;
-                if (dflash2_active_ && dflash2_) {
+                if ((dflash2_active_ && dflash2_) || (dfly2_active_ && dfly2_)) {
                     take_prop = is_stoch
                                     ? (prop.count >= 3u &&
                                        prop.expected_accepted > std::max(2.0f, cost_model.expected_accepted_ema()))
@@ -3614,6 +4027,145 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
                                      static_cast<float>(sc.cpu_miss_ms), /*update_acceptance=*/true,
                                      static_cast<float>(sc.nvme_miss_ms));
             dflash2_->sam_skip(is_stoch).tick_dflash_round();
+            record_suffix_tokens(anchor, out);
+            return true;
+        }
+    }
+
+    // 2B. 0-KV Long-Context kit::DFly2Drafter aliasing target Mistral 5 DSA KV + indexer snapshot.
+    if (draft && dfly2_active_ && dfly2_ && dfly2_->is_loaded() && head_.q6.blocks != nullptr &&
+        last_hidden_ != nullptr && dfly2_state_pos_ == current_pos()) {
+        const auto& df_cfg = dfly2_->config();
+        const uint32_t spec_cap = std::max<uint32_t>(2u, spec_window_);
+        const uint32_t max_V = std::min<uint32_t>(
+            {room + 1u, window_rows(), extensa::kit::DFly2Drafter::kMaxQueryWidth, spec_cap, 16u});
+        if (max_V >= 2u) {
+            const bool pre_bypass =
+                (cost_model.cost_obs >= 4u) &&
+                (cost_model.choose_verify_window(nullptr, max_V, /*min_V=*/1u, is_stoch) <= 1u) &&
+                ((decode_round_id_ & 15u) != 0u);
+            if (pre_bypass) {
+                sc.reset_timers();
+                const auto t_p0 = SteadyClock::now();
+                int32_t next = 0;
+                if (!forward_token_and_sample(anchor, p, recent, next, err, grammar, tc))
+                    return false;
+                const float plain_ms = static_cast<float>(
+                    std::chrono::duration<double, std::milli>(SteadyClock::now() - t_p0).count());
+                cost_model.observe_plain_step(plain_ms, static_cast<float>(sc.nvme_miss_ms));
+                out.push_back(next);
+                return true;
+            }
+
+            const uint32_t ctx_len = static_cast<uint32_t>(current_pos());
+            // Ensure OOV tokens from bulk prefill / radix restore are registered in DFly2's supplement.
+            if (dfly2_supp_synced_len_ < history_.size()) {
+                const size_t start_sync = (history_.size() - dfly2_supp_synced_len_ > 32768u)
+                                              ? (history_.size() - 32768u)
+                                              : dfly2_supp_synced_len_;
+                dfly2_->add_supplement_tokens(history_.data() + start_sync,
+                                              static_cast<uint32_t>(history_.size() - start_sync));
+                dfly2_supp_synced_len_ = history_.size();
+            }
+            const bool is_sparse = (ctx_len > cfg_.dsa.topk);
+            extensa::kit::DFly2TargetKvBinding binding{};
+            binding.num_layers = df_cfg.num_hidden_layers;
+            binding.ctx_len = ctx_len;
+            binding.target_index_topk = cfg_.dsa.topk;
+            binding.is_sparse = is_sparse;
+            binding.target_hidden_dev = last_hidden_;
+            for (uint32_t l = 0u; l < df_cfg.num_hidden_layers; ++l) {
+                const uint32_t kv_blk = df_cfg.target_kv_layers[l];
+                binding.target_kv[l] = block_kv_view(blocks_[kv_blk], cfg_.blocks[kv_blk].dsa_index);
+                const uint32_t sel_slot = dfly2_layer_sel_slot_[l];
+                binding.selected_snap[l] =
+                    (is_sparse && dfly2_sel_snap_ != nullptr)
+                        ? (dfly2_sel_snap_ + static_cast<size_t>(sel_slot) * cfg_.dsa.topk)
+                        : nullptr;
+            }
+
+            extensa::kit::DFly2DraftRequest req{};
+            req.anchor_tok = anchor;
+            req.pos = current_pos();
+            req.num_draft_tokens = max_V - 1u;
+            req.temperature = is_stoch ? p.temperature : 0.0f;
+            req.top_p = p.top_p;
+            req.min_p = min_p_;
+            req.target_top_k = (p.top_k > 0) ? std::min<uint32_t>(static_cast<uint32_t>(p.top_k), kSampleTopK)
+                                             : kSampleTopK;
+            req.seed = p.seed;
+            req.beta_low_h = 0.60f;
+            req.beta_high_h = 0.90f;
+
+            extensa::kit::DFlash2TargetView target{};
+            target.lm_head = &head_.q6;
+            if (!hot_embed_active_ && !embedding_.empty()) {
+                target.host_embed_table = embedding_.data();
+                target.embed_vocab_size = cfg_.vocab_size;
+            } else {
+                target.fetch_embed_row = &Mistral5Engine::dflash2_fetch_embed_cb;
+                target.fetch_ctx = this;
+            }
+
+            std::array<int32_t, 16> draft_tokens{};
+            std::array<float, 16> draft_probs{};
+            std::array<float, 16> draft_conf{};
+            extensa::kit::DFly2DraftOutput draft_out{};
+            draft_out.draft_tokens = draft_tokens.data();
+            draft_out.draft_probs = draft_probs.data();
+            draft_out.draft_conf = draft_conf.data();
+
+            const auto t_d0 = SteadyClock::now();
+            if (!dfly2_->draft(req, binding, target, device_logits_, stream_, draft_out, err))
+                return false;
+            const float draft_ms =
+                static_cast<float>(std::chrono::duration<double, std::milli>(SteadyClock::now() - t_d0).count());
+
+            const float* score_probs = df_cfg.enable_confidence_head ? draft_conf.data() : draft_probs.data();
+            const bool must_probe = (cost_model.cost_obs < 2u) || ((decode_round_id_ & 15u) == 0u);
+            auto post_draft_cost = cost_model;
+            post_draft_cost.draft_overhead_ms = 0.0f;
+            const uint32_t chosen_W = post_draft_cost.choose_verify_window(
+                score_probs, max_V, /*min_V=*/must_probe ? 2u : 1u, is_stoch);
+            if (chosen_W <= 1u) {
+                sc.reset_timers();
+                const auto t_p0 = SteadyClock::now();
+                int32_t next = 0;
+                if (!forward_token_and_sample(anchor, p, recent, next, err, grammar, tc))
+                    return false;
+                const float plain_ms = static_cast<float>(
+                    std::chrono::duration<double, std::milli>(SteadyClock::now() - t_p0).count());
+                cost_model.observe_plain_step(plain_ms, static_cast<float>(sc.nvme_miss_ms));
+                out.push_back(next);
+                return true;
+            }
+
+            for (uint32_t i = 0u; i + 1u < chosen_W; ++i)
+                window[1u + i] = draft_tokens[i];
+            const uint32_t eff_k = is_stoch
+                                       ? ((p.top_k > 0) ? std::min<uint32_t>(static_cast<uint32_t>(p.top_k), kSampleTopK)
+                                                        : kSampleTopK)
+                                       : 1u;
+            sc.reset_timers();
+            const auto t_v0 = SteadyClock::now();
+            if (!verify_dfly2(std::span(window).first(chosen_W), p, recent, draft_out, eff_k, out, err))
+                return false;
+            const float verify_ms =
+                static_cast<float>(std::chrono::duration<double, std::milli>(SteadyClock::now() - t_v0).count());
+            const uint32_t n_draft_verify = chosen_W - 1u;
+            const bool stopped_on_draft_eos =
+                !out.empty() && out.back() == extensa::kit::kTekkenStopTokenId &&
+                out.size() <= n_draft_verify && out.back() == window[out.size()];
+            const uint32_t matched_drafts =
+                out.empty() ? 0u
+                            : std::min<uint32_t>(
+                                  stopped_on_draft_eos ? static_cast<uint32_t>(out.size())
+                                                       : static_cast<uint32_t>(out.size() - 1u),
+                                  n_draft_verify);
+            cost_model.observe_round(chosen_W, n_draft_verify, matched_drafts, score_probs, draft_ms, verify_ms,
+                                     static_cast<float>(sc.cpu_miss_ms), /*update_acceptance=*/true,
+                                     static_cast<float>(sc.nvme_miss_ms));
+            dfly2_->sam_skip(is_stoch).tick_dflash_round();
             record_suffix_tokens(anchor, out);
             return true;
         }

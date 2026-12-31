@@ -153,6 +153,11 @@ Mistral5Engine::~Mistral5Engine() {
         dflash2_.reset();
     }
     dflash2_active_ = false;
+    if (dfly2_) {
+        dfly2_->release();
+        dfly2_.reset();
+    }
+    dfly2_active_ = false;
     tier_mgr_.reset();
     cold_reader_.close();
     hot_embed_.close();
@@ -216,6 +221,8 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
         keep(last_hidden_, dim);
         keep(mtp_zero_f32_, 1);
         reserve(trunk_, b * dim);
+    } else if (dfly2_active_) {
+        keep(last_hidden_, dim);
     }
     if (verify_enabled() && !bulk_n_) {
         if (!plan_.mtp_enabled)
@@ -350,10 +357,17 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     } else {
         x_q8_buf_ = route_x_q8_buf_ = nullptr;
     }
-    if (!bulk_n_ && dflash2_active_)
+    if (!bulk_n_ && (dflash2_active_ || dfly2_active_))
         reserve(d_block_verify_res_, 1u);
     else if (!bulk_n_)
         d_block_verify_res_ = nullptr;
+    if (!bulk_n_ && dfly2_active_ && dfly2_num_sel_slots_ > 0u) {
+        reserve(dfly2_sel_work_, uint64_t(dfly2_num_sel_slots_) * win_rows * d.topk);
+        keep(dfly2_sel_snap_, uint64_t(dfly2_num_sel_slots_) * d.topk);
+    } else if (!bulk_n_) {
+        dfly2_sel_work_ = nullptr;
+        dfly2_sel_snap_ = nullptr;
+    }
 
     if (bulk_n_)
         scratch(blas_ws_, kBulkBlasWsBytes);
@@ -476,13 +490,20 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         w4a16_env && *w4a16_env && std::atoi(w4a16_env) != 0)
         bulk_path_ = gpu::MxFp4Path::PortableW4A16;
 
-    // Optional model-agnostic kit::DFlash2Drafter (--dflash <dir>).
+    // Optional model-agnostic kit::DFlash2Drafter or 0-KV kit::DFly2Drafter (--dflash <dir>).
     // Per docs/STABILITY.md, any failed or incompatible load warns and continues without speculation.
     dflash2_active_ = false;
     dflash2_.reset();
     dflash2_taps_.clear();
     dflash2_block_tap_slot_.fill(-1);
     dflash2_final_tap_slot_ = -1;
+    dfly2_active_ = false;
+    dfly2_.reset();
+    dfly2_block_sel_slot_.fill(-1);
+    dfly2_layer_sel_slot_.fill(0u);
+    dfly2_num_sel_slots_ = 0u;
+    dfly2_state_pos_ = -1;
+    dfly2_supp_synced_len_ = 0u;
     spec_window_ = std::clamp<uint32_t>(opts.spec_window ? opts.spec_window : 8u, 2u, kMaxWindow);
     const DenseQuantMode expected_dense_mode =
         opts.dense_mode.value_or(elastic_kv_ ? default_s2_dense_mode() : DenseQuantMode::HybridQ6MxFp8);
@@ -500,8 +521,93 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
             std::fprintf(stderr, "[m5] warning: --dflash load failed (%s); continuing without speculation\n",
                          df_err.c_str());
         } else if (det.kind == extensa::kit::DrafterKind::Mistral5DFly2) {
-            std::fprintf(stderr,
-                         "[m5] warning: --dflash detected DFly2 checkpoint (Phase 3); continuing without speculation\n");
+            extensa::kit::DFly2ModelConfig df_cfg{};
+            if (!extensa::kit::dfly2_config_from_stub(det.dfly2, df_cfg, df_err)) {
+                std::fprintf(stderr, "[m5] warning: --dflash DFly2 config invalid (%s); continuing without speculation\n",
+                             df_err.c_str());
+            } else if (df_cfg.hidden_size != c.dim || df_cfg.vocab_size != c.vocab_size ||
+                       df_cfg.num_attention_heads != c.dsa.n_heads ||
+                       df_cfg.num_key_value_heads != c.dsa.n_kv_heads ||
+                       df_cfg.head_dim != c.dsa.head_dim ||
+                       df_cfg.target_index_topk != c.dsa.topk) {
+                std::fprintf(stderr,
+                             "[m5] warning: --dflash DFly2 geometry mismatch (H=%u/%u V=%u/%u Q=%u/%u D=%u/%u K=%u/%u); "
+                             "continuing without speculation\n",
+                             df_cfg.hidden_size, c.dim, df_cfg.vocab_size, c.vocab_size,
+                             df_cfg.num_attention_heads, c.dsa.n_heads, df_cfg.head_dim, c.dsa.head_dim,
+                             df_cfg.target_index_topk, c.dsa.topk);
+            } else {
+                bool layers_ok = true;
+                std::array<int8_t, 64> tmp_block_slot{};
+                tmp_block_slot.fill(-1);
+                std::array<uint8_t, extensa::kit::DFly2TargetKvBinding::kMaxLayers> tmp_layer_slot{};
+                uint32_t unique_sel_slots = 0u;
+                for (uint32_t l = 0u; l < df_cfg.num_hidden_layers; ++l) {
+                    const uint32_t kv_blk = df_cfg.target_kv_layers[l];
+                    const uint32_t idx_blk = df_cfg.target_index_layers[l];
+                    if (kv_blk >= c.num_blocks() || idx_blk >= c.num_blocks() ||
+                        idx_blk >= tmp_block_slot.size() ||
+                        c.blocks[kv_blk].mixer != SublayerKind::Dsa ||
+                        c.blocks[idx_blk].mixer != SublayerKind::Dsa) {
+                        layers_ok = false;
+                        break;
+                    }
+                    if (tmp_block_slot[idx_blk] < 0) {
+                        tmp_block_slot[idx_blk] = static_cast<int8_t>(unique_sel_slots++);
+                    }
+                    tmp_layer_slot[l] = static_cast<uint8_t>(tmp_block_slot[idx_blk]);
+                }
+                if (!layers_ok) {
+                    std::fprintf(stderr,
+                                 "[m5] warning: --dflash DFly2 target_kv_layers/target_index_layer do not name "
+                                 "valid Mistral 5 DSA blocks; continuing without speculation\n");
+                } else {
+                    // Tiny 8-row target embedding probe (48 KiB) to verify bit-identical embed_tokens reuse (0 MiB extra RAM).
+                    extensa::kit::HotEmbeddingCache embed_probe;
+                    extensa::kit::DFlash2TargetView embed_check{};
+                    const extensa::kit::DFlash2TargetView* embed_check_ptr = nullptr;
+                    if (refs.tok_embeddings != nullptr &&
+                        refs.tok_embeddings->shard_index < ar.shards().size()) {
+                        std::string probe_err;
+                        if (embed_probe.init(ar.shards()[refs.tok_embeddings->shard_index].path,
+                                             refs.tok_embeddings->file_offset, c.vocab_size, c.dim, 16u, probe_err)) {
+                            embed_check.embed_vocab_size = c.vocab_size;
+                            embed_check.fetch_ctx = &embed_probe;
+                            embed_check.fetch_embed_row = [](void* ctx, int32_t tok_id, uint16_t* dst) -> bool {
+                                std::string ignored;
+                                return static_cast<extensa::kit::HotEmbeddingCache*>(ctx)->lookup_bf16(
+                                    static_cast<uint32_t>(tok_id), dst, ignored);
+                            };
+                            embed_check_ptr = &embed_check;
+                        }
+                    }
+                    auto df = std::make_unique<extensa::kit::DFly2Drafter>();
+                    const bool loaded_ok = df->load(opts.dflash_dir, df_err, -1, embed_check_ptr);
+                    embed_probe.close();
+                    if (!loaded_ok) {
+                        std::fprintf(stderr,
+                                     "[m5] warning: --dflash DFly2 load failed (%s); continuing without speculation\n",
+                                     df_err.c_str());
+                    } else {
+                        dfly2_ = std::move(df);
+                        dfly2_active_ = true;
+                        dfly2_block_sel_slot_ = tmp_block_slot;
+                        dfly2_layer_sel_slot_ = tmp_layer_slot;
+                        dfly2_num_sel_slots_ = unique_sel_slots;
+                        const uint32_t req_win = opts.spec_window ? opts.spec_window : dfly2_->active_query_width();
+                        spec_window_ = std::clamp<uint32_t>(
+                            req_win, 2u, std::min<uint32_t>(kMaxWindow, extensa::kit::DFly2Drafter::kMaxQueryWidth));
+                        std::fprintf(stderr,
+                                     "[m5] dfly2: %uL NoPE MQA (0-KV alias, %.1f MiB VRAM, embed=%s, hc_topk=%u, load=%.2fs)\n",
+                                     dfly2_->config().num_hidden_layers,
+                                     double(dfly2_->vram_bytes()) / (1024.0 * 1024.0),
+                                     dfly2_->reusing_target_embed() ? "shared-target" : "lazy-cache",
+                                     dfly2_->hc_topk(), dfly2_->load_sec());
+                        if (!query_vram_usage(dev.vram_free_bytes, dev.vram_total_bytes, err))
+                            return false;
+                    }
+                }
+            }
         } else if (det.kind != extensa::kit::DrafterKind::Mistral5DFlash2) {
             std::fprintf(stderr,
                          "[m5] warning: --dflash checkpoint kind '%s' is incompatible with Mistral 5; continuing "
@@ -568,12 +674,12 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     mtp_hot_plan_ = MtpHotExpertPolicy::resolve_from_env(dev.vram_total_bytes, opts.ctx_tokens, m.num_experts,
                                                          m.expert_latent_dim, m.expert_hidden_dim);
     const bool want_mtp_hot_quant =
-        !dflash2_active_ && c.mtp.n_layers == 1 && c.mtp.is_moe &&
+        !dflash2_active_ && !dfly2_active_ && c.mtp.n_layers == 1 && c.mtp.is_moe &&
         mtp_hot_plan_.format != MtpExpertQuantFormat::MxFp4 && mtp_hot_plan_.hot_k > 0u &&
         (mtp_hot_plan_.hot_k < m.num_experts || mtp_bits_explicit || mtp_hot_k_explicit);
 
     uint32_t depth = 0u;
-    if (dflash2_active_) {
+    if (dflash2_active_ || dfly2_active_) {
         depth = 0u;
     } else if (!opts.dflash_dir.empty() && automatic_) {
         // STABILITY.md: failed --dflash load continues without speculation.
@@ -630,7 +736,9 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     uint64_t mtp_hot_extra_vram = 0ull;
     bool mtp_kv_uses_pager = false;
     for (;;) {
-        suffix_enabled_ = (suffix_env && *suffix_env) ? suffix_wanted : (dflash2_active_ || o.enable_mtp || suffix_wanted);
+        suffix_enabled_ = (suffix_env && *suffix_env)
+                              ? suffix_wanted
+                              : (dflash2_active_ || dfly2_active_ || o.enable_mtp || suffix_wanted);
         plan_ = compute_memory_plan(c, dev, o);
         auto& p = plan_;
         mtp_hot_quant_active_ = p.mtp_enabled && want_mtp_hot_quant;
@@ -705,6 +813,12 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         seed_spec_cost_priors(spec_cost_stoch_, dev.vram_total_bytes);
         seed_spec_cost_priors(dflash2_->cost_model(false), dev.vram_total_bytes);
         seed_spec_cost_priors(dflash2_->cost_model(true), dev.vram_total_bytes);
+    } else if (dfly2_active_ && dfly2_) {
+        dfly2_->set_draft_vocab_limit(draft_vocab_rows_);
+        seed_spec_cost_priors(spec_cost_greedy_, dev.vram_total_bytes);
+        seed_spec_cost_priors(spec_cost_stoch_, dev.vram_total_bytes);
+        seed_spec_cost_priors(dfly2_->cost_model(false), dev.vram_total_bytes);
+        seed_spec_cost_priors(dfly2_->cost_model(true), dev.vram_total_bytes);
     }
     if (verify_enabled())
         recent_.reserve(max_ctx() + 4);
@@ -769,7 +883,7 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
 
     if (!load_weights(ar, refs, adapter, err) || !adapter.verify_all_applied(err) || !cuda_sync(err))
         return false;
-    if (dflash2_active_ && !head_.q6.blocks) {
+    if ((dflash2_active_ || dfly2_active_) && !head_.q6.blocks) {
         std::fprintf(stderr,
                      "[m5] warning: --dflash disabled because loaded lm_head is not Q6Block1024\n");
         if (dflash2_) {
@@ -779,7 +893,15 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         dflash2_active_ = false;
         dflash2_block_tap_slot_.fill(-1);
         dflash2_final_tap_slot_ = -1;
-        // Re-bind workspace pointers for the reduced non-DFlash2 window (always <= original ws).
+        if (dfly2_) {
+            dfly2_->release();
+            dfly2_.reset();
+        }
+        dfly2_active_ = false;
+        dfly2_block_sel_slot_.fill(-1);
+        dfly2_num_sel_slots_ = 0u;
+        dfly2_state_pos_ = -1;
+        // Re-bind workspace pointers for the reduced non-drafter window (always <= original ws).
         ws = workspace(ws_base_);
     }
     if (!kernels::dsa_gvr_init_scratch(err) || !init_mtp_hot_experts(ar, err) || !init_store(ar, dir, opts, err))
@@ -2513,6 +2635,10 @@ bool Mistral5Engine::capture_gdp_state_host(std::vector<uint8_t>& out_state, std
 }
 
 bool Mistral5Engine::restore_gdp_state_host(const uint8_t* state, uint64_t bytes, int32_t /*pos*/, std::string& err) {
+    dfly2_state_pos_ = -1;
+    dfly2_supp_synced_len_ = 0u;
+    if (dfly2_active_ && dfly2_)
+        dfly2_->reset_supplement();
     const uint64_t state_b = g_.state_floats() * sizeof(float);
     const uint64_t ring_b = g_.conv_state_floats() * sizeof(float);
     const uint64_t total_b = static_cast<uint64_t>(cfg_.num_gdp_layers) * (state_b + ring_b);
@@ -2599,6 +2725,10 @@ bool Mistral5Engine::reset(std::string& err) {
         }
     }
     if (dflash2_active_ && dflash2_ && !dflash2_->reset(stream_, err))
+        return false;
+    dfly2_state_pos_ = -1;
+    dfly2_supp_synced_len_ = 0u;
+    if (dfly2_active_ && dfly2_ && !dfly2_->reset(stream_, err))
         return false;
     if (cfg_.num_gdp_layers &&
         (!cuda_memset_zero_async(gdp_states_base_, cfg_.num_gdp_layers * gdp_state_stride_ * 4ull, stream_, err) ||
@@ -2747,6 +2877,10 @@ bool Mistral5Engine::configure_prefix_cache(const DiskPrefixCacheOptions& disk_o
             }
         }
         if (self->dflash2_active_ && self->dflash2_ && !self->dflash2_->reset(self->stream_, e))
+            return false;
+        self->dfly2_state_pos_ = -1;
+        self->dfly2_supp_synced_len_ = 0u;
+        if (self->dfly2_active_ && self->dfly2_ && !self->dfly2_->reset(self->stream_, e))
             return false;
         if (self->cfg_.num_gdp_layers &&
             (!cuda_memset_zero_async(self->gdp_states_base_,

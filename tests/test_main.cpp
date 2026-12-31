@@ -65,6 +65,7 @@ void test_mistral5_s2_plan();
 void test_mistral5_radix_pager();
 void test_mistral5_nvme_kv_spill_cpu();
 void test_mistral5_doorbell_cpu();
+void test_mistral5_dfly2_cpu();
 #endif
 void test_auto_config();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -85,6 +86,7 @@ void test_expert_store_file_backed_arena();
 void test_tiny_row_quantization();
 #ifdef EXTENSA_MODEL_MISTRAL5
 void test_mistral5_dflash2_kit();
+void test_mistral5_dfly2();
 void test_mistral5_gdp_kernels();
 void test_mistral5_dsa_res_kernels();
 void test_mistral5_mxfp4_moe_kernels();
@@ -219,6 +221,7 @@ constexpr TestCase cases[] = {
     test_case<test_mistral5_radix_pager>("mistral5_radix_pager", TestDomain::Cpu),
     test_case<test_mistral5_nvme_kv_spill_cpu>("mistral5_nvme_kv_spill_cpu", TestDomain::Cpu),
     test_case<test_mistral5_doorbell_cpu>("mistral5_doorbell_cpu", TestDomain::Cpu),
+    test_case<test_mistral5_dfly2_cpu>("mistral5_dfly2_cpu", TestDomain::Cpu),
 #endif
     test_case<test_auto_config>("auto_config", TestDomain::Cpu),
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -239,6 +242,7 @@ constexpr TestCase cases[] = {
     test_case<test_tiny_row_quantization>("tiny_row_quantization", TestDomain::Gpu),
 #ifdef EXTENSA_MODEL_MISTRAL5
     test_case<test_mistral5_dflash2_kit>("mistral5_dflash2_kit", TestDomain::Gpu),
+    test_case<test_mistral5_dfly2>("mistral5_dfly2", TestDomain::Gpu),
     test_case<test_mistral5_gdp_kernels>("mistral5_gdp_kernels", TestDomain::Gpu),
     test_case<test_mistral5_dsa_res_kernels>("mistral5_dsa_res_kernels", TestDomain::Gpu),
     test_case<test_mistral5_mxfp4_moe_kernels>("mistral5_mxfp4_moe_kernels", TestDomain::Gpu),

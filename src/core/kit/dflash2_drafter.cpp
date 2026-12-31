@@ -241,19 +241,67 @@ bool detect_drafter_kind(const std::string& drafter_dir, DrafterDetection& out, 
         c.num_attention_heads = json_u32(root, "num_attention_heads", 16u);
         c.num_key_value_heads = json_u32(root, "num_key_value_heads", 1u);
         c.head_dim = json_u32(root, "head_dim", 256u);
+        if (const auto* v = root.get("rms_norm_eps"); v && v->is_number()) {
+            c.rms_norm_eps = static_cast<float>(v->as_f64(1e-5));
+        }
         if (const auto* mv = root.get("mask_token_id"); mv && mv->is_number()) {
             c.mask_token_id = static_cast<int32_t>(mv->as_i64(999));
         }
         c.target_index_topk = json_u32(root, "target_index_topk", 2048u);
+        c.hidden_correction_intermediate_size =
+            json_u32(root, "hidden_correction_intermediate_size", c.hidden_size);
+        c.context_local_window = json_u32(root, "context_local_window", 0u);
+        c.markov_rank = json_u32(root, "markov_rank", 0u);
+        if (const auto* v = root.get("compact_rope_theta"); v && v->is_number()) {
+            c.compact_rope_theta = v->as_f64(0.0);
+        }
+        if (const auto* v = root.get("tie_word_embeddings"); v && v->is_bool()) {
+            c.tie_word_embeddings = v->as_bool(false);
+        }
+        if (const auto* v = root.get("sample_from_anchor"); v && v->is_bool()) {
+            c.sample_from_anchor = v->as_bool(false);
+        }
         if (const auto* v = root.get("enable_confidence_head"); v && v->is_bool()) {
             c.enable_confidence_head = v->as_bool(true);
+        }
+        if (const auto* v = root.get("confidence_on_prenorm_hidden"); v && v->is_bool()) {
+            c.confidence_on_prenorm_hidden = v->as_bool(false);
         }
         if (const auto* v = root.get("enable_hidden_correction"); v && v->is_bool()) {
             c.enable_hidden_correction = v->as_bool(true);
         }
+        if (const auto* v = root.get("enable_logit_correction"); v && v->is_bool()) {
+            c.enable_logit_correction = v->as_bool(false);
+        }
+        if (const auto* v = root.get("attentive_correction"); v && v->is_bool()) {
+            c.attentive_correction = v->as_bool(false);
+        }
+        if (const auto* v = root.get("attention_type"); v && v->is_string()) {
+            c.attention_type = v->as_string();
+        }
+        if (const auto* v = root.get("draft_mlp_type"); v && v->is_string()) {
+            c.draft_mlp_type = v->as_string();
+        }
+        if (const auto* v = root.get("hidden_act"); v && v->is_string()) {
+            c.hidden_act = v->as_string();
+        }
+        if (const auto* v = root.get("mtp_fusion"); v && v->is_string()) {
+            c.mtp_fusion = v->as_string();
+        }
         read_u32_array(root.get("target_layer_ids"), c.target_layer_ids);
-        read_u32_array(root.get("target_kv_layers"), c.target_kv_layers);
-        read_u32_array(root.get("target_index_layer"), c.target_index_layers);
+        auto read_layer_spec = [&](const char* key, std::vector<uint32_t>& dst) {
+            dst.clear();
+            const auto* v = root.get(key);
+            if (!v) return;
+            if (v->is_array()) {
+                read_u32_array(v, dst);
+            } else if (v->is_number()) {
+                const int64_t raw = v->as_i64(-1);
+                if (raw >= 0) dst.assign(c.num_hidden_layers, static_cast<uint32_t>(raw));
+            }
+        };
+        read_layer_spec("target_kv_layers", c.target_kv_layers);
+        read_layer_spec("target_index_layer", c.target_index_layers);
         return true;
     }
 
