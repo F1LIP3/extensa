@@ -5,6 +5,7 @@
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/kit/cuda_graph_manager.hpp"
 #include "extensa/kit/dflash2_drafter.hpp"
+#include "extensa/kit/dfly2_drafter.hpp"
 #include "extensa/kit/expert_tier_manager.hpp"
 #include "extensa/kit/moe_cache.hpp"
 #include "extensa/kit/moe_mailbox.hpp"
@@ -61,7 +62,11 @@ struct EngineOptions {
 
 class Mistral5Engine {
   public:
-    Mistral5Engine() { dflash2_block_tap_slot_.fill(-1); }
+    Mistral5Engine() {
+        dflash2_block_tap_slot_.fill(-1);
+        dfly2_block_sel_slot_.fill(-1);
+        dfly2_layer_sel_slot_.fill(0u);
+    }
     ~Mistral5Engine();
     bool init(const std::string&, const EngineOptions&, std::string&);
     const Mistral5MemoryPlan& plan() const { return plan_; }
@@ -70,9 +75,10 @@ class Mistral5Engine {
     int32_t current_pos() const { return static_cast<int32_t>(history_.size()); }
     uint32_t active_expert_slots() const { return plan_.expert_cache_slots; }
     bool dflash2_active() const { return dflash2_active_; }
+    bool dfly2_active() const { return dfly2_active_; }
     bool three_tier_compact() const { return three_tier_compact_; }
-    // Suffix/lookup drafts stay available when MTP/DFlash2 are disabled or gated off.
-    bool has_drafter() const { return dflash2_active_ || plan_.mtp_enabled || suffix_enabled_; }
+    // Suffix/lookup drafts stay available when MTP/DFlash2/DFly2 are disabled or gated off.
+    bool has_drafter() const { return dflash2_active_ || dfly2_active_ || plan_.mtp_enabled || suffix_enabled_; }
     void set_deterministic_prefill(bool enabled) { deterministic_prefill_ = enabled; }
     bool deterministic_prefill() const { return deterministic_prefill_; }
     void set_dump_last_hidden(std::string path) { dump_last_hidden_path_ = std::move(path); }
@@ -194,7 +200,7 @@ class Mistral5Engine {
     bool catchup(std::span<const int32_t>, std::string&, bool drafted = false, bool exact = false);
     bool greedy(const float*, uint32_t, std::string&);
     bool mtp_active() const { return plan_.mtp_enabled && !gated_; }
-    bool verify_enabled() const { return dflash2_active_ || plan_.mtp_enabled || suffix_enabled_; }
+    bool verify_enabled() const { return dflash2_active_ || dfly2_active_ || plan_.mtp_enabled || suffix_enabled_; }
     // Rows of the largest verify window. One route mailbox must hold every row's experts.
     uint32_t window_rows() const {
         if (!verify_enabled())
@@ -207,8 +213,12 @@ class Mistral5Engine {
             (dflash2_active_ && dflash2_)
                 ? std::min<uint32_t>(kMaxWindow, std::max<uint32_t>(dflash2_->active_block_size(), spec_window_))
                 : 1u;
+        const uint32_t dfly_rows =
+            (dfly2_active_ && dfly2_)
+                ? std::min<uint32_t>(kMaxWindow, std::max<uint32_t>(dfly2_->active_query_width(), spec_window_))
+                : 1u;
         const uint32_t lookup_rows = suffix_enabled_ ? std::min(kMaxWindow, max_mail_rows) : 1u;
-        return std::max({mtp_rows, dflash_rows, lookup_rows});
+        return std::max({mtp_rows, dflash_rows, dfly_rows, lookup_rows});
     }
     uint32_t score_rows() const { return max_ctx() > 32768u ? 64u : kScoreRows; }
     bool q2_lmhead_active() const { return head_.q2.codes != nullptr && q2_ws_ != nullptr; }
@@ -224,6 +234,9 @@ class Mistral5Engine {
     bool verify_dflash2(std::span<const int32_t> window, const SamplingParams& p, const std::vector<int32_t>& recent,
                         const extensa::kit::DFlash2DraftOutput& draft_out, uint32_t eff_k,
                         std::vector<int32_t>& out, std::string& err);
+    bool verify_dfly2(std::span<const int32_t> window, const SamplingParams& p, const std::vector<int32_t>& recent,
+                      const extensa::kit::DFly2DraftOutput& draft_out, uint32_t eff_k,
+                      std::vector<int32_t>& out, std::string& err);
     bool record_dflash2_block_tap(size_t block_idx, const float* x_dev, uint32_t n, std::string& err);
     bool record_dflash2_final_tap(const float* trunk_dev, uint32_t n, std::string& err);
     bool sample_row(const SamplingParams&, std::span<const int32_t>, uint64_t, int32_t&, std::string&,
@@ -464,13 +477,22 @@ class Mistral5Engine {
     Mistral5CacheAdapter cache_adapter_;
     uint32_t kv_tail_carved_slots_{0u}, kv_tail_first_slot_{0u};
 
-    // Model-agnostic DFlash2 drafter, SSD-aware SpecCostModel, and batched hybrid route plan.
+    // Model-agnostic DFlash2 & 0-KV DFly2 drafters, SSD-aware SpecCostModel, and batched hybrid route plan.
     bool dflash2_active_{false};
+    bool dfly2_active_{false};
     uint32_t spec_window_{8u};
     std::unique_ptr<extensa::kit::DFlash2Drafter> dflash2_;
+    std::unique_ptr<extensa::kit::DFly2Drafter> dfly2_;
     std::vector<extensa::kit::Mistral5TapPoint> dflash2_taps_;
     std::array<int8_t, 64> dflash2_block_tap_slot_{};
     int8_t dflash2_final_tap_slot_{-1};
+    std::array<int8_t, 64> dfly2_block_sel_slot_{};
+    std::array<uint8_t, extensa::kit::DFly2TargetKvBinding::kMaxLayers> dfly2_layer_sel_slot_{};
+    uint32_t dfly2_num_sel_slots_{0u};
+    int32_t* dfly2_sel_work_{nullptr};
+    int32_t* dfly2_sel_snap_{nullptr};
+    int32_t dfly2_state_pos_{-1};
+    size_t dfly2_supp_synced_len_{0u};
     extensa::kit::SpecCostModel spec_cost_greedy_{};
     extensa::kit::SpecCostModel spec_cost_stoch_{};
     HybridVerifyRoutePlan hybrid_route_plan_{};

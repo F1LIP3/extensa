@@ -63,6 +63,7 @@ CORE_CXX = [
     "src/core/kit/spec_cost.cpp",
     "src/core/kit/spec_tree.cpp",
     "src/core/kit/dflash2_drafter.cpp",
+    "src/core/kit/dfly2_drafter.cpp",
     "src/core/kit/cuda_graph_manager.cpp",
     "src/core/kit/moe_cache.cpp",
     "src/core/kit/expert_tier_manager.cpp",
@@ -82,6 +83,7 @@ CORE_CU = [
     "src/core/kit/lora_merger_ops.cu",
     "src/core/kit/spec_verify.cu",
     "src/core/kit/dflash2_drafter_ops.cu",
+    "src/core/kit/dfly2_drafter_ops.cu",
 ]
 
 # Modular Blackwell/CUDA kernel groups opted into per model via MODEL_SOURCES[m]["ops_groups"].
@@ -164,6 +166,7 @@ TEST_CXX_BY_MODEL = {
         "tests/cpu/test_m5_suffix_cache.cpp",
         "tests/cpu/test_mistral5_config_weights.cpp",
         "tests/cpu/test_mistral5_cpu_mxfp4.cpp",
+        "tests/cpu/test_mistral5_dfly2_cpu.cpp",
         "tests/cpu/test_mistral5_doorbell_cpu.cpp",
         "tests/cpu/test_mistral5_tiering_cpu.cpp",
         "tests/cpu/test_mistral5_lookup_drafter.cpp",
@@ -174,6 +177,7 @@ TEST_CXX_BY_MODEL = {
         "tests/cpu/test_mistral5_spec_decode.cpp",
         "tests/cpu/test_mistral5_tekken.cpp",
         "tests/gpu/test_mistral5_dflash2_kit.cpp",
+        "tests/gpu/test_mistral5_dfly2.cpp",
         "tests/gpu/test_mistral5_doorbell.cpp",
         "tests/gpu/test_mistral5_dsa_res.cpp",
         "tests/gpu/test_mistral5_engine.cpp",
