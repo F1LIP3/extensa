@@ -1617,7 +1617,7 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
     }
     auto ready = Clock::now();
     std::vector<int32_t> generated;
-    limit = std::min<uint32_t>(limit, engine.max_ctx() - ids.size() + 1);
+    limit = std::min<uint32_t>(limit, static_cast<uint32_t>(engine.max_ctx() - ids.size() + 1));
     double tg = 0.0;
     if (!kit::run_generate_loop(engine, tok, limit, sampling,
                                 tok.eos_token_id(), tok.eot_token_id(), nullptr,

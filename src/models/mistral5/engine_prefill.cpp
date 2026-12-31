@@ -1150,7 +1150,7 @@ bool Mistral5Engine::run_prepared(const PreparedMatrix& pm, const float* x_f32, 
 // One GDP layer over n rows. Hoists qkv_gate and wo dequantization once per layer.
 bool Mistral5Engine::bulk_gdp(const Block& b, uint32_t n, std::string& err) {
     using namespace kernels;
-    const uint64_t d = cfg_.dim;
+    const uint32_t d = cfg_.dim;
     const size_t blk_idx = static_cast<size_t>(&b - blocks_.data());
     const int8_t tap_slot =
         (dflash2_active_ && dflash2_ && bulk_dflash_taps_ &&
@@ -1172,7 +1172,7 @@ bool Mistral5Engine::bulk_gdp(const Block& b, uint32_t n, std::string& err) {
         return false;
     auto prepare = [&](uint32_t t, uint32_t count, uint32_t set) {
         auto& r = gdp_rows_[set];
-        if (!wide_res_read_rmsnorm(h_ + 3 * d * t, b.mix.read, b.mix.norm, nullptr, x_, d, count, cfg_.norm_eps, s,
+        if (!wide_res_read_rmsnorm(h_ + 3ull * d * t, b.mix.read, b.mix.norm, nullptr, x_, d, count, cfg_.norm_eps, s,
                                    err))
             return false;
         if (tap_slot >= 0 && t + count > tap_tail_start) {
@@ -1217,7 +1217,7 @@ bool Mistral5Engine::bulk_gdp(const Block& b, uint32_t n, std::string& err) {
         return cuda_stream_wait_event(s, scan_done_[set], err) &&
                gdp_mamba2_gated_rmsnorm(r.out, r.qkv + channels, b.onorm, r.out, g_, count, z, stride, z, s, err) &&
                run_prepared(pm_wo, r.out, delta_, count, err) &&
-               wide_res_write(h_ + 3 * d * t, delta_, nullptr, false, b.mix.write, b.mix.retention, d, count,
+               wide_res_write(h_ + 3ull * d * t, delta_, nullptr, false, b.mix.write, b.mix.retention, d, count,
                               cfg_.wide_residual.retention_max_forget, s, err);
     };
     const uint32_t bulk_rows = bulk_dense_rows();
@@ -1234,7 +1234,7 @@ bool Mistral5Engine::bulk_gdp(const Block& b, uint32_t n, std::string& err) {
 bool Mistral5Engine::bulk_dsa(const Block& b, uint32_t n, std::string& err) {
     using namespace kernels;
     const auto& dsa = cfg_.dsa;
-    const uint64_t d = cfg_.dim;
+    const uint32_t d = cfg_.dim;
     const size_t blk_idx = static_cast<size_t>(&b - blocks_.data());
     const uint32_t dsa_idx = cfg_.blocks[blk_idx].dsa_index;
     const auto kv_view = block_kv_view(b, dsa_idx);
@@ -1301,7 +1301,7 @@ bool Mistral5Engine::bulk_dsa(const Block& b, uint32_t n, std::string& err) {
     for (uint32_t t = 0; t < n; t += bulk_rows) {
         const uint32_t count = std::min(bulk_rows, n - t);
         const uint32_t pos = current_pos() + t;
-        uint16_t* h = h_ + 3 * d * t;
+        uint16_t* h = h_ + 3ull * d * t;
         if (!wide_res_read_rmsnorm(h, b.mix.read, b.mix.norm, nullptr, x_, d, count, cfg_.norm_eps, s, err))
             return false;
         // Capture tlwu Readout tap (already-normalized DSA mixer input x_, 0 extra RMSNorms!).
@@ -1454,12 +1454,12 @@ bool Mistral5Engine::bulk_block(size_t j, uint32_t n, std::string& err) {
     const auto& b = blocks_[j];
     const auto& desc = cfg_.blocks[j];
     const auto& m = cfg_.moe;
-    const uint64_t d = cfg_.dim;
+    const uint32_t d = cfg_.dim;
     const bool moe = desc.ffn == FfnKind::Moe;
     const uint32_t bulk_rows = bulk_dense_rows();
     auto rows = [&](auto&& body) {
         for (uint32_t t = 0; t < n; t += bulk_rows)
-            if (!body(t, std::min(bulk_rows, n - t), h_ + 3 * d * t))
+            if (!body(t, std::min(bulk_rows, n - t), h_ + 3ull * d * t))
                 return false;
         return true;
     };
@@ -1501,7 +1501,7 @@ bool Mistral5Engine::bulk_block(size_t j, uint32_t n, std::string& err) {
         if (!run_prepared(pm_down, route_x_, latent_ + uint64_t(last_t) * m.expert_latent_dim, n - last_t, err))
             return false;
         for (uint32_t t = 0; t < last_t; t += bulk_rows) {
-            if (!kernels::wide_res_read_rmsnorm(h_ + 3 * d * t, b.shortcut, b.pre_norm, nullptr, route_x_, d,
+            if (!kernels::wide_res_read_rmsnorm(h_ + 3ull * d * t, b.shortcut, b.pre_norm, nullptr, route_x_, d,
                                                 bulk_rows, cfg_.norm_eps, stream_, err) ||
                 !run_prepared(pm_down, route_x_, latent_ + uint64_t(t) * m.expert_latent_dim, bulk_rows, err))
                 return false;
@@ -1553,7 +1553,7 @@ bool Mistral5Engine::bulk_block(size_t j, uint32_t n, std::string& err) {
         for (uint32_t t = tap_tail_start; t < n; t += bulk_rows) {
             const uint32_t count = std::min(bulk_rows, n - t);
             float* dst = bulk_dflash_taps_ + (static_cast<size_t>(tap_slot) * tap_tail_rows + (t - tap_tail_start)) * d;
-            if (!kernels::wide_res_read_rmsnorm(h_ + 3 * d * t, readout_, final_norm_, nullptr, dst, d, count,
+            if (!kernels::wide_res_read_rmsnorm(h_ + 3ull * d * t, readout_, final_norm_, nullptr, dst, d, count,
                                                 cfg_.norm_eps, stream_, err))
                 return false;
         }
@@ -1651,7 +1651,7 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
     if (!ensure_operable_state(err))
         return false;
     const uint32_t n = static_cast<uint32_t>(tokens.size());
-    const uint64_t d = cfg_.dim;
+    const uint32_t d = cfg_.dim;
     for (auto token : tokens)
         if (uint32_t(token) >= cfg_.vocab_size) {
             err = "token outside vocabulary";
@@ -1717,7 +1717,7 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
             // The source is reused, so wait for the copy.
             if (!cuda_copy_h2d_async(emb_, input.data(), 2ull * rows * d, stream_, err) ||
                 !cuda_stream_sync(stream_, err) ||
-                !kernels::wide_res_init(emb_, h_ + 3 * d * t, d, rows, stream_, err))
+                !kernels::wide_res_init(emb_, h_ + 3ull * d * t, d, rows, stream_, err))
                 return false;
         }
         for (size_t j = 0; j < blocks_.size(); ++j) {
@@ -1744,7 +1744,7 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
             if (!need_this_tile)
                 continue;
             float* h_dst = mtp_active() ? trunk_ : x_;
-            if (!kernels::wide_res_read_rmsnorm(h_ + 3 * d * t, readout_, final_norm_, nullptr, h_dst, d, part_len,
+            if (!kernels::wide_res_read_rmsnorm(h_ + 3ull * d * t, readout_, final_norm_, nullptr, h_dst, d, part_len,
                                                 cfg_.norm_eps, stream_, err))
                 return false;
             if (want_dflash_taps && dflash2_final_tap_slot_ >= 0 && t + part_len > tap_tail_start) {

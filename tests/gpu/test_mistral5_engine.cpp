@@ -408,7 +408,7 @@ void checkpoint(const fs::path& dir, bool q6 = false, bool merged = false) {
                 v = 1.f / 4096;
             uint32_t bits = std::bit_cast<uint32_t>(v);
             for (int byte = f32 ? 0 : 2; byte < 4; byte++)
-                data.push_back(bits >> (8 * byte));
+                data.push_back(static_cast<uint8_t>((bits >> (8 * byte)) & 0xffu));
         }
         if (start)
             header += ",";

@@ -116,23 +116,34 @@ void test_row_policy() {
   CHECK(!MtpDraftVocabPolicy::validate(263168, kTekkenVocabSize, err)); // exceeds vocab
 
   // Environment override EXTENSA_M5_DRAFT_VOCAB.
-  unsetenv("EXTENSA_M5_DRAFT_VOCAB");
+  auto set_env = [](const char* name, const char* val) {
+#ifdef _WIN32
+    _putenv_s(name, val ? val : "");
+#else
+    if (val == nullptr) {
+      unsetenv(name);
+    } else {
+      setenv(name, val, 1);
+    }
+#endif
+  };
+  set_env("EXTENSA_M5_DRAFT_VOCAB", nullptr);
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 65536);
-  setenv("EXTENSA_M5_DRAFT_VOCAB", "32768", 1);
+  set_env("EXTENSA_M5_DRAFT_VOCAB", "32768");
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 32768);
-  setenv("EXTENSA_M5_DRAFT_VOCAB", "1000", 1);
+  set_env("EXTENSA_M5_DRAFT_VOCAB", "1000");
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 2048);  // clamped to min
-  setenv("EXTENSA_M5_DRAFT_VOCAB", "999999", 1);
+  set_env("EXTENSA_M5_DRAFT_VOCAB", "999999");
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 262144);  // full head
-  setenv("EXTENSA_M5_DRAFT_VOCAB", "abc", 1);
+  set_env("EXTENSA_M5_DRAFT_VOCAB", "abc");
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 65536);  // invalid -> default
-  setenv("EXTENSA_M5_DRAFT_VOCAB", "12x", 1);
+  set_env("EXTENSA_M5_DRAFT_VOCAB", "12x");
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 65536);  // trailing junk -> default
-  setenv("EXTENSA_M5_DRAFT_VOCAB", "0", 1);
+  set_env("EXTENSA_M5_DRAFT_VOCAB", "0");
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 65536);  // non-positive -> default
-  setenv("EXTENSA_M5_DRAFT_VOCAB", "-5", 1);
+  set_env("EXTENSA_M5_DRAFT_VOCAB", "-5");
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 65536);
-  unsetenv("EXTENSA_M5_DRAFT_VOCAB");
+  set_env("EXTENSA_M5_DRAFT_VOCAB", nullptr);
   CHECK(MtpDraftVocabPolicy::draft_vocab_rows(kTekkenVocabSize) == 65536);
 }
 

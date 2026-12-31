@@ -1740,7 +1740,8 @@ void test_domain_warm_profile_persistence() {
     // Path resolution: modifies auto warm-cache/*.bin only; explicit user path stays untouched.
     const std::string auto_base = "/home/user/.cache/extensa/warm-cache/model-deadbeef.bin";
     const std::string resolved = resolve_domain_warm_profile_path(auto_base, "Coding");
-    require(resolved == "/home/user/.cache/extensa/warm-cache/model-deadbeef-coding.bin",
+    require(std::filesystem::path(resolved).generic_string() ==
+                "/home/user/.cache/extensa/warm-cache/model-deadbeef-coding.bin",
             "expected domain suffix on auto warm-cache path, got: " + resolved);
     const std::string explicit_path = "/tmp/my-custom-profile.bin";
     require(resolve_domain_warm_profile_path(explicit_path, "coding") == explicit_path,
@@ -2029,7 +2030,7 @@ void test_cold_miss_batch_never_self_evicts() {
     const uint32_t E = 24u;
     const uint32_t total = num_layers * E;  // 96 experts
 
-    const std::string shard_dir = "/tmp/extensa_test_m5_batch_no_self_evict";
+    const std::string shard_dir = (std::filesystem::temp_directory_path() / "extensa_test_m5_batch_no_self_evict").string();
     std::filesystem::create_directories(shard_dir);
     const std::string shard_path = shard_dir + "/model.safetensors";
     std::vector<std::vector<uint8_t>> raws(total);

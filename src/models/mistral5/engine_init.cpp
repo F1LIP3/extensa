@@ -1107,7 +1107,8 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
         if (!targeted(t))
             return true;
         std::vector<float> fp;
-        if (t->shape.size() != 2 || !adapter.merge_to_fp32(t->name, v, t->shape[0], t->shape[1], fp, err))
+        if (t->shape.size() != 2 || !adapter.merge_to_fp32(t->name, v, static_cast<uint32_t>(t->shape[0]),
+                                                           static_cast<uint32_t>(t->shape[1]), fp, err))
             return false;
         std::transform(fp.begin(), fp.end(), v.begin(), round_bf16);
         return true;
@@ -1213,7 +1214,7 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
                     alloc_q2(w.q2, rows, cols);
                     std::vector<uint16_t> tile_bf16;
                     for (uint64_t row = 0; row < rows;) {
-                        uint32_t n = std::min<uint64_t>(rows - row, ws_elements_ / cols);
+                        uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(rows - row, ws_elements_ / cols));
                         tile_bf16.resize(size_t(n) * cols);
                         std::transform(merged.begin() + row * cols, merged.begin() + (row + n) * cols,
                                        tile_bf16.begin(), round_bf16);
@@ -1247,7 +1248,7 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
                     alloc_q2(w.q2, rows, cols);
                     std::vector<uint16_t> tile_bf16;
                     for (uint64_t row = 0; row < rows;) {
-                        uint32_t n = std::min<uint64_t>(rows - row, ws_elements_ / cols);
+                        uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(rows - row, ws_elements_ / cols));
                         tile_bf16.resize(size_t(n) * cols);
                         std::transform(merged.begin() + row * cols, merged.begin() + (row + n) * cols,
                                        tile_bf16.begin(), round_bf16);
@@ -2008,7 +2009,7 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
     ExpertStoreSpec s;
     if (!store_spec(ar, cfg_, store_include_mtp, s, err))
         return false;
-    const uint32_t num_slots = s.num_slots;
+    const uint32_t num_slots = static_cast<uint32_t>(s.num_slots);
     const uint32_t E = cfg_.moe.num_experts;
     const uint32_t k = cfg_.moe.top_k;
     const uint32_t route = k * window_rows();
