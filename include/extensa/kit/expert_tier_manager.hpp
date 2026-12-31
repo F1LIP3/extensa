@@ -118,7 +118,8 @@ public:
                           std::span<const uint32_t> gid_last_hit_round = {},
                           uint32_t current_round = 0u,
                           uint32_t lock_rounds = 0u,
-                          std::span<const uint32_t> protected_gids = {}) const;
+                          std::span<const uint32_t> protected_gids = {},
+                          bool only_cold_chunks = false) const;
 
 private:
     static constexpr uint32_t kMaxChunksPerClass = 16382u;
@@ -696,6 +697,9 @@ public:
 private:
     struct AsyncLookaheadWorker;
 
+    size_t find_ram_victim_pos(uint32_t min_class,
+                               bool allow_locked_fallback,
+                               std::span<const uint32_t> protected_gids) const;
     bool evict_one_ram_victim(uint32_t min_class = 0u,
                               bool allow_locked_fallback = true,
                               std::span<const uint32_t> protected_gids = {});

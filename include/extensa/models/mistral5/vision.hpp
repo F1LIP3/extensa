@@ -198,6 +198,12 @@ public:
 
     // Metadata-only initialization (0 weight bytes loaded, 0 VRAM allocated).
     bool init(const std::string& model_dir, uint32_t text_hidden_size, std::string& err);
+    // Fast-path init reusing already-parsed vision tensor metadata from engine startup (0 JSON re-parse).
+    bool init_preindexed(const std::string& model_dir,
+                         uint32_t text_hidden_size,
+                         const std::vector<std::string>& shard_paths,
+                         std::vector<TensorInfo> vision_tensors,
+                         std::string& err);
     bool is_available() const noexcept { return cfg_.has_vision && archive_open_; }
     const PixtralVisionConfig& config() const noexcept { return cfg_; }
     VisionEmbeddingLru& cache() noexcept { return cache_; }

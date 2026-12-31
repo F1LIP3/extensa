@@ -207,13 +207,19 @@ struct HostDenseMatrix {
 
 enum class DynamicQuantSite : uint8_t { Gpu, Host };
 
+// Optional map from TensorInfo* -> already-read raw tensor bytes (used by batched O_DIRECT loaders).
+using PreloadedTensorMap = std::unordered_map<const TensorInfo*, const uint8_t*>;
+
 // Applies select_dense_format(). Checkpoint qscale_weight is converted on the host; Q6 always needs the GPU.
 bool load_dense_matrix(const SafeTensorsArchive& ar, const DenseRef& ref, DenseRole role, DenseQuantMode mode,
-                       DynamicQuantSite site, HostDenseMatrix& out, std::string& err);
+                       DynamicQuantSite site, HostDenseMatrix& out, std::string& err,
+                       const PreloadedTensorMap* preloaded = nullptr);
 
-bool load_bf16_tensor(const SafeTensorsArchive& ar, const TensorInfo& t, std::vector<uint16_t>& out, std::string& err);
+bool load_bf16_tensor(const SafeTensorsArchive& ar, const TensorInfo& t, std::vector<uint16_t>& out, std::string& err,
+                      const PreloadedTensorMap* preloaded = nullptr);
 // Reads a BF16 or F32 tensor as F32 (A_log, dt_bias, router_biases, wide-residual logits).
-bool load_f32_tensor(const SafeTensorsArchive& ar, const TensorInfo& t, std::vector<float>& out, std::string& err);
+bool load_f32_tensor(const SafeTensorsArchive& ar, const TensorInfo& t, std::vector<float>& out, std::string& err,
+                     const PreloadedTensorMap* preloaded = nullptr);
 
 struct GdpHostWeights {
     GdpPackedLayout layout;
@@ -226,7 +232,8 @@ struct GdpHostWeights {
     std::vector<float> dt_bias;          // F32 [heads]
 };
 bool load_gdp_host(const SafeTensorsArchive& ar, const Mistral5Config& cfg, const GdpRefs& refs, DenseQuantMode mode,
-                   DynamicQuantSite site, GdpHostWeights& out, std::string& err);
+                   DynamicQuantSite site, GdpHostWeights& out, std::string& err,
+                   const PreloadedTensorMap* preloaded = nullptr);
 
 // ---------------------------------------------------------------------------------------------------------------
 // Routed experts

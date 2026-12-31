@@ -1331,6 +1331,10 @@ bool DFlash2Drafter::load(const std::string& drafter_dir,
         }
         if (!cuda_sync(err)) return false;
     }
+    // Evict DFlash2 mmap page cache before trunk init_store() queries MemAvailable.
+    for (uint32_t s = 0u; s < static_cast<uint32_t>(ar.shards().size()); ++s) {
+        ar.unmap_shard(s, /*evict_page_cache=*/true);
+    }
     ar.close();
 
     // 3. Allocate runtime VRAM (bounded sliding-window KV ring + taps + activations).

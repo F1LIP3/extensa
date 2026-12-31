@@ -59,13 +59,14 @@ struct GpuTelemetry {
 
 struct GuardrailConfig {
     bool enabled{true};
-    uint64_t vram_hard_floor_bytes{300ull << 20};       // 300 MiB physical NVML free
-    uint64_t vram_soft_floor_low_bytes{352ull << 20};   // 352 MiB on <= 8 GiB GPUs
-    uint64_t vram_soft_floor_high_bytes{512ull << 20};  // 512 MiB on > 8 GiB GPUs
-    uint64_t ram_hard_floor_bytes{3ull << 30};          // 3.0 GiB MemAvailable
-    uint64_t ram_soft_floor_bytes{4ull << 30};          // 4.0 GiB MemAvailable
-    double cpu_soft_load_ratio{0.80};                   // 80% of physical cores
-    double cpu_hard_load_ratio{0.90};                   // 90% of physical cores
+    uint64_t vram_hard_floor_bytes{300ull << 20};          // 300 MiB physical NVML free (external VRAM growth / KV expand)
+    uint64_t vram_vision_borrow_floor_bytes{24ull << 20};  // 24 MiB driver safety floor for 0-MiB borrowed-VRAM Vision Path 2
+    uint64_t vram_soft_floor_low_bytes{352ull << 20};      // 352 MiB on <= 8 GiB GPUs
+    uint64_t vram_soft_floor_high_bytes{512ull << 20};     // 512 MiB on > 8 GiB GPUs
+    uint64_t ram_hard_floor_bytes{3ull << 30};             // 3.0 GiB MemAvailable
+    uint64_t ram_soft_floor_bytes{4ull << 30};             // 4.0 GiB MemAvailable
+    double cpu_soft_load_ratio{0.80};                      // 80% of physical cores
+    double cpu_hard_load_ratio{0.90};                      // 90% of physical cores
 
     uint64_t vram_soft_floor_for_total(uint64_t total_vram_bytes) const noexcept {
         constexpr uint64_t kEightGiB = (8ull << 30) + (512ull << 20);

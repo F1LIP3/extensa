@@ -55,6 +55,12 @@ struct ShardMapping {
     const uint8_t* mapped{nullptr};  // Only mapped on demand or when map_data=true
 };
 
+struct SafeTensorsCopySpan {
+    uint64_t file_off{0};
+    uint64_t nbytes{0};
+    uint8_t* dst{nullptr};
+};
+
 class SafeTensorsArchive {
 public:
     SafeTensorsArchive() = default;
@@ -66,6 +72,10 @@ public:
     // Scans all model-*.safetensors (or model.safetensors) headers in model_dir.
     // Does NOT map file bodies into virtual address space until map_shard() is called.
     bool open(const std::string& model_dir, std::string& err);
+    // Open pre-indexed shard files & tensor metadata directly without re-parsing JSON headers.
+    bool open_preindexed(const std::vector<std::string>& shard_paths,
+                         std::vector<TensorInfo> tensors,
+                         std::string& err);
     void close();
 
     // Lazily mmap a shard read-only (MADV_SEQUENTIAL, plus MADV_WILLNEED when willneed=true). Safe to call repeatedly.
@@ -81,6 +91,14 @@ public:
 
     // Direct pread into dst (useful for tiny tensors without mmap'ing a whole 5 GB shard).
     bool read_tensor(const TensorInfo& t, void* dst, std::string& err) const;
+
+    // Multi-threaded coalesced O_DIRECT shard reader (with automatic buffered pread / Win32 fallback).
+    // Saturates PCIe NVMe + LUKS kcryptd with 0 OS page-cache bloat and handles arbitrary unaligned offsets.
+    bool read_spans_parallel(uint32_t shard_index,
+                             bool allow_direct,
+                             std::vector<SafeTensorsCopySpan>& spans,
+                             uint32_t num_threads,
+                             std::string& err) const;
 
     const std::vector<ShardMapping>& shards() const { return shards_; }
     const std::vector<TensorInfo>& tensors() const { return tensors_; }

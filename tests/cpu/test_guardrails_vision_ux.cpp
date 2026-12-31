@@ -232,17 +232,23 @@ void test_guardrails_synthetic_pressure() {
         EXTENSA_ASSERT(evaluate_guardrails(cfg, p16, 6u).vram_state == PressureLevel::Soft);
     }
 
-    // 3. Hard VRAM floor (< 300 MiB) sheds hot KV and forces CPU vision.
+    // 3. Hard VRAM floor (< 300 MiB) sheds hot KV while STILL allowing 0-MiB borrowed-VRAM GPU vision
+    //    down to the 24 MiB driver safety floor (fixing 8 GB RTX 5060 false-ban at ~96 MiB free).
     {
         GuardrailProbes p{};
         p.has_vram = true;
         p.vram_total_bytes = 8ull << 30;
-        p.vram_free_bytes = 250ull << 20;
+        p.vram_free_bytes = 96ull << 20;
         const auto d = evaluate_guardrails(cfg, p, 6u);
         EXTENSA_ASSERT(d.vram_state == PressureLevel::Hard);
         EXTENSA_ASSERT(!d.allow_vram_kv_expand);
         EXTENSA_ASSERT(d.shed_hot_kv_to_host);
-        EXTENSA_ASSERT(!d.allow_gpu_vision_borrow);
+        EXTENSA_ASSERT(d.allow_gpu_vision_borrow);
+
+        p.vram_free_bytes = 16ull << 20;  // < 24 MiB driver floor -> blocks GPU vision borrow
+        const auto d_oom = evaluate_guardrails(cfg, p, 6u);
+        EXTENSA_ASSERT(d_oom.vram_state == PressureLevel::Hard);
+        EXTENSA_ASSERT(!d_oom.allow_gpu_vision_borrow);
     }
 
     // 4. RAM Soft (< 4.0 GiB) vs Hard (< 3.0 GiB).

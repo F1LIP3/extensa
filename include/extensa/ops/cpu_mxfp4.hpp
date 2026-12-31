@@ -312,6 +312,7 @@ private:
     std::vector<uint8_t> task_dirty_;
     size_t total_partial_slots_{0u};
     uint32_t total_pairs_{0u};
+    uint32_t max_u_cnt_{0u};
     static constexpr uint32_t kPartialRing = 4u;
     std::array<std::atomic<uint32_t>, kCpuMxfp4MaxGroupedExperts> edone_{};
     std::array<std::atomic<uint32_t>, kPartialRing> ring_ready_{};
