@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,6 +49,13 @@ FOREIGN_PATTERNS = (
     "mistral_large",
     "foreign_replay",
     "cross_model_replay",
+)
+
+FOREIGN_REGEXES = (
+    ("claude_model", re.compile(r"\bclaude-(?:opus|sonnet|haiku|[345])\b", re.IGNORECASE)),
+    ("gpt_model", re.compile(r"\bgpt-(?:3(?:\.5)?|4o?|5|o[1-9])(?:\b|[-_.])", re.IGNORECASE)),
+    ("gemini_model", re.compile(r"\bgemini(?:[-_ ](?:1|2|3|pro|flash|ultra)|\b)", re.IGNORECASE)),
+    ("deepseek_model", re.compile(r"\bdeepseek[-_ ]?[rv]", re.IGNORECASE)),
 )
 
 FOREIGN_SOURCE_SUBSTRINGS = (
@@ -90,28 +98,34 @@ EVAL_SOURCE_SUBSTRINGS = (
 
 
 def _row_metadata_text(row: dict[str, Any]) -> str:
-    """Concatenate all metadata-ish fields of a row into one lowercase string."""
+    """Concatenate provenance metadata fields (P1-8: never probe `task_id`/`id`/`harness`)."""
     parts: list[str] = []
-    for key in ("source", "model", "model_id", "teacher", "generator", "provenance",
-                "replay_subbucket", "task_id", "id", "family", "category"):
+    for key in ("source", "source_model", "generator_model", "model", "model_id", "teacher",
+                "generator", "provenance", "origin", "replay_subbucket", "family", "category"):
         v = row.get(key)
         if isinstance(v, str):
             parts.append(v)
         elif v is not None:
             parts.append(json.dumps(v))
-    # Also scan nested provenance dicts
-    prov = row.get("provenance")
-    if isinstance(prov, dict):
-        parts.append(json.dumps(prov))
+    # Also scan nested provenance/meta dicts
+    for nested_key in ("provenance", "meta"):
+        prov = row.get(nested_key)
+        if isinstance(prov, dict):
+            parts.append(json.dumps(prov))
     return " ".join(parts).lower()
 
 
 def is_foreign_row(row: dict[str, Any]) -> tuple[bool, str]:
-    """Return (is_foreign, reason). Scans source/model metadata for foreign markers."""
+    """Return (is_foreign, reason). Scans provenance metadata for foreign markers."""
+    if row.get("is_native") is False:
+        return True, "is_native=False"
     text = _row_metadata_text(row)
     for pat in FOREIGN_PATTERNS:
         if pat in text:
             return True, f"foreign pattern {pat!r} in metadata"
+    for label, rx in FOREIGN_REGEXES:
+        if rx.search(text):
+            return True, f"foreign regex {label!r} in metadata"
     source = row.get("source")
     if isinstance(source, str):
         low = source.lower()
@@ -140,10 +154,10 @@ def is_eval_overlap_row(row: dict[str, Any], eval_task_ids: set[str] | None = No
 # Domain buckets & loss weights (master blueprint §B.4)
 # ---------------------------------------------------------------------------
 
-# bucket -> (target_rows, loss_weight, description)
+# bucket -> (target_rows, loss_weight, description); weights sum to exact 1.00
 DOMAIN_BUCKETS: dict[str, tuple[int, float, str]] = {
-    "repo_repairs": (480, 0.24, "SWE-smith Python + fresh non-Python repo issues"),
-    "python_library_contracts": (360, 0.18, "filesystem/process/HTTP + numeric/dataframe/plot + validation"),
+    "repo_repairs": (480, 0.23, "SWE-smith Python + fresh non-Python repo issues"),
+    "python_library_contracts": (360, 0.17, "filesystem/process/HTTP + numeric/dataframe/plot + validation"),
     "agentic_execution": (240, 0.12, "80 per harness (pi/codex/claude_code), 6 languages"),
     "algorithmic_coding": (120, 0.06, "parsers, Unicode, concurrency, boundary cases"),
     "hard_math_anchor": (400, 0.20, "300 frontier + 100 high-effort long-reasoning native"),
@@ -234,7 +248,7 @@ def validate_contract_row(row: dict[str, Any]) -> list[str]:
         errors.append(f"invalid task_kind {row['task_kind']!r}")
     if row["harness"] not in VALID_HARNESSES:
         errors.append(f"invalid harness {row['harness']!r}")
-    if row["reasoning_effort"] not in ("low", "high", "off"):
+    if row["reasoning_effort"] not in ("low", "high", "max", "off"):
         errors.append(f"invalid reasoning_effort {row['reasoning_effort']!r}")
     if not isinstance(row["messages"], list):
         errors.append("messages must be a list")
@@ -580,13 +594,16 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(d, indent=2))
 
     hard_fail = bool(report.rejected_foreign and not args.allow_foreign_control_arm) or bool(report.rejected_eval_overlap)
+    if args.report:
+        args.report.write_text(json.dumps(d, indent=2), encoding="utf-8")
+    if hard_fail:
+        print("HARD FAIL: foreign contamination or eval overlap detected; refusing to write output mix", file=sys.stderr)
+        return 1
     if args.out and accepted:
         with args.out.open("w", encoding="utf-8") as f:
             for row in accepted:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
         print(f"Wrote {len(accepted)} rows to {args.out}")
-    if args.report:
-        args.report.write_text(json.dumps(d, indent=2), encoding="utf-8")
 
     # Phase-0 2x2 factorial
     if args.phase0_foreign and args.phase0_out_dir:
@@ -600,9 +617,6 @@ def main(argv: list[str] | None = None) -> int:
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
             print(f"  Phase-0 cell {key}: {len(cell_rows)} rows -> {cell_path}")
 
-    if hard_fail:
-        print("HARD FAIL: foreign contamination or eval overlap detected", file=sys.stderr)
-        return 1
     return 0
 
 

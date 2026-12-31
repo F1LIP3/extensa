@@ -36,6 +36,93 @@ if str(TOOLS_DIR) not in sys.path:
 import export_unsloth_lora_to_extensa as exporter  # noqa: E402
 
 E4M3_MAX = 448.0
+GDP_PROJECTIONS = ("wq", "wk", "wv", "wo_gate", "w_decay", "w_beta")
+DEFAULT_GDP_SPEC = {
+    "n_qk_heads": 24,
+    "n_v_heads": 24,
+    "qk_head_dim": 128,
+    "v_head_dim": 64,
+    "num_householder": 3,
+}
+
+
+def _load_gdp_row_sizes(base_model_dir: Path) -> tuple[int, int, int, int, int, int]:
+    """Derive GDP projection row counts matching `src/models/mistral5/lora.cpp:expand_fused`."""
+    gdp: dict[str, Any] = dict(DEFAULT_GDP_SPEC)
+    params_path = base_model_dir / "params.json"
+    if params_path.is_file():
+        params = json.loads(params_path.read_text(encoding="utf-8"))
+        if isinstance(params.get("gdp"), dict):
+            gdp.update(params["gdp"])
+    n_qk = int(gdp["n_qk_heads"])
+    n_v = int(gdp.get("n_v_heads", n_qk))
+    qk_d = int(gdp["qk_head_dim"])
+    v_d = int(gdp["v_head_dim"])
+    h = int(gdp["num_householder"])
+    return (
+        n_qk * qk_d,        # wq
+        n_qk * h * qk_d,    # wk
+        n_v * h * v_d,      # wv
+        n_v * v_d,          # wo_gate
+        n_qk,               # w_decay
+        n_qk * h,           # w_beta
+    )
+
+
+def _expand_fused_gdp_pairs(
+    pairs: dict[str, dict[str, Any]],
+    available_base_weights: set[str],
+    gdp_sizes: tuple[int, int, int, int, int, int],
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """Expand fused `layers.N.attention.{in_proj,wqkv}` LoRA pairs into separate base projections.
+
+    Mirrors `Mistral5LoraPolicy::expand_fused` (`src/models/mistral5/lora.cpp:89-123`).
+    Note: `gdp_parity_gate.Plan.save()` already un-permuted Branch C K/V rows back into
+    checkpoint order and stripped zero decay/beta rows (`b_rows == sum(gdp_sizes[:4])`).
+    """
+    first_three = sum(gdp_sizes[:3])
+    first_four = sum(gdp_sizes[:4])
+    all_six = sum(gdp_sizes)
+    expanded: dict[str, dict[str, Any]] = {}
+    expanded_fused_count = 0
+
+    for wname, pair in pairs.items():
+        is_fused = wname.endswith(".attention.in_proj.weight") or wname.endswith(".attention.wqkv.weight")
+        if not is_fused or wname in available_base_weights:
+            if wname in expanded:
+                raise ValueError(f"Duplicate/colliding target weight {wname!r}")
+            expanded[wname] = pair
+            continue
+
+        b_rows = int(pair["B"][1]["shape"][0])
+        if b_rows == all_six:
+            n_sections = 6
+        elif b_rows == first_four:
+            n_sections = 4
+        elif b_rows == first_three:
+            n_sections = 3
+        else:
+            raise ValueError(
+                f"Fused GDP LoRA {wname!r} B has {b_rows} rows; expected "
+                f"{first_three}, {first_four}, or {all_six}"
+            )
+
+        mod_no_w = wname[: -len(".weight")]
+        prefix = mod_no_w.rsplit(".", 1)[0] + "."
+        offset = 0
+        for sec_idx in range(n_sections):
+            sec_rows = gdp_sizes[sec_idx]
+            target_wname = f"{prefix}{GDP_PROJECTIONS[sec_idx]}.weight"
+            if target_wname in expanded or target_wname in pairs:
+                raise ValueError(f"Fused GDP expansion collides with explicit adapter target {target_wname!r}")
+            sec_pair = dict(pair)
+            sec_pair["b_row_offset"] = offset
+            sec_pair["b_row_count"] = sec_rows
+            expanded[target_wname] = sec_pair
+            offset += sec_rows
+        expanded_fused_count += 1
+
+    return expanded, expanded_fused_count
 
 
 def fresh_ue8m0_scale_scalar(amax: float) -> float:
@@ -264,6 +351,18 @@ def create_merged_dense_overlay(
     if not safetensors_files:
         raise FileNotFoundError(f"No .safetensors shards found in {base_model_dir}")
 
+    shard_headers: list[tuple[Path, dict[str, Any], int]] = []
+    available_base_weights: set[str] = set()
+    for shard in safetensors_files:
+        hdr, data_start = exporter.read_safetensors_header(shard)
+        shard_headers.append((shard, hdr, data_start))
+        for k in hdr:
+            if k != "__metadata__":
+                available_base_weights.add(k)
+
+    gdp_sizes = _load_gdp_row_sizes(base_model_dir)
+    pairs, expanded_fused_targets = _expand_fused_gdp_pairs(pairs, available_base_weights, gdp_sizes)
+
     for item in sorted(base_model_dir.iterdir()):
         if item.suffix == ".safetensors" or not item.is_file():
             continue
@@ -277,18 +376,37 @@ def create_merged_dense_overlay(
     # Read adapter tensor bytes on demand with cached open handles.
     adapter_handles: dict[Path, Any] = {}
     try:
-        def read_adapter_bytes(spec: tuple[Path, dict[str, Any], int]) -> bytes:
+        def read_adapter_bytes(
+            spec: tuple[Path, dict[str, Any], int],
+            *,
+            row_offset: int | None = None,
+            row_count: int | None = None,
+        ) -> bytes:
             sf_p, meta, d_start = spec
             fh = adapter_handles.get(sf_p)
             if fh is None:
                 fh = open(sf_p, "rb")
                 adapter_handles[sf_p] = fh
             off0, off1 = meta["data_offsets"]
+            if row_offset is not None and row_count is not None:
+                dtype = meta["dtype"]
+                elem_bytes = exporter.DTYPE_BYTES.get(dtype)
+                if elem_bytes is None:
+                    raise ValueError(f"Unsupported LoRA dtype for row slice: {dtype!r}")
+                cols_b = int(meta["shape"][1])
+                row_bytes = cols_b * elem_bytes
+                slice_start = off0 + row_offset * row_bytes
+                slice_len = row_count * row_bytes
+                if slice_start + slice_len > off1:
+                    raise ValueError(
+                        f"Row slice [{row_offset}:{row_offset + row_count}] exceeds tensor bounds"
+                    )
+                fh.seek(d_start + slice_start)
+                return fh.read(slice_len)
             fh.seek(d_start + off0)
             return fh.read(off1 - off0)
 
-        for shard in safetensors_files:
-            hdr, data_start = exporter.read_safetensors_header(shard)
+        for shard, hdr, data_start in shard_headers:
             tensor_keys = [k for k in hdr if k != "__metadata__"]
             shard_targets = [k for k in tensor_keys if k in pairs]
 
@@ -323,10 +441,13 @@ def create_merged_dense_overlay(
                     pair = pairs[wname]
                     a_meta = pair["A"][1]
                     b_meta = pair["B"][1]
-                    if int(a_meta["shape"][1]) != cols or int(b_meta["shape"][0]) != rows:
+                    b_row_offset = pair.get("b_row_offset")
+                    b_row_count = pair.get("b_row_count")
+                    eff_b_rows = int(b_row_count) if b_row_count is not None else int(b_meta["shape"][0])
+                    if int(a_meta["shape"][1]) != cols or eff_b_rows != rows:
                         raise ValueError(
                             f"Shape mismatch merging {wname!r}: base [{rows},{cols}], "
-                            f"A={a_meta['shape']}, B={b_meta['shape']}"
+                            f"A={a_meta['shape']}, B_rows={eff_b_rows}"
                         )
                     qname = wname[: -len(".weight")] + ".qscale_weight"
                     has_qscale = qname in hdr
@@ -337,7 +458,7 @@ def create_merged_dense_overlay(
                         cols,
                         read_adapter_bytes(pair["A"]),
                         a_meta["dtype"],
-                        read_adapter_bytes(pair["B"]),
+                        read_adapter_bytes(pair["B"], row_offset=b_row_offset, row_count=b_row_count),
                         b_meta["dtype"],
                         int(pair["rank"]),
                         float(pair["scale"]) * float(lora_scale),
@@ -379,6 +500,7 @@ def create_merged_dense_overlay(
         "lora_scale": lora_scale,
         "merged_targets": len(merged_weights),
         "expected_targets": len(pairs),
+        "expanded_fused_targets": expanded_fused_targets,
         "recomputed_qscales": len(recomputed_qscales),
         "hardlinked_shards": hardlinked_shards,
         "rewritten_shards": rewritten_shards,

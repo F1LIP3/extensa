@@ -30,7 +30,10 @@ import re
 from typing import Any, Sequence
 
 VALID_TASK_KINDS = frozenset({"coding", "math", "canary", "tool"})
-VALID_REASONING_EFFORTS = frozenset({"low", "high", "off"})
+# Live NemoChonk Tekken v15 chat_template.jinja accepts low/high/max (raises on off);
+# keep "off" accepted in offline contract validators only for synthetic legacy fixtures.
+VALID_REASONING_EFFORTS = frozenset({"low", "high", "max", "off"})
+LIVE_TEMPLATE_REASONING_EFFORTS = frozenset({"low", "high", "max"})
 
 SHARED_CONTRACT_REQUIRED_KEYS = (
     "task_id",
@@ -442,12 +445,39 @@ def check_available_tools_blocks(
     return count
 
 
+def assert_template_sha256_consistent(
+    tokenizer: Any,
+    records: Sequence[dict[str, Any]],
+    *,
+    require_non_unset: bool = False,
+) -> str:
+    """P1-7: verify tokenizer has a real chat template and matches any recorded `template_sha256`."""
+    live_sha = compute_template_sha256(tokenizer)
+    if require_non_unset and live_sha == "unset":
+        raise EncodingParityError(
+            "G-ENC FATAL: tokenizer has no chat_template (template_sha256 == 'unset'). "
+            "Stage tokenizer_config.json + chat_template.jinja before training or rollouts!"
+        )
+    for idx, rec in enumerate(records):
+        rec_sha = rec.get("template_sha256")
+        if rec_sha is None or rec_sha == "":
+            continue
+        if str(rec_sha) != live_sha:
+            tid = rec.get("task_id", f"row_{idx}")
+            raise EncodingParityError(
+                f"[{tid}] G-ENC FATAL: record template_sha256={rec_sha!r} != live tokenizer "
+                f"template_sha256={live_sha!r} (chat template drift across stages!)"
+            )
+    return live_sha
+
+
 def build_sampled_rl_sequences(
     tokenizer: Any,
     record: dict[str, Any],
     *,
     max_seq_len: int | None = None,
     verify_prompt_parity: bool = True,
+    skip_overlong_turns: bool = False,
 ) -> list[SampledTurnSequence]:
     """L1-P0-2 fix: build RL training sequences directly from SAMPLED token IDs.
 
@@ -566,6 +596,8 @@ def build_sampled_rl_sequences(
         truncated = False
         if max_seq_len is not None and len(full_ids) > max_seq_len:
             if max_seq_len <= len(prompt_ids):
+                if skip_overlong_turns:
+                    continue
                 raise EncodingParityError(
                     f"[{task_id}] turn {k}: prompt length {len(prompt_ids)} >= max_seq_len {max_seq_len}"
                 )
@@ -591,6 +623,139 @@ def build_sampled_rl_sequences(
     return sequences
 
 
+def encode_record_for_training(
+    tokenizer: Any,
+    record: dict[str, Any],
+    *,
+    max_seq_len: int | None = None,
+    require_served_prompt_ids: bool = False,
+    verify_prompt_parity: bool = True,
+    skip_overlong_turns: bool = True,
+) -> list[EncodedTrajectory]:
+    """P0-3: encode SFT/retention/smoke rows directly from sampled token IDs when present.
+
+    Avoids crashing on Tekken `rstrip(' ')`, `tojson` spacing, truncated `</s>`, or BPE
+    re-tokenization non-injectivity when `record` already carries sampled `turns` or
+    `prompt_token_ids` + `completion_token_ids`, while still enforcing exact per-turn
+    `prompt_token_ids` parity. Falls back to `encode_record_canonical` when token IDs
+    are null (text-only rows).
+    """
+    if not isinstance(record, dict):
+        raise EncodingParityError("record must be a dict")
+    task_id = str(record.get("task_id", "<unknown>"))
+    has_sampled_ids = (
+        isinstance(record.get("completion_token_ids"), list)
+        and len(record["completion_token_ids"]) > 0
+        and (
+            (isinstance(record.get("turns"), list) and len(record["turns"]) > 0)
+            or (isinstance(record.get("prompt_token_ids"), list) and len(record["prompt_token_ids"]) > 0)
+        )
+    )
+    if not has_sampled_ids:
+        return [
+            encode_record_canonical(
+                tokenizer,
+                record,
+                max_seq_len=max_seq_len,
+                require_served_prompt_ids=require_served_prompt_ids,
+            )
+        ]
+
+    if "tools" not in record:
+        raise EncodingParityError(f"[{task_id}] G-ENC FATAL: record is missing explicit 'tools' field")
+    if "reasoning_effort" not in record:
+        raise EncodingParityError(f"[{task_id}] G-ENC FATAL: record is missing explicit 'reasoning_effort' field")
+    messages, tools, effort = _validate_explicit_render_args(
+        record.get("messages"),
+        record["tools"],
+        record["reasoning_effort"],
+        task_id=task_id,
+    )
+    comp_ids = [int(x) for x in record["completion_token_ids"]]
+    tmpl_sha = compute_template_sha256(tokenizer)
+
+    turn_specs: list[tuple[int, list[int], int, int, int]] = []
+    turns = record.get("turns")
+    if isinstance(turns, list) and turns:
+        cursor = 0
+        for k, t in enumerate(turns):
+            p_ids = t.get("prompt_token_ids")
+            if not isinstance(p_ids, list) or not p_ids:
+                raise EncodingParityError(f"[{task_id}] turns[{k}] missing non-empty prompt_token_ids")
+            start = int(t["start"])
+            end = int(t["end"])
+            msg_count = int(t["message_count"])
+            if start != cursor or end <= start or end > len(comp_ids):
+                raise EncodingParityError(
+                    f"[{task_id}] turns[{k}] invalid completion slice [{start}:{end}] "
+                    f"(expected start={cursor}, total_comp={len(comp_ids)})"
+                )
+            if msg_count <= 0 or msg_count > len(messages):
+                raise EncodingParityError(f"[{task_id}] turns[{k}] invalid message_count={msg_count}")
+            turn_specs.append((k, [int(x) for x in p_ids], start, end, msg_count))
+            cursor = end
+        if cursor != len(comp_ids):
+            raise EncodingParityError(
+                f"[{task_id}] turns cover {cursor} tokens != completion_token_ids len {len(comp_ids)}"
+            )
+    else:
+        p_ids = [int(x) for x in record["prompt_token_ids"]]
+        first_asst_idx = next((i for i, m in enumerate(messages) if m.get("role") == "assistant"), None)
+        if first_asst_idx is None or first_asst_idx == 0:
+            raise EncodingParityError(f"[{task_id}] messages must have a prompt before first assistant turn")
+        turn_specs.append((0, p_ids, 0, len(comp_ids), first_asst_idx))
+
+    out: list[EncodedTrajectory] = []
+    for k, prompt_ids, start, end, msg_count in turn_specs:
+        if verify_prompt_parity:
+            re_prompt = render_chat_canonical(
+                tokenizer,
+                messages[:msg_count],
+                tools=tools,
+                reasoning_effort=effort,
+                tokenize=True,
+                add_generation_prompt=True,
+                task_id=task_id,
+            )
+            assert isinstance(re_prompt, list)
+            verify_prompt_token_id_parity(
+                re_prompt,
+                prompt_ids,
+                task_id=task_id,
+                reasoning_effort=effort,
+                num_tools=len(tools),
+                turn_idx=k,
+            )
+        turn_comp = comp_ids[start:end]
+        full_ids = prompt_ids + turn_comp
+        mask = [0] * len(prompt_ids) + [1] * len(turn_comp)
+        if max_seq_len is not None and len(full_ids) > max_seq_len:
+            if max_seq_len <= len(prompt_ids):
+                if skip_overlong_turns:
+                    continue
+                raise EncodingParityError(
+                    f"[{task_id}] turn {k}: prompt length {len(prompt_ids)} >= max_seq_len {max_seq_len}"
+                )
+            full_ids = full_ids[:max_seq_len]
+            mask = mask[:max_seq_len]
+        classes = classify_assistant_tokens(tokenizer, full_ids, mask, messages=messages)
+        out.append(
+            EncodedTrajectory(
+                input_ids=full_ids,
+                assistant_mask=mask,
+                token_classes=classes,
+                prompt_token_ids=prompt_ids,
+                completion_token_ids=[tid for tid, m in zip(full_ids, mask) if m],
+                rendered_text=None,
+                template_sha256=tmpl_sha,
+                reasoning_effort=effort,
+                num_tools=len(tools),
+                available_tools_blocks=None,
+            )
+        )
+    return out
+
+
 def encode_record_canonical(
     tokenizer: Any,
     record: dict[str, Any],
@@ -598,6 +763,7 @@ def encode_record_canonical(
     max_seq_len: int | None = None,
     require_served_prompt_ids: bool = False,
     verify_text_markers: bool = True,
+    verify_rerendered_completion: bool = True,
 ) -> EncodedTrajectory:
     """Canonically encode a shared-contract record and enforce Gate G-ENC parity.
 
@@ -751,7 +917,7 @@ def encode_record_canonical(
     # L1-P0-2 fix: run completion_token_ids parity assertion BEFORE applying max_seq_len truncation!
     untruncated_completion_ids = [tid for tid, m in zip(full_ids_untruncated, full_mask) if m]
     served_comp_ids = record.get("completion_token_ids")
-    if served_comp_ids is not None:
+    if verify_rerendered_completion and served_comp_ids is not None:
         expected_comp = [int(x) for x in served_comp_ids]
         if untruncated_completion_ids != expected_comp:
             raise EncodingParityError(

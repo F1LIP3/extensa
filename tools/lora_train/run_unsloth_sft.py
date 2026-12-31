@@ -43,7 +43,9 @@ from encoding_parity import (  # noqa: E402
     EncodedTrajectory,
     ForeignDataError,
     assert_native_records,
+    assert_template_sha256_consistent,
     encode_record_canonical,
+    encode_record_for_training,
 )
 from export_unsloth_lora_to_extensa import (  # noqa: E402
     build_topology,
@@ -56,20 +58,51 @@ from run_rlvr_round import (  # noqa: E402
     DEFAULT_LM_HEAD_CHUNK_SIZE,
     DEFAULT_LORAPLUS_RATIO,
     AdapterEMA,
+    VramBudgetError,
     assert_finite_gradients,
     build_lora_plus_param_groups,
     build_unified_lora_spec,
+    detect_distributed_context,
+    detect_gpu_vram_gib,
     enable_gradient_checkpointing_on_model,
     enforce_g_nan_guard,
     export_trained_adapter,
     fp32_lm_head_grad_h,
     fp32_lm_head_linear,
     load_gdp_adapter_plan,
+    resolve_local_model_dir,
+    resolve_vram_safe_batch_config,
+    validate_adapter_plan_cli_consistency,
     _extract_backbone_hidden,
     _get_lm_head_weight,
 )
 
 DEFAULT_MIN_CANARY_WEIGHT = 0.10
+
+
+def assert_sft_distributed_supported(
+    *,
+    pipeline_parallel: int = 1,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed if launched under `torchrun` DDP without pipeline parallelism.
+
+    `WeightedChunkedSFTTrainer.compute_loss` calls `_extract_backbone_hidden` directly
+    to avoid materializing `[B, S, 262K]` logits, which bypasses HF `Trainer`'s
+    `DistributedDataParallel` forward hooks and conflicts with Unsloth packed MXFP4.
+    Stage A SFT is short (~40 steps) and runs cleanly on a single >=96 GB GPU (or with
+    `--pipeline-parallel N` for `UNSLOTH_PARALLEL="pp=N"`).
+    """
+    dist_ctx = detect_distributed_context(env)
+    if dist_ctx["is_distributed"] and pipeline_parallel <= 1:
+        raise RuntimeError(
+            f"FATAL: run_unsloth_sft.py does not support torchrun DDP (WORLD_SIZE={dist_ctx['world_size']}). "
+            "WeightedChunkedSFTTrainer bypasses DDP.forward via _extract_backbone_hidden and Unsloth "
+            "packed MXFP4 is single-GPU (or UNSLOTH_PARALLEL=pp=N via --pipeline-parallel). "
+            "Run Stage A on a single GPU (CUDA_VISIBLE_DEVICES=0) and parallelize Wave 3 rollouts "
+            "across GPUs with sharded_rollout_runner.py."
+        )
+    return dist_ctx
 
 
 def expected_param_count(params: dict[str, Any], rank: int) -> tuple[int, int]:
@@ -164,26 +197,31 @@ def prepare_sft_dataset_rows(
     """
     assert_native_records(rows, allow_foreign_control=allow_foreign_control)
 
-    encoded_rows: list[EncodedTrajectory] = []
+    encoded_pairs: list[tuple[dict[str, Any], EncodedTrajectory]] = []
     asst_tok_counts: list[int] = []
     for rec in rows:
-        enc = encode_record_canonical(
+        # P0-3: train directly on sampled token IDs when present (verifying per-turn prompt parity,
+        # without crashing on Tekken rstrip/tojson/BPE completion re-render differences!).
+        encs = encode_record_for_training(
             tokenizer,
             rec,
             max_seq_len=max_seq_len,
             require_served_prompt_ids=require_served_prompt_ids or (rec.get("prompt_token_ids") is not None),
+            skip_overlong_turns=True,
         )
-        encoded_rows.append(enc)
-        asst_tok_counts.append(max(1, sum(enc.assistant_mask)))
+        for enc in encs:
+            encoded_pairs.append((rec, enc))
+            asst_tok_counts.append(max(1, sum(enc.assistant_mask)))
 
+    expanded_rows = [rec for rec, _ in encoded_pairs]
     weights, weight_summary = compute_sft_row_weights(
-        rows,
+        expanded_rows,
         token_counts=asst_tok_counts,
         min_canary_weight=min_canary_weight,
     )
 
     prepared: list[dict[str, Any]] = []
-    for rec, enc, w in zip(rows, encoded_rows, weights):
+    for (rec, enc), w in zip(encoded_pairs, weights):
         labels = [tid if m else -100 for tid, m in zip(enc.input_ids, enc.assistant_mask)]
         prepared.append({
             "task_id": str(rec.get("task_id", "")),
@@ -390,8 +428,63 @@ def _callback_base_cls() -> type:
         return _FallbackTrainerCallback
 
 
+EMA_CHECKPOINT_FILENAME = "adapter_ema.pt"
+
+
+def save_ema_checkpoint(ema: AdapterEMA, checkpoint_dir: Path) -> Path:
+    """Atomically persist `AdapterEMA` shadow state + `num_updates` inside a Trainer checkpoint dir."""
+    import torch  # type: ignore[import-not-found]
+
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    target = checkpoint_dir / EMA_CHECKPOINT_FILENAME
+    tmp = checkpoint_dir / f".{EMA_CHECKPOINT_FILENAME}.tmp"
+    torch.save(ema.state_dict(), str(tmp))
+    os.replace(tmp, target)
+    return target
+
+
+def load_ema_checkpoint(ema: AdapterEMA, checkpoint_dir: Path) -> Path:
+    """Restore `AdapterEMA` shadow state + `num_updates` from a Trainer checkpoint dir (fail-closed)."""
+    import torch  # type: ignore[import-not-found]
+
+    target = checkpoint_dir / EMA_CHECKPOINT_FILENAME
+    if not target.is_file():
+        raise FileNotFoundError(
+            f"FATAL: checkpoint {checkpoint_dir} is missing {EMA_CHECKPOINT_FILENAME}; "
+            "cannot safely resume SFT without persisted AdapterEMA state."
+        )
+    try:
+        state = torch.load(str(target), map_location="cpu", weights_only=True)
+    except TypeError:
+        state = torch.load(str(target), map_location="cpu")
+    ema.load_state_dict(state)
+    return target
+
+
+def resolve_resume_checkpoint_dir(resume_arg: Any, raw_dir: Path) -> Path | None:
+    """Resolve `--resume-from-checkpoint` (path or 'true'/True -> latest checkpoint-N dir)."""
+    if not resume_arg:
+        return None
+    if isinstance(resume_arg, bool) or str(resume_arg).strip().lower() in ("true", "1", "yes"):
+        ckpts: list[tuple[int, Path]] = []
+        if raw_dir.is_dir():
+            for child in raw_dir.iterdir():
+                if child.is_dir() and child.name.startswith("checkpoint-"):
+                    suffix = child.name[len("checkpoint-") :]
+                    if suffix.isdigit():
+                        ckpts.append((int(suffix), child))
+        if not ckpts:
+            return None
+        ckpts.sort(key=lambda item: item[0])
+        return ckpts[-1][1]
+    p = Path(str(resume_arg))
+    if not p.is_dir():
+        raise FileNotFoundError(f"--resume-from-checkpoint directory not found: {p}")
+    return p
+
+
 class EMAGradGuardCallback(_callback_base_cls()):  # type: ignore[misc]
-    """L1-P0-4: Proper HF TrainerCallback running G-NAN finite-grad check and EMA update every step."""
+    """L1-P0-4: Proper HF TrainerCallback running G-NAN finite-grad check, EMA update, and checkpoint save."""
 
     def __init__(
         self,
@@ -402,7 +495,7 @@ class EMAGradGuardCallback(_callback_base_cls()):  # type: ignore[misc]
         self.ema = ema
         self.grad_checks = 0
         self._last_checked_step = -1
-        self._last_ema_step = 0
+        self._last_ema_step = int(ema.num_updates)
 
     def _run_grad_check(self, step_id: int) -> None:
         if step_id == self._last_checked_step:
@@ -426,10 +519,21 @@ class EMAGradGuardCallback(_callback_base_cls()):  # type: ignore[misc]
             self._last_ema_step = step
         return control
 
+    def on_save(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        step = int(getattr(state, "global_step", 0))
+        out_dir = getattr(args, "output_dir", None)
+        if out_dir and step > 0:
+            ckpt_dir = Path(out_dir) / f"checkpoint-{step}"
+            save_ema_checkpoint(self.ema, ckpt_dir)
+        return control
+
 
 def build_sft_config_kwargs(plan: dict[str, Any], raw_dir: Path) -> dict[str, Any]:
-    """L1-P0-5: Build `SFTConfig(...)` kwargs for pre-tokenized assistant-only labels + `row_weight`."""
+    """L1-P0-5 + P1-2: Build `SFTConfig(...)` kwargs for pre-tokenized assistant-only labels + `row_weight`."""
     tcfg = plan["training"]
+    save_steps = int(tcfg.get("save_steps", 0))
+    is_smoke = plan.get("stage") == "sft_smoke"
+    use_ckpts = (not is_smoke) and save_steps > 0
     return {
         "output_dir": str(raw_dir),
         "max_steps": tcfg["max_steps"],
@@ -444,7 +548,8 @@ def build_sft_config_kwargs(plan: dict[str, Any], raw_dir: Path) -> dict[str, An
         "adam_beta2": tcfg["adam_betas"][1],
         "max_grad_norm": 1.0,
         "logging_steps": 1,
-        "save_strategy": "no",
+        "save_strategy": "steps" if use_ckpts else "no",
+        **({"save_steps": save_steps, "save_total_limit": 2} if use_ckpts else {}),
         "max_length": tcfg["max_seq_length"],
         "packing": False,
         "remove_unused_columns": False,
@@ -454,8 +559,53 @@ def build_sft_config_kwargs(plan: dict[str, Any], raw_dir: Path) -> dict[str, An
     }
 
 
+def make_weighted_chunked_sft_trainer_cls(base_trainer_cls: type) -> type:
+    """P0-11: Build `WeightedChunkedSFTTrainer` subclass with `model_accepts_loss_kwargs = False`.
+
+    In transformers >= 4.46 / 5.x, `Trainer.training_step()` skips dividing by
+    `gradient_accumulation_steps` when `model_accepts_loss_kwargs` is True, expecting
+    `compute_loss` to scale by `num_items_in_batch`. Setting `model_accepts_loss_kwargs = False`
+    ensures HF Trainer ALWAYS divides cleanly by `gradient_accumulation_steps`, preventing
+    the 16x unscaled gradient explosion bug.
+    """
+
+    class WeightedChunkedSFTTrainer(base_trainer_cls):  # type: ignore[valid-type,misc]
+        def __init__(self, *args: Any, lm_head_weight: Any, chunk_size: int = DEFAULT_LM_HEAD_CHUNK_SIZE, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._lm_head_weight = lm_head_weight
+            self._chunk_size = int(chunk_size)
+            # P0-11: force HF Trainer to divide loss by gradient_accumulation_steps cleanly!
+            self.model_accepts_loss_kwargs = False
+
+        def compute_loss(
+            self,
+            model_inner: Any,
+            inputs: dict[str, Any],
+            return_outputs: bool = False,
+            num_items_in_batch: Any = None,
+            **kwargs: Any,
+        ) -> Any:
+            row_weights = inputs.pop("row_weight")
+            labels = inputs["labels"]
+            hidden = _extract_backbone_hidden(
+                model_inner,
+                inputs["input_ids"],
+                attention_mask=inputs.get("attention_mask"),
+            )[:, :-1, :]
+            loss = chunked_weighted_sft_ce_loss(
+                hidden,
+                self._lm_head_weight,
+                labels[:, 1:],
+                row_weights,
+                chunk_size=self._chunk_size,
+            )
+            return (loss, None) if return_outputs else loss
+
+    return WeightedChunkedSFTTrainer
+
+
 def build_plan(args: argparse.Namespace) -> dict[str, Any]:
-    params = load_params(params_path=args.params, model_dir=args.model_dir)
+    params = load_params(params_path=args.params, model_dir=resolve_local_model_dir(args.model_dir, args.model))
     blocks = build_topology(params)
     lora_spec = build_unified_lora_spec(
         params,
@@ -467,6 +617,18 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
         alpha=getattr(args, "alpha", None),
     )
     dsa_blocks = [b.block_idx for b in blocks if b.mixer == "dsa"]
+    eff_seq_len = 2048 if args.smoke else int(args.max_seq_len)
+    eff_req_mbs = 1 if args.smoke else int(getattr(args, "micro_batch_size", 1))
+    eff_req_ga = 1 if args.smoke else int(args.grad_accum)
+    vram_guard = resolve_vram_safe_batch_config(
+        micro_batch_size=eff_req_mbs,
+        grad_accum=eff_req_ga,
+        max_seq_len=eff_seq_len,
+        gpu_vram_gib=getattr(args, "gpu_vram_gb", None),
+        allow_unsafe_vram=bool(getattr(args, "allow_unsafe_vram", False)),
+        pipeline_parallel=int(args.pipeline_parallel),
+        stage="sft",
+    )
 
     return {
         "stage": "sft_smoke" if args.smoke else "stage_a_native_rft",
@@ -474,8 +636,14 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
         "dataset": str(args.dataset) if args.dataset else ("<1-prompt-smoke>" if args.smoke else "<unset>"),
         "raw_out_dir": str(args.out_dir / "unsloth_raw"),
         "extensa_out_dir": str(args.out_dir / "extensa_lora"),
+        "vram_guard": vram_guard,
+        "distributed": {
+            "mode": f"pipeline_parallel_{args.pipeline_parallel}" if args.pipeline_parallel > 1 else "single_gpu",
+            "torchrun_ddp_supported": False,
+        },
         "env": {
             "UNSLOTH_MXFP4_KEEP_PACKED": "1",
+            "UNSLOTH_NEMOCHONK_CACHE": os.environ.get("UNSLOTH_NEMOCHONK_CACHE", "/workspace/unsloth_nemochonk_cache"),
             "UNSLOTH_ALLOW_CUDNN_SDPA_D256": "0",
             "UNSLOTH_FSDP2": "0",
             **({"UNSLOTH_PARALLEL": f"pp={args.pipeline_parallel}"} if args.pipeline_parallel > 1 else {}),
@@ -484,6 +652,7 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
             "r": lora_spec["r"],
             "rank_pattern": lora_spec["rank_pattern"],
             "lora_alpha": lora_spec["lora_alpha"],
+            "alpha_pattern": lora_spec["alpha_pattern"],
             "use_rslora": lora_spec["use_rslora"],
             "lora_dropout": 0.0,
             "allow_gdp": lora_spec["allow_gdp"],
@@ -499,10 +668,11 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
             "dtype": "bfloat16",
             "load_in_4bit": False,
             "fp8_grid": False,
-            "max_seq_length": 2048 if args.smoke else args.max_seq_len,
+            "max_seq_length": eff_seq_len,
             "max_steps": 1 if args.smoke else args.max_steps,
-            "per_device_train_batch_size": 1,
-            "gradient_accumulation_steps": 1 if args.smoke else args.grad_accum,
+            "save_steps": 0 if args.smoke else int(getattr(args, "save_steps", 10)),
+            "per_device_train_batch_size": vram_guard["micro_batch_size"],
+            "gradient_accumulation_steps": vram_guard["grad_accum"],
             "learning_rate": args.lr,
             "lr_b": args.lr * args.loraplus_lr_ratio,
             "loraplus_lr_ratio": args.loraplus_lr_ratio,
@@ -527,7 +697,9 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def run_training(plan: dict[str, Any], args: argparse.Namespace) -> int:
+    assert_sft_distributed_supported(pipeline_parallel=int(args.pipeline_parallel))
     os.environ["UNSLOTH_MXFP4_KEEP_PACKED"] = "1"
+    os.environ.setdefault("UNSLOTH_NEMOCHONK_CACHE", "/workspace/unsloth_nemochonk_cache")
     os.environ.setdefault("UNSLOTH_GC_KEEP_MAX_GB", "8")
     enforce_g_nan_guard(strict_env=True)
     if args.pipeline_parallel > 1:
@@ -535,17 +707,47 @@ def run_training(plan: dict[str, Any], args: argparse.Namespace) -> int:
         os.environ["UNSLOTH_FSDP2"] = "0"
 
     import torch  # type: ignore[import-not-found]
+
+    tcfg = plan["training"]
+    # Detect VRAM and set UNSLOTH_GC_KEEP_MAX_GB BEFORE importing unsloth!
+    detected_vram = (
+        float(args.gpu_vram_gb)
+        if getattr(args, "gpu_vram_gb", None) is not None
+        else detect_gpu_vram_gib(0)
+    )
+    vram_cfg = resolve_vram_safe_batch_config(
+        micro_batch_size=int(tcfg["per_device_train_batch_size"]),
+        grad_accum=int(tcfg["gradient_accumulation_steps"]),
+        max_seq_len=int(tcfg["max_seq_length"]),
+        gpu_vram_gib=detected_vram,
+        allow_unsafe_vram=bool(getattr(args, "allow_unsafe_vram", False)),
+        pipeline_parallel=int(args.pipeline_parallel),
+        stage="sft",
+    )
+    tcfg["per_device_train_batch_size"] = int(vram_cfg["micro_batch_size"])
+    tcfg["gradient_accumulation_steps"] = int(vram_cfg["grad_accum"])
+    if vram_cfg["recommended_gc_keep_gb"] is not None:
+        os.environ["UNSLOTH_GC_KEEP_MAX_GB"] = str(vram_cfg["recommended_gc_keep_gb"])
+    if vram_cfg["adjusted"]:
+        print(f"[SFT VRAM GUARD] {vram_cfg['reason']}", flush=True)
+    if vram_cfg["warning"]:
+        print(f"[SFT VRAM WARN] {vram_cfg['warning']}", flush=True)
+
     from datasets import Dataset  # type: ignore[import-not-found]
     from peft import LoraConfig, get_peft_model  # type: ignore[import-not-found]
     from trl import SFTConfig, SFTTrainer  # type: ignore[import-not-found]
     from unsloth import FastLanguageModel  # type: ignore[import-not-found]
-
-    tcfg = plan["training"]
-    params = load_params(args.params, args.model_dir)
+    params = load_params(args.params, resolve_local_model_dir(args.model_dir, args.model))
     blocks = build_topology(params)
     adapter_plan = load_gdp_adapter_plan(
         getattr(args, "adapter_plan", None),
         allow_gdp=bool(args.allow_gdp),
+    )
+    validate_adapter_plan_cli_consistency(
+        adapter_plan,
+        rank=args.rank,
+        alpha=args.alpha,
+        legacy_dense_r64=bool(args.legacy_dense_r64),
     )
     if adapter_plan is not None and not args.legacy_dense_r64:
         plan_cfg = adapter_plan.config
@@ -553,6 +755,7 @@ def run_training(plan: dict[str, Any], args: argparse.Namespace) -> int:
             "r": plan_cfg["r"],
             "rank_pattern": plan_cfg["rank_pattern"],
             "lora_alpha": plan_cfg["lora_alpha"],
+            "alpha_pattern": plan_cfg.get("alpha_pattern", {}),
             "use_rslora": plan_cfg["use_rslora"],
             "target_modules": plan_cfg["target_modules"],
             "allow_gdp": bool(adapter_plan.layouts),
@@ -581,6 +784,7 @@ def run_training(plan: dict[str, Any], args: argparse.Namespace) -> int:
         lora_dropout=0.0,
         use_rslora=lora_spec["use_rslora"],
         rank_pattern=lora_spec["rank_pattern"],
+        alpha_pattern=lora_spec.get("alpha_pattern", {}),
         target_modules=lora_spec["target_modules"],
         bias="none",
         task_type="CAUSAL_LM",
@@ -627,6 +831,7 @@ def run_training(plan: dict[str, Any], args: argparse.Namespace) -> int:
             raise FileNotFoundError(f"SFT dataset JSONL not found: {args.dataset}")
         rows = [json.loads(ln) for ln in args.dataset.read_text(encoding="utf-8").splitlines() if ln.strip()]
 
+    template_sha256 = assert_template_sha256_consistent(tok, rows, require_non_unset=True)
     prepared, prep_stats = prepare_sft_dataset_rows(
         rows,
         tok,
@@ -655,32 +860,16 @@ def run_training(plan: dict[str, Any], args: argparse.Namespace) -> int:
     if adapter_plan is not None:
         adapter_plan.install(model, optimizer)
     ema = AdapterEMA(named_trainable, decay=tcfg["ema_decay"])
+    resume_ckpt = resolve_resume_checkpoint_dir(getattr(args, "resume_from_checkpoint", None), raw_dir)
+    if resume_ckpt is not None:
+        load_ema_checkpoint(ema, resume_ckpt)
     ema_cb = EMAGradGuardCallback(named_trainable, ema)
     pad_id = int(getattr(tok, "pad_token_id", None) or getattr(tok, "eos_token_id", None) or 0)
     collator = WeightedPreTokenizedCollator(pad_token_id=pad_id)
     lm_head_w = _get_lm_head_weight(model).detach()
     chunk_size = int(tcfg["lm_head_chunk_size"])
 
-    class WeightedChunkedSFTTrainer(SFTTrainer):
-        """L1-P0-5: Computes row-weighted assistant-only CE via chunked true-FP32 lm_head (zero full-vocab spike)."""
-
-        def compute_loss(self, model_inner: Any, inputs: dict[str, Any], return_outputs: bool = False, **kwargs: Any) -> Any:
-            row_weights = inputs.pop("row_weight")
-            labels = inputs["labels"]
-            hidden = _extract_backbone_hidden(
-                model_inner,
-                inputs["input_ids"],
-                attention_mask=inputs.get("attention_mask"),
-            )[:, :-1, :]
-            loss = chunked_weighted_sft_ce_loss(
-                hidden,
-                lm_head_w,
-                labels[:, 1:],
-                row_weights,
-                chunk_size=chunk_size,
-            )
-            return (loss, None) if return_outputs else loss
-
+    WeightedChunkedSFTTrainer = make_weighted_chunked_sft_trainer_cls(SFTTrainer)
     trainer = WeightedChunkedSFTTrainer(
         model=model,
         processing_class=tok,
@@ -689,8 +878,10 @@ def run_training(plan: dict[str, Any], args: argparse.Namespace) -> int:
         args=sft_cfg,
         optimizers=(optimizer, None),
         callbacks=[ema_cb],
+        lm_head_weight=lm_head_w,
+        chunk_size=chunk_size,
     )
-    res = trainer.train()
+    res = trainer.train(resume_from_checkpoint=str(resume_ckpt) if resume_ckpt is not None else None)
     if not torch.isfinite(torch.tensor(res.training_loss)):
         raise RuntimeError(f"Non-finite SFT training loss: {res.training_loss}")
 
@@ -712,6 +903,25 @@ def run_training(plan: dict[str, Any], args: argparse.Namespace) -> int:
             allow_gdp=bool(args.allow_gdp),
         )
     tok.save_pretrained(str(raw_dir))
+    (args.out_dir / "sft_metrics.json").write_text(
+        json.dumps(
+            {
+                "stage": plan["stage"],
+                "template_sha256": template_sha256,
+                "training_loss": float(res.training_loss),
+                "global_step": global_step,
+                "ema_updates": ema.num_updates,
+                "grad_checks": ema_cb.grad_checks,
+                "prep_stats": prep_stats,
+                "vram_guard": vram_cfg,
+                "export_summary": summary,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     print(
         f"[SFT PASS] loss={res.training_loss:.4f} exported={extensa_dir} "
         f"targets={summary['num_targets']} params={summary['total_params']:,} "
@@ -742,8 +952,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lm-head-chunk-size", type=int, default=DEFAULT_LM_HEAD_CHUNK_SIZE, help="Chunked lm_head token chunk Tc (default: 512)")
     ap.add_argument("--allow-foreign-control", action="store_true", help="Permit foreign Qwen4/Flash rows ONLY for Phase-0 ablation control")
     ap.add_argument("--max-steps", type=int, default=40, help="Total SFT steps")
+    ap.add_argument("--save-steps", type=int, default=10, help="Intermediate checkpoint interval (0 = disabled)")
+    ap.add_argument("--resume-from-checkpoint", default=None, help="Optional checkpoint path to resume SFT")
+    ap.add_argument("--micro-batch-size", type=int, default=1, help="Per-device micro-batch size (default: 1)")
     ap.add_argument("--grad-accum", type=int, default=16, help="Gradient accumulation steps (global_batch=16)")
     ap.add_argument("--max-seq-len", type=int, default=49152, help="Max sequence length (default: 48K)")
+    ap.add_argument("--gpu-vram-gb", type=float, default=None, help="Optional GPU VRAM override in GiB (auto-detected on CUDA)")
+    ap.add_argument("--allow-unsafe-vram", action="store_true", help="Bypass VRAM safety clamp/floor for <=96 GB / <85 GB GPUs")
     ap.add_argument("--pipeline-parallel", type=int, default=1, help="PP degree (1 for H200/PRO 6000, 2 for 2x A100)")
     ap.add_argument("--seed", type=int, default=20261229, help="Random seed")
     ap.add_argument("--smoke", action="store_true", help="1-prompt smoke test (max_steps=1, max_seq_len=2048)")

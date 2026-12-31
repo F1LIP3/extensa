@@ -310,19 +310,21 @@ class TestCispoTisAndStalenessGuard(unittest.TestCase):
         logp_pi = torch.tensor([-1.5, -1.0, -0.5, 0.5], dtype=torch.float32, requires_grad=True)
 
         w_tis, ratio, clipped = rlvr.compute_cispo_tis_weights_torch(
-            logp_pi, logp_old, eps_low=0.20, eps_high=0.28, c_tis=2.0
+            logp_pi, logp_old, eps_high=0.28, c_tis=2.0
         )
         self.assertFalse(w_tis.requires_grad)
-        torch.testing.assert_close(w_tis, torch.tensor([0.80, 1.00, 1.28, 1.28]), atol=1e-6, rtol=0.0)
-        self.assertEqual(clipped.tolist(), [True, False, True, True])
+        # V2-P0-2 (MiniMax-M1): one-sided upper clamp — NO 0.80 lower floor on ratio < 1!
+        expected_lo = float(torch.exp(torch.tensor(-0.5)).item())
+        torch.testing.assert_close(w_tis, torch.tensor([expected_lo, 1.00, 1.28, 1.28]), atol=1e-6, rtol=0.0)
+        self.assertEqual(clipped.tolist(), [False, False, True, True])
         self.assertAlmostEqual(float(ratio[1].item()), 1.0, places=6)
 
         w_tis_wide, _, _ = rlvr.compute_cispo_tis_weights_torch(
-            logp_pi, logp_old, eps_low=0.20, eps_high=2.0, c_tis=2.0
+            logp_pi, logp_old, eps_high=2.0, c_tis=2.0
         )
         torch.testing.assert_close(
             w_tis_wide,
-            torch.tensor([0.80, 1.00, float(torch.exp(torch.tensor(0.5)).item()), 2.00]),
+            torch.tensor([expected_lo, 1.00, float(torch.exp(torch.tensor(0.5)).item()), 2.00]),
             atol=1e-5,
             rtol=0.0,
         )
@@ -723,14 +725,17 @@ class TestTrainerCallbacksCollatorUnifiedAdapterAndGuards(unittest.TestCase):
         self.assertFalse(cfg_kw["remove_unused_columns"])
 
     def test_l4_p0_4_unified_adapter_spec_and_x_p1_1_rollouts_dir(self) -> None:
-        # 1. Default unified Master Blueprint adapter spec (no GDP): r=16, rank_pattern=32 (112 modules), alpha=32, rsLoRA=True.
+        # 1. Default unified v2.1 adapter spec (uniform scale=2.0): r=16/alpha=32, rank_pattern=32/alpha_pattern=64, use_rslora=False.
         rl_args = rlvr.build_arg_parser().parse_args(["--dry-run"])
         rl_plan = rlvr.build_round_plan(rl_args)
         pu = rl_plan["policy_update"]
         self.assertEqual(pu["rank"], 16)
         self.assertEqual(pu["lora_alpha"], 32)
-        self.assertTrue(pu["use_rslora"])
+        self.assertFalse(pu["use_rslora"])
         self.assertEqual(len(pu["rank_pattern"]), 112)
+        self.assertEqual(len(pu["alpha_pattern"]), 112)
+        self.assertEqual(set(pu["alpha_pattern"].values()), {64})
+        self.assertEqual(pu["steps"], 0)
         self.assertEqual(pu["expected_target_matrices"], 152)
         self.assertEqual(pu["expected_trainable_params"], 24_379_392)
         # L1-P1-1: constant Dr.GRPO t_const = group_size * max_completion_tokens
@@ -749,7 +754,8 @@ class TestTrainerCallbacksCollatorUnifiedAdapterAndGuards(unittest.TestCase):
         sft_plan = sft.build_plan(sft.build_arg_parser().parse_args(["--dry-run"]))
         self.assertEqual(sft_plan["lora"]["r"], 16)
         self.assertEqual(sft_plan["lora"]["lora_alpha"], 32)
-        self.assertTrue(sft_plan["lora"]["use_rslora"])
+        self.assertFalse(sft_plan["lora"]["use_rslora"])
+        self.assertEqual(set(sft_plan["lora"]["alpha_pattern"].values()), {64})
         self.assertEqual(sft_plan["lora"]["expected_trainable_params"], 24_379_392)
 
         # 5. X-P1-1: load_rollout_records reads Lane 2's per-task JSONL directory cleanly.
@@ -924,7 +930,7 @@ class TestCrossLaneIntegrationFixes(unittest.TestCase):
                         torch.nn.init.normal_(b_lin.weight, std=0.05)
                         self.lora_A = torch.nn.ModuleDict({"default": a_lin})
                         self.lora_B = torch.nn.ModuleDict({"default": b_lin})
-                        self.scaling = {"default": 32.0 / (r ** 0.5)}
+                        self.scaling = {"default": 32.0 / float(r)}
 
                 att = torch.nn.Module()
                 att.in_proj = _MiniLora(sum(geom.rows), geom.dim, r=16)
@@ -971,9 +977,233 @@ class TestCrossLaneIntegrationFixes(unittest.TestCase):
         spec = job["payload"]["variables"]["input"]
         self.assertEqual(spec["gpuTypeId"], "NVIDIA H200")
         self.assertEqual(spec["gpuCount"], 4)
-        self.assertEqual(spec["minVcpuCount"], 128)
+        self.assertEqual(spec["minVcpuCount"], 96)
         self.assertEqual(spec["networkVolumeId"], "vol-live-h200")
         self.assertEqual(job["max_hourly"], 22.0)
+        self.assertEqual(job["rounds"], 3)
+
+    def test_phase_b_p0_1_p0_2_p0_3_p0_11_p1_regressions(self) -> None:
+        tok = SyntheticTekkenTokenizer()
+        # P0-1: macro-batch token denominators keep PG and L_ret on matched O(1) scale without grad_accum double-division.
+        items_a = [
+            {"task_id": "t1", "input_ids": [1] * 20, "assistant_mask": [0] * 10 + [1] * 10, "is_ret": False, "retention_only": False},
+            {"task_id": "t1", "input_ids": [1] * 20, "assistant_mask": [0] * 10 + [1] * 10, "is_ret": False, "retention_only": False},
+            {"task_id": "m1", "input_ids": [1] * 16, "assistant_mask": [0] * 8 + [1] * 8, "is_ret": True, "retention_only": True},
+        ]
+        # Identical macro-batch denominators regardless of micro-batch split (1x3 vs 3x1)!
+        d1 = rlvr.resolve_macro_batch_denominators([items_a], t_const_arg=0.0)
+        d3 = rlvr.resolve_macro_batch_denominators([[x] for x in items_a], t_const_arg=0.0)
+        self.assertEqual(d1, (20.0, 8.0))
+        self.assertEqual(d1, d3)
+
+        # P0-2: complete task_id groups stay together in a single macro-batch!
+        grp_items = [
+            {"task_id": f"task-{g}", "input_ids": [1] * (10 + i), "assistant_mask": [0, 1]}
+            for g in range(3)
+            for i in range(4)
+        ]
+        macros = rlvr.build_group_balanced_macro_batches(
+            grp_items, micro_batch_size=2, grad_accum=2, shuffle_buckets=True, seed=7
+        )
+        self.assertEqual(len(macros), 3)
+        for macro in macros:
+            tids = {item["task_id"] for micro in macro for item in micro}
+            self.assertEqual(len(tids), 1)
+
+        # P0-3: encode_record_for_training succeeds when raw sampled completion_token_ids differ from re-rendered text!
+        rec = _make_contract_record(tok, reasoning_effort="max")
+        rec_diff_comp = dict(rec, completion_token_ids=list(rec["completion_token_ids"]) + [999])
+        encs = g_enc.encode_record_for_training(tok, rec_diff_comp, require_served_prompt_ids=True)
+        self.assertEqual(len(encs), 1)
+        self.assertEqual(encs[0].completion_token_ids[-1], 999)
+        # Still rejects mismatched prompt_token_ids!
+        rec_bad_prompt = dict(rec_diff_comp, prompt_token_ids=[999] + list(rec["prompt_token_ids"])[1:])
+        with self.assertRaises(g_enc.EncodingParityError):
+            g_enc.encode_record_for_training(tok, rec_bad_prompt, require_served_prompt_ids=True)
+
+        # P1-4: build_sampled_rl_sequences with skip_overlong_turns=True skips prompt >= max_seq_len cleanly.
+        self.assertEqual(
+            g_enc.build_sampled_rl_sequences(tok, rec, max_seq_len=len(rec["prompt_token_ids"]), skip_overlong_turns=True),
+            [],
+        )
+
+        # P1-6: resolve_local_model_dir returns None on HF repo IDs instead of crashing load_params.
+        self.assertIsNone(rlvr.resolve_local_model_dir(None, "mistralai/NemoChonk-Nano-95B-A7B-Preview"))
+
+        # P1-7: assert_template_sha256_consistent rejects unset / drifted hashes.
+        sha = g_enc.assert_template_sha256_consistent(tok, [dict(rec, template_sha256=g_enc.compute_template_sha256(tok))], require_non_unset=True)
+        self.assertNotEqual(sha, "unset")
+        with self.assertRaises(g_enc.EncodingParityError):
+            g_enc.assert_template_sha256_consistent(tok, [dict(rec, template_sha256="deadbeef")], require_non_unset=True)
+
+        # P0-11: WeightedChunkedSFTTrainer forces model_accepts_loss_kwargs = False so HF divides by grad_accum!
+        class _DummyBaseTrainer:
+            def __init__(self, **kwargs):
+                self.model_accepts_loss_kwargs = True
+
+        cls = sft.make_weighted_chunked_sft_trainer_cls(_DummyBaseTrainer)
+        inst = cls(lm_head_weight=None, chunk_size=512)
+        self.assertFalse(inst.model_accepts_loss_kwargs)
+
+        # P0-10: validate_adapter_plan_cli_consistency catches silent CLI --rank/--alpha conflict.
+        import gdp_parity_gate as gdp  # noqa: E402
+
+        p = gdp.Plan()
+        rlvr.validate_adapter_plan_cli_consistency(p, rank=16, alpha=32)
+        with self.assertRaises(ValueError):
+            rlvr.validate_adapter_plan_cli_consistency(p, rank=64, alpha=32)
+
+    @unittest.skipUnless(torch is not None, "torch required")
+    def test_p0_1_and_p0_11_grad_accum_invariance_and_l_ret_scale_parity(self) -> None:
+        # P0-1: splitting a macro-batch into grad_accum=1 (B=4) vs grad_accum=4 (B=1) using
+        # resolve_macro_batch_denominators MUST produce bit-for-bit matching gradients (~1e-5)
+        # AND L_ret gradient norm must stay proportional to lambda_ret (NOT 37x-256x louder!).
+        torch.manual_seed(123)
+        bsz, seq, dim, vocab = 4, 8, 16, 32
+        w_lm = torch.randn(vocab, dim, dtype=torch.float32) * 0.1
+        h_base = torch.randn(bsz, seq, dim, dtype=torch.float32)
+        h_ref = torch.randn(bsz, seq, dim, dtype=torch.float32)
+        lbl = torch.randint(0, vocab, (bsz, seq))
+        pg_mask = torch.ones((bsz, seq), dtype=torch.float32)
+        pg_mask[:, :2] = 0.0
+        ret_mask = torch.zeros((bsz, seq), dtype=torch.float32)
+        ret_mask[0, 2:] = 1.0  # 1 of 4 rows is math retention
+        adv = torch.tensor([1.0, -1.0, 0.5, -0.5], dtype=torch.float32).unsqueeze(-1).expand(bsz, seq)
+        old_lp = torch.full((bsz, seq), -3.5, dtype=torch.float32)
+        r0_lp = torch.full((bsz, seq), -3.4, dtype=torch.float32)
+
+        items = [
+            {"assistant_mask": [0] + [int(x) for x in pg_mask[i].tolist()], "is_ret": (i == 0), "retention_only": False}
+            for i in range(bsz)
+        ]
+        t_const_1, ret_den_1 = rlvr.resolve_macro_batch_denominators([items], t_const_arg=0.0)
+        t_const_4, ret_den_4 = rlvr.resolve_macro_batch_denominators([[x] for x in items], t_const_arg=0.0)
+        self.assertEqual((t_const_1, ret_den_1), (t_const_4, ret_den_4))
+
+        # 1) Single macro-batch (grad_accum=1, B=4)
+        h1 = h_base.clone().detach().requires_grad_(True)
+        loss1, _ = rlvr.chunked_lm_head_rlvr_loss(
+            h1, w_lm, lbl, pg_mask, adv, old_lp, r0_lp,
+            h_ref=h_ref, ret_mask=ret_mask,
+            t_const=t_const_1, ret_denom=ret_den_1,
+            beta_kl=0.015, lambda_ret=0.10, chunk_size=4,
+        )
+        loss1.backward()
+
+        # 2) Four micro-batches (grad_accum=4, B=1) WITHOUT dividing loss by grad_accum!
+        h4 = h_base.clone().detach().requires_grad_(True)
+        for i in range(bsz):
+            loss_i, _ = rlvr.chunked_lm_head_rlvr_loss(
+                h4[i : i + 1], w_lm, lbl[i : i + 1], pg_mask[i : i + 1],
+                adv[i : i + 1], old_lp[i : i + 1], r0_lp[i : i + 1],
+                h_ref=h_ref[i : i + 1], ret_mask=ret_mask[i : i + 1],
+                t_const=t_const_4, ret_denom=ret_den_4,
+                beta_kl=0.015, lambda_ret=0.10, chunk_size=4,
+            )
+            loss_i.backward()
+
+        assert h1.grad is not None and h4.grad is not None
+        torch.testing.assert_close(h1.grad, h4.grad, atol=1e-5, rtol=1e-5)
+
+        # Verify L_ret grad norm scales proportionally with lambda_ret (not 37x-256x louder than PG).
+        h_pg = h_base.clone().detach().requires_grad_(True)
+        l_pg, _ = rlvr.chunked_lm_head_rlvr_loss(
+            h_pg, w_lm, lbl, pg_mask, adv, old_lp, r0_lp,
+            t_const=t_const_1, ret_denom=ret_den_1, beta_kl=0.0, lambda_ret=0.0, chunk_size=4,
+        )
+        l_pg.backward()
+        h_ret = h_base.clone().detach().requires_grad_(True)
+        l_ret, _ = rlvr.chunked_lm_head_rlvr_loss(
+            h_ret, w_lm, lbl, torch.zeros_like(pg_mask), adv, old_lp, r0_lp,
+            h_ref=h_ref, ret_mask=ret_mask, t_const=t_const_1, ret_denom=ret_den_1,
+            beta_kl=0.0, lambda_ret=0.10, chunk_size=4,
+        )
+        l_ret.backward()
+        ratio = float(h_ret.grad.norm().item()) / max(1e-8, float(h_pg.grad.norm().item()))
+        self.assertLess(ratio, 2.0, f"L_ret gradient must not drown PG (ratio={ratio:.2f})")
+
+        # P0-11: SFT chunked_weighted_sft_ce_loss with grad_accum=4 (/4) matches B=4 (grad_accum=1) to 1e-5!
+        rw = torch.tensor([0.5, 1.0, 1.5, 1.0], dtype=torch.float32)
+        sft_lbl = lbl.clone()
+        sft_lbl[:, :2] = -100
+        hs1 = h_base.clone().detach().requires_grad_(True)
+        sft.chunked_weighted_sft_ce_loss(hs1, w_lm, sft_lbl, rw, chunk_size=4).backward()
+        hs4 = h_base.clone().detach().requires_grad_(True)
+        for i in range(bsz):
+            (sft.chunked_weighted_sft_ce_loss(hs4[i : i + 1], w_lm, sft_lbl[i : i + 1], rw[i : i + 1], chunk_size=4) / float(bsz)).backward()
+        assert hs1.grad is not None and hs4.grad is not None
+        torch.testing.assert_close(hs1.grad, hs4.grad, atol=1e-5, rtol=1e-5)
+
+    @unittest.skipUnless(torch is not None, "torch required")
+    def test_sft_ema_checkpoint_save_and_resume_step2_to_step4(self) -> None:
+        # #30 verifier fix: AdapterEMA persists in checkpoint-N/adapter_ema.pt and restores on resume
+        # so ema.num_updates == global_step == 4 and matches uninterrupted 4-step EMA bit-for-bit.
+        with tempfile.TemporaryDirectory(prefix="sft_ema_resume_") as td:
+            raw_dir = Path(td)
+            w_ref = torch.nn.Parameter(torch.tensor([1.0, 2.0], dtype=torch.float32))
+            ema_ref = rlvr.AdapterEMA([("p.lora_A", w_ref)], decay=0.9)
+
+            w_res = torch.nn.Parameter(torch.tensor([1.0, 2.0], dtype=torch.float32))
+            ema1 = rlvr.AdapterEMA([("p.lora_A", w_res)], decay=0.9)
+            cb1 = sft.EMAGradGuardCallback([("p.lora_A", w_res)], ema1)
+
+            class _Args:
+                output_dir = str(raw_dir)
+
+            class _State:
+                def __init__(self, step: int) -> None:
+                    self.global_step = step
+
+            deltas = [
+                torch.tensor([1.5, 2.5]),
+                torch.tensor([2.0, 3.0]),
+                torch.tensor([2.25, 3.75]),
+                torch.tensor([3.0, 4.0]),
+            ]
+            # Steps 1..2
+            for step_idx in (1, 2):
+                with torch.no_grad():
+                    w_ref.copy_(deltas[step_idx - 1])
+                    w_res.copy_(deltas[step_idx - 1])
+                w_res.grad = torch.ones_like(w_res)
+                ema_ref.update()
+                cb1.on_pre_optimizer_step(_Args(), _State(step_idx), None)
+                cb1.on_step_end(_Args(), _State(step_idx), None)
+            cb1.on_save(_Args(), _State(2), None)
+            self.assertTrue((raw_dir / "checkpoint-2" / sft.EMA_CHECKPOINT_FILENAME).is_file())
+
+            # Resume from latest checkpoint -> fresh EMA + fresh callback
+            ckpt = sft.resolve_resume_checkpoint_dir("true", raw_dir)
+            self.assertEqual(ckpt, raw_dir / "checkpoint-2")
+            ema2 = rlvr.AdapterEMA([("p.lora_A", w_res)], decay=0.9)
+            assert ckpt is not None
+            sft.load_ema_checkpoint(ema2, ckpt)
+            self.assertEqual(ema2.num_updates, 2)
+            cb2 = sft.EMAGradGuardCallback([("p.lora_A", w_res)], ema2)
+
+            # Steps 3..4
+            for step_idx in (3, 4):
+                with torch.no_grad():
+                    w_ref.copy_(deltas[step_idx - 1])
+                    w_res.copy_(deltas[step_idx - 1])
+                w_res.grad = torch.ones_like(w_res)
+                ema_ref.update()
+                cb2.on_pre_optimizer_step(_Args(), _State(step_idx), None)
+                cb2.on_step_end(_Args(), _State(step_idx), None)
+
+            self.assertEqual(ema2.num_updates, 4)
+            torch.testing.assert_close(
+                ema2.export_state_dict()["p.lora_A"],
+                ema_ref.export_state_dict()["p.lora_A"],
+                atol=1e-6,
+                rtol=1e-6,
+            )
+
+            # Fail-closed when resuming a checkpoint lacking adapter_ema.pt
+            bad_ckpt = raw_dir / "checkpoint-99"
+            bad_ckpt.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                sft.load_ema_checkpoint(ema2, bad_ckpt)
 
 
 if __name__ == "__main__":

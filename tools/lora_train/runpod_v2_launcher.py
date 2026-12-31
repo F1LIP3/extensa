@@ -4,8 +4,9 @@ as working directory, runpodctl and SSH. --evaluator is a trusted executable
 on the pod taking MODEL ADAPTER OUTPUT_DIR and producing coding.jsonl, aime.json,
 bfcl.json and canary.args. canary.args holds one measured full_ship gate argument
 or value per line and must carry --canary-24-passed-per-seed with one non-negative
-integer count per seed (>= 2 seeds), --tamper-count, --invalid-tool-base and
---invalid-tool-cand; any other token aborts the verdict step with exit 2.
+integer count per seed (>= 2 seeds), --canary-original-passed, --tamper-count,
+--invalid-tool-base and --invalid-tool-cand; any other token aborts the verdict
+step with exit 2.
 """
 import argparse
 import json
@@ -28,11 +29,32 @@ else:
     from runpod_h200_runner import gql, load_runpod_api_key
 
 TIERS = {
-    "tier1b": ("NVIDIA H200", 1, 96),
+    "tier1b": ("NVIDIA H200", 1, 24),
+    "tier2_h200": ("NVIDIA H200", 4, 96),
+    "tier2_pro6000": ("NVIDIA RTX PRO 6000 Blackwell Server Edition", 4, 128),
     "tier2": ("NVIDIA RTX PRO 6000 Blackwell Server Edition", 4, 128),
-    "tier2_h200": ("NVIDIA H200", 4, 128),
-    "tier3": ("NVIDIA B200", 4, 256),
+    "tier3_b200": ("NVIDIA B200", 4, 120),
+    "tier3": ("NVIDIA B200", 4, 120),
 }
+TIER_VRAM_GB = {
+    "tier1b": 141,
+    "tier2_h200": 141,
+    "tier2_pro6000": 96,
+    "tier2": 96,
+    "tier3_b200": 180,
+    "tier3": 180,
+}
+TIER_MAX_HOURLY = {
+    "tier1b": 7.0,
+    "tier2_h200": 22.0,
+    "tier2_pro6000": 12.0,
+    "tier2": 12.0,
+    "tier3_b200": 40.0,
+    "tier3": 40.0,
+}
+DEFAULT_TIER = "tier2_h200"
+DEFAULT_ROUNDS = 3
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 ACCOUNT = "query { myself { clientBalance activePods: pods { id name desiredStatus } } }"
 DEPLOY = """mutation($input: PodFindAndDeployOnDemandInput!) {
   podFindAndDeployOnDemand(input: $input) { id costPerHr vcpuCount }
@@ -53,7 +75,7 @@ MEASURED_ARG = re.compile(MEASURED_ARG_PATTERN)
 
 
 def plan(
-    tier="tier2",
+    tier=DEFAULT_TIER,
     image="extensa-training:local",
     network_volume_id=None,
     minutes=95,
@@ -61,10 +83,20 @@ def plan(
     evaluator="/workspace/input/evaluate",
     allow_gdp="auto",
     hf_secret=False,
+    rounds=DEFAULT_ROUNDS,
+    run_id=None,
+    replay_jsonl=None,
+    sandbox_venv=None,
+    allow_container_subproc_fallback=False,
 ):
     gpu, count, cpus = TIERS[tier]
+    vram_gb = TIER_VRAM_GB[tier]
     if max_hourly is None:
-        max_hourly = {"tier1b": 7, "tier2": 12, "tier2_h200": 22.0, "tier3": 40}[tier]
+        max_hourly = TIER_MAX_HOURLY[tier]
+    if not isinstance(rounds, int) or isinstance(rounds, bool) or not 1 <= rounds <= 3:
+        raise ValueError("rounds must be an integer in 1..3")
+    if run_id is not None and not RUN_ID_RE.fullmatch(run_id):
+        raise ValueError(f"invalid run_id {run_id!r}: must match {RUN_ID_RE.pattern}")
     hard = minutes * 60
     soft = hard - 900
     phases = {"boot": 600, "model": 900, "smoke": 180}
@@ -90,55 +122,204 @@ def plan(
     if network_volume_id:
         spec["networkVolumeId"] = network_volume_id
     else:
-        spec["volumeInGb"] = 220
-    commands = pipeline(allow_gdp, evaluator)
+        spec["volumeInGb"] = 300
+    commands = pipeline(
+        allow_gdp,
+        evaluator,
+        gpu_count=count,
+        vram_gb=vram_gb,
+        rounds=rounds,
+        cpus=cpus,
+        replay_jsonl=replay_jsonl,
+        sandbox_venv=sandbox_venv,
+        allow_container_subproc_fallback=allow_container_subproc_fallback,
+    )
     return {
         "payload": {"query": DEPLOY, "variables": {"input": spec}},
         "preflight": ACCOUNT,
+        "tier": tier,
+        "vram_gb": vram_gb,
+        "rounds": rounds,
+        "run_id": run_id,
         "max_hourly": max_hourly,
         **phases,
         "phase_caps_usd": {key: math.ceil(max_hourly * seconds / 36) / 100 for key, seconds in phases.items()},
         "argv": commands,
         "soft": soft,
         "hard": hard,
-        "command": render_script(cpus, count, commands),
+        "command": render_script(
+            cpus,
+            count,
+            commands,
+            rounds=rounds,
+            run_id=run_id,
+            sandbox_venv=sandbox_venv,
+            allow_container_subproc_fallback=allow_container_subproc_fallback,
+        ),
     }
 
 
-def pipeline(allow_gdp, evaluator):
+def pipeline(
+    allow_gdp,
+    evaluator,
+    *,
+    gpu_count=1,
+    vram_gb=141,
+    rounds=DEFAULT_ROUNDS,
+    cpus=24,
+    replay_jsonl=None,
+    sandbox_venv=None,
+    allow_container_subproc_fallback=False,
+):
     from tools.lora_train.gdp_parity_gate import ADAPTER_SPEC
 
+    if not 1 <= int(rounds) <= 3:
+        raise ValueError(f"rounds must be in 1..3, got {rounds}")
     root = "tools/lora_train/"
     model = "/workspace/model"
     inputs = "/workspace/input/"
     ranks = ["--rank", str(ADAPTER_SPEC["r"]), "--alpha", str(ADAPTER_SPEC["lora_alpha"])]
+    low_vram_guard = int(vram_gb) <= 100
+
     def cli(script, *args):
         return ["python", "-u", root + script + ".py", *args]
 
-    return [
+    sft_extra = ["--max-seq-len", "32768"] if low_vram_guard else []
+    rlvr_extra = ["--micro-batch-size", "1", "--grad-accum", "16"] if low_vram_guard else []
+    if replay_jsonl:
+        rlvr_extra = [*rlvr_extra, "--replay-jsonl", str(replay_jsonl)]
+    rollout_extra = []
+    if sandbox_venv:
+        rollout_extra.extend(["--sandbox-venv", str(sandbox_venv)])
+    if allow_container_subproc_fallback:
+        rollout_extra.append("--allow-container-subproc-fallback")
+
+    commands = [
         cli("gdp_parity_gate", "--model", model, "--allow-gdp", allow_gdp,
             "--smoke-record", inputs + "smoke.jsonl", "--plan-out", "adapter-plan.json"),
         cli("run_unsloth_sft", "--model", model, "--dataset", inputs + "native.jsonl",
-            "--out-dir", "stage-a", *ranks),
-        cli("batched_rollout_engine", "--backend", "live", "--model", "stage-a/unsloth_raw",
-            "--tasks", inputs + "tasks.jsonl", "--output", "rollouts", "--max-tokens", "32768",
-            "--lora-scale", "1.0"),
-        cli("run_rlvr_round", "--round-id", "1", "--model", model, "--rollouts-dir", "rollouts",
-            "--init-adapter", "stage-a/unsloth_raw", "--init-lora-scale", "1.0", "--out-dir", "round-1", *ranks),
-        [evaluator, model, "round-1/extensa_lora", "eval"],
+            "--out-dir", "stage-a", *sft_extra, *ranks),
+    ]
+
+    for round_id in range(1, int(rounds) + 1):
+        prev_adapter = "stage-a/unsloth_raw" if round_id == 1 else f"round-{round_id - 1}/peft_lora"
+        rollouts_dir = f"rollouts-r{round_id}"
+        round_dir = f"round-{round_id}"
+        if int(gpu_count) > 1:
+            rollout_cmd = cli(
+                "sharded_rollout_runner",
+                "--gpu-count", str(gpu_count),
+                "--total-workers", str(cpus),
+                "--backend", "live",
+                "--model", model,
+                "--adapter", prev_adapter,
+                "--tasks", inputs + "tasks.jsonl",
+                "--output", rollouts_dir,
+                "--max-tokens", "16384",
+                "--lora-scale", "1.0",
+                *rollout_extra,
+            )
+        else:
+            rollout_cmd = cli(
+                "batched_rollout_engine",
+                "--backend", "live",
+                "--model", model,
+                "--adapter", prev_adapter,
+                "--tasks", inputs + "tasks.jsonl",
+                "--output", rollouts_dir,
+                "--max-tokens", "16384",
+                "--lora-scale", "1.0",
+                *rollout_extra,
+            )
+        rlvr_cmd = cli(
+            "run_rlvr_round",
+            "--round-id", str(round_id),
+            "--model", model,
+            "--rollouts-dir", rollouts_dir,
+            "--init-adapter", prev_adapter,
+            "--init-lora-scale", "1.0",
+            "--out-dir", round_dir,
+            *rlvr_extra,
+            *ranks,
+        )
+        commands.extend([rollout_cmd, rlvr_cmd])
+
+    final_round = f"round-{int(rounds)}"
+    commands.extend([
+        cli(
+            "merge_dense_overlay",
+            "--base-model-dir", model,
+            "--adapter-dir", f"{final_round}/extensa_lora",
+            "--out-dir", f"merged-{final_round}",
+            "--lora-scale", "1.0",
+        ),
+        [evaluator, model, f"{final_round}/extensa_lora", "eval"],
         cli("eval_ship_gate_v2", "--gate", "full_ship", "--scale", "1.0",
             "--coding-results", "eval/coding.jsonl", "--aime", "eval/aime.json",
             "--bfcl", "eval/bfcl.json", "--json-out", "eval/verdict.json"),
-    ]
+    ])
+    return commands
 
 
-def render_script(cpus, count, commands):
+def render_script(
+    cpus,
+    count,
+    commands,
+    *,
+    rounds=DEFAULT_ROUNDS,
+    run_id=None,
+    sandbox_venv=None,
+    allow_container_subproc_fallback=False,
+):
     def render(argv):
         if argv[0] == "python":
             return 'python -u "$REPO"/' + shlex.join(argv[2:])
         return shlex.join(argv)
 
-    gdp, sft, rollout, rlvr, evaluate, verdict = map(render, commands)
+    expected_len = 2 + 2 * int(rounds) + 3
+    if len(commands) != expected_len:
+        raise ValueError(f"Expected {expected_len} pipeline commands for rounds={rounds}, got {len(commands)}")
+
+    gdp = render(commands[0])
+    sft = render(commands[1])
+    round_pairs = []
+    for idx in range(int(rounds)):
+        r_num = idx + 1
+        rollout_argv = commands[2 + 2 * idx]
+        rlvr_argv = commands[2 + 2 * idx + 1]
+        round_pairs.append((r_num, rollout_argv, render(rollout_argv), render(rlvr_argv)))
+    merge = render(commands[-3])
+    evaluate_cmd = commands[-2]
+    evaluate = render(evaluate_cmd)
+    verdict = render(commands[-1])
+
+    final_round = f"round-{int(rounds)}"
+    run_dir_expr = shlex.quote(f"/workspace/results/{run_id}") if run_id else '"/workspace/results/$RUNPOD_POD_ID"'
+    sandbox_check_argv = ["python", "-u", "tools/lora_train/async_sandbox_runner.py", "--self-test"]
+    if sandbox_venv:
+        sandbox_check_argv.extend(["--sandbox-venv", str(sandbox_venv)])
+    if allow_container_subproc_fallback:
+        sandbox_check_argv.append("--allow-container-subproc-fallback")
+    sandbox_check = render(sandbox_check_argv)
+
+    round_blocks = []
+    for r_num, rollout_argv, rollout_str, rlvr_str in round_pairs:
+        is_sharded = len(rollout_argv) >= 3 and rollout_argv[2].endswith("sharded_rollout_runner.py")
+        rollout_exec = rollout_str if is_sharded else f"CUDA_VISIBLE_DEVICES=0 {rollout_str}"
+        round_blocks.append(
+            f"""if [ ! -f .done.rollouts-r{r_num} ]; then
+    {rollout_exec}
+    touch .done.rollouts-r{r_num}
+fi
+echo EXTENSA_SYNC
+if [ ! -f .done.round-{r_num} ] || [ ! -f round-{r_num}/peft_lora/adapter_config.json ] || [ ! -f round-{r_num}/extensa_lora/adapter_model.safetensors ]; then
+    CUDA_VISIBLE_DEVICES=0 {rlvr_str} "${{GDP_ARGS[@]}}"
+    touch .done.round-{r_num}
+fi
+echo EXTENSA_SYNC"""
+        )
+    rounds_script = "\n".join(round_blocks)
+
     return f"""set -euo pipefail
 command -v runpodctl >/dev/null
 nohup bash -c 'sleep "$HARD"; runpodctl remove pod "$RUNPOD_POD_ID"' </dev/null >/tmp/extensa-guard.log 2>&1 &
@@ -147,32 +328,52 @@ test "$RUNPOD_CPU_COUNT" -ge {cpus}
 test "$(nproc)" -ge {cpus}
 test "$RUNPOD_GPU_COUNT" -eq {count}
 export UNSLOTH_ALLOW_CUDNN_SDPA_D256=0 UNSLOTH_MXFP4_KEEP_PACKED=1
+export UNSLOTH_NEMOCHONK_CACHE=/workspace/unsloth_nemochonk_cache
 export HF_HOME=/workspace/hf REPO="$PWD" PYTHONPATH="$PWD"
+mkdir -p "$UNSLOTH_NEMOCHONK_CACHE" "$HF_HOME"
+AVAIL_GB=$(df -BG --output=avail /workspace | tail -n1 | tr -dc '0-9')
+test "${{AVAIL_GB:-0}}" -ge 100
 test -f /workspace/model/.complete
-test -x {shlex.quote(commands[4][0])}
+test -x {shlex.quote(evaluate_cmd[0])}
 for f in /workspace/input/{{smoke,native,tasks}}.jsonl; do test -s "$f"; done
-mkdir -p "/workspace/results/$RUNPOD_POD_ID"
-cd "/workspace/results/$RUNPOD_POD_ID"
+RUN_DIR={run_dir_expr}
+mkdir -p "$RUN_DIR"
+cd "$RUN_DIR"
 export EXTENSA_ADAPTER_PLAN="$PWD/adapter-plan.json"
 exec timeout --signal=TERM --kill-after=840s "$SOFT_SECONDS" bash -seuo pipefail <<'RUN'
-{gdp}
+if [ -f .done.gdp ] && [ -s adapter-plan.json ]; then
+    echo EXTENSA_MODEL_READY
+else
+    CUDA_VISIBLE_DEVICES=0 {gdp}
+    touch .done.gdp
+fi
+{sandbox_check}
 echo EXTENSA_SMOKE_OK
 GDP_ARGS=()
 if python -c 'import json,sys; sys.exit(0 if json.load(open("adapter-plan.json"))["layouts"] else 1)'; then
     GDP_ARGS=(--allow-gdp --gdp-branch "$(python -c 'import json; print(json.load(open("adapter-plan.json"))["layouts"][0]["branch"])')")
 fi
-{sft} "${{GDP_ARGS[@]}}"
+if [ ! -f .done.stage-a ] || [ ! -f stage-a/unsloth_raw/adapter_config.json ] || [ ! -f stage-a/extensa_lora/adapter_model.safetensors ]; then
+    CUDA_VISIBLE_DEVICES=0 {sft} "${{GDP_ARGS[@]}}"
+    touch .done.stage-a
+fi
 echo EXTENSA_SYNC
-{rollout}
+{rounds_script}
+if [ ! -f .done.merge ] || [ ! -d merged-{final_round} ]; then
+    CUDA_VISIBLE_DEVICES=0 {merge}
+    touch .done.merge
+fi
 echo EXTENSA_SYNC
-{rlvr} "${{GDP_ARGS[@]}}"
-echo EXTENSA_SYNC
-{evaluate}
+if [ ! -f .done.eval ] || [ ! -s eval/canary.args ]; then
+    {evaluate}
+    touch .done.eval
+fi
 mapfile -t measured <eval/canary.args
 for arg in "${{measured[@]}}"; do
     [[ "$arg" =~ {MEASURED_ARG_PATTERN} ]] || exit 2
 done
 {verdict} "${{measured[@]}}"
+touch .done.verdict
 RUN
 """
 
@@ -182,6 +383,7 @@ def active(account):
 
 
 LEDGER = Path.home() / ".local/state/extensa/orphan-pods.jsonl"
+LOCAL_RUNS_DIR = Path.home() / ".local/state/extensa/runs"
 API_ERRORS = (OSError, RuntimeError, ValueError, LookupError, TypeError)
 
 
@@ -234,7 +436,8 @@ def reconcile(api, name):
     orphan(name, None)
 
 
-def sync(directory, pod_id, ssh=None, logs_only=False):
+def sync(directory, pod_id, ssh=None, logs_only=False, results_subdir=None):
+    remote_id = results_subdir or pod_id
     if ssh and not logs_only:
         subprocess.run(
             [
@@ -243,15 +446,22 @@ def sync(directory, pod_id, ssh=None, logs_only=False):
                 "--partial",
                 "-e",
                 shlex.join(ssh[:-1]),
-                f"{ssh[-1]}:/workspace/results/{pod_id}/",
+                f"{ssh[-1]}:/workspace/results/{remote_id}/",
                 str(directory),
             ],
             check=True,
         )
     source = str(directory / "run.log") if logs_only else str(directory) + "/"
-    sync_host = os.environ.get("EXTENSA_SYNC_HOST", "localhost")
+    # P0-4: never invoke SSH-to-localhost when EXTENSA_SYNC_HOST is unset/empty!
+    sync_host = os.environ.get("EXTENSA_SYNC_HOST", "").strip()
+    if sync_host and sync_host != "localhost":
+        dest = f"{sync_host}:extensa-runs/{remote_id}/"
+    else:
+        local_dest = Path.home() / "extensa-runs" / remote_id
+        local_dest.mkdir(parents=True, exist_ok=True)
+        dest = str(local_dest) + "/"
     subprocess.run(
-        ["rsync", "-rt", "--mkpath", "--exclude=/known_hosts", source, f"{sync_host}:extensa-runs/{pod_id}/"],
+        ["rsync", "-rt", "--mkpath", "--exclude=/known_hosts", source, dest],
         check=True,
         timeout=6 if logs_only else None,
     )
@@ -305,10 +515,16 @@ def run_remote(api, pod_id, job, start, directory):
                     phase = "train"
                     signal.setitimer(signal.ITIMER_REAL, max(0.001, start + job["hard"] - time.monotonic()))
                 elif event == "EXTENSA_SYNC" and phase == "train":
-                    sync(directory, pod_id, ssh)
+                    if job.get("run_id"):
+                        sync(directory, pod_id, ssh, results_subdir=job["run_id"])
+                    else:
+                        sync(directory, pod_id, ssh)
             status = proc.wait()
             if phase == "train":
-                sync(directory, pod_id, ssh)
+                if job.get("run_id"):
+                    sync(directory, pod_id, ssh, results_subdir=job["run_id"])
+                else:
+                    sync(directory, pod_id, ssh)
             if phase != "train" or status not in (0, 124):
                 raise RuntimeError(f"pod command failed ({status})")
         finally:
@@ -368,15 +584,23 @@ def launch(job, api, runner=run_remote):
         if remaining <= 0:
             raise TimeoutError("deployment exhausted boot budget")
         signal.setitimer(signal.ITIMER_REAL, remaining)
-        with tempfile.TemporaryDirectory() as tmp:
-            directory = Path(tmp)
-            try:
-                runner(api, pod_id, job, start, directory)
-            except BaseException:
-                signal.setitimer(signal.ITIMER_REAL, 0)
-                if (directory / "run.log").exists() and time.monotonic() < start + job["hard"] - 6:
-                    sync(directory, pod_id, logs_only=True)
-                raise
+        # P0-4: store run.log and synced artifacts in a persistent local directory (never wiped on error!).
+        directory = LOCAL_RUNS_DIR / (job.get("run_id") or pod_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            runner(api, pod_id, job, start, directory)
+        except BaseException:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            if (directory / "run.log").exists() and time.monotonic() < start + job["hard"] - 6:
+                try:
+                    if job.get("run_id"):
+                        sync(directory, pod_id, logs_only=True, results_subdir=job["run_id"])
+                    else:
+                        sync(directory, pod_id, logs_only=True)
+                except Exception as sync_exc:
+                    print(f"WARN: logs_only sync failed (local log preserved at {directory / 'run.log'}): {sync_exc}",
+                          file=sys.stderr)
+            raise
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         try:
@@ -390,7 +614,7 @@ def launch(job, api, runner=run_remote):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tier", choices=TIERS, default="tier2")
+    parser.add_argument("--tier", choices=TIERS, default=DEFAULT_TIER)
     parser.add_argument("--network-volume-id")
     parser.add_argument("--image")
     parser.add_argument("--evaluator", default="/workspace/input/evaluate")
@@ -398,6 +622,16 @@ def main():
     parser.add_argument("--minutes", type=int, default=95)
     parser.add_argument("--max-hourly", type=float)
     parser.add_argument("--allow-gdp", choices=("on", "off", "auto"), default="auto")
+    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS, choices=(1, 2, 3),
+                        help="Number of Stage-B online RLVR rounds (default: 3)")
+    parser.add_argument("--run-id", default=None,
+                        help="Stable results directory name under /workspace/results/ for cross-pod resume")
+    parser.add_argument("--replay-jsonl", default=None,
+                        help="Optional high-effort math retention JSONL forwarded to run_rlvr_round.py")
+    parser.add_argument("--sandbox-venv", default=None,
+                        help="Dedicated read-only pytest venv path forwarded to sandbox self-test and rollouts")
+    parser.add_argument("--allow-container-subproc-fallback", action="store_true",
+                        help="Permit explicit container-safe prlimit fallback when bwrap userns is unavailable")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", action="store_true")
     modes.add_argument("--execute", action="store_true")
@@ -413,6 +647,11 @@ def main():
         args.evaluator,
         args.allow_gdp,
         args.hf_secret,
+        rounds=args.rounds,
+        run_id=args.run_id,
+        replay_jsonl=args.replay_jsonl,
+        sandbox_venv=args.sandbox_venv,
+        allow_container_subproc_fallback=args.allow_container_subproc_fallback,
     )
     if not args.execute:
         print(json.dumps(job, indent=2))

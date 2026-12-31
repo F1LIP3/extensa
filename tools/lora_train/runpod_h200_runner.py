@@ -264,10 +264,12 @@ def render_remote_script(
     max_sec = max(60, int(max_minutes) * 60)
     self_destruct_sec = max_sec + 120
 
+    legacy_flag = " --legacy-dense-r64" if (rank == 64 and alpha == 128) else ""
     if mode == "smoke":
         work_cmd = (
             "python3 /workspace/extensa/tools/lora_train/run_unsloth_sft.py "
-            f"--smoke --model /workspace/model --out-dir /workspace/out/smoke_g2 --rank {rank} --alpha {alpha}\n"
+            f"--smoke --model /workspace/model --out-dir /workspace/out/smoke_g2 "
+            f"--rank {rank} --alpha {alpha}{legacy_flag}\n"
             "python3 /workspace/extensa/tools/export_unsloth_lora_to_extensa.py "
             "--in-dir /workspace/out/smoke_g2/extensa_lora --already-checkpoint-indexed --verify-only --json "
             "> /workspace/out/smoke_g2/verify.json"
@@ -276,7 +278,7 @@ def render_remote_script(
         work_cmd = (
             "python3 /workspace/extensa/tools/lora_train/run_unsloth_sft.py "
             f"--model /workspace/model --dataset /workspace/data/stage1_sft_mix.jsonl "
-            f"--out-dir /workspace/out/stage1_sft --rank {rank} --alpha {alpha} --max-steps {sft_steps}"
+            f"--out-dir /workspace/out/stage1_sft --rank {rank} --alpha {alpha}{legacy_flag} --max-steps {sft_steps}"
         )
     elif mode == "rlvr":
         work_cmd = (
@@ -292,9 +294,10 @@ def render_remote_script(
             "  uv pip install --python /workspace/vllm-venv/bin/python --pre vllm "
             "--extra-index-url https://wheels.vllm.ai/nightly flashinfer-cubin\n"
             "fi\n"
-            "# Step 3: vLLM batched G=8 rollouts (if pre-verified rollouts not already provided)\n"
-            "if [ ! -f /workspace/data/rollouts_r"
-            f"{round_id}.jsonl ]; then\n"
+            "# Step 3: Collect or verify rollouts (fail-closed if neither pre-verified rollouts nor tasks exist)\n"
+            f"ROLLOUT_DIR=/workspace/data/rollouts_r{round_id}\n"
+            f"if [ ! -s /workspace/data/rollouts_r{round_id}.jsonl ]; then\n"
+            "  test -s /workspace/data/tasks.jsonl\n"
             "  /workspace/vllm-venv/bin/vllm serve /workspace/merged_overlay "
             "--dtype bfloat16 --tokenizer-mode mistral --config-format mistral --load-format mistral "
             "--language-model-only --max-model-len 32768 --max-num-seqs 64 "
@@ -305,17 +308,22 @@ def render_remote_script(
             "  VLLM_PID=$!\n"
             "  trap 'kill \"$VLLM_PID\" 2>/dev/null || true' EXIT\n"
             "  for _ in $(seq 1 180); do curl -sf http://127.0.0.1:8000/health && break; sleep 2; done\n"
-            "  # Rollout harness populates /workspace/data/rollouts_rN.jsonl with bwrap-verified rewards\n"
+            "  python3 /workspace/extensa/tools/lora_train/batched_rollout_engine.py "
+            "--backend extensa --endpoints http://127.0.0.1:8000 "
+            "--tasks /workspace/data/tasks.jsonl --output \"$ROLLOUT_DIR\" --max-tokens 16384 --lora-scale 1.0\n"
+            "  cat \"$ROLLOUT_DIR\"/*.jsonl > /workspace/data/rollouts_r"
+            f"{round_id}.jsonl\n"
             "  kill \"$VLLM_PID\" 2>/dev/null || true\n"
             "  wait \"$VLLM_PID\" 2>/dev/null || true\n"
             "fi\n"
+            f"test -s /workspace/data/rollouts_r{round_id}.jsonl\n"
             "# Step 4: On-policy CISPO + base reverse-KL (disable_adapter) + 25% locked replay update\n"
             f"python3 /workspace/extensa/tools/lora_train/run_rlvr_round.py "
             f"--round-id {round_id} --model /workspace/model "
             f"--init-adapter /workspace/data/init_peft_lora "
             f"--rollouts-jsonl /workspace/data/rollouts_r{round_id}.jsonl "
             f"--replay-jsonl /workspace/data/replay_pool.jsonl "
-            f"--out-dir /workspace/out/rlvr_r{round_id} --rank {rank} --alpha {alpha} --steps {rlvr_steps}"
+            f"--out-dir /workspace/out/rlvr_r{round_id} --rank {rank} --alpha {alpha}{legacy_flag} --steps {rlvr_steps}"
         )
     else:
         raise ValueError(f"Unsupported mode: {mode!r}")
@@ -333,7 +341,7 @@ mkdir -p "$HF_HOME" "$UNSLOTH_NEMOCHONK_CACHE" /workspace/out
 (
   sleep {self_destruct_sec}
   if command -v runpodctl >/dev/null 2>&1 && [ -n "${{RUNPOD_POD_ID:-}}" ]; then
-    runpodctl stop pod "$RUNPOD_POD_ID" || true
+    runpodctl remove pod "$RUNPOD_POD_ID" || true
   fi
   kill -TERM 1 2>/dev/null || true
 ) </dev/null >/dev/null 2>&1 &

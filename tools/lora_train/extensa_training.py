@@ -4,10 +4,15 @@ The default forward probe compares the live HF projections with a PyTorch
 reference of the Extensa BF16 merge and row layout, not a native engine run.
 """
 import json
+import os
 from pathlib import Path
 
 
 def load(path):
+    # P0-5: keep ~63 GB Unsloth NemoChonk cache on /workspace (never 80 GB container disk!).
+    os.environ.setdefault("UNSLOTH_MXFP4_KEEP_PACKED", "1")
+    os.environ.setdefault("UNSLOTH_NEMOCHONK_CACHE", "/workspace/unsloth_nemochonk_cache")
+    os.environ.setdefault("UNSLOTH_GC_KEEP_MAX_GB", "8")
     import torch
     from safetensors import safe_open
     from unsloth import FastLanguageModel
@@ -68,21 +73,45 @@ def forward_pair(model, layout, live_pairs, exported_pairs, scale):
 def smoke(model, plan, path):
     import torch
     from peft import LoraConfig, get_peft_model
-    from tools.lora_train.encoding_parity import encode_record_canonical
+    from tools.lora_train.encoding_parity import encode_record_for_training
+    from tools.lora_train.run_rlvr_round import (
+        enable_gradient_checkpointing_on_model,
+        _extract_backbone_hidden,
+        _get_lm_head_weight,
+    )
+    from tools.lora_train.run_unsloth_sft import chunked_weighted_sft_ce_loss
 
     with path.open() as records:
         row = json.loads(next(records))
-    tokens = encode_record_canonical(model._extensa_tokenizer, row, max_seq_len=2048,
-                                     require_served_prompt_ids=True)
+    encoded = encode_record_for_training(
+        model._extensa_tokenizer,
+        row,
+        max_seq_len=2048,
+        require_served_prompt_ids=True,
+        skip_overlong_turns=False,
+    )
+    if not encoded:
+        raise ValueError("G-ENC smoke record produced 0 sequences")
+    tokens = encoded[0]
     torch.backends.cuda.enable_cudnn_sdp(False)
     model = get_peft_model(model, LoraConfig(**plan.config, task_type="CAUSAL_LM"))
+    enable_gradient_checkpointing_on_model(model)
     model.train()
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=1e-5, weight_decay=0)
     plan.install(model, optimizer)
     ids = torch.tensor([tokens.input_ids], device=model.device)
     mask = torch.tensor([tokens.assistant_mask], device=model.device, dtype=torch.bool)
-    loss = model(input_ids=ids, labels=ids.masked_fill(~mask, -100), use_cache=False).loss
+    labels = ids.masked_fill(~mask, -100)
+    # P1-11: chunked FP32 lm_head avoids [1, 2048, 262144] full-vocab spike during smoke!
+    hidden = _extract_backbone_hidden(model, ids)[:, :-1, :]
+    lm_head_w = _get_lm_head_weight(model).detach()
+    loss = chunked_weighted_sft_ce_loss(
+        hidden,
+        lm_head_w,
+        labels[:, 1:],
+        torch.ones((1,), dtype=torch.float32, device=model.device),
+    )
     if not torch.isfinite(loss):
         raise ValueError("G-NAN loss")
     loss.backward()

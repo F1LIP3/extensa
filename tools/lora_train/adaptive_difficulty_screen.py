@@ -293,12 +293,54 @@ def compute_headroom(
     return out
 
 
-def headroom_gateway_pass(results: list[HeadroomResult], *, min_tasks: int = 1) -> bool:
-    """Stage-B spend gate: pass@8 >= 2.0 * pass@1 on the pool (majority of tasks)."""
+def pool_headroom_summary(
+    results: list[HeadroomResult],
+    *,
+    gate_ratio: float = 2.0,
+) -> dict[str, Any]:
+    """P1-9: pool-level mean(pass@k) vs mean(pass@1) headroom metrics (fixes per-task >0.50 trap)."""
+    if not results:
+        return {
+            "tasks": 0,
+            "mixed_tasks": 0,
+            "mean_pass_at_1": 0.0,
+            "mean_pass_at_8": 0.0,
+            "pool_headroom_ratio": 0.0,
+            "pool_headroom_delta": 0.0,
+            "per_task_gate_passes": 0,
+            "pool_gate_pass": False,
+        }
+    mean_p1 = sum(r.pass_at_1 for r in results) / len(results)
+    mean_pk = sum(r.pass_at_8 for r in results) / len(results)
+    pool_ratio = (mean_pk / mean_p1) if mean_p1 > 0.0 else 0.0
+    mixed = sum(1 for r in results if 0 < r.c < r.n)
+    per_task_passes = sum(1 for r in results if r.gate_pass)
+    pool_ok = (mean_p1 > 0.0) and (mixed >= 1) and (pool_ratio >= gate_ratio)
+    return {
+        "tasks": len(results),
+        "mixed_tasks": mixed,
+        "mean_pass_at_1": round(mean_p1, 6),
+        "mean_pass_at_8": round(mean_pk, 6),
+        "pool_headroom_ratio": round(pool_ratio, 6),
+        "pool_headroom_delta": round(mean_pk - mean_p1, 6),
+        "per_task_gate_passes": per_task_passes,
+        "pool_gate_pass": pool_ok,
+    }
+
+
+def headroom_gateway_pass(
+    results: list[HeadroomResult],
+    *,
+    min_tasks: int = 1,
+    gate_ratio: float = 2.0,
+) -> bool:
+    """Stage-B spend gate: pool-level mean(pass@k) >= gate_ratio * mean(pass@1) OR per-task majority."""
     if len(results) < min_tasks:
         return False
-    passing = sum(1 for r in results if r.gate_pass)
-    return passing > len(results) / 2
+    summary = pool_headroom_summary(results, gate_ratio=gate_ratio)
+    if summary["pool_gate_pass"]:
+        return True
+    return summary["per_task_gate_passes"] > len(results) / 2
 
 
 # ---------------------------------------------------------------------------

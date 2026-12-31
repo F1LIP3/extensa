@@ -149,11 +149,14 @@ def classify(prefix, checkpoint, module, read_weight, geometry=Geometry()):
 
 
 # PEFT kwargs exclude allow_gdp, which controls inspection before attachment.
+# Uniform scale=2.0 across every surface: r=16/alpha=32 on GDP/DSA/dense (32/16=2.0)
+# and r=32/alpha=64 on shared_expert/moe_latent (64/32=2.0) with use_rslora=False.
 ADAPTER_SPEC = {
     "r": 16,
     "rank_pattern": {name: 32 for name, spec in BASE if spec.surface in ("shared_expert", "moe_latent")},
     "lora_alpha": 32,
-    "use_rslora": True,
+    "alpha_pattern": {name: 64 for name, spec in BASE if spec.surface in ("shared_expert", "moe_latent")},
+    "use_rslora": False,
     "allow_gdp": "auto",
 }
 
@@ -184,6 +187,7 @@ class Plan:
         config = ADAPTER_SPEC.copy()
         config.pop("allow_gdp")
         config["rank_pattern"] = ADAPTER_SPEC["rank_pattern"].copy()
+        config["alpha_pattern"] = ADAPTER_SPEC["alpha_pattern"].copy()
         config["target_modules"] = list(self.shapes)
         return config
 
@@ -208,17 +212,21 @@ class Plan:
         return shapes
 
     def pairs(self, model, adapter="default"):
-        """Validate actual PEFT dimensions and rsLoRA scales before spending a step."""
+        """Validate actual PEFT dimensions and LoRA scales before spending a step."""
         base = model.get_base_model() if hasattr(model, "get_base_model") else model
         config = self.config
+        use_rslora = bool(config.get("use_rslora", False))
+        alpha_pat = config.get("alpha_pattern") or {}
         for name, (out, inputs) in self.shapes.items():
             module = base.get_submodule(name)
             a, b = module.lora_A[adapter].weight, module.lora_B[adapter].weight
             rank = config["rank_pattern"].get(name, config["r"])
+            alpha = alpha_pat.get(name, config["lora_alpha"])
+            expected_scale = alpha / (rank**0.5 if use_rslora else rank)
             if (
                 a.shape != (rank, inputs)
                 or b.shape != (out, rank)
-                or not math.isclose(module.scaling[adapter], config["lora_alpha"] / rank**0.5, rel_tol=1e-6)
+                or not math.isclose(module.scaling[adapter], expected_scale, rel_tol=1e-6)
             ):
                 raise ValueError(f"{name}: incompatible rank, dimensions or scaling")
             yield name, (a, b)
@@ -243,6 +251,12 @@ class Plan:
         config["rank_pattern"] = {
             spec.canonical_module: config["rank_pattern"][name] for name, spec in BASE if name in config["rank_pattern"]
         }
+        if config.get("alpha_pattern"):
+            config["alpha_pattern"] = {
+                spec.canonical_module: config["alpha_pattern"][name]
+                for name, spec in BASE
+                if name in config["alpha_pattern"]
+            }
         config["target_modules"] = sorted({key.split(".")[-1] for key in canonical})
         entries = []
         for name, pair in canonical.items():
@@ -280,6 +294,8 @@ def check_forward(model, layer, forward_pair):
     import torch
 
     rank = ADAPTER_SPEC["r"]
+    alpha = ADAPTER_SPEC["lora_alpha"]
+    scale = alpha / (rank**0.5 if ADAPTER_SPEC.get("use_rslora") else rank)
     rng = torch.Generator().manual_seed(74)
     for random in (False, True):
         pairs = {}
@@ -293,7 +309,7 @@ def check_forward(model, layer, forward_pair):
             pairs[name] = (a.to(weight.device), b.to(weight.device))
         exported = layer.export(pairs)
         with torch.no_grad():
-            hf, native = forward_pair(model, layer, pairs, exported, ADAPTER_SPEC["lora_alpha"] / rank**0.5)
+            hf, native = forward_pair(model, layer, pairs, exported, scale)
         if not hf.numel() or not torch.isfinite(hf).all() or not torch.isfinite(native).all():
             raise ValueError("invalid GDP forward")
         torch.testing.assert_close(hf.float(), native.to(hf.device).float(), rtol=0.016, atol=0.016)

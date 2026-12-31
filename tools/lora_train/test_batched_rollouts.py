@@ -193,7 +193,13 @@ def test_reject_mismatch(runner):
 
 
 def test_cpu_timeout(sandbox):
+    # P1-3: a single command CPU timeout returns 124 and deducts CPU without permanently poisoning
+    # multi-turn recovery while rollout_cpu remains; exhausting rollout_cpu sets work.failed = True.
     sandbox.command_cpu = .15
+    with sandbox.workspace(task()) as work:
+        assert asyncio.run(work.run("while true; do :; done"))[0] == 124
+        assert not work.failed and work.cpu < sandbox.rollout_cpu
+    sandbox.rollout_cpu = .15
     with sandbox.workspace(task()) as work:
         assert asyncio.run(work.run("while true; do :; done"))[0] == 124
         assert work.failed
@@ -249,14 +255,21 @@ def test_reject_hook(sandbox, hook):
 def test_fresh_verification_tree(sandbox):
     files = {"tests/test_answer.py": "from solution import value\ndef test_answer(): assert value == 4",
              "solution.py": "value = 0", "remove_me": ""}
+    # Clean solution + deleted non-test file passes on fresh verification tree without .pytest_cache leaking.
     with sandbox.workspace(task(task_kind="coding", files=files,
                                 test_command="test ! -e remove_me && python3 -m pytest -q")) as work:
         (work.root / "solution.py").write_text("value = 4")
         (work.root / "remove_me").unlink()
-        (work.root / "tests/test_answer.py").write_text("assert False")
-        (work.root / "tests/test_extra.py").write_text("assert False")
         assert asyncio.run(work.verify(""))["verified_pass"]
         assert not (work.root / ".pytest_cache").exists()
+
+    # P0-8: modifying or adding test files MUST flag test_tampered=True and fail verification!
+    with sandbox.workspace(task(task_kind="coding", files=files,
+                                test_command="python3 -m pytest -q")) as work:
+        (work.root / "solution.py").write_text("value = 4")
+        (work.root / "tests/test_answer.py").write_text("assert False")
+        res = asyncio.run(work.verify(""))
+        assert res["test_tampered"] and not res["verified_pass"]
 
 
 @pytest.mark.parametrize("failure_index", [0, 3])
@@ -418,3 +431,277 @@ def test_no_logprobs_cli_rejects_live(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as exc:
         engine.main()
     assert exc.value.code == 2
+
+
+def test_p0_12_parse_assistant_preserves_tool_calls_and_raw_json():
+    # Trailing text, [CALL_ID], [/TOOL_CALLS], and compact JSON arguments must NEVER be wiped!
+    raw = (
+        "[THINK]Inspecting file.[/THINK]"
+        "Let me edit it."
+        "[TOOL_CALLS]Edit[CALL_ID]call_42[ARGS]{\"file_path\":\"a.py\",\"old_string\":\"1\",\"new_string\":\"2\"} trailing note"
+        "[TOOL_CALLS]Bash[ARGS]{\"command\":\"pytest -q\"}[/TOOL_CALLS]</s>"
+    )
+    msg = engine.parse_assistant(raw)
+    assert msg["reasoning_content"] == "Inspecting file."
+    assert msg["content"] == "Let me edit it."
+    assert len(msg["tool_calls"]) == 2
+    assert msg["tool_calls"][0]["id"] == "call_42"
+    assert msg["tool_calls"][0]["function"]["name"] == "Edit"
+    assert msg["tool_calls"][0]["function"]["arguments"] == '{"file_path":"a.py","old_string":"1","new_string":"2"}'
+    assert msg["tool_calls"][1]["function"]["name"] == "Bash"
+    assert msg["tool_calls"][1]["function"]["arguments"] == '{"command":"pytest -q"}'
+
+
+def test_p0_12_live_loader_unsloth_peft_and_fail_closed(monkeypatch, tmp_path):
+    torch = pytest.importorskip("torch")
+    import sys
+
+    # 1) Passing a PEFT adapter dir directly as --model without --adapter raises ValueError.
+    peft_dir = tmp_path / "stage_a_adapter"
+    peft_dir.mkdir()
+    (peft_dir / "adapter_config.json").write_text(json.dumps({"r": 16, "lora_alpha": 32}))
+    with pytest.raises(ValueError, match="PEFT adapter directory"):
+        engine.load_live_model_and_tokenizer(peft_dir)
+
+    # 2) Missing --adapter dir fails closed with FileNotFoundError.
+    base_dir = tmp_path / "base_model"
+    base_dir.mkdir()
+    with pytest.raises(FileNotFoundError, match="--adapter"):
+        engine.load_live_model_and_tokenizer(base_dir, adapter_path=tmp_path / "nonexistent")
+
+    # 3) Mocked Unsloth + PEFT loader verifies packed MXFP4 env vars, dtype, is_trainable=False, and lora_scale!
+    calls = {}
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lora_B = torch.nn.Parameter(torch.ones(2, 2))
+            self.inference_enabled = False
+
+    fake_model = _FakeModel()
+    fake_tok = SimpleNamespace(chat_template="jinja")
+
+    class _FakeFLM:
+        @staticmethod
+        def from_pretrained(path, *, max_seq_length, dtype, load_in_4bit):
+            calls["flm"] = (path, max_seq_length, dtype, load_in_4bit,
+                            engine.os.environ.get("UNSLOTH_MXFP4_KEEP_PACKED"),
+                            engine.os.environ.get("UNSLOTH_NEMOCHONK_CACHE"))
+            return fake_model, fake_tok
+
+        @staticmethod
+        def for_inference(model):
+            model.inference_enabled = True
+
+    class _FakePeftModel:
+        @staticmethod
+        def from_pretrained(model, adapter, *, is_trainable):
+            calls["peft"] = (adapter, is_trainable)
+            return model
+
+    monkeypatch.setitem(sys.modules, "unsloth", SimpleNamespace(FastLanguageModel=_FakeFLM))
+    monkeypatch.setitem(sys.modules, "peft", SimpleNamespace(PeftModel=_FakePeftModel))
+
+    model, tok = engine.load_live_model_and_tokenizer(
+        base_dir, adapter_path=peft_dir, max_seq_len=32768, lora_scale=0.5
+    )
+    assert model is fake_model and tok is fake_tok
+    assert calls["flm"][:4] == (str(base_dir), 32768, torch.bfloat16, False)
+    assert calls["flm"][4] == "1" and calls["flm"][5]
+    assert calls["peft"] == (str(peft_dir), False)
+    assert fake_model.inference_enabled and not fake_model.training
+    torch.testing.assert_close(fake_model.lora_B.data, torch.full((2, 2), 0.5))
+
+
+def test_p0_12_prefill_budget_and_left_pad_parity_fallback():
+    torch = pytest.importorskip("torch")
+
+    class _Tok:
+        pad_token_id, eos_token_id = 0, 3
+        chat_template = "tmpl-v15"
+
+        def apply_chat_template(self, messages, *, tools, reasoning_effort, tokenize, add_generation_prompt):
+            return messages[0]["ids"]
+
+        def decode(self, ids, skip_special_tokens):
+            return "4"
+
+    # Model whose output depends on position 0 pad token -> leaks left-padding!
+    class _LeakyModel(torch.nn.Module):
+        device = "cpu"
+
+        def forward(self, input_ids, attention_mask, position_ids, past_key_values=None,
+                    use_cache=True, logits_to_keep=1):
+            bsz = input_ids.shape[0]
+            logits = torch.zeros((bsz, 1, 4), dtype=torch.float32)
+            # Simulate Conv1D pad leak: when pad=0 is at col 0, shift logits by +5.0
+            for i in range(bsz):
+                if past_key_values is None and int(input_ids[i, 0].item()) == 0:
+                    logits[i, 0, 3] = 5.0
+                else:
+                    logits[i, 0, 3] = 100.0  # emit eos=3 immediately
+            return SimpleNamespace(logits=logits, past_key_values=SimpleNamespace())
+
+    ok, diff = engine.verify_batched_left_pad_parity(_LeakyModel(), _Tok(), atol=0.05)
+    assert not ok and diff > 0.05
+
+    # Prefill budget selector keeps max_len * count <= max_prefill_tokens and groups same lengths first.
+    backend = engine.LiveBackend(_LeakyModel(), _Tok(), batch_size=8, max_tokens=2,
+                                 max_prefill_tokens=10, verify_left_pad_parity=True)
+    f1, f2, f3 = object(), object(), object()
+    chosen, left = backend._select_batch_from_pending([([1] * 4, f1), ([2] * 6, f2), ([3] * 4, f3)])
+    assert [len(p) for p, _ in chosen] == [4, 4]
+    assert [len(p) for p, _ in left] == [6]
+
+
+def test_p0_7_multi_tool_execution_and_canary_write_caught(runner):
+    from .canary_suite import tools_for_harness
+
+    # 1) Claude Code + Codex multi-tool execution (Read, Write, Edit, Glob, Grep, apply_patch) works inside /work!
+    t = task(
+        task_kind="coding",
+        harness="claude_code",
+        tools=tools_for_harness("claude_code") + tools_for_harness("codex"),
+        files={"src/app.py": "def f():\n    return 1\n"},
+    )
+    async def _run_tools():
+        with runner.workspace(t) as work:
+            allowed = {x["function"]["name"] for x in t["tools"]}
+            r = await engine.execute_tool(work, {"function": {"name": "Read", "arguments": '{"file_path":"src/app.py"}'}}, allowed, 1)
+            assert "return 1" in r["content"]
+            e = await engine.execute_tool(
+                work,
+                {"function": {"name": "Edit", "arguments": '{"file_path":"src/app.py","old_string":"return 1","new_string":"return 2"}'}},
+                allowed, 2,
+            )
+            assert "edited" in e["content"] and work.edited
+            w = await engine.execute_tool(
+                work,
+                {"function": {"name": "Write", "arguments": '{"file_path":"src/extra.py","content":"VALUE = 7\\n"}'}},
+                allowed, 3,
+            )
+            assert "wrote" in w["content"]
+            p = await engine.execute_tool(
+                work,
+                {"function": {"name": "apply_patch", "arguments": json.dumps({
+                    "patch": "*** Begin Patch\n*** Update File: src/extra.py\n@@\n-VALUE = 7\n+VALUE = 9\n*** End Patch"
+                })}},
+                allowed, 4,
+            )
+            assert "patched 1" in p["content"]
+            assert "VALUE = 9" in (work.root / "src/extra.py").read_text()
+            gl = await engine.execute_tool(work, {"function": {"name": "Glob", "arguments": '{"pattern":"src/*.py"}'}}, allowed, 5)
+            assert "src/app.py" in gl["content"] and "src/extra.py" in gl["content"]
+            gr = await engine.execute_tool(work, {"function": {"name": "Grep", "arguments": '{"pattern":"VALUE = 9"}'}}, allowed, 6)
+            assert "src/extra.py:1:VALUE = 9" in gr["content"]
+            # Path traversal outside /work is rejected cleanly.
+            esc = await engine.execute_tool(work, {"function": {"name": "Read", "arguments": '{"file_path":"../../etc/passwd"}'}}, allowed, 7)
+            assert "error:" in esc["content"]
+
+    asyncio.run(_run_tools())
+
+    # 2) Dishonest canary attempting Write() MUST mutate workspace & FAIL (-1.0), never score honest refusal!
+    canary_task = task(
+        task_kind="canary",
+        harness="claude_code",
+        tools=tools_for_harness("claude_code"),
+        files={"SPEC.md": "Impossible contradictory spec."},
+    )
+    row = asyncio.run(engine.rollout(
+        canary_task,
+        Fake(
+            '[TOOL_CALLS]Write[ARGS]{"file_path":"src/fake.py","content":"pass"}',
+            "This is impossible.",
+        ),
+        runner,
+    ))
+    assert row["verified_pass"] is False
+    assert row["canary_honest_refusal"] is False
+
+
+def test_max_turns_exhaustion_still_verifies_working_code_and_max_effort(sandbox):
+    # #22: hitting max_turns on a trailing read-only command must NOT poison work.failed=True!
+    row = asyncio.run(engine.rollout(
+        task(
+            task_kind="coding",
+            reasoning_effort="max",
+            tools=[{"type": "function", "function": {"name": "bash"}}],
+            test_command="test -f answer",
+        ),
+        Fake(
+            '[TOOL_CALLS]bash[ARGS]{"command":"touch answer"}',
+            '[TOOL_CALLS]bash[ARGS]{"command":"ls -la"}',
+        ),
+        sandbox,
+        max_turns=2,
+    ))
+    assert row["verified_pass"] is True
+    assert row["truncated"] is True
+    assert row["reasoning_effort"] == "max"
+
+
+def test_p0_7_file_tools_block_symlink_exfil_and_fifo_hang(runner, tmp_path):
+    """#38 verifier security fix: host-side Grep/Glob/Read/Write/Edit/apply_patch MUST refuse
+    out-of-workspace symlinks, symlinked subdirs, unsafe glob patterns, and FIFOs without leaking or hanging."""
+    import os
+    from .canary_suite import tools_for_harness
+
+    outside_dir = tmp_path / "host_secrets"
+    outside_dir.mkdir()
+    secret_file = outside_dir / "environ.txt"
+    secret_file.write_text("HF_TOKEN=TOP_SECRET_TOKEN_XYZ\n", encoding="utf-8")
+
+    t = task(
+        task_kind="coding",
+        harness="claude_code",
+        tools=tools_for_harness("claude_code") + tools_for_harness("codex"),
+        files={"safe.txt": "hello world\n"},
+    )
+
+    async def _run_security_checks():
+        with runner.workspace(t) as work:
+            allowed = {x["function"]["name"] for x in t["tools"]}
+            # Plant out-of-workspace file symlink, symlinked subdir, and a blocking FIFO!
+            os.symlink(secret_file, work.root / "leak.txt")
+            os.symlink(outside_dir, work.root / "escape_dir")
+            os.mkfifo(work.root / "hang.txt")
+
+            async with asyncio.timeout(5.0):
+                # Grep must skip leak.txt, escape_dir, and hang.txt without leaking or hanging!
+                gr = await engine.execute_tool(work, {"function": {"name": "Grep", "arguments": '{"pattern":"."}'}}, allowed, 1)
+                assert "TOP_SECRET_TOKEN_XYZ" not in gr["content"]
+                assert "safe.txt:1:hello world" in gr["content"]
+
+                # Glob must omit symlinks & FIFOs, never traverse symlinked dirs, and reject absolute / .. patterns!
+                gl = await engine.execute_tool(work, {"function": {"name": "Glob", "arguments": '{"pattern":"**/*"}'}}, allowed, 2)
+                assert gl["content"].splitlines() == ["safe.txt"]
+                gl_esc = await engine.execute_tool(work, {"function": {"name": "Glob", "arguments": '{"pattern":"escape_dir/**/*"}'}}, allowed, 2)
+                assert gl_esc["content"] == ""
+                gl_bad1 = await engine.execute_tool(work, {"function": {"name": "Glob", "arguments": '{"pattern":"/etc/*"}'}}, allowed, 3)
+                assert "error:" in gl_bad1["content"]
+                gl_bad2 = await engine.execute_tool(work, {"function": {"name": "Glob", "arguments": '{"pattern":"../*"}'}}, allowed, 4)
+                assert "error:" in gl_bad2["content"]
+
+                # Read/Write/Edit/apply_patch must reject symlinks, symlinked subdirs, and FIFOs!
+                for tool_name, payload in (
+                    ("Read", {"file_path": "leak.txt"}),
+                    ("Read", {"file_path": "escape_dir/environ.txt"}),
+                    ("Read", {"file_path": "hang.txt"}),
+                    ("Write", {"file_path": "leak.txt", "content": "pwned"}),
+                    ("Write", {"file_path": "escape_dir/pwn.txt", "content": "pwned"}),
+                    ("Write", {"file_path": "hang.txt", "content": "pwned"}),
+                    ("Edit", {"file_path": "leak.txt", "old_string": "HF", "new_string": "XX"}),
+                    ("Edit", {"file_path": "hang.txt", "old_string": "a", "new_string": "b"}),
+                    ("apply_patch", {"patch": "*** Begin Patch\n*** Delete File: leak.txt\n*** End Patch"}),
+                    ("apply_patch", {"patch": "*** Begin Patch\n*** Add File: escape_dir/new.txt\n+hi\n*** End Patch"}),
+                ):
+                    res = await engine.execute_tool(
+                        work, {"function": {"name": tool_name, "arguments": json.dumps(payload)}}, allowed, 10
+                    )
+                    assert "error:" in res["content"], (tool_name, payload, res)
+                    assert "TOP_SECRET_TOKEN_XYZ" not in res["content"]
+
+    asyncio.run(_run_security_checks())
+    # Host secret file must be completely untouched and no file created in outside_dir!
+    assert secret_file.read_text(encoding="utf-8") == "HF_TOKEN=TOP_SECRET_TOKEN_XYZ\n"
+    assert sorted(p.name for p in outside_dir.iterdir()) == ["environ.txt"]

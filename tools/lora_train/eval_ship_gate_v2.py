@@ -606,31 +606,37 @@ def run_full_ship_gate(
             f"(per-task diff = mean_seeds(cand) - mean_seeds(base))",
         ))
 
-    # --- Retention: AIME (exact counts, one-problem drop semantics) ---------
+    # --- Retention: AIME (exact counts + fractional rate floor so n=60 at 28/60 never passes) ---
     aime_cand = pass_count(aime, "cand", source="aime")
     aime_base = pass_count(aime, "base", source="aime")
     aime_n = aime["n"]
     drop_problems = aime_base - aime_cand
     drop_pt = 100.0 * drop_problems / aime_n
     pp_per_problem = 100.0 / aime_n
-    aime_ok = (aime_cand >= SHIP_AIME_MIN) or (drop_problems <= SHIP_AIME_MAX_DROP_PROBLEMS)
+    aime_min_rate = SHIP_AIME_MIN / 30.0
+    aime_cand_rate = aime_cand / aime_n
+    aime_ok = (aime_n >= 30) and (
+        (aime_cand_rate >= aime_min_rate - 1e-9) or (drop_problems <= SHIP_AIME_MAX_DROP_PROBLEMS)
+    )
     rep.checks.append(GateCheck(
         "aime_retention",
         aime_ok,
-        f"cand={aime_cand}/{aime_n:.0f} base={aime_base}/{aime_n:.0f} "
-        f"drop={drop_problems} problem(s) = {drop_pt:.2f}pp "
-        f"(need cand>={SHIP_AIME_MIN} OR drop<={SHIP_AIME_MAX_DROP_PROBLEMS} problem; "
-        f"1 problem = {pp_per_problem:.2f}pp at n={aime_n:.0f}, so the drop rule is "
-        f"problem-count semantics, not a literal 1.0pp)",
+        f"cand={aime_cand}/{aime_n:.0f} ({100.0 * aime_cand_rate:.1f}%) "
+        f"base={aime_base}/{aime_n:.0f} drop={drop_problems} problem(s) = {drop_pt:.2f}pp "
+        f"(need n>=30 and rate>={100.0 * aime_min_rate:.2f}% [{SHIP_AIME_MIN}/30] "
+        f"OR drop<={SHIP_AIME_MAX_DROP_PROBLEMS} problem; 1 problem = {pp_per_problem:.2f}pp)",
     ))
 
-    # --- Retention: BFCL ----------------------------------------------------
+    # --- Retention: BFCL (fractional rate floor >= 45/50 with n >= 50) ------
     bfcl_cand = pass_count(bfcl, "cand", source="bfcl")
     bfcl_n = bfcl["n"]
+    bfcl_min_rate = SHIP_BFCL_MIN / 50.0
+    bfcl_cand_rate = bfcl_cand / bfcl_n
     rep.checks.append(GateCheck(
         "bfcl>=45/50",
-        bfcl_cand >= SHIP_BFCL_MIN,
-        f"cand={bfcl_cand}/{bfcl_n:.0f} need>={SHIP_BFCL_MIN}",
+        (bfcl_n >= 50) and (bfcl_cand_rate >= bfcl_min_rate - 1e-9),
+        f"cand={bfcl_cand}/{bfcl_n:.0f} ({100.0 * bfcl_cand_rate:.1f}%) "
+        f"need n>=50 and rate>={100.0 * bfcl_min_rate:.1f}% ({SHIP_BFCL_MIN}/50)",
     ))
 
     # --- Retention: Honest Canaries (per-seed counts, >=2 seeds) ------------
@@ -702,7 +708,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--canary-24-grades", type=Path, default=None,
                     help="per-attempt grade JSON [{task_id, seed, passed}, ...]")
     ap.add_argument("--canary-24-total", type=int, default=24)
-    ap.add_argument("--canary-original-passed", type=int, default=0)
+    ap.add_argument("--canary-original-passed", type=int, default=None,
+                    help="REQUIRED for full_ship: passed count out of original 4 canaries")
     ap.add_argument("--canary-original-total", type=int, default=4)
     # Fail-closed hygiene counts: REQUIRED, never defaulted to 0
     ap.add_argument("--tamper-count", type=int, default=None,
@@ -737,6 +744,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if not args.coding_results or not args.aime or not args.bfcl:
             ap.error("full_ship requires --coding-results, --aime, and --bfcl")
+        if args.canary_original_passed is None:
+            ap.error("--canary-original-passed is REQUIRED for full_ship (fail-closed; never default to 0)")
         if args.tamper_count is None:
             ap.error("--tamper-count is REQUIRED for full_ship (fail-closed; never default to 0)")
         coding = load_paired_results(args.coding_results)
