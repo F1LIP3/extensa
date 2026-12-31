@@ -215,7 +215,8 @@ class Mistral5Engine {
     bool q2_lmhead_topk(const float*, uint32_t, uint32_t, int32_t*, float*, std::string&);
     bool can_screen(const SamplingParams&) const;
     bool can_gpu_topk_sample(const SamplingParams&) const;
-    bool lmhead_topk_unscreened(const float*, uint32_t, uint32_t, int32_t*, float*, std::string&);
+    bool lmhead_topk_unscreened(const float*, uint32_t, uint32_t, int32_t*, float*, std::string&,
+                                float min_p_delta);
     void record_suffix_tokens(int32_t anchor, std::span<const int32_t> emitted);
     bool draft_token(int32_t&, float&, std::string&);
     bool verify(std::span<const int32_t>, const SamplingParams&, const std::vector<int32_t>&, std::vector<int32_t>&,

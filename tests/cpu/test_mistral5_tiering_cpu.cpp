@@ -2015,6 +2015,144 @@ void test_deferred_refill_and_kv_tail_coexistence() {
     require(mgr.verify_invariants(err), "invariants after pre-tok2 reset recovery: " + err);
 }
 
+// ---------------------------------------------------------------------------
+// 11. Regression: Cold-Miss Batch Never Self-Evicts Under Tight Locked Classes
+// ---------------------------------------------------------------------------
+void test_cold_miss_batch_never_self_evicts() {
+    // Reproduces the prompt-switch (coding -> math) / tight-RAM scenario where a multi-expert
+    // cold-miss batch lands in a RAM arena whose size classes are 100% full of recently hit
+    // (victim-locked) warm experts with higher LRFU scores than the newly admitted cold misses.
+    const uint32_t L = 64u;
+    const uint32_t H = 128u;
+    const uint32_t num_layers = 4u;
+    const uint32_t E = 24u;
+    const uint32_t total = num_layers * E;  // 96 experts
+
+    const std::string shard_dir = "/tmp/extensa_test_m5_batch_no_self_evict";
+    std::filesystem::create_directories(shard_dir);
+    const std::string shard_path = shard_dir + "/model.safetensors";
+    std::vector<std::vector<uint8_t>> raws(total);
+    for (uint32_t g = 0u; g < total; ++g) {
+        // Mix low-entropy (smaller size classes) and high-entropy (largest size class) experts.
+        const bool sparse = (g % 3u != 0u);
+        raws[g] = make_raw_expert(L, H, 7000u + g, 19u * g, sparse, false);
+    }
+
+    // Build synthetic safetensors archive with all 96 experts.
+    std::vector<uint8_t> payload;
+    std::string header = "{";
+    auto append_t = [&](const std::string& name, const uint8_t* data, size_t nbytes,
+                        const std::vector<uint64_t>& shape, bool last) {
+        const size_t start = payload.size();
+        payload.insert(payload.end(), data, data + nbytes);
+        const size_t end = payload.size();
+        header += "\"" + name + "\":{\"dtype\":\"U8\",\"shape\":[";
+        for (size_t i = 0u; i < shape.size(); ++i) {
+            if (i) header += ",";
+            header += std::to_string(shape[i]);
+        }
+        header += "],\"data_offsets\":[" + std::to_string(start) + "," + std::to_string(end) + "]}";
+        if (!last) header += ",";
+    };
+    const size_t w1n_b = static_cast<size_t>(H) * (L / 2u);
+    const size_t w1s_b = static_cast<size_t>(H) * (L / 32u);
+    const size_t w2n_b = static_cast<size_t>(L) * (H / 2u);
+    const size_t w2s_b = static_cast<size_t>(L) * (H / 32u);
+    for (uint32_t l = 0u; l < num_layers; ++l) {
+        for (uint32_t e = 0u; e < E; ++e) {
+            const uint32_t g = l * E + e;
+            const std::string base = "layers." + std::to_string(l) + ".experts." + std::to_string(e);
+            const uint8_t* p = raws[g].data();
+            const bool is_last_exp = (g + 1u == total);
+            append_t(base + ".w1.weight", p, w1n_b, {H, L / 2u}, false);
+            append_t(base + ".w1.weight_scale", p + w1n_b, w1s_b, {H, L / 32u}, false);
+            append_t(base + ".w2.weight", p + w1n_b + w1s_b, w2n_b, {L, H / 2u}, false);
+            append_t(base + ".w2.weight_scale", p + w1n_b + w1s_b + w2n_b, w2s_b, {L, H / 32u}, is_last_exp);
+        }
+    }
+    header += "}";
+    while (header.size() % 8u != 0u) header.push_back(' ');
+    {
+        std::ofstream ofs(shard_path, std::ios::binary | std::ios::trunc);
+        const uint64_t hlen = header.size();
+        ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+        ofs.write(header.data(), static_cast<std::streamsize>(header.size()));
+        ofs.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+        require(ofs.good(), "failed to write synthetic cold-miss regression safetensors");
+    }
+
+    extensa::SafeTensorsArchive ar;
+    std::string err;
+    require(ar.open(shard_dir, err), "open regression safetensors: " + err);
+    SafetensorsColdReader reader;
+    require(reader.init({shard_path}, total, L, H, 24u, /*use_direct_io=*/false, err), "reader init: " + err);
+    require(reader.index_mistral5_archive(ar, num_layers, E, {0u, 1u, 2u, 3u}, false, err) == total,
+            "reader index: " + err);
+
+    // Deliberately tight RAM arena: holds ~28 experts across small 64 KiB chunks so every size class
+    // fills with victim-locked warm experts before a sudden 16-expert domain-switch burst hits.
+    TierManagerConfig cfg{};
+    cfg.geom.num_layers = num_layers;
+    cfg.geom.experts_per_layer = E;
+    cfg.geom.top_k = 4u;
+    cfg.latent_dim = L;
+    cfg.inter_dim = H;
+    cfg.vram_slots = 4u;
+    cfg.victim_lock_rounds = 16u;
+    cfg.ram_chunk_bytes = 64ull << 10;
+    cfg.ram_budget_bytes = 320ull << 10;
+
+    ExpertTierManager mgr;
+    require(mgr.init(cfg, err), "mgr init: " + err);
+    for (uint32_t s = 0u; s < 4u; ++s) require(mgr.bind_initial_vram(s, s, false), "bind vram");
+
+    // Warm up Domain A (gids 4..35) with high LRFU scores & recent victim locks.
+    std::vector<ExpertTierManager::RouteHit> vh, rh, sm;
+    std::vector<uint32_t> handles;
+    for (uint32_t r = 1u; r <= 6u; ++r) {
+        mgr.begin_round(r);
+        for (uint32_t l = 0u; l < 2u; ++l) {
+            std::vector<int32_t> picks;
+            std::vector<uint32_t> misses;
+            for (uint32_t e = (l == 0u ? 4u : 0u); e < 16u; ++e) {
+                picks.push_back(static_cast<int32_t>(e));
+                if (mgr.tier_of(l * E + e) == ExpertTier::Ssd) misses.push_back(l * E + e);
+            }
+            mgr.classify_layer_picks(l, picks.data(), static_cast<uint32_t>(picks.size()), vh, rh, sm);
+            if (!misses.empty()) {
+                require(mgr.fetch_and_admit_cold_misses(reader, misses.data(), static_cast<uint32_t>(misses.size()),
+                                                        handles, err),
+                        "warmup fetch_and_admit_cold_misses failed: " + err);
+            }
+        }
+    }
+
+    // Domain B sudden prompt-switch burst on a single round across all 4 layers (16 unique cold misses/layer).
+    mgr.begin_round(7u);
+    for (uint32_t l = 0u; l < num_layers; ++l) {
+        std::vector<int32_t> picks;
+        std::vector<uint32_t> misses;
+        for (uint32_t e = 8u; e < E; ++e) {
+            picks.push_back(static_cast<int32_t>(e));
+            if (mgr.tier_of(l * E + e) == ExpertTier::Ssd) misses.push_back(l * E + e);
+        }
+        mgr.classify_layer_picks(l, picks.data(), static_cast<uint32_t>(picks.size()), vh, rh, sm);
+        require(mgr.fetch_and_admit_cold_misses(reader, misses.data(), static_cast<uint32_t>(misses.size()),
+                                                handles, err),
+                "domain-switch cold-miss batch self-evicted at layer " + std::to_string(l) + ": " + err);
+        require(handles.size() == misses.size(), "all batch handles populated");
+        for (size_t i = 0u; i < misses.size(); ++i) {
+            require(mgr.tier_of(misses[i]) == ExpertTier::Ram && mgr.ram_record_ptr(misses[i]) != nullptr,
+                    "batch member missing from RAM right after admission");
+        }
+        require(mgr.verify_invariants(err), "invariants after domain-switch batch: " + err);
+    }
+
+    reader.close();
+    ar.close();
+    std::filesystem::remove_all(shard_dir);
+}
+
 }  // namespace
 
 void test_mistral5_tiering_cpu() {
@@ -2028,6 +2166,7 @@ void test_mistral5_tiering_cpu() {
     test_domain_warm_profile_persistence();
     test_script_a_lookahead_and_warmlist();
     test_deferred_refill_and_kv_tail_coexistence();
+    test_cold_miss_batch_never_self_evicts();
     run_mxfp4_compact_microbench();
     std::cout << "[PASS] All Mistral 5 3-Tier & Compact CPU MXFP4 tests passed\n";
 }

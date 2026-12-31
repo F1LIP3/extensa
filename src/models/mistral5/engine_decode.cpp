@@ -46,6 +46,19 @@ struct DecodeRoundScratch {
     std::vector<uint8_t> evict_compact_buf;
     std::vector<std::pair<int32_t, float>> target_dist;
 
+    // Zero-sync per-layer recent expert picks for L-1 CPU L3 WarmList (B<=2) & demand-gated L-3 NVMe lookahead.
+    static constexpr uint32_t kMaxLookaheadLayers = 64u;
+    static constexpr uint32_t kMaxLookaheadIds = 16u;
+    std::array<std::array<int32_t, kMaxLookaheadIds>, kMaxLookaheadLayers> prev_layer_ids{};
+    std::array<uint32_t, kMaxLookaheadLayers> prev_layer_cnt{};
+
+    void record_layer_picks(uint32_t layer, const int32_t* ids, uint32_t count) noexcept {
+        if (layer >= kMaxLookaheadLayers || !ids || count == 0u) return;
+        const uint32_t take = std::min<uint32_t>(count, kMaxLookaheadIds);
+        std::memcpy(prev_layer_ids[layer].data(), ids, static_cast<size_t>(take) * sizeof(int32_t));
+        prev_layer_cnt[layer] = take;
+    }
+
     void reset_timers() noexcept {
         cpu_miss_ms = 0.0;
         nvme_miss_ms = 0.0;
@@ -191,7 +204,8 @@ bool Mistral5Engine::linear(const Matrix& w, const float* x, float* y, uint32_t 
             return gpu::gemv_q6_256_batch_exact(w.q6_256, x_in, y, 1u, s, err);
         if (w.nvfp4.data)
             return gpu::gemv_nvfp4_batch_exact(w.nvfp4, x_in, y, 1u, s, err);
-        if (x_q8 && x_q8->q && !w.rht128 && w.q6.blocks && !gpu::q6_is_bitplane(w.q6) && gpu::q6_dp4a_enabled())
+        if (x_q8 && x_q8->q && !w.rht128 && w.q6.blocks && !gpu::q6_is_bitplane(w.q6) &&
+            !gpu::q6_is_colmajor(w.q6) && gpu::q6_dp4a_enabled())
             return gpu::gemv_q6_dp4a_prequant(w.q6, *x_q8, y, 1u, s, err);
         return gpu::gemv_q6(w.q6, x_in, y, s, err);
     }
@@ -207,7 +221,8 @@ bool Mistral5Engine::linear(const Matrix& w, const float* x, float* y, uint32_t 
         if (w.nvfp4.data)
             return gpu::gemv_nvfp4_batch_exact(w.nvfp4, x_in, y, n, s, err);
         if (w.q6.blocks) {
-            if (n <= 8u && x_q8 && x_q8->q && !w.rht128 && !gpu::q6_is_bitplane(w.q6) && gpu::q6_dp4a_enabled())
+            if (n <= 8u && x_q8 && x_q8->q && !w.rht128 && !gpu::q6_is_bitplane(w.q6) &&
+                !gpu::q6_is_colmajor(w.q6) && gpu::q6_dp4a_enabled())
                 return gpu::gemv_q6_dp4a_prequant(w.q6, *x_q8, y, n, s, err);
             return gpu::gemv_q6_batch_exact(w.q6, x_in, y, n, s, err);
         }
@@ -468,6 +483,7 @@ bool Mistral5Engine::route_hybrid_verify(uint32_t base, uint32_t layer, uint32_t
 
         const uint8_t* ram_mask_ptr = nullptr;
         if (three_tier_compact_) {
+            (void)tier_mgr_.drain_ready_l3_lookahead();
             for (uint32_t e = 0u; e < E; ++e)
                 ram_resident_mask_[e] = (tier_mgr_.tier_of(base + e) == extensa::kit::ExpertTier::Ram) ? 1u : 0u;
             ram_mask_ptr = ram_resident_mask_.data();
@@ -709,6 +725,23 @@ bool Mistral5Engine::route_hybrid_verify(uint32_t base, uint32_t layer, uint32_t
                     }
                 }
             }
+        }
+    }
+
+    if (three_tier_compact_ && single_tile && layer < cfg_.num_moe_layers) {
+        sc.record_layer_picks(layer, ids_.data(), n * k);
+        if (tier_mgr_.l3_lookahead_active() && layer + 3u < cfg_.num_moe_layers &&
+            layer + 3u < DecodeRoundScratch::kMaxLookaheadLayers && sc.prev_layer_cnt[layer + 3u] > 0u) {
+            (void)tier_mgr_.submit_l3_lookahead(layer + 3u, sc.prev_layer_ids[layer + 3u].data(),
+                                                sc.prev_layer_cnt[layer + 3u]);
+        }
+        if (!cpu_pending_ && n <= 2u && layer + 1u < cfg_.num_moe_layers &&
+            layer + 1u < DecodeRoundScratch::kMaxLookaheadLayers && sc.prev_layer_cnt[layer + 1u] > 0u) {
+            const uint8_t* warm_recs[8]{};
+            const uint32_t nw = tier_mgr_.collect_l1_warm_records(
+                layer + 1u, sc.prev_layer_ids[layer + 1u].data(), sc.prev_layer_cnt[layer + 1u], n, warm_recs, 8u);
+            if (nw > 0u)
+                cpu_.set_warm_list(warm_recs, nw);
         }
     }
 
@@ -993,8 +1026,26 @@ bool Mistral5Engine::pump_doorbell_layers(size_t begin, size_t end, uint32_t n, 
         const float* weights_ptr = doorbell_.host_weights(layer);
         const uint32_t miss_pairs = route_hdr->miss_pair_count;
 
-        // 2. Update B7 LRFU tier statistics (and clean hook point for L-3/L-1 lookahead integration).
+        // 2. Non-blocking L-3 NVMe->RAM drain (1 atomic acquire when idle) + B7 LRFU tier stats.
+        (void)tier_mgr_.drain_ready_l3_lookahead();
         tier_mgr_.classify_layer_picks(layer, ids_ptr, pairs, sc.vram_hits, sc.ram_hits, sc.ssd_misses);
+        sc.record_layer_picks(layer, ids_ptr, pairs);
+
+        auto issue_layer_lookahead = [&]() {
+            if (tier_mgr_.l3_lookahead_active() && layer + 3u < cfg_.num_moe_layers &&
+                layer + 3u < DecodeRoundScratch::kMaxLookaheadLayers && sc.prev_layer_cnt[layer + 3u] > 0u) {
+                (void)tier_mgr_.submit_l3_lookahead(layer + 3u, sc.prev_layer_ids[layer + 3u].data(),
+                                                    sc.prev_layer_cnt[layer + 3u]);
+            }
+            if (n <= 2u && layer + 1u < cfg_.num_moe_layers &&
+                layer + 1u < DecodeRoundScratch::kMaxLookaheadLayers && sc.prev_layer_cnt[layer + 1u] > 0u) {
+                const uint8_t* warm_recs[8]{};
+                const uint32_t nw = tier_mgr_.collect_l1_warm_records(
+                    layer + 1u, sc.prev_layer_ids[layer + 1u].data(), sc.prev_layer_cnt[layer + 1u], n, warm_recs, 8u);
+                if (nw > 0u)
+                    cpu_.set_warm_list(warm_recs, nw);
+            }
+        };
 
         const uint32_t hit_pairs = (pairs >= miss_pairs) ? (pairs - miss_pairs) : 0u;
         stats_.expert_cache_hits += hit_pairs;
@@ -1002,9 +1053,11 @@ bool Mistral5Engine::pump_doorbell_layers(size_t begin, size_t end, uint32_t n, 
         stats_.decode_expert_hits += hit_pairs;
         stats_.decode_expert_misses += miss_pairs;
 
-        // 100% VRAM hit layer: GPU bypassed the doorbell spin-wait, so advance immediately to next layer.
-        if (miss_pairs == 0u)
+        // 100% VRAM hit layer: GPU bypassed the doorbell spin-wait, so issue lookahead and advance immediately.
+        if (miss_pairs == 0u) {
+            issue_layer_lookahead();
             continue;
+        }
 
         // 3. Pure host CPU miss evaluation — ZERO CUDA API calls allowed while GPU waits on bell!
         for (uint32_t e = 0u; e < E; ++e)
@@ -1079,6 +1132,7 @@ bool Mistral5Engine::pump_doorbell_layers(size_t begin, size_t end, uint32_t n, 
 
         // 4. Release-store bell_seq = gen so GPU's ld.acquire.sys wakes and reads coherent y_cpu_dst.
         std::atomic_ref<uint32_t>(bell_hdr->bell_seq).store(gen, std::memory_order_release);
+        issue_layer_lookahead();
 
         if (std::atomic_ref<uint32_t>(ctrl->gpu_timeout).load(std::memory_order_acquire) != 0u) {
             err = "doorbell GPU timeout at layer " + std::to_string(ctrl->timeout_layer);
@@ -1711,6 +1765,8 @@ void Mistral5Engine::abort_routes() {
         cpu_pending_ = false;
         round_scratch().finish_cpu_timer();
     }
+    if (three_tier_compact_)
+        cpu_.clear_warm_list();
     if (doorbell_.is_doorbell_ready() || doorbell_.is_promote_ready()) {
         // First unblock any GPU doorbell waiters so promote_ready_event on stream_ can complete.
         if (doorbell_.host_ctrl() != nullptr) {
@@ -1796,7 +1852,18 @@ bool Mistral5Engine::finish_moe(const Block& b, uint32_t n, std::string& err, si
     if (cpu_pending_) {
         cpu_.wait();
         cpu_pending_ = false;
-        round_scratch().finish_cpu_timer();
+        auto& sc = round_scratch();
+        sc.finish_cpu_timer();
+        if (three_tier_compact_ && &b != &mtp_ && n <= 2u && moe_layer != UINT32_MAX &&
+            moe_layer + 1u < cfg_.num_moe_layers && moe_layer + 1u < DecodeRoundScratch::kMaxLookaheadLayers &&
+            sc.prev_layer_cnt[moe_layer + 1u] > 0u) {
+            const uint8_t* warm_recs[8]{};
+            const uint32_t nw = tier_mgr_.collect_l1_warm_records(
+                moe_layer + 1u, sc.prev_layer_ids[moe_layer + 1u].data(), sc.prev_layer_cnt[moe_layer + 1u], n,
+                warm_recs, 8u);
+            if (nw > 0u)
+                cpu_.set_warm_list(warm_recs, nw);
+        }
         if (!cuda_copy_h2d_async(cpu_out_, partial_.data(), 4ull * n * layout_.latent_dim, stream_, err))
             return false;
         cpu = cpu_out_;
@@ -2241,6 +2308,11 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
         if (dflash2_active_ && !record_dflash2_final_tap(trunk_, n, err))
             return false;
         if (verifying_) {
+            if (three_tier_compact_) {
+                cpu_.clear_warm_list();
+                (void)tier_mgr_.drain_ready_l3_lookahead();
+                tier_mgr_.observe_round_ssd_misses(round_ssd_misses_, n);
+            }
             const bool ok = serve_routes(0, true, err) &&
                             (!logits || linear(head_, trunk_, device_logits_, n, err, stream_, &head_q8)) &&
                             drain_pending_promotions(err);
@@ -2260,6 +2332,12 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
     } else if (logits && (!readout(h_ + 3ull * (n - 1) * d, x_, 1) ||
                           !linear(head_, x_, device_logits_, 1, err, stream_, &head_q8)))
         return false;
+    if (three_tier_compact_) {
+        cpu_.clear_warm_list();
+        (void)tier_mgr_.drain_ready_l3_lookahead();
+        if (n == 1u)
+            tier_mgr_.observe_round_ssd_misses(round_ssd_misses_, n);
+    }
     if (!guard.finish(serve_routes(0, true, err) && drain_pending_promotions(err)))
         return false;
     history_.insert(history_.end(), tokens.begin(), tokens.end());
@@ -2341,7 +2419,11 @@ bool Mistral5Engine::can_gpu_topk_sample(const SamplingParams& p) const {
 }
 
 bool Mistral5Engine::lmhead_topk_unscreened(const float* x, uint32_t batch, uint32_t top_k, int32_t* out_ids,
-                                            float* out_vals, std::string& err) {
+                                            float* out_vals, std::string& err, float min_p_delta) {
+    if (gpu::q6_is_bitplane(head_.q6)) {
+        return gpu::gemv_q6_lmhead_screened_topk_batch(head_.q6, x, batch, top_k, screen_, out_ids, out_vals,
+                                                       stream_, err, nullptr, min_p_delta);
+    }
     for (uint32_t off = 0u; off < batch; off += 8u) {
         const uint32_t n = std::min<uint32_t>(8u, batch - off);
         if (!gpu::gemv_q6_lmhead_topk_batch(head_.q6, x + size_t(off) * head_.cols, n, top_k, screen_,
@@ -2457,7 +2539,10 @@ bool Mistral5Engine::forward_token_and_sample(int32_t id, const SamplingParams& 
             return false;
         const uint32_t topk_k =
             std::min<uint32_t>(p.top_k > 0 ? static_cast<uint32_t>(p.top_k) : kSampleTopK, cfg_.vocab_size);
-        if (!lmhead_topk_unscreened(h_out, 1u, topk_k, routes_, route_w_, err) ||
+        const float min_p_delta = (min_p_ > 0.0f && p.temperature > 0.0f)
+                                      ? (p.temperature * std::log(min_p_))
+                                      : -std::numeric_limits<float>::infinity();
+        if (!lmhead_topk_unscreened(h_out, 1u, topk_k, routes_, route_w_, err, min_p_delta) ||
             !cuda_copy_d2h_async(topk_ids_.data(), routes_, sizeof(int32_t) * topk_k, stream_, err) ||
             !cuda_copy_d2h_async(topk_vals_.data(), route_w_, sizeof(float) * topk_k, stream_, err) ||
             !finish_sync(err))
@@ -2845,11 +2930,16 @@ bool Mistral5Engine::verify(std::span<const int32_t> window, const SamplingParam
     bool ok = run(window, need_full_logits, err);
     if (ok && argmax)
         ok = greedy(trunk_, static_cast<uint32_t>(window.size()), err);
-    else if (ok && gpu_topk)
-        ok = lmhead_topk_unscreened(trunk_, static_cast<uint32_t>(window.size()), topk_k, routes_, route_w_, err) &&
+    else if (ok && gpu_topk) {
+        const float min_p_delta = (min_p_ > 0.0f && p.temperature > 0.0f)
+                                      ? (p.temperature * std::log(min_p_))
+                                      : -std::numeric_limits<float>::infinity();
+        ok = lmhead_topk_unscreened(trunk_, static_cast<uint32_t>(window.size()), topk_k, routes_, route_w_, err,
+                                    min_p_delta) &&
              cuda_copy_d2h_async(topk_ids_.data(), routes_, sizeof(int32_t) * window.size() * topk_k, stream_, err) &&
              cuda_copy_d2h_async(topk_vals_.data(), route_w_, sizeof(float) * window.size() * topk_k, stream_, err) &&
              finish_sync(err);
+    }
     verifying_ = false;
     if (!ok)
         return false;
@@ -2960,8 +3050,12 @@ bool Mistral5Engine::verify_dflash2(std::span<const int32_t> window, const Sampl
     bool ok = run(window, need_full_logits, err);
     if (ok && use_screen_argmax)
         ok = greedy(trunk_, V, err);
-    else if (ok && use_gpu_topk)
-        ok = lmhead_topk_unscreened(trunk_, V, topk_k, routes_, route_w_, err);
+    else if (ok && use_gpu_topk) {
+        const float min_p_delta = (min_p_ > 0.0f && p.temperature > 0.0f)
+                                      ? (p.temperature * std::log(min_p_))
+                                      : -std::numeric_limits<float>::infinity();
+        ok = lmhead_topk_unscreened(trunk_, V, topk_k, routes_, route_w_, err, min_p_delta);
+    }
     verifying_ = false;
     if (!ok)
         return false;

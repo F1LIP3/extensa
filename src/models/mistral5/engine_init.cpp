@@ -1231,6 +1231,33 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
         (!upload(gdp_conv_ptrs, gdp_conv_ptrs_) || !upload(gdp_alog_ptrs, gdp_alog_ptrs_) ||
          !upload(gdp_dt_ptrs, gdp_dt_ptrs_)))
         return false;
+    // Opt-in coalesced col-major ReLU^2 sparse-W2 repack (EXTENSA_M5_SPARSE_W2=1; zero extra VRAM, 0.000 KLD).
+    if (m5_sparse_down_enabled()) {
+        // GPU quantization runs on the default stream, which does not order kernels on stream_.
+        if (!cuda_sync(err))
+            return false;
+        auto repack_relu2_w2 = [&](const TensorInfo* info, Matrix& w) -> bool {
+            if (!info || !is_relu2_down_proj_tensor(info->name) || w.rht128)
+                return true;
+            if (w.q6.blocks && (w.q6.rows & 3u) == 0u && (w.q6.cols & 1023u) == 0u)
+                return gpu::q6_repack_colmajor_inplace(w.q6, stream_, err);
+            if (w.nvfp4.data && (w.nvfp4.rows & 1u) == 0u && (w.nvfp4.cols & 15u) == 0u)
+                return gpu::nvfp4_repack_colmajor_inplace(w.nvfp4, stream_, err);
+            return true;
+        };
+        for (size_t j = 0; j < blocks_.size(); ++j) {
+            const auto& desc = cfg_.blocks[j];
+            const TensorInfo* w2_info = (desc.ffn == FfnKind::Dense) ? r.blocks[j].dense_w2.weight
+                                      : (desc.ffn == FfnKind::Moe)   ? r.blocks[j].moe.shared_w2.weight
+                                                                     : nullptr;
+            if (!repack_relu2_w2(w2_info, blocks_[j].w2))
+                return false;
+        }
+        if (plan_.mtp_enabled && !r.mtp_layers.empty()) {
+            if (!repack_relu2_w2(r.mtp_layers.front().moe.shared_w2.weight, mtp_.w2))
+                return false;
+        }
+    }
     return true;
 }
 
@@ -1422,10 +1449,17 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
     const uint32_t route = k * window_rows();
 
     // Size the expert cache against live free VRAM (post CUDA/cuBLAS/DFlash2/Hot-K MTP allocations).
+    // When EXTENSA_M5_DOORBELL_GRAPH=1 is explicitly opted-in on <= 12.5 GiB GPUs, reserve 48 MiB
+    // so bounded CUDA graph capture clears min_free_floor even at default --vram-headroom (0 MiB delta when off).
     uint64_t vram_free = 0, vram_total = 0;
     if (!query_vram_usage(vram_free, vram_total, err))
         return false;
-    const uint64_t runtime = vram_total < (23ull << 30) ? 0 : (64ull << 20);
+    const char* db_env = std::getenv("EXTENSA_M5_DOORBELL_GRAPH");
+    const bool db_explicit_on = (db_env != nullptr && *db_env != '\0' && std::atoi(db_env) != 0);
+    const uint64_t runtime =
+        vram_total < (23ull << 30)
+            ? ((db_explicit_on && vram_total <= (12ull << 30) + (512ull << 20)) ? (48ull << 20) : 0ull)
+            : (64ull << 20);
     const uint64_t usable = vram_free - std::min(vram_free, opts.headroom_bytes + runtime);
     if (plan_.expert_cache_vram_bytes > usable) {
         plan_.expert_cache_slots = static_cast<uint32_t>(usable / plan_.expert_slot_bytes);
@@ -2684,6 +2718,8 @@ bool Mistral5Engine::configure_prefix_cache(const DiskPrefixCacheOptions& disk_o
             self->cpu_.wait();
             self->cpu_pending_ = false;
         }
+        if (self->doorbell_.promote_in_flight && !self->drain_pending_promotions(e))
+            return false;
         if (!cuda_stream_sync(self->copy_stream_, e) || !cuda_stream_sync(self->moe_aux_stream_, e) ||
             !cuda_stream_sync(self->evict_stream_, e))
             return false;
@@ -2696,6 +2732,19 @@ bool Mistral5Engine::configure_prefix_cache(const DiskPrefixCacheOptions& disk_o
         self->logits_valid_ = false;
         self->mtp_kv_ring_len_ = 0u;
         self->mtp_kv_ring_base_pos_ = 0u;
+        if (self->three_tier_compact_) {
+            self->cpu_.clear_warm_list();
+            self->tier_mgr_.cancel_and_drain_l3_lookahead();
+            if (self->tier_mgr_.vacated_vram_count() > 0u) {
+                std::string rerr;
+                self->tier_mgr_.set_refill_ssd_cap_override(0u);
+                (void)self->finish_3tier_bulk_refill(rerr);
+                if (self->tier_mgr_.vacated_vram_count() > 0u)
+                    self->tier_mgr_.finish_post_ingest_refill();
+                self->pending_post_ingest_refill_ = false;
+                self->post_ingest_decode_tokens_ = 0u;
+            }
+        }
         if (self->dflash2_active_ && self->dflash2_ && !self->dflash2_->reset(self->stream_, e))
             return false;
         if (self->cfg_.num_gdp_layers &&

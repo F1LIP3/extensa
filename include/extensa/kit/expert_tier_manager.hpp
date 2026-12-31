@@ -117,7 +117,8 @@ public:
                           std::vector<uint32_t>& out_resident_gids,
                           std::span<const uint32_t> gid_last_hit_round = {},
                           uint32_t current_round = 0u,
-                          uint32_t lock_rounds = 0u) const;
+                          uint32_t lock_rounds = 0u,
+                          std::span<const uint32_t> protected_gids = {}) const;
 
 private:
     static constexpr uint32_t kMaxChunksPerClass = 16382u;
@@ -574,7 +575,10 @@ public:
                                      std::string& err);
 
     // Admit an already-encoded compact record into RAM tier (used by prefill retain or tests).
-    uint32_t admit_compact_to_ram(uint32_t gid, const uint8_t* compact_rec, size_t compact_bytes);
+    uint32_t admit_compact_to_ram(uint32_t gid,
+                                  const uint8_t* compact_rec,
+                                  size_t compact_bytes,
+                                  std::span<const uint32_t> protected_gids = {});
 
     // Idle-tail VRAM promotion planner (`promote_tail`): picks hottest RAM experts whose LRFU
     // score beats the coldest unlocked VRAM victim by `promote_hysteresis`.
@@ -692,7 +696,9 @@ public:
 private:
     struct AsyncLookaheadWorker;
 
-    bool evict_one_ram_victim(uint32_t min_class = 0u, bool allow_locked_fallback = true);
+    bool evict_one_ram_victim(uint32_t min_class = 0u,
+                              bool allow_locked_fallback = true,
+                              std::span<const uint32_t> protected_gids = {});
     bool evict_specific_ram_gid(uint32_t victim_gid);
     void bump_lrfu(uint32_t gid) noexcept;
     void quiesce_warm_list() noexcept;
