@@ -17,17 +17,6 @@ namespace extensa::os_compat {
 
 namespace {
 
-std::string strip_trailing_separators(const std::string& path) {
-    std::string out = path;
-    while (out.size() > 1u && (out.back() == '/' || out.back() == '\\')) {
-#ifdef _WIN32
-        if (out.size() == 3u && out[1] == ':') break;
-#endif
-        out.pop_back();
-    }
-    return out;
-}
-
 bool parse_strict_unsigned_digits(std::string_view sv, uint64_t& out) {
     if (sv.empty()) return false;
     uint64_t val = 0u;
@@ -160,6 +149,30 @@ void fsync_directory(const std::string&) {}
 
 #endif  // _WIN32
 
+std::string strip_trailing_path_separators(std::string path) {
+#ifdef _WIN32
+    auto is_sep = [](char ch) { return ch == '/' || ch == '\\'; };
+    auto is_drive_letter = [](char ch) {
+        return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+    };
+    while (path.size() > 1u && is_sep(path.back())) {
+        if (path.size() == 3u && is_drive_letter(path[0]) && path[1] == ':') break;
+        if (path.size() == 2u && path[0] == '\\' && path[1] == '\\') break;
+        if (path.size() == 7u && path[0] == '\\' && path[1] == '\\' &&
+            (path[2] == '?' || path[2] == '.') && path[3] == '\\' &&
+            is_drive_letter(path[4]) && path[5] == ':') {
+            break;
+        }
+        path.pop_back();
+    }
+#else
+    while (path.size() > 1u && path.back() == '/') {
+        path.pop_back();
+    }
+#endif
+    return path;
+}
+
 bool parse_recognized_tmp_filename(std::string_view name,
                                    std::span<const std::string_view> recognized_base_suffixes,
                                    int64_t* out_pid) {
@@ -201,7 +214,7 @@ void remove_stale_tmp_files_in_dir(const std::string& dir,
                                    std::span<const std::string_view> recognized_base_suffixes) {
     if (dir.empty() || recognized_base_suffixes.empty()) return;
     namespace fs = std::filesystem;
-    const std::string clean_dir = strip_trailing_separators(dir);
+    const std::string clean_dir = strip_trailing_path_separators(dir);
     std::error_code ec;
     const auto dir_st = fs::symlink_status(clean_dir, ec);
     if (ec || fs::is_symlink(dir_st) || !fs::is_directory(dir_st)) return;

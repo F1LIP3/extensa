@@ -25,6 +25,12 @@ FileStatResult stat_regular_file(const std::string& path, uint64_t& out_size, in
 bool get_file_stat(const std::string& path, uint64_t& out_size, int64_t& out_mtime_ns);
 bool default_query_free_space(const std::string& dir, uint64_t& out_avail_bytes);
 
+// Strip trailing native path separators while preserving filesystem roots.
+// On POSIX, strips only trailing '/' (preserving bare "/" and literal trailing '\' characters).
+// On Windows, strips trailing '/' and '\' (preserving roots "/", "\", drive roots like "C:\",
+// bare UNC prefix "\\", and extended drive roots like "\\?\C:\").
+std::string strip_trailing_path_separators(std::string path);
+
 // Match `<base>.tmp.<pid>.<seq>` where `<base>` does not contain ".tmp.", ends with one of
 // `recognized_base_suffixes` (with at least one leading character before the suffix), and
 // `<pid>` and `<seq>` are strictly non-empty unsigned decimal integers with no trailing text.

@@ -46,17 +46,6 @@ bool has_filename_suffix(const std::string& name, const char* suffix, size_t suf
            name.compare(name.size() - suffix_len, suffix_len, suffix, suffix_len) == 0;
 }
 
-std::string strip_trailing_separators(const std::string& path) {
-    std::string out = path;
-    while (out.size() > 1u && (out.back() == '/' || out.back() == '\\')) {
-#ifdef _WIN32
-        if (out.size() == 3u && out[1] == ':') break;
-#endif
-        out.pop_back();
-    }
-    return out;
-}
-
 bool is_recognized_root_cache_filename(const std::string& name) {
     if (name.find(".tmp.") != std::string::npos) return false;
     return has_filename_suffix(name, ".ecpk", 5u) || has_filename_suffix(name, ".exlg", 5u);
@@ -194,7 +183,7 @@ bool DiskPrefixCache::clear_directory_recognized_files(const std::string& dir,
     if (out_pages_removed) *out_pages_removed = 0u;
     if (dir.empty()) return true;
     namespace fs = std::filesystem;
-    const std::string check_dir = strip_trailing_separators(dir);
+    const std::string check_dir = extensa::os_compat::strip_trailing_path_separators(dir);
 
     std::error_code dir_ec;
     const auto dir_st = fs::symlink_status(check_dir, dir_ec);
@@ -237,7 +226,7 @@ bool DiskPrefixCache::clear_directory_recognized_files(const std::string& dir,
 
     // Delete strictly recognized root cache files (.ecpk, .exlg); preserve all unrelated files.
     std::error_code it_ec;
-    for (const auto& ent : fs::directory_iterator(dir, it_ec)) {
+    for (const auto& ent : fs::directory_iterator(check_dir, it_ec)) {
         if (it_ec) break;
         std::error_code st_ec;
         const auto est = ent.symlink_status(st_ec);
@@ -292,7 +281,7 @@ bool DiskPrefixCache::clear_directory_recognized_files(const std::string& dir,
 
     // Residual verification pass: confirm no recognized cache files remain under dir or dir/pages.
     std::error_code vit_ec;
-    for (const auto& ent : fs::directory_iterator(dir, vit_ec)) {
+    for (const auto& ent : fs::directory_iterator(check_dir, vit_ec)) {
         if (vit_ec) break;
         std::error_code st_ec;
         const auto est = ent.symlink_status(st_ec);
@@ -605,7 +594,7 @@ bool DiskPrefixCache::open(const DiskPrefixCacheOptions& opts,
 
     namespace fs = std::filesystem;
     std::error_code ec;
-    const std::string check_dir = strip_trailing_separators(opts_.dir);
+    const std::string check_dir = extensa::os_compat::strip_trailing_path_separators(opts_.dir);
     {
         std::error_code dst_ec;
         const auto dst_st = fs::symlink_status(check_dir, dst_ec);

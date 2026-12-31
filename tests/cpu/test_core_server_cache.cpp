@@ -2131,6 +2131,184 @@ void test_disk_prefix_cache() {
             dc_live.close();
         }
 #endif
+
+        // Case G: Shared os_compat::strip_trailing_path_separators unit test + POSIX sibling "cache" vs "cache\\"
+        // regression (trailing backslash is a valid POSIX filename char and must never redirect to sibling "cache").
+        {
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("").empty());
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("/") == "/");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("///") == "/");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("/tmp/cache") == "/tmp/cache");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("/tmp/cache/") == "/tmp/cache");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("/tmp/cache///") == "/tmp/cache");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("cache/") == "cache");
+#ifndef _WIN32
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("cache\\") == "cache\\");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("/tmp/cache\\") == "/tmp/cache\\");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("/tmp/cache\\\\") == "/tmp/cache\\\\");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("/tmp/cache\\/") == "/tmp/cache\\");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("/tmp/cache\\///") == "/tmp/cache\\");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("\\") == "\\");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("\\/") == "\\");
+
+            // POSIX regression: sibling directories "cache" and "cache\\" with recognized files in BOTH.
+            const fs::path bs_root = root / "backslash-sibling-regression";
+            const fs::path sib_plain = bs_root / "cache";
+            const fs::path sib_bs = bs_root / "cache\\";
+            fs::create_directories(sib_plain / "pages");
+            fs::create_directories(sib_bs / "pages");
+            EXTENSA_ASSERT(!fs::equivalent(sib_plain, sib_bs));
+
+            const fs::path plain_ecpk = sib_plain / "keep-sib.ecpk";
+            const fs::path plain_exlg = sib_plain / "keep-sib.exlg";
+            const fs::path plain_kvpg = sib_plain / "pages" / "0123456789abcdef-8192.kvpg";
+            const fs::path plain_stale_ecpk = sib_plain / "stale-sib.ecpk.tmp.99999999.1";
+            const fs::path plain_stale_kvpg = sib_plain / "pages" / "0123456789abcdef-8192.kvpg.tmp.99999999.1";
+            {
+                std::ofstream(plain_ecpk, std::ios::binary) << "plain-ecpk";
+                std::ofstream(plain_exlg, std::ios::binary) << "plain-exlg";
+                std::ofstream(plain_kvpg, std::ios::binary) << "plain-kvpg";
+                std::ofstream(plain_stale_ecpk, std::ios::binary) << "plain-stale-ecpk";
+                std::ofstream(plain_stale_kvpg, std::ios::binary) << "plain-stale-kvpg";
+            }
+
+            const auto assert_sibling_plain_untouched = [&]() {
+                auto read_all = [](const fs::path& p) {
+                    std::ifstream ifs(p, std::ios::binary);
+                    return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                };
+                EXTENSA_ASSERT(fs::exists(plain_ecpk) && read_all(plain_ecpk) == "plain-ecpk");
+                EXTENSA_ASSERT(fs::exists(plain_exlg) && read_all(plain_exlg) == "plain-exlg");
+                EXTENSA_ASSERT(fs::exists(plain_kvpg) && read_all(plain_kvpg) == "plain-kvpg");
+                EXTENSA_ASSERT(fs::exists(plain_stale_ecpk) && read_all(plain_stale_ecpk) == "plain-stale-ecpk");
+                EXTENSA_ASSERT(fs::exists(plain_stale_kvpg) && read_all(plain_stale_kvpg) == "plain-stale-kvpg");
+                EXTENSA_ASSERT(!fs::exists(sib_plain / ".extensa-cache.lock"));
+            };
+
+            const fs::path bs_stale_ecpk = sib_bs / "stale-bs.ecpk.tmp.99999999.1";
+            const fs::path bs_stale_kvpg = sib_bs / "pages" / "0123456789abcdef-8192.kvpg.tmp.99999999.1";
+            const fs::path bs_sidecar = sib_bs / "sidecar-bs.exlg";
+            const fs::path bs_keep = sib_bs / "keep-unrelated.txt";
+            {
+                std::ofstream(bs_stale_ecpk, std::ios::binary) << "bs-stale-ecpk";
+                std::ofstream(bs_stale_kvpg, std::ios::binary) << "bs-stale-kvpg";
+                std::ofstream(bs_sidecar, std::ios::binary) << "bs-sidecar";
+                std::ofstream(bs_keep, std::ios::binary) << "bs-keep";
+            }
+
+            // (1) DiskPrefixCache::open() + save() + clear() on "cache\\" locks/cleans/clears ONLY "cache\\".
+            DiskPrefixCacheOptions bs_opts = opts;
+            bs_opts.dir = sib_bs.string();
+            DiskPrefixCache dc_bs;
+            err.clear();
+            EXTENSA_ASSERT_MSG(dc_bs.open(bs_opts, ctx, err, abundant_space), err.c_str());
+            EXTENSA_ASSERT(fs::exists(sib_bs / ".extensa-cache.lock"));
+            EXTENSA_ASSERT(!fs::exists(bs_stale_ecpk));
+            EXTENSA_ASSERT(!fs::exists(bs_stale_kvpg));
+            assert_sibling_plain_untouched();
+
+            // Second concurrent open() on "cache\\" fails as locked on "cache\\", still never touching "cache".
+            {
+                DiskPrefixCache dc_bs_dup;
+                std::string dup_err;
+                EXTENSA_ASSERT(!dc_bs_dup.open(bs_opts, ctx, dup_err, abundant_space));
+                EXTENSA_ASSERT(!dup_err.empty());
+                assert_sibling_plain_untouched();
+            }
+
+            bool saved_bs = false;
+            EXTENSA_ASSERT_MSG(dc_bs.save(*cp_base, err, &saved_bs) && saved_bs, err.c_str());
+            EXTENSA_ASSERT(dc_bs.matching_checkpoint_count() == 1u && dc_bs.unique_page_count() == 2u);
+            err.clear();
+            EXTENSA_ASSERT_MSG(dc_bs.clear(&err), err.c_str());
+            EXTENSA_ASSERT(!fs::exists(bs_sidecar) && fs::exists(bs_keep));
+            for (const auto& ent : fs::directory_iterator(sib_bs)) {
+                const auto ext = ent.path().extension();
+                EXTENSA_ASSERT(ext != ".ecpk" && ext != ".exlg");
+            }
+            for (const auto& ent : fs::directory_iterator(sib_bs / "pages")) {
+                EXTENSA_ASSERT(ent.path().extension() != ".kvpg");
+            }
+            assert_sibling_plain_untouched();
+            dc_bs.close();
+
+            // (2) Direct clear_directory_recognized_files() and remove_stale_tmp_files_in_dir() on "cache\\"
+            //     and "cache\\/" clean ONLY "cache\\", leaving sibling "cache" 100% untouched.
+            for (const std::string& target_dir : {sib_bs.string(), sib_bs.string() + "/"}) {
+                const fs::path bs_ecpk = sib_bs / "direct-bs.ecpk";
+                const fs::path bs_exlg = sib_bs / "direct-bs.exlg";
+                const fs::path bs_kvpg = sib_bs / "pages" / "fedcba9876543210-16.kvpg";
+                const fs::path bs_tmp = sib_bs / "direct-stale.ecpk.tmp.99999999.1";
+                {
+                    std::ofstream(bs_ecpk, std::ios::binary) << "direct-ecpk";
+                    std::ofstream(bs_exlg, std::ios::binary) << "direct-exlg";
+                    std::ofstream(bs_kvpg, std::ios::binary) << "direct-kvpg";
+                    std::ofstream(bs_tmp, std::ios::binary) << "direct-tmp";
+                }
+                static constexpr std::string_view kRootSfx[] = {".ecpk", ".exlg"};
+                os_compat::remove_stale_tmp_files_in_dir(target_dir, kRootSfx);
+                EXTENSA_ASSERT(!fs::exists(bs_tmp));
+                assert_sibling_plain_untouched();
+
+                uint64_t pages_removed_bs = 0u;
+                err.clear();
+                EXTENSA_ASSERT_MSG(DiskPrefixCache::clear_directory_recognized_files(target_dir, err, &pages_removed_bs),
+                                   err.c_str());
+                EXTENSA_ASSERT(pages_removed_bs == 1u);
+                EXTENSA_ASSERT(!fs::exists(bs_ecpk) && !fs::exists(bs_exlg) && !fs::exists(bs_kvpg));
+                EXTENSA_ASSERT(fs::exists(bs_keep));
+                assert_sibling_plain_untouched();
+            }
+
+            // (3) Symlinked "cache\\" next to real sibling "cache" must be rejected as a symlink (never redirected).
+            {
+                const fs::path sym_bs_parent = bs_root / "sym-case";
+                const fs::path real_plain = sym_bs_parent / "cache";
+                const fs::path sym_bs_dir = sym_bs_parent / "cache\\";
+                const fs::path outside_target = bs_root / "outside-bs-target";
+                fs::create_directories(real_plain / "pages");
+                fs::create_directories(outside_target / "pages");
+                const fs::path outside_ecpk = outside_target / "victim.ecpk";
+                const fs::path outside_kvpg = outside_target / "pages" / "0123456789abcdef-16.kvpg";
+                const fs::path plain_file = real_plain / "real.ecpk";
+                {
+                    std::ofstream(outside_ecpk, std::ios::binary) << "victim-ecpk";
+                    std::ofstream(outside_kvpg, std::ios::binary) << "victim-kvpg";
+                    std::ofstream(plain_file, std::ios::binary) << "real-ecpk";
+                }
+                fs::create_directory_symlink(outside_target, sym_bs_dir);
+
+                DiskPrefixCacheOptions sym_bs_opts = opts;
+                sym_bs_opts.dir = sym_bs_dir.string();
+                DiskPrefixCache dc_sym_bs;
+                err.clear();
+                EXTENSA_ASSERT(!dc_sym_bs.open(sym_bs_opts, ctx, err, abundant_space));
+                EXTENSA_ASSERT(!err.empty());
+                err.clear();
+                EXTENSA_ASSERT(!DiskPrefixCache::clear_directory_recognized_files(sym_bs_dir.string(), err));
+                EXTENSA_ASSERT(!err.empty());
+                EXTENSA_ASSERT(fs::exists(outside_ecpk) && fs::exists(outside_kvpg) && fs::exists(plain_file));
+            }
+#else
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("\\") == "\\");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("\\\\") == "\\\\");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("C:\\") == "C:\\");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("C:/") == "C:/");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("C:\\\\") == "C:\\");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("C:///") == "C:/");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("C:\\/") == "C:\\");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("C:\\cache\\") == "C:\\cache");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("C:\\cache\\\\") == "C:\\cache");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("C:/cache//") == "C:/cache");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("C:\\cache\\/") == "C:\\cache");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("cache\\") == "cache");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("\\\\server\\share\\dir\\") ==
+                           "\\\\server\\share\\dir");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("\\\\?\\C:\\") == "\\\\?\\C:\\");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("\\\\?\\C:\\\\") == "\\\\?\\C:\\");
+            EXTENSA_ASSERT(os_compat::strip_trailing_path_separators("\\\\?\\C:\\cache\\") == "\\\\?\\C:\\cache");
+#endif
+        }
     }
 
     std::printf("[PASS] disk_prefix_cache (v3 dedup, lazy write-back, leaf flush, orphan GC, v1/v2 auto-purge, corrupt .kvpg recovery, safe clear & symlink guard OK)\n");
