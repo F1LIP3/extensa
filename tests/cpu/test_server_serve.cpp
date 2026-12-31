@@ -752,7 +752,7 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
     std::atomic<bool> cold{false}, fail_wake{false};
     hooks.ensure_awake = [&](std::string& err) -> ServeEngine* {
         if (cold) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(45));
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
             if (fail_wake) {
                 err = "injected cold load failure";
                 return nullptr;
@@ -869,7 +869,7 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
     // 1. Keepalives arrive before the first data frame during a slow prefill and never split a JSON frame.
     for (const auto& pr : protos) {
         mock.queue_tokens({'H', 'i', 261});
-        mock.slow_prefill_ms = 50;
+        mock.slow_prefill_ms = 160;
         const auto events = parse_sse(send_loopback_http(port, raw_request(pr)), pr.name);
         mock.slow_prefill_ms = 0;
         size_t keepalives = 0;
@@ -885,7 +885,7 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
 
     // 2. A prefill failure after the 200 is committed ends the stream with the protocol's terminal error event.
     for (const auto& pr : protos) {
-        mock.slow_prefill_ms = 25;
+        mock.slow_prefill_ms = 120;
         mock.fail_prefill = true;
         const auto events = parse_sse(send_loopback_http(port, raw_request(pr)), pr.name);
         mock.fail_prefill = false;
