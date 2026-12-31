@@ -135,7 +135,7 @@ std::string metrics_extra_json(size_t io_depth, size_t gpu_depth) {
     PerfAgg pa;
     std::deque<ReqRecord> ledger;
     perf::snapshot(pa, ledger);
-    const HwSnapshot& hw = hw_snapshot();
+    const HwSnapshot hw = hw_snapshot();
     std::string out;
     out.reserve(1024);
     out += ",\"queue\":{\"io\":";

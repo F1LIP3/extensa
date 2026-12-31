@@ -118,7 +118,7 @@ void hw_refresh_locked() {
 
 }  // namespace
 
-const HwSnapshot& hw_snapshot() {
+HwSnapshot hw_snapshot() {
     std::lock_guard<std::mutex> lk(g_hw_mu);
     const auto now = std::chrono::steady_clock::now();
     if (!g_hw_refresh_valid || now - g_hw_last_refresh >= std::chrono::milliseconds(1500)) {

@@ -16,7 +16,8 @@ struct HwSnapshot {
     uint64_t vram_total{0}, vram_used{0}, vram_free{0};
 };
 
-// Throttled (>=1.5 s) best-effort refresh; thread-safe; returns the last good snapshot.
-const HwSnapshot& hw_snapshot();
+// Throttled (>=1.5 s) best-effort refresh; thread-safe; returns a copy of the last good
+// snapshot (by value: the global is refreshed in place, so references must not outlive the call).
+HwSnapshot hw_snapshot();
 
 }  // namespace extensa::server
