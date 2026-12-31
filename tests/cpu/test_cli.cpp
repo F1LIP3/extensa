@@ -207,7 +207,8 @@ void test_cli_flag_parsing() {
     expect({"generate", model.string(), "--prompt", "hi"}, {"--json-object"}, 2,
            "unsupported Mistral 5 option", nullptr);
     {
-        const char* argv_img[] = {"extensa", "generate", model.c_str(), "--prompt", "hi", "--image", "img.png"};
+        const std::string model_img = model.string();
+        const char* argv_img[] = {"extensa", "generate", model_img.c_str(), "--prompt", "hi", "--image", "img.png"};
         const auto parsed_img = parse_cli_args(static_cast<int>(std::size(argv_img)), argv_img);
         EXTENSA_ASSERT(parsed_img.action == CliAction::Dispatch);
         EXTENSA_ASSERT(validate_cli_model_options(parsed_img.options, ModelArch::Mistral5) == nullptr);

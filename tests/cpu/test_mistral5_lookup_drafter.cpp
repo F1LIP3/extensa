@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -33,31 +34,33 @@ using extensa::models::mistral5::truncate_emission_at_stop;
 int g_failures = 0;
 
 // Sanitizer/debug builds compile at -O1/-O0 with heavy instrumentation; keep tight -O3
-// latency budgets in release builds and scale them under sanitizers.
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || !defined(__OPTIMIZE__)
-constexpr double kLatencyBudgetScale = 10.0;
+// latency budgets on bare-metal local runs and scale them under sanitizers or shared CI VMs.
+double latency_budget_scale() {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || (!defined(_MSC_VER) && !defined(__OPTIMIZE__))
+  return 10.0;
 #elif defined(__has_feature)
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
     __has_feature(undefined_behavior_sanitizer)
-constexpr double kLatencyBudgetScale = 10.0;
+  return 10.0;
 #else
-constexpr double kLatencyBudgetScale = 1.0;
+  return std::getenv("CI") != nullptr ? 5.0 : 1.0;
 #endif
 #else
-constexpr double kLatencyBudgetScale = 1.0;
+  return std::getenv("CI") != nullptr ? 5.0 : 1.0;
 #endif
+}
 
 #define CHECK(cond)                                                       \
   do {                                                                    \
     if (!(cond)) {                                                        \
-      std::printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);       \
+      std::fprintf(stderr, "  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
       ++g_failures;                                                       \
     }                                                                     \
   } while (0)
 
 void check_eq(const std::string& got, const std::string& want, int line) {
   if (got == want) return;
-  std::printf("  FAIL line %d\n    got:  %s\n    want: %s\n", line, got.c_str(), want.c_str());
+  std::fprintf(stderr, "  FAIL line %d\n    got:  %s\n    want: %s\n", line, got.c_str(), want.c_str());
   ++g_failures;
 }
 #define CHECK_EQ(got, want) check_eq((got), (want), __LINE__)
@@ -440,7 +443,7 @@ void test_periodic_stride_struct_ids() {
                 rounds, avg_tok_per_round, avg_us);
     CHECK(rounds >= 10);
     CHECK(avg_tok_per_round >= 18.0);
-    CHECK(avg_us < 30.0 * kLatencyBudgetScale);
+    CHECK(avg_us < 30.0 * latency_budget_scale());
   }
 
   // ---- Pattern 2: period-4 JSON array (P=4) ----
@@ -515,7 +518,7 @@ void test_periodic_stride_struct_ids() {
                 rounds, avg_tok_per_round, avg_us);
     CHECK(rounds >= 10);
     CHECK(avg_tok_per_round >= 18.0);
-    CHECK(avg_us < 30.0 * kLatencyBudgetScale);
+    CHECK(avg_us < 30.0 * latency_budget_scale());
   }
 }
 
@@ -582,7 +585,7 @@ void test_prose_negative() {
   }
   const double avg_us = total_us / calls;
   std::printf("  prose: %d calls, avg %.2f us/draft\n", calls, avg_us);
-  CHECK(avg_us < 20.0 * kLatencyBudgetScale);
+  CHECK(avg_us < 20.0 * latency_budget_scale());
 }
 
 // Adaptive budget controller: k scales 4 -> 16 -> 31 on consecutive full accepts (fast ramp:
@@ -703,8 +706,8 @@ void test_benchmark_16k() {
     std::printf("  bench A (16K structured): feed_prompt %.2f ms, draft avg %.2f us "
                 "(strategy %d, count %d)\n",
                 feed_ms, avg_us, strat, total / iters);
-    CHECK(feed_ms < 100.0 * kLatencyBudgetScale);
-    CHECK(avg_us < 50.0 * kLatencyBudgetScale);
+    CHECK(feed_ms < 100.0 * latency_budget_scale());
+    CHECK(avg_us < 50.0 * latency_budget_scale());
     CHECK(total / iters == 31);
   }
 
@@ -753,7 +756,7 @@ void test_benchmark_16k() {
         std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
     std::printf("  bench B (16K prose-like): draft avg %.2f us (strategy %d, avg count %.2f)\n",
                 avg_us, strat, static_cast<double>(total) / iters);
-    CHECK(avg_us < 50.0 * kLatencyBudgetScale);
+    CHECK(avg_us < 50.0 * latency_budget_scale());
   }
 }
 
@@ -1088,7 +1091,7 @@ void test_tekken_codec_latency() {
               all.size(), avg_us, strat, total / iters);
   CHECK(strat == static_cast<uint8_t>(LookupStrategy::kTable));
   CHECK(total / iters >= 12);
-  CHECK(avg_us < 30.0 * kLatencyBudgetScale);
+  CHECK(avg_us < 30.0 * latency_budget_scale());
 }
 
 // EOS emission truncation: a verify round that sampled past the stop token must end AT it.
