@@ -42,6 +42,7 @@ using extensa::ops::CpuMxfp4Isa;
 using extensa::ops::CpuMxfp4Pool;
 using extensa::ops::compact_mxfp4_decode_canonical;
 using extensa::ops::compact_mxfp4_encode;
+using extensa::ops::compact_mxfp4_encode_parts;
 using extensa::ops::compact_mxfp4_max_bytes;
 using extensa::ops::compact_mxfp4_validate;
 using extensa::ops::cpu_mxfp4_best_isa;
@@ -226,6 +227,592 @@ void test_compact_codec_roundtrip() {
         require(comp_mib < 3.05, "768x4096 compact record did not hit < 3.05 MiB target");
         // Verify truncated/corrupted buffer rejected by validate().
         require(!compact_mxfp4_validate(comp.data(), n - 64u), "truncated record passed validate()");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Independent Scalar Reference Codec + Bit-Exact SIMD Parity & Microbench
+// ---------------------------------------------------------------------------
+size_t ref_pack_scale_unit(uint8_t* dst, const uint8_t* vals, uint32_t num_vecs, uint32_t* out_w) {
+    const uint32_t total = num_vecs * 16u;
+    uint8_t seen[256]{};
+    uint8_t pal[17]{};
+    uint32_t n_distinct = 0u;
+    for (uint32_t i = 0u; i < total; ++i) {
+        const uint8_t v = vals[i];
+        if (!seen[v]) {
+            seen[v] = 1u;
+            if (n_distinct < 17u) pal[n_distinct] = v;
+            ++n_distinct;
+            if (n_distinct > 16u) break;
+        }
+    }
+    if (n_distinct <= 1u) {
+        dst[0] = 0u;
+        dst[1] = (total > 0u) ? vals[0] : 0u;
+        if (out_w) *out_w = 0u;
+        return 2u;
+    }
+    if (n_distinct > 16u) {
+        dst[0] = 8u;
+        std::memcpy(dst + 1u, vals, total);
+        if (out_w) *out_w = 8u;
+        return 1u + static_cast<size_t>(total);
+    }
+    for (uint32_t i = 1u; i < n_distinct; ++i) {
+        const uint8_t key = pal[i];
+        uint32_t j = i;
+        while (j > 0u && pal[j - 1u] > key) {
+            pal[j] = pal[j - 1u];
+            --j;
+        }
+        pal[j] = key;
+    }
+    uint32_t w = 1u;
+    while ((1u << w) < n_distinct) ++w;
+    const uint32_t np = 1u << w;
+    uint8_t inv[256]{};
+    for (uint32_t i = 0u; i < n_distinct; ++i) inv[pal[i]] = static_cast<uint8_t>(i);
+    dst[0] = static_cast<uint8_t>(w);
+    std::memcpy(dst + 1u, pal, n_distinct);
+    if (np > n_distinct) std::memset(dst + 1u + n_distinct, pal[n_distinct - 1u], np - n_distinct);
+    uint8_t* idx_dst = dst + 1u + np;
+    const uint32_t bpv = 2u * w;
+    for (uint32_t v = 0u; v < num_vecs; ++v) {
+        uint64_t bits = 0ull;
+        const uint8_t* row = vals + static_cast<size_t>(v) * 16u;
+        for (uint32_t l = 0u; l < 16u; ++l) bits |= static_cast<uint64_t>(inv[row[l]]) << (w * l);
+        std::memcpy(idx_dst + static_cast<size_t>(v) * bpv, &bits, bpv);
+    }
+    if (out_w) *out_w = w;
+    return 1u + static_cast<size_t>(np) + static_cast<size_t>(bpv) * num_vecs;
+}
+
+size_t ref_unpack_scale_unit(const uint8_t* src, uint32_t num_vecs, uint8_t* dst) {
+    const uint32_t w = src[0];
+    const uint32_t total = num_vecs * 16u;
+    if (w == 0u) {
+        std::memset(dst, src[1], total);
+        return 2u;
+    }
+    if (w == 8u) {
+        std::memcpy(dst, src + 1u, total);
+        return 1u + static_cast<size_t>(total);
+    }
+    const uint32_t np = 1u << w;
+    const uint8_t* pal = src + 1u;
+    const uint8_t* idx = pal + np;
+    const uint32_t mask = np - 1u;
+    const uint32_t bpv = 2u * w;
+    for (uint32_t v = 0u; v < num_vecs; ++v) {
+        uint64_t bits = 0ull;
+        std::memcpy(&bits, idx + static_cast<size_t>(v) * bpv, bpv);
+        uint8_t* out = dst + static_cast<size_t>(v) * 16u;
+        for (uint32_t l = 0u; l < 16u; ++l) out[l] = pal[(bits >> (w * l)) & mask];
+    }
+    return 1u + static_cast<size_t>(np) + static_cast<size_t>(bpv) * num_vecs;
+}
+
+size_t ref_encode_parts_scalar(const uint8_t* first_nib, const uint8_t* first_sc,
+                               const uint8_t* second_nib, const uint8_t* second_sc,
+                               uint32_t latent_dim, uint32_t inter_dim,
+                               std::vector<uint8_t>& out_buf,
+                               CompactMxfp4EncodeInfo* out_info) {
+    auto align64 = [](size_t x) { return (x + 63u) & ~size_t{63u}; };
+    auto rd_nib = [](const uint8_t* p, uint32_t idx) -> uint8_t {
+        const uint8_t b = p[idx >> 1];
+        return (idx & 1u) == 0u ? (b & 0x0Fu) : (b >> 4);
+    };
+    const uint32_t n_tasks = inter_dim / 64u;
+    const uint32_t nb1 = latent_dim >> 5;
+    const uint32_t nb2 = inter_dim >> 5;
+    const size_t row1_bytes = latent_dim >> 1;
+    const size_t row2_bytes = inter_dim >> 1;
+    const size_t col_stride = latent_dim >> 1;
+
+    out_buf.assign(compact_mxfp4_max_bytes(latent_dim, inter_dim), 0u);
+    uint8_t* dst = out_buf.data();
+
+    std::vector<uint8_t> live_flag(inter_dim, 0u);
+    for (uint32_t o = 0u; o < latent_dim; ++o) {
+        const uint8_t* row = second_nib + static_cast<size_t>(o) * row2_bytes;
+        for (size_t i = 0u; i < row2_bytes; ++i) {
+            if ((row[i] & 0x07u) != 0u) live_flag[2u * i] = 1u;
+            if ((row[i] & 0x70u) != 0u) live_flag[2u * i + 1u] = 1u;
+        }
+    }
+    std::vector<uint64_t> mask(n_tasks, 0ull);
+    std::vector<uint16_t> prefix(n_tasks + 1u, 0u);
+    std::vector<uint32_t> soff(n_tasks + 1u, 0u);
+    uint32_t n_live = 0u;
+    for (uint32_t u = 0u; u < n_tasks; ++u) {
+        uint64_t mu = 0ull;
+        for (uint32_t j = 0u; j < 64u; ++j) {
+            if (live_flag[u * 64u + j]) mu |= 1ull << j;
+        }
+        mask[u] = mu;
+        prefix[u] = static_cast<uint16_t>(n_live);
+        n_live += static_cast<uint32_t>(std::popcount(mu));
+    }
+    prefix[n_tasks] = static_cast<uint16_t>(n_live);
+
+    const uint32_t mask_off = sizeof(CompactMxfp4Header);
+    const uint32_t prefix_off = mask_off + n_tasks * 8u;
+    const uint32_t soff_off = static_cast<uint32_t>((prefix_off + (n_tasks + 1u) * 2u + 3u) & ~3u);
+    const uint32_t off1 = static_cast<uint32_t>(align64(soff_off + (n_tasks + 1u) * 4u));
+    const uint32_t off2 = static_cast<uint32_t>(align64(off1 + static_cast<size_t>(n_live) * col_stride));
+    const uint32_t scales_off = static_cast<uint32_t>(align64(off2 + static_cast<size_t>(n_live) * col_stride));
+
+    CompactMxfp4EncodeInfo info{};
+    info.n_live = n_live;
+    info.n_dead = inter_dim - n_live;
+
+    uint8_t* sc_base = dst + scales_off;
+    size_t sp = 0u;
+    std::vector<uint8_t> sc1_tmp(static_cast<size_t>(nb1) * 16u);
+    std::vector<uint8_t> sc2_tmp(latent_dim);
+    uint32_t live_rows[64];
+
+    for (uint32_t u = 0u; u < n_tasks; ++u) {
+        soff[u] = static_cast<uint32_t>(sp);
+        const uint64_t mu = mask[u];
+        const uint32_t n = static_cast<uint32_t>(prefix[u + 1u] - prefix[u]);
+        if (n == 0u) continue;
+        uint32_t idx = 0u;
+        for (uint32_t j = 0u; j < 64u; ++j) {
+            if ((mu >> j) & 1ull) live_rows[idx++] = u * 64u + j;
+        }
+        uint8_t* tc = dst + off1 + static_cast<size_t>(prefix[u]) * col_stride;
+        const uint32_t full = n >> 4;
+        const uint32_t pairs = full >> 1;
+        for (uint32_t gi = 0u; 16u * gi < n; ++gi) {
+            const uint32_t r = std::min<uint32_t>(16u, n - 16u * gi);
+            const bool paired = (gi < 2u * pairs);
+            uint8_t* gp = paired ? (tc + static_cast<size_t>(gi >> 1) * nb1 * 512u + 256u * (gi & 1u))
+                                 : (tc + static_cast<size_t>(gi) * nb1 * 256u);
+            const uint32_t tile_stride = paired ? 512u : (16u * r);
+            const uint32_t q_stride = 4u * r;
+            for (uint32_t b = 0u; b < nb1; ++b) {
+                uint8_t* tile = gp + static_cast<size_t>(b) * tile_stride;
+                for (uint32_t lr = 0u; lr < r; ++lr) {
+                    const uint32_t raw_row = live_rows[16u * gi + lr];
+                    const uint8_t* rw = first_nib + static_cast<size_t>(raw_row) * row1_bytes + 16u * b;
+                    sc1_tmp[16u * b + lr] = first_sc[static_cast<size_t>(raw_row) * nb1 + b];
+                    for (uint32_t q = 0u; q < 4u; ++q) {
+                        uint8_t* dst4 = tile + static_cast<size_t>(q) * q_stride + 4u * lr;
+                        const uint8_t* src4 = rw + 4u * q;
+                        dst4[0] = static_cast<uint8_t>((src4[0] & 0x0Fu) | ((src4[2] & 0x0Fu) << 4));
+                        dst4[1] = static_cast<uint8_t>((src4[0] >> 4) | (src4[2] & 0xF0u));
+                        dst4[2] = static_cast<uint8_t>((src4[1] & 0x0Fu) | ((src4[3] & 0x0Fu) << 4));
+                        dst4[3] = static_cast<uint8_t>((src4[1] >> 4) | (src4[3] & 0xF0u));
+                    }
+                }
+                for (uint32_t lr = r; lr < 16u; ++lr) sc1_tmp[16u * b + lr] = sc1_tmp[16u * b];
+            }
+            uint32_t w = 0u;
+            sp += ref_pack_scale_unit(sc_base + sp, sc1_tmp.data(), nb1, &w);
+            info.w1_width_hist[w]++;
+            info.w1_units++;
+        }
+        uint8_t* c2 = dst + off2 + static_cast<size_t>(prefix[u]) * col_stride;
+        const uint32_t n_chunks = latent_dim >> 5;
+        for (uint32_t j = 0u; j < n; ++j) {
+            const uint32_t h = live_rows[j];
+            uint8_t* col = c2 + static_cast<size_t>(j) * col_stride;
+            for (uint32_t c = 0u; c < n_chunks; ++c) {
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    const uint8_t lo = rd_nib(second_nib + static_cast<size_t>(32u * c + i) * row2_bytes, h);
+                    const uint8_t hi = rd_nib(second_nib + static_cast<size_t>(32u * c + 16u + i) * row2_bytes, h);
+                    col[16u * c + i] = static_cast<uint8_t>(lo | (hi << 4));
+                }
+            }
+        }
+        const uint32_t na = static_cast<uint32_t>(std::popcount(static_cast<uint32_t>(mu)));
+        const uint32_t nb = n - na;
+        const uint32_t v2 = latent_dim >> 4;
+        if (na > 0u) {
+            for (uint32_t o = 0u; o < latent_dim; ++o) sc2_tmp[o] = second_sc[static_cast<size_t>(o) * nb2 + 2u * u];
+            uint32_t w = 0u;
+            sp += ref_pack_scale_unit(sc_base + sp, sc2_tmp.data(), v2, &w);
+            info.w2_width_hist[w]++;
+            info.w2_units++;
+        }
+        if (nb > 0u) {
+            for (uint32_t o = 0u; o < latent_dim; ++o) sc2_tmp[o] = second_sc[static_cast<size_t>(o) * nb2 + 2u * u + 1u];
+            uint32_t w = 0u;
+            sp += ref_pack_scale_unit(sc_base + sp, sc2_tmp.data(), v2, &w);
+            info.w2_width_hist[w]++;
+            info.w2_units++;
+        }
+    }
+    soff[n_tasks] = static_cast<uint32_t>(sp);
+    const size_t total = align64(static_cast<size_t>(scales_off) + sp + 64u);
+    CompactMxfp4Header hdr{};
+    hdr.magic = extensa::ops::kCompactMxfp4Magic;
+    hdr.version = extensa::ops::kCompactMxfp4Version;
+    hdr.header_bytes = sizeof(CompactMxfp4Header);
+    hdr.latent_dim = latent_dim;
+    hdr.inter_dim = inter_dim;
+    hdr.total_bytes = static_cast<uint32_t>(total);
+    hdr.n_live = static_cast<uint16_t>(n_live);
+    hdr.n_dead = static_cast<uint16_t>(inter_dim - n_live);
+    hdr.mask_off = mask_off;
+    hdr.prefix_off = prefix_off;
+    hdr.soff_off = soff_off;
+    hdr.w1_off = off1;
+    hdr.w2_off = off2;
+    hdr.scales_off = scales_off;
+    hdr.scale_bytes = static_cast<uint32_t>(sp);
+    std::memcpy(dst, &hdr, sizeof(hdr));
+    std::memcpy(dst + mask_off, mask.data(), mask.size() * sizeof(uint64_t));
+    std::memcpy(dst + prefix_off, prefix.data(), prefix.size() * sizeof(uint16_t));
+    std::memcpy(dst + soff_off, soff.data(), soff.size() * sizeof(uint32_t));
+    out_buf.resize(total);
+    info.scale_bytes = sp;
+    info.total_bytes = total;
+    if (out_info) *out_info = info;
+    return total;
+}
+
+std::vector<uint8_t> ref_decode_canonical_scalar(const uint8_t* rec) {
+    CompactMxfp4Header hdr{};
+    std::memcpy(&hdr, rec, sizeof(hdr));
+    const uint32_t L = hdr.latent_dim, H = hdr.inter_dim;
+    const size_t slot_b = cpu_mxfp4_expert_slot_bytes(L, H);
+    std::vector<uint8_t> out(slot_b, 0u);
+    const uint32_t n_tasks = H / 64u, nb1 = L >> 5, nb2 = H >> 5, v2 = L >> 4;
+    const size_t b1 = static_cast<size_t>(H) * (L >> 1);
+    const size_t bs1 = static_cast<size_t>(H) * nb1;
+    const size_t b2 = static_cast<size_t>(L) * (H >> 1);
+    uint8_t* dst1 = out.data();
+    uint8_t* dst1_sc = dst1 + b1;
+    uint8_t* dst2 = dst1_sc + bs1;
+    uint8_t* dst2_sc = dst2 + b2;
+    std::vector<uint8_t> sc1_tmp(static_cast<size_t>(nb1) * 16u);
+    std::vector<uint8_t> sc2_tmp(L);
+    uint32_t live_rows[64];
+
+    for (uint32_t u = 0u; u < n_tasks; ++u) {
+        uint64_t mu = 0ull;
+        uint16_t p0 = 0u;
+        uint32_t so = 0u;
+        std::memcpy(&mu, rec + hdr.mask_off + 8u * u, 8u);
+        std::memcpy(&p0, rec + hdr.prefix_off + 2u * u, 2u);
+        std::memcpy(&so, rec + hdr.soff_off + 4u * u, 4u);
+        const uint32_t n = static_cast<uint32_t>(std::popcount(mu));
+        if (n == 0u) continue;
+        uint32_t idx = 0u;
+        for (uint32_t j = 0u; j < 64u; ++j) {
+            if ((mu >> j) & 1ull) live_rows[idx++] = u * 64u + j;
+        }
+        const uint8_t* tc = rec + hdr.w1_off + static_cast<size_t>(p0) * (L >> 1);
+        const uint8_t* sp = rec + hdr.scales_off + so;
+        const uint32_t pairs = (n >> 4) >> 1;
+        for (uint32_t gi = 0u; 16u * gi < n; ++gi) {
+            const uint32_t r = std::min<uint32_t>(16u, n - 16u * gi);
+            const bool paired = (gi < 2u * pairs);
+            const uint8_t* gp = paired ? (tc + static_cast<size_t>(gi >> 1) * nb1 * 512u + 256u * (gi & 1u))
+                                       : (tc + static_cast<size_t>(gi) * nb1 * 256u);
+            const uint32_t tile_stride = paired ? 512u : (16u * r);
+            const uint32_t q_stride = 4u * r;
+            sp += ref_unpack_scale_unit(sp, nb1, sc1_tmp.data());
+            for (uint32_t b = 0u; b < nb1; ++b) {
+                const uint8_t* tile = gp + static_cast<size_t>(b) * tile_stride;
+                for (uint32_t lr = 0u; lr < r; ++lr) {
+                    const uint32_t raw_row = live_rows[16u * gi + lr];
+                    uint8_t* rw = dst1 + static_cast<size_t>(raw_row) * (L >> 1) + 16u * b;
+                    dst1_sc[static_cast<size_t>(raw_row) * nb1 + b] = sc1_tmp[16u * b + lr];
+                    for (uint32_t q = 0u; q < 4u; ++q) {
+                        const uint8_t* src4 = tile + static_cast<size_t>(q) * q_stride + 4u * lr;
+                        uint8_t* dst4 = rw + 4u * q;
+                        dst4[0] = static_cast<uint8_t>((src4[0] & 0x0Fu) | ((src4[1] & 0x0Fu) << 4));
+                        dst4[1] = static_cast<uint8_t>((src4[2] & 0x0Fu) | ((src4[3] & 0x0Fu) << 4));
+                        dst4[2] = static_cast<uint8_t>((src4[0] >> 4) | (src4[1] & 0xF0u));
+                        dst4[3] = static_cast<uint8_t>((src4[2] >> 4) | (src4[3] & 0xF0u));
+                    }
+                }
+            }
+        }
+        const uint8_t* c2 = rec + hdr.w2_off + static_cast<size_t>(p0) * (L >> 1);
+        for (uint32_t j = 0u; j < n; ++j) {
+            const uint32_t h = live_rows[j];
+            const uint8_t* col = c2 + static_cast<size_t>(j) * (L >> 1);
+            const uint32_t byte_idx = h >> 1;
+            const bool hi_nib = (h & 1u) != 0u;
+            for (uint32_t c = 0u; c < (L >> 5); ++c) {
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    const uint8_t v_lo = col[16u * c + i] & 0x0Fu;
+                    const uint8_t v_hi = col[16u * c + i] >> 4;
+                    uint8_t& d_lo = dst2[static_cast<size_t>(32u * c + i) * (H >> 1) + byte_idx];
+                    uint8_t& d_hi = dst2[static_cast<size_t>(32u * c + 16u + i) * (H >> 1) + byte_idx];
+                    if (hi_nib) {
+                        d_lo = static_cast<uint8_t>((d_lo & 0x0Fu) | (v_lo << 4));
+                        d_hi = static_cast<uint8_t>((d_hi & 0x0Fu) | (v_hi << 4));
+                    } else {
+                        d_lo = static_cast<uint8_t>((d_lo & 0xF0u) | v_lo);
+                        d_hi = static_cast<uint8_t>((d_hi & 0xF0u) | v_hi);
+                    }
+                }
+            }
+        }
+        const uint32_t na = static_cast<uint32_t>(std::popcount(static_cast<uint32_t>(mu)));
+        const uint32_t nb = n - na;
+        if (na > 0u) {
+            sp += ref_unpack_scale_unit(sp, v2, sc2_tmp.data());
+            for (uint32_t o = 0u; o < L; ++o) dst2_sc[static_cast<size_t>(o) * nb2 + 2u * u] = sc2_tmp[o];
+        }
+        if (nb > 0u) {
+            sp += ref_unpack_scale_unit(sp, v2, sc2_tmp.data());
+            for (uint32_t o = 0u; o < L; ++o) dst2_sc[static_cast<size_t>(o) * nb2 + 2u * u + 1u] = sc2_tmp[o];
+        }
+    }
+    return out;
+}
+
+void test_compact_codec_simd_parity_and_bench() {
+    auto verify_parts_bit_exact = [](const char* tag,
+                                     const uint8_t* p1, const uint8_t* s1,
+                                     const uint8_t* p2, const uint8_t* s2,
+                                     uint32_t L, uint32_t H,
+                                     CompactMxfp4EncodeInfo* out_info = nullptr) {
+        std::vector<uint8_t> comp_ref;
+        CompactMxfp4EncodeInfo info_ref{};
+        const size_t n_ref = ref_encode_parts_scalar(p1, s1, p2, s2, L, H, comp_ref, &info_ref);
+        require(n_ref > 0u, std::string(tag) + ": ref encode failed");
+
+        // Test BOTH 64B-aligned dst (exercises NT-store path) AND deliberately misaligned dst (+7/+13 B)!
+        const size_t max_c = compact_mxfp4_max_bytes(L, H);
+        const size_t aligned_c_bytes = (max_c + 63u) & ~size_t{63u};
+        uint8_t* aligned_comp = static_cast<uint8_t*>(extensa::compat::aligned_alloc_bytes(64u, aligned_c_bytes));
+        require(aligned_comp != nullptr, std::string(tag) + ": aligned_alloc failed");
+        struct AlignedFree {
+            uint8_t* p;
+            ~AlignedFree() { extensa::compat::aligned_free_bytes(p); }
+        } comp_guard{aligned_comp};
+        std::memset(aligned_comp, 0xCC, aligned_c_bytes);
+
+        CompactMxfp4EncodeInfo info_simd{};
+        const size_t n_simd = compact_mxfp4_encode_parts(p1, s1, p2, s2, L, H, aligned_comp, max_c, &info_simd);
+        require(n_simd == n_ref, std::string(tag) + ": encoded byte length mismatch (" +
+                                     std::to_string(n_simd) + " != " + std::to_string(n_ref) + ")");
+        require(compact_mxfp4_validate(aligned_comp, n_simd), std::string(tag) + ": validate failed");
+        require(std::memcmp(aligned_comp, comp_ref.data(), n_ref) == 0,
+                std::string(tag) + ": 64B-aligned encoded MXC2 bytes differ from scalar reference!");
+        require(info_simd.n_live == info_ref.n_live && info_simd.n_dead == info_ref.n_dead &&
+                info_simd.scale_bytes == info_ref.scale_bytes && info_simd.total_bytes == info_ref.total_bytes &&
+                info_simd.w1_units == info_ref.w1_units && info_simd.w2_units == info_ref.w2_units,
+                std::string(tag) + ": CompactMxfp4EncodeInfo mismatch");
+        for (int w = 0; w < 9; ++w) {
+            require(info_simd.w1_width_hist[w] == info_ref.w1_width_hist[w] &&
+                    info_simd.w2_width_hist[w] == info_ref.w2_width_hist[w],
+                    std::string(tag) + ": scale width histogram mismatch at w=" + std::to_string(w));
+        }
+
+        // Also test deliberately misaligned encode dst (+7 bytes) to cover non-NT store fallback!
+        std::vector<uint8_t> unaligned_comp(max_c + 7u, 0xCCu);
+        const size_t n_unaligned = compact_mxfp4_encode_parts(p1, s1, p2, s2, L, H,
+                                                              unaligned_comp.data() + 7u, max_c);
+        require(n_unaligned == n_ref && std::memcmp(unaligned_comp.data() + 7u, comp_ref.data(), n_ref) == 0,
+                std::string(tag) + ": misaligned encoded MXC2 bytes differ from scalar reference!");
+
+        const std::vector<uint8_t> dec_ref = ref_decode_canonical_scalar(comp_ref.data());
+        // Test BOTH 64B-aligned decode dst (NT-store path) AND misaligned decode dst (+13 bytes),
+        // pre-filled with 0xA5 to verify every dead row/col/block is cleanly zeroed!
+        const size_t aligned_d_bytes = (dec_ref.size() + 63u) & ~size_t{63u};
+        uint8_t* aligned_dec = static_cast<uint8_t*>(extensa::compat::aligned_alloc_bytes(64u, aligned_d_bytes));
+        require(aligned_dec != nullptr, std::string(tag) + ": aligned_alloc dec failed");
+        AlignedFree dec_guard{aligned_dec};
+        std::memset(aligned_dec, 0xA5, aligned_d_bytes);
+        require(compact_mxfp4_decode_canonical(aligned_comp, aligned_dec, dec_ref.size()),
+                std::string(tag) + ": 64B-aligned decode failed");
+        require(std::memcmp(aligned_dec, dec_ref.data(), dec_ref.size()) == 0,
+                std::string(tag) + ": 64B-aligned decoded canonical bytes differ from scalar reference!");
+
+        std::vector<uint8_t> unaligned_dec(dec_ref.size() + 13u, 0xA5u);
+        require(compact_mxfp4_decode_canonical(unaligned_comp.data() + 7u, unaligned_dec.data() + 13u, dec_ref.size()),
+                std::string(tag) + ": misaligned decode failed");
+        require(std::memcmp(unaligned_dec.data() + 13u, dec_ref.data(), dec_ref.size()) == 0,
+                std::string(tag) + ": misaligned decoded canonical bytes differ from scalar reference!");
+        if (out_info) *out_info = info_simd;
+    };
+
+    // 1. Full 768x4096 Mistral 5 Nano bit-exact check with unaligned part pointers, dead units
+    //    (incl. an entire dead 64-unit task, half-dead 32-unit tasks, negative-zero 0x8 dead cols),
+    //    and all palette widths w in {0, 1, 2, 3, 4, 8} across both narrow (<16) and wide (>=16) spans!
+    {
+        constexpr uint32_t L = 768u, H = 4096u;
+        const size_t b1 = static_cast<size_t>(H) * (L / 2u);
+        const size_t bs1 = static_cast<size_t>(H) * (L / 32u);
+        const size_t b2 = static_cast<size_t>(L) * (H / 2u);
+        const size_t bs2 = static_cast<size_t>(L) * (H / 32u);
+
+        // Deliberately misalign each part buffer (simulating safetensors O_DIRECT head_skip).
+        std::vector<uint8_t> raw = make_raw_expert(L, H, 7684096u, 115u, true, false);
+        uint8_t* ptr1 = raw.data();
+        uint8_t* ptr1_sc = ptr1 + b1;
+        uint8_t* ptr2 = ptr1_sc + bs1;
+        uint8_t* ptr2_sc = ptr2 + b2;
+
+        auto zero_col = [&](uint32_t h, uint8_t zero_code) {
+            for (uint32_t o = 0u; o < L; ++o) {
+                uint8_t& byte = ptr2[static_cast<size_t>(o) * (H / 2u) + (h >> 1)];
+                if ((h & 1u) == 0u) byte = static_cast<uint8_t>((byte & 0xF0u) | (zero_code & 0x0Fu));
+                else                byte = static_cast<uint8_t>((byte & 0x0Fu) | ((zero_code & 0x0Fu) << 4));
+            }
+        };
+        // Task 3 completely dead (mixing +0.0=0x0 and -0.0=0x8 nibbles); task 5 lower half dead; task 6 upper half dead;
+        // task 7 only 1 live unit; task 8 has 17 live units; task 9 has 33 live units; task 10 has 49 live units.
+        for (uint32_t j = 0u; j < 64u; ++j) zero_col(3u * 64u + j, (j & 1u) ? 0x8u : 0x0u);
+        for (uint32_t j = 0u; j < 32u; ++j) zero_col(5u * 64u + j, 0x0u);
+        for (uint32_t j = 32u; j < 64u; ++j) zero_col(6u * 64u + j, 0x8u);
+        for (uint32_t j = 1u; j < 64u; ++j) zero_col(7u * 64u + j, 0x0u);
+        for (uint32_t j = 17u; j < 64u; ++j) zero_col(8u * 64u + j, 0x0u);
+        for (uint32_t j = 33u; j < 64u; ++j) zero_col(9u * 64u + j, 0x0u);
+        for (uint32_t j = 49u; j < 64u; ++j) zero_col(10u * 64u + j, 0x0u);
+
+        // Stamp every palette width w in {0, 1, 2, 3, 4, 8} (both narrow and wide span) on tasks 12..25!
+        const uint32_t nb1 = L >> 5, nb2 = H >> 5;
+        auto set_task_scales = [&](uint32_t u, const std::vector<uint8_t>& vals) {
+            for (uint32_t j = 0u; j < 64u; ++j) {
+                const uint32_t row = u * 64u + j;
+                for (uint32_t b = 0u; b < nb1; ++b) {
+                    ptr1_sc[static_cast<size_t>(row) * nb1 + b] = vals[(j * nb1 + b) % vals.size()];
+                }
+            }
+            for (uint32_t o = 0u; o < L; ++o) {
+                ptr2_sc[static_cast<size_t>(o) * nb2 + 2u * u] = vals[o % vals.size()];
+                ptr2_sc[static_cast<size_t>(o) * nb2 + 2u * u + 1u] = vals[(o + 1u) % vals.size()];
+            }
+        };
+        set_task_scales(12u, {127u});                                                       // w = 0
+        set_task_scales(13u, {126u, 128u});                                                 // w = 1 (narrow)
+        set_task_scales(14u, {0u, 255u});                                                   // w = 1 (wide)
+        set_task_scales(15u, {125u, 126u, 127u});                                           // w = 2 (3 distinct)
+        set_task_scales(16u, {124u, 125u, 126u, 127u});                                     // w = 2 (4 distinct)
+        set_task_scales(17u, {120u, 121u, 122u, 123u, 124u, 125u});                         // w = 3 (narrow)
+        set_task_scales(18u, {0u, 1u, 64u, 127u, 200u, 255u});                              // w = 3 (wide)
+        set_task_scales(19u, {115u, 116u, 117u, 118u, 119u, 120u, 121u, 122u, 123u, 124u}); // w = 4 (narrow)
+        set_task_scales(20u, {0u, 10u, 30u, 50u, 70u, 90u, 110u, 130u, 150u, 170u, 255u});  // w = 4 (wide)
+        std::vector<uint8_t> many_sc(24u);
+        for (uint32_t i = 0u; i < 24u; ++i) many_sc[i] = static_cast<uint8_t>(100u + i);
+        set_task_scales(21u, many_sc);                                                      // w = 8 (>16 distinct)
+
+        std::vector<uint8_t> u1(b1 + 17u), us1(bs1 + 3u), u2(b2 + 29u), us2(bs2 + 11u);
+        std::memcpy(u1.data() + 17u, ptr1, b1);
+        std::memcpy(us1.data() + 3u, ptr1_sc, bs1);
+        std::memcpy(u2.data() + 29u, ptr2, b2);
+        std::memcpy(us2.data() + 11u, ptr2_sc, bs2);
+
+        CompactMxfp4EncodeInfo info{};
+        verify_parts_bit_exact("768x4096-full",
+                               u1.data() + 17u, us1.data() + 3u,
+                               u2.data() + 29u, us2.data() + 11u,
+                               L, H, &info);
+        for (uint32_t w : {0u, 1u, 2u, 3u, 4u, 8u}) {
+            require(info.w1_width_hist[w] > 0u && info.w2_width_hist[w] > 0u,
+                    "768x4096 parity test did not cover palette width w=" + std::to_string(w));
+        }
+    }
+
+    // 2. Odd/unaligned shapes, all-dead, all-live, and large (>1024 latent / >4096 inter) heap-fallback shapes!
+    struct ShapeCase { uint32_t L, H, dead; bool low_ent, edge; const char* tag; };
+    const ShapeCase cases[] = {
+        {32u,   64u,   13u, true,  false, "32x64-odd-nb1-odd-ntasks"},
+        {96u,   192u,  47u, true,  false, "96x192-odd-chunks-odd-tasks"},
+        {160u,  320u,  89u, false, true,  "160x320-wide-edge-scales"},
+        {64u,   128u, 128u, true,  false, "64x128-all-dead"},
+        {64u,   128u,   0u, false, false, "64x128-all-live-w8"},
+        {1536u, 7168u, 93u, true,  false, "1536x7168-heap-strip"},
+    };
+    for (uint32_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const auto& c = cases[ci];
+        std::vector<uint8_t> raw = make_raw_expert(c.L, c.H, 9100u + ci, c.dead, c.low_ent, c.edge);
+        if (c.dead == c.H) {
+            // Force 100% dead W2 columns (all zeros)
+            const size_t off2 = static_cast<size_t>(c.H) * (c.L / 2u) + static_cast<size_t>(c.H) * (c.L / 32u);
+            std::memset(raw.data() + off2, 0, static_cast<size_t>(c.L) * (c.H / 2u));
+        }
+        const size_t b1 = static_cast<size_t>(c.H) * (c.L / 2u);
+        const size_t bs1 = static_cast<size_t>(c.H) * (c.L / 32u);
+        const size_t b2 = static_cast<size_t>(c.L) * (c.H / 2u);
+        verify_parts_bit_exact(c.tag, raw.data(), raw.data() + b1,
+                               raw.data() + b1 + bs1, raw.data() + b1 + bs1 + b2, c.L, c.H);
+    }
+    std::cout << "[compact-codec-parity] PASS (0 byte diffs across 768x4096 + odd/unaligned + w=0/1/2/3/4/8 + all-dead/all-live + 1536x7168)\n";
+
+    // 3. Single-threaded cold-streaming 768x4096 encode & decode microbench (16 64B-aligned experts = ~51 MiB > L3!).
+    {
+        constexpr uint32_t L = 768u, H = 4096u, kBenchExp = 16u;
+        const size_t raw_bytes = cpu_mxfp4_expert_slot_bytes(L, H);
+        const size_t b1 = static_cast<size_t>(H) * (L / 2u);
+        const size_t bs1 = static_cast<size_t>(H) * (L / 32u);
+        const size_t b2 = static_cast<size_t>(L) * (H / 2u);
+        const size_t max_comp = compact_mxfp4_max_bytes(L, H);
+        const size_t raw_stride = (raw_bytes + 63u) & ~size_t{63u};
+        const size_t comp_stride = (max_comp + 63u) & ~size_t{63u};
+
+        struct AlignedSlab {
+            uint8_t* ptr{nullptr};
+            explicit AlignedSlab(size_t bytes)
+                : ptr(static_cast<uint8_t*>(extensa::compat::aligned_alloc_bytes(64u, bytes))) {}
+            ~AlignedSlab() { extensa::compat::aligned_free_bytes(ptr); }
+            AlignedSlab(const AlignedSlab&) = delete;
+            AlignedSlab& operator=(const AlignedSlab&) = delete;
+        };
+        AlignedSlab raw_slab(raw_stride * kBenchExp);
+        AlignedSlab comp_slab(comp_stride * kBenchExp);
+        AlignedSlab dec_slab(raw_stride * kBenchExp);
+        require(raw_slab.ptr && comp_slab.ptr && dec_slab.ptr, "codec bench aligned_alloc failed");
+
+        for (uint32_t e = 0u; e < kBenchExp; ++e) {
+            auto r = make_raw_expert(L, H, 12000u + e, 160u + (e * 7u) % 120u, true, false);
+            std::memcpy(raw_slab.ptr + static_cast<size_t>(e) * raw_stride, r.data(), raw_bytes);
+        }
+
+        // Warmup 1 pass
+        for (uint32_t e = 0u; e < kBenchExp; ++e) {
+            const uint8_t* base = raw_slab.ptr + static_cast<size_t>(e) * raw_stride;
+            uint8_t* comp_dst = comp_slab.ptr + static_cast<size_t>(e) * comp_stride;
+            uint8_t* dec_dst = dec_slab.ptr + static_cast<size_t>(e) * raw_stride;
+            const size_t enc = compact_mxfp4_encode_parts(base, base + b1, base + b1 + bs1, base + b1 + bs1 + b2,
+                                                          L, H, comp_dst, max_comp);
+            require(enc > 0u, "codec bench warmup encode failed");
+            require(compact_mxfp4_decode_canonical(comp_dst, dec_dst, raw_bytes),
+                    "codec bench warmup decode failed");
+        }
+
+        constexpr int kRounds = 5;
+        std::vector<double> enc_ms(kRounds), dec_ms(kRounds);
+        for (int r = 0; r < kRounds; ++r) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (uint32_t e = 0u; e < kBenchExp; ++e) {
+                const uint8_t* base = raw_slab.ptr + static_cast<size_t>(e) * raw_stride;
+                uint8_t* comp_dst = comp_slab.ptr + static_cast<size_t>(e) * comp_stride;
+                const size_t enc = compact_mxfp4_encode_parts(base, base + b1, base + b1 + bs1, base + b1 + bs1 + b2,
+                                                              L, H, comp_dst, max_comp);
+                require(enc > 0u, "codec bench encode failed");
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            for (uint32_t e = 0u; e < kBenchExp; ++e) {
+                const uint8_t* comp_src = comp_slab.ptr + static_cast<size_t>(e) * comp_stride;
+                uint8_t* dec_dst = dec_slab.ptr + static_cast<size_t>(e) * raw_stride;
+                require(compact_mxfp4_decode_canonical(comp_src, dec_dst, raw_bytes),
+                        "codec bench decode failed");
+            }
+            const auto t2 = std::chrono::steady_clock::now();
+            enc_ms[r] = std::chrono::duration<double, std::milli>(t1 - t0).count() / kBenchExp;
+            dec_ms[r] = std::chrono::duration<double, std::milli>(t2 - t1).count() / kBenchExp;
+        }
+        std::sort(enc_ms.begin(), enc_ms.end());
+        std::sort(dec_ms.begin(), dec_ms.end());
+        const double med_enc = enc_ms[kRounds / 2];
+        const double med_dec = dec_ms[kRounds / 2];
+        const double raw_mb = static_cast<double>(raw_bytes) / 1e6;
+        std::cout << "[compact-codec-bench] 768x4096 (16 cold experts, 1T): encode="
+                  << std::fixed << std::setprecision(3) << med_enc << " ms/exp ("
+                  << std::setprecision(1) << (raw_mb / (med_enc * 1e-3)) << " MB/s raw), decode="
+                  << std::setprecision(3) << med_dec << " ms/exp ("
+                  << std::setprecision(1) << (raw_mb / (med_dec * 1e-3)) << " MB/s raw)\n";
     }
 }
 
@@ -1026,6 +1613,7 @@ void test_vram_tail_carving_for_kv_pager() {
 
 void test_mistral5_tiering_cpu() {
     test_compact_codec_roundtrip();
+    test_compact_codec_simd_parity_and_bench();
     test_compact_isa_and_grouped_verify_parity();
     test_hot_embedding_cache();
     test_exclusive_tier_manager_and_cold_io();
