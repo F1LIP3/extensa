@@ -21,7 +21,14 @@ bool parse_data_uri_base64(std::string_view uri,
                            std::vector<uint8_t>& out_bytes,
                            std::string& err);
 
-// Self-contained image decoders (PNG, JPEG baseline/progressive, PPM/PGM, BMP -> RGB8).
+// Apply EXIF 0x0112 orientation (1..8) in-place to an RGB8 image. Values outside 2..8 are a no-op.
+void apply_exif_orientation(RgbImage& img, uint16_t orientation);
+
+// Parse EXIF 0x0112 orientation tag from an APP1 EXIF payload (starting with "Exif\0\0").
+// Returns 1..8 when present, or 1 if absent/malformed.
+uint16_t parse_exif_orientation_app1(const uint8_t* payload, size_t len) noexcept;
+
+// Self-contained image decoders (PNG, JPEG baseline/progressive + EXIF, optional runtime libwebp, PPM/PGM, BMP -> RGB8).
 bool decode_image_bytes(const uint8_t* data, size_t size, RgbImage& out, std::string& err);
 bool decode_image_file(const std::string& path, RgbImage& out, std::string& err);
 

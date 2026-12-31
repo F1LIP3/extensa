@@ -1,8 +1,11 @@
 #include "extensa/cli_args.hpp"
+#include "extensa/cli_top.hpp"
 #include "extensa/version.hpp"
 #include "extensa/core/agent_setup.hpp"
 #include "extensa/core/auto_config.hpp"
 #include "extensa/core/expert_store.hpp"
+#include "extensa/core/guardrails.hpp"
+#include "extensa/core/image_codec.hpp"
 #include "extensa/core/json.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/ops/gemv.hpp"
@@ -1174,6 +1177,23 @@ int cmd_serve_qwen4(const std::string& model_dir,
     };
     hooks.is_awake = [&]() { return bundle.is_awake(); };
     hooks.peek_engine = [&]() -> server::ServeEngine* { return bundle.is_awake() ? &facade : nullptr; };
+    hooks.flush_cache = [&](uint32_t& out_flushed, std::string& ferr) -> bool {
+        out_flushed = 0u;
+        if (!bundle.is_awake() || !bundle.engine->disk_prefix_cache_enabled()) return true;
+        return bundle.engine->flush_disk_prefix_cache(ferr, &out_flushed);
+    };
+    hooks.clear_cache = [&](bool clear_disk, std::string& cerr) -> bool {
+        (void) clear_disk;
+        if (!bundle.is_awake()) return true;
+        return bundle.engine->reset(cerr);
+    };
+
+    {
+        char pci_buf[64]{};
+        std::string pci_id;
+        if (cudaDeviceGetPCIBusId(pci_buf, sizeof(pci_buf), 0) == cudaSuccess) pci_id = pci_buf;
+        (void) global_guardrail_monitor().init_nvml(pci_id, 0u);
+    }
 
     const int rc = server::run_openai_server(hooks, tok, scfg, err);
     sleeping.clear();
@@ -1334,20 +1354,98 @@ int serve_mistral5(const std::string& dir, m5::EngineOptions opt, bool prefix_ca
                 }
             }
             configure_m5_suffix_cache(*next, dir, opt, &tok, suffix_cache_path, suffix_seed_dir);
+            {
+                std::string verr;
+                if (!next->init_vision(dir, verr)) {
+                    std::fprintf(stderr, "[m5] vision init warning: %s\n", verr.c_str());
+                } else if (next->has_vision()) {
+                    std::fprintf(stderr, "[m5] Pixtral vision enabled (0 MiB permanent VRAM, mode=%s)\n",
+                                 m5::vision_device_mode_name(next->vision_stats().configured_mode));
+                }
+            }
             engine = std::move(next);
             facade = server::bind_serve_engine(engine.get());
             facade.spec_label = engine->dflash2_active() ? "dflash2" : "mtp";
+            if (engine->has_vision()) {
+                facade.validate_image_fn = [](const void*, server::RawImagePayload& img, std::string& derr) -> bool {
+                    if (img.decoded_width > 0 && img.decoded_height > 0 &&
+                        img.decoded_rgb.size() == static_cast<size_t>(img.decoded_width) * img.decoded_height * 3u) {
+                        return true;
+                    }
+                    RgbImage decoded;
+                    if (!decode_image_bytes(img.bytes.data(), img.bytes.size(), decoded, derr)) {
+                        return false;
+                    }
+                    img.decoded_width = decoded.width;
+                    img.decoded_height = decoded.height;
+                    img.decoded_rgb = std::move(decoded.pixels);
+                    img.bytes.clear();
+                    img.bytes.shrink_to_fit();
+                    return true;
+                };
+                facade.prefill_multimodal_raw_fn = [](void* p,
+                                                      const std::vector<int32_t>& ids,
+                                                      const std::vector<server::RawImagePayload>& raw_imgs,
+                                                      std::vector<int32_t>& out_expanded,
+                                                      uint32_t& out_cached,
+                                                      std::string& perr,
+                                                      uint32_t sys_hint,
+                                                      CancelCheck cancel,
+                                                      bool* out_cancelled) -> bool {
+                    std::vector<RgbImage> decoded;
+                    decoded.reserve(raw_imgs.size());
+                    for (const auto& r : raw_imgs) {
+                        RgbImage img;
+                        if (r.decoded_width > 0 && r.decoded_height > 0 &&
+                            r.decoded_rgb.size() == static_cast<size_t>(r.decoded_width) * r.decoded_height * 3u) {
+                            img.width = r.decoded_width;
+                            img.height = r.decoded_height;
+                            img.pixels = r.decoded_rgb;
+                        } else if (!decode_image_bytes(r.bytes.data(), r.bytes.size(), img, perr)) {
+                            return false;
+                        }
+                        decoded.push_back(std::move(img));
+                    }
+                    return static_cast<m5::Mistral5Engine*>(p)->prefill_multimodal_cached(
+                        ids, decoded, out_expanded, out_cached, perr, sys_hint, cancel, out_cancelled);
+                };
+            }
         }
         return &facade;
     };
     hooks.is_awake = [&]() { return engine != nullptr; };
     hooks.peek_engine = [&]() { return engine ? &facade : nullptr; };
+    hooks.flush_cache = [&](uint32_t& out_flushed, std::string& ferr) -> bool {
+        out_flushed = 0u;
+        if (!engine) return true;
+        if (!engine->flush_prefix_cache_for_sleep(ferr)) return false;
+        out_flushed = engine->radix_cache_stats().disk_saves;
+        return true;
+    };
+    hooks.clear_cache = [&](bool clear_disk, std::string& cerr) -> bool {
+        if (!engine) return true;
+        engine->clear_prefix_cache(clear_disk);
+        return engine->reset(cerr);
+    };
+    hooks.on_guardrails = [&](const GuardrailDecision& gd) {
+        if (!engine) return;
+        std::string gerr;
+        if (!engine->apply_guardrails_pressure(gd, gerr)) {
+            std::fprintf(stderr, "[m5] guardrail pressure warning: %s\n", gerr.c_str());
+        }
+    };
     hooks.sleep_now = [&]() {
         flush_before_teardown();
         facade = {};
         engine.reset();
         return cuda_device_reset();
     };
+    {
+        char pci_buf[64]{};
+        std::string pci_id;
+        if (cudaDeviceGetPCIBusId(pci_buf, sizeof(pci_buf), 0) == cudaSuccess) pci_id = pci_buf;
+        (void) global_guardrail_monitor().init_nvml(pci_id, 0u);
+    }
     const int rc = kit::run_serve_harness(hooks, tok, sc, api_key_file, lazy, err);
     flush_before_teardown();
     facade = {};
@@ -1356,7 +1454,8 @@ int serve_mistral5(const std::string& dir, m5::EngineOptions opt, bool prefix_ca
 }
 
 int run_mistral5(const std::string& cmd, const std::string& dir, const m5::EngineOptions& opt,
-                 const std::string& prompt, std::vector<int32_t> ids, bool raw, const std::string& effort,
+                 const std::string& prompt, std::vector<int32_t> ids, const std::vector<std::string>& image_paths,
+                 bool raw, const std::string& effort,
                  const std::string& path, uint64_t from, uint32_t stride, uint32_t limit,
                  const extensa::SamplingParams& sampling, bool profile,
                  const std::string& suffix_cache_path, const std::string& suffix_seed_dir,
@@ -1367,12 +1466,31 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
     bool dump = cmd == "dump-logits";
     bool need_tok = cmd == "generate" || (dump && ids.empty());
     if (need_tok && !tok.load(dir, err)) return 1;
+    std::vector<RgbImage> decoded_images;
+    if (cmd == "generate" && !image_paths.empty()) {
+        decoded_images.reserve(image_paths.size());
+        for (const auto& ip : image_paths) {
+            RgbImage img;
+            if (!decode_image_file(ip, img, err)) return 1;
+            decoded_images.push_back(std::move(img));
+        }
+    }
     if (cmd != "load-test" && ids.empty()) {
         tokenizer::ChatOptions chat;
         chat.reasoning_effort = effort;
         if (raw || dump) ids = tok.encode(prompt, false);
         else {
-            std::vector<tokenizer::ChatMessage> messages = {{"user", prompt, ""}};
+            tokenizer::ChatMessage um;
+            um.role = "user";
+            if (!decoded_images.empty()) {
+                for (size_t i = 0; i < decoded_images.size(); ++i) {
+                    um.parts.push_back({tokenizer::ContentPart::Kind::Image, ""});
+                }
+                if (!prompt.empty()) um.parts.push_back({tokenizer::ContentPart::Kind::Text, prompt});
+            } else {
+                um.content = prompt;
+            }
+            std::vector<tokenizer::ChatMessage> messages = {std::move(um)};
             ids = tok.encode_chat(messages, chat);
         }
     }
@@ -1432,7 +1550,12 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
     uint32_t prefill_cached_toks = 0u;
-    if (opt.prefix_cache_opts.enabled()) {
+    if (!decoded_images.empty()) {
+        if (!engine.init_vision(dir, err)) return 1;
+        std::vector<int32_t> expanded_ids;
+        if (!engine.prefill_multimodal_cached(ids, decoded_images, expanded_ids, prefill_cached_toks, err)) return 1;
+        ids = std::move(expanded_ids);
+    } else if (opt.prefix_cache_opts.enabled()) {
         if (!engine.prefill_cached(ids, prefill_cached_toks, err)) return 1;
     } else {
         if (!engine.prefill(ids, err)) return 1;
@@ -1489,6 +1612,8 @@ int main(int argc, char** argv) {
             return 0;
         case CliAction::Setup:
             return setup::run_setup_cli(argc, argv);
+        case CliAction::Top:
+            return run_top_cli(argc, argv);
         case CliAction::Error:
             if (!parsed.error.empty()) std::fprintf(stderr, "%s\n", parsed.error.c_str());
             if (parsed.show_usage) std::fputs(cli_usage().c_str(), stdout);
@@ -1557,8 +1682,9 @@ int main(int argc, char** argv) {
     }
     if (arch == ModelArch::Mistral5) {
 #ifdef EXTENSA_MODEL_MISTRAL5
-        if ((opts.cmd == "generate" || opts.cmd == "dump-logits") && opts.prompt.empty() && pretokenized_ids.empty()) {
-            std::fprintf(stderr, "Mistral 5 requires a prompt or prompt IDs\n");
+        if ((opts.cmd == "generate" || opts.cmd == "dump-logits") && opts.prompt.empty() &&
+            pretokenized_ids.empty() && opts.image_paths.empty()) {
+            std::fprintf(stderr, "Mistral 5 requires a prompt, prompt IDs, or --image\n");
             return 2;
         }
         m5::EngineOptions opt;
@@ -1613,7 +1739,8 @@ int main(int argc, char** argv) {
             rc = serve_mistral5(opts.model_dir, opt, prefix_cache_explicit, sc, opts.api_key_file, opts.lazy_start,
                                 opts.suffix_cache_path, opts.suffix_seed_dir, err);
         } else {
-            rc = run_mistral5(opts.cmd, opts.model_dir, opt, opts.prompt, std::move(pretokenized_ids), opts.raw_prompt, opts.effort,
+            rc = run_mistral5(opts.cmd, opts.model_dir, opt, opts.prompt, std::move(pretokenized_ids), opts.image_paths,
+                              opts.raw_prompt, opts.effort,
                               opts.out_path, opts.rows_from, opts.prefill_stride, opts.max_tokens,
                               {opts.temperature, opts.top_p, opts.top_k, opts.rep_penalty, opts.seed}, opts.profile,
                               opts.suffix_cache_path, opts.suffix_seed_dir, err);

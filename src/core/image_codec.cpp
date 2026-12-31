@@ -4,12 +4,26 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 namespace extensa {
 namespace {
@@ -817,6 +831,7 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
     bool progressive = false;
     bool have_sof = false;
     bool have_sos = false;
+    uint16_t exif_orientation = 1;
     uint8_t max_h = 1, max_v = 1;
     uint32_t mcu_w = 0, mcu_h = 0;
     Comp comps[4]{};
@@ -840,7 +855,13 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
         const size_t payload_len = mlen - 2;
         pos += mlen;
 
-        if (marker == 0xDBu) {
+        if (marker == 0xE1u) {
+            // APP1: EXIF orientation tag (0x0112)
+            const uint16_t ori = parse_exif_orientation_app1(mp, payload_len);
+            if (ori >= 1u && ori <= 8u && exif_orientation == 1u) {
+                exif_orientation = ori;
+            }
+        } else if (marker == 0xDBu) {
             // DQT
             size_t qpos = 0;
             while (qpos < payload_len) {
@@ -1216,6 +1237,71 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
             }
         }
     }
+    if (exif_orientation >= 2u && exif_orientation <= 8u) {
+        apply_exif_orientation(out, exif_orientation);
+    }
+    return true;
+}
+
+// Optional runtime libwebp loader (zero build-time dependency).
+bool decode_webp(const uint8_t* data, size_t size, RgbImage& out, std::string& err) {
+    using FnWebPDecodeRGB = uint8_t* (*)(const uint8_t*, size_t, int*, int*);
+    using FnWebPFree = void (*)(void*);
+
+    struct WebpApi {
+        FnWebPDecodeRGB decode_rgb{nullptr};
+        FnWebPFree webp_free{nullptr};
+    };
+    static std::once_flag s_once;
+    static WebpApi s_api{};
+    std::call_once(s_once, []() {
+        void* handle = nullptr;
+#ifdef _WIN32
+        handle = static_cast<void*>(::LoadLibraryA("libwebp.dll"));
+        if (!handle) handle = static_cast<void*>(::LoadLibraryA("webp.dll"));
+        if (handle) {
+            s_api.decode_rgb = reinterpret_cast<FnWebPDecodeRGB>(
+                ::GetProcAddress(static_cast<HMODULE>(handle), "WebPDecodeRGB"));
+            s_api.webp_free = reinterpret_cast<FnWebPFree>(
+                ::GetProcAddress(static_cast<HMODULE>(handle), "WebPFree"));
+        }
+#else
+        handle = ::dlopen("libwebp.so.7", RTLD_LAZY | RTLD_LOCAL);
+        if (!handle) handle = ::dlopen("libwebp.so.6", RTLD_LAZY | RTLD_LOCAL);
+        if (!handle) handle = ::dlopen("libwebp.so", RTLD_LAZY | RTLD_LOCAL);
+        if (handle) {
+            s_api.decode_rgb = reinterpret_cast<FnWebPDecodeRGB>(::dlsym(handle, "WebPDecodeRGB"));
+            s_api.webp_free = reinterpret_cast<FnWebPFree>(::dlsym(handle, "WebPFree"));
+        }
+#endif
+    });
+
+    if (!s_api.decode_rgb) {
+        err = "WebP image requires libwebp (not available at runtime)";
+        return false;
+    }
+
+    int w = 0, h = 0;
+    uint8_t* rgb = s_api.decode_rgb(data, size, &w, &h);
+    if (!rgb) {
+        err = "libwebp failed to decode WebP image";
+        return false;
+    }
+    auto free_rgb = [&](void* p) {
+        if (s_api.webp_free) s_api.webp_free(p);
+        else std::free(p);
+    };
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 ||
+        static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > kMaxImagePixels) {
+        free_rgb(rgb);
+        err = "WebP image dimensions exceed supported limit (>16M px)";
+        return false;
+    }
+    out.width = static_cast<uint32_t>(w);
+    out.height = static_cast<uint32_t>(h);
+    const size_t nbytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+    out.pixels.assign(rgb, rgb + nbytes);
+    free_rgb(rgb);
     return true;
 }
 
@@ -1393,6 +1479,82 @@ bool parse_data_uri_base64(std::string_view uri,
     return decode_base64(uri.substr(comma + 1u), out_bytes, err);
 }
 
+uint16_t parse_exif_orientation_app1(const uint8_t* payload, size_t len) noexcept {
+    // Expect "Exif\0\0" + 8-byte TIFF header (II/MM + 0x002A + IFD0 offset).
+    if (!payload || len < 14u) return 1u;
+    if (std::memcmp(payload, "Exif\0\0", 6u) != 0) return 1u;
+    const uint8_t* tiff = payload + 6u;
+    const size_t tiff_len = len - 6u;
+    if (tiff_len < 8u) return 1u;
+
+    const bool little = (tiff[0] == 'I' && tiff[1] == 'I');
+    const bool big = (tiff[0] == 'M' && tiff[1] == 'M');
+    if (!little && !big) return 1u;
+
+    auto r16 = [&](const uint8_t* p) -> uint16_t { return little ? read_le16(p) : read_be16(p); };
+    auto r32 = [&](const uint8_t* p) -> uint32_t { return little ? read_le32(p) : read_be32(p); };
+
+    if (r16(tiff + 2u) != 0x002Au) return 1u;
+    const uint32_t ifd_off = r32(tiff + 4u);
+    if (ifd_off < 8u || static_cast<size_t>(ifd_off) + 2u > tiff_len) return 1u;
+
+    const uint16_t num_entries = r16(tiff + ifd_off);
+    const size_t entries_off = static_cast<size_t>(ifd_off) + 2u;
+    for (uint16_t i = 0; i < num_entries; ++i) {
+        const size_t eoff = entries_off + static_cast<size_t>(i) * 12u;
+        if (eoff + 12u > tiff_len) break;
+        const uint16_t tag = r16(tiff + eoff);
+        if (tag != 0x0112u) continue;
+        const uint16_t type = r16(tiff + eoff + 2u);
+        const uint32_t count = r32(tiff + eoff + 4u);
+        if (type == 3u && count == 1u) {
+            const uint16_t val = r16(tiff + eoff + 8u);
+            if (val >= 1u && val <= 8u) return val;
+        }
+        break;
+    }
+    return 1u;
+}
+
+void apply_exif_orientation(RgbImage& img, uint16_t orientation) {
+    if (orientation < 2u || orientation > 8u) return;
+    if (img.width == 0u || img.height == 0u ||
+        img.pixels.size() != static_cast<size_t>(img.width) * img.height * 3u) {
+        return;
+    }
+    const uint32_t w = img.width;
+    const uint32_t h = img.height;
+    const bool swap_dims = (orientation >= 5u);
+    const uint32_t dst_w = swap_dims ? h : w;
+    const uint32_t dst_h = swap_dims ? w : h;
+    std::vector<uint8_t> dst(static_cast<size_t>(dst_w) * dst_h * 3u);
+
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            uint32_t dx = x;
+            uint32_t dy = y;
+            switch (orientation) {
+                case 2u: dx = w - 1u - x; dy = y; break;              // Flip horizontal
+                case 3u: dx = w - 1u - x; dy = h - 1u - y; break;     // Rotate 180
+                case 4u: dx = x; dy = h - 1u - y; break;              // Flip vertical
+                case 5u: dx = y; dy = x; break;                       // Transpose
+                case 6u: dx = h - 1u - y; dy = x; break;              // Rotate 90 CW
+                case 7u: dx = h - 1u - y; dy = w - 1u - x; break;     // Transverse
+                case 8u: dx = y; dy = w - 1u - x; break;              // Rotate 270 CW
+                default: break;
+            }
+            const uint8_t* src_px = img.pixels.data() + (static_cast<size_t>(y) * w + x) * 3u;
+            uint8_t* dst_px = dst.data() + (static_cast<size_t>(dy) * dst_w + dx) * 3u;
+            dst_px[0] = src_px[0];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[2];
+        }
+    }
+    img.width = dst_w;
+    img.height = dst_h;
+    img.pixels = std::move(dst);
+}
+
 bool decode_image_bytes(const uint8_t* data, size_t size, RgbImage& out, std::string& err) {
     if (!data || size < 4u) {
         err = "image payload too small";
@@ -1404,13 +1566,16 @@ bool decode_image_bytes(const uint8_t* data, size_t size, RgbImage& out, std::st
     if (data[0] == 0xFFu && data[1] == 0xD8u) {
         return decode_jpeg(data, size, out, err);
     }
+    if (size >= 12u && std::memcmp(data, "RIFF", 4u) == 0 && std::memcmp(data + 8u, "WEBP", 4u) == 0) {
+        return decode_webp(data, size, out, err);
+    }
     if (data[0] == 'P' && (data[1] == '5' || data[1] == '6')) {
         return decode_pnm(data, size, out, err);
     }
     if (data[0] == 'B' && data[1] == 'M') {
         return decode_bmp(data, size, out, err);
     }
-    err = "unsupported image format (supported: PNG, JPEG, PPM/PGM, BMP)";
+    err = "unsupported image format (supported: PNG, JPEG, WebP via libwebp, PPM/PGM, BMP)";
     return false;
 }
 

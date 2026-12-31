@@ -151,16 +151,37 @@ struct MetricsSnapshot {
     std::string models;
 };
 
+struct RecentRequestRecord {
+    int64_t ts_ms{0};
+    std::string protocol;
+    uint32_t prompt_toks{0};
+    uint32_t cached_toks{0};
+    std::string cache_mode;
+    uint32_t gen_toks{0};
+    double ttft_ms{0.0};
+    double decode_tps{0.0};
+};
+
 // Only the GPU owner formats snapshots or touches engine state. Readers hold a
 // reference through send, so slow clients cannot block the next publication.
 struct Metrics {
+    static constexpr size_t kMaxRecentRequests = 20u;
+
     const ServerHooks& hooks;
     const ServerConfig& cfg;
     std::atomic<std::shared_ptr<const MetricsSnapshot>> snapshot{};
     double hit_ratio{-1};
     ServeEngineStats stats{};
     uint64_t previous_evictions{0};
+    std::deque<RecentRequestRecord> recent_requests{};
     std::chrono::steady_clock::time_point next_update{};
+
+    void record_request(RecentRequestRecord rec) {
+        if (recent_requests.size() >= kMaxRecentRequests) {
+            recent_requests.pop_front();
+        }
+        recent_requests.push_back(std::move(rec));
+    }
 
     void publish(bool sleep_failed = false);
 };

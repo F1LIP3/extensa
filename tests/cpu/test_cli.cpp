@@ -115,7 +115,8 @@ void test_cli_flag_parsing() {
                 return {code, std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>())};
             }
             case CliAction::Error: return {2, result.error + (result.show_usage ? cli_usage() : "")};
-            case CliAction::Doctor: EXTENSA_ASSERT(false); break;
+            case CliAction::Doctor:
+            case CliAction::Top: EXTENSA_ASSERT(false); break;
             case CliAction::Dispatch: break;
         }
 
@@ -198,16 +199,25 @@ void test_cli_flag_parsing() {
     }
     expect(inspect, {"--dense-mode"}, 2, "missing value for --dense-mode", "unknown flag");
 #ifdef EXTENSA_MODEL_MISTRAL5
-    // Unsupported Mistral 5 options remain rejected after unlocking --dflash.
+    // Unsupported Mistral 5 options remain rejected after unlocking --dflash and --image.
     expect({"generate", model.string(), "--prompt", "hi"}, {"--kv-mode", "int8"}, 2,
            "unsupported Mistral 5 option", nullptr);
     expect({"generate", model.string(), "--prompt", "hi"}, {"--kv-mode", "int4"}, 2,
            "unsupported Mistral 5 option", nullptr);
-    expect({"generate", model.string(), "--prompt", "hi"}, {"--image", "img.png"}, 2,
-           "unsupported Mistral 5 option", nullptr);
     expect({"generate", model.string(), "--prompt", "hi"}, {"--json-object"}, 2,
            "unsupported Mistral 5 option", nullptr);
+    {
+        const char* argv_img[] = {"extensa", "generate", model.c_str(), "--prompt", "hi", "--image", "img.png"};
+        const auto parsed_img = parse_cli_args(static_cast<int>(std::size(argv_img)), argv_img);
+        EXTENSA_ASSERT(parsed_img.action == CliAction::Dispatch);
+        EXTENSA_ASSERT(validate_cli_model_options(parsed_img.options, ModelArch::Mistral5) == nullptr);
+    }
 #endif
+    {
+        const char* argv_top[] = {"extensa", "top", "--once"};
+        const auto parsed_top = parse_cli_args(static_cast<int>(std::size(argv_top)), argv_top);
+        EXTENSA_ASSERT(parsed_top.action == CliAction::Top);
+    }
     for (const char* type : {"nemochonk", "mistral5"}) {
         std::ofstream(model / "config.json") << R"({"model_type":")" << type << R"("})";
         expect(inspect, {}, 1, "Mistral 5", nullptr);

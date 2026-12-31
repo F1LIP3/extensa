@@ -46,6 +46,8 @@ HTTP_SERVER_CXX = [
 
 CORE_CXX = [
     "src/cli_args.cpp",
+    "src/cli_top.cpp",
+    "src/core/guardrails.cpp",
     "src/core/json.cpp",
     "src/core/image_codec.cpp",
     "src/core/runtime_config.cpp",
@@ -152,6 +154,7 @@ TEST_CXX = [
     "tests/cpu/test_server_protocol.cpp",
     "tests/cpu/test_server_serve.cpp",
     "tests/cpu/test_thinking_controls.cpp",
+    "tests/cpu/test_guardrails_vision_ux.cpp",
     "tests/gpu/test_quantization.cpp",
     "tests/gpu/test_expert_store.cpp",
 ]
@@ -175,6 +178,7 @@ TEST_CXX_BY_MODEL = {
         "tests/gpu/test_mistral5_gdp.cpp",
         "tests/gpu/test_mistral5_mxfp4_moe.cpp",
         "tests/gpu/test_mistral5_rht_nvfp4.cpp",
+        "tests/gpu/test_mistral5_vision_gpu.cpp",
     ],
     "qwen4_moe": [
         "tests/cpu/test_nvme_spill.cpp",
@@ -226,12 +230,15 @@ MODEL_SOURCES = {
             "src/models/mistral5/engine_prefill.cpp",
             "src/models/mistral5/engine_kv_pager.cpp",
             "src/models/mistral5/engine_cache.cpp",
+            "src/models/mistral5/vision.cpp",
+            "src/models/mistral5/vision_cpu_avx512.cpp",
         ],
         "cu": [
             "src/models/mistral5/ops_gdp.cu",
             "src/models/mistral5/ops_dsa.cu",
             "src/models/mistral5/ops_wide_res.cu",
             "src/models/mistral5/ops_mtp_q2.cu",
+            "src/models/mistral5/vision_ops.cu",
         ],
         "define": "EXTENSA_MODEL_MISTRAL5=1",
     },
@@ -606,7 +613,7 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, exper
         app_lib_objs.append(obj)
         test_lib_objs.append(obj)
         lines.append(f"build {obj}: cxx {src}")
-        if src == "src/ops/cpu_mxfp4_avx512.cpp":
+        if src in ("src/ops/cpu_mxfp4_avx512.cpp", "src/models/mistral5/vision_cpu_avx512.cpp"):
             lines.append("  cxxflags = $cxxflags /arch:AVX512")
     for src in cu_sources:
         obj = f"build/obj/{src}.obj"
@@ -761,6 +768,8 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
                 lines.append("  cxxflags = $cxxflags -mavx2 -mfma -mf16c -mavxvnni")
             elif src == "src/ops/cpu_mxfp4_avx512.cpp":
                 lines.append("  cxxflags = $cxxflags -mavx512f -mavx512bw -mavx512vl -mavx512vnni")
+            elif src == "src/models/mistral5/vision_cpu_avx512.cpp":
+                lines.append("  cxxflags = $cxxflags -mavx512f -mavx512bw -mavx512vl -mavx512bf16")
     for src in cu_sources:
         obj = f"build/obj/{src}.o"
         lines.append(f"build {obj}: cu {src}")
@@ -835,6 +844,7 @@ def generate_vulkan(args, target_os):
     if args.vulkan:
         targets["extensa"] = [
             "src/main_vulkan.cpp",
+            "src/core/guardrails.cpp",
             "src/tokenizer/tiktoken_bpe.cpp",
             "src/models/qwen4_moe/vk_engine.cpp",
             *HTTP_SERVER_CXX,
@@ -854,6 +864,7 @@ def generate_vulkan(args, target_os):
         # Explicit headers avoid depending on the localized MSVC /showIncludes prefix.
         headers = (
             "tests/vulkan_test.hpp include/extensa/core/assert.hpp include/extensa/core/compiler.hpp "
+            "include/extensa/core/guardrails.hpp "
             "include/extensa/core/image_codec.hpp include/extensa/core/json.hpp "
             "include/extensa/core/io_uring_store.hpp include/extensa/core/runtime_config.hpp "
             "include/extensa/core/safetensors.hpp include/extensa/core/sampling.hpp "

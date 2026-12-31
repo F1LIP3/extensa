@@ -1,6 +1,7 @@
 #pragma once
 
 #include "extensa/core/assert.hpp"
+#include "extensa/core/guardrails.hpp"
 #include "extensa/core/image_codec.hpp"
 #include "extensa/core/json.hpp"
 #include "extensa/server/engine_iface.hpp"
@@ -149,6 +150,12 @@ struct ServerHooks {
     // them back when zero. Returns what the other program has: less than asked if the engine needs the rest.
     // Without it, POST /v1/memory does not exist.
     std::function<uint64_t(uint64_t bytes)> lend_memory;
+    // GPU owner thread only. Flushes dirty Radix leaves to disk cache (POST /v1/cache/flush).
+    std::function<bool(uint32_t& out_flushed, std::string& err)> flush_cache;
+    // GPU owner thread only. Clears Radix RAM cache and optionally disk cache (POST /v1/cache/clear).
+    std::function<bool(bool clear_disk, std::string& err)> clear_cache;
+    // GPU owner thread only. Invoked at request boundaries when RAM/VRAM guardrails report pressure.
+    std::function<void(const GuardrailDecision& decision)> on_guardrails;
 };
 
 // `serve --lazy-start` policy, kept pure so the CLI boundary is unit-testable.
