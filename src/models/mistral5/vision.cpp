@@ -1210,20 +1210,23 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
         h_stage[1] = host_fallback.data() + max_w_elems;
     }
 
+    std::vector<uint16_t> h_norm(D);
     int slot = 0;
     auto upload_weight = [&](const std::string& name, uint64_t elems, uint16_t*& out_dev_ptr) -> bool {
         const int cur = slot;
         slot ^= 1;
+        // Guard against reusing h_stage[cur] while a prior H2D on the same stream is still in flight.
+        if (xfer_stream == stream && !cuda_stream_sync(stream, err)) return false;
         if (!read_tensor_bf16_raw(name, elems, h_stage[cur], advise_dontneed, err)) return false;
         if (!cuda_copy_h2d_async(w_dev[cur], h_stage[cur], elems * sizeof(uint16_t), xfer_stream, err)) return false;
-        if (xfer_stream != stream && !cuda_stream_sync(xfer_stream, err)) return false;
+        if (!cuda_stream_sync(xfer_stream, err)) return false;
         out_dev_ptr = w_dev[cur];
         return true;
     };
 
     auto upload_norm = [&](const std::string& name) -> bool {
-        if (!read_tensor_bf16_raw(name, D, h_stage[0], advise_dontneed, err)) return false;
-        if (!cuda_copy_h2d_async(norm_w_dev, h_stage[0], static_cast<uint64_t>(D) * sizeof(uint16_t), stream, err)) {
+        if (!read_tensor_bf16_raw(name, D, h_norm.data(), advise_dontneed, err)) return false;
+        if (!cuda_copy_h2d_async(norm_w_dev, h_norm.data(), static_cast<uint64_t>(D) * sizeof(uint16_t), stream, err)) {
             return false;
         }
         return cuda_stream_sync(stream, err);
@@ -1582,27 +1585,64 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
         return false;
     }
 
-    // 2. Radix / live prefix lookup with ImageSpanKey validation!
+    // 2. Radix / live prefix lookup with ImageSpanKey validation (matching prefill_cached state refresh).
     uint32_t prefix_len = 0u;
+    live_lcp_ = -1;
+    radix_lcp_ = -1;
     if (cache_adapter_active_) {
+        cache_adapter_.note_live_history(history_);
         kit::PrefixLookupResult lres{};
-        const bool allow_exact = false;
-        if (!cache_adapter_.lookup_and_restore(out_expanded_ids, allow_exact, lres, err, image_spans, true)) {
+        if (!cache_adapter_.lookup_and_restore(out_expanded_ids, /*allow_exact=*/false, lres, err, image_spans, true)) {
             return false;
         }
         prefix_len = lres.matched_tokens;
-        live_lcp_ = (lres.mode == kit::PrefixCacheHitMode::ExactLive) ? static_cast<int32_t>(prefix_len) : -1;
-        radix_lcp_ = (lres.mode == kit::PrefixCacheHitMode::RadixRam || lres.mode == kit::PrefixCacheHitMode::RadixNvme ||
-                      lres.mode == kit::PrefixCacheHitMode::TurnAnchorRewind)
-                         ? static_cast<int32_t>(prefix_len)
-                         : -1;
-        if (prefix_len > 0u) {
-            history_.assign(out_expanded_ids.begin(), out_expanded_ids.begin() + prefix_len);
-            if (prefix_len < out_expanded_ids.size()) {
-                // Rewind/truncate tail cleanly if live KV is ahead.
-            }
+        if (lres.mode == kit::PrefixCacheHitMode::ExactLive) {
+            live_lcp_ = static_cast<int32_t>(prefix_len);
         } else {
-            if (!reset(err)) return false;
+            history_.assign(out_expanded_ids.begin(), out_expanded_ids.begin() + prefix_len);
+            logits_valid_ = false;
+            lookup_drafter_.clear();
+            adaptive_.reset();
+            mtp_anchor_cached_ = false;
+            if (mtp_hot_quant_active_) {
+                mtp_kv_ring_len_ = 0u;
+                mtp_kv_ring_base_pos_ = prefix_len;
+            } else if (plan_.mtp_enabled && !kv_pager_.mtp_enabled() &&
+                       (lres.mode == kit::PrefixCacheHitMode::RadixRam ||
+                        lres.mode == kit::PrefixCacheHitMode::RadixNvme)) {
+                if ((mtp_.kv.contiguous &&
+                     !cuda_memset_zero_async(mtp_.kv.contiguous, sizeof(kernels::DsaBf16KvRow) * max_ctx(), stream_,
+                                              err)) ||
+                    (mtp_.index.contiguous &&
+                     !cuda_memset_zero_async(mtp_.index.contiguous, sizeof(kernels::DsaIdxKRow) * max_ctx(), stream_,
+                                              err))) {
+                    return false;
+                }
+            }
+            if (dflash2_active_ && dflash2_) {
+                dflash2_->reset_supplement();
+                if (!history_.empty()) {
+                    dflash2_->add_supplement_tokens(history_.data(), static_cast<uint32_t>(history_.size()));
+                }
+            }
+            if (lres.mode == kit::PrefixCacheHitMode::TurnAnchorRewind ||
+                lres.mode == kit::PrefixCacheHitMode::RadixRam ||
+                lres.mode == kit::PrefixCacheHitMode::RadixNvme) {
+                radix_lcp_ = static_cast<int32_t>(prefix_len);
+            }
+            if (kv_pager_active_) {
+                for (size_t j = 0; j < blocks_.size(); ++j) {
+                    if (cfg_.blocks[j].mixer == SublayerKind::Dsa) {
+                        const uint32_t di = cfg_.blocks[j].dsa_index;
+                        blocks_[j].kv = kv_pager_.main_kv_view(di);
+                        blocks_[j].index = kv_pager_.main_idx_view(di);
+                    }
+                }
+                if (kv_pager_.mtp_enabled()) {
+                    mtp_.kv = kv_pager_.mtp_kv_view();
+                    mtp_.index = kv_pager_.mtp_idx_view();
+                }
+            }
         }
     } else {
         if (!reset(err)) return false;
@@ -1664,7 +1704,7 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
                     return false;
                 }
                 const uint32_t vacated = tier_mgr_.vacate_vram_prefix(need_slots, /*vacate_drop=*/true);
-                if (vacated >= need_slots) {
+                if (vacated > 0u) {
                     uint8_t* borrow_base = cache_.base() + static_cast<uint64_t>(pinned_count) * layout_.slot_bytes;
                     uint8_t* borrow_end = borrow_base + static_cast<uint64_t>(vacated) * layout_.slot_bytes;
                     for (size_t id = 0; id < slots_.size(); ++id) {
@@ -1673,6 +1713,7 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
                     slots_dirty_ = true;
 
                     // RAII RAM-only restore (max_ssd = 0 -> 4-7 ms, 0 SSD stall, never clobbers prefill_prompt_hits_!).
+                    // Runs on BOTH full vacation AND partial vacation (< need_slots) so zero slots ever leak empty.
                     auto restore_3tier = [&]() {
                         std::string rerr;
                         (void) cuda_stream_sync(stream_, rerr);
@@ -1722,9 +1763,11 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
                         ~Guard() { fn(); }
                     } restore_guard{restore_3tier};
 
-                    ok = vision_->encode_image_gpu(prep[i], encoded[i], &blas_, stream_, copy_stream_,
-                                                   borrow_base, static_cast<uint64_t>(vacated) * layout_.slot_bytes,
-                                                   err);
+                    if (vacated >= need_slots) {
+                        ok = vision_->encode_image_gpu(prep[i], encoded[i], &blas_, stream_, copy_stream_,
+                                                       borrow_base, static_cast<uint64_t>(vacated) * layout_.slot_bytes,
+                                                       err);
+                    }
                 } else {
                     tier_mgr_.finish_post_ingest_refill();
                 }
@@ -1789,9 +1832,14 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
         }
     }
 
-    // 6. Run uncached suffix chunks through Mistral5Engine blocks with BF16 vision embedding substitution!
+    // 6. Sync dev_slots_ on GPU after any borrowed-VRAM restore and run uncached suffix chunks.
+    if (!upload_slots(err)) return false;
+
     const uint32_t d = cfg_.dim;
-    const uint32_t step_chunk = std::max<uint32_t>(1u, chunk_);
+    uint32_t step_chunk = std::max<uint32_t>(1u, chunk_);
+    if (dflash2_active_ && dflash2_) {
+        step_chunk = std::min<uint32_t>(step_chunk, extensa::kit::DFlash2Drafter::kMaxTapBatch);
+    }
     for (uint32_t pos = prefix_len; pos < total_len;) {
         if (cancel.is_cancelled()) {
             if (out_cancelled) *out_cancelled = true;
@@ -1800,6 +1848,7 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
         }
         const uint32_t n = std::min<uint32_t>(step_chunk, total_len - pos);
         if (!ensure_kv_pages_for(static_cast<uint32_t>(history_.size()) + n, err)) return false;
+        if (!upload_slots(err)) return false;
 
         ++decode_round_id_;
         if (three_tier_compact_) {
@@ -1820,7 +1869,9 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
         }
 
         logits_valid_ = false;
+        // Sync stream_ after H2D copy so input_ is never overwritten on the next chunk while DMA is in flight.
         if (!cuda_copy_h2d_async(emb_, input_.data(), 2ull * n * d, stream_, err) ||
+            !cuda_stream_sync(stream_, err) ||
             !kernels::wide_res_init(emb_, h_, d, n, stream_, err)) {
             return false;
         }
