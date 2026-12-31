@@ -56,6 +56,7 @@ CORE_CXX = [
     "src/core/safetensors.cpp",
     "src/core/expert_store.cpp",
     "src/core/io_uring_store.cpp",
+    "src/core/nvme_kv_spill.cpp",
     *PREFIX_CACHE_CXX,
     "src/core/kit/lora_merger.cpp",
     "src/core/kit/spec_lookup.cpp",
@@ -150,6 +151,7 @@ TEST_CXX = [
     "tests/cpu/test_qwen4_cache_paths.cpp",
     "tests/cpu/test_fp16_scalar.cpp",
     "tests/cpu/test_core_server_cache.cpp",
+    "tests/cpu/test_core_nvme_kv_spill.cpp",
     "tests/cpu/test_spec_rej_log.cpp",
     "tests/cpu/test_server_protocol.cpp",
     "tests/cpu/test_server_serve.cpp",
@@ -169,6 +171,7 @@ TEST_CXX_BY_MODEL = {
         "tests/cpu/test_mistral5_lookup_drafter.cpp",
         "tests/cpu/test_mistral5_mtp_fast_draft.cpp",
         "tests/cpu/test_mistral5_mtp_lora.cpp",
+        "tests/cpu/test_mistral5_nvme_kv_spill.cpp",
         "tests/cpu/test_mistral5_radix_pager.cpp",
         "tests/cpu/test_mistral5_s2_plan.cpp",
         "tests/cpu/test_mistral5_spec_decode.cpp",
@@ -179,6 +182,7 @@ TEST_CXX_BY_MODEL = {
         "tests/gpu/test_mistral5_engine.cpp",
         "tests/gpu/test_mistral5_gdp.cpp",
         "tests/gpu/test_mistral5_mxfp4_moe.cpp",
+        "tests/gpu/test_mistral5_nvme_kv_spill.cpp",
         "tests/gpu/test_mistral5_rht_nvfp4.cpp",
         "tests/gpu/test_mistral5_sparse_down_cs_lmhead.cpp",
         "tests/gpu/test_mistral5_vision_gpu.cpp",
@@ -834,6 +838,7 @@ def generate_vulkan(args, target_os):
         "src/core/safetensors.cpp",
         "src/core/json.cpp",
         "src/core/io_uring_store.cpp",
+        "src/core/nvme_kv_spill.cpp",
     ]
     targets = {
         "extensa-vulkan-test": [
@@ -870,7 +875,8 @@ def generate_vulkan(args, target_os):
             "tests/vulkan_test.hpp include/extensa/core/assert.hpp include/extensa/core/compiler.hpp "
             "include/extensa/core/guardrails.hpp "
             "include/extensa/core/image_codec.hpp include/extensa/core/json.hpp "
-            "include/extensa/core/io_uring_store.hpp include/extensa/core/runtime_config.hpp "
+            "include/extensa/core/io_uring_store.hpp include/extensa/core/nvme_kv_spill.hpp "
+            "include/extensa/core/runtime_config.hpp "
             "include/extensa/core/safetensors.hpp include/extensa/core/sampling.hpp "
             "include/extensa/core/win_compat.hpp include/extensa/core/win_net.hpp "
             "include/extensa/models/qwen4_moe/shape.hpp include/extensa/ops/vk_igpu_nvfp4.hpp "
