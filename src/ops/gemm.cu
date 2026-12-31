@@ -408,15 +408,16 @@ dequant_q6_colmajor_kernel(const uint8_t* __restrict__ src_blocks,
     const float gsc = ue4m3_to_f32(gs[static_cast<size_t>(h >> 5) * total_rows + r]);
 
     if constexpr (OutKind == 0) {
-        const float v = q * gsc * r_scales[r];
-        const __nv_bfloat16 bf = __float2bfloat16_rn(v);
+        const float sc = r_scales[r] * gsc;
+        const __nv_bfloat16 bf = __float2bfloat16_rn(q * sc);
         static_cast<uint16_t*>(dst_out)[idx] = *reinterpret_cast<const uint16_t*>(&bf);
     } else if constexpr (OutKind == 1) {
-        const float v = q * gsc * kQ6ToFp8Scale;
+        const float sc = gsc * kQ6ToFp8Scale;
         static_cast<uint8_t*>(dst_out)[idx] =
-            static_cast<uint8_t>(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
+            static_cast<uint8_t>(__nv_cvt_float_to_fp8(q * sc, __NV_SATFINITE, __NV_E4M3));
     } else {
-        static_cast<float*>(dst_out)[idx] = q * gsc * r_scales[r];
+        const float sc = r_scales[r] * gsc;
+        static_cast<float*>(dst_out)[idx] = q * sc;
     }
 }
 
@@ -453,15 +454,16 @@ dequant_nvfp4_colmajor_kernel(const uint8_t* __restrict__ src_data,
     const float gsc = ue4m3_to_f32(src_gscales[static_cast<size_t>(h >> 4) * total_rows + r]);
 
     if constexpr (OutKind == 0) {
-        const float v = w * gsc * src_row_scales[r];
-        const __nv_bfloat16 bf = __float2bfloat16_rn(v);
+        const float sc = src_row_scales[r] * gsc;
+        const __nv_bfloat16 bf = __float2bfloat16_rn(w * sc);
         static_cast<uint16_t*>(dst_out)[idx] = *reinterpret_cast<const uint16_t*>(&bf);
     } else if constexpr (OutKind == 1) {
-        const float v = w * gsc * scale_mul;
+        const float sc = gsc * scale_mul;
         static_cast<uint8_t*>(dst_out)[idx] =
-            static_cast<uint8_t>(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
+            static_cast<uint8_t>(__nv_cvt_float_to_fp8(w * sc, __NV_SATFINITE, __NV_E4M3));
     } else {
-        static_cast<float*>(dst_out)[idx] = w * gsc * src_row_scales[r];
+        const float sc = src_row_scales[r] * gsc;
+        static_cast<float*>(dst_out)[idx] = w * sc;
     }
 }
 

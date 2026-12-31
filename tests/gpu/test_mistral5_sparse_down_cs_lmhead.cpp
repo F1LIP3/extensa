@@ -333,6 +333,25 @@ void verify_nvfp4_colmajor_sparse_down() {
         check_bit_exact_f32(h_ref, h_got, kRows, B, "nvfp4_colmajor_exact_parity");
     }
 
+    // Also verify gemv_nvfp4() and gemv_nvfp4_batch() honor w.colmajor bit-identically.
+    {
+        CHECK_CUDA(cudaMemset(d_y_col, 0, 4u * kRows * sizeof(float)));
+        CHECK_OK(ops::gemv_nvfp4(w, d_x, d_y_col, nullptr, err));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<float> h_g1(kRows);
+        CHECK_CUDA(cudaMemcpy(h_g1.data(), d_y_col, kRows * sizeof(float), cudaMemcpyDeviceToHost));
+        std::vector<float> h_r1(h_b1_all.begin(), h_b1_all.begin() + static_cast<ptrdiff_t>(kRows));
+        check_bit_exact_f32(h_r1, h_g1, kRows, 1u, "nvfp4_colmajor_gemv_nvfp4");
+
+        CHECK_CUDA(cudaMemset(d_y_col, 0, 4u * kRows * sizeof(float)));
+        CHECK_OK(ops::gemv_nvfp4_batch(w, d_x, d_y_col, 4u, nullptr, err));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<float> h_g4(4u * kRows);
+        CHECK_CUDA(cudaMemcpy(h_g4.data(), d_y_col, h_g4.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        std::vector<float> h_r4(h_b1_all.begin(), h_b1_all.begin() + static_cast<ptrdiff_t>(4u * kRows));
+        check_bit_exact_f32(h_r4, h_g4, kRows, 4u, "nvfp4_colmajor_gemv_nvfp4_batch");
+    }
+
     CHECK_CUDA(cudaFree(d_dq_sc_b));
     CHECK_CUDA(cudaFree(d_dq_sc_a));
     CHECK_CUDA(cudaFree(d_dq_fp8_b));
