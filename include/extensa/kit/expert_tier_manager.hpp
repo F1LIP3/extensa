@@ -17,9 +17,11 @@
 #include "extensa/ops/cpu_mxfp4.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -79,7 +81,17 @@ public:
     // Allocate a slot in the smallest class `c` with `class_bytes[c] >= record_bytes`,
     // copy `record_bytes` from `src_compact`, and record `owner_gid`.
     // Returns encoded handle `(class_idx << 28) | (chunk_idx << 14) | slot_idx`, or `kInvalidSlot` if full.
-    uint32_t allocate_and_copy(const uint8_t* src_compact, size_t record_bytes, uint32_t owner_gid);
+    uint32_t allocate_and_copy(const uint8_t* src_compact,
+                               size_t record_bytes,
+                               uint32_t owner_gid,
+                               bool allow_larger_class_borrow = true);
+
+    // Reserve a slot without copying payload bytes so startup preload can fault THP pages and
+    // memcpy records in parallel across worker threads. Caller MUST write `record_bytes` to `*out_dst`.
+    uint32_t allocate_slot_uninitialized(size_t record_bytes,
+                                         uint32_t owner_gid,
+                                         uint8_t** out_dst,
+                                         bool allow_larger_class_borrow = true);
 
     // Free a previously allocated handle so its slot can be reused in O(1).
     void free_slot(uint32_t handle) noexcept;
@@ -88,6 +100,7 @@ public:
     const uint8_t* record_ptr(uint32_t handle) const noexcept;
     uint8_t* record_ptr_mut(uint32_t handle) noexcept;
     uint32_t record_owner(uint32_t handle) const noexcept;
+    size_t record_payload_bytes(uint32_t handle) const noexcept;
     size_t slot_capacity_bytes(uint32_t handle) const noexcept;
 
     // Decode a resident compact handle back into a canonical GPU slot buffer.
@@ -112,13 +125,33 @@ public:
     }
     size_t min_chunk_bytes_for_class(uint32_t cls) const noexcept;
     bool has_capacity_in_or_above(uint32_t min_cls) const noexcept;
+    bool has_free_capacity() const noexcept;
     uint64_t reclaim_empty_chunks(uint64_t min_bytes_needed = UINT64_MAX) noexcept;
+    struct WarmReclaimPlan {
+        uint32_t src_cls{kNumClasses};
+        uint32_t src_chunk{0u};
+        bool same_class_relocate{false};
+        std::vector<uint32_t> evict_gids;
+        std::vector<uint32_t> keep_gids;
+    };
+
+    bool plan_warm_preserving_reclaim(uint32_t base_cls,
+                                      float cand_lrfu,
+                                      std::span<const float> expert_lrfu,
+                                      std::span<const uint32_t> gid_last_hit_round,
+                                      uint32_t current_round,
+                                      uint32_t lock_rounds,
+                                      std::span<const uint32_t> protected_gids,
+                                      WarmReclaimPlan& out) const;
+    uint32_t relocate_slot_within_class(uint32_t old_handle, uint32_t exclude_chunk) noexcept;
+
     bool pick_drain_chunk(uint32_t max_cls_exclusive,
                           std::vector<uint32_t>& out_resident_gids,
                           std::span<const uint32_t> gid_last_hit_round = {},
                           uint32_t current_round = 0u,
                           uint32_t lock_rounds = 0u,
-                          std::span<const uint32_t> protected_gids = {}) const;
+                          std::span<const uint32_t> protected_gids = {},
+                          bool only_cold_chunks = false) const;
 
 private:
     static constexpr uint32_t kMaxChunksPerClass = 16382u;
@@ -222,6 +255,20 @@ public:
                                   std::string& err,
                                   bool use_parallel_copy = true);
 
+    // Multi-thread parallel O_DIRECT read of `count` cold experts directly into caller-provided
+    // canonical GPU slot buffers (`dst_canon_ptrs[i]`, each >= `slot_bytes`). Uses its own
+    // persistent aligned bounce pool + worker threads (independent of `pool_` and `store_` so
+    // callers can run RAM `expand_to_canonical` concurrently on `pool_`), unlocking parallel
+    // kernel dm-crypt (LUKS) decryption above the single-ring io_uring ceiling. 100% CUDA-free
+    // and Windows-portable (0 B written to SSD).
+    bool fetch_raw_canonical_parallel(const uint32_t* gids,
+                                      uint32_t count,
+                                      uint8_t* const* dst_canon_ptrs,
+                                      size_t slot_bytes,
+                                      uint32_t num_threads,
+                                      std::string& err,
+                                      const std::atomic<bool>* cancel_flag = nullptr) const;
+
     // Read up to `max_batch()` experts via coalesced O_DIRECT (or Windows IOCP) into a caller-owned
     // 4 KiB-aligned scratch bank (`bank_bytes >= scratch_bank_bytes()`), populating `out_part_ptrs`
     // with `4 * chunk` pointers `[w1, w1_scale, w2, w2_scale]` per expert. Used by double-buffered
@@ -259,8 +306,12 @@ public:
 
     bool is_open() const noexcept { return open_; }
     bool direct_io() const noexcept { return store_.direct_io(); }
-    uint64_t total_bytes_read() const noexcept { return bytes_read_; }
-    uint64_t total_experts_read() const noexcept { return experts_read_; }
+    uint64_t total_bytes_read() const noexcept {
+        return bytes_read_ + parallel_bytes_read_.load(std::memory_order_relaxed);
+    }
+    uint64_t total_experts_read() const noexcept {
+        return experts_read_ + parallel_experts_read_.load(std::memory_order_relaxed);
+    }
     uint64_t coalesced_io_reqs() const noexcept { return coalesced_io_reqs_; }
     uint64_t uncoalesced_io_spans() const noexcept { return uncoalesced_io_spans_; }
     uint32_t max_batch() const noexcept { return max_batch_; }
@@ -274,6 +325,7 @@ public:
 
 private:
     struct CodecPool;
+    struct ParallelIoPool;
     static constexpr size_t kAlign = 4096u;
     static constexpr uint64_t kCoalesceMaxGap = 4096ull;
     static constexpr uint64_t kCoalesceMaxReadBytes = 8ull << 20;
@@ -305,6 +357,7 @@ private:
     std::vector<void*> buffered_handles_;
 #else
     std::vector<int> buffered_fds_;
+    std::vector<int> direct_fds_;
 #endif
     std::vector<ExpertShardLoc> locs_;
     uint32_t latent_dim_{0u};
@@ -320,9 +373,13 @@ private:
     std::vector<const uint8_t*> part_ptrs_;
     std::vector<uint8_t*> raw_dst_ptrs_scratch_;
     std::unique_ptr<CodecPool> pool_;
+    mutable std::mutex par_io_mu_;
+    mutable std::unique_ptr<ParallelIoPool> par_io_pool_;
     bool open_{false};
     uint64_t bytes_read_{0ull};
     uint64_t experts_read_{0ull};
+    mutable std::atomic<uint64_t> parallel_bytes_read_{0ull};
+    mutable std::atomic<uint64_t> parallel_experts_read_{0ull};
     uint64_t coalesced_io_reqs_{0ull};
     uint64_t uncoalesced_io_spans_{0ull};
 };
@@ -447,7 +504,7 @@ enum class LookaheadMode : uint8_t {
 };
 
 struct LookaheadConfig {
-    LookaheadMode mode{LookaheadMode::Auto};
+    LookaheadMode mode{LookaheadMode::Off};
     float on_ssd_misses_per_tok{5.0f};
     float off_ssd_misses_per_tok{3.0f};
     float ema_alpha{0.25f};
@@ -512,6 +569,10 @@ public:
     // Admit an already-encoded compact record during startup preload WITHOUT evicting existing
     // RAM residents. Returns false once CompactRamArena has genuinely reached its byte budget.
     bool try_admit_initial_ram(uint32_t gid, const uint8_t* compact_rec, size_t compact_bytes);
+
+    // Reserve a CompactRamArena slot during startup preload without copying payload bytes so
+    // callers can parallelize THP page-faulting and memcpy across worker threads.
+    bool reserve_initial_ram_slot(uint32_t gid, size_t compact_bytes, uint8_t** out_dst);
 
     // Export all VRAM + RAM resident experts sorted ascending by LRFU score (coldest RAM first,
     // hottest VRAM last — matching WarmProfileV2 / M5LW ordering for warm reload).
@@ -591,13 +652,19 @@ public:
     //     `evicted_compact_rec` into RAM when `!demote_to_ssd()`.
     bool commit_promotion(const PromotionMove& move,
                           const uint8_t* evicted_compact_rec = nullptr,
-                          size_t evicted_compact_bytes = 0u);
+                          size_t evicted_compact_bytes = 0u,
+                          std::span<const uint32_t> protected_gids = {});
 
     // 3-Tier Layer-Major Prefill `SlotLender(vacate_drop=true)`:
     // Temporarily vacate `count` unpinned VRAM slots [0..count) for single-segment bulk prefill.
     // With `vacate_drop=true`, displaced VRAM experts drop to `Ssd` (0 D2H traffic!) while
     // saving their pre-vacate LRFU ranking for post-ingest refill.
     uint32_t vacate_vram_prefix(uint32_t count, bool vacate_drop = true);
+
+    // Expand an already-parked vacated VRAM prefix to cover at least `count` unpinned slots,
+    // dropping ONLY the delta [vacated_vram_count_ .. count) while preserving existing vacated
+    // slots and `vacated_prior_gids_` (eliminates per-request RAM->VRAM->SSD drain!).
+    uint32_t expand_vacated_vram_prefix(uint32_t count, bool vacate_drop = true);
 
     // Plan post-ingest VRAM refill (`IngestRefill::after` after token 2):
     // Picks up to `vacated_count` hottest experts combining `prompt_hit_counts` and pre-vacate
@@ -696,6 +763,9 @@ public:
 private:
     struct AsyncLookaheadWorker;
 
+    size_t find_ram_victim_pos(uint32_t min_class,
+                               bool allow_locked_fallback,
+                               std::span<const uint32_t> protected_gids) const;
     bool evict_one_ram_victim(uint32_t min_class = 0u,
                               bool allow_locked_fallback = true,
                               std::span<const uint32_t> protected_gids = {});
@@ -728,6 +798,7 @@ private:
     std::vector<uint32_t> ram_resident_gids_;
     std::vector<int32_t> gid_to_ram_pos_;
     std::vector<uint32_t> gid_last_hit_round_;
+    mutable size_t ram_victim_cursor_{0u};
 
     // Reusable scratch for on-the-fly compact encoding, cold fetch, drain & promotions (zero hot-path malloc!).
     struct PromoCand {
@@ -737,6 +808,8 @@ private:
     std::vector<uint8_t> encode_buf_;
     std::vector<std::vector<uint8_t>> batch_encode_bufs_;
     std::vector<uint32_t> drain_gids_;
+    CompactRamArena::WarmReclaimPlan warm_reclaim_plan_;
+    std::vector<std::vector<uint8_t>> migrate_bufs_;
     std::vector<uint32_t> miss_unique_gids_;
     std::vector<uint32_t> miss_map_idx_;
     std::vector<uint8_t*> miss_dst_ptrs_;

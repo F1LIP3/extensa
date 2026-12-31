@@ -120,16 +120,112 @@ TensorClass CheckpointKeyMap::classify(std::string_view name) const {
 }
 
 CheckpointInventory validate_checkpoint_tensors(std::span<const TensorInfo> tensors, const Mistral5Config& cfg) {
-    const CheckpointKeyMap map(cfg);
-    std::vector<bool> seen(map.size(), false);
+    // Fast zero-churn validator: dense + qscale (~1,200 entries) use a small map, while the
+    // ~59,392 routed MXFP4 expert tensors are matched in O(1) via prefix + integer index without
+    // heap-allocating 60,860 std::string keys on every startup!
+    const auto dense = dense_tensor_specs(cfg);
+    const auto parts = expert_parts(cfg);
+    const auto main_prefixes = expert_prefixes(cfg, /*include_mtp=*/false);
+    const auto all_prefixes = expert_prefixes(cfg, /*include_mtp=*/true);
+
+    struct DenseEntry {
+        size_t id;
+        TensorClass cls;
+        DType dtype;
+        uint32_t rows;
+        uint32_t cols;
+    };
+    std::vector<std::string> dense_names;
+    std::vector<DenseEntry> dense_entries;
+    dense_names.reserve(2 * dense.size());
+    dense_entries.reserve(2 * dense.size());
+    for (const auto& t : dense) {
+        dense_names.push_back(t.name);
+        dense_entries.push_back(DenseEntry{dense_entries.size(), t.mtp ? TensorClass::Mtp : TensorClass::Dense,
+                                           t.dtype, t.rows, t.cols});
+        if (t.has_qscale) {
+            dense_names.push_back(qscale_name(t.name));
+            dense_entries.push_back(DenseEntry{dense_entries.size(), t.mtp ? TensorClass::Mtp : TensorClass::QScale,
+                                               DType::F32, t.rows, t.cols / 32});
+        }
+    }
+    std::unordered_map<std::string_view, size_t> dense_idx;
+    dense_idx.reserve(dense_names.size() * 2);
+    for (size_t i = 0; i < dense_names.size(); ++i) dense_idx.emplace(dense_names[i], i);
+
+    const size_t num_dense = dense_entries.size();
+    const uint32_t E = cfg.moe.num_experts;
+    const size_t num_parts = parts.size();
+    const size_t num_exp_slots = all_prefixes.size() * static_cast<size_t>(E) * num_parts;
+    std::vector<bool> seen(num_dense + num_exp_slots, false);
+
+    // Parse an expert key of the form `<prefix><expert_idx><suffix>` in O(1) with 0 allocations.
+    auto match_expert = [&](std::string_view name, size_t& out_id, TensorClass& out_cls,
+                            const ExpertPart*& out_part) -> bool {
+        const size_t pos = name.find(".experts.");
+        if (pos == std::string_view::npos) return false;
+        const size_t pfx_len = pos + 9u;  // strlen(".experts.")
+        const std::string_view pfx = name.substr(0, pfx_len);
+        size_t l_idx = all_prefixes.size();
+        for (size_t l = 0; l < all_prefixes.size(); ++l) {
+            if (all_prefixes[l] == pfx) {
+                l_idx = l;
+                break;
+            }
+        }
+        if (l_idx >= all_prefixes.size()) return false;
+        const std::string_view tail = name.substr(pfx_len);
+        const size_t dot = tail.find('.');
+        if (dot == std::string_view::npos || dot == 0u || dot > 7u) return false;
+        if (dot > 1u && tail[0] == '0') return false;
+        uint32_t e = 0u;
+        for (size_t k = 0; k < dot; ++k) {
+            const char c = tail[k];
+            if (c < '0' || c > '9') return false;
+            e = e * 10u + static_cast<uint32_t>(c - '0');
+        }
+        if (e >= E) return false;
+        const std::string_view suf = tail.substr(dot);
+        for (size_t pi = 0; pi < num_parts; ++pi) {
+            if (suf == parts[pi].suffix) {
+                out_id = num_dense + (l_idx * static_cast<size_t>(E) + e) * num_parts + pi;
+                out_cls = (l_idx < main_prefixes.size()) ? TensorClass::MxFp4Expert : TensorClass::Mtp;
+                out_part = &parts[pi];
+                return true;
+            }
+        }
+        return false;
+    };
+
     CheckpointInventory inv;
     inv.total = tensors.size();
     const auto problem = [&](std::string what) {
         if (inv.problems.size() < kMaxReportedProblems) inv.problems.push_back(std::move(what));
     };
     for (const auto& t : tensors) {
-        const auto* e = map.find(t.name);
-        if (e == nullptr) {
+        size_t id = 0u;
+        TensorClass cls = TensorClass::Unmapped;
+        DType dtype = DType::UNKNOWN;
+        uint32_t rows = 0u, cols = 0u;
+        bool matched = false;
+        if (const auto it = dense_idx.find(t.name); it != dense_idx.end()) {
+            const auto& de = dense_entries[it->second];
+            id = de.id;
+            cls = de.cls;
+            dtype = de.dtype;
+            rows = de.rows;
+            cols = de.cols;
+            matched = true;
+        } else {
+            const ExpertPart* ep = nullptr;
+            if (match_expert(t.name, id, cls, ep)) {
+                dtype = DType::U8;
+                rows = ep->rows;
+                cols = ep->cols;
+                matched = true;
+            }
+        }
+        if (!matched) {
             if (is_vision_tensor(t.name)) {
                 ++inv.vision;
                 inv.vision_bytes += t.nbytes;
@@ -139,31 +235,45 @@ CheckpointInventory validate_checkpoint_tensors(std::span<const TensorInfo> tens
             }
             continue;
         }
-        if (seen[e->id] || !shape_matches(t, e->dtype, e->rows, e->cols)) {
+        if (seen[id] || !shape_matches(t, dtype, rows, cols)) {
             ++inv.unmapped;
-            problem((seen[e->id] ? "duplicate: " : "wrong dtype or shape: ") + describe(t));
-            seen[e->id] = true;
+            problem((seen[id] ? "duplicate: " : "wrong dtype or shape: ") + describe(t));
+            seen[id] = true;
             continue;
         }
-        seen[e->id] = true;
+        seen[id] = true;
         inv.text_bytes += t.nbytes;
-        switch (e->cls) {
+        switch (cls) {
             case TensorClass::Dense: ++inv.dense; break;
             case TensorClass::QScale: ++inv.qscale; break;
             case TensorClass::MxFp4Expert: ++inv.mxfp4_expert; break;
             case TensorClass::Mtp:
                 ++inv.mtp;
-                inv.mtp_expert += e->dtype == DType::U8;
+                inv.mtp_expert += dtype == DType::U8;
                 inv.mtp_qscale += t.name.ends_with(".qscale_weight");
                 break;
             case TensorClass::Vision:
             case TensorClass::Unmapped: EXTENSA_ASSERT_MSG(false, "key map holds text tensors only");
         }
     }
-    for (const auto& [name, e] : map.entries()) {
-        if (seen[e.id]) continue;
-        ++inv.missing;
-        problem("missing: " + name);
+    for (size_t i = 0; i < num_dense; ++i) {
+        if (!seen[i]) {
+            ++inv.missing;
+            problem("missing: " + dense_names[i]);
+        }
+    }
+    for (size_t l = 0; l < all_prefixes.size(); ++l) {
+        for (uint32_t e = 0; e < E; ++e) {
+            for (size_t pi = 0; pi < num_parts; ++pi) {
+                const size_t id = num_dense + (l * static_cast<size_t>(E) + e) * num_parts + pi;
+                if (!seen[id]) {
+                    ++inv.missing;
+                    if (inv.problems.size() < kMaxReportedProblems) {
+                        problem("missing: " + all_prefixes[l] + std::to_string(e) + parts[pi].suffix);
+                    }
+                }
+            }
+        }
     }
     return inv;
 }
@@ -419,22 +529,36 @@ GdpPackedLayout gdp_packed_layout(const GdpConfig& g) {
 
 // ---------------------------------------------------------------------------------------------------------------
 
-bool load_bf16_tensor(const SafeTensorsArchive& ar, const TensorInfo& t, std::vector<uint16_t>& out, std::string& err) {
+bool load_bf16_tensor(const SafeTensorsArchive& ar, const TensorInfo& t, std::vector<uint16_t>& out, std::string& err,
+                      const PreloadedTensorMap* preloaded) {
     if (t.dtype != DType::BF16) {
         err = "expected BF16: " + describe(t);
         return false;
     }
     out.resize(t.nbytes / sizeof(uint16_t));
+    if (preloaded != nullptr) {
+        if (const auto it = preloaded->find(&t); it != preloaded->end() && it->second != nullptr) {
+            std::memcpy(out.data(), it->second, t.nbytes);
+            return true;
+        }
+    }
     return ar.read_tensor(t, out.data(), err);
 }
 
-bool load_f32_tensor(const SafeTensorsArchive& ar, const TensorInfo& t, std::vector<float>& out, std::string& err) {
+bool load_f32_tensor(const SafeTensorsArchive& ar, const TensorInfo& t, std::vector<float>& out, std::string& err,
+                     const PreloadedTensorMap* preloaded) {
     if (t.dtype == DType::F32) {
         out.resize(t.nbytes / sizeof(float));
+        if (preloaded != nullptr) {
+            if (const auto it = preloaded->find(&t); it != preloaded->end() && it->second != nullptr) {
+                std::memcpy(out.data(), it->second, t.nbytes);
+                return true;
+            }
+        }
         return ar.read_tensor(t, out.data(), err);
     }
     std::vector<uint16_t> raw;
-    if (!load_bf16_tensor(ar, t, raw, err)) return false;
+    if (!load_bf16_tensor(ar, t, raw, err, preloaded)) return false;
     out.resize(raw.size());
     bf16_to_f32(raw, out);
     return true;
@@ -466,16 +590,20 @@ bool finish_dense(HostDenseMatrix& m, std::span<const float> qscale, DynamicQuan
 }  // namespace
 
 bool load_dense_matrix(const SafeTensorsArchive& ar, const DenseRef& ref, DenseRole role, DenseQuantMode mode,
-                       DynamicQuantSite site, HostDenseMatrix& out, std::string& err) {
+                       DynamicQuantSite site, HostDenseMatrix& out, std::string& err,
+                       const PreloadedTensorMap* preloaded) {
     EXTENSA_ASSERT(ref.weight != nullptr && ref.weight->shape.size() == 2);
     EXTENSA_ASSERT(role != DenseRole::CastF32);
     out = HostDenseMatrix{};
     out.rows = static_cast<uint32_t>(ref.weight->shape[0]);
     out.cols = static_cast<uint32_t>(ref.weight->shape[1]);
     out.format = select_dense_format(mode, ref.weight->name, role, out.cols, ref.qscale != nullptr);
-    if (!load_bf16_tensor(ar, *ref.weight, out.bf16, err)) return false;
+    if (!load_bf16_tensor(ar, *ref.weight, out.bf16, err, preloaded)) return false;
     std::vector<float> qscale;
-    if (out.format == DenseFormat::MxFp8 && ref.qscale != nullptr && !load_f32_tensor(ar, *ref.qscale, qscale, err)) return false;
+    if (out.format == DenseFormat::MxFp8 && ref.qscale != nullptr &&
+        !load_f32_tensor(ar, *ref.qscale, qscale, err, preloaded)) {
+        return false;
+    }
     if (!finish_dense(out, qscale, site, err)) {
         err = ref.weight->name + ": " + err;
         return false;
@@ -484,7 +612,8 @@ bool load_dense_matrix(const SafeTensorsArchive& ar, const DenseRef& ref, DenseR
 }
 
 bool load_gdp_host(const SafeTensorsArchive& ar, const Mistral5Config& cfg, const GdpRefs& refs, DenseQuantMode mode,
-                   DynamicQuantSite site, GdpHostWeights& out, std::string& err) {
+                   DynamicQuantSite site, GdpHostWeights& out, std::string& err,
+                   const PreloadedTensorMap* preloaded) {
     EXTENSA_ASSERT(refs.wq.weight != nullptr && refs.wq.qscale == nullptr);
     const GdpConfig& g = cfg.gdp;
     const GdpPackedLayout l = gdp_packed_layout(g);
@@ -495,7 +624,7 @@ bool load_gdp_host(const SafeTensorsArchive& ar, const Mistral5Config& cfg, cons
     // Appends `t` at `row` of dst, regrouped to update-major when updates > 1.
     const auto place = [&](const TensorInfo& t, std::vector<uint16_t>& dst, uint32_t row, uint32_t cols, uint32_t updates,
                            uint32_t heads, uint32_t d) {
-        if (!load_bf16_tensor(ar, t, tmp, err)) return false;
+        if (!load_bf16_tensor(ar, t, tmp, err, preloaded)) return false;
         EXTENSA_ASSERT(tmp.size() == static_cast<uint64_t>(heads) * updates * d * cols);
         EXTENSA_ASSERT(static_cast<uint64_t>(row) * cols + tmp.size() <= dst.size());
         head_to_update_major(tmp.data(), dst.data() + static_cast<uint64_t>(row) * cols, heads, updates, d, cols);
@@ -523,10 +652,10 @@ bool load_gdp_host(const SafeTensorsArchive& ar, const Mistral5Config& cfg, cons
            place(*refs.q_conv1d, out.conv1d, l.conv_q_row, g.conv_kernel, 1, hq, g.qk_head_dim) &&
            place(*refs.k_conv1d, out.conv1d, l.conv_k_row, g.conv_kernel, nh, hq, g.qk_head_dim) &&
            place(*refs.v_conv1d, out.conv1d, l.conv_v_row, g.conv_kernel, nh, hv, g.v_head_dim) &&
-           load_dense_matrix(ar, refs.wo, DenseRole::Projection, mode, site, out.wo, err) &&
-           load_bf16_tensor(ar, *refs.o_norm, out.o_norm, err) &&
-           load_f32_tensor(ar, *refs.a_log, out.a_log, err) &&
-           load_f32_tensor(ar, *refs.dt_bias, out.dt_bias, err);
+           load_dense_matrix(ar, refs.wo, DenseRole::Projection, mode, site, out.wo, err, preloaded) &&
+           load_bf16_tensor(ar, *refs.o_norm, out.o_norm, err, preloaded) &&
+           load_f32_tensor(ar, *refs.a_log, out.a_log, err, preloaded) &&
+           load_f32_tensor(ar, *refs.dt_bias, out.dt_bias, err, preloaded);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

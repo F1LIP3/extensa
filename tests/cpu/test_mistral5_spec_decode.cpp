@@ -337,6 +337,22 @@ void test_ssd_aware_spec_cost_model() {
     }
     const uint32_t w_recovered = m8.choose_verify_window(probs_tlwu, 8u, /*min_V=*/1u);
     CHECK(w_recovered >= 3u && w_recovered <= 5u);
+
+    // 5. High-confidence structured code widens to W=7..8, high-entropy T>0 still trims cleanly,
+    //    and 100%-accepted truncated rounds thaw stale low upper-slot sigma[3..6]!
+    kit::SpecCostModel m_thaw;
+    m_thaw.configure_hybrid_tier(0.0f, 6.5f, 0.35f, 9.3f, 4.5f);
+    for (uint32_t j = 3u; j < 7u; ++j) m_thaw.sigma[j] = 0.15f;
+    const float probs_code[7] = {0.95f, 0.93f, 0.91f, 0.89f, 0.87f, 0.85f, 0.82f};
+    const float probs_hi_ent[7] = {0.45f, 0.35f, 0.28f, 0.22f, 0.18f, 0.15f, 0.12f};
+    for (int i = 0; i < 10; ++i) {
+        m_thaw.observe_round(/*W=*/4u, /*n_draft=*/3u, /*matched=*/3u, probs_code,
+                             /*draft_ms=*/1.4f, /*verify_ms=*/22.0f, /*cpu_ms=*/14.0f,
+                             /*update_acc=*/true, /*nvme_ms=*/0.0f);
+    }
+    CHECK(m_thaw.sigma[3] > 0.50f);
+    CHECK(m_thaw.choose_verify_window(probs_code, 8u, /*min_V=*/1u) >= 7u);
+    CHECK(m_thaw.choose_verify_window(probs_hi_ent, 8u, /*min_V=*/1u, /*stochastic=*/true) <= 3u);
 }
 
 void test_spec_cost_model_nan_inf_overflow_safety() {

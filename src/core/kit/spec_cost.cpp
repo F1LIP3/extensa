@@ -78,19 +78,24 @@ float SpecCostModel::predict_step_ms(uint32_t W) const {
     const float w_f = static_cast<float>(w_u64);
     const float n_tiles = static_cast<float>((w_u64 + static_cast<uint64_t>(kTcTileN) - 1ull) /
                                              static_cast<uint64_t>(kTcTileN));
-    const float w_pow = std::pow(w_f, 0.75f);
+    // Warm RAM misses amortize expert weight reads across consecutive tokens in a verify window
+    // (~W^0.65 unique experts with Zipf routing locality), whereas cold NVMe misses scale ~linearly
+    // with rejected draft tokens (W^1.0) so active SSD spikes never over-draft rejected tokens.
+    const float cpu_pow = std::pow(w_f, 0.65f);
+    const float nvme_pow = w_f;
     float res = 0.1f;
     if (overlap_model_active) {
         const float gpu_fixed = verify_fixed_ms * (1.0f + 0.55f * (n_tiles - 1.0f));
         const float gpu_var = gpu_var_ms_per_tok * static_cast<float>(w_u64 - 1ull);
-        const float offload = (std::max(0.0f, verify_var_unit_ms) + std::max(0.0f, nvme_miss_unit_ms)) * w_pow;
+        const float offload = std::max(0.0f, verify_var_unit_ms) * cpu_pow +
+                              std::max(0.0f, nvme_miss_unit_ms) * nvme_pow;
         const float shadow = std::max(0.0f, overlap_shadow_ms) * n_tiles;
         const float exposed = std::max(0.0f, offload - shadow);
         res = draft_overhead_ms + gpu_fixed + gpu_var + exposed;
     } else {
         const float gpu_fixed = verify_fixed_ms * (1.0f + 0.65f * (n_tiles - 1.0f));
         const float gpu_linear = 0.015f * verify_fixed_ms * static_cast<float>(w_u64 - 2ull);
-        const float cpu_var = (verify_var_unit_ms + std::max(0.0f, nvme_miss_unit_ms)) * w_pow;
+        const float cpu_var = verify_var_unit_ms * cpu_pow + std::max(0.0f, nvme_miss_unit_ms) * nvme_pow;
         res = draft_overhead_ms + gpu_fixed + gpu_linear + cpu_var;
     }
     return std::isfinite(res) ? std::max(0.1f, res) : 1e30f;
@@ -199,11 +204,13 @@ void SpecCostModel::observe_round(uint32_t W_verified,
                 : ((1.0f - alpha_c) * draft_overhead_ms + alpha_c * draft_plus_commit_ms);
         }
         const uint64_t w_u64 = static_cast<uint64_t>(W_verified);
-        const float w_pow = std::pow(static_cast<float>(w_u64), 0.75f);
+        const float w_f = static_cast<float>(w_u64);
+        const float cpu_pow = std::pow(w_f, 0.65f);
+        const float nvme_pow = w_f;
         const bool nvme_valid = std::isfinite(nvme_miss_ms);
         const float nvme_clamped = nvme_valid ? std::clamp(nvme_miss_ms, 0.0f, verify_ms * 0.90f) : 0.0f;
         if (nvme_valid && (nvme_clamped > 0.0f || nvme_miss_unit_ms > 0.0f)) {
-            const float obs_nvme_unit = nvme_clamped / w_pow;
+            const float obs_nvme_unit = nvme_clamped / nvme_pow;
             const float alpha_n = (obs_nvme_unit > nvme_miss_unit_ms) ? 0.35f : 0.15f;
             nvme_miss_unit_ms = (1.0f - alpha_n) * nvme_miss_unit_ms + alpha_n * obs_nvme_unit;
         }
@@ -213,7 +220,7 @@ void SpecCostModel::observe_round(uint32_t W_verified,
                                                  static_cast<uint64_t>(kTcTileN));
         if (cpu_valid) {
             if (overlap_model_active) {
-                const float obs_var = cpu_clamped / w_pow;
+                const float obs_var = cpu_clamped / cpu_pow;
                 verify_var_unit_ms = (cost_obs == 0u)
                     ? obs_var
                     : ((1.0f - alpha_c) * verify_var_unit_ms + alpha_c * obs_var);
@@ -230,7 +237,7 @@ void SpecCostModel::observe_round(uint32_t W_verified,
                 const float tile_mult =
                     1.0f + 0.65f * (n_tiles - 1.0f) + 0.015f * static_cast<float>(w_u64 - 2ull);
                 const float obs_fixed = std::max(verify_ms - cpu_clamped - nvme_clamped, 0.25f * verify_ms) / tile_mult;
-                const float obs_var = cpu_clamped / w_pow;
+                const float obs_var = cpu_clamped / cpu_pow;
                 verify_fixed_ms = (cost_obs == 0u)
                     ? obs_fixed
                     : ((1.0f - alpha_c) * verify_fixed_ms + alpha_c * obs_fixed);
@@ -255,6 +262,19 @@ void SpecCostModel::observe_round(uint32_t W_verified,
                 draft_p_ema[j] = (1.0f - alpha_a) * draft_p_ema[j] + alpha_a * rp;
             }
             ++slot_obs[j];
+        }
+        // When 100% of verified drafts were accepted at a truncated window (lim < kMaxSlots) AND
+        // the working set is warm in VRAM+RAM (near-zero SSD misses), gently thaw stale low
+        // upper-slot sigma[lim..] so an earlier cold/high-entropy rejection never permanently traps
+        // chosen_W at 3-4 while avoiding over-drafting rejected tokens during cold SSD reads.
+        if (clamped_matched == lim && lim > 0u && lim < kMaxSlots && nvme_miss_unit_ms < 0.5f) {
+            float tail_ref = std::clamp(sigma[lim - 1u], 0.35f, 0.96f);
+            for (uint32_t j = lim; j < kMaxSlots; ++j) {
+                tail_ref = std::clamp(tail_ref * 0.92f, 0.30f, 0.95f);
+                if (sigma[j] < tail_ref) {
+                    sigma[j] = 0.85f * sigma[j] + 0.15f * tail_ref;
+                }
+            }
         }
         const float alpha_e = (dflash2_acc_obs < 10u) ? (1.0f / static_cast<float>(dflash2_acc_obs + 1u)) : 0.08f;
         const float obs_acc = static_cast<float>(clamped_matched);

@@ -38,6 +38,7 @@ namespace extensa::tests { void test_short_prefill_hybrid_threshold(); }
 void test_stop_sequence_filter_and_host_mem();
 void test_radix_prefix_cache();
 void test_disk_prefix_cache();
+void test_core_nvme_kv_spill();
 void test_json_schema_grammar();
 void test_server_security_and_protocols();
 void test_thinking_controls();
@@ -62,7 +63,9 @@ void test_mistral5_lookup_drafter();
 void test_mistral5_suffix_cache();
 void test_mistral5_s2_plan();
 void test_mistral5_radix_pager();
+void test_mistral5_nvme_kv_spill_cpu();
 void test_mistral5_doorbell_cpu();
+void test_mistral5_dfly2_cpu();
 #endif
 void test_auto_config();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -83,9 +86,12 @@ void test_expert_store_file_backed_arena();
 void test_tiny_row_quantization();
 #ifdef EXTENSA_MODEL_MISTRAL5
 void test_mistral5_dflash2_kit();
+void test_mistral5_dfly2();
 void test_mistral5_gdp_kernels();
 void test_mistral5_dsa_res_kernels();
 void test_mistral5_mxfp4_moe_kernels();
+void test_mistral5_nvme_kv_spill_gpu();
+void test_mistral5_fp4_prefill();
 void test_mistral5_engine();
 void test_mistral5_rht_nvfp4();
 void test_mistral5_doorbell_gpu();
@@ -189,6 +195,7 @@ constexpr TestCase cases[] = {
     test_case<test_stop_sequence_filter_and_host_mem>("stop_sequence_filter_and_host_mem", TestDomain::Cpu),
     test_case<test_radix_prefix_cache>("radix_prefix_cache", TestDomain::Cpu),
     test_case<test_disk_prefix_cache>("disk_prefix_cache", TestDomain::Cpu),
+    test_case<test_core_nvme_kv_spill>("core_nvme_kv_spill", TestDomain::Cpu),
     test_case<test_json_schema_grammar>("json_schema_grammar", TestDomain::Cpu),
     test_case<test_server_security_and_protocols>("server_security_and_protocols", TestDomain::Cpu),
     test_case<test_thinking_controls>("thinking_controls", TestDomain::Cpu),
@@ -213,7 +220,9 @@ constexpr TestCase cases[] = {
     test_case<test_mistral5_suffix_cache>("mistral5_suffix_cache", TestDomain::Cpu),
     test_case<test_mistral5_s2_plan>("mistral5_s2_plan", TestDomain::Cpu),
     test_case<test_mistral5_radix_pager>("mistral5_radix_pager", TestDomain::Cpu),
+    test_case<test_mistral5_nvme_kv_spill_cpu>("mistral5_nvme_kv_spill_cpu", TestDomain::Cpu),
     test_case<test_mistral5_doorbell_cpu>("mistral5_doorbell_cpu", TestDomain::Cpu),
+    test_case<test_mistral5_dfly2_cpu>("mistral5_dfly2_cpu", TestDomain::Cpu),
 #endif
     test_case<test_auto_config>("auto_config", TestDomain::Cpu),
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -234,9 +243,12 @@ constexpr TestCase cases[] = {
     test_case<test_tiny_row_quantization>("tiny_row_quantization", TestDomain::Gpu),
 #ifdef EXTENSA_MODEL_MISTRAL5
     test_case<test_mistral5_dflash2_kit>("mistral5_dflash2_kit", TestDomain::Gpu),
+    test_case<test_mistral5_dfly2>("mistral5_dfly2", TestDomain::Gpu),
     test_case<test_mistral5_gdp_kernels>("mistral5_gdp_kernels", TestDomain::Gpu),
     test_case<test_mistral5_dsa_res_kernels>("mistral5_dsa_res_kernels", TestDomain::Gpu),
     test_case<test_mistral5_mxfp4_moe_kernels>("mistral5_mxfp4_moe_kernels", TestDomain::Gpu),
+    test_case<test_mistral5_nvme_kv_spill_gpu>("mistral5_nvme_kv_spill_gpu", TestDomain::Gpu),
+    test_case<test_mistral5_fp4_prefill>("mistral5_fp4_prefill", TestDomain::Gpu),
     test_case<test_mistral5_engine>("mistral5_engine", TestDomain::Gpu),
     test_case<test_mistral5_rht_nvfp4>("mistral5_rht_nvfp4", TestDomain::Gpu),
     test_case<test_mistral5_doorbell_gpu>("mistral5_doorbell_gpu", TestDomain::Gpu),

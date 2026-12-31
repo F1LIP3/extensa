@@ -71,7 +71,7 @@ struct DFlash2ModelConfig {
     bool is_full_attn(uint32_t layer) const { return layer < 64u && ((full_attn_layer_mask >> layer) & 1ull) != 0ull; }
 };
 
-// Parsed DFly2 config metadata (for `--dflash <dir>` auto-detection; full execution lands in Phase 3).
+// Parsed DFly2 config metadata (auto-detected under frozen `--dflash <dir>` CLI flag).
 struct DFly2ConfigStub {
     uint32_t num_hidden_layers{4u};
     uint32_t hidden_size{3072u};
@@ -80,10 +80,24 @@ struct DFly2ConfigStub {
     uint32_t num_attention_heads{16u};
     uint32_t num_key_value_heads{1u};
     uint32_t head_dim{256u};
+    float rms_norm_eps{1e-5f};
     int32_t mask_token_id{999};
     uint32_t target_index_topk{2048u};
+    uint32_t hidden_correction_intermediate_size{3072u};
+    uint32_t context_local_window{0u};
+    uint32_t markov_rank{0u};
+    double compact_rope_theta{0.0};
+    bool tie_word_embeddings{false};
+    bool sample_from_anchor{false};
     bool enable_confidence_head{true};
+    bool confidence_on_prenorm_hidden{false};
     bool enable_hidden_correction{true};
+    bool enable_logit_correction{false};
+    bool attentive_correction{false};
+    std::string attention_type{"mistral5_mqa"};
+    std::string draft_mlp_type{"dense"};
+    std::string hidden_act{"silu"};
+    std::string mtp_fusion{"slot0"};
     std::vector<uint32_t> target_layer_ids;
     std::vector<uint32_t> target_kv_layers;
     std::vector<uint32_t> target_index_layers;

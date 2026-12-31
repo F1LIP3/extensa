@@ -132,6 +132,16 @@ bool CompactRamArena::has_capacity_in_or_above(uint32_t min_cls) const noexcept 
     return false;
 }
 
+bool CompactRamArena::has_free_capacity() const noexcept {
+    if (budget_bytes_ == 0ull || class_bytes_[0] == 0u) return false;
+    for (uint32_t c = 0u; c < kNumClasses; ++c) {
+        for (const Chunk& ch : classes_[c].chunks) {
+            if (ch.base != nullptr && !ch.free_slots.empty()) return true;
+        }
+    }
+    return allocated_bytes_ + min_chunk_bytes_for_class(0u) <= budget_bytes_;
+}
+
 uint64_t CompactRamArena::reclaim_empty_chunks(uint64_t min_bytes_needed) noexcept {
     uint64_t freed = 0ull;
     for (uint32_t c = 0u; c < kNumClasses; ++c) {
@@ -150,18 +160,257 @@ uint64_t CompactRamArena::reclaim_empty_chunks(uint64_t min_bytes_needed) noexce
     return freed;
 }
 
+bool CompactRamArena::plan_warm_preserving_reclaim(uint32_t base_cls,
+                                                   float cand_lrfu,
+                                                   std::span<const float> expert_lrfu,
+                                                   std::span<const uint32_t> gid_last_hit_round,
+                                                   uint32_t current_round,
+                                                   uint32_t lock_rounds,
+                                                   std::span<const uint32_t> protected_gids,
+                                                   WarmReclaimPlan& out) const {
+    out.src_cls = kNumClasses;
+    out.src_chunk = 0u;
+    out.same_class_relocate = false;
+    out.evict_gids.clear();
+    out.keep_gids.clear();
+    if (base_cls == 0u || base_cls >= kNumClasses) return false;
+
+    const uint32_t limit = std::min(base_cls, kNumClasses);
+    const size_t target_stride = class_bytes_[base_cls];
+    if (target_stride == 0u) return false;
+
+    auto is_protected = [&](uint32_t g) -> bool {
+        for (uint32_t pg : protected_gids) {
+            if (pg == g) return true;
+        }
+        return false;
+    };
+
+    // Classify an occupied resident `g` in `< base_cls`:
+    //   0 = 100%-cold never-hit unlocked expert (evict first — zero warm impact)
+    //   1 = unlocked stale expert strictly >2x colder than `base_cls`'s coldest victim
+    //   2 = warm/locked expert that MUST be preserved (relocated, never evicted)
+    const float stale_thresh = cand_lrfu * 0.5f;
+    auto classify_gid = [&](uint32_t g) -> uint8_t {
+        if (!protected_gids.empty() && is_protected(g)) return 2u;
+        const uint32_t last_r = (g < gid_last_hit_round.size()) ? gid_last_hit_round[g] : 0u;
+        if (is_slot_victim_locked(last_r, current_round, lock_rounds)) return 2u;
+        const float sc = (g < expert_lrfu.size()) ? expert_lrfu[g] : 0.0f;
+        if (last_r == 0u && sc <= 0.0f) return 0u;
+        if (sc < stale_thresh) return 1u;
+        return 2u;
+    };
+
+    bool found = false;
+    bool best_zero_stale = false;
+    bool best_same_class = false;
+    uint32_t best_keep = UINT32_MAX;
+    uint32_t best_stale = UINT32_MAX;
+    uint32_t best_cls = kNumClasses;
+    uint32_t best_ci = 0u;
+
+    const uint64_t rem_budget = (budget_bytes_ > allocated_bytes_) ? (budget_bytes_ - allocated_bytes_) : 0ull;
+
+    for (uint32_t c = 0u; c < limit; ++c) {
+        const auto& chunks = classes_[c].chunks;
+        if (chunks.empty()) continue;
+
+        uint32_t tot_free = 0u;
+        uint32_t tot_t0 = 0u;
+        uint32_t tot_t1 = 0u;
+        // Stack-friendly per-chunk summary (typical <= 64 chunks per class).
+        struct ChunkInfo {
+            bool live{false};
+            bool has_prot{false};
+            uint32_t free_cnt{0u};
+            uint32_t t0_cnt{0u};
+            uint32_t t1_cnt{0u};
+            uint32_t keep_cnt{0u};
+        };
+        std::vector<ChunkInfo> infos(chunks.size());
+        for (size_t ci = 0u; ci < chunks.size(); ++ci) {
+            const Chunk& ch = chunks[ci];
+            if (ch.base == nullptr || ch.slots == 0u) continue;
+            auto& inf = infos[ci];
+            inf.live = true;
+            inf.free_cnt = static_cast<uint32_t>(ch.free_slots.size());
+            for (uint32_t owner : ch.owners) {
+                if (owner == kInvalidSlot) continue;
+                if (!protected_gids.empty() && is_protected(owner)) inf.has_prot = true;
+                const uint8_t cls_t = classify_gid(owner);
+                if (cls_t == 0u) ++inf.t0_cnt;
+                else if (cls_t == 1u) ++inf.t1_cnt;
+                else ++inf.keep_cnt;
+            }
+            tot_free += inf.free_cnt;
+            tot_t0 += inf.t0_cnt;
+            tot_t1 += inf.t1_cnt;
+        }
+
+        for (size_t ci = 0u; ci < chunks.size(); ++ci) {
+            const auto& inf = infos[ci];
+            if (!inf.live || inf.has_prot) continue;
+            const Chunk& ch = chunks[ci];
+            if (ch.live_slots == 0u) continue;
+
+            const uint32_t k_keep = inf.keep_cnt;
+            const uint32_t other_free = tot_free - inf.free_cnt;
+            const uint32_t other_t0 = tot_t0 - inf.t0_cnt;
+            const uint32_t other_t1 = tot_t1 - inf.t1_cnt;
+            const uint32_t other_avail = other_free + other_t0 + other_t1;
+
+            auto consider = [&](bool same_cls, uint32_t stale_ev) {
+                const bool zero_stale = (stale_ev == 0u);
+                bool better = !found;
+                if (!better) {
+                    if (zero_stale != best_zero_stale) better = zero_stale;
+                    else if (same_cls != best_same_class) better = same_cls;
+                    else if (k_keep != best_keep) better = (k_keep < best_keep);
+                    else if (stale_ev != best_stale) better = (stale_ev < best_stale);
+                }
+                if (better) {
+                    found = true;
+                    best_zero_stale = zero_stale;
+                    best_same_class = same_cls;
+                    best_keep = k_keep;
+                    best_stale = stale_ev;
+                    best_cls = c;
+                    best_ci = static_cast<uint32_t>(ci);
+                }
+            };
+
+            // Method 1: Same-class compaction into other chunks of class `c` (0 size-class inflation!).
+            if (other_avail >= k_keep && (inf.t0_cnt + inf.t1_cnt > 0u || other_free >= k_keep)) {
+                const uint32_t need_other_ev = (k_keep > other_free) ? (k_keep - other_free) : 0u;
+                const uint32_t other_t1_ev = (need_other_ev > other_t0) ? (need_other_ev - other_t0) : 0u;
+                const uint32_t total_stale_ev = inf.t1_cnt + other_t1_ev;
+                consider(/*same_cls=*/true, total_stale_ev);
+                continue;
+            }
+
+            // Method 2: Single-chunk up-migration into `base_cls` when class `c` has no room in other
+            // chunks and the reclaimed chunk guarantees `(k_keep + 1)` slots in `base_cls` (0 warm loss!).
+            if (k_keep <= 3u && (inf.t0_cnt + inf.t1_cnt) > 0u) {
+                const uint64_t need_bytes = align_up_sz(static_cast<size_t>(k_keep + 1u) * target_stride, 4096u);
+                if (rem_budget + ch.bytes >= need_bytes) {
+                    consider(/*same_cls=*/false, inf.t1_cnt);
+                }
+            }
+        }
+    }
+
+    if (!found) return false;
+
+    out.src_cls = best_cls;
+    out.src_chunk = best_ci;
+    out.same_class_relocate = best_same_class;
+
+    const auto& chunks = classes_[best_cls].chunks;
+    const Chunk& src_ch = chunks[best_ci];
+    for (uint32_t owner : src_ch.owners) {
+        if (owner == kInvalidSlot) continue;
+        if (classify_gid(owner) < 2u) {
+            out.evict_gids.push_back(owner);
+        } else {
+            out.keep_gids.push_back(owner);
+        }
+    }
+
+    if (best_same_class && !out.keep_gids.empty()) {
+        uint32_t other_free = 0u;
+        struct OtherCand {
+            uint32_t gid;
+            uint8_t tier;
+            float score;
+        };
+        std::vector<OtherCand> other_cands;
+        for (size_t ci = 0u; ci < chunks.size(); ++ci) {
+            if (ci == best_ci) continue;
+            const Chunk& ch = chunks[ci];
+            if (ch.base == nullptr || ch.slots == 0u) continue;
+            other_free += static_cast<uint32_t>(ch.free_slots.size());
+            for (uint32_t owner : ch.owners) {
+                if (owner == kInvalidSlot) continue;
+                const uint8_t t = classify_gid(owner);
+                if (t < 2u) {
+                    const float sc = (owner < expert_lrfu.size()) ? expert_lrfu[owner] : 0.0f;
+                    other_cands.push_back(OtherCand{owner, t, sc});
+                }
+            }
+        }
+        if (other_free < out.keep_gids.size()) {
+            const size_t need = out.keep_gids.size() - other_free;
+            if (other_cands.size() < need) return false;
+            std::partial_sort(other_cands.begin(), other_cands.begin() + static_cast<std::ptrdiff_t>(need),
+                              other_cands.end(), [](const OtherCand& a, const OtherCand& b) {
+                                  if (a.tier != b.tier) return a.tier < b.tier;
+                                  return a.score < b.score;
+                              });
+            for (size_t i = 0u; i < need; ++i) {
+                out.evict_gids.push_back(other_cands[i].gid);
+            }
+        }
+    }
+    return true;
+}
+
+uint32_t CompactRamArena::relocate_slot_within_class(uint32_t old_handle, uint32_t exclude_chunk) noexcept {
+    if (old_handle == kInvalidSlot) return kInvalidSlot;
+    const uint32_t cls = handle_class(old_handle);
+    const uint32_t src_ci = handle_chunk(old_handle);
+    const uint32_t src_slot = handle_slot(old_handle);
+    if (cls >= kNumClasses || src_ci >= classes_[cls].chunks.size()) return kInvalidSlot;
+    auto& chunks = classes_[cls].chunks;
+    Chunk& src_ch = chunks[src_ci];
+    if (!src_ch.base || src_slot >= src_ch.slots || src_ch.owners[src_slot] == kInvalidSlot) {
+        return kInvalidSlot;
+    }
+
+    uint32_t dst_ci = kMaxChunksPerClass;
+    for (uint32_t ci = 0u; ci < static_cast<uint32_t>(chunks.size()); ++ci) {
+        if (ci == exclude_chunk || ci == src_ci) continue;
+        if (chunks[ci].base != nullptr && !chunks[ci].free_slots.empty()) {
+            dst_ci = ci;
+            break;
+        }
+    }
+    if (dst_ci == kMaxChunksPerClass) return kInvalidSlot;
+
+    Chunk& dst_ch = chunks[dst_ci];
+    const uint32_t dst_slot = dst_ch.free_slots.back();
+    dst_ch.free_slots.pop_back();
+
+    const uint32_t owner = src_ch.owners[src_slot];
+    const uint32_t payload = src_ch.payload_bytes[src_slot];
+    const size_t stride = class_bytes_[cls];
+    std::memcpy(dst_ch.base + static_cast<size_t>(dst_slot) * stride,
+                src_ch.base + static_cast<size_t>(src_slot) * stride,
+                payload);
+    dst_ch.owners[dst_slot] = owner;
+    dst_ch.payload_bytes[dst_slot] = payload;
+    ++dst_ch.live_slots;
+
+    src_ch.owners[src_slot] = kInvalidSlot;
+    src_ch.payload_bytes[src_slot] = 0u;
+    src_ch.free_slots.push_back(src_slot);
+    --src_ch.live_slots;
+    return pack_handle(cls, dst_ci, dst_slot);
+}
+
 bool CompactRamArena::pick_drain_chunk(uint32_t max_cls_exclusive,
                                        std::vector<uint32_t>& out_resident_gids,
                                        std::span<const uint32_t> gid_last_hit_round,
                                        uint32_t current_round,
                                        uint32_t lock_rounds,
-                                       std::span<const uint32_t> protected_gids) const {
+                                       std::span<const uint32_t> protected_gids,
+                                       bool only_cold_chunks) const {
     out_resident_gids.clear();
     const uint32_t limit = std::min(max_cls_exclusive, kNumClasses);
     uint32_t best_cls = kNumClasses;
     size_t best_chunk = 0u;
     uint32_t best_cur_round = UINT32_MAX;
     uint32_t best_locked = UINT32_MAX;
+    uint32_t best_warm = UINT32_MAX;
     uint32_t best_live = UINT32_MAX;
 
     auto is_protected = [&](uint32_t g) -> bool {
@@ -172,7 +421,9 @@ bool CompactRamArena::pick_drain_chunk(uint32_t max_cls_exclusive,
     };
 
     // Never drain a chunk containing an active-batch protected expert; among remaining chunks,
-    // prefer fewest current-round residents, then fewest victim-locked residents, then fewest live slots.
+    // prefer fewest current-round residents, then fewest victim-locked residents, then fewest
+    // warm (ever-hit) residents, then fewest live slots. When `only_cold_chunks` is true, accept
+    // ONLY 100%-cold never-hit chunks so hot active-prompt experts are never displaced unnecessarily.
     for (uint32_t c = 0u; c < limit; ++c) {
         const auto& chunks = classes_[c].chunks;
         for (size_t ci = 0u; ci < chunks.size(); ++ci) {
@@ -181,6 +432,7 @@ bool CompactRamArena::pick_drain_chunk(uint32_t max_cls_exclusive,
             bool has_protected = false;
             uint32_t cur_round_cnt = 0u;
             uint32_t locked = 0u;
+            uint32_t warm_cnt = 0u;
             for (uint32_t owner : ch.owners) {
                 if (owner == kInvalidSlot) continue;
                 if (!protected_gids.empty() && is_protected(owner)) {
@@ -189,18 +441,23 @@ bool CompactRamArena::pick_drain_chunk(uint32_t max_cls_exclusive,
                 }
                 if (!gid_last_hit_round.empty() && owner < gid_last_hit_round.size()) {
                     const uint32_t last_r = gid_last_hit_round[owner];
+                    if (last_r > 0u) ++warm_cnt;
                     if (current_round > 0u && last_r == current_round) ++cur_round_cnt;
                     if (is_slot_victim_locked(last_r, current_round, lock_rounds)) ++locked;
                 }
             }
             if (has_protected) continue;
+            if (only_cold_chunks && (cur_round_cnt > 0u || locked > 0u || warm_cnt > 0u)) continue;
             const bool better =
                 (cur_round_cnt < best_cur_round) ||
                 (cur_round_cnt == best_cur_round && locked < best_locked) ||
-                (cur_round_cnt == best_cur_round && locked == best_locked && ch.live_slots < best_live);
+                (cur_round_cnt == best_cur_round && locked == best_locked && warm_cnt < best_warm) ||
+                (cur_round_cnt == best_cur_round && locked == best_locked && warm_cnt == best_warm &&
+                 ch.live_slots < best_live);
             if (better) {
                 best_cur_round = cur_round_cnt;
                 best_locked = locked;
+                best_warm = warm_cnt;
                 best_live = ch.live_slots;
                 best_cls = c;
                 best_chunk = ci;
@@ -281,8 +538,12 @@ bool CompactRamArena::grow_class(uint32_t cls) {
     return true;
 }
 
-uint32_t CompactRamArena::allocate_and_copy(const uint8_t* src_compact, size_t record_bytes, uint32_t owner_gid) {
-    if (!src_compact || record_bytes == 0u) return kInvalidSlot;
+uint32_t CompactRamArena::allocate_slot_uninitialized(size_t record_bytes,
+                                                      uint32_t owner_gid,
+                                                      uint8_t** out_dst,
+                                                      bool allow_larger_class_borrow) {
+    if (out_dst) *out_dst = nullptr;
+    if (record_bytes == 0u) return kInvalidSlot;
     const uint32_t base_cls = choose_class(record_bytes);
     if (base_cls >= kNumClasses) return kInvalidSlot;
 
@@ -303,7 +564,7 @@ uint32_t CompactRamArena::allocate_and_copy(const uint8_t* src_compact, size_t r
             chosen_chunk = find_free_chunk(chosen_cls);
         }
     }
-    if (chosen_chunk == kMaxChunksPerClass) {
+    if (chosen_chunk == kMaxChunksPerClass && allow_larger_class_borrow) {
         // 3. Fallback: borrow a free slot from the next larger class that already has space.
         for (uint32_t c = base_cls + 1u; c < kNumClasses; ++c) {
             const uint32_t ci = find_free_chunk(c);
@@ -325,12 +586,23 @@ uint32_t CompactRamArena::allocate_and_copy(const uint8_t* src_compact, size_t r
 
     EXTENSA_ASSERT(chosen_cls < kNumClasses && chosen_chunk < kMaxChunksPerClass && slot < kMaxSlotsPerChunk);
     EXTENSA_ASSERT(record_bytes <= class_bytes_[chosen_cls]);
-    uint8_t* dst = ch.base + static_cast<size_t>(slot) * class_bytes_[chosen_cls];
-    std::memcpy(dst, src_compact, record_bytes);
+    if (out_dst) *out_dst = ch.base + static_cast<size_t>(slot) * class_bytes_[chosen_cls];
     live_payload_bytes_ += record_bytes;
     ++live_count_;
     const uint32_t handle = pack_handle(chosen_cls, chosen_chunk, slot);
     EXTENSA_ASSERT(handle != kInvalidSlot);
+    return handle;
+}
+
+uint32_t CompactRamArena::allocate_and_copy(const uint8_t* src_compact,
+                                            size_t record_bytes,
+                                            uint32_t owner_gid,
+                                            bool allow_larger_class_borrow) {
+    if (!src_compact || record_bytes == 0u) return kInvalidSlot;
+    uint8_t* dst = nullptr;
+    const uint32_t handle = allocate_slot_uninitialized(record_bytes, owner_gid, &dst, allow_larger_class_borrow);
+    if (handle == kInvalidSlot) return kInvalidSlot;
+    std::memcpy(dst, src_compact, record_bytes);
     return handle;
 }
 
@@ -376,6 +648,17 @@ uint32_t CompactRamArena::record_owner(uint32_t handle) const noexcept {
     const Chunk& ch = classes_[cls].chunks[ci];
     if (!ch.base || slot >= ch.slots) return kInvalidSlot;
     return ch.owners[slot];
+}
+
+size_t CompactRamArena::record_payload_bytes(uint32_t handle) const noexcept {
+    if (handle == kInvalidSlot) return 0u;
+    const uint32_t cls = handle_class(handle);
+    const uint32_t ci = handle_chunk(handle);
+    const uint32_t slot = handle_slot(handle);
+    if (cls >= kNumClasses || ci >= classes_[cls].chunks.size()) return 0u;
+    const Chunk& ch = classes_[cls].chunks[ci];
+    if (!ch.base || slot >= ch.slots || ch.owners[slot] == kInvalidSlot) return 0u;
+    return ch.payload_bytes[slot];
 }
 
 size_t CompactRamArena::slot_capacity_bytes(uint32_t handle) const noexcept {
@@ -554,6 +837,111 @@ struct SafetensorsColdReader::CodecPool {
     }
 };
 
+struct SafetensorsColdReader::ParallelIoPool {
+    static constexpr size_t kChunkBytes = 4ull << 20;  // 4 MiB per O_DIRECT pread
+    using WorkerFn = void (*)(uint32_t worker_id, uint8_t* bounce_buf, void* ctx);
+
+    std::vector<std::thread> workers;
+    std::vector<uint8_t*> bounce_bufs;  // [num_workers + 1], worker 0 = caller thread
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    WorkerFn fn{nullptr};
+    void* ctx{nullptr};
+    uint32_t active_workers{0u};
+    uint32_t pending_workers{0u};
+    uint64_t epoch{0ull};
+    bool stop{false};
+
+    explicit ParallelIoPool(uint32_t total_threads) {
+        const uint32_t nt = std::clamp<uint32_t>(total_threads, 1u, 6u);
+#ifndef _WIN32
+        bounce_bufs.resize(nt, nullptr);
+        for (uint32_t i = 0u; i < nt; ++i) {
+            bounce_bufs[i] = static_cast<uint8_t*>(extensa::compat::aligned_alloc_bytes(kAlign, kChunkBytes));
+        }
+#else
+        bounce_bufs.assign(nt, nullptr);
+#endif
+        const uint32_t bg = (nt > 1u) ? (nt - 1u) : 0u;
+        workers.reserve(bg);
+        for (uint32_t w = 0u; w < bg; ++w) {
+            const uint32_t wid = w + 1u;
+            workers.emplace_back([this, wid]() {
+                uint64_t my_epoch = 0ull;
+                for (;;) {
+                    WorkerFn local_fn = nullptr;
+                    void* local_ctx = nullptr;
+                    bool should_run = false;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return stop || epoch != my_epoch; });
+                        if (stop) return;
+                        my_epoch = epoch;
+                        should_run = (wid < active_workers);
+                        local_fn = fn;
+                        local_ctx = ctx;
+                    }
+                    if (should_run && local_fn) {
+                        local_fn(wid, bounce_bufs[wid], local_ctx);
+                    }
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (pending_workers > 0u && --pending_workers == 0u) {
+                        cv_done.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    ~ParallelIoPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+        for (uint8_t* p : bounce_bufs) {
+            extensa::compat::aligned_free_bytes(p);
+        }
+    }
+
+    uint32_t max_threads() const noexcept { return static_cast<uint32_t>(bounce_bufs.size()); }
+
+    bool buffers_ok() const noexcept {
+#ifdef _WIN32
+        return true;
+#else
+        for (uint8_t* p : bounce_bufs) {
+            if (!p) return false;
+        }
+        return !bounce_bufs.empty();
+#endif
+    }
+
+    void run(uint32_t want_threads, WorkerFn work_fn, void* work_ctx) {
+        const uint32_t nt = std::clamp<uint32_t>(want_threads, 1u, max_threads());
+        if (nt <= 1u || workers.empty()) {
+            work_fn(0u, bounce_bufs[0], work_ctx);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = work_fn;
+            ctx = work_ctx;
+            active_workers = nt;
+            pending_workers = static_cast<uint32_t>(workers.size());
+            ++epoch;
+        }
+        cv_work.notify_all();
+        work_fn(0u, bounce_bufs[0], work_ctx);
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&]() { return pending_workers == 0u; });
+    }
+};
+
 SafetensorsColdReader::SafetensorsColdReader() = default;
 
 SafetensorsColdReader::~SafetensorsColdReader() {
@@ -638,8 +1026,9 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
     }
 #else
     buffered_fds_.assign(shard_paths.size(), -1);
+    direct_fds_.assign(shard_paths.size(), -1);
     for (size_t s = 0u; s < shard_paths.size(); ++s) {
-        const int fd = ::open(shard_paths[s].c_str(), O_RDONLY);
+        const int fd = ::open(shard_paths[s].c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
             err = "SafetensorsColdReader: failed to open buffered fd for " + shard_paths[s] +
                   ": " + std::strerror(errno);
@@ -655,6 +1044,10 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
         }
         buffered_fds_[s] = fd;
         shard_sizes_[s] = static_cast<uint64_t>(st.st_size);
+        if (store_.direct_io()) {
+            const int dfd = ::open(shard_paths[s].c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+            if (dfd >= 0) direct_fds_[s] = dfd;
+        }
     }
 #endif
 
@@ -675,6 +1068,8 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
     max_batch_ = eff_batch;
     bytes_read_ = 0ull;
     experts_read_ = 0ull;
+    parallel_bytes_read_.store(0ull, std::memory_order_relaxed);
+    parallel_experts_read_.store(0ull, std::memory_order_relaxed);
     coalesced_io_reqs_ = 0ull;
     uncoalesced_io_spans_ = 0ull;
     open_ = true;
@@ -682,6 +1077,10 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
 }
 
 void SafetensorsColdReader::close() {
+    {
+        std::lock_guard<std::mutex> lk(par_io_mu_);
+        par_io_pool_.reset();
+    }
     pool_.reset();
     store_.close();
 #ifdef _WIN32
@@ -690,6 +1089,10 @@ void SafetensorsColdReader::close() {
     }
     buffered_handles_.clear();
 #else
+    for (int fd : direct_fds_) {
+        if (fd >= 0) ::close(fd);
+    }
+    direct_fds_.clear();
     for (int fd : buffered_fds_) {
         if (fd >= 0) ::close(fd);
     }
@@ -1093,6 +1496,294 @@ bool SafetensorsColdReader::fetch_raw_canonical_batch(const uint32_t* gids,
     }
     return fetch_raw_canonical_ptrs(gids, count, raw_dst_ptrs_scratch_.data(), slot_bytes, err,
                                     /*use_parallel_copy=*/true);
+}
+
+bool SafetensorsColdReader::fetch_raw_canonical_parallel(const uint32_t* gids,
+                                                         uint32_t count,
+                                                         uint8_t* const* dst_canon_ptrs,
+                                                         size_t slot_bytes,
+                                                         uint32_t num_threads,
+                                                         std::string& err,
+                                                         const std::atomic<bool>* cancel_flag) const {
+    if (!open_) {
+        err = "SafetensorsColdReader not initialized";
+        return false;
+    }
+    if (count == 0u) return true;
+    if (!gids || !dst_canon_ptrs) {
+        err = "SafetensorsColdReader::fetch_raw_canonical_parallel: null batch pointer";
+        return false;
+    }
+    const size_t part_off[4] = {
+        0u,
+        part_expected_bytes_[0],
+        part_expected_bytes_[0] + part_expected_bytes_[1],
+        part_expected_bytes_[0] + part_expected_bytes_[1] + part_expected_bytes_[2],
+    };
+    const size_t total_expected = part_off[3] + part_expected_bytes_[3];
+    if (slot_bytes < total_expected) {
+        err = "SafetensorsColdReader::fetch_raw_canonical_parallel: slot_bytes smaller than canonical expert size";
+        return false;
+    }
+
+    struct ParSpan {
+        uint32_t shard_idx;
+        uint64_t file_off;
+        uint32_t nbytes;
+        uint8_t* dst;
+    };
+    std::vector<ParSpan> spans;
+    spans.reserve(static_cast<size_t>(count) * 4u);
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            err = "prefill cancelled";
+            return false;
+        }
+        const uint32_t gid = gids[i];
+        uint8_t* dst_base = dst_canon_ptrs[i];
+        if (!dst_base || gid >= locs_.size() || !locs_[gid].valid()) {
+            err = "SafetensorsColdReader::fetch_raw_canonical_parallel: invalid gid or dst";
+            return false;
+        }
+        const ExpertShardLoc& loc = locs_[gid];
+        const TensorSpan parts[4] = {loc.w1_nib, loc.w1_scale, loc.w2_nib, loc.w2_scale};
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            const uint32_t si = parts[p].shard_index;
+            const uint64_t off = parts[p].file_offset;
+            const uint32_t nb = parts[p].nbytes;
+            if (nb != part_expected_bytes_[p]) {
+                err = "SafetensorsColdReader::fetch_raw_canonical_parallel: unexpected part size";
+                return false;
+            }
+            if (si >= shard_sizes_.size() || nb > shard_sizes_[si] || off > shard_sizes_[si] - nb) {
+                err = "SafetensorsColdReader::fetch_raw_canonical_parallel: span exceeds shard EOF";
+                return false;
+            }
+            spans.push_back(ParSpan{si, off, nb, dst_base + part_off[p]});
+        }
+        if (slot_bytes > total_expected) {
+            std::memset(dst_base + total_expected, 0, slot_bytes - total_expected);
+        }
+    }
+
+    std::sort(spans.begin(), spans.end(), [](const ParSpan& a, const ParSpan& b) {
+        if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
+        return a.file_off < b.file_off;
+    });
+
+    std::lock_guard<std::mutex> lk(par_io_mu_);
+    const uint32_t hw = std::thread::hardware_concurrency();
+    const uint32_t default_nt = std::clamp<uint32_t>(hw >= 8u ? 6u : (hw >= 4u ? 4u : 2u), 1u, 6u);
+    const uint32_t want_nt = (num_threads > 0u) ? std::clamp<uint32_t>(num_threads, 1u, 6u) : default_nt;
+    if (!par_io_pool_) {
+        par_io_pool_ = std::make_unique<ParallelIoPool>(std::max(want_nt, default_nt));
+    }
+    if (!par_io_pool_->buffers_ok()) {
+        err = "SafetensorsColdReader::fetch_raw_canonical_parallel: aligned bounce allocation failed";
+        return false;
+    }
+
+#ifdef _WIN32
+    struct WinCtx {
+        const SafetensorsColdReader* self;
+        const std::vector<ParSpan>* spans;
+        const std::atomic<bool>* cancel;
+        std::atomic<size_t> next_i{0u};
+        std::atomic<uint64_t> bytes_done{0ull};
+        std::atomic<bool> failed{false};
+        std::atomic<bool> err_taken{false};
+        std::string first_err;
+    } wctx;
+    wctx.self = this;
+    wctx.spans = &spans;
+    wctx.cancel = cancel_flag;
+
+    auto win_worker = [](uint32_t, uint8_t*, void* raw) {
+        auto& c = *static_cast<WinCtx*>(raw);
+        while (!c.failed.load(std::memory_order_relaxed)) {
+            if (c.cancel && c.cancel->load(std::memory_order_acquire)) {
+                if (!c.err_taken.exchange(true, std::memory_order_acq_rel)) c.first_err = "prefill cancelled";
+                c.failed.store(true, std::memory_order_release);
+                return;
+            }
+            const size_t idx = c.next_i.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= c.spans->size()) break;
+            const ParSpan& sp = (*c.spans)[idx];
+            HANDLE h = static_cast<HANDLE>(c.self->buffered_handles_[sp.shard_idx]);
+            size_t done = 0u;
+            while (done < sp.nbytes) {
+                const uint64_t cur_off = sp.file_off + done;
+                OVERLAPPED ov{};
+                ov.Offset = static_cast<DWORD>(cur_off & 0xFFFFFFFFull);
+                ov.OffsetHigh = static_cast<DWORD>(cur_off >> 32);
+                DWORD got = 0;
+                if (!::ReadFile(h, sp.dst + done, static_cast<DWORD>(sp.nbytes - done), &got, &ov) || got == 0) {
+                    if (!c.err_taken.exchange(true, std::memory_order_acq_rel)) {
+                        c.first_err = "SafetensorsColdReader::fetch_raw_canonical_parallel: ReadFile failed";
+                    }
+                    c.failed.store(true, std::memory_order_release);
+                    return;
+                }
+                done += got;
+            }
+            c.bytes_done.fetch_add(sp.nbytes, std::memory_order_relaxed);
+        }
+    };
+    const uint32_t run_nt = std::min<uint32_t>(want_nt, static_cast<uint32_t>(spans.size()));
+    par_io_pool_->run(run_nt, win_worker, &wctx);
+    if (wctx.failed.load(std::memory_order_acquire)) {
+        err = wctx.first_err.empty() ? "fetch_raw_canonical_parallel failed on Windows" : wctx.first_err;
+        return false;
+    }
+    parallel_bytes_read_.fetch_add(wctx.bytes_done.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    parallel_experts_read_.fetch_add(count, std::memory_order_relaxed);
+    return true;
+#else
+    // Coalesce spans per shard with a 64 KiB merge gap: merges all 4 parts of each expert and
+    // back-to-back SSD experts without over-reading RAM-resident experts (3.19 MiB) in between!
+    constexpr uint64_t kParMergeGap = 65536ull;
+    constexpr uint64_t kChunk = ParallelIoPool::kChunkBytes;
+
+    struct ChunkJob {
+        uint32_t shard_idx;
+        uint64_t off;
+        uint64_t len;
+        size_t first_span;
+        size_t end_span;
+    };
+    std::vector<ChunkJob> jobs;
+    jobs.reserve(static_cast<size_t>(count) + 8u);
+
+    size_t i = 0u;
+    const size_t n_spans = spans.size();
+    while (i < n_spans) {
+        const uint32_t si = spans[i].shard_idx;
+        size_t shard_end = i;
+        while (shard_end < n_spans && spans[shard_end].shard_idx == si) ++shard_end;
+
+        const uint64_t fsz = shard_sizes_[si];
+        size_t seg_s = i;
+        size_t scan = i;
+        while (seg_s < shard_end) {
+            const uint64_t ss = spans[seg_s].file_off;
+            uint64_t se = ss + spans[seg_s].nbytes;
+            size_t seg_e = seg_s + 1u;
+            while (seg_e < shard_end) {
+                const uint64_t ns = spans[seg_e].file_off;
+                if (ns > se + kParMergeGap) break;
+                const uint64_t ne = ns + spans[seg_e].nbytes;
+                if (ne > se) se = ne;
+                ++seg_e;
+            }
+            const uint64_t as = align_down_u64(ss, kAlign);
+            const uint64_t ae = std::min<uint64_t>(fsz, align_up_u64(se, kAlign));
+            for (uint64_t off = as; off < ae; off += kChunk) {
+                const uint64_t len = std::min<uint64_t>(kChunk, ae - off);
+                while (scan < seg_e && spans[scan].file_off + spans[scan].nbytes <= off) ++scan;
+                jobs.push_back(ChunkJob{si, off, len, scan, seg_e});
+            }
+            seg_s = seg_e;
+        }
+        i = shard_end;
+    }
+
+    struct PosixCtx {
+        const SafetensorsColdReader* self;
+        const std::vector<ParSpan>* spans;
+        const std::vector<ChunkJob>* jobs;
+        const std::atomic<bool>* cancel;
+        std::atomic<size_t> next_job{0u};
+        std::atomic<uint64_t> bytes_done{0ull};
+        std::atomic<bool> failed{false};
+        std::atomic<bool> err_taken{false};
+        std::string first_err;
+    } pctx;
+    pctx.self = this;
+    pctx.spans = &spans;
+    pctx.jobs = &jobs;
+    pctx.cancel = cancel_flag;
+
+    auto posix_worker = [](uint32_t, uint8_t* buf, void* raw) {
+        auto& c = *static_cast<PosixCtx*>(raw);
+        while (!c.failed.load(std::memory_order_relaxed)) {
+            if (c.cancel && c.cancel->load(std::memory_order_acquire)) {
+                if (!c.err_taken.exchange(true, std::memory_order_acq_rel)) c.first_err = "prefill cancelled";
+                c.failed.store(true, std::memory_order_release);
+                return;
+            }
+            const size_t ji = c.next_job.fetch_add(1u, std::memory_order_relaxed);
+            if (ji >= c.jobs->size()) break;
+            const ChunkJob& job = (*c.jobs)[ji];
+            const uint64_t fsz = c.self->shard_sizes_[job.shard_idx];
+            const uint64_t expect = std::min<uint64_t>(job.len, fsz - job.off);
+            const int dfd = c.self->direct_fds_[job.shard_idx];
+            const int bfd = c.self->buffered_fds_[job.shard_idx];
+
+            uint64_t got = 0ull;
+            bool ok = false;
+            if (dfd >= 0 && (job.off & (kAlign - 1ull)) == 0ull && (expect & (kAlign - 1ull)) == 0ull &&
+                job.off + expect <= fsz) {
+                ok = true;
+                while (got < expect) {
+                    const ssize_t n = ::pread(dfd, buf + got, static_cast<size_t>(expect - got),
+                                              static_cast<off_t>(job.off + got));
+                    if (n > 0) {
+                        got += static_cast<uint64_t>(n);
+                        continue;
+                    }
+                    if (n < 0 && errno == EINTR) continue;
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) {
+                got = 0ull;
+                while (got < expect) {
+                    const ssize_t n = ::pread(bfd, buf + got, static_cast<size_t>(expect - got),
+                                              static_cast<off_t>(job.off + got));
+                    if (n > 0) {
+                        got += static_cast<uint64_t>(n);
+                        continue;
+                    }
+                    if (n < 0 && errno == EINTR) continue;
+                    if (!c.err_taken.exchange(true, std::memory_order_acq_rel)) {
+                        c.first_err = "SafetensorsColdReader::fetch_raw_canonical_parallel: pread failed: " +
+                                      std::string(std::strerror(errno));
+                    }
+                    c.failed.store(true, std::memory_order_release);
+                    return;
+                }
+#if defined(POSIX_FADV_DONTNEED)
+                (void) ::posix_fadvise(bfd, static_cast<off_t>(job.off),
+                                       static_cast<off_t>(align_up_u64(expect, kAlign)), POSIX_FADV_DONTNEED);
+#endif
+            }
+
+            c.bytes_done.fetch_add(got, std::memory_order_relaxed);
+            const uint64_t got_end = job.off + std::min<uint64_t>(got, expect);
+            for (size_t si = job.first_span; si < job.end_span; ++si) {
+                const ParSpan& sp = (*c.spans)[si];
+                if (sp.file_off >= got_end) break;
+                const uint64_t sp_end = sp.file_off + sp.nbytes;
+                if (sp_end <= job.off) continue;
+                const uint64_t ov_s = std::max<uint64_t>(job.off, sp.file_off);
+                const uint64_t ov_e = std::min<uint64_t>(got_end, sp_end);
+                std::memcpy(sp.dst + (ov_s - sp.file_off), buf + (ov_s - job.off),
+                            static_cast<size_t>(ov_e - ov_s));
+            }
+        }
+    };
+
+    const uint32_t run_nt = std::min<uint32_t>(want_nt, std::max<uint32_t>(1u, static_cast<uint32_t>(jobs.size())));
+    par_io_pool_->run(run_nt, posix_worker, &pctx);
+    if (pctx.failed.load(std::memory_order_acquire)) {
+        err = pctx.first_err.empty() ? "fetch_raw_canonical_parallel failed" : pctx.first_err;
+        return false;
+    }
+    parallel_bytes_read_.fetch_add(pctx.bytes_done.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    parallel_experts_read_.fetch_add(count, std::memory_order_relaxed);
+    return true;
+#endif
 }
 
 // ============================================================================
@@ -1600,6 +2291,7 @@ void ExpertTierManager::reset() {
     ram_resident_gids_.clear();
     gid_to_ram_pos_.clear();
     gid_last_hit_round_.clear();
+    ram_victim_cursor_ = 0u;
     encode_buf_.clear();
     batch_encode_bufs_.clear();
     vacated_prior_gids_.clear();
@@ -1646,6 +2338,19 @@ bool ExpertTierManager::try_admit_initial_ram(uint32_t gid, const uint8_t* compa
     if (gid >= total_experts_ || !compact_rec || compact_bytes == 0u) return false;
     if (tier_[gid] != ExpertTier::Ssd) return false;
     const uint32_t handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
+    if (handle == CompactRamArena::kInvalidSlot) return false;
+    tier_[gid] = ExpertTier::Ram;
+    ram_handle_[gid] = handle;
+    gid_to_ram_pos_[gid] = static_cast<int32_t>(ram_resident_gids_.size());
+    ram_resident_gids_.push_back(gid);
+    return true;
+}
+
+bool ExpertTierManager::reserve_initial_ram_slot(uint32_t gid, size_t compact_bytes, uint8_t** out_dst) {
+    if (out_dst) *out_dst = nullptr;
+    if (gid >= total_experts_ || compact_bytes == 0u || !out_dst) return false;
+    if (tier_[gid] != ExpertTier::Ssd) return false;
+    const uint32_t handle = ram_arena_.allocate_slot_uninitialized(compact_bytes, gid, out_dst);
     if (handle == CompactRamArena::kInvalidSlot) return false;
     tier_[gid] = ExpertTier::Ram;
     ram_handle_[gid] = handle;
@@ -1965,12 +2670,12 @@ bool ExpertTierManager::evict_specific_ram_gid(uint32_t victim_gid) {
     return true;
 }
 
-bool ExpertTierManager::evict_one_ram_victim(uint32_t min_class,
-                                             bool allow_locked_fallback,
-                                             std::span<const uint32_t> protected_gids) {
-    if (ram_resident_gids_.empty()) return false;
+size_t ExpertTierManager::find_ram_victim_pos(uint32_t min_class,
+                                              bool allow_locked_fallback,
+                                              std::span<const uint32_t> protected_gids) const {
+    if (ram_resident_gids_.empty()) return 0u;
     const size_t n = ram_resident_gids_.size();
-    const size_t sample_step = (n > 64u) ? (n / 64u) : 1u;
+    const size_t start = ram_victim_cursor_ % n;
 
     auto is_protected = [&](uint32_t g) -> bool {
         for (uint32_t pg : protected_gids) {
@@ -1979,51 +2684,52 @@ bool ExpertTierManager::evict_one_ram_victim(uint32_t min_class,
         return false;
     };
 
-    // Tiered victim selection (strictly never evicting `protected_gids`):
-    //   Tier 0: unlocked (!is_slot_victim_locked)
-    //   Tier 1: victim-locked from an earlier round (gid_last_hit_round != current_round)
-    //   Tier 2: current-round non-protected expert (e.g. an already-completed earlier layer)
-    auto find_victim = [&](size_t step, bool allow_locked, uint32_t& out_tier) -> size_t {
-        size_t best_pos = n;
-        uint32_t best_tier = 3u;
-        float best_score = 1e38f;
-        for (size_t pos = 0u; pos < n; pos += step) {
-            const uint32_t g = ram_resident_gids_[pos];
-            if (min_class > 0u && CompactRamArena::handle_size_class(ram_handle_[g]) < min_class) {
-                continue;
-            }
-            if (!protected_gids.empty() && is_protected(g)) {
-                continue;
-            }
-            const uint32_t last_r = gid_last_hit_round_[g];
-            uint32_t tier = 0u;
-            if (is_slot_victim_locked(last_r, current_round_, cfg_.victim_lock_rounds)) {
-                if (!allow_locked) continue;
-                tier = (current_round_ > 0u && last_r == current_round_) ? 2u : 1u;
-            }
-            const float sc = vram_policy_.expert_lrfu[g];
-            if (tier < best_tier || (tier == best_tier && sc < best_score)) {
-                best_tier = tier;
-                best_score = sc;
-                best_pos = pos;
-            }
+    // Exact tiered victim selection (eliminates 64-sample blind spots that evicted hot experts
+    // while thousands of cold never-hit slots existed in >= min_class):
+    //   Fast path (~20 ns): return immediately on the FIRST unlocked 100%-cold expert
+    //   (`last_hit_round == 0 && lrfu <= 0`) starting from rotating cursor `ram_victim_cursor_`.
+    //   Fallback (~3 us for 6K slots): exact global minimum LRFU across all entries in >= min_class.
+    size_t best_pos = n;
+    uint32_t best_tier = 3u;
+    float best_score = 1e38f;
+    for (size_t k = 0u; k < n; ++k) {
+        const size_t pos = (start + k < n) ? (start + k) : (start + k - n);
+        const uint32_t g = ram_resident_gids_[pos];
+        if (min_class > 0u && CompactRamArena::handle_size_class(ram_handle_[g]) < min_class) {
+            continue;
         }
-        out_tier = best_tier;
-        return best_pos;
-    };
+        if (!protected_gids.empty() && is_protected(g)) {
+            continue;
+        }
+        const uint32_t last_r = gid_last_hit_round_[g];
+        uint32_t tier = 0u;
+        if (is_slot_victim_locked(last_r, current_round_, cfg_.victim_lock_rounds)) {
+            if (!allow_locked_fallback) continue;
+            tier = (current_round_ > 0u && last_r == current_round_) ? 2u : 1u;
+        }
+        const float sc = vram_policy_.expert_lrfu[g];
+        if (tier == 0u && last_r == 0u && sc <= 0.0f) {
+            ram_victim_cursor_ = (pos + 1u < n) ? (pos + 1u) : 0u;
+            return pos;
+        }
+        if (tier < best_tier || (tier == best_tier && sc < best_score)) {
+            best_tier = tier;
+            best_score = sc;
+            best_pos = pos;
+        }
+    }
+    if (best_pos < n) {
+        ram_victim_cursor_ = (best_pos + 1u < n) ? (best_pos + 1u) : 0u;
+    }
+    return best_pos;
+}
 
-    uint32_t chosen_tier = 3u;
-    size_t victim_pos = find_victim(sample_step, false, chosen_tier);
-    if (victim_pos >= n && sample_step > 1u) {
-        victim_pos = find_victim(1u, false, chosen_tier);
-    }
-    if (victim_pos >= n && allow_locked_fallback) {
-        victim_pos = find_victim(sample_step, true, chosen_tier);
-        if ((victim_pos >= n || chosen_tier > 1u) && sample_step > 1u) {
-            victim_pos = find_victim(1u, true, chosen_tier);
-        }
-    }
-    if (victim_pos >= n) return false;
+bool ExpertTierManager::evict_one_ram_victim(uint32_t min_class,
+                                             bool allow_locked_fallback,
+                                             std::span<const uint32_t> protected_gids) {
+    if (ram_resident_gids_.empty()) return false;
+    const size_t victim_pos = find_ram_victim_pos(min_class, allow_locked_fallback, protected_gids);
+    if (victim_pos >= ram_resident_gids_.size()) return false;
     return evict_specific_ram_gid(ram_resident_gids_[victim_pos]);
 }
 
@@ -2038,12 +2744,158 @@ uint32_t ExpertTierManager::admit_compact_to_ram(uint32_t gid,
     const uint32_t base_cls = ram_arena_.class_for_bytes(compact_bytes);
     if (base_cls >= CompactRamArena::kNumClasses) return CompactRamArena::kInvalidSlot;
 
-    uint32_t handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
+    // First try exact `base_cls` allocation (or growing `base_cls`) WITHOUT stealing free slots
+    // from larger classes (`> base_cls`), preventing small experts from starving high-class slots.
+    uint32_t handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid,
+                                                   /*allow_larger_class_borrow=*/false);
     if (handle == CompactRamArena::kInvalidSlot) {
-        // Case 1: Prefer evicting an UNLOCKED non-protected victim from classes >= base_cls.
+        size_t cand_pos = ram_resident_gids_.size();
+        bool cand_is_warm = false;
+        float cand_lrfu = 0.0f;
         if (ram_arena_.has_capacity_in_or_above(base_cls)) {
+            cand_pos = find_ram_victim_pos(base_cls, /*allow_locked_fallback=*/false, protected_gids);
+            if (cand_pos < ram_resident_gids_.size()) {
+                const uint32_t vg = ram_resident_gids_[cand_pos];
+                cand_lrfu = vram_policy_.expert_lrfu[vg];
+                cand_is_warm = (gid_last_hit_round_[vg] > 0u && cand_lrfu > 0.0f);
+            }
+        }
+
+        // Fast path: if a 100%-cold unlocked victim exists right inside `>= base_cls`, evict it
+        // immediately (0 warm loss, 0 chunk churn) before borrowing larger classes or compacting.
+        if (!cand_is_warm && cand_pos < ram_resident_gids_.size()) {
+            if (evict_specific_ram_gid(ram_resident_gids_[cand_pos])) {
+                handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid,
+                                                      /*allow_larger_class_borrow=*/true);
+            }
+        }
+
+        // Case 0: If `>= base_cls` only holds WARM experts (or has 0 chunks), try warm-preserving
+        // chunk coalescing / migration from `< base_cls` so cold/stale smaller-class slots convert
+        // dynamically into `base_cls` capacity with ZERO warm experts evicted!
+        if (handle == CompactRamArena::kInvalidSlot &&
+            (cand_is_warm || !ram_arena_.has_capacity_in_or_above(base_cls)) && base_cls > 0u) {
+            const uint64_t need_bytes = ram_arena_.min_chunk_bytes_for_class(base_cls);
+            if (ram_arena_.budget_bytes() >= need_bytes) {
+                const float ref_lrfu = cand_is_warm ? cand_lrfu : 1e30f;
+                for (int attempt = 0; attempt < 4 && handle == CompactRamArena::kInvalidSlot; ++attempt) {
+                    if (ram_arena_.allocated_bytes() + need_bytes > ram_arena_.budget_bytes()) {
+                        const uint64_t deficit =
+                            (ram_arena_.allocated_bytes() + need_bytes) - ram_arena_.budget_bytes();
+                        ram_arena_.reclaim_empty_chunks(deficit);
+                    }
+                    if (ram_arena_.allocated_bytes() + need_bytes <= ram_arena_.budget_bytes()) {
+                        handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid,
+                                                              /*allow_larger_class_borrow=*/false);
+                        break;
+                    }
+                    if (!ram_arena_.plan_warm_preserving_reclaim(
+                            base_cls, ref_lrfu, vram_policy_.expert_lrfu, gid_last_hit_round_,
+                            current_round_, cfg_.victim_lock_rounds, protected_gids, warm_reclaim_plan_)) {
+                        break;
+                    }
+
+                    if (warm_reclaim_plan_.same_class_relocate) {
+                        // Evict ONLY cold/stale experts, relocate the chunk's warm residents into
+                        // other chunks of the exact same class (0 padding waste, 0 warm loss),
+                        // then reclaim the emptied chunk!
+                        for (uint32_t eg : warm_reclaim_plan_.evict_gids) {
+                            evict_specific_ram_gid(eg);
+                        }
+                        bool reloc_ok = true;
+                        for (uint32_t wg : warm_reclaim_plan_.keep_gids) {
+                            if (tier_[wg] != ExpertTier::Ram) continue;
+                            quiesce_warm_list();
+                            const uint32_t nh = ram_arena_.relocate_slot_within_class(
+                                ram_handle_[wg], warm_reclaim_plan_.src_chunk);
+                            if (nh == CompactRamArena::kInvalidSlot) {
+                                reloc_ok = false;
+                                break;
+                            }
+                            ram_handle_[wg] = nh;
+                        }
+                        if (!reloc_ok) break;
+                        const uint64_t post_def =
+                            (ram_arena_.allocated_bytes() + need_bytes > ram_arena_.budget_bytes())
+                                ? ((ram_arena_.allocated_bytes() + need_bytes) - ram_arena_.budget_bytes())
+                                : 0ull;
+                        if (post_def > 0ull) ram_arena_.reclaim_empty_chunks(post_def);
+                        handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid,
+                                                              /*allow_larger_class_borrow=*/false);
+                    } else {
+                        // Single-chunk up-migration: save <= 3 warm experts, free chunk, grow
+                        // `base_cls`, admit `gid`, and immediately re-admit the saved warm experts!
+                        struct SavedWarm {
+                            uint32_t gid;
+                            size_t bytes;
+                        };
+                        std::array<SavedWarm, 4u> saved{};
+                        uint32_t saved_cnt = 0u;
+                        if (migrate_bufs_.size() < warm_reclaim_plan_.keep_gids.size()) {
+                            migrate_bufs_.resize(warm_reclaim_plan_.keep_gids.size());
+                        }
+                        for (uint32_t wg : warm_reclaim_plan_.keep_gids) {
+                            if (saved_cnt >= saved.size() || tier_[wg] != ExpertTier::Ram) continue;
+                            const uint32_t h = ram_handle_[wg];
+                            const uint8_t* ptr = ram_arena_.record_ptr(h);
+                            const size_t pb = ram_arena_.record_payload_bytes(h);
+                            if (!ptr || pb == 0u) continue;
+                            auto& buf = migrate_bufs_[saved_cnt];
+                            if (buf.size() < pb) buf.resize(pb);
+                            std::memcpy(buf.data(), ptr, pb);
+                            saved[saved_cnt++] = SavedWarm{wg, pb};
+                        }
+                        for (uint32_t eg : warm_reclaim_plan_.evict_gids) {
+                            evict_specific_ram_gid(eg);
+                        }
+                        for (uint32_t si = 0u; si < saved_cnt; ++si) {
+                            if (evict_specific_ram_gid(saved[si].gid) && stats_.ram_evictions > 0ull) {
+                                --stats_.ram_evictions;  // Relocated, not evicted!
+                            }
+                        }
+                        const uint64_t need_all = std::max<uint64_t>(
+                            need_bytes,
+                            align_up_sz(static_cast<size_t>(saved_cnt + 1u) * ram_arena_.class_slot_bytes(base_cls),
+                                        4096u));
+                        const uint64_t post_def =
+                            (ram_arena_.allocated_bytes() + need_all > ram_arena_.budget_bytes())
+                                ? ((ram_arena_.allocated_bytes() + need_all) - ram_arena_.budget_bytes())
+                                : 0ull;
+                        if (post_def > 0ull) ram_arena_.reclaim_empty_chunks(post_def);
+                        handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid,
+                                                              /*allow_larger_class_borrow=*/false);
+                        for (uint32_t si = 0u; si < saved_cnt; ++si) {
+                            const uint32_t wg = saved[si].gid;
+                            const uint32_t nh = ram_arena_.allocate_and_copy(
+                                migrate_bufs_[si].data(), saved[si].bytes, wg,
+                                /*allow_larger_class_borrow=*/true);
+                            if (nh != CompactRamArena::kInvalidSlot) {
+                                tier_[wg] = ExpertTier::Ram;
+                                ram_handle_[wg] = nh;
+                                gid_to_ram_pos_[wg] = static_cast<int32_t>(ram_resident_gids_.size());
+                                ram_resident_gids_.push_back(wg);
+                            } else {
+                                ++stats_.ram_evictions;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Case 1a: If a free slot already sits idle in a larger class (`> base_cls`, e.g. freed by
+        // a VRAM promotion), reuse it BEFORE evicting any warm resident.
+        if (handle == CompactRamArena::kInvalidSlot) {
+            handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid,
+                                                  /*allow_larger_class_borrow=*/true);
+        }
+
+        // Case 1b: Evict the coldest UNLOCKED non-protected victim from classes >= base_cls.
+        if (handle == CompactRamArena::kInvalidSlot && ram_arena_.has_capacity_in_or_above(base_cls)) {
             if (evict_one_ram_victim(base_cls, /*allow_locked_fallback=*/false, protected_gids)) {
-                handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
+                handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid,
+                                                      /*allow_larger_class_borrow=*/true);
             }
         }
     }
@@ -2177,10 +3029,15 @@ void ExpertTierManager::plan_tail_promotions(uint32_t ssd_loads_this_round, std:
                                 : cfg_.steady_promote_moves;
     if (budget == 0u) return;
 
-    // Pick top-`budget` hottest RAM residents (partial selection, zero hot-path allocations).
+    // Pick top-`budget` hottest RAM residents (partial selection, zero hot-path allocations),
+    // and detect whether RAM still holds any 100%-cold never-hit startup slots.
     promo_cands_.clear();
+    bool ram_has_cold_resident = false;
     for (uint32_t g : ram_resident_gids_) {
         const float sc = vram_policy_.expert_lrfu[g];
+        if (gid_last_hit_round_[g] == 0u || sc <= 0.0f) {
+            ram_has_cold_resident = true;
+        }
         if (sc > 0.0f) promo_cands_.push_back(PromoCand{g, sc});
     }
     if (promo_cands_.empty()) return;
@@ -2211,8 +3068,20 @@ void ExpertTierManager::plan_tail_promotions(uint32_t ssd_loads_this_round, std:
         if (victim_slot < 0) break;
         promo_popped_victims_.push_back(static_cast<uint32_t>(victim_slot));
         const int32_t ev_gid = vram_slot_to_gid_[static_cast<size_t>(victim_slot)];
+        bool demote_to_ram = !demote_to_ssd_;
+        if (!demote_to_ram && ev_gid >= 0) {
+            const uint32_t ev_u = static_cast<uint32_t>(ev_gid);
+            const float ev_score = vram_policy_.expert_lrfu[ev_u];
+            // Only preserve actively-used VRAM victims in CompactRamArena while RAM STILL holds
+            // 100%-cold never-hit startup experts; once RAM is warm, drop cleanly to SSD so
+            // `launch_tail_promotions_async()` runs fully overlapped with 0 D2H/encode stall and
+            // never displaces warm RAM residents in other size classes!
+            if (ram_has_cold_resident && gid_last_hit_round_[ev_u] > 0u && ev_score > 0.0f) {
+                demote_to_ram = true;
+            }
+        }
         out_moves.push_back(PromotionMove{
-            pgid, static_cast<uint32_t>(victim_slot), ev_gid, ram_handle_[pgid], !demote_to_ssd_});
+            pgid, static_cast<uint32_t>(victim_slot), ev_gid, ram_handle_[pgid], demote_to_ram});
     }
     // Restore popped victim slots back to the heap until commit_promotion() actually commits the swap!
     for (uint32_t vs : promo_popped_victims_) {
@@ -2222,7 +3091,8 @@ void ExpertTierManager::plan_tail_promotions(uint32_t ssd_loads_this_round, std:
 
 bool ExpertTierManager::commit_promotion(const PromotionMove& move,
                                          const uint8_t* evicted_compact_rec,
-                                         size_t evicted_compact_bytes) {
+                                         size_t evicted_compact_bytes,
+                                         std::span<const uint32_t> protected_gids) {
     if (move.promote_gid >= total_experts_ || move.vram_slot >= active_vram_slots()) return false;
     if (tier_[move.promote_gid] != ExpertTier::Ram) return false;
     const int32_t cur_ev = vram_slot_to_gid_[move.vram_slot];
@@ -2252,7 +3122,7 @@ bool ExpertTierManager::commit_promotion(const PromotionMove& move,
         --vram_resident_;
 
         if (move.demote_evicted_to_ram && evicted_compact_rec && evicted_compact_bytes > 0u) {
-            if (admit_compact_to_ram(ev_gid, evicted_compact_rec, evicted_compact_bytes) !=
+            if (admit_compact_to_ram(ev_gid, evicted_compact_rec, evicted_compact_bytes, protected_gids) !=
                 CompactRamArena::kInvalidSlot) {
                 ++stats_.vram_demotions_ram;
             } else {
@@ -2311,6 +3181,33 @@ uint32_t ExpertTierManager::vacate_vram_prefix(uint32_t count, bool vacate_drop)
     vacated_vram_start_ = start;
     vacated_vram_count_ = vacated;
     return vacated;
+}
+
+uint32_t ExpertTierManager::expand_vacated_vram_prefix(uint32_t count, bool vacate_drop) {
+    if (vacated_vram_count_ == 0u) return vacate_vram_prefix(count, vacate_drop);
+    if (vacated_vram_count_ >= count) return vacated_vram_count_;
+    cancel_and_drain_l3_lookahead();
+    const uint32_t active = active_vram_slots();
+    const uint32_t cur_end = std::min(vacated_vram_start_ + vacated_vram_count_, active);
+    const uint32_t limit = std::min(vacated_vram_start_ + count, active);
+    uint32_t added = 0u;
+    for (uint32_t s = cur_end; s < limit; ++s) {
+        const int32_t g = vram_slot_to_gid_[s];
+        if (g >= 0) {
+            const uint32_t gid = static_cast<uint32_t>(g);
+            if (vram_pinned_[gid]) break;  // Stop before any pinned slot!
+            vram_policy_.remove(s, vram_slot_to_gid_, vram_policy_.expert_lrfu);
+            vram_slot_[gid] = -1;
+            vram_slot_to_gid_[s] = -1;
+            tier_[gid] = ExpertTier::Ssd;  // vacate_drop=true: 0 D2H traffic!
+            --vram_resident_;
+            if (vacate_drop) ++stats_.vram_demotions_ssd;
+            vacated_prior_gids_.push_back(gid);
+        }
+        ++added;
+    }
+    vacated_vram_count_ += added;
+    return vacated_vram_count_;
 }
 
 void ExpertTierManager::plan_post_ingest_refill(std::span<const uint32_t> prompt_hit_counts,

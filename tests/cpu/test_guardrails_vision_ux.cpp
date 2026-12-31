@@ -232,17 +232,23 @@ void test_guardrails_synthetic_pressure() {
         EXTENSA_ASSERT(evaluate_guardrails(cfg, p16, 6u).vram_state == PressureLevel::Soft);
     }
 
-    // 3. Hard VRAM floor (< 300 MiB) sheds hot KV and forces CPU vision.
+    // 3. Hard VRAM floor (< 300 MiB) sheds hot KV while STILL allowing 0-MiB borrowed-VRAM GPU vision
+    //    down to the 24 MiB driver safety floor (fixing 8 GB RTX 5060 false-ban at ~96 MiB free).
     {
         GuardrailProbes p{};
         p.has_vram = true;
         p.vram_total_bytes = 8ull << 30;
-        p.vram_free_bytes = 250ull << 20;
+        p.vram_free_bytes = 96ull << 20;
         const auto d = evaluate_guardrails(cfg, p, 6u);
         EXTENSA_ASSERT(d.vram_state == PressureLevel::Hard);
         EXTENSA_ASSERT(!d.allow_vram_kv_expand);
         EXTENSA_ASSERT(d.shed_hot_kv_to_host);
-        EXTENSA_ASSERT(!d.allow_gpu_vision_borrow);
+        EXTENSA_ASSERT(d.allow_gpu_vision_borrow);
+
+        p.vram_free_bytes = 16ull << 20;  // < 24 MiB driver floor -> blocks GPU vision borrow
+        const auto d_oom = evaluate_guardrails(cfg, p, 6u);
+        EXTENSA_ASSERT(d_oom.vram_state == PressureLevel::Hard);
+        EXTENSA_ASSERT(!d_oom.allow_gpu_vision_borrow);
     }
 
     // 4. RAM Soft (< 4.0 GiB) vs Hard (< 3.0 GiB).
@@ -486,6 +492,30 @@ void test_pixtral_vision_cpu_and_cache() {
         if (std::fabs(f) > 1e-6f) any_nonzero = true;
     }
     EXTENSA_ASSERT(any_nonzero);
+
+    // 5. Verify estimate_gpu_workspace_bytes budgets full SwiGLU activations (single-pass weight I/O)
+    //    for both 560x560 (N=1600) and 1008x1008 (N=5184) Pixtral resolutions!
+    {
+        auto align256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
+        const auto& vc = encoder.config();
+        const uint64_t D = vc.hidden_size;
+        const uint64_t F = vc.intermediate_size;
+        const uint64_t TD = vc.text_hidden_size;
+        const uint64_t max_w = std::max<uint64_t>(
+            {F * D, D * vc.merge_input_dim(), TD * TD, D * vc.patch_dim()});
+        const uint64_t num_norms = 2ull + 2ull * vc.num_hidden_layers + (vc.pre_mm_projector_norm ? 1ull : 0ull);
+        const uint64_t fixed_base = 2ull * align256(max_w * 2ull) + align256(num_norms * D * 2ull);
+        for (uint32_t N : {1600u, 5184u}) {
+            const uint64_t est = encoder.estimate_gpu_workspace_bytes(N);
+            const uint64_t x_bufs = align256(uint64_t(N) * D * 4ull) + align256(uint64_t(N) * D * 2ull);
+            const uint64_t avail_scratch = est - fixed_base - x_bufs;
+            const uint64_t mlp_tile = std::min<uint64_t>(N, 1024ull);
+            const uint64_t full_act_need = align256(uint64_t(N) * F * 2ull) +
+                                           2ull * align256(mlp_tile * F * 4ull) +
+                                           align256(mlp_tile * D * 4ull);
+            EXTENSA_ASSERT(full_act_need <= avail_scratch);
+        }
+    }
 }
 #endif
 

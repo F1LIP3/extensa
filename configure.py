@@ -56,6 +56,7 @@ CORE_CXX = [
     "src/core/safetensors.cpp",
     "src/core/expert_store.cpp",
     "src/core/io_uring_store.cpp",
+    "src/core/nvme_kv_spill.cpp",
     *PREFIX_CACHE_CXX,
     "src/core/kit/lora_merger.cpp",
     "src/core/kit/spec_lookup.cpp",
@@ -63,6 +64,7 @@ CORE_CXX = [
     "src/core/kit/spec_cost.cpp",
     "src/core/kit/spec_tree.cpp",
     "src/core/kit/dflash2_drafter.cpp",
+    "src/core/kit/dfly2_drafter.cpp",
     "src/core/kit/cuda_graph_manager.cpp",
     "src/core/kit/moe_cache.cpp",
     "src/core/kit/prefix_cache_coordinator.cpp",
@@ -81,6 +83,7 @@ CORE_CU = [
     "src/core/kit/lora_merger_ops.cu",
     "src/core/kit/spec_verify.cu",
     "src/core/kit/dflash2_drafter_ops.cu",
+    "src/core/kit/dfly2_drafter_ops.cu",
 ]
 
 # Modular Blackwell/CUDA kernel groups opted into per model via MODEL_SOURCES[m]["ops_groups"].
@@ -124,6 +127,7 @@ OPS_GROUPS = {
         "cu": [
             "src/ops/gemv_moe_mxfp4.cu",
             "src/ops/gemv_moe_mxfp4_decode_tc.cu",
+            "src/ops/gemm_blackwell_mxfp4.cu",
         ],
         "define": "EXTENSA_OPS_MXFP4_MOE=1",
     },
@@ -150,6 +154,7 @@ TEST_CXX = [
     "tests/cpu/test_qwen4_cache_paths.cpp",
     "tests/cpu/test_fp16_scalar.cpp",
     "tests/cpu/test_core_server_cache.cpp",
+    "tests/cpu/test_core_nvme_kv_spill.cpp",
     "tests/cpu/test_spec_rej_log.cpp",
     "tests/cpu/test_server_protocol.cpp",
     "tests/cpu/test_server_serve.cpp",
@@ -164,21 +169,26 @@ TEST_CXX_BY_MODEL = {
         "tests/cpu/test_m5_suffix_cache.cpp",
         "tests/cpu/test_mistral5_config_weights.cpp",
         "tests/cpu/test_mistral5_cpu_mxfp4.cpp",
+        "tests/cpu/test_mistral5_dfly2_cpu.cpp",
         "tests/cpu/test_mistral5_doorbell_cpu.cpp",
         "tests/cpu/test_mistral5_tiering_cpu.cpp",
         "tests/cpu/test_mistral5_lookup_drafter.cpp",
         "tests/cpu/test_mistral5_mtp_fast_draft.cpp",
         "tests/cpu/test_mistral5_mtp_lora.cpp",
+        "tests/cpu/test_mistral5_nvme_kv_spill.cpp",
         "tests/cpu/test_mistral5_radix_pager.cpp",
         "tests/cpu/test_mistral5_s2_plan.cpp",
         "tests/cpu/test_mistral5_spec_decode.cpp",
         "tests/cpu/test_mistral5_tekken.cpp",
         "tests/gpu/test_mistral5_dflash2_kit.cpp",
+        "tests/gpu/test_mistral5_dfly2.cpp",
         "tests/gpu/test_mistral5_doorbell.cpp",
         "tests/gpu/test_mistral5_dsa_res.cpp",
         "tests/gpu/test_mistral5_engine.cpp",
+        "tests/gpu/test_mistral5_fp4_prefill.cpp",
         "tests/gpu/test_mistral5_gdp.cpp",
         "tests/gpu/test_mistral5_mxfp4_moe.cpp",
+        "tests/gpu/test_mistral5_nvme_kv_spill.cpp",
         "tests/gpu/test_mistral5_rht_nvfp4.cpp",
         "tests/gpu/test_mistral5_sparse_down_cs_lmhead.cpp",
         "tests/gpu/test_mistral5_vision_gpu.cpp",
@@ -834,6 +844,7 @@ def generate_vulkan(args, target_os):
         "src/core/safetensors.cpp",
         "src/core/json.cpp",
         "src/core/io_uring_store.cpp",
+        "src/core/nvme_kv_spill.cpp",
     ]
     targets = {
         "extensa-vulkan-test": [
@@ -870,7 +881,8 @@ def generate_vulkan(args, target_os):
             "tests/vulkan_test.hpp include/extensa/core/assert.hpp include/extensa/core/compiler.hpp "
             "include/extensa/core/guardrails.hpp "
             "include/extensa/core/image_codec.hpp include/extensa/core/json.hpp "
-            "include/extensa/core/io_uring_store.hpp include/extensa/core/runtime_config.hpp "
+            "include/extensa/core/io_uring_store.hpp include/extensa/core/nvme_kv_spill.hpp "
+            "include/extensa/core/runtime_config.hpp "
             "include/extensa/core/safetensors.hpp include/extensa/core/sampling.hpp "
             "include/extensa/core/win_compat.hpp include/extensa/core/win_net.hpp "
             "include/extensa/models/qwen4_moe/shape.hpp include/extensa/ops/vk_igpu_nvfp4.hpp "

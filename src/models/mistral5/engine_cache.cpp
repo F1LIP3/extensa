@@ -114,7 +114,7 @@ kit::PrefixCacheOps Mistral5CacheAdapter::make_ops() {
         auto* self = static_cast<Mistral5CacheAdapter*>(raw);
         if (!self->pager_) return false;
         if (!self->pager_->reset(err)) return false;
-        return self->pager_->ensure_pages(num_pages, err);
+        return self->pager_->ensure_pages(num_pages, /*written_pages=*/0u, err, /*allow_spill_unwritten=*/true);
     };
     ops.import_kv_page = [](void* raw,
                             uint32_t page_idx,

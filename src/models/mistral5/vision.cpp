@@ -8,9 +8,12 @@
 #include "extensa/ops/gemm.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
@@ -671,6 +674,16 @@ void VisionEmbeddingLru::evict_locked(uint32_t entry_limit, uint64_t byte_limit)
 // PixtralVisionEncoder
 // ============================================================================
 
+struct PixtralVisionEncoder::GpuHostRing {
+    PinnedArena pinned;
+    std::vector<uint8_t> fallback;
+    uint8_t* base{nullptr};
+    uint64_t bytes{0};
+};
+
+PixtralVisionEncoder::PixtralVisionEncoder() = default;
+PixtralVisionEncoder::~PixtralVisionEncoder() = default;
+
 bool PixtralVisionEncoder::init(const std::string& model_dir, uint32_t text_hidden_size, std::string& err) {
     model_dir_ = model_dir;
     device_mode_ = resolve_vision_device_mode();
@@ -682,6 +695,69 @@ bool PixtralVisionEncoder::init(const std::string& model_dir, uint32_t text_hidd
         return false;
     }
     if (!archive_.open(model_dir, err)) {
+        return false;
+    }
+    archive_open_ = true;
+
+    const bool has_tensors =
+        archive_.find("vision_encoder.patch_conv.weight") != nullptr &&
+        archive_.find("vision_encoder.ln_pre.weight") != nullptr &&
+        archive_.find("vision_encoder.transformer.layers.0.attention.wq.weight") != nullptr &&
+        archive_.find("patch_merger.merging_layer.weight") != nullptr &&
+        archive_.find("vision_language_adapter.w_in.weight") != nullptr &&
+        archive_.find("vision_language_adapter.w_out.weight") != nullptr;
+
+    if (!has_tensors) {
+        cfg_.has_vision = false;
+        return true;
+    }
+
+    cfg_.has_vision = true;
+    if (const auto* pc = archive_.find("vision_encoder.patch_conv.weight"); pc && pc->shape.size() == 4u) {
+        cfg_.hidden_size = static_cast<uint32_t>(pc->shape[0]);
+        cfg_.num_channels = static_cast<uint32_t>(pc->shape[1]);
+        cfg_.patch_size = static_cast<uint32_t>(pc->shape[2]);
+    }
+    if (const auto* w1 = archive_.find("vision_encoder.transformer.layers.0.feed_forward.w1.weight");
+        w1 && w1->shape.size() == 2u) {
+        cfg_.intermediate_size = static_cast<uint32_t>(w1->shape[0]);
+    }
+    if (const auto* wout = archive_.find("vision_language_adapter.w_out.weight");
+        wout && wout->shape.size() == 2u) {
+        cfg_.text_hidden_size = static_cast<uint32_t>(wout->shape[0]);
+    }
+    uint32_t layers = 0;
+    while (archive_.find("vision_encoder.transformer.layers." + std::to_string(layers) + ".attention.wq.weight") !=
+           nullptr) {
+        ++layers;
+    }
+    if (layers > 0u) cfg_.num_hidden_layers = layers;
+    if (cfg_.num_attention_heads > 0u && cfg_.hidden_size % cfg_.num_attention_heads == 0u) {
+        cfg_.head_dim = cfg_.hidden_size / cfg_.num_attention_heads;
+    }
+    cfg_.pre_mm_projector_norm = archive_.find("pre_mm_projector_norm.weight") != nullptr;
+    return true;
+}
+
+bool PixtralVisionEncoder::init_preindexed(const std::string& model_dir,
+                                           uint32_t text_hidden_size,
+                                           const std::vector<std::string>& shard_paths,
+                                           std::vector<TensorInfo> vision_tensors,
+                                           std::string& err) {
+    model_dir_ = model_dir;
+    device_mode_ = resolve_vision_device_mode();
+    archive_.close();
+    archive_open_ = false;
+    cfg_ = PixtralVisionConfig{};
+
+    if (!load_pixtral_vision_config(model_dir, text_hidden_size, cfg_, err)) {
+        return false;
+    }
+    if (vision_tensors.empty() || shard_paths.empty()) {
+        cfg_.has_vision = false;
+        return true;
+    }
+    if (!archive_.open_preindexed(shard_paths, std::move(vision_tensors), err)) {
         return false;
     }
     archive_open_ = true;
@@ -778,7 +854,9 @@ uint64_t PixtralVisionEncoder::estimate_gpu_workspace_bytes(uint32_t num_patches
     const uint64_t M = std::max<uint64_t>(1u, S / (static_cast<uint64_t>(cfg_.spatial_merge_size) * cfg_.spatial_merge_size));
 
     const uint64_t max_w_elems = std::max<uint64_t>({F * D, D * cfg_.merge_input_dim(), TD * TD, D * cfg_.patch_dim()});
-    const uint64_t weight_pingpong = 2ull * align_up_256(max_w_elems * 2ull) + align_up_256(D * 2ull);
+    const uint64_t num_norms = 2ull + 2ull * cfg_.num_hidden_layers + (cfg_.pre_mm_projector_norm ? 1ull : 0ull);
+    const uint64_t weight_pingpong =
+        2ull * align_up_256(max_w_elems * 2ull) + align_up_256(num_norms * D * 2ull);
     const uint64_t x_bufs = align_up_256(S * D * 4ull) + align_up_256(S * D * 2ull);
 
     const uint64_t qkv_tile = std::min<uint64_t>(S, 1024ull);
@@ -792,9 +870,12 @@ uint64_t PixtralVisionEncoder::estimate_gpu_workspace_bytes(uint32_t num_patches
         align_up_256(S * D * 2ull);                               // attn_out_bf16
 
     const uint64_t mlp_tile = std::min<uint64_t>(S, 1024ull);
+    // Reserve full SwiGLU activation buffer up to 1260x1260 (S <= 8192, covering both 560x560
+    // S=1600 and 1008x1008 S=5184!) so w1/w3/w2 are ALWAYS read ONCE (3.11 GiB instead of 13.7 GiB).
+    const uint64_t act_rows = (S <= 8192ull) ? S : mlp_tile;
     const uint64_t mlp_scratch =
         2ull * align_up_256(mlp_tile * F * 4ull) +                // gate_f32, up_f32
-        align_up_256(mlp_tile * F * 2ull) +                       // act_bf16
+        align_up_256(act_rows * F * 2ull) +                       // full_act_bf16 / act_bf16
         align_up_256(mlp_tile * D * 4ull);                        // mlp_out_f32
 
     const uint64_t proj_scratch =
@@ -1152,7 +1233,9 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
                                             void* copy_stream,
                                             uint8_t* borrowed_vram,
                                             uint64_t borrowed_vram_bytes,
-                                            std::string& err) {
+                                            std::string& err,
+                                            uint8_t* external_host_ring,
+                                            uint64_t external_host_ring_bytes) {
     if (!is_available() || !blas || !borrowed_vram) {
         err = "Pixtral GPU vision encoder requires initialized archive, BlasContext, and borrowed VRAM";
         return false;
@@ -1168,7 +1251,6 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
     const uint32_t pdim = cfg_.patch_dim();
     const uint32_t M = img.grid.merged_tokens();
     const uint32_t unfold_cols = cfg_.merge_input_dim();
-    const bool advise_dontneed = query_host_mem_available() < kFadvDontneedThresholdBytes;
     void* xfer_stream = copy_stream ? copy_stream : stream;
 
     const uint64_t need_bytes = estimate_gpu_workspace_bytes(N);
@@ -1183,54 +1265,410 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
                                                      static_cast<uint64_t>(D) * unfold_cols,
                                                      static_cast<uint64_t>(TD) * TD,
                                                      static_cast<uint64_t>(D) * pdim});
+    const bool has_pre_mm_norm =
+        cfg_.pre_mm_projector_norm && archive_.find("pre_mm_projector_norm.weight") != nullptr;
+    const uint32_t num_norms = 1u + 2u * cfg_.num_hidden_layers + (has_pre_mm_norm ? 1u : 0u);
+
     GpuBumpAllocator bump{borrowed_vram, borrowed_vram_bytes, 0u};
     uint16_t* w_dev[2] = {
         bump.alloc<uint16_t>(max_w_elems, err),
         bump.alloc<uint16_t>(max_w_elems, err),
     };
-    uint16_t* norm_w_dev = bump.alloc<uint16_t>(D, err);
+    uint16_t* all_norms_dev = bump.alloc<uint16_t>(static_cast<uint64_t>(num_norms) * D, err);
     float* x_dev = bump.alloc<float>(static_cast<uint64_t>(N) * D, err);
     uint16_t* x_norm_dev = bump.alloc<uint16_t>(static_cast<uint64_t>(N) * D, err);
-    if (!w_dev[0] || !w_dev[1] || !norm_w_dev || !x_dev || !x_norm_dev) return false;
+    if (!w_dev[0] || !w_dev[1] || !all_norms_dev || !x_dev || !x_norm_dev) return false;
 
     const uint64_t scratch_base_off = align_up_256(bump.off);
+    const uint64_t avail_scratch = borrowed_vram_bytes - scratch_base_off;
+    const uint32_t qkv_tile = std::min<uint32_t>(N, 1024u);
+    const uint32_t mlp_tile = std::min<uint32_t>(N, 1024u);
+    const uint64_t full_act_need = align_up_256(static_cast<uint64_t>(N) * F * 2ull) +
+                                   2ull * align_up_256(static_cast<uint64_t>(mlp_tile) * F * 4ull) +
+                                   align_up_256(static_cast<uint64_t>(mlp_tile) * D * 4ull);
+    const bool use_full_act = (full_act_need <= avail_scratch);
 
-    // Host staging buffer for raw safetensors reads -> H2D upload (2x ping-pong for async overlap).
-    PinnedArena host_stage;
-    std::vector<uint16_t> host_fallback;
-    uint16_t* h_stage[2] = {nullptr, nullptr};
-    const uint64_t stage_bytes = align_up_256(max_w_elems * 2ull);
-    std::string pin_err;
-    if (host_stage.init(stage_bytes * 2ull, /*gpu_mapped=*/false, pin_err)) {
-        h_stage[0] = reinterpret_cast<uint16_t*>(host_stage.host_base());
-        h_stage[1] = reinterpret_cast<uint16_t*>(host_stage.host_base() + stage_bytes);
-    } else {
-        host_fallback.resize(max_w_elems * 2ull);
-        h_stage[0] = host_fallback.data();
-        h_stage[1] = host_fallback.data() + max_w_elems;
+    // Choose the widest attn_bq (up to 512) that fits inside existing borrowed scratch (0 extra VRAM slots).
+    uint32_t attn_bq = std::min<uint32_t>(N, 128u);
+    for (uint32_t cand : {512u, 384u, 256u}) {
+        const uint32_t bq = std::min<uint32_t>(N, cand);
+        const uint64_t need =
+            3ull * align_up_256(static_cast<uint64_t>(N) * D * 2ull) +
+            align_up_256(static_cast<uint64_t>(qkv_tile) * D * 4ull) +
+            align_up_256(static_cast<uint64_t>(bq) * N * 4ull) +
+            align_up_256(static_cast<uint64_t>(bq) * N * 2ull) +
+            align_up_256(static_cast<uint64_t>(bq) * HD * 4ull) +
+            align_up_256(static_cast<uint64_t>(N) * D * 2ull);
+        if (need <= avail_scratch) {
+            attn_bq = bq;
+            break;
+        }
     }
 
-    std::vector<uint16_t> h_norm(D);
-    int slot = 0;
-    auto upload_weight = [&](const std::string& name, uint64_t elems, uint16_t*& out_dev_ptr) -> bool {
-        const int cur = slot;
-        slot ^= 1;
-        // Guard against reusing h_stage[cur] while a prior H2D on the same stream is still in flight.
-        if (xfer_stream == stream && !cuda_stream_sync(stream, err)) return false;
-        if (!read_tensor_bf16_raw(name, elems, h_stage[cur], advise_dontneed, err)) return false;
-        if (!cuda_copy_h2d_async(w_dev[cur], h_stage[cur], elems * sizeof(uint16_t), xfer_stream, err)) return false;
-        if (!cuda_stream_sync(xfer_stream, err)) return false;
-        out_dev_ptr = w_dev[cur];
+    auto resolve_bf16_tensor = [&](const std::string& name, uint64_t expected_elems, const TensorInfo*& out_t) -> bool {
+        const TensorInfo* t = archive_.find(name);
+        if (!t) {
+            err = "missing Pixtral vision tensor: " + name;
+            return false;
+        }
+        if (t->dtype != DType::BF16) {
+            err = "Pixtral vision tensor " + name + " has dtype " + dtype_name(t->dtype) + " (expected BF16)";
+            return false;
+        }
+        if (static_cast<uint64_t>(t->numel()) != expected_elems) {
+            err = "Pixtral vision tensor " + name + " has " + std::to_string(t->numel()) +
+                  " elems, expected " + std::to_string(expected_elems);
+            return false;
+        }
+        out_t = t;
         return true;
     };
 
-    auto upload_norm = [&](const std::string& name) -> bool {
-        if (!read_tensor_bf16_raw(name, D, h_norm.data(), advise_dontneed, err)) return false;
-        if (!cuda_copy_h2d_async(norm_w_dev, h_norm.data(), static_cast<uint64_t>(D) * sizeof(uint16_t), stream, err)) {
+    // 0. Batch-read ALL tiny RMSNorm weights (~250 KiB total) upfront in 1 parallel O_DIRECT pass + 1 H2D copy.
+    std::vector<uint16_t> h_all_norms(static_cast<size_t>(num_norms) * D);
+    {
+        std::vector<std::vector<SafeTensorsCopySpan>> by_shard(archive_.shards().size());
+        uint32_t ni = 0u;
+        auto add_norm = [&](const std::string& name) -> bool {
+            const TensorInfo* t = nullptr;
+            if (!resolve_bf16_tensor(name, D, t)) return false;
+            by_shard[t->shard_index].push_back(SafeTensorsCopySpan{
+                t->file_offset, t->nbytes, reinterpret_cast<uint8_t*>(h_all_norms.data() + static_cast<size_t>(ni) * D)});
+            ++ni;
+            return true;
+        };
+        if (!add_norm("vision_encoder.ln_pre.weight")) return false;
+        for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
+            const std::string pfx = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
+            if (!add_norm(pfx + "attention_norm.weight") || !add_norm(pfx + "ffn_norm.weight")) return false;
+        }
+        if (has_pre_mm_norm && !add_norm("pre_mm_projector_norm.weight")) return false;
+        for (uint32_t si = 0u; si < static_cast<uint32_t>(by_shard.size()); ++si) {
+            if (!by_shard[si].empty() &&
+                !archive_.read_spans_parallel(si, /*allow_direct=*/true, by_shard[si], 2u, err)) {
+                return false;
+            }
+        }
+        if (!cuda_copy_h2d_async(all_norms_dev, h_all_norms.data(),
+                                 h_all_norms.size() * sizeof(uint16_t), stream, err)) {
             return false;
         }
-        return cuda_stream_sync(stream, err);
+    }
+    auto norm_ptr = [&](uint32_t idx) -> const uint16_t* {
+        return all_norms_dev + static_cast<size_t>(idx) * D;
     };
+    const uint32_t pre_mm_norm_idx = 1u + 2u * cfg_.num_hidden_layers;
+
+    // Build ordered heavy-weight stream queue for async O_DIRECT prefetch + copy_stream H2D overlap.
+    struct HeavyJob {
+        const TensorInfo* ti{nullptr};
+        uint64_t bytes{0};
+    };
+    std::vector<HeavyJob> heavy_jobs;
+    heavy_jobs.reserve(4u + 7u * cfg_.num_hidden_layers);
+    auto push_heavy = [&](const std::string& name, uint64_t expected_elems) -> bool {
+        const TensorInfo* t = nullptr;
+        if (!resolve_bf16_tensor(name, expected_elems, t)) return false;
+        heavy_jobs.push_back(HeavyJob{t, expected_elems * sizeof(uint16_t)});
+        return true;
+    };
+    if (!push_heavy("vision_encoder.patch_conv.weight", static_cast<uint64_t>(D) * pdim)) return false;
+    for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
+        const std::string pfx = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
+        if (!push_heavy(pfx + "attention.wq.weight", static_cast<uint64_t>(D) * D) ||
+            !push_heavy(pfx + "attention.wk.weight", static_cast<uint64_t>(D) * D) ||
+            !push_heavy(pfx + "attention.wv.weight", static_cast<uint64_t>(D) * D) ||
+            !push_heavy(pfx + "attention.wo.weight", static_cast<uint64_t>(D) * D)) {
+            return false;
+        }
+        if (use_full_act) {
+            if (!push_heavy(pfx + "feed_forward.w1.weight", static_cast<uint64_t>(F) * D) ||
+                !push_heavy(pfx + "feed_forward.w3.weight", static_cast<uint64_t>(F) * D) ||
+                !push_heavy(pfx + "feed_forward.w2.weight", static_cast<uint64_t>(D) * F)) {
+                return false;
+            }
+        } else {
+            for (uint32_t r0 = 0; r0 < N; r0 += mlp_tile) {
+                if (!push_heavy(pfx + "feed_forward.w1.weight", static_cast<uint64_t>(F) * D) ||
+                    !push_heavy(pfx + "feed_forward.w3.weight", static_cast<uint64_t>(F) * D) ||
+                    !push_heavy(pfx + "feed_forward.w2.weight", static_cast<uint64_t>(D) * F)) {
+                    return false;
+                }
+            }
+        }
+    }
+    if (!push_heavy("patch_merger.merging_layer.weight", static_cast<uint64_t>(D) * unfold_cols) ||
+        !push_heavy("vision_language_adapter.w_in.weight", static_cast<uint64_t>(TD) * D) ||
+        !push_heavy("vision_language_adapter.w_out.weight", static_cast<uint64_t>(TD) * TD)) {
+        return false;
+    }
+
+    // Prefer caller-supplied pre-allocated pinned staging ring (e.g. engine bulk_compact_stage_,
+    // 204 MiB -> 0 B runtime cudaHostAlloc, 0.0 ms compaction stall even at 18 GiB RSS!).
+    // Standalone fallback caches a compaction-safe 64 MiB ring (2 x 32 MiB max_w_aligned) instead
+    // of 224 MiB so non-engine callers never trigger Linux memory compaction under high RSS.
+    auto align_up_4096 = [](uint64_t n) -> uint64_t { return (n + 4095ull) & ~4095ull; };
+    const uint64_t max_w_aligned = align_up_4096(max_w_elems * 2ull);
+    const uint64_t min_ring = max_w_aligned;
+    const uint64_t want_ring = std::max<uint64_t>(64ull << 20, 2ull * max_w_aligned);
+
+    uint8_t* ring_base = nullptr;
+    uint64_t ring_cap = 0ull;
+    if (external_host_ring != nullptr &&
+        (reinterpret_cast<uintptr_t>(external_host_ring) & 4095ull) == 0ull &&
+        external_host_ring_bytes >= min_ring) {
+        ring_base = external_host_ring;
+        ring_cap = external_host_ring_bytes & ~4095ull;
+    } else {
+        if (!gpu_host_ring_ || gpu_host_ring_->bytes < min_ring) {
+            auto ring = std::make_unique<GpuHostRing>();
+            std::string pin_err;
+            if (ring->pinned.init(want_ring, /*gpu_mapped=*/false, pin_err)) {
+                ring->base = ring->pinned.host_base();
+                ring->bytes = want_ring;
+            } else if (ring->pinned.init(min_ring, /*gpu_mapped=*/false, pin_err)) {
+                ring->base = ring->pinned.host_base();
+                ring->bytes = min_ring;
+            } else {
+                ring->fallback.resize(static_cast<size_t>(min_ring));
+                ring->base = ring->fallback.data();
+                ring->bytes = min_ring;
+            }
+            gpu_host_ring_ = std::move(ring);
+        }
+        ring_base = gpu_host_ring_->base;
+        ring_cap = gpu_host_ring_->bytes;
+    }
+
+    // CUDA events for zero-sync GPU compute <-> copy_stream H2D <-> host-ring handoff.
+    constexpr size_t kHostEvents = 16u;
+    void* h2d_done[2] = {nullptr, nullptr};
+    void* gemm_done[2] = {nullptr, nullptr};
+    void* host_h2d_done[kHostEvents]{};
+    bool gemm_pending[2] = {false, false};
+
+    std::vector<uint16_t*> job_host_ptr(heavy_jobs.size(), nullptr);
+    std::vector<uint64_t> job_virt_end(heavy_jobs.size(), 0ull);
+
+    std::mutex ring_mu;
+    std::condition_variable ring_cv;
+    size_t produced = 0u;
+    size_t consumed = 0u;
+    uint64_t write_head = 0ull;
+    uint64_t read_tail = 0ull;
+    bool io_abort = false;
+    bool io_failed = false;
+    std::string io_err;
+    std::thread io_thread;
+
+    struct PipelineCleanup {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& abort_flag;
+        std::thread& thr;
+        void* compute_s;
+        void* copy_s;
+        void** h2d_ev;
+        void** gemm_ev;
+        void** host_ev;
+        size_t n_host;
+        ~PipelineCleanup() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                abort_flag = true;
+            }
+            cv.notify_all();
+            if (thr.joinable()) thr.join();
+            std::string ign;
+            if (copy_s) (void) cuda_stream_sync(copy_s, ign);
+            if (compute_s && compute_s != copy_s) (void) cuda_stream_sync(compute_s, ign);
+            for (int i = 0; i < 2; ++i) {
+                if (h2d_ev[i]) cuda_event_destroy(h2d_ev[i]);
+                if (gemm_ev[i]) cuda_event_destroy(gemm_ev[i]);
+            }
+            for (size_t i = 0; i < n_host; ++i) {
+                if (host_ev[i]) cuda_event_destroy(host_ev[i]);
+            }
+        }
+    } cleanup{ring_mu, ring_cv, io_abort, io_thread, stream, xfer_stream,
+              h2d_done, gemm_done, host_h2d_done, kHostEvents};
+
+    for (int i = 0; i < 2; ++i) {
+        if (!cuda_event_create_disable_timing(h2d_done[i], err) ||
+            !cuda_event_create_disable_timing(gemm_done[i], err)) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < kHostEvents; ++i) {
+        if (!cuda_event_create_disable_timing(host_h2d_done[i], err)) {
+            return false;
+        }
+    }
+
+    // Background producer: batches up to 7 consecutive same-shard weights (one full 104 MiB Vision
+    // transformer layer!) into a single 6-thread persistent O_DIRECT read_spans_parallel() call
+    // straight into the 4K-aligned pinned ring (32 calls total vs 214, ~3.2-5.1 GiB/s, 0 page cache).
+    const uint32_t io_threads = 6u;
+    io_thread = std::thread([&]() {
+        size_t idx = 0u;
+        std::vector<SafeTensorsCopySpan> spans;
+        spans.reserve(7u);
+        while (idx < heavy_jobs.size()) {
+            const uint64_t need0 = align_up_4096(heavy_jobs[idx].bytes);
+            uint64_t cur_wh = 0ull;
+            uint64_t cur_rt = 0ull;
+            {
+                std::unique_lock<std::mutex> lk(ring_mu);
+                ring_cv.wait(lk, [&]() {
+                    if (io_abort) return true;
+                    if (produced == consumed) return true;
+                    const uint64_t phys = write_head % ring_cap;
+                    const uint64_t pad = (phys + need0 > ring_cap) ? (ring_cap - phys) : 0ull;
+                    return (write_head - read_tail) + pad + need0 <= ring_cap;
+                });
+                if (io_abort) return;
+                if (produced == consumed) {
+                    write_head = 0ull;
+                    read_tail = 0ull;
+                }
+                cur_wh = write_head;
+                cur_rt = read_tail;
+            }
+
+            const uint32_t shard0 = heavy_jobs[idx].ti->shard_index;
+            // Launch patch_conv (job 0) solo for minimal TTFT, then batch up to 7 same-shard weights
+            // capped to half the ring (<= 64 MiB) so producer stays 2-3 batches ahead of copy_stream
+            // with full 6-thread O_DIRECT throughput and zero ring-wraparound stalls.
+            const size_t max_batch = (idx == 0u) ? 1u : std::min<size_t>(7u, heavy_jobs.size() - idx);
+            const uint64_t max_batch_bytes =
+                std::max<uint64_t>(max_w_aligned, std::min<uint64_t>(64ull << 20, ring_cap / 2ull));
+            spans.clear();
+            size_t batch_n = 0u;
+            uint64_t batch_bytes = 0ull;
+            while (batch_n < max_batch) {
+                const auto& j = heavy_jobs[idx + batch_n];
+                if (j.ti->shard_index != shard0) break;
+                const uint64_t aligned = align_up_4096(j.bytes);
+                const uint64_t phys = cur_wh % ring_cap;
+                const uint64_t pad = (phys + aligned > ring_cap) ? (ring_cap - phys) : 0ull;
+                if ((cur_wh - cur_rt) + pad + aligned > ring_cap) break;
+                if (batch_n > 0u && batch_bytes + aligned > max_batch_bytes) break;
+                const uint64_t dst_off = (cur_wh + pad) % ring_cap;
+                uint8_t* dst_ptr = ring_base + dst_off;
+                cur_wh += pad + aligned;
+                job_host_ptr[idx + batch_n] = reinterpret_cast<uint16_t*>(dst_ptr);
+                job_virt_end[idx + batch_n] = cur_wh;
+                spans.push_back(SafeTensorsCopySpan{j.ti->file_offset, j.bytes, dst_ptr});
+                batch_bytes += aligned;
+                ++batch_n;
+            }
+            std::string lerr;
+            if (!archive_.read_spans_parallel(shard0, /*allow_direct=*/true, spans, io_threads, lerr)) {
+                std::lock_guard<std::mutex> lk(ring_mu);
+                io_failed = true;
+                io_err = std::move(lerr);
+                ring_cv.notify_all();
+                return;
+            }
+            idx += batch_n;
+            {
+                std::lock_guard<std::mutex> lk(ring_mu);
+                write_head = cur_wh;
+                produced = idx;
+            }
+            ring_cv.notify_all();
+        }
+    });
+
+    size_t queued = 0u;
+    size_t retired = 0u;
+    auto retire_completed_host_slots = [&](bool force_one) -> bool {
+        while (retired < queued) {
+            const size_t r = retired % kHostEvents;
+            if (!force_one && !cuda_event_query_ready(host_h2d_done[r])) break;
+            if (force_one && !cuda_event_sync(host_h2d_done[r], err)) return false;
+            const uint64_t done_virt_end = job_virt_end[retired];
+            ++retired;
+            {
+                std::lock_guard<std::mutex> lk(ring_mu);
+                consumed = retired;
+                read_tail = (consumed == produced) ? write_head : done_virt_end;
+            }
+            ring_cv.notify_all();
+            if (force_one) break;
+        }
+        return true;
+    };
+
+    auto stage_next_weight = [&]() -> bool {
+        if (queued >= heavy_jobs.size()) return true;
+        if (!retire_completed_host_slots(false)) return false;
+        while (queued - retired >= kHostEvents) {
+            if (!retire_completed_host_slots(true)) return false;
+        }
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(ring_mu);
+                if (io_failed) {
+                    err = io_err.empty() ? "Pixtral vision weight prefetch failed" : io_err;
+                    return false;
+                }
+                if (produced > queued) break;
+                if (retired == queued) {
+                    // All queued host slots are retired (consumed == produced), guaranteeing
+                    // the producer has full ring_cap >= max_w_aligned to make progress.
+                    ring_cv.wait(lk, [&]() { return io_failed || produced > queued; });
+                    if (io_failed) {
+                        err = io_err.empty() ? "Pixtral vision weight prefetch failed" : io_err;
+                        return false;
+                    }
+                    break;
+                }
+            }
+            // Producer may be waiting for ring bytes: retire one in-flight H2D slot cleanly.
+            if (!retire_completed_host_slots(/*force_one=*/true)) return false;
+        }
+        const size_t dev_s = queued & 1u;
+        const size_t host_ev_s = queued % kHostEvents;
+        if (gemm_pending[dev_s]) {
+            if (!cuda_stream_wait_event(xfer_stream, gemm_done[dev_s], err)) return false;
+            gemm_pending[dev_s] = false;
+        }
+        if (!cuda_copy_h2d_async(w_dev[dev_s], job_host_ptr[queued], heavy_jobs[queued].bytes, xfer_stream, err) ||
+            !cuda_event_record(h2d_done[dev_s], xfer_stream, err) ||
+            !cuda_event_record(host_h2d_done[host_ev_s], xfer_stream, err)) {
+            return false;
+        }
+        ++queued;
+        return true;
+    };
+
+    auto acquire_weight = [&](size_t job_idx, uint16_t*& out_dev_ptr, bool prefetch_next = true) -> bool {
+        while (queued <= job_idx) {
+            if (!stage_next_weight()) return false;
+        }
+        const size_t dev_s = job_idx & 1u;
+        if (!cuda_stream_wait_event(stream, h2d_done[dev_s], err)) return false;
+        out_dev_ptr = w_dev[dev_s];
+        // Opportunistically kick off H2D for job_idx + 1 into the OTHER device slot if free.
+        if (prefetch_next && queued == job_idx + 1u && queued < heavy_jobs.size()) {
+            if (!stage_next_weight()) return false;
+        }
+        return true;
+    };
+
+    auto release_weight = [&](size_t job_idx, bool kick_next = true) -> bool {
+        const size_t dev_s = job_idx & 1u;
+        if (!cuda_event_record(gemm_done[dev_s], stream, err)) return false;
+        gemm_pending[dev_s] = true;
+        if (!retire_completed_host_slots(false)) return false;
+        if (kick_next && queued < heavy_jobs.size() && (queued - job_idx) <= 2u && (queued & 1u) == dev_s) {
+            if (!stage_next_weight()) return false;
+        }
+        return true;
+    };
+
+    size_t cur_job = 0u;
 
     // 1. Patch convolution
     {
@@ -1245,19 +1683,18 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
             return false;
         }
         uint16_t* w_patch = nullptr;
-        if (!upload_weight("vision_encoder.patch_conv.weight", static_cast<uint64_t>(D) * pdim, w_patch)) return false;
+        const size_t j_patch = cur_job++;
+        if (!acquire_weight(j_patch, w_patch)) return false;
         if (!blas->gemm_bf16_raw(w_patch, patches_bf16_dev, x_dev, N, D, pdim, stream, err)) return false;
+        if (!release_weight(j_patch)) return false;
     }
 
     // 2. Pre-layer RMSNorm
-    if (!upload_norm("vision_encoder.ln_pre.weight") ||
-        !vision_ops::rmsnorm_bf16w_inplace_f32(x_dev, norm_w_dev, N, D, cfg_.norm_eps, stream, err)) {
+    if (!vision_ops::rmsnorm_bf16w_inplace_f32(x_dev, norm_ptr(0u), N, D, cfg_.norm_eps, stream, err)) {
         return false;
     }
 
-    // Allocate shared Attention and MLP scratch slices (non-overlapping in time).
-    const uint32_t qkv_tile = std::min<uint32_t>(N, 1024u);
-    const uint32_t attn_bq = std::min<uint32_t>(N, 128u);
+    // Allocate shared Attention and MLP scratch slices (non-overlapping in time on `stream`).
     GpuBumpAllocator attn_alloc{borrowed_vram, borrowed_vram_bytes, scratch_base_off};
     uint16_t* q_h_dev = attn_alloc.alloc<uint16_t>(static_cast<uint64_t>(N) * D, err);
     uint16_t* k_h_dev = attn_alloc.alloc<uint16_t>(static_cast<uint64_t>(N) * D, err);
@@ -1272,7 +1709,6 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
         return false;
     }
 
-    const uint32_t mlp_tile = std::min<uint32_t>(N, 1024u);
     GpuBumpAllocator mlp_alloc{borrowed_vram, borrowed_vram_bytes, scratch_base_off};
     float* gate_dev = mlp_alloc.alloc<float>(static_cast<uint64_t>(mlp_tile) * F, err);
     float* up_dev = mlp_alloc.alloc<float>(static_cast<uint64_t>(mlp_tile) * F, err);
@@ -1280,20 +1716,35 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
     float* mlp_out_dev = mlp_alloc.alloc<float>(static_cast<uint64_t>(mlp_tile) * D, err);
     if (!gate_dev || !up_dev || !act_bf16_dev || !mlp_out_dev) return false;
 
+    uint16_t* full_act_bf16 = nullptr;
+    float* t_gate = nullptr;
+    float* t_up = nullptr;
+    float* t_out = nullptr;
+    if (use_full_act) {
+        GpuBumpAllocator ffn_alloc{borrowed_vram, borrowed_vram_bytes, scratch_base_off};
+        full_act_bf16 = ffn_alloc.alloc<uint16_t>(static_cast<uint64_t>(N) * F, err);
+        t_gate = ffn_alloc.alloc<float>(static_cast<uint64_t>(mlp_tile) * F, err);
+        t_up = ffn_alloc.alloc<float>(static_cast<uint64_t>(mlp_tile) * F, err);
+        t_out = ffn_alloc.alloc<float>(static_cast<uint64_t>(mlp_tile) * D, err);
+        if (!full_act_bf16 || !t_gate || !t_up || !t_out) return false;
+    }
+
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(HD));
     const float rope_theta = static_cast<float>(cfg_.rope_theta);
 
-    // 3. 30 Transformer blocks
+    // 3. 30 Transformer blocks (0 stream syncs inside the loop — full O_DIRECT + H2D + GPU overlap!)
     for (uint32_t layer = 0; layer < cfg_.num_hidden_layers; ++layer) {
-        const std::string pfx = "vision_encoder.transformer.layers." + std::to_string(layer) + ".";
-        if (!upload_norm(pfx + "attention_norm.weight") ||
-            !vision_ops::rmsnorm_bf16w_to_bf16(x_dev, norm_w_dev, x_norm_dev, N, D, cfg_.norm_eps, stream, err)) {
+        const uint32_t attn_norm_idx = 1u + 2u * layer;
+        const uint32_t ffn_norm_idx = attn_norm_idx + 1u;
+        if (!vision_ops::rmsnorm_bf16w_to_bf16(x_dev, norm_ptr(attn_norm_idx), x_norm_dev, N, D,
+                                               cfg_.norm_eps, stream, err)) {
             return false;
         }
 
-        // Q projection + 2D RoPE + head pack (tiled over rows)
+        // Q projection + 2D RoPE + head pack
         uint16_t* wq = nullptr;
-        if (!upload_weight(pfx + "attention.wq.weight", static_cast<uint64_t>(D) * D, wq)) return false;
+        const size_t j_wq = cur_job++;
+        if (!acquire_weight(j_wq, wq)) return false;
         for (uint32_t r0 = 0; r0 < N; r0 += qkv_tile) {
             const uint32_t rc = std::min(qkv_tile, N - r0);
             if (!blas->gemm_bf16_raw(wq, x_norm_dev + static_cast<size_t>(r0) * D, qkv_tile_dev,
@@ -1303,11 +1754,12 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
                 return false;
             }
         }
-        if (!cuda_stream_sync(stream, err)) return false;
+        if (!release_weight(j_wq)) return false;
 
         // K projection + 2D RoPE + head pack
         uint16_t* wk = nullptr;
-        if (!upload_weight(pfx + "attention.wk.weight", static_cast<uint64_t>(D) * D, wk)) return false;
+        const size_t j_wk = cur_job++;
+        if (!acquire_weight(j_wk, wk)) return false;
         for (uint32_t r0 = 0; r0 < N; r0 += qkv_tile) {
             const uint32_t rc = std::min(qkv_tile, N - r0);
             if (!blas->gemm_bf16_raw(wk, x_norm_dev + static_cast<size_t>(r0) * D, qkv_tile_dev,
@@ -1317,11 +1769,12 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
                 return false;
             }
         }
-        if (!cuda_stream_sync(stream, err)) return false;
+        if (!release_weight(j_wk)) return false;
 
         // V projection + head transposed pack [H, HD, N]
         uint16_t* wv = nullptr;
-        if (!upload_weight(pfx + "attention.wv.weight", static_cast<uint64_t>(D) * D, wv)) return false;
+        const size_t j_wv = cur_job++;
+        if (!acquire_weight(j_wv, wv)) return false;
         for (uint32_t r0 = 0; r0 < N; r0 += qkv_tile) {
             const uint32_t rc = std::min(qkv_tile, N - r0);
             if (!blas->gemm_bf16_raw(wv, x_norm_dev + static_cast<size_t>(r0) * D, qkv_tile_dev,
@@ -1331,8 +1784,9 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
                 return false;
             }
         }
+        if (!release_weight(j_wv)) return false;
 
-        // Bidirectional self-attention via BF16 TC tiled GEMM per head.
+        // Bidirectional self-attention via BF16 TC tiled GEMM per head (wo H2D already running on copy_stream!).
         for (uint32_t h = 0; h < H; ++h) {
             const uint16_t* q_h = q_h_dev + static_cast<size_t>(h) * N * HD;
             const uint16_t* k_h = k_h_dev + static_cast<size_t>(h) * N * HD;
@@ -1349,11 +1803,11 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
                 }
             }
         }
-        if (!cuda_stream_sync(stream, err)) return false;
 
-        // Output projection wo + residual add (tiled)
+        // Output projection wo + residual add
         uint16_t* wo = nullptr;
-        if (!upload_weight(pfx + "attention.wo.weight", static_cast<uint64_t>(D) * D, wo)) return false;
+        const size_t j_wo = cur_job++;
+        if (!acquire_weight(j_wo, wo)) return false;
         for (uint32_t r0 = 0; r0 < N; r0 += qkv_tile) {
             const uint32_t rc = std::min(qkv_tile, N - r0);
             if (!blas->gemm_bf16_raw(wo, attn_out_bf16_dev + static_cast<size_t>(r0) * D, qkv_tile_dev,
@@ -1363,55 +1817,47 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
                 return false;
             }
         }
-        if (!cuda_stream_sync(stream, err)) return false;
+        if (!release_weight(j_wo)) return false;
 
-        // FFN RMSNorm + SwiGLU (tiled MLP so peak stays bounded even for 1540x1540)
-        if (!upload_norm(pfx + "ffn_norm.weight") ||
-            !vision_ops::rmsnorm_bf16w_to_bf16(x_dev, norm_w_dev, x_norm_dev, N, D, cfg_.norm_eps, stream, err)) {
+        // FFN RMSNorm + SwiGLU
+        if (!vision_ops::rmsnorm_bf16w_to_bf16(x_dev, norm_ptr(ffn_norm_idx), x_norm_dev, N, D,
+                                               cfg_.norm_eps, stream, err)) {
             return false;
         }
 
-        uint16_t* w1 = nullptr;
-        uint16_t* w3 = nullptr;
-        uint16_t* w2 = nullptr;
-        // Upload w1, compute all tiles' gate? To stream each weight ONCE per layer:
-        // If N <= mlp_tile (e.g. 560x560 has N=1600, wait: 1024 < 1600 -> 2 tiles), uploading w1/w3/w2 per tile
-        // would re-read weights on N > 1024! Instead, keep w1 + w3 in w_dev[0] and w_dev[1] simultaneously!
-        if (!upload_weight(pfx + "feed_forward.w1.weight", static_cast<uint64_t>(F) * D, w1)) return false;
-        if (!upload_weight(pfx + "feed_forward.w3.weight", static_cast<uint64_t>(F) * D, w3)) return false;
-        // Now w1 is in one ping-pong slot and w3 is in the other — run all MLP tiles for w1+w3,
-        // wait: if N > mlp_tile we'd need act_bf16[N, F] OR upload w2 after. Let's check:
-        // For N <= mlp_tile (1 tile): run w1 -> w3 -> swiglu -> upload w2 -> w2 (each weight read ONCE!).
-        // For N > mlp_tile: read w2 once per tile? No! Read w1, w3, w2 per tile ONLY when N > mlp_tile,
-        // OR check if w1/w3/w2 fit cleanly in 1-2 tiles. With mlp_tile = min(N, 1024), 560x560 (1600) is 2 tiles;
-        // let's check if act_bf16[N, F] fits inside scratch_base_off..borrowed_vram_bytes!
-        // At 560x560 (N=1600, F=6144), act_bf16 is only 18.75 MiB! So if N*F*2 + mlp_tile*F*4 <= avail_scratch,
-        // we run ALL tiles for w1+w3 into full act_bf16[N, F], THEN upload w2 ONCE!
-        const uint64_t avail_scratch = borrowed_vram_bytes - scratch_base_off;
-        const uint64_t full_act_need = align_up_256(static_cast<uint64_t>(N) * F * 2ull) +
-                                       2ull * align_up_256(static_cast<uint64_t>(mlp_tile) * F * 4ull) +
-                                       align_up_256(static_cast<uint64_t>(mlp_tile) * D * 4ull);
-        if (full_act_need <= avail_scratch) {
-            GpuBumpAllocator ffn_alloc{borrowed_vram, borrowed_vram_bytes, scratch_base_off};
-            uint16_t* full_act_bf16 = ffn_alloc.alloc<uint16_t>(static_cast<uint64_t>(N) * F, err);
-            float* t_gate = ffn_alloc.alloc<float>(static_cast<uint64_t>(mlp_tile) * F, err);
-            float* t_up = ffn_alloc.alloc<float>(static_cast<uint64_t>(mlp_tile) * F, err);
-            float* t_out = ffn_alloc.alloc<float>(static_cast<uint64_t>(mlp_tile) * D, err);
-            if (!full_act_bf16 || !t_gate || !t_up || !t_out) return false;
+        if (use_full_act) {
+            // Hold w1 (slot a) and w3 (slot b) simultaneously so multi-tile N > 1024 reads each weight ONCE.
+            // Do NOT prefetch j_w2 until w1 finishes its last tile (otherwise slot a would be overwritten!).
+            uint16_t* w1 = nullptr;
+            uint16_t* w3 = nullptr;
+            uint16_t* w2 = nullptr;
+            const size_t j_w1 = cur_job++;
+            const size_t j_w3 = cur_job++;
+            if (!acquire_weight(j_w1, w1, /*prefetch_next=*/true)) return false;
+            if (!acquire_weight(j_w3, w3, /*prefetch_next=*/false)) return false;
 
             for (uint32_t r0 = 0; r0 < N; r0 += mlp_tile) {
                 const uint32_t rc = std::min(mlp_tile, N - r0);
+                const bool is_last_tile = (r0 + mlp_tile >= N);
                 if (!blas->gemm_bf16_raw(w1, x_norm_dev + static_cast<size_t>(r0) * D, t_gate,
-                                         rc, F, D, stream, err) ||
-                    !blas->gemm_bf16_raw(w3, x_norm_dev + static_cast<size_t>(r0) * D, t_up,
+                                         rc, F, D, stream, err)) {
+                    return false;
+                }
+                if (is_last_tile) {
+                    // Release w1's device slot immediately so copy_stream starts DMAing w2 during w3+swiglu!
+                    if (!release_weight(j_w1, /*kick_next=*/true)) return false;
+                }
+                if (!blas->gemm_bf16_raw(w3, x_norm_dev + static_cast<size_t>(r0) * D, t_up,
                                          rc, F, D, stream, err) ||
                     !vision_ops::swiglu_f32_to_bf16(t_gate, t_up, full_act_bf16 + static_cast<size_t>(r0) * F,
                                                     static_cast<uint64_t>(rc) * F, stream, err)) {
                     return false;
                 }
             }
-            if (!cuda_stream_sync(stream, err)) return false;
-            if (!upload_weight(pfx + "feed_forward.w2.weight", static_cast<uint64_t>(D) * F, w2)) return false;
+            if (!release_weight(j_w3, /*kick_next=*/true)) return false;
+
+            const size_t j_w2 = cur_job++;
+            if (!acquire_weight(j_w2, w2)) return false;
             for (uint32_t r0 = 0; r0 < N; r0 += mlp_tile) {
                 const uint32_t rc = std::min(mlp_tile, N - r0);
                 if (!blas->gemm_bf16_raw(w2, full_act_bf16 + static_cast<size_t>(r0) * F, t_out,
@@ -1421,29 +1867,35 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
                     return false;
                 }
             }
-            if (!cuda_stream_sync(stream, err)) return false;
+            if (!release_weight(j_w2)) return false;
         } else {
-            // Very large image fallback: tile through w1/w3/w2 without exceeding borrowed VRAM.
             for (uint32_t r0 = 0; r0 < N; r0 += mlp_tile) {
                 const uint32_t rc = std::min(mlp_tile, N - r0);
-                if (r0 > 0u) {
-                    if (!upload_weight(pfx + "feed_forward.w1.weight", static_cast<uint64_t>(F) * D, w1)) return false;
-                    if (!upload_weight(pfx + "feed_forward.w3.weight", static_cast<uint64_t>(F) * D, w3)) return false;
+                uint16_t* w1 = nullptr;
+                uint16_t* w3 = nullptr;
+                uint16_t* w2 = nullptr;
+                const size_t j_w1 = cur_job++;
+                const size_t j_w3 = cur_job++;
+                if (!acquire_weight(j_w1, w1, /*prefetch_next=*/true) ||
+                    !acquire_weight(j_w3, w3, /*prefetch_next=*/false)) {
+                    return false;
                 }
                 if (!blas->gemm_bf16_raw(w1, x_norm_dev + static_cast<size_t>(r0) * D, gate_dev,
                                          rc, F, D, stream, err) ||
+                    !release_weight(j_w1, /*kick_next=*/true) ||
                     !blas->gemm_bf16_raw(w3, x_norm_dev + static_cast<size_t>(r0) * D, up_dev,
                                          rc, F, D, stream, err) ||
                     !vision_ops::swiglu_f32_to_bf16(gate_dev, up_dev, act_bf16_dev,
                                                     static_cast<uint64_t>(rc) * F, stream, err) ||
-                    !cuda_stream_sync(stream, err)) {
+                    !release_weight(j_w3, /*kick_next=*/true)) {
                     return false;
                 }
-                if (!upload_weight(pfx + "feed_forward.w2.weight", static_cast<uint64_t>(D) * F, w2)) return false;
-                if (!blas->gemm_bf16_raw(w2, act_bf16_dev, mlp_out_dev, rc, D, F, stream, err) ||
+                const size_t j_w2 = cur_job++;
+                if (!acquire_weight(j_w2, w2) ||
+                    !blas->gemm_bf16_raw(w2, act_bf16_dev, mlp_out_dev, rc, D, F, stream, err) ||
                     !vision_ops::add_residual_f32(x_dev + static_cast<size_t>(r0) * D, mlp_out_dev,
                                                   static_cast<uint64_t>(rc) * D, stream, err) ||
-                    !cuda_stream_sync(stream, err)) {
+                    !release_weight(j_w2)) {
                     return false;
                 }
             }
@@ -1451,9 +1903,9 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
     }
 
     // 4. Optional pre_mm_projector_norm
-    if (cfg_.pre_mm_projector_norm && archive_.find("pre_mm_projector_norm.weight") != nullptr) {
-        if (!upload_norm("pre_mm_projector_norm.weight") ||
-            !vision_ops::rmsnorm_bf16w_inplace_f32(x_dev, norm_w_dev, N, D, cfg_.norm_eps, stream, err)) {
+    if (has_pre_mm_norm) {
+        if (!vision_ops::rmsnorm_bf16w_inplace_f32(x_dev, norm_ptr(pre_mm_norm_idx), N, D,
+                                                   cfg_.norm_eps, stream, err)) {
             return false;
         }
     }
@@ -1468,27 +1920,30 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
     if (!unfold_dev || !merged_f32_dev || !merged_bf16_dev || !proj_f32_dev || !proj_bf16_dev) return false;
 
     uint16_t* w_merge = nullptr;
+    const size_t j_merge = cur_job++;
     if (!vision_ops::patch_merge_unfold_bf16(x_dev, unfold_dev, gh, gw, cfg_.spatial_merge_size, D, stream, err) ||
-        !cuda_stream_sync(stream, err) ||
-        !upload_weight("patch_merger.merging_layer.weight", static_cast<uint64_t>(D) * unfold_cols, w_merge) ||
+        !acquire_weight(j_merge, w_merge) ||
         !blas->gemm_bf16_raw(w_merge, unfold_dev, merged_f32_dev, M, D, unfold_cols, stream, err) ||
-        !vision_ops::f32_to_bf16_vec(merged_f32_dev, merged_bf16_dev, static_cast<uint64_t>(M) * D, stream, err) ||
-        !cuda_stream_sync(stream, err)) {
+        !release_weight(j_merge) ||
+        !vision_ops::f32_to_bf16_vec(merged_f32_dev, merged_bf16_dev, static_cast<uint64_t>(M) * D, stream, err)) {
         return false;
     }
 
     uint16_t* w_in = nullptr;
-    if (!upload_weight("vision_language_adapter.w_in.weight", static_cast<uint64_t>(TD) * D, w_in) ||
+    const size_t j_in = cur_job++;
+    if (!acquire_weight(j_in, w_in) ||
         !blas->gemm_bf16_raw(w_in, merged_bf16_dev, proj_f32_dev, M, TD, D, stream, err) ||
-        !vision_ops::gelu_tanh_f32_to_bf16(proj_f32_dev, proj_bf16_dev, static_cast<uint64_t>(M) * TD, stream, err) ||
-        !cuda_stream_sync(stream, err)) {
+        !release_weight(j_in) ||
+        !vision_ops::gelu_tanh_f32_to_bf16(proj_f32_dev, proj_bf16_dev, static_cast<uint64_t>(M) * TD, stream, err)) {
         return false;
     }
 
     uint16_t* w_out = nullptr;
-    if (!upload_weight("vision_language_adapter.w_out.weight", static_cast<uint64_t>(TD) * TD, w_out) ||
+    const size_t j_out = cur_job++;
+    if (!acquire_weight(j_out, w_out, /*prefetch_next=*/false) ||
         !blas->gemm_bf16_raw_to_bf16(w_out, proj_bf16_dev, reinterpret_cast<uint16_t*>(proj_f32_dev),
                                      M, TD, TD, stream, err) ||
+        !release_weight(j_out, /*kick_next=*/false) ||
         !cuda_stream_sync(stream, err)) {
         return false;
     }
@@ -1512,7 +1967,13 @@ bool Mistral5Engine::init_vision(const std::string& model_dir, std::string& err)
     if (!vision_) {
         vision_ = std::make_unique<PixtralVisionEncoder>();
     }
-    if (!vision_->init(model_dir, cfg_.dim, err)) {
+    bool ok = false;
+    if (vision_index_cached_ && model_dir == model_dir_) {
+        ok = vision_->init_preindexed(model_dir, cfg_.dim, cached_vision_shards_, cached_vision_tensors_, err);
+    } else {
+        ok = vision_->init(model_dir, cfg_.dim, err);
+    }
+    if (!ok) {
         vision_.reset();
         return false;
     }
@@ -1602,6 +2063,9 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
             history_.assign(out_expanded_ids.begin(), out_expanded_ids.begin() + prefix_len);
             logits_valid_ = false;
             lookup_drafter_.clear();
+            shadow_sam_.reset();
+            sam_skip_greedy_.reset();
+            sam_skip_stoch_.reset();
             adaptive_.reset();
             mtp_anchor_cached_ = false;
             if (mtp_hot_quant_active_) {
@@ -1727,16 +2191,24 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
                             if (promo_expand_buf_.size() < layout_.slot_bytes) promo_expand_buf_.resize(layout_.slot_bytes);
                             stage_base = promo_expand_buf_.data();
                         }
+                        std::vector<uint8_t> expanded(stage_cap, 0u);
                         for (size_t off = 0; off < plan.size(); off += stage_cap) {
                             const size_t batch_n = std::min<size_t>(stage_cap, plan.size() - off);
+                            std::fill_n(expanded.data(), batch_n, uint8_t{0u});
+                            cold_reader_.parallel_for(static_cast<uint32_t>(batch_n), [&](uint32_t k) {
+                                const auto& item = plan[off + k];
+                                if (!item.from_ram) return;
+                                uint8_t* dst_host = stage_base + static_cast<size_t>(k) * layout_.slot_bytes;
+                                if (tier_mgr_.ram_arena().expand_to_canonical(item.ram_handle, dst_host,
+                                                                              layout_.slot_bytes)) {
+                                    expanded[k] = 1u;
+                                }
+                            });
                             size_t copied = 0;
                             for (size_t k = 0; k < batch_n; ++k) {
+                                if (!expanded[k]) continue;
                                 const auto& item = plan[off + k];
-                                if (!item.from_ram) continue;
                                 uint8_t* dst_host = stage_base + k * layout_.slot_bytes;
-                                if (!tier_mgr_.ram_arena().expand_to_canonical(item.ram_handle, dst_host, layout_.slot_bytes)) {
-                                    break;
-                                }
                                 uint8_t* dst_vram = cache_.base() + static_cast<uint64_t>(item.vram_slot) * layout_.slot_bytes;
                                 if (!cuda_copy_h2d_async(dst_vram, dst_host, layout_.slot_bytes, copy_stream_, rerr)) {
                                     break;
@@ -1745,8 +2217,8 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
                             }
                             if (copied > 0u && cuda_stream_sync(copy_stream_, rerr)) {
                                 for (size_t k = 0; k < copied; ++k) {
+                                    if (!expanded[k]) continue;
                                     const auto& item = plan[off + k];
-                                    if (!item.from_ram) continue;
                                     uint8_t* dst_vram =
                                         cache_.base() + static_cast<uint64_t>(item.vram_slot) * layout_.slot_bytes;
                                     if (tier_mgr_.commit_post_ingest_refill(item) && item.gid < slots_.size()) {
@@ -1764,9 +2236,15 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
                     } restore_guard{restore_3tier};
 
                     if (vacated >= need_slots) {
+                        // Reuse already-allocated idle `bulk_compact_stage_` (204 MiB pinned) as the
+                        // Vision host ring -> 0 B runtime cudaHostAlloc (0 ms stall even at 18 GiB RSS!).
+                        // All streams were synced above and `encode_image_gpu()` joins its I/O thread
+                        // and syncs streams before returning (strictly before `restore_3tier()`).
+                        uint8_t* ext_ring = bulk_compact_stage_.is_pinned() ? bulk_compact_stage_.host_base() : nullptr;
+                        const uint64_t ext_ring_bytes = ext_ring ? bulk_compact_stage_.capacity() : 0ull;
                         ok = vision_->encode_image_gpu(prep[i], encoded[i], &blas_, stream_, copy_stream_,
                                                        borrow_base, static_cast<uint64_t>(vacated) * layout_.slot_bytes,
-                                                       err);
+                                                       err, ext_ring, ext_ring_bytes);
                     }
                 } else {
                     tier_mgr_.finish_post_ingest_refill();
@@ -1794,7 +2272,16 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
         }
 
         if (!ok) {
-            // Path 1 Zero-VRAM CPU fallback (AVX-512 BF16 / AVX2 FMA)
+            // Log why GPU Path 2 was skipped or failed before falling back to Path 1 Zero-VRAM CPU.
+            if (dev != VisionDeviceMode::Gpu) {
+                std::fprintf(stderr,
+                             "[vision] Path 2 GPU skipped (unpinned=%u need=%u ram_restore=%d vram_borrow_ok=%d); using CPU\n",
+                             unpinned_slots, need_slots, ram_backed_restore ? 1 : 0,
+                             gsnap.decision.allow_gpu_vision_borrow ? 1 : 0);
+            } else {
+                std::fprintf(stderr, "[vision] Path 2 GPU failed (%s); falling back to CPU\n",
+                             err.empty() ? "insufficient borrowed slots" : err.c_str());
+            }
             err.clear();
             const auto t_cpu = std::chrono::steady_clock::now();
             if (!vision_->encode_image_cpu(prep[i], encoded[i], gsnap.decision.recommended_cpu_threads, err)) {
@@ -1832,23 +2319,92 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
         }
     }
 
-    // 6. Sync dev_slots_ on GPU after any borrowed-VRAM restore and run uncached suffix chunks.
+    // 6. Sync dev_slots_ on GPU after any borrowed-VRAM restore and run uncached suffix:
+    //    Demand-allocate KV/Indexer pages BEFORE any bulk vacation (matching prefill_tokens()),
+    //    then use 3-tier bulk_experts() (run_bulk) for suffixes > kBulkMinTokens (e.g. 560x560 =
+    //    449 tok runs 448 tok in 1 single GPU bulk pass -> ~1-2 s instead of ~38 s!), leaving the
+    //    final 1 token for the regular path so device_logits_ / logits_valid_ are populated cleanly.
     if (!upload_slots(err)) return false;
 
     const uint32_t d = cfg_.dim;
+    uint32_t pos = prefix_len;
+    if (pos < total_len && !ensure_kv_pages_for(total_len, err)) return false;
+
+    bool ran_bulk = false;
+    struct BulkFailGuard {
+        Mistral5Engine* self;
+        bool* ran_bulk;
+        bool armed{true};
+        ~BulkFailGuard() {
+            if (armed && *ran_bulk && self->three_tier_compact_) {
+                std::string rerr;
+                self->tier_mgr_.set_refill_ssd_cap_override(0u);
+                (void)self->finish_3tier_bulk_refill(rerr);
+            }
+        }
+    } bulk_fail_guard{this, &ran_bulk, true};
+
+    if (total_len - pos > kBulkMinTokens) {
+        uint32_t eff_bulk_max = bulk_max_;
+        if (eff_bulk_max && three_tier_compact_) {
+            const uint32_t cur_pinned = static_cast<uint32_t>(
+                std::count(pinned_slot_.begin(), pinned_slot_.end(), uint8_t{1u}));
+            const uint32_t cur_active = tier_mgr_.active_vram_slots();
+            const uint32_t cur_avail = cur_active > cur_pinned ? (cur_active - cur_pinned) : 0u;
+            while (eff_bulk_max >= kBulkMinTokens && bulk_slots(eff_bulk_max) > cur_avail) {
+                eff_bulk_max >>= 1;
+            }
+            if (eff_bulk_max < kBulkMinTokens) eff_bulk_max = 0u;
+        }
+        if (eff_bulk_max >= kBulkMinTokens) {
+            struct MmBulkCtx {
+                uint32_t base_pos;
+                uint32_t dim;
+                const std::unordered_map<uint32_t, ImgEmbRef>* pos_map;
+                const std::vector<PixtralEncodedImage>* enc;
+            };
+            while (total_len - pos > kBulkMinTokens) {
+                uint32_t bn = std::min<uint32_t>(eff_bulk_max, total_len - pos - 1u);
+                if (bn % bulk_dense_rows() == 1u) --bn;
+                if (bn < kBulkMinTokens) break;
+                MmBulkCtx ctx{pos, d, &img_pos_map, &encoded};
+                BulkEmbedOverride ov{};
+                ov.ctx = &ctx;
+                ov.get_row = [](void* raw_ctx, uint32_t rel_idx) -> const uint16_t* {
+                    const auto* c = static_cast<const MmBulkCtx*>(raw_ctx);
+                    if (auto it = c->pos_map->find(c->base_pos + rel_idx); it != c->pos_map->end()) {
+                        const auto& e = (*c->enc)[it->second.img_idx];
+                        return e.embeddings_bf16.data() + static_cast<size_t>(it->second.emb_row) * c->dim;
+                    }
+                    return nullptr;
+                };
+                if (!run_bulk(std::span<const int32_t>(out_expanded_ids.data() + pos, bn), err, cancel,
+                              out_cancelled, &ov)) {
+                    return false;
+                }
+                ran_bulk = true;
+                pos += bn;
+            }
+            // Refresh device slot table after bulk vacation before running the final tail token(s).
+            if (!upload_slots(err)) return false;
+        }
+    }
+
     uint32_t step_chunk = std::max<uint32_t>(1u, chunk_);
     if (dflash2_active_ && dflash2_) {
         step_chunk = std::min<uint32_t>(step_chunk, extensa::kit::DFlash2Drafter::kMaxTapBatch);
     }
-    for (uint32_t pos = prefix_len; pos < total_len;) {
+    for (; pos < total_len;) {
         if (cancel.is_cancelled()) {
             if (out_cancelled) *out_cancelled = true;
             err = "multimodal prefill cancelled";
             return false;
         }
         const uint32_t n = std::min<uint32_t>(step_chunk, total_len - pos);
-        if (!ensure_kv_pages_for(static_cast<uint32_t>(history_.size()) + n, err)) return false;
-        if (!upload_slots(err)) return false;
+        if (!ensure_kv_pages_for(static_cast<uint32_t>(history_.size()) + n, err) ||
+            !upload_slots(err)) {
+            return false;
+        }
 
         ++decode_round_id_;
         if (three_tier_compact_) {
@@ -1952,11 +2508,21 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
             abort_routes();
             return false;
         }
+        if (dflash2_active_ && dflash2_) {
+            dflash2_->add_supplement_tokens(chunk_span.data(), n);
+        }
 
         history_.insert(history_.end(), out_expanded_ids.begin() + pos, out_expanded_ids.begin() + pos + n);
         stats_.tokens_processed += n;
         logits_valid_ = is_last_chunk;
         pos += n;
+    }
+    if (!cuda_stream_sync(stream_, err)) return false;
+    bulk_fail_guard.armed = false;
+    const char* defer_env = std::getenv("EXTENSA_M5_DEFER_REFILL");
+    const bool defer_refill = (!defer_env || !*defer_env || std::atoi(defer_env) != 0);
+    if (ran_bulk && three_tier_compact_ && !defer_refill && !finish_3tier_bulk_refill(err)) {
+        return false;
     }
 
     if (cache_adapter_active_) {

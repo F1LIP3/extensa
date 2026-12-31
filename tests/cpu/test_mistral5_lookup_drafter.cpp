@@ -4,6 +4,7 @@
 //   g++ -O2 -std=c++20 -Iinclude src/models/mistral5/lookup_drafter.cpp src/tokenizer/tiktoken_bpe.cpp
 //       src/core/json.cpp tests/test_mistral5_lookup_drafter.cpp -lpcre2-8 -o /tmp/test_lookup32
 //   /tmp/test_lookup32
+#include "extensa/kit/spec_cost.hpp"
 #include "extensa/models/mistral5/lookup_drafter.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
@@ -1132,6 +1133,36 @@ void test_eos_truncation() {
   CHECK((emitted == std::vector<int32_t>{20, 21}));
 }
 
+void test_match_score_breaks_stochastic_skip_deadlock() {
+  std::printf("test_match_score_breaks_stochastic_skip_deadlock\n");
+  // Prompt has a 20-token function signature repeated at the end; LookupDrafter starts at level_=0
+  // (budget=4), so copied==4, yet last_match_score() MUST report the true suffix match length (>=10)
+  // so SamSkipController::should_skip(..., stochastic=true) passes on round 1 and ramps level_ 0->1->16!
+  std::vector<int32_t> hist;
+  for (int32_t t = 100; t < 130; ++t) hist.push_back(t);
+  hist.push_back(999);
+  for (int32_t t = 100; t < 112; ++t) hist.push_back(t);  // 12-token suffix match before anchor=112
+
+  LookupDrafterAdapter adapter;
+  std::array<int32_t, 16> draft{};
+  const uint32_t copied = adapter.draft(hist, /*anchor=*/112, draft);
+  CHECK(copied == 4u);
+  const uint32_t match_len = std::max(copied, adapter.last_match_score());
+  CHECK(match_len >= 12u);
+
+  extensa::kit::SamSkipController ctrl{};
+  CHECK(!ctrl.should_skip(copied, 5u, /*stochastic=*/true, hist.size(), false, true));  // old buggy call deadlocked!
+  CHECK(ctrl.should_skip(match_len, 5u, /*stochastic=*/true, hist.size(), false, true));  // fixed!
+
+  // Reporting full accept ramps level_ 0 -> 1 so the very next round drafts 16 tokens (snapped to V=16).
+  adapter.report(copied, copied);
+  hist.push_back(112);
+  for (uint32_t i = 0; i < copied; ++i) hist.push_back(draft[i]);
+  const int32_t next_anchor = 117;
+  const uint32_t copied2 = adapter.draft(hist, next_anchor, draft);
+  CHECK(copied2 >= 12u);
+}
+
 int run_lookup_drafter_tests() {
   g_failures = 0;
   test_suffix_code_edit();
@@ -1157,6 +1188,7 @@ int run_lookup_drafter_tests() {
   test_tekken_codec_attach_guard();
   test_tekken_codec_latency();
   test_eos_truncation();
+  test_match_score_breaks_stochastic_skip_deadlock();
 
   if (g_failures == 0) {
     std::printf("Mistral 5 lookup drafter tests passed\n");

@@ -68,7 +68,8 @@ public:
                          std::function<bool(std::string_view, std::vector<int32_t>&)> encode);
     bool has_vocab_codec() const { return static_cast<bool>(decode_) && static_cast<bool>(encode_); }
 
-    int draft(int max_draft, int32_t* out_tokens, uint8_t* out_strategy = nullptr) const;
+    int draft(int max_draft, int32_t* out_tokens, uint8_t* out_strategy = nullptr,
+              int* out_score = nullptr) const;
     void record_outcome(int proposed, int accepted, uint8_t strategy);
 
     int budget() const { return kBudget[level_]; }
@@ -157,12 +158,14 @@ public:
     bool has_vocab_codec() const { return inner_.has_vocab_codec(); }
 
     uint8_t last_strategy() const { return last_strategy_; }
+    uint32_t last_match_score() const { return last_match_score_; }
 
     void clear() {
         inner_.reset();
         fed_ = 0;
         last_tok_ = 0;
         last_strategy_ = 0;
+        last_match_score_ = 0u;
     }
 
     uint32_t draft(std::span<const int32_t> history, int32_t anchor, std::span<int32_t> out) {
@@ -192,8 +195,10 @@ public:
                 ? out.size()
                 : static_cast<size_t>(LookupDrafter::kMaxDraft));
         uint8_t strat = 0;
-        const int k = inner_.draft(cap, out.data(), &strat);
+        int score = 0;
+        const int k = inner_.draft(cap, out.data(), &strat, &score);
         last_strategy_ = strat;
+        last_match_score_ = (k > 0 && score > 0) ? static_cast<uint32_t>(score) : 0u;
         return k > 0 ? static_cast<uint32_t>(k) : 0u;
     }
 
@@ -206,6 +211,7 @@ private:
     size_t fed_{0};
     int32_t last_tok_{0};
     uint8_t last_strategy_{0};
+    uint32_t last_match_score_{0u};
 };
 static_assert(LookupDrafterConcept<LookupDrafterAdapter>);
 

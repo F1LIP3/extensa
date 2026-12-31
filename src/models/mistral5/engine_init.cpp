@@ -19,6 +19,9 @@
 #include <fstream>
 #include <string_view>
 #include <thread>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace extensa::models::mistral5 {
 namespace gpu = extensa::ops;
@@ -153,6 +156,11 @@ Mistral5Engine::~Mistral5Engine() {
         dflash2_.reset();
     }
     dflash2_active_ = false;
+    if (dfly2_) {
+        dfly2_->release();
+        dfly2_.reset();
+    }
+    dfly2_active_ = false;
     tier_mgr_.reset();
     cold_reader_.close();
     hot_embed_.close();
@@ -163,8 +171,8 @@ Mistral5Engine::~Mistral5Engine() {
     if (head_.q6.blocks)
         gpu::q6_unregister_bitplane(head_.q6.blocks);
     blas_.release();
-    for (auto e : {ready_, done_, copied_, evicted_, bulk_ready_[0], bulk_ready_[1], bulk_done_[0], bulk_done_[1],
-                   down_done_, scan_ready_[0], scan_ready_[1], scan_done_[0], scan_done_[1]})
+    for (auto e : {ready_, done_, copied_, evicted_, route_ready_, bulk_ready_[0], bulk_ready_[1], bulk_done_[0],
+                   bulk_done_[1], down_done_, scan_ready_[0], scan_ready_[1], scan_done_[0], scan_done_[1]})
         if (e)
             cuda_event_destroy(e);
     for (auto s : {stream_, moe_aux_stream_, copy_stream_, evict_stream_, scan_stream_})
@@ -183,7 +191,8 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     auto& d = cfg_.dsa;
     auto& m = cfg_.moe;
     // Dense scratch holds b rows. Residual streams, routing and expert latents hold every row of the pass.
-    uint64_t b = bulk_n_ ? std::min(bulk_n_, kBulkRows) : chunk_, all = bulk_n_ ? bulk_n_ : chunk_;
+    const uint32_t bulk_rows = bulk_dense_rows();
+    uint64_t b = bulk_n_ ? std::min(bulk_n_, bulk_rows) : chunk_, all = bulk_n_ ? bulk_n_ : chunk_;
     uint64_t dim = cfg_.dim, e = m.num_experts, l = m.expert_latent_dim, i = m.expert_hidden_dim;
     uint32_t pairs = static_cast<uint32_t>(all * m.top_k);
     // These outlive a pass, so bulk prefill keeps the regular allocation.
@@ -216,6 +225,8 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
         keep(last_hidden_, dim);
         keep(mtp_zero_f32_, 1);
         reserve(trunk_, b * dim);
+    } else if (dfly2_active_) {
+        keep(last_hidden_, dim);
     }
     if (verify_enabled() && !bulk_n_) {
         if (!plan_.mtp_enabled)
@@ -257,7 +268,7 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     keep(dev_slots_, cfg_.total_routed_slots(true));
     keep(dev_dummy_mail_, ops::kRouteMailboxWords);
     keep(dev_dummy_ctrl_, 2);
-    const uint64_t entries = e;
+    const uint64_t entries = bulk_n_ ? bulk_entries_cap(bulk_n_) : e;
     reserve(unique_, entries);
     reserve(off_, entries);
     reserve(count_, entries);
@@ -350,10 +361,17 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     } else {
         x_q8_buf_ = route_x_q8_buf_ = nullptr;
     }
-    if (!bulk_n_ && dflash2_active_)
+    if (!bulk_n_ && (dflash2_active_ || dfly2_active_))
         reserve(d_block_verify_res_, 1u);
     else if (!bulk_n_)
         d_block_verify_res_ = nullptr;
+    if (!bulk_n_ && dfly2_active_ && dfly2_num_sel_slots_ > 0u) {
+        reserve(dfly2_sel_work_, uint64_t(dfly2_num_sel_slots_) * win_rows * d.topk);
+        keep(dfly2_sel_snap_, uint64_t(dfly2_num_sel_slots_) * d.topk);
+    } else if (!bulk_n_) {
+        dfly2_sel_work_ = nullptr;
+        dfly2_sel_snap_ = nullptr;
+    }
 
     if (bulk_n_)
         scratch(blas_ws_, kBulkBlasWsBytes);
@@ -370,12 +388,16 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
                 reserve(rows.conv, b * g_.qkv_channels());
                 reserve(rows.out, b * g_.z_dim());
             }
-            scratch(rows.wy, gdp_wy_prefill_scratch_bytes(static_cast<uint32_t>(b), g_, kBulkRows));
+            scratch(rows.wy, gdp_wy_prefill_scratch_bytes(static_cast<uint32_t>(b), g_, bulk_rows));
         }
-    if (bulk_n_ && cfg_.dsa.fp8_kv_cache)
-        reserve(kv_ws_, std::min<uint64_t>(max_ctx(), 65536ull));
-    else if (bulk_n_)
+    if (bulk_n_ && cfg_.dsa.fp8_kv_cache) {
+        const uint64_t kv_ws_rows = std::min<uint64_t>(max_ctx(), 65536ull);
+        reserve(kv_ws_, kv_ws_rows);
+        kv_ws_bytes_ = kv_ws_rows * sizeof(DsaBf16KvRow);
+    } else if (bulk_n_) {
         kv_ws_ = nullptr;
+        kv_ws_bytes_ = 0ull;
+    }
     if (bulk_n_)
         reserve(bulk_stage_, 2 * kBulkStage * plan_.expert_slot_bytes);
     if (bulk_n_ && dflash2_active_ && dflash2_) {
@@ -391,6 +413,11 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
 }
 
 bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std::string& err) {
+    using InitClock = std::chrono::steady_clock;
+    auto ms_since = [](InitClock::time_point a, InitClock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto t_init0 = InitClock::now();
     // Lazy loading synchronizes the device at a kernel's first launch. That deadlocks against a routing kernel
     // that waits for the host, so load everything up front. CUDA reads this once, when it starts.
     compat::set_env("CUDA_MODULE_LOADING", "EAGER");
@@ -402,6 +429,17 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     }
     if (!load_config(dir, cfg_, err) || !ar.open(dir, err))
         return false;
+    model_dir_ = dir;
+    cached_vision_shards_.clear();
+    cached_vision_shards_.reserve(ar.shards().size());
+    for (const auto& sh : ar.shards())
+        cached_vision_shards_.push_back(sh.path);
+    cached_vision_tensors_.clear();
+    for (const auto& t : ar.tensors()) {
+        if (is_vision_tensor(t.name))
+            cached_vision_tensors_.push_back(t);
+    }
+    vision_index_cached_ = true;
     auto inventory = validate_checkpoint_tensors(ar, cfg_);
     if (!inventory.ok()) {
         err = inventory.problems.empty() ? "invalid checkpoint" : inventory.problems.front();
@@ -409,6 +447,7 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     }
     if (!build_weight_map(ar, cfg_, refs, err))
         return false;
+    const auto t_open1 = InitClock::now();
     auto& c = cfg_;
     auto& m = c.moe;
     auto& g = c.gdp;
@@ -452,6 +491,7 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         !cuda_stream_create(evict_stream_, err) || !cuda_stream_create(scan_stream_, err, -1) ||
         !cuda_event_create_disable_timing(copied_, err) || !cuda_event_create_disable_timing(evicted_, err) ||
         !cuda_event_create_disable_timing(ready_, err) || !cuda_event_create_disable_timing(done_, err) ||
+        !cuda_event_create_disable_timing(route_ready_, err) ||
         !blas_.init(stream_, err) || !query_vram_usage(dev.vram_free_bytes, dev.vram_total_bytes, err))
         return false;
     if (!std::getenv("EXTENSA_CPU_OFF_ON_FAST_LINK") && dev.cc_major == 12 &&
@@ -476,13 +516,21 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         w4a16_env && *w4a16_env && std::atoi(w4a16_env) != 0)
         bulk_path_ = gpu::MxFp4Path::PortableW4A16;
 
-    // Optional model-agnostic kit::DFlash2Drafter (--dflash <dir>).
+    // Optional model-agnostic kit::DFlash2Drafter or 0-KV kit::DFly2Drafter (--dflash <dir>).
     // Per docs/STABILITY.md, any failed or incompatible load warns and continues without speculation.
+    const auto t_drafter0 = InitClock::now();
     dflash2_active_ = false;
     dflash2_.reset();
     dflash2_taps_.clear();
     dflash2_block_tap_slot_.fill(-1);
     dflash2_final_tap_slot_ = -1;
+    dfly2_active_ = false;
+    dfly2_.reset();
+    dfly2_block_sel_slot_.fill(-1);
+    dfly2_layer_sel_slot_.fill(0u);
+    dfly2_num_sel_slots_ = 0u;
+    dfly2_state_pos_ = -1;
+    dfly2_supp_synced_len_ = 0u;
     spec_window_ = std::clamp<uint32_t>(opts.spec_window ? opts.spec_window : 8u, 2u, kMaxWindow);
     const DenseQuantMode expected_dense_mode =
         opts.dense_mode.value_or(elastic_kv_ ? default_s2_dense_mode() : DenseQuantMode::HybridQ6MxFp8);
@@ -500,8 +548,93 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
             std::fprintf(stderr, "[m5] warning: --dflash load failed (%s); continuing without speculation\n",
                          df_err.c_str());
         } else if (det.kind == extensa::kit::DrafterKind::Mistral5DFly2) {
-            std::fprintf(stderr,
-                         "[m5] warning: --dflash detected DFly2 checkpoint (Phase 3); continuing without speculation\n");
+            extensa::kit::DFly2ModelConfig df_cfg{};
+            if (!extensa::kit::dfly2_config_from_stub(det.dfly2, df_cfg, df_err)) {
+                std::fprintf(stderr, "[m5] warning: --dflash DFly2 config invalid (%s); continuing without speculation\n",
+                             df_err.c_str());
+            } else if (df_cfg.hidden_size != c.dim || df_cfg.vocab_size != c.vocab_size ||
+                       df_cfg.num_attention_heads != c.dsa.n_heads ||
+                       df_cfg.num_key_value_heads != c.dsa.n_kv_heads ||
+                       df_cfg.head_dim != c.dsa.head_dim ||
+                       df_cfg.target_index_topk != c.dsa.topk) {
+                std::fprintf(stderr,
+                             "[m5] warning: --dflash DFly2 geometry mismatch (H=%u/%u V=%u/%u Q=%u/%u D=%u/%u K=%u/%u); "
+                             "continuing without speculation\n",
+                             df_cfg.hidden_size, c.dim, df_cfg.vocab_size, c.vocab_size,
+                             df_cfg.num_attention_heads, c.dsa.n_heads, df_cfg.head_dim, c.dsa.head_dim,
+                             df_cfg.target_index_topk, c.dsa.topk);
+            } else {
+                bool layers_ok = true;
+                std::array<int8_t, 64> tmp_block_slot{};
+                tmp_block_slot.fill(-1);
+                std::array<uint8_t, extensa::kit::DFly2TargetKvBinding::kMaxLayers> tmp_layer_slot{};
+                uint32_t unique_sel_slots = 0u;
+                for (uint32_t l = 0u; l < df_cfg.num_hidden_layers; ++l) {
+                    const uint32_t kv_blk = df_cfg.target_kv_layers[l];
+                    const uint32_t idx_blk = df_cfg.target_index_layers[l];
+                    if (kv_blk >= c.num_blocks() || idx_blk >= c.num_blocks() ||
+                        idx_blk >= tmp_block_slot.size() ||
+                        c.blocks[kv_blk].mixer != SublayerKind::Dsa ||
+                        c.blocks[idx_blk].mixer != SublayerKind::Dsa) {
+                        layers_ok = false;
+                        break;
+                    }
+                    if (tmp_block_slot[idx_blk] < 0) {
+                        tmp_block_slot[idx_blk] = static_cast<int8_t>(unique_sel_slots++);
+                    }
+                    tmp_layer_slot[l] = static_cast<uint8_t>(tmp_block_slot[idx_blk]);
+                }
+                if (!layers_ok) {
+                    std::fprintf(stderr,
+                                 "[m5] warning: --dflash DFly2 target_kv_layers/target_index_layer do not name "
+                                 "valid Mistral 5 DSA blocks; continuing without speculation\n");
+                } else {
+                    // Tiny 8-row target embedding probe (48 KiB) to verify bit-identical embed_tokens reuse (0 MiB extra RAM).
+                    extensa::kit::HotEmbeddingCache embed_probe;
+                    extensa::kit::DFlash2TargetView embed_check{};
+                    const extensa::kit::DFlash2TargetView* embed_check_ptr = nullptr;
+                    if (refs.tok_embeddings != nullptr &&
+                        refs.tok_embeddings->shard_index < ar.shards().size()) {
+                        std::string probe_err;
+                        if (embed_probe.init(ar.shards()[refs.tok_embeddings->shard_index].path,
+                                             refs.tok_embeddings->file_offset, c.vocab_size, c.dim, 16u, probe_err)) {
+                            embed_check.embed_vocab_size = c.vocab_size;
+                            embed_check.fetch_ctx = &embed_probe;
+                            embed_check.fetch_embed_row = [](void* ctx, int32_t tok_id, uint16_t* dst) -> bool {
+                                std::string ignored;
+                                return static_cast<extensa::kit::HotEmbeddingCache*>(ctx)->lookup_bf16(
+                                    static_cast<uint32_t>(tok_id), dst, ignored);
+                            };
+                            embed_check_ptr = &embed_check;
+                        }
+                    }
+                    auto df = std::make_unique<extensa::kit::DFly2Drafter>();
+                    const bool loaded_ok = df->load(opts.dflash_dir, df_err, -1, embed_check_ptr);
+                    embed_probe.close();
+                    if (!loaded_ok) {
+                        std::fprintf(stderr,
+                                     "[m5] warning: --dflash DFly2 load failed (%s); continuing without speculation\n",
+                                     df_err.c_str());
+                    } else {
+                        dfly2_ = std::move(df);
+                        dfly2_active_ = true;
+                        dfly2_block_sel_slot_ = tmp_block_slot;
+                        dfly2_layer_sel_slot_ = tmp_layer_slot;
+                        dfly2_num_sel_slots_ = unique_sel_slots;
+                        const uint32_t req_win = opts.spec_window ? opts.spec_window : dfly2_->active_query_width();
+                        spec_window_ = std::clamp<uint32_t>(
+                            req_win, 2u, std::min<uint32_t>(kMaxWindow, extensa::kit::DFly2Drafter::kMaxQueryWidth));
+                        std::fprintf(stderr,
+                                     "[m5] dfly2: %uL NoPE MQA (0-KV alias, %.1f MiB VRAM, embed=%s, hc_topk=%u, load=%.2fs)\n",
+                                     dfly2_->config().num_hidden_layers,
+                                     double(dfly2_->vram_bytes()) / (1024.0 * 1024.0),
+                                     dfly2_->reusing_target_embed() ? "shared-target" : "lazy-cache",
+                                     dfly2_->hc_topk(), dfly2_->load_sec());
+                        if (!query_vram_usage(dev.vram_free_bytes, dev.vram_total_bytes, err))
+                            return false;
+                    }
+                }
+            }
         } else if (det.kind != extensa::kit::DrafterKind::Mistral5DFlash2) {
             std::fprintf(stderr,
                          "[m5] warning: --dflash checkpoint kind '%s' is incompatible with Mistral 5; continuing "
@@ -568,12 +701,12 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     mtp_hot_plan_ = MtpHotExpertPolicy::resolve_from_env(dev.vram_total_bytes, opts.ctx_tokens, m.num_experts,
                                                          m.expert_latent_dim, m.expert_hidden_dim);
     const bool want_mtp_hot_quant =
-        !dflash2_active_ && c.mtp.n_layers == 1 && c.mtp.is_moe &&
+        !dflash2_active_ && !dfly2_active_ && c.mtp.n_layers == 1 && c.mtp.is_moe &&
         mtp_hot_plan_.format != MtpExpertQuantFormat::MxFp4 && mtp_hot_plan_.hot_k > 0u &&
         (mtp_hot_plan_.hot_k < m.num_experts || mtp_bits_explicit || mtp_hot_k_explicit);
 
     uint32_t depth = 0u;
-    if (dflash2_active_) {
+    if (dflash2_active_ || dfly2_active_) {
         depth = 0u;
     } else if (!opts.dflash_dir.empty() && automatic_) {
         // STABILITY.md: failed --dflash load continues without speculation.
@@ -630,7 +763,9 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     uint64_t mtp_hot_extra_vram = 0ull;
     bool mtp_kv_uses_pager = false;
     for (;;) {
-        suffix_enabled_ = (suffix_env && *suffix_env) ? suffix_wanted : (dflash2_active_ || o.enable_mtp || suffix_wanted);
+        suffix_enabled_ = (suffix_env && *suffix_env)
+                              ? suffix_wanted
+                              : (dflash2_active_ || dfly2_active_ || o.enable_mtp || suffix_wanted);
         plan_ = compute_memory_plan(c, dev, o);
         auto& p = plan_;
         mtp_hot_quant_active_ = p.mtp_enabled && want_mtp_hot_quant;
@@ -705,12 +840,36 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         seed_spec_cost_priors(spec_cost_stoch_, dev.vram_total_bytes);
         seed_spec_cost_priors(dflash2_->cost_model(false), dev.vram_total_bytes);
         seed_spec_cost_priors(dflash2_->cost_model(true), dev.vram_total_bytes);
+    } else if (dfly2_active_ && dfly2_) {
+        dfly2_->set_draft_vocab_limit(draft_vocab_rows_);
+        seed_spec_cost_priors(spec_cost_greedy_, dev.vram_total_bytes);
+        seed_spec_cost_priors(spec_cost_stoch_, dev.vram_total_bytes);
+        seed_spec_cost_priors(dfly2_->cost_model(false), dev.vram_total_bytes);
+        seed_spec_cost_priors(dfly2_->cost_model(true), dev.vram_total_bytes);
     }
     if (verify_enabled())
         recent_.reserve(max_ctx() + 4);
-    if (suffix_enabled_ && !lookup_drafter_.has_vocab_codec()) {
-        std::string codec_err;
-        (void)extensa::kit::attach_tekken_vocab_codec(lookup_drafter_, dir, codec_err);
+    // Load Tekken tokenizer on a background thread overlapped with load_weights() + init_store()
+    // so both LookupDrafter's vocab codec and ShadowViewSam share one parse with 0 ms startup stall.
+    std::shared_ptr<extensa::tokenizer::TiktokenTokenizer> bg_tok;
+    std::thread tekken_thread;
+    struct TekkenJoinGuard {
+        std::thread& thr;
+        ~TekkenJoinGuard() {
+            if (thr.joinable())
+                thr.join();
+        }
+    } tekken_guard{tekken_thread};
+    if (suffix_enabled_ && !dir.empty()) {
+        tekken_thread = std::thread([&bg_tok, this, dir]() {
+            auto tok = std::make_shared<extensa::tokenizer::TiktokenTokenizer>();
+            std::string terr;
+            if (tok->load(dir, terr)) {
+                std::string cerr;
+                (void)extensa::kit::attach_tekken_vocab_codec(lookup_drafter_, *tok, cerr);
+                bg_tok = std::move(tok);
+            }
+        });
     }
     suffix_cache_.cache_env_setting();
     {
@@ -758,6 +917,38 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
     ram_resident_mask_.assign(m.num_experts, 0u);
     cpu_compact_ptrs_.assign(m.num_experts, nullptr);
     hybrid_route_plan_.reserve(win_rows, m.top_k, m.num_experts);
+    // Pre-allocate small pinned staging arena (~270 KiB) for eager 3-tier decode D2H/H2D transfers.
+    {
+        auto align256 = [](uint64_t n) { return (n + 255ull) & ~255ull; };
+        const uint64_t pairs = uint64_t(win_rows) * m.top_k;
+        const uint64_t lat_f = uint64_t(win_rows) * m.expert_latent_dim;
+        const uint64_t off_ids = 0ull;
+        const uint64_t off_w = align256(off_ids + pairs * sizeof(int32_t));
+        const uint64_t off_x = align256(off_w + pairs * sizeof(float));
+        const uint64_t off_part = align256(off_x + lat_f * sizeof(float));
+        const uint64_t off_slots = align256(off_part + lat_f * sizeof(float));
+        const uint64_t off_uoff = align256(off_slots + uint64_t(m.num_experts) * sizeof(const uint8_t*));
+        const uint64_t off_ucnt = align256(off_uoff + uint64_t(m.num_experts) * sizeof(uint32_t));
+        const uint64_t off_ptok = align256(off_ucnt + uint64_t(m.num_experts) * sizeof(uint32_t));
+        const uint64_t off_ppos = align256(off_ptok + pairs * sizeof(uint32_t));
+        const uint64_t off_pw = align256(off_ppos + pairs * sizeof(uint32_t));
+        const uint64_t pin_total = align256(off_pw + pairs * sizeof(float));
+        std::string pin_err;
+        if (decode_pin_.init(pin_total, /*gpu_mapped=*/false, pin_err)) {
+            uint8_t* base = decode_pin_.host_base();
+            decode_pin_rows_ = win_rows;
+            pin_ids_ = reinterpret_cast<int32_t*>(base + off_ids);
+            pin_weights_ = reinterpret_cast<float*>(base + off_w);
+            pin_host_x_ = reinterpret_cast<float*>(base + off_x);
+            pin_partial_ = reinterpret_cast<float*>(base + off_part);
+            pin_gpu_slots_ = reinterpret_cast<const uint8_t**>(base + off_slots);
+            pin_gpu_off_ = reinterpret_cast<uint32_t*>(base + off_uoff);
+            pin_gpu_cnt_ = reinterpret_cast<uint32_t*>(base + off_ucnt);
+            pin_pair_tok_ = reinterpret_cast<uint32_t*>(base + off_ptok);
+            pin_pair_pos_ = reinterpret_cast<uint32_t*>(base + off_ppos);
+            pin_pair_w_ = reinterpret_cast<float*>(base + off_pw);
+        }
+    }
     if (gpu::q6_dp4a_enabled()) {
         const uint32_t q8_b = std::min<uint32_t>(win_rows, 8u);
         const uint32_t max_q6_cols = std::max(
@@ -767,9 +958,12 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
             return false;
     }
 
+    const auto t_weights0 = InitClock::now();
+    const double drafter_ms = ms_since(t_drafter0, t_weights0);
     if (!load_weights(ar, refs, adapter, err) || !adapter.verify_all_applied(err) || !cuda_sync(err))
         return false;
-    if (dflash2_active_ && !head_.q6.blocks) {
+    const auto t_weights1 = InitClock::now();
+    if ((dflash2_active_ || dfly2_active_) && !head_.q6.blocks) {
         std::fprintf(stderr,
                      "[m5] warning: --dflash disabled because loaded lm_head is not Q6Block1024\n");
         if (dflash2_) {
@@ -779,11 +973,32 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         dflash2_active_ = false;
         dflash2_block_tap_slot_.fill(-1);
         dflash2_final_tap_slot_ = -1;
-        // Re-bind workspace pointers for the reduced non-DFlash2 window (always <= original ws).
+        if (dfly2_) {
+            dfly2_->release();
+            dfly2_.reset();
+        }
+        dfly2_active_ = false;
+        dfly2_block_sel_slot_.fill(-1);
+        dfly2_num_sel_slots_ = 0u;
+        dfly2_state_pos_ = -1;
+        // Re-bind workspace pointers for the reduced non-drafter window (always <= original ws).
         ws = workspace(ws_base_);
     }
+    const auto t_store0 = InitClock::now();
+#if defined(__GLIBC__)
+    // Return freed temporary load_weights() heap buffers back to Linux before tier_mgr_.init()
+    // queries MemAvailable so CompactRamArena captures full available host RAM.
+    (void)::malloc_trim(0);
+#endif
     if (!kernels::dsa_gvr_init_scratch(err) || !init_mtp_hot_experts(ar, err) || !init_store(ar, dir, opts, err))
         return false;
+    const auto t_store1 = InitClock::now();
+    if (tekken_thread.joinable())
+        tekken_thread.join();
+    if (bg_tok) {
+        shadow_tok_ = std::move(bg_tok);
+        shadow_tok_attempted_ = true;
+    }
 
     // Wire elastic Mistral5KvPager (0 MiB static KV at startup) + Mistral5CacheAdapter.
     if (elastic_kv_) {
@@ -797,6 +1012,7 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         kcfg.hot_vram_window_pages = plan_.hot_kv_pages;
         kcfg.allow_host_mapped_kv = true;
         kcfg.allow_host_mapped_mtp_kv = true;
+        kcfg.allow_nvme_spill = true;
 
         auto carve_cb = [](void* raw, uint32_t num_slots) -> uint8_t* {
             return static_cast<Mistral5Engine*>(raw)->carve_kv_tail_slots(num_slots);
@@ -834,11 +1050,33 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         err = "workspace size drifted after initialization";
         return false;
     }
+    const auto t_init1 = InitClock::now();
+    std::fprintf(stderr,
+                 "[m5] init_ms: open=%.0f drafter=%.0f weights=%.0f store=%.0f total=%.0f\n",
+                 ms_since(t_init0, t_open1), drafter_ms, ms_since(t_weights0, t_weights1),
+                 ms_since(t_store0, t_store1), ms_since(t_init0, t_init1));
     return reset(err);
 }
 
 bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap& r, Mistral5LoraAdapter& adapter,
                                   std::string& err) {
+    const PreloadedTensorMap* active_preloaded = nullptr;
+    // Temporary pinned host staging for fast GPU-quantization H2D tiles (capped to 2 x 64 MiB = 128 MiB
+    // so cudaHostAlloc stays fast; freed before init_store!).
+    PinnedArena h2d_pin;
+    uint16_t* h2d_pin_buf[2] = {nullptr, nullptr};
+    const uint64_t pin_elems = std::min<uint64_t>(ws_elements_, 32ull << 20);
+    {
+        const uint64_t tile_bytes = pin_elems * sizeof(uint16_t);
+        std::string pin_err;
+        if (tile_bytes > 0ull && h2d_pin.init(2ull * tile_bytes, /*gpu_mapped=*/false, pin_err)) {
+            h2d_pin_buf[0] = reinterpret_cast<uint16_t*>(h2d_pin.host_base());
+            h2d_pin_buf[1] = reinterpret_cast<uint16_t*>(h2d_pin.host_base() + tile_bytes);
+        } else if (tile_bytes > 0ull && h2d_pin.init(tile_bytes, /*gpu_mapped=*/false, pin_err)) {
+            h2d_pin_buf[0] = reinterpret_cast<uint16_t*>(h2d_pin.host_base());
+        }
+    }
+
     auto upload = [&]<class T>(const std::vector<T>& src, T*& dst) {
         dst = static_cast<T*>(arena_.alloc(src.size() * sizeof(T)));
         return cuda_copy_h2d(dst, src.data(), src.size() * sizeof(T), err);
@@ -849,7 +1087,7 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
     };
     auto targeted = [&](const TensorInfo* t) { return adapter.is_loaded() && adapter.find(t->name); };
     auto load_exact = [&](const TensorInfo* t, std::vector<uint16_t>& v) {
-        if (!load_bf16_tensor(ar, *t, v, err))
+        if (!load_bf16_tensor(ar, *t, v, err, active_preloaded))
             return false;
         if (!targeted(t))
             return true;
@@ -865,7 +1103,7 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
     };
     auto floats = [&](const TensorInfo* t, float*& p) {
         std::vector<float> v;
-        return load_f32_tensor(ar, *t, v, err) && upload(v, p);
+        return load_f32_tensor(ar, *t, v, err, active_preloaded) && upload(v, p);
     };
     auto expand = [&](const std::vector<uint16_t>& src, float*& p) {
         std::vector<float> v(src.size());
@@ -886,6 +1124,47 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
         q2.row_scales = reinterpret_cast<float*>(base + off);
         q2.rows = rows;
         q2.cols = cols;
+    };
+    auto quantize_tile = [&](Matrix& w, bool pack_q2, uint64_t row, uint32_t n, uint32_t cols,
+                             const uint16_t* tile_src, bool allow_pin_bounce = true) -> bool {
+        const uint16_t* h2d_src = tile_src;
+        if (allow_pin_bounce && h2d_pin_buf[0] != nullptr && uint64_t(n) * cols <= pin_elems &&
+            tile_src != h2d_pin_buf[0] && tile_src != h2d_pin_buf[1]) {
+            std::memcpy(h2d_pin_buf[0], tile_src, 2ull * n * cols);
+            h2d_src = h2d_pin_buf[0];
+        }
+        if (!n || !cuda_copy_h2d(ws_w_, h2d_src, 2ull * n * cols, err))
+            return false;
+        if (w.mx.data) {
+            if (!gpu::quantize_bf16_to_mxfp8_block32(ws_w_, w.mx.data + row * cols,
+                                                     w.mx.scales + row * (cols >> 5), n, cols, err))
+                return false;
+        } else if (w.q6.blocks) {
+            if (!gpu::quantize_bf16_to_q6_32(ws_w_, w.q6.blocks + row * w.q6.row_bytes(), w.q6.row_scales + row, n,
+                                             cols, err))
+                return false;
+        } else if (w.q6_256.blocks) {
+            if (!gpu::quantize_bf16_to_q6_256(ws_w_, w.q6_256.blocks + row * w.q6_256.row_bytes(),
+                                              w.q6_256.row_scales + row, n, cols, err))
+                return false;
+        } else if (w.nvfp4.data) {
+            const bool ok_fp4 =
+                w.rht128 ? gpu::quantize_bf16_to_nvfp4_46_rht128(ws_w_, w.nvfp4.data + row * (cols >> 1),
+                                                                 w.nvfp4.group_scales + row * (cols >> 4),
+                                                                 w.nvfp4.row_scales + row, n, cols, err)
+                         : gpu::quantize_bf16_to_nvfp4_46(ws_w_, w.nvfp4.data + row * (cols >> 1),
+                                                          w.nvfp4.group_scales + row * (cols >> 4),
+                                                          w.nvfp4.row_scales + row, n, cols, err);
+            if (!ok_fp4)
+                return false;
+        }
+        if (pack_q2) {
+            gpu::Q2LmheadMatrix slice{w.q2.codes + row * (cols >> 2), w.q2.group_scales + row * (cols >> 5),
+                                      w.q2.group_mins + row * (cols >> 5), w.q2.row_scales + row, n, cols};
+            if (!gpu::pack_bf16_to_q2_32(ws_w_, slice, gpu::Q2PackMode::AsymZeroPoint, nullptr, err))
+                return false;
+        }
+        return true;
     };
     auto pack = [&](HostDenseMatrix& src, Matrix& w, std::span<const float> merged = {}) {
         w = Matrix{};
@@ -984,7 +1263,6 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
         if (pack_q2)
             alloc_q2(w.q2, rows, cols);
         // Tile BF16 rows through ws_w_ to avoid a second full matrix copy in VRAM.
-        // Also handles LoRA-merged FP32 inputs for Q6Block256 / Nvfp4 / Rht128Nvfp4 via GPU quantization.
         std::vector<uint16_t> merged_tile_bf16;
         for (uint64_t row = 0; row < rows;) {
             const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(rows - row, ws_elements_ / cols));
@@ -997,37 +1275,8 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
             } else {
                 tile_src = src.bf16.data() + row * cols;
             }
-            if (!n || !cuda_copy_h2d(ws_w_, tile_src, 2ull * n * cols, err))
+            if (!quantize_tile(w, pack_q2, row, n, cols, tile_src))
                 return false;
-            if (w.mx.data) {
-                if (!gpu::quantize_bf16_to_mxfp8_block32(ws_w_, w.mx.data + row * cols,
-                                                         w.mx.scales + row * (cols >> 5), n, cols, err))
-                    return false;
-            } else if (w.q6.blocks) {
-                if (!gpu::quantize_bf16_to_q6_32(ws_w_, w.q6.blocks + row * w.q6.row_bytes(), w.q6.row_scales + row, n,
-                                                 cols, err))
-                    return false;
-            } else if (w.q6_256.blocks) {
-                if (!gpu::quantize_bf16_to_q6_256(ws_w_, w.q6_256.blocks + row * w.q6_256.row_bytes(),
-                                                  w.q6_256.row_scales + row, n, cols, err))
-                    return false;
-            } else if (w.nvfp4.data) {
-                const bool ok_fp4 =
-                    w.rht128 ? gpu::quantize_bf16_to_nvfp4_46_rht128(ws_w_, w.nvfp4.data + row * (cols >> 1),
-                                                                     w.nvfp4.group_scales + row * (cols >> 4),
-                                                                     w.nvfp4.row_scales + row, n, cols, err)
-                             : gpu::quantize_bf16_to_nvfp4_46(ws_w_, w.nvfp4.data + row * (cols >> 1),
-                                                              w.nvfp4.group_scales + row * (cols >> 4),
-                                                              w.nvfp4.row_scales + row, n, cols, err);
-                if (!ok_fp4)
-                    return false;
-            }
-            if (pack_q2) {
-                gpu::Q2LmheadMatrix slice{w.q2.codes + row * (cols >> 2), w.q2.group_scales + row * (cols >> 5),
-                                          w.q2.group_mins + row * (cols >> 5), w.q2.row_scales + row, n, cols};
-                if (!gpu::pack_bf16_to_q2_32(ws_w_, slice, gpu::Q2PackMode::AsymZeroPoint, nullptr, err))
-                    return false;
-            }
             row += n;
         }
         return true;
@@ -1039,17 +1288,17 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
                                             : plan_.dense_mode;
         HostDenseMatrix h;
         if (targeted(src.weight)) {
-            // Keep the checkpoint format decision (5-arg), but never read stale checkpoint scales.
             h.rows = static_cast<uint32_t>(src.weight->shape[0]);
             h.cols = static_cast<uint32_t>(src.weight->shape[1]);
             h.format =
                 select_dense_format(eff_mode, src.weight->name, DenseRole::Projection, h.cols, src.qscale != nullptr);
             std::vector<float> fp;
-            return load_bf16_tensor(ar, *src.weight, h.bf16, err) &&
+            return load_bf16_tensor(ar, *src.weight, h.bf16, err, active_preloaded) &&
                    adapter.merge_to_fp32(src.weight->name, h.bf16, h.rows, h.cols, fp, err) &&
                    adapter.was_merged(src.weight->name) && pack(h, w, fp);
         }
-        return load_dense_matrix(ar, src, DenseRole::Projection, eff_mode, DynamicQuantSite::Gpu, h, err) &&
+        return load_dense_matrix(ar, src, DenseRole::Projection, eff_mode, DynamicQuantSite::Gpu, h, err,
+                                 active_preloaded) &&
                pack(h, w);
     };
     auto connection = [&](const ConnectionRefs& src, const TensorInfo* norm, Connection& dst) {
@@ -1069,7 +1318,6 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
         hot_embed_active_ = true;
         embedding_.clear();
         plan_.host_embed_bytes = hot_embed_.cache_bytes();
-        // Pre-warm Tekken special tokens [0..999] + 256 raw byte tokens [1000..1255] (~7.5 MiB sequential read).
         const uint32_t seed_rows = std::min<uint32_t>(1256u, cfg_.vocab_size);
         std::vector<uint32_t> seed_ids(seed_rows);
         for (uint32_t k = 0u; k < seed_rows; ++k)
@@ -1082,12 +1330,216 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
             return false;
     }
 
-    if (!matrix(r.lm_head, head_) || !floats(r.readout_logit, readout_) || !floats(r.final_norm, final_norm_))
+    // Stream lm_head (1.50 GiB) directly in double-buffered O_DIRECT pinned tiles (~0.3 s, 0 page cache!)
+    // when not LoRA-targeted and GPU-quantized (Q6Block1024 / MxFp8 without qscale / Nvfp4 / Rht128Nvfp4).
+    const auto lm_eff_mode = (keep_bf16 && is_hybrid_keep_native_tensor(r.lm_head.weight->name))
+                                 ? DenseQuantMode::CheckpointNative
+                                 : plan_.dense_mode;
+    const uint32_t lm_rows = static_cast<uint32_t>(r.lm_head.weight->shape[0]);
+    const uint32_t lm_cols = static_cast<uint32_t>(r.lm_head.weight->shape[1]);
+    const DenseFormat lm_fmt = select_dense_format(lm_eff_mode, r.lm_head.weight->name, DenseRole::Projection,
+                                                   lm_cols, r.lm_head.qscale != nullptr);
+    const bool stream_lm_head =
+        !targeted(r.lm_head.weight) && r.lm_head.weight->dtype == DType::BF16 &&
+        lm_fmt != DenseFormat::Bf16 && !(lm_fmt == DenseFormat::MxFp8 && r.lm_head.qscale != nullptr) &&
+        (ws_elements_ / lm_cols) > 0u;
+    if (stream_lm_head) {
+        head_ = Matrix{};
+        head_.rows = lm_rows;
+        head_.cols = lm_cols;
+        head_.rht128 = (lm_fmt == DenseFormat::Rht128Nvfp4);
+        auto* data = static_cast<uint8_t*>(arena_.alloc(packed_matrix_bytes(lm_fmt, lm_rows, lm_cols)));
+        if (lm_fmt == DenseFormat::MxFp8) {
+            const uint64_t data_b = align_up(uint64_t(lm_rows) * lm_cols, 16ull);
+            head_.mx = {data, data + data_b, lm_rows, lm_cols};
+        } else if (lm_fmt == DenseFormat::Q6Block1024) {
+            const uint64_t blk_b = align_up(uint64_t(lm_rows) * (lm_cols >> 10) * 800ull, 16ull);
+            head_.q6 = {data, reinterpret_cast<float*>(data + blk_b), lm_rows, lm_cols};
+        } else if (lm_fmt == DenseFormat::Q6Block256) {
+            const uint64_t blk_b = align_up(uint64_t(lm_rows) * (lm_cols >> 8) * 200ull, 16ull);
+            head_.q6_256 = {data, reinterpret_cast<float*>(data + blk_b), lm_rows, lm_cols};
+        } else if (lm_fmt == DenseFormat::Nvfp4 || lm_fmt == DenseFormat::Rht128Nvfp4) {
+            const uint64_t d_b = align_up(uint64_t(lm_rows) * (lm_cols >> 1), 16ull);
+            const uint64_t g_b = align_up(uint64_t(lm_rows) * (lm_cols >> 4), 16ull);
+            head_.nvfp4 = {data, data + d_b, reinterpret_cast<float*>(data + d_b + g_b), lm_rows, lm_cols};
+        } else {
+            err = "unsupported streaming lm_head format";
+            return false;
+        }
+        if (q2_lmhead)
+            alloc_q2(head_.q2, lm_rows, lm_cols);
+
+        const uint64_t lm_tile_elems =
+            (h2d_pin_buf[0] && h2d_pin_buf[1] && pin_elems >= lm_cols) ? pin_elems : ws_elements_;
+        const uint32_t tile_rows = static_cast<uint32_t>(lm_tile_elems / lm_cols);
+        std::vector<uint16_t> fb_buf[2];
+        uint16_t* lm_buf[2] = {h2d_pin_buf[0], h2d_pin_buf[1]};
+        for (int b = 0; b < 2; ++b) {
+            if (!lm_buf[b]) {
+                fb_buf[b].resize(size_t(tile_rows) * lm_cols);
+                lm_buf[b] = fb_buf[b].data();
+            }
+        }
+        auto read_lm_tile = [&](uint64_t r0, uint32_t rn, uint16_t* dst, std::string& lerr) -> bool {
+            std::vector<SafeTensorsCopySpan> sp = {{
+                r.lm_head.weight->file_offset + r0 * lm_cols * sizeof(uint16_t),
+                uint64_t(rn) * lm_cols * sizeof(uint16_t),
+                reinterpret_cast<uint8_t*>(dst),
+            }};
+            return ar.read_spans_parallel(r.lm_head.weight->shard_index, /*allow_direct=*/true, sp, 6u, lerr);
+        };
+        uint64_t cur_row = 0;
+        uint32_t cur_n = static_cast<uint32_t>(std::min<uint64_t>(lm_rows, tile_rows));
+        int cur_b = 0;
+        if (!read_lm_tile(cur_row, cur_n, lm_buf[cur_b], err))
+            return false;
+        while (cur_row < lm_rows) {
+            const uint64_t next_row = cur_row + cur_n;
+            const uint32_t next_n =
+                (next_row < lm_rows) ? static_cast<uint32_t>(std::min<uint64_t>(lm_rows - next_row, tile_rows)) : 0u;
+            const int next_b = cur_b ^ 1;
+            bool next_ok = true;
+            std::string next_err;
+            std::thread reader;
+            struct JoinGuard {
+                std::thread& t;
+                ~JoinGuard() {
+                    if (t.joinable())
+                        t.join();
+                }
+            } jg{reader};
+            if (next_n > 0u) {
+                reader = std::thread([&]() { next_ok = read_lm_tile(next_row, next_n, lm_buf[next_b], next_err); });
+            }
+            const bool q_ok =
+                quantize_tile(head_, q2_lmhead, cur_row, cur_n, lm_cols, lm_buf[cur_b], /*allow_pin_bounce=*/false);
+            if (reader.joinable())
+                reader.join();
+            if (!q_ok)
+                return false;
+            if (!next_ok) {
+                err = next_err.empty() ? "failed reading lm_head tile" : next_err;
+                return false;
+            }
+            cur_row = next_row;
+            cur_n = next_n;
+            cur_b = next_b;
+        }
+    } else if (!matrix(r.lm_head, head_)) {
+        return false;
+    }
+    if (!floats(r.readout_logit, readout_) || !floats(r.final_norm, final_norm_))
         return false;
     // GPU quantization runs on the default stream, which does not order kernels on stream_.
     if (head_.q6.blocks && gpu::screened_lmhead_enabled() &&
         (!cuda_sync(err) || !gpu::q6_repack_bitplane_inplace(head_.q6, stream_, err)))
         return false;
+
+    // Helper: collect all dense TensorInfo* referenced by a block or MTP layer and read them in one
+    // 6-thread coalesced O_DIRECT pass (~5.3 GB/s, 0 page cache) overlapped with GPU quantization!
+    auto collect_dense_ref = [](const DenseRef& dr, std::vector<const TensorInfo*>& out) {
+        if (dr.weight) out.push_back(dr.weight);
+        if (dr.qscale) out.push_back(dr.qscale);
+    };
+    auto collect_conn = [](const ConnectionRefs& c, const TensorInfo* norm, std::vector<const TensorInfo*>& out) {
+        if (c.read_logit) out.push_back(c.read_logit);
+        if (c.write_logit) out.push_back(c.write_logit);
+        if (c.retention_logit) out.push_back(c.retention_logit);
+        if (norm) out.push_back(norm);
+    };
+    auto collect_dsa = [&](const DsaRefs& d, std::vector<const TensorInfo*>& out) {
+        collect_dense_ref(d.wq, out);
+        collect_dense_ref(d.wk, out);
+        collect_dense_ref(d.wv, out);
+        collect_dense_ref(d.wo, out);
+        collect_dense_ref(d.idx_wq_b, out);
+        collect_dense_ref(d.idx_wk, out);
+        if (d.idx_weights_proj) out.push_back(d.idx_weights_proj);
+        if (d.idx_q_norm_weight) out.push_back(d.idx_q_norm_weight);
+        if (d.idx_q_norm_bias) out.push_back(d.idx_q_norm_bias);
+        if (d.idx_k_norm_weight) out.push_back(d.idx_k_norm_weight);
+        if (d.idx_k_norm_bias) out.push_back(d.idx_k_norm_bias);
+    };
+    auto collect_moe = [&](const MoeRefs& m, std::vector<const TensorInfo*>& out) {
+        collect_dense_ref(m.shared_w1, out);
+        collect_dense_ref(m.shared_w2, out);
+        collect_dense_ref(m.down_proj, out);
+        collect_dense_ref(m.up_proj, out);
+        collect_dense_ref(m.gate, out);
+        if (m.routed_expert_norm) out.push_back(m.routed_expert_norm);
+        if (m.router_biases) out.push_back(m.router_biases);
+        if (m.shortcut_read_logit) out.push_back(m.shortcut_read_logit);
+        if (m.shortcut_pre_norm) out.push_back(m.shortcut_pre_norm);
+    };
+    auto collect_block = [&](uint32_t j, std::vector<const TensorInfo*>& out) {
+        const auto& ref = r.blocks[j];
+        const auto& desc = cfg_.blocks[j];
+        collect_conn(ref.mixer_connection, ref.mixer_norm, out);
+        if (desc.mixer == SublayerKind::Gdp) {
+            const auto& gd = ref.gdp;
+            collect_dense_ref(gd.wq, out);
+            collect_dense_ref(gd.wk, out);
+            collect_dense_ref(gd.wv, out);
+            collect_dense_ref(gd.wo_gate, out);
+            collect_dense_ref(gd.wo, out);
+            if (gd.w_decay) out.push_back(gd.w_decay);
+            if (gd.w_beta) out.push_back(gd.w_beta);
+            if (gd.q_conv1d) out.push_back(gd.q_conv1d);
+            if (gd.k_conv1d) out.push_back(gd.k_conv1d);
+            if (gd.v_conv1d) out.push_back(gd.v_conv1d);
+            if (gd.o_norm) out.push_back(gd.o_norm);
+            if (gd.a_log) out.push_back(gd.a_log);
+            if (gd.dt_bias) out.push_back(gd.dt_bias);
+        } else {
+            collect_dsa(ref.dsa, out);
+        }
+        if (desc.ffn != FfnKind::None) {
+            collect_conn(ref.ffn_connection, ref.ffn_norm, out);
+            if (desc.ffn == FfnKind::Dense) {
+                collect_dense_ref(ref.dense_w1, out);
+                collect_dense_ref(ref.dense_w2, out);
+            } else {
+                collect_moe(ref.moe, out);
+            }
+        }
+    };
+    struct DenseBatch {
+        std::vector<uint8_t> storage;
+        PreloadedTensorMap map;
+    };
+    auto prefetch_tensor_list = [&](const std::vector<const TensorInfo*>& list, DenseBatch& out,
+                                    std::string& lerr) -> bool {
+        out.map.clear();
+        if (list.empty())
+            return true;
+        uint64_t total_bytes = 0ull;
+        std::vector<const TensorInfo*> uniq;
+        uniq.reserve(list.size());
+        out.map.reserve(list.size() * 2u);
+        for (const TensorInfo* t : list) {
+            if (!t) continue;
+            if (out.map.emplace(t, nullptr).second) {
+                uniq.push_back(t);
+                total_bytes += align_up(t->nbytes, 16ull);
+            }
+        }
+        out.storage.resize(static_cast<size_t>(total_bytes));
+        std::vector<std::vector<SafeTensorsCopySpan>> by_shard(ar.shards().size());
+        uint64_t cur = 0ull;
+        for (const TensorInfo* t : uniq) {
+            uint8_t* dst = out.storage.data() + cur;
+            out.map[t] = dst;
+            by_shard[t->shard_index].push_back(SafeTensorsCopySpan{t->file_offset, t->nbytes, dst});
+            cur += align_up(t->nbytes, 16ull);
+        }
+        for (uint32_t si = 0u; si < static_cast<uint32_t>(by_shard.size()); ++si) {
+            if (!by_shard[si].empty() &&
+                !ar.read_spans_parallel(si, /*allow_direct=*/true, by_shard[si], 6u, lerr)) {
+                return false;
+            }
+        }
+        return true;
+    };
 
     uint8_t **kv = nullptr, **idx = nullptr;
     const uint64_t ks =
@@ -1116,10 +1568,24 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
     };
     if (plan_.mtp_enabled) {
         const auto& layer = r.mtp_layers.front();
+        DenseBatch mtp_batch;
+        if (!adapter.is_loaded()) {
+            std::vector<const TensorInfo*> mtp_list;
+            collect_dense_ref(r.mtp_linear, mtp_list);
+            if (r.mtp_norm_e) mtp_list.push_back(r.mtp_norm_e);
+            if (r.mtp_norm_h) mtp_list.push_back(r.mtp_norm_h);
+            if (r.mtp_norm) mtp_list.push_back(r.mtp_norm);
+            if (layer.attention_norm) mtp_list.push_back(layer.attention_norm);
+            if (layer.ffn_norm) mtp_list.push_back(layer.ffn_norm);
+            collect_dsa(layer.dsa, mtp_list);
+            collect_moe(layer.moe, mtp_list);
+            if (!prefetch_tensor_list(mtp_list, mtp_batch, err))
+                return false;
+            active_preloaded = &mtp_batch.map;
+        }
         mtp_.kv = {};
         mtp_.index = {};
         if (mtp_hot_quant_active_) {
-            // Bounded 32K FP8 MTP KV ring (<= 20.6 MiB even at 512K-1M context).
             const auto& ring = mtp_hot_plan_.kv_ring;
             mtp_.kv.format = DsaKvFormat::Fp8_528;
             mtp_.kv.contiguous = static_cast<uint8_t*>(arena_.alloc(ring.kv_bytes));
@@ -1131,10 +1597,13 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
             mtp_.kv.contiguous = static_cast<uint8_t*>(arena_.alloc(sizeof(DsaBf16KvRow) * max_ctx()));
             mtp_.index.contiguous = static_cast<uint8_t*>(arena_.alloc(sizeof(DsaIdxKRow) * max_ctx()));
         }
-        if (!matrix(r.mtp_linear, mtp_linear_) || !floats(r.mtp_norm_e, norm_e_) || !floats(r.mtp_norm_h, norm_h_) ||
-            !floats(r.mtp_norm, mtp_norm_) || !floats(layer.attention_norm, mtp_.mix.norm) ||
-            !floats(layer.ffn_norm, mtp_.ffn.norm) || !load_dsa(layer.dsa, mtp_) || !load_moe(layer.moe, mtp_) ||
-            (cfg_.mtp.shortcut_moe && !floats(layer.moe.shortcut_pre_norm, mtp_.pre_norm)))
+        const bool mtp_ok =
+            matrix(r.mtp_linear, mtp_linear_) && floats(r.mtp_norm_e, norm_e_) && floats(r.mtp_norm_h, norm_h_) &&
+            floats(r.mtp_norm, mtp_norm_) && floats(layer.attention_norm, mtp_.mix.norm) &&
+            floats(layer.ffn_norm, mtp_.ffn.norm) && load_dsa(layer.dsa, mtp_) && load_moe(layer.moe, mtp_) &&
+            (!cfg_.mtp.shortcut_moe || floats(layer.moe.shortcut_pre_norm, mtp_.pre_norm));
+        active_preloaded = nullptr;
+        if (!mtp_ok)
             return false;
     }
     blocks_.resize(cfg_.num_blocks());
@@ -1146,7 +1615,39 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
     }
     std::vector<const float*> gdp_conv_ptrs(cfg_.num_gdp_layers), gdp_alog_ptrs(cfg_.num_gdp_layers),
         gdp_dt_ptrs(cfg_.num_gdp_layers);
-    for (uint32_t j = 0; j < blocks_.size(); j++) {
+
+    // Partition blocks into ~320 MiB O_DIRECT batches and double-buffer disk reads with GPU quantize!
+    struct BlockRange {
+        uint32_t begin;
+        uint32_t end;
+        std::vector<const TensorInfo*> tensors;
+    };
+    std::vector<BlockRange> block_ranges;
+    if (!adapter.is_loaded() && !blocks_.empty()) {
+        constexpr uint64_t kDenseBatchBytes = 320ull << 20;
+        uint32_t j = 0u;
+        while (j < blocks_.size()) {
+            BlockRange br{j, j, {}};
+            uint64_t bytes = 0ull;
+            while (br.end < blocks_.size()) {
+                std::vector<const TensorInfo*> bt;
+                collect_block(br.end, bt);
+                uint64_t b_bytes = 0ull;
+                for (const TensorInfo* t : bt) b_bytes += t->nbytes;
+                if (br.end > br.begin && bytes + b_bytes > kDenseBatchBytes)
+                    break;
+                br.tensors.insert(br.tensors.end(), bt.begin(), bt.end());
+                bytes += b_bytes;
+                ++br.end;
+            }
+            block_ranges.push_back(std::move(br));
+            j = block_ranges.back().end;
+        }
+    } else if (!blocks_.empty()) {
+        block_ranges.push_back(BlockRange{0u, static_cast<uint32_t>(blocks_.size()), {}});
+    }
+
+    auto process_block = [&](uint32_t j) -> bool {
         auto& b = blocks_[j];
         auto& ref = r.blocks[j];
         auto& desc = cfg_.blocks[j];
@@ -1155,7 +1656,7 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
         if (desc.mixer == SublayerKind::Gdp) {
             GdpHostWeights h;
             const auto& gd = ref.gdp;
-            if (!load_gdp_host(ar, cfg_, gd, plan_.dense_mode, DynamicQuantSite::Gpu, h, err))
+            if (!load_gdp_host(ar, cfg_, gd, plan_.dense_mode, DynamicQuantSite::Gpu, h, err, active_preloaded))
                 return false;
             std::vector<float> fused;
             auto patch = [&](const TensorInfo* t, uint32_t row, uint32_t heads, uint32_t updates,
@@ -1164,7 +1665,7 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
                     return true;
                 std::vector<uint16_t> base;
                 std::vector<float> merged;
-                if (!load_bf16_tensor(ar, *t, base, err) ||
+                if (!load_bf16_tensor(ar, *t, base, err, active_preloaded) ||
                     !adapter.merge_to_fp32(t->name, base, static_cast<uint32_t>(t->shape[0]), cfg_.dim, merged, err))
                     return false;
                 size_t offset = size_t(row) * cfg_.dim;
@@ -1214,7 +1715,7 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
                 return false;
         }
         if (desc.ffn == FfnKind::None)
-            continue;
+            return true;
         if (!connection(ref.ffn_connection, ref.ffn_norm, b.ffn))
             return false;
         if (desc.ffn == FfnKind::Dense) {
@@ -1224,6 +1725,55 @@ bool Mistral5Engine::load_weights(const SafeTensorsArchive& ar, const WeightMap&
             auto& m = ref.moe;
             if (!load_moe(m, b) || !floats(m.shortcut_read_logit, b.shortcut) ||
                 !floats(m.shortcut_pre_norm, b.pre_norm))
+                return false;
+        }
+        return true;
+    };
+
+    if (!adapter.is_loaded() && !block_ranges.empty()) {
+        DenseBatch batches[2];
+        int cur = 0;
+        if (!prefetch_tensor_list(block_ranges[0].tensors, batches[cur], err))
+            return false;
+        for (size_t bi = 0; bi < block_ranges.size(); ++bi) {
+            const int next = cur ^ 1;
+            bool next_ok = true;
+            std::string next_err;
+            std::thread reader;
+            struct JoinGuard {
+                std::thread& t;
+                ~JoinGuard() {
+                    if (t.joinable())
+                        t.join();
+                }
+            } jg{reader};
+            if (bi + 1u < block_ranges.size()) {
+                reader = std::thread([&]() {
+                    next_ok = prefetch_tensor_list(block_ranges[bi + 1u].tensors, batches[next], next_err);
+                });
+            }
+            active_preloaded = &batches[cur].map;
+            bool blk_ok = true;
+            for (uint32_t j = block_ranges[bi].begin; j < block_ranges[bi].end; ++j) {
+                if (!process_block(j)) {
+                    blk_ok = false;
+                    break;
+                }
+            }
+            active_preloaded = nullptr;
+            if (reader.joinable())
+                reader.join();
+            if (!blk_ok)
+                return false;
+            if (!next_ok) {
+                err = next_err.empty() ? "failed reading dense weight batch" : next_err;
+                return false;
+            }
+            cur = next;
+        }
+    } else {
+        for (uint32_t j = 0; j < blocks_.size(); ++j) {
+            if (!process_block(j))
                 return false;
         }
     }
@@ -1650,8 +2200,13 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         tcfg.ram_budget_bytes = 0ull; // auto-sized from live MemAvailable - headroom
         const uint64_t extra_host_res =
             (prefix_cache_ram_bytes_ ? std::min<uint64_t>(prefix_cache_ram_bytes_, 512ull << 20) : 0ull) +
-            (bulk_wanted ? (256ull << 20) : 0ull);
-        tcfg.ram_headroom_bytes = (3584ull << 20) + extra_host_res;
+            (bulk_wanted ? (640ull << 20) : 0ull);
+        // Reserve 3.0 GiB pure OS headroom plus explicit bulk/prefix-cache host buffers (total
+        // 3.625 GiB with bulk prefill, keeping > 3.0 GiB free OS RAM while maximizing Compact RAM).
+        tcfg.ram_headroom_bytes = (3072ull << 20) + extra_host_res;
+        // 16 MiB chunks (~5 experts/chunk, still 8x Linux 2 MiB THP) cut 16-class tail waste 4x
+        // (+~120 RAM slots) and make warm-preserving cross-class chunk coalescing fast (~0.3 ms).
+        tcfg.ram_chunk_bytes = 16ull << 20;
         if (full_raw_bytes < (1ull << 30)) {
             tcfg.ram_headroom_bytes = std::min<uint64_t>(tcfg.ram_headroom_bytes, 256ull << 20);
             tcfg.ram_chunk_bytes = 4ull << 20;
@@ -1722,10 +2277,14 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         }
 
         // Select initial Compact RAM experts (strictly disjoint from VRAM -> VRAM ∩ RAM ∩ SSD = ∅).
-        // Prioritize warm-profile experts first (hottest first from warm_ranked_desc), then round-robin.
+        // Over-provision by +10% so a single sequential pass fills all 16 size classes cleanly
+        // without triggering a 2nd seek pass when real experts compress smaller than estimated.
         const uint32_t ram_cap = extensa::kit::CompactRamArena::estimate_slot_capacity(
             cfg_.moe.expert_latent_dim, cfg_.moe.expert_hidden_dim, tier_mgr_.ram_arena().budget_bytes());
-        const uint32_t ram_target = std::min<uint32_t>(static_cast<uint32_t>(cold_count), ram_cap);
+        const uint32_t ram_target =
+            (ram_cap > 0u) ? std::min<uint32_t>(static_cast<uint32_t>(cold_count),
+                                                ram_cap + std::max<uint32_t>(64u, ram_cap / 10u))
+                           : 0u;
         std::vector<uint8_t> ram_preload(num_slots, 0u);
         uint32_t ram_selected = 0u;
         for (uint32_t id : warm_ranked_desc) {
@@ -1766,18 +2325,22 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
 
         const size_t max_rec = gpu::compact_mxfp4_max_bytes(cfg_.moe.expert_latent_dim, cfg_.moe.expert_hidden_dim);
         bool ram_arena_full = (ram_target == 0u);
+        uint32_t ram_alloc_consec_fails = 0u;
 
         if (use_direct_preload && !load_order.empty()) {
-            // Double-buffered parallel O_DIRECT startup preload (Linux io_uring / Windows IOCP):
-            // overlaps coalesced O_DIRECT NVMe reads (bank next) with CodecPool MXC2 encoding
-            // + canonical staging (bank cur) and async H2D copies on copy_stream_!
-            const uint32_t kPreloadChunk = std::min<uint32_t>(cold_reader_.max_batch(), 24u);
-            const size_t bank_bytes = cold_reader_.scratch_per_expert_bytes() * static_cast<size_t>(kPreloadChunk);
-            uint8_t* bank0 = static_cast<uint8_t*>(extensa::compat::aligned_alloc_bytes(4096u, bank_bytes));
-            uint8_t* bank1 = static_cast<uint8_t*>(extensa::compat::aligned_alloc_bytes(4096u, bank_bytes));
+            // Double-buffered 6-thread persistent O_DIRECT preload (0 B SSD writes, 0 page cache):
+            // reads directly into 2 pinned banks (eliminating vram_stage + 3.8 GiB VRAM memcpy),
+            // overlaps NVMe reads with CodecPool MXC2 encoding + async copy_stream_ H2D, and
+            // parallelizes CompactRamArena THP zero-faulting + memcpy across worker threads!
+            const uint32_t kPreloadChunk = std::min<uint32_t>(48u, static_cast<uint32_t>(load_order.size()));
+            const size_t bank_bytes = static_cast<size_t>(layout_.slot_bytes) * static_cast<size_t>(kPreloadChunk);
+
+            PinnedArena banks_pin[2];
+            uint8_t* bank_fb[2] = {nullptr, nullptr};
+            uint8_t* banks[2] = {nullptr, nullptr};
             struct PreloadBankGuard {
-                uint8_t* a;
-                uint8_t* b;
+                uint8_t* fb0;
+                uint8_t* fb1;
                 void* ev0;
                 void* ev1;
                 ~PreloadBankGuard() {
@@ -1785,16 +2348,28 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
                         cuda_event_destroy(ev0);
                     if (ev1)
                         cuda_event_destroy(ev1);
-                    extensa::compat::aligned_free_bytes(a);
-                    extensa::compat::aligned_free_bytes(b);
+                    extensa::compat::aligned_free_bytes(fb0);
+                    extensa::compat::aligned_free_bytes(fb1);
                 }
-            } preload_guard{bank0, bank1, nullptr, nullptr};
-            if (!bank0 || !bank1) {
+            } preload_guard{nullptr, nullptr, nullptr, nullptr};
+
+            for (int bi = 0; bi < 2; ++bi) {
+                std::string pin_err;
+                if (active > 0u && banks_pin[bi].init(bank_bytes, /*gpu_mapped=*/false, pin_err)) {
+                    banks[bi] = banks_pin[bi].host_base();
+                } else {
+                    bank_fb[bi] = static_cast<uint8_t*>(extensa::compat::aligned_alloc_bytes(4096u, bank_bytes));
+                    banks[bi] = bank_fb[bi];
+                }
+            }
+            preload_guard.fb0 = bank_fb[0];
+            preload_guard.fb1 = bank_fb[1];
+            if (!banks[0] || !banks[1]) {
                 err = "init_store(3-tier): failed to allocate double-buffered O_DIRECT preload banks";
                 return false;
             }
 
-            PinnedArena vram_stage[2];
+            // Declared AFTER banks_pin & preload_guard so copy_stream_ always drains before buffer teardown!
             struct CopyStreamDrainGuard {
                 void* stream;
                 ~CopyStreamDrainGuard() {
@@ -1805,18 +2380,21 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
                 }
             } drain_guard{active > 0u ? copy_stream_ : nullptr};
             if (active > 0u) {
-                const uint64_t stage_bytes = static_cast<uint64_t>(kPreloadChunk) * layout_.slot_bytes;
-                if (!vram_stage[0].init(stage_bytes, false, err) || !vram_stage[1].init(stage_bytes, false, err) ||
-                    !cuda_event_create_disable_timing(preload_guard.ev0, err) ||
+                if (!cuda_event_create_disable_timing(preload_guard.ev0, err) ||
                     !cuda_event_create_disable_timing(preload_guard.ev1, err))
                     return false;
             }
             bool ev_recorded[2] = {false, false};
 
-            uint8_t* banks[2] = {bank0, bank1};
-            std::vector<const uint8_t*> part_ptrs[2];
             std::vector<std::vector<uint8_t>> comp_bufs(kPreloadChunk, std::vector<uint8_t>(max_rec));
             std::vector<size_t> comp_bytes(kPreloadChunk, 0u);
+            struct RamCopyJob {
+                uint32_t src_idx;
+                uint8_t* dst;
+                size_t bytes;
+            };
+            std::vector<RamCopyJob> ram_copies;
+            ram_copies.reserve(kPreloadChunk);
             std::vector<uint32_t> chunk_gids;
             std::vector<uint32_t> next_gids;
             chunk_gids.reserve(kPreloadChunk);
@@ -1836,120 +2414,186 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
             };
             const size_t packed_end = part_off[3] + part_sz[3];
 
-            size_t cursor = 0u;
-            auto fill_next_gids = [&](std::vector<uint32_t>& out) {
-                out.clear();
-                while (cursor < load_order.size() && out.size() < kPreloadChunk) {
-                    const uint32_t id = load_order[cursor++];
-                    if (vram_slot_for_gid[id] >= 0 || !ram_arena_full)
-                        out.push_back(id);
+            auto read_chunk_direct = [&](const std::vector<uint32_t>& gids, uint8_t* bank_base,
+                                         std::string& rerr) -> bool {
+                std::vector<std::vector<SafeTensorsCopySpan>> by_shard(ar.shards().size());
+                for (size_t i = 0u; i < gids.size(); ++i) {
+                    const auto& loc = cold_reader_.location(gids[i]);
+                    const extensa::kit::TensorSpan sp[4] = {loc.w1_nib, loc.w1_scale, loc.w2_nib, loc.w2_scale};
+                    uint8_t* slot_dst = bank_base + i * static_cast<size_t>(layout_.slot_bytes);
+                    for (int p = 0; p < 4; ++p) {
+                        by_shard[sp[p].shard_index].push_back(
+                            SafeTensorsCopySpan{sp[p].file_offset, sp[p].nbytes, slot_dst + part_off[p]});
+                    }
                 }
+                for (uint32_t si = 0u; si < static_cast<uint32_t>(by_shard.size()); ++si) {
+                    if (!by_shard[si].empty() &&
+                        !ar.read_spans_parallel(si, /*allow_direct=*/true, by_shard[si], 6u, rerr)) {
+                        return false;
+                    }
+                }
+                return true;
             };
 
-            fill_next_gids(chunk_gids);
-            uint32_t cur_bank = 0u;
-            if (!chunk_gids.empty() &&
-                !cold_reader_.read_raw_chunk_into_bank(chunk_gids.data(), static_cast<uint32_t>(chunk_gids.size()),
-                                                       banks[cur_bank], bank_bytes, part_ptrs[cur_bank], err))
-                return false;
-
-            while (!chunk_gids.empty()) {
-                const uint32_t cur_cnt = static_cast<uint32_t>(chunk_gids.size());
-                // Count VRAM items in this chunk and assign each a contiguous slot in vram_stage[cur_bank].
-                std::vector<int32_t> vram_stage_idx(cur_cnt, -1);
-                uint32_t vram_cnt = 0u;
-                for (uint32_t i = 0u; i < cur_cnt; ++i) {
-                    if (vram_slot_for_gid[chunk_gids[i]] >= 0)
-                        vram_stage_idx[i] = static_cast<int32_t>(vram_cnt++);
-                }
-                if (vram_cnt > 0u && ev_recorded[cur_bank]) {
-                    void* ev = (cur_bank == 0u) ? preload_guard.ev0 : preload_guard.ev1;
-                    if (!cuda_event_sync(ev, err))
-                        return false;
-                    ev_recorded[cur_bank] = false;
-                }
-
-                fill_next_gids(next_gids);
-                const uint32_t next_bank = cur_bank ^ 1u;
-                const auto& cur_parts = part_ptrs[cur_bank];
-                uint8_t* vram_host_base = (vram_cnt > 0u) ? vram_stage[cur_bank].host_base() : nullptr;
-
-                std::atomic<bool> work_failed{false};
-                auto process_one = [&](uint32_t idx) {
-                    const uint8_t* p0 = cur_parts[static_cast<size_t>(idx) * 4u + 0u];
-                    const uint8_t* p1 = cur_parts[static_cast<size_t>(idx) * 4u + 1u];
-                    const uint8_t* p2 = cur_parts[static_cast<size_t>(idx) * 4u + 2u];
-                    const uint8_t* p3 = cur_parts[static_cast<size_t>(idx) * 4u + 3u];
-                    if (vram_stage_idx[idx] >= 0) {
-                        uint8_t* dst = vram_host_base + static_cast<size_t>(vram_stage_idx[idx]) * layout_.slot_bytes;
-                        std::memcpy(dst + part_off[0], p0, part_sz[0]);
-                        std::memcpy(dst + part_off[1], p1, part_sz[1]);
-                        std::memcpy(dst + part_off[2], p2, part_sz[2]);
-                        std::memcpy(dst + part_off[3], p3, part_sz[3]);
-                        if (layout_.slot_bytes > packed_end)
-                            std::memset(dst + packed_end, 0, layout_.slot_bytes - packed_end);
-                        comp_bytes[idx] = 0u;
-                    } else if (!ram_arena_full) {
-                        const size_t enc = gpu::compact_mxfp4_encode_parts(
-                            p0, p1, p2, p3, cfg_.moe.expert_latent_dim, cfg_.moe.expert_hidden_dim,
-                            comp_bufs[idx].data(), comp_bufs[idx].size());
-                        if (enc == 0u)
-                            work_failed.store(true, std::memory_order_relaxed);
-                        comp_bytes[idx] = enc;
-                    } else {
-                        comp_bytes[idx] = 0u;
+            auto run_direct_preload_list = [&](const std::vector<uint32_t>& order, bool allow_vram) -> bool {
+                size_t cursor = 0u;
+                auto fill_next_gids = [&](std::vector<uint32_t>& out) {
+                    out.clear();
+                    while (cursor < order.size() && out.size() < kPreloadChunk) {
+                        const uint32_t id = order[cursor++];
+                        if ((allow_vram && vram_slot_for_gid[id] >= 0) || !ram_arena_full)
+                            out.push_back(id);
                     }
                 };
 
-                bool next_io_ok = true;
-                if (!next_gids.empty()) {
-                    struct AsyncWaitGuard {
-                        extensa::kit::SafetensorsColdReader& reader;
-                        ~AsyncWaitGuard() { reader.wait_parallel_async(); }
-                    };
-                    cold_reader_.launch_parallel_async(cur_cnt, process_one);
-                    AsyncWaitGuard wait_guard{cold_reader_};
-                    next_io_ok = cold_reader_.read_raw_chunk_into_bank(
-                        next_gids.data(), static_cast<uint32_t>(next_gids.size()), banks[next_bank], bank_bytes,
-                        part_ptrs[next_bank], err);
-                } else {
-                    cold_reader_.parallel_for(cur_cnt, process_one);
-                }
-                if (!next_io_ok)
-                    return false;
-                if (work_failed.load(std::memory_order_relaxed)) {
-                    err = "init_store(3-tier): compact_mxfp4_encode_parts failed";
-                    return false;
+                fill_next_gids(chunk_gids);
+                uint32_t cur_bank = 0u;
+                if (!chunk_gids.empty()) {
+                    if (ev_recorded[cur_bank]) {
+                        void* ev = (cur_bank == 0u) ? preload_guard.ev0 : preload_guard.ev1;
+                        if (!cuda_event_sync(ev, err))
+                            return false;
+                        ev_recorded[cur_bank] = false;
+                    }
+                    if (!read_chunk_direct(chunk_gids, banks[cur_bank], err))
+                        return false;
                 }
 
-                for (uint32_t i = 0u; i < cur_cnt; ++i) {
-                    const uint32_t id = chunk_gids[i];
-                    if (vram_stage_idx[i] >= 0) {
-                        const uint8_t* src =
-                            vram_host_base + static_cast<size_t>(vram_stage_idx[i]) * layout_.slot_bytes;
-                        if (!cuda_copy_h2d_async(const_cast<uint8_t*>(slots_[id]), src, layout_.slot_bytes,
-                                                 copy_stream_, err))
-                            return false;
-                        if (!tier_mgr_.bind_initial_vram(id, static_cast<uint32_t>(vram_slot_for_gid[id]),
-                                                         pinned_slot_[id] != 0u)) {
-                            err = "init_store(3-tier): bind_initial_vram failed";
-                            return false;
+                while (!chunk_gids.empty()) {
+                    const uint32_t cur_cnt = static_cast<uint32_t>(chunk_gids.size());
+                    fill_next_gids(next_gids);
+                    const uint32_t next_bank = cur_bank ^ 1u;
+                    uint8_t* cur_bank_base = banks[cur_bank];
+
+                    std::atomic<bool> work_failed{false};
+                    auto process_one = [&](uint32_t idx) {
+                        uint8_t* slot_ptr = cur_bank_base + static_cast<size_t>(idx) * layout_.slot_bytes;
+                        if (allow_vram && vram_slot_for_gid[chunk_gids[idx]] >= 0) {
+                            if (layout_.slot_bytes > packed_end)
+                                std::memset(slot_ptr + packed_end, 0, layout_.slot_bytes - packed_end);
+                            comp_bytes[idx] = 0u;
+                        } else if (!ram_arena_full) {
+                            const size_t enc = gpu::compact_mxfp4_encode_parts(
+                                slot_ptr + part_off[0], slot_ptr + part_off[1],
+                                slot_ptr + part_off[2], slot_ptr + part_off[3],
+                                cfg_.moe.expert_latent_dim, cfg_.moe.expert_hidden_dim,
+                                comp_bufs[idx].data(), comp_bufs[idx].size());
+                            if (enc == 0u)
+                                work_failed.store(true, std::memory_order_relaxed);
+                            comp_bytes[idx] = enc;
+                        } else {
+                            comp_bytes[idx] = 0u;
                         }
-                    } else if (!ram_arena_full && comp_bytes[i] > 0u) {
-                        if (!tier_mgr_.try_admit_initial_ram(id, comp_bufs[i].data(), comp_bytes[i])) {
-                            ram_arena_full = true;
+                    };
+
+                    bool next_io_ok = true;
+                    if (!next_gids.empty()) {
+                        if (ev_recorded[next_bank]) {
+                            void* ev = (next_bank == 0u) ? preload_guard.ev0 : preload_guard.ev1;
+                            if (!cuda_event_sync(ev, err))
+                                return false;
+                            ev_recorded[next_bank] = false;
+                        }
+                        struct AsyncWaitGuard {
+                            extensa::kit::SafetensorsColdReader& reader;
+                            ~AsyncWaitGuard() { reader.wait_parallel_async(); }
+                        };
+                        cold_reader_.launch_parallel_async(cur_cnt, process_one);
+                        AsyncWaitGuard wait_guard{cold_reader_};
+                        next_io_ok = read_chunk_direct(next_gids, banks[next_bank], err);
+                    } else {
+                        cold_reader_.parallel_for(cur_cnt, process_one);
+                    }
+                    if (!next_io_ok)
+                        return false;
+                    if (work_failed.load(std::memory_order_relaxed)) {
+                        err = "init_store(3-tier): compact_mxfp4_encode_parts failed";
+                        return false;
+                    }
+
+                    uint32_t vram_cnt = 0u;
+                    ram_copies.clear();
+                    for (uint32_t i = 0u; i < cur_cnt; ++i) {
+                        const uint32_t id = chunk_gids[i];
+                        if (allow_vram && vram_slot_for_gid[id] >= 0) {
+                            const uint8_t* src = cur_bank_base + static_cast<size_t>(i) * layout_.slot_bytes;
+                            if (!cuda_copy_h2d_async(const_cast<uint8_t*>(slots_[id]), src, layout_.slot_bytes,
+                                                     copy_stream_, err))
+                                return false;
+                            if (!tier_mgr_.bind_initial_vram(id, static_cast<uint32_t>(vram_slot_for_gid[id]),
+                                                             pinned_slot_[id] != 0u)) {
+                                err = "init_store(3-tier): bind_initial_vram failed";
+                                return false;
+                            }
+                            ++vram_cnt;
+                        } else if (!ram_arena_full && comp_bytes[i] > 0u) {
+                            uint8_t* dst_slot = nullptr;
+                            if (tier_mgr_.reserve_initial_ram_slot(id, comp_bytes[i], &dst_slot)) {
+                                ram_copies.push_back(RamCopyJob{i, dst_slot, comp_bytes[i]});
+                                ram_alloc_consec_fails = 0u;
+                            } else {
+                                // Only declare the arena full once no free capacity remains across
+                                // classes (or 32 consecutive experts fail), avoiding premature abort
+                                // when one high size class fills while other classes still have slots.
+                                if (!tier_mgr_.ram_arena().has_free_capacity() || ++ram_alloc_consec_fails >= 32u) {
+                                    ram_arena_full = true;
+                                }
+                            }
                         }
                     }
-                }
-                if (vram_cnt > 0u) {
-                    void* ev = (cur_bank == 0u) ? preload_guard.ev0 : preload_guard.ev1;
-                    if (!cuda_event_record(ev, copy_stream_, err))
-                        return false;
-                    ev_recorded[cur_bank] = true;
-                }
+                    if (vram_cnt > 0u) {
+                        void* ev = (cur_bank == 0u) ? preload_guard.ev0 : preload_guard.ev1;
+                        if (!cuda_event_record(ev, copy_stream_, err))
+                            return false;
+                        ev_recorded[cur_bank] = true;
+                    }
+                    // Parallel THP page-faulting + memcpy into CompactRamArena (overlaps copy_stream_ H2D!).
+                    if (!ram_copies.empty()) {
+                        cold_reader_.parallel_for(static_cast<uint32_t>(ram_copies.size()), [&](uint32_t ri) {
+                            const auto& job = ram_copies[ri];
+                            std::memcpy(job.dst, comp_bufs[job.src_idx].data(), job.bytes);
+                        });
+                    }
 
-                chunk_gids.swap(next_gids);
-                cur_bank = next_bank;
+                    chunk_gids.swap(next_gids);
+                    cur_bank = next_bank;
+                }
+                return true;
+            };
+
+            if (!run_direct_preload_list(load_order, /*allow_vram=*/true))
+                return false;
+
+            // Fast parallel O_DIRECT top-up pass if real experts compressed smaller than estimated.
+            const auto& ram_arena = tier_mgr_.ram_arena();
+            if (!ram_arena_full && ram_arena.live_count() > 0u &&
+                ram_arena.budget_bytes() > ram_arena.allocated_bytes() + ram_arena.chunk_bytes() &&
+                ram_selected < static_cast<uint32_t>(cold_count)) {
+                const uint64_t rem_bytes = ram_arena.budget_bytes() - ram_arena.allocated_bytes();
+                const uint64_t avg_live = std::max<uint64_t>(
+                    1024ull, ram_arena.live_payload_bytes() / static_cast<uint64_t>(ram_arena.live_count()));
+                const uint32_t extra_want = static_cast<uint32_t>(
+                    std::min<uint64_t>(cold_count - ram_selected, (rem_bytes / avg_live) + 64ull));
+                std::vector<uint32_t> extra_order;
+                extra_order.reserve(extra_want);
+                for (uint32_t id : warm_ranked_desc) {
+                    if (extra_order.size() >= extra_want)
+                        break;
+                    if (id < num_slots && vram_slot_for_gid[id] < 0 && !ram_preload[id]) {
+                        ram_preload[id] = 1u;
+                        extra_order.push_back(id);
+                    }
+                }
+                for (uint32_t n = 0; n < num_slots && extra_order.size() < extra_want; ++n) {
+                    const uint32_t id = cfg_.expert_slot_id(n % layers, n / layers);
+                    if (id < num_slots && vram_slot_for_gid[id] < 0 && !ram_preload[id]) {
+                        ram_preload[id] = 1u;
+                        extra_order.push_back(id);
+                    }
+                }
+                std::sort(extra_order.begin(), extra_order.end(), by_shard_offset);
+                if (!extra_order.empty() && !run_direct_preload_list(extra_order, /*allow_vram=*/false))
+                    return false;
             }
             if (active > 0u && !cuda_stream_sync(copy_stream_, err))
                 return false;
@@ -2024,10 +2668,9 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
                 return false;
         }
 
-        // Top-up pass: if real experts compressed smaller than the capacity estimate, fill remaining
-        // CompactRamArena budget cleanly (stopping as soon as try_admit_initial_ram reports full, 0 evictions).
+        // Top-up pass (legacy buffered preload only; direct path already runs fast parallel top-up above).
         const auto& ram_arena = tier_mgr_.ram_arena();
-        if (!ram_arena_full && ram_arena.live_count() > 0u &&
+        if (!use_direct_preload && !ram_arena_full && ram_arena.live_count() > 0u &&
             ram_arena.budget_bytes() > ram_arena.allocated_bytes() + ram_arena.chunk_bytes() &&
             ram_selected < static_cast<uint32_t>(cold_count)) {
             const uint64_t rem_bytes = ram_arena.budget_bytes() - ram_arena.allocated_bytes();
@@ -2118,11 +2761,13 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
 
         // Decouple 3-tier layer-major bulk prefill from lru_ and !io_base_ (vacate_drop=true, 0 D2H).
         // `vacate_vram_prefix` skips any contiguous pinned prefix [0..pinned_slots) cleanly.
+        // With `kBulkRows3Tier = 512`, `bulk_slots(32768)` shrinks from ~567 -> ~469 slots, allowing
+        // 32K (1 sweep for 28.5K-30K) and up to 64K (2 sweeps for 109K) on 8 GB VRAM!
         const uint32_t unpinned_active = active > pinned_slots ? (active - pinned_slots) : 0u;
         if (bulk_wanted && unpinned_active >= 4u) {
             uint32_t chosen_tokens = 0u;
             const uint32_t max_lend = std::max<uint32_t>(1u, (unpinned_active * 3u) / 4u);
-            for (uint32_t cand : {16384u, 8192u, 4096u, 2048u, 1024u, 512u, 256u}) {
+            for (uint32_t cand : {65536u, 32768u, 16384u, 8192u, 4096u, 2048u, 1024u, 512u, 256u}) {
                 const uint32_t t = std::min(cand, max_ctx());
                 if (t >= kBulkMinTokens && bulk_slots(t) <= max_lend) {
                     chosen_tokens = t;
@@ -2131,7 +2776,7 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
             }
             if (chosen_tokens >= kBulkMinTokens) {
                 const uint64_t pairs = uint64_t(chosen_tokens) * k;
-                const uint64_t entries = E;
+                const uint64_t entries = bulk_entries_cap(chosen_tokens);
                 const uint64_t stage_bytes = 2ull * kBulkStage * layout_.slot_bytes;
                 if (bulk_host_.init(16ull * pairs + 16ull * entries, false, err) &&
                     bulk_compact_stage_.init(stage_bytes, false, err)) {
@@ -2146,6 +2791,18 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
                     if (!ev_ok)
                         return false;
                     bulk_max_ = chosen_tokens;
+                    // Optional pinned host ring for continuous layer-ahead multi-thread O_DIRECT SSD
+                    // streaming during bulk prefill (4 -> 3 -> 2 -> 0 graceful fallback if RAM is tight).
+                    bulk_ssd_ring_slots_ = 0u;
+                    for (uint32_t rslots : {4u, 3u, 2u}) {
+                        std::string ring_err;
+                        const uint64_t ring_bytes =
+                            static_cast<uint64_t>(rslots) * kBulkStage * layout_.slot_bytes;
+                        if (bulk_ssd_ring_.init(ring_bytes, false, ring_err)) {
+                            bulk_ssd_ring_slots_ = rslots;
+                            break;
+                        }
+                    }
                 } else {
                     // Non-fatal: fall back to chunked prefill if pinned staging RAM is tight.
                     err.clear();
@@ -2315,7 +2972,7 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         const uint32_t max_lend = std::min<uint32_t>(
             unpinned_active, cold_index_.empty() ? final_active / 4 : lender_.host_parking_capacity());
         if (bulk_wanted && tokens >= kBulkMinTokens && bulk_slots(tokens) <= max_lend) {
-            const uint64_t entries = E;
+            const uint64_t entries = bulk_entries_cap(tokens);
             if (!bulk_host_.init(16ull * pairs + 16ull * entries, false, err))
                 return false;
             for (auto ev : {&bulk_ready_[0], &bulk_ready_[1], &bulk_done_[0], &bulk_done_[1], &down_done_,
@@ -2412,7 +3069,16 @@ bool Mistral5Engine::ensure_kv_pages_for(uint32_t needed_tokens, std::string& er
         err = "requested KV tokens exceed max_ctx";
         return false;
     }
-    if (!kv_pager_.ensure_pages_for_tokens(needed_tokens, err))
+    const uint32_t needed_pages =
+        (needed_tokens + Mistral5KvPager::kPageTokens - 1u) / Mistral5KvPager::kPageTokens;
+    if (needed_pages <= kv_pager_.allocated_pages())
+        return true;
+    // Sync stream_ before any page allocation/eviction/NVMe spill so async KV appends and
+    // attention reads complete before a cold page is copied D2H, spilled, or unmapped.
+    if (!cuda_stream_sync(stream_, err))
+        return false;
+    const uint32_t written_tokens = static_cast<uint32_t>(history_.size());
+    if (!kv_pager_.ensure_pages_for_tokens(needed_tokens, written_tokens, err))
         return false;
     for (size_t j = 0; j < blocks_.size(); ++j) {
         if (cfg_.blocks[j].mixer == SublayerKind::Dsa) {
@@ -2513,6 +3179,10 @@ bool Mistral5Engine::capture_gdp_state_host(std::vector<uint8_t>& out_state, std
 }
 
 bool Mistral5Engine::restore_gdp_state_host(const uint8_t* state, uint64_t bytes, int32_t /*pos*/, std::string& err) {
+    dfly2_state_pos_ = -1;
+    dfly2_supp_synced_len_ = 0u;
+    if (dfly2_active_ && dfly2_)
+        dfly2_->reset_supplement();
     const uint64_t state_b = g_.state_floats() * sizeof(float);
     const uint64_t ring_b = g_.conv_state_floats() * sizeof(float);
     const uint64_t total_b = static_cast<uint64_t>(cfg_.num_gdp_layers) * (state_b + ring_b);
@@ -2570,6 +3240,9 @@ bool Mistral5Engine::reset(std::string& err) {
     }
     history_.clear();
     lookup_drafter_.clear();
+    shadow_sam_.reset();
+    sam_skip_greedy_.reset();
+    sam_skip_stoch_.reset();
     adaptive_.reset();
     spec_cost_greedy_.reset_acceptance();
     spec_cost_stoch_.reset_acceptance();
@@ -2587,18 +3260,19 @@ bool Mistral5Engine::reset(std::string& err) {
         cpu_.clear_warm_list();
         tier_mgr_.cancel_and_drain_l3_lookahead();
         if (tier_mgr_.vacated_vram_count() > 0u) {
-            // Fast RAM-only refill (0 SSD stall) so a reset before decode token 2 (e.g. dump-logits,
-            // --max-tokens 1, client disconnect, or prompt switch) never leaves vacated VRAM slots empty.
-            std::string rerr;
-            tier_mgr_.set_refill_ssd_cap_override(0u);
-            (void)finish_3tier_bulk_refill(rerr);
-            if (tier_mgr_.vacated_vram_count() > 0u)
-                tier_mgr_.finish_post_ingest_refill();
-            pending_post_ingest_refill_ = false;
+            // Keep vacated VRAM prefix parked across reset() so repeated prefill requests (or
+            // --max-tokens 1 / prompt switches) reuse the parked slab with ZERO CompactRamArena
+            // drain! Any subsequent decode still sees pending_post_ingest_refill_ = true and
+            // lazily refills all vacated slots by decode token 2.
+            pending_post_ingest_refill_ = true;
             post_ingest_decode_tokens_ = 0u;
         }
     }
     if (dflash2_active_ && dflash2_ && !dflash2_->reset(stream_, err))
+        return false;
+    dfly2_state_pos_ = -1;
+    dfly2_supp_synced_len_ = 0u;
+    if (dfly2_active_ && dfly2_ && !dfly2_->reset(stream_, err))
         return false;
     if (cfg_.num_gdp_layers &&
         (!cuda_memset_zero_async(gdp_states_base_, cfg_.num_gdp_layers * gdp_state_stride_ * 4ull, stream_, err) ||
@@ -2726,6 +3400,9 @@ bool Mistral5Engine::configure_prefix_cache(const DiskPrefixCacheOptions& disk_o
             return false;
         self->history_.clear();
         self->lookup_drafter_.clear();
+        self->shadow_sam_.reset();
+        self->sam_skip_greedy_.reset();
+        self->sam_skip_stoch_.reset();
         self->adaptive_.reset();
         self->spec_cost_greedy_.reset_acceptance();
         self->spec_cost_stoch_.reset_acceptance();
@@ -2737,16 +3414,15 @@ bool Mistral5Engine::configure_prefix_cache(const DiskPrefixCacheOptions& disk_o
             self->cpu_.clear_warm_list();
             self->tier_mgr_.cancel_and_drain_l3_lookahead();
             if (self->tier_mgr_.vacated_vram_count() > 0u) {
-                std::string rerr;
-                self->tier_mgr_.set_refill_ssd_cap_override(0u);
-                (void)self->finish_3tier_bulk_refill(rerr);
-                if (self->tier_mgr_.vacated_vram_count() > 0u)
-                    self->tier_mgr_.finish_post_ingest_refill();
-                self->pending_post_ingest_refill_ = false;
+                self->pending_post_ingest_refill_ = true;
                 self->post_ingest_decode_tokens_ = 0u;
             }
         }
         if (self->dflash2_active_ && self->dflash2_ && !self->dflash2_->reset(self->stream_, e))
+            return false;
+        self->dfly2_state_pos_ = -1;
+        self->dfly2_supp_synced_len_ = 0u;
+        if (self->dfly2_active_ && self->dfly2_ && !self->dfly2_->reset(self->stream_, e))
             return false;
         if (self->cfg_.num_gdp_layers &&
             (!cuda_memset_zero_async(self->gdp_states_base_,
@@ -2770,5 +3446,23 @@ bool Mistral5Engine::flush_prefix_cache_for_sleep(std::string& err) {
         return true;
     cache_adapter_.note_live_history(history_);
     return cache_adapter_.flush_for_idle_sleep(err);
+}
+
+const extensa::tokenizer::TiktokenTokenizer* Mistral5Engine::ensure_shadow_tokenizer() {
+    if (shadow_tok_)
+        return shadow_tok_.get();
+    if (shadow_tok_attempted_ || model_dir_.empty())
+        return nullptr;
+    shadow_tok_attempted_ = true;
+    auto tok = std::make_shared<extensa::tokenizer::TiktokenTokenizer>();
+    std::string terr;
+    if (!tok->load(model_dir_, terr))
+        return nullptr;
+    shadow_tok_ = std::move(tok);
+    if (suffix_enabled_ && !lookup_drafter_.has_vocab_codec()) {
+        std::string cerr;
+        (void)extensa::kit::attach_tekken_vocab_codec(lookup_drafter_, *shadow_tok_, cerr);
+    }
+    return shadow_tok_.get();
 }
 } // namespace extensa::models::mistral5
