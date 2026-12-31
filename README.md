@@ -21,15 +21,15 @@
   <a href="#contributing--help-wanted">Contributing</a>
 </p>
 
-**Extensa** is a local AI coding stack for **Qwen4-35B-A3B** — engine, coding LoRA, and speculative drafter built together as one system. Up to **1,542 tok/s** on an RTX 5090 and **432 tok/s** on an 8 GB laptop GPU at 131K context. Support for **NemoChonk Nano** is currently underway.
+**Extensa** is a local AI coding stack for **Qwen4-35B-A3B**: engine, coding LoRA, and speculative drafter, built together to run locally. Up to **1,542 tok/s** on an RTX 5090 and **432 tok/s** on an 8 GB laptop GPU at 131K context. Support for **NemoChonk Nano** is currently underway.
 
 <a id="components"></a>
 
-![Three components. One Extensa.](assets/stack-system.png)
+![Three components. One system.](assets/stack-system.png)
 
-- **01 · [Extensa Engine](https://github.com/dialectmaterial/extensa)** — Native C++/CUDA runtime that loads raw Hugging Face weights directly with no conversion. Scales from an 8 GB laptop GPU to a 32 GB workstation, serving OpenAI, Anthropic, and Gemini (`main`) APIs.
-- **02 · [Extensa Coding LoRA](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA)** — A 45 MiB coding adapter trained from scratch to keep long agent sessions on track, cutting 30-turn coding loops and finishing tasks 22% faster at zero extra VRAM.
-- **03 · [Extensa Drafter](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2)** — A quantization-aware speculative drafter verified losslessly against the target model, nearly tripling 8 GB laptop decode speed (`2.73×`) and tuned to pair with the Coding LoRA.
+- **01 · [Extensa Engine](https://github.com/dialectmaterial/extensa):** Native C++/CUDA runtime that loads raw Hugging Face weights directly with no conversion. Scales from an 8 GB laptop GPU to a 32 GB workstation, serving OpenAI, Anthropic, and Gemini (`main`) APIs.
+- **02 · [Extensa Coding LoRA](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA):** A 45 MiB coding adapter trained from scratch to keep long agent sessions on track, cutting 30-turn coding loops and finishing tasks 22% faster at zero extra VRAM.
+- **03 · [Extensa Drafter](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2):** A quantization-aware speculative drafter verified losslessly against the target model, nearly tripling 8 GB laptop decode speed (`2.73×`) and tuned to pair with the Coding LoRA.
 
 [`v1.0.0`](https://github.com/dialectmaterial/extensa/releases/tag/v1.0.0) ships prebuilt Linux binaries for Qwen4-35B-A3B (`sm_86`, `sm_89`, `sm_120a`). Active work on `main` adds NemoChonk Nano (`--models=mistral5`), standalone Vulkan (`--vulkan`), and Gemini `/v1beta` support.
 
@@ -47,11 +47,11 @@ curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.0.0/inst
   --lora ~/.local/share/extensa/lora \
   --dflash ~/.local/share/extensa/dflash2-b8
 
-# 3. Connect Claude Code (in terminal B)
-~/.local/bin/extensa setup claude-code --ctx 131072 --apply
+# 3. Connect Pi (in terminal B)
+~/.local/bin/extensa setup pi --ctx 131072 --apply
 ```
 
-Serves on `http://127.0.0.1:8087` (`qwen4-35b-a3b`) one request at a time. Connect Pi, Oh My Pi, Codex CLI, or OpenCode with `extensa setup <agent> --ctx 131072 --apply`, or run `extensa doctor` to check your setup.
+Serves on `http://127.0.0.1:8087` (`qwen4-35b-a3b`) one request at a time. Connect OpenCode, Oh My Pi, Codex CLI, or Claude Code with `extensa setup <agent> --ctx 131072 --apply`, or run `extensa doctor` to check your setup.
 
 ```bash
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8087" ANTHROPIC_API_KEY="local-extensa"
@@ -144,16 +144,16 @@ Measured on a persistent `extensa serve` process with local CUDA 13.5 source bui
 
 Cold single-process CLI verification via [`scripts/reproduce_v1.sh`](https://github.com/dialectmaterial/extensa/blob/v1.0.0/scripts/reproduce_v1.sh) (`ctx=131072`, `kv_mode=int4`, `--lora` + `--dflash`, `EXTENSA_SUFFIX_CACHE=0`, lossless `--spec-relaxed` OFF; Tracks 1–2 time a single prompt of 256 generated tokens with `effort=off`):
 
-| Metric (`reproduce_v1.sh`, full `v1.0.0` stack) | RTX 5060 Laptop (8 GB VRAM) | RTX 5090 (32 GB VRAM) |
+| Metric (`reproduce_v1.sh`, full `v1.0.0` stack) | RTX 5090 (32 GB VRAM) | RTX 5060 Laptop (8 GB VRAM) |
 |---|---:|---:|
-| Plain decode (`B=1`, `T=0.0`, no drafter) | 85.37 tok/s | 416.83 tok/s |
-| **With Extensa Drafter (`T=0.0`, greedy)** | **232.67 tok/s (2.73×)** | **759.63 tok/s (1.82×)** |
-| **With Extensa Drafter (`T=0.7`, sampled)** | **254.36 tok/s** | **706.41 tok/s** |
-| Tokens/round (`T=0.0` / `T=0.7`) | 3.43 / 3.92 | 3.70 / 3.39 |
-| Acceptance (`accepted / proposed`, `T=0.0` / `T=0.7`) | 63.2% / 69.3% | 60.2% / 56.5% |
-| KLD vs BF16-dense + NVFP4-MoE + INT8 KV gold (`3,321` rows, mean gate `<= 0.025`) | **PASS** (`0.02131` / p95 `0.0965` / max `1.6330` · top-1 `96.1%`, top-5 `100.0%`) | **PASS** (`0.01966` / p95 `0.0911` / max `1.1423` · top-1 `95.6%`, top-5 `99.94%`) |
-| Peak VRAM (`ctx=131072`) | 7,318 MiB | 22,792 MiB |
-| Lazy-start / idle-sleep VRAM (wake time) | 0 / 0 MiB (~4 s) | 0 / 0 MiB (~2 s) |
+| Plain decode (`B=1`, `T=0.0`, no drafter) | 416.83 tok/s | 85.37 tok/s |
+| **With Extensa Drafter (`T=0.0`, greedy)** | **759.63 tok/s (1.82×)** | **232.67 tok/s (2.73×)** |
+| **With Extensa Drafter (`T=0.7`, sampled)** | **706.41 tok/s** | **254.36 tok/s** |
+| Tokens/round (`T=0.0` / `T=0.7`) | 3.70 / 3.39 | 3.43 / 3.92 |
+| Acceptance (`accepted / proposed`, `T=0.0` / `T=0.7`) | 60.2% / 56.5% | 63.2% / 69.3% |
+| KLD vs BF16-dense + NVFP4-MoE + INT8 KV gold (`3,321` rows, mean gate `<= 0.025`) | **PASS** (`0.01966` / p95 `0.0911` / max `1.1423` · top-1 `95.6%`, top-5 `99.94%`) | **PASS** (`0.02131` / p95 `0.0965` / max `1.6330` · top-1 `96.1%`, top-5 `100.0%`) |
+| Peak VRAM (`ctx=131072`) | 22,792 MiB | 7,318 MiB |
+| Lazy-start / idle-sleep VRAM (wake time) | 0 / 0 MiB (~2 s) | 0 / 0 MiB (~4 s) |
 
 Reproduce from the `v1.0.0` tag (rebuild at `v1.0.0` or pass `--bin ~/.local/bin/extensa`; `--kv-mode int4` is passed explicitly since `reproduce_v1.sh` defaults to `auto`):
 
@@ -183,7 +183,7 @@ Measured on RTX 5090 (pre-`v1.0.0` 5-tap build, 60 held-out coding tasks across 
 
 ## How It Works
 
-- **8 GB laptops to 32 GB workstations, straight from safetensors:** Keeps hot experts and dense layers in VRAM, runs cold misses across CPU cores from host RAM or `mmap` in parallel, and streams per-layer embeddings directly from NVMe — with zero model conversion. On 24 GB+ GPUs, all experts stay resident in VRAM.
+- **8 GB laptops to 32 GB workstations, straight from safetensors:** Keeps hot experts and dense layers in VRAM, runs cold misses across CPU cores from host RAM or `mmap` in parallel, and streams per-layer embeddings directly from NVMe, with zero model conversion.
 - **Lossless speculative decoding:** Pairs the quantization-aware [Extensa Drafter](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2) with prompt-lookup suffix reuse and exact block verification, accelerating coding and chat without altering the target model's output distribution.
 - **Zero-VRAM LoRA merging:** Merges PEFT adapters like [Extensa Coding LoRA](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA) directly into dense BF16 weights on load, adding zero persistent VRAM and zero decode overhead.
 - **Elastic 1M context & quiet on-demand serving:** Demand-pages KV cache in 1K-token blocks with automatic RAM/NVMe spill and prefix caching, loads on demand, and frees VRAM when idle.
