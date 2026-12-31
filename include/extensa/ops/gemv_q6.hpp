@@ -31,21 +31,7 @@ bool gemv_q6_batch_exact(const Q6Matrix& w,
                          void* stream,
                          std::string& err);
 
-// Q6_256 (6-bit uniform signed [-31..+31], group=32 FP8-E4M3 scales, 200 B / 256 weights + F32 row scale):
-// Covers projections with cols % 256 == 0 (e.g. Mistral 5 gdp.wo cols=1536, moe.up_proj cols=768).
-struct Q6_256Matrix {
-    uint8_t* blocks{nullptr};    // [rows, (cols / 256) * 200] packed Q6Block256
-    float* row_scales{nullptr};  // [rows] F32
-    uint32_t rows{0};
-    uint32_t cols{0};
-    uint16_t* bf16_ref{nullptr}; // optional unquantized BF16 reference
-
-    uint64_t row_bytes() const { return static_cast<uint64_t>(cols >> 8) * 200ull; }
-    uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * row_bytes(); }
-    uint64_t row_scale_bytes() const { return static_cast<uint64_t>(rows) * sizeof(float); }
-};
-static_assert(std::is_trivially_copyable_v<Q6_256Matrix>, "Q6_256Matrix must remain trivially copyable");
-
+// Q6_256Matrix is defined in extensa/ops/fp8_pack.hpp.
 // Single-token and bit-exact batched (B=1..32+) Q6_256 GEMV (0-ULP bit-identical across B=1 and B=2..32).
 bool gemv_q6_256(const Q6_256Matrix& w, const float* x_dev, float* y_dev, void* stream, std::string& err);
 bool gemv_q6_256_batch_exact(const Q6_256Matrix& w,

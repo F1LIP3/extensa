@@ -175,12 +175,7 @@ inline bool linear_dispatch(const DenseWeightView& w,
                 }
                 return gemv_q6(w.q6, x_dev, y_dev, stream, err);
             case WeightFormat::Nvfp4:
-#if defined(EXTENSA_OPS_NVFP4_MOE)
                 return gemv_nvfp4(w.nvfp4, x_dev, y_dev, stream, err);
-#else
-                err = "linear_dispatch(Nvfp4): requires EXTENSA_OPS_NVFP4_MOE";
-                return false;
-#endif
             case WeightFormat::Empty:
                 break;
         }
@@ -227,12 +222,7 @@ inline bool linear_dispatch(const DenseWeightView& w,
             }
             return gemv_q6_batch(w.q6, x_dev, y_dev, batch, stream, err, sc.x_f16);
         case WeightFormat::Nvfp4:
-#if defined(EXTENSA_OPS_NVFP4_MOE)
             return gemv_nvfp4_batch(w.nvfp4, x_dev, y_dev, batch, stream, err);
-#else
-            err = "linear_dispatch(Nvfp4): requires EXTENSA_OPS_NVFP4_MOE";
-            return false;
-#endif
         case WeightFormat::Empty:
             break;
     }

@@ -1195,4 +1195,18 @@ void Mistral5Engine::note_suffix_cache_request_completed() {
         flush_suffix_cache();
     }
 }
+
+bool Mistral5Engine::configure_prefix_cache(const DiskPrefixCacheOptions& disk_opts,
+                                            uint64_t model_fingerprint,
+                                            std::string& err) {
+    prefix_cache_opts_ = disk_opts;
+    model_fingerprint_ = model_fingerprint;
+    (void)err;
+    return true;
+}
+
+bool Mistral5Engine::flush_prefix_cache_for_sleep(std::string& err) {
+    if (!cache_adapter_active_) return true;
+    return cache_adapter_.flush_for_idle_sleep(err);
+}
 } // namespace extensa::models::mistral5

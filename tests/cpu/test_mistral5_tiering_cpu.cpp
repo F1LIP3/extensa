@@ -975,6 +975,53 @@ void run_mxfp4_compact_microbench() {
     bench_mode("B=8 (K=16)      ", 8u, kNumExperts);
 }
 
+void test_vram_tail_carving_for_kv_pager() {
+    TierManagerConfig cfg{};
+    cfg.geom.num_layers = 1u;
+    cfg.geom.experts_per_layer = 16u;
+    cfg.geom.top_k = 2u;
+    cfg.latent_dim = 64u;
+    cfg.inter_dim = 128u;
+    cfg.vram_slots = 8u;
+    cfg.ram_budget_bytes = 2ull << 20;
+    cfg.ram_chunk_bytes = 256ull << 10;
+
+    ExpertTierManager mgr;
+    std::string err;
+    require(mgr.init(cfg, err), "tail carve init failed: " + err);
+
+    // Pin slot 0, populate slots 1..7 as unpinned VRAM experts.
+    require(mgr.bind_initial_vram(0u, 0u, /*pinned=*/true), "bind pinned slot 0");
+    for (uint32_t s = 1u; s < 8u; ++s) {
+        require(mgr.bind_initial_vram(s, s, /*pinned=*/false), "bind unpinned slot");
+    }
+    require(mgr.verify_invariants(err), "invariants before tail carve: " + err);
+
+    // Carve 3 tail slots [5..7] with floor=4 -> succeeds and evicts gids 5,6,7 to SSD!
+    uint32_t first_slot = 0u;
+    std::vector<uint32_t> evicted;
+    require(mgr.carve_vram_tail(3u, /*min_floor_slots=*/4u, first_slot, &evicted), "carve_vram_tail(3) failed");
+    require(first_slot == 5u, "expected first carved slot == 5");
+    require(evicted.size() == 3u, "expected 3 evicted gids");
+    require(mgr.active_vram_slots() == 5u && mgr.carved_tail_slots() == 3u, "active/carved counts wrong");
+    for (uint32_t g : {5u, 6u, 7u}) {
+        require(mgr.tier_of(g) == ExpertTier::Ssd && mgr.vram_slot_of(g) == -1, "carved expert not dropped to SSD");
+    }
+    require(mgr.verify_invariants(err), "invariants after tail carve: " + err);
+
+    // Floor protection: trying to carve 2 more when active=5 and floor=4 must fail.
+    uint32_t bad_slot = 0u;
+    require(!mgr.carve_vram_tail(2u, /*min_floor_slots=*/4u, bad_slot), "floor guard failed");
+    // Pinned slot protection: carving down to 0 would hit pinned slot 0 -> must fail.
+    require(!mgr.carve_vram_tail(5u, /*min_floor_slots=*/0u, bad_slot), "pinned guard failed");
+    // Prefix vacation must respect active_vram_slots() (never touch carved tail).
+    require(mgr.vacate_vram_prefix(8u, true) == 0u, "vacate_vram_prefix stopped at pinned slot 0");
+    // Reclaim restores all 8 slots cleanly.
+    require(mgr.reclaim_vram_tail() == 3u && mgr.active_vram_slots() == 8u && mgr.carved_tail_slots() == 0u,
+            "reclaim_vram_tail failed");
+    require(mgr.verify_invariants(err), "invariants after reclaim: " + err);
+}
+
 }  // namespace
 
 void test_mistral5_tiering_cpu() {
@@ -982,6 +1029,7 @@ void test_mistral5_tiering_cpu() {
     test_compact_isa_and_grouped_verify_parity();
     test_hot_embedding_cache();
     test_exclusive_tier_manager_and_cold_io();
+    test_vram_tail_carving_for_kv_pager();
     run_mxfp4_compact_microbench();
     std::cout << "[PASS] All Mistral 5 3-Tier & Compact CPU MXFP4 tests passed\n";
 }

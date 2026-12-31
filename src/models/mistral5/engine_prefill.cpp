@@ -741,6 +741,15 @@ bool Mistral5Engine::prefill(std::span<const int32_t> ids, std::string& err) {
     return reset(err) && prefill_tokens(ids, err);
 }
 
+server::CompactPrefixStatus Mistral5Engine::compact_prefix(const std::vector<int32_t>& /*base_tokens*/,
+                                                           const std::vector<int32_t>& /*suffix_tokens*/,
+                                                           CancelCheck /*cancel*/,
+                                                           bool& out_engine_dirty,
+                                                           std::string& /*err*/) {
+    out_engine_dirty = false;
+    return server::CompactPrefixStatus::Skipped;
+}
+
 bool Mistral5Engine::prefill_cached(const std::vector<int32_t>& ids, uint32_t& cached, std::string& err, uint32_t,
                                     const std::vector<uint32_t>&, CancelCheck cancel, bool* cancelled) {
     if (cancelled)

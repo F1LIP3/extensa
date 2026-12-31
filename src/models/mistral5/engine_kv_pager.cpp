@@ -854,12 +854,20 @@ kernels::DsaKvView Mistral5KvPager::main_kv_view(uint32_t dsa_layer) const noexc
     v.layer_idx = dsa_layer;
     v.page_shift = kPageShift;
     v.page_mask = kPageMask;
-    // STEP 2A MERGE HOOK (phase1/gpu-quant adds DsaKvFormat::Fp8_528_Split & DsaKvView::{split_scale_offset_bytes,has_host_pages}):
-    //   1. Map KvPageLayout::Fp8Split512_16 -> kernels::DsaKvFormat::Fp8_528_Split (v.split_scale_offset_bytes = kFp8SplitCodesBytes).
-    //   2. Set v.has_host_pages = (host_kv_pages_ > 0u).
-    v.format = (cfg_.main_layout == KvPageLayout::Bf16Interleaved1024)
-                   ? kernels::DsaKvFormat::Bf16_1024
-                   : kernels::DsaKvFormat::Fp8_528;
+    switch (cfg_.main_layout) {
+        case KvPageLayout::Bf16Interleaved1024:
+            v.format = kernels::DsaKvFormat::Bf16_1024;
+            break;
+        case KvPageLayout::Fp8Split512_16:
+            v.format = kernels::DsaKvFormat::Fp8_528_Split;
+            v.split_scale_offset_bytes = kFp8SplitCodesBytes;
+            break;
+        case KvPageLayout::Fp8Interleaved528:
+        default:
+            v.format = kernels::DsaKvFormat::Fp8_528;
+            break;
+    }
+    v.has_host_pages = (host_kv_pages_ > 0u);
     return v;
 }
 
@@ -880,8 +888,8 @@ kernels::DsaKvView Mistral5KvPager::mtp_kv_view() const noexcept {
     v.layer_idx = 0u;
     v.page_shift = kPageShift;
     v.page_mask = kPageMask;
-    // STEP 2A MERGE HOOK (phase1/gpu-quant): set v.has_host_pages = (host_mtp_kv_pages_ > 0u).
     v.format = cfg_.mtp_fp8_kv ? kernels::DsaKvFormat::Fp8_528 : kernels::DsaKvFormat::Bf16_1024;
+    v.has_host_pages = (host_mtp_kv_pages_ > 0u);
     return v;
 }
 

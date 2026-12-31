@@ -18,7 +18,7 @@ namespace gpu = extensa::ops;
 using extensa::kit::RouteGuard;
 
 bool Mistral5Engine::linear(const Matrix& w, const float* x, float* y, uint32_t n, std::string& err,
-                            void* stream, const gpu::Q8_1Vec* x_q8) {
+                            void* stream, const gpu::Q8_1Vec* x_q8, const float* /*x_rht*/) {
     auto s = stream ? stream : stream_;
     if (n == 1) {
         if (w.bf)

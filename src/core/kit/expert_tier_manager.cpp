@@ -1009,6 +1009,7 @@ bool ExpertTierManager::init(const TierManagerConfig& cfg, std::string& err) {
     promo_empty_slots_.reserve(std::max(cfg.steady_promote_moves, cfg.burst_promote_moves));
     promo_popped_victims_.reserve(std::max(cfg.steady_promote_moves, cfg.burst_promote_moves));
     vacated_vram_count_ = 0u;
+    carved_tail_slots_ = 0u;
     vacated_prior_gids_.clear();
     stats_ = TierStats{};
     return true;
@@ -1032,11 +1033,12 @@ void ExpertTierManager::reset() {
     total_experts_ = 0u;
     vram_resident_ = 0u;
     vacated_vram_count_ = 0u;
+    carved_tail_slots_ = 0u;
     stats_ = TierStats{};
 }
 
 bool ExpertTierManager::bind_initial_vram(uint32_t gid, uint32_t vram_slot, bool pinned) {
-    if (gid >= total_experts_ || vram_slot >= cfg_.vram_slots) return false;
+    if (gid >= total_experts_ || vram_slot >= active_vram_slots()) return false;
     if (tier_[gid] != ExpertTier::Ssd) return false;  // Exclusive invariant!
     if (vram_slot_to_gid_[vram_slot] >= 0) return false;
 
@@ -1352,7 +1354,8 @@ bool ExpertTierManager::fetch_and_admit_cold_misses(SafetensorsColdReader& cold_
 
 void ExpertTierManager::plan_tail_promotions(uint32_t ssd_loads_this_round, std::vector<PromotionMove>& out_moves) {
     out_moves.clear();
-    if (cfg_.vram_slots == 0u || vacated_vram_count_ > 0u || ram_resident_gids_.empty()) return;
+    const uint32_t active_slots = active_vram_slots();
+    if (active_slots == 0u || vacated_vram_count_ > 0u || ram_resident_gids_.empty()) return;
 
     const uint32_t budget = (ssd_loads_this_round > cfg_.burst_ssd_threshold)
                                 ? cfg_.burst_promote_moves
@@ -1371,9 +1374,10 @@ void ExpertTierManager::plan_tail_promotions(uint32_t ssd_loads_this_round, std:
                       promo_cands_.end(),
                       [](const PromoCand& a, const PromoCand& b) { return a.score > b.score; });
 
-    // Check empty VRAM slots first, then lowest-LRFU unlocked VRAM victims with hysteresis.
+    // Check empty VRAM slots first (strictly inside active_slots, excluding KV-carved tail),
+    // then lowest-LRFU unlocked VRAM victims with hysteresis.
     promo_empty_slots_.clear();
-    for (uint32_t s = 0u; s < cfg_.vram_slots && promo_empty_slots_.size() < k; ++s) {
+    for (uint32_t s = 0u; s < active_slots && promo_empty_slots_.size() < k; ++s) {
         if (vram_slot_to_gid_[s] < 0) promo_empty_slots_.push_back(s);
     }
 
@@ -1404,7 +1408,7 @@ void ExpertTierManager::plan_tail_promotions(uint32_t ssd_loads_this_round, std:
 bool ExpertTierManager::commit_promotion(const PromotionMove& move,
                                          const uint8_t* evicted_compact_rec,
                                          size_t evicted_compact_bytes) {
-    if (move.promote_gid >= total_experts_ || move.vram_slot >= cfg_.vram_slots) return false;
+    if (move.promote_gid >= total_experts_ || move.vram_slot >= active_vram_slots()) return false;
     if (tier_[move.promote_gid] != ExpertTier::Ram) return false;
     const int32_t cur_ev = vram_slot_to_gid_[move.vram_slot];
     if (cur_ev >= 0 && vram_pinned_[static_cast<uint32_t>(cur_ev)]) return false;
@@ -1456,7 +1460,7 @@ bool ExpertTierManager::commit_promotion(const PromotionMove& move,
 
 uint32_t ExpertTierManager::vacate_vram_prefix(uint32_t count, bool vacate_drop) {
     if (vacated_vram_count_ > 0u) return vacated_vram_count_;
-    const uint32_t limit = std::min(count, cfg_.vram_slots);
+    const uint32_t limit = std::min(count, active_vram_slots());
     vacated_prior_gids_.clear();
     uint32_t vacated = 0u;
 
@@ -1523,7 +1527,7 @@ void ExpertTierManager::plan_post_ingest_refill(std::span<const uint32_t> prompt
 }
 
 bool ExpertTierManager::commit_post_ingest_refill(const PostIngestRefillItem& item) {
-    if (item.gid >= total_experts_ || item.vram_slot >= cfg_.vram_slots) return false;
+    if (item.gid >= total_experts_ || item.vram_slot >= active_vram_slots()) return false;
     if (vram_slot_to_gid_[item.vram_slot] >= 0 || tier_[item.gid] == ExpertTier::Vram) return false;
 
     if (tier_[item.gid] == ExpertTier::Ram) {
@@ -1553,7 +1557,59 @@ void ExpertTierManager::finish_post_ingest_refill() noexcept {
     vacated_prior_gids_.clear();
 }
 
+bool ExpertTierManager::carve_vram_tail(uint32_t num_slots,
+                                        uint32_t min_floor_slots,
+                                        uint32_t& out_first_slot,
+                                        std::vector<uint32_t>* out_evicted_gids) {
+    out_first_slot = 0u;
+    if (num_slots == 0u || vacated_vram_count_ > 0u) return false;
+    const uint32_t active = active_vram_slots();
+    if (num_slots > active) return false;
+    const uint32_t new_active = active - num_slots;
+    if (new_active < min_floor_slots) return false;
+
+    // Never carve into permanently pinned VRAM slots.
+    for (uint32_t s = new_active; s < active; ++s) {
+        const int32_t g = vram_slot_to_gid_[s];
+        if (g >= 0 && vram_pinned_[static_cast<uint32_t>(g)] != 0u) return false;
+    }
+
+    for (uint32_t s = new_active; s < active; ++s) {
+        const int32_t g = vram_slot_to_gid_[s];
+        if (g >= 0) {
+            const uint32_t gid = static_cast<uint32_t>(g);
+            vram_policy_.remove(s, vram_slot_to_gid_, vram_policy_.expert_lrfu);
+            vram_slot_[gid] = -1;
+            vram_slot_to_gid_[s] = -1;
+            tier_[gid] = ExpertTier::Ssd;
+            --vram_resident_;
+            ++stats_.vram_demotions_ssd;
+            if (out_evicted_gids != nullptr) out_evicted_gids->push_back(gid);
+        }
+    }
+    carved_tail_slots_ += num_slots;
+    out_first_slot = new_active;
+    return true;
+}
+
+uint32_t ExpertTierManager::reclaim_vram_tail() noexcept {
+    const uint32_t reclaimed = carved_tail_slots_;
+    carved_tail_slots_ = 0u;
+    return reclaimed;
+}
+
 bool ExpertTierManager::verify_invariants(std::string& err) const {
+    const uint32_t active = active_vram_slots();
+    if (carved_tail_slots_ > cfg_.vram_slots) {
+        err = "invariant fail: carved_tail_slots exceeds vram_slots";
+        return false;
+    }
+    for (uint32_t s = active; s < cfg_.vram_slots; ++s) {
+        if (vram_slot_to_gid_[s] >= 0 || vram_policy_.slot_heap_pos[s] >= 0) {
+            err = "invariant fail: carved tail slot still occupied or in LRFU heap";
+            return false;
+        }
+    }
     uint32_t cnt_vram = 0u;
     uint32_t cnt_ram = 0u;
     for (uint32_t g = 0u; g < total_experts_; ++g) {
@@ -1561,7 +1617,7 @@ bool ExpertTierManager::verify_invariants(std::string& err) const {
             case ExpertTier::Vram: {
                 ++cnt_vram;
                 const int32_t s = vram_slot_[g];
-                if (s < 0 || static_cast<uint32_t>(s) >= cfg_.vram_slots || vram_slot_to_gid_[s] != static_cast<int32_t>(g)) {
+                if (s < 0 || static_cast<uint32_t>(s) >= active || vram_slot_to_gid_[s] != static_cast<int32_t>(g)) {
                     err = "invariant fail: VRAM slot mapping mismatch for gid " + std::to_string(g);
                     return false;
                 }

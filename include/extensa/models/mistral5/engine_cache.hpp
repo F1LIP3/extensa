@@ -38,11 +38,13 @@ inline constexpr uint32_t encode_mistral5_kv_mode(KvPageLayout layout,
     return mode;
 }
 
-// Engine state callbacks for Mistral 5's 32 GDP recurrent states (+ optional MTP hidden) and reset hook.
+// Engine state callbacks for Mistral 5's 32 GDP recurrent states (+ optional DFlash2 ring) and reset hook.
 struct Mistral5StateOps {
     void* ctx{nullptr};
     bool (*capture_gdp_state)(void* ctx, std::vector<uint8_t>& out_state, std::string& err){nullptr};
     bool (*restore_gdp_state)(void* ctx, const uint8_t* state, uint64_t bytes, int32_t pos, std::string& err){nullptr};
+    bool (*capture_dflash_ring)(void* ctx, std::vector<uint8_t>& out_dflash, std::string& err){nullptr};
+    bool (*restore_dflash_ring)(void* ctx, const uint8_t* data, uint64_t bytes, std::string& err){nullptr};
     bool (*reset_live_state)(void* ctx, std::string& err){nullptr};
 };
 
@@ -52,6 +54,7 @@ struct Mistral5CacheConfig {
     uint32_t max_turn_anchors{8u};
     uint64_t model_fingerprint{0};
     uint64_t gdp_state_bytes{kMistral5GdpTotalStateBytesFp32};
+    uint64_t dflash_ring_bytes{0};
     bool gdp_state_fp16{false};
     bool include_mtp_in_pages{false};
     uint32_t min_materialize_tokens{256u};

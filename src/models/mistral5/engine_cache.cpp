@@ -30,7 +30,7 @@ bool Mistral5CacheAdapter::configure(const Mistral5CacheConfig& cfg,
     ccfg.kv_page_tokens = Mistral5KvPager::kPageTokens;
     ccfg.kv_page_bytes = packed_bytes;
     ccfg.state_bytes = cfg_.gdp_state_bytes;
-    ccfg.dflash_ring_bytes = 0u;
+    ccfg.dflash_ring_bytes = cfg_.dflash_ring_bytes;
     ccfg.min_materialize_tokens = cfg_.min_materialize_tokens;
 
     DiskPrefixCacheContext dctx{};
@@ -38,7 +38,7 @@ bool Mistral5CacheAdapter::configure(const Mistral5CacheConfig& cfg,
     dctx.kv_mode = kv_mode_;
     dctx.state_bytes = cfg_.gdp_state_bytes;
     dctx.kv_page_bytes = packed_bytes;
-    dctx.dflash_ring_bytes = 0u;
+    dctx.dflash_ring_bytes = cfg_.dflash_ring_bytes;
     dctx.check_dflash_bytes = true;
 
     return coord_.configure(ccfg, cfg_.disk_opts, dctx, err, std::move(free_space_fn));
@@ -73,19 +73,33 @@ kit::PrefixCacheOps Mistral5CacheAdapter::make_ops() {
                            std::string& err) -> bool {
         auto* self = static_cast<Mistral5CacheAdapter*>(raw);
         out_dflash.clear();
-        if (!self->state_ops_.capture_gdp_state) return true;
-        return self->state_ops_.capture_gdp_state(self->state_ops_.ctx, out_state, err);
+        if (self->state_ops_.capture_gdp_state &&
+            !self->state_ops_.capture_gdp_state(self->state_ops_.ctx, out_state, err)) {
+            return false;
+        }
+        if (self->state_ops_.capture_dflash_ring &&
+            !self->state_ops_.capture_dflash_ring(self->state_ops_.ctx, out_dflash, err)) {
+            return false;
+        }
+        return true;
     };
     ops.restore_state = [](void* raw,
                            const uint8_t* state_data,
                            uint64_t state_bytes,
-                           const uint8_t*,
-                           uint64_t,
+                           const uint8_t* dflash_data,
+                           uint64_t dflash_bytes,
                            int32_t pos,
                            std::string& err) -> bool {
         auto* self = static_cast<Mistral5CacheAdapter*>(raw);
-        if (!self->state_ops_.restore_gdp_state) return true;
-        return self->state_ops_.restore_gdp_state(self->state_ops_.ctx, state_data, state_bytes, pos, err);
+        if (self->state_ops_.restore_gdp_state &&
+            !self->state_ops_.restore_gdp_state(self->state_ops_.ctx, state_data, state_bytes, pos, err)) {
+            return false;
+        }
+        if (self->state_ops_.restore_dflash_ring &&
+            !self->state_ops_.restore_dflash_ring(self->state_ops_.ctx, dflash_data, dflash_bytes, err)) {
+            return false;
+        }
+        return true;
     };
     ops.export_kv_page = [](void* raw,
                             uint32_t page_idx,

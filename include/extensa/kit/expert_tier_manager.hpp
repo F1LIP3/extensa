@@ -450,6 +450,17 @@ public:
     // refill so idle-tail promotions immediately resume to populate any remaining empty VRAM slots).
     void finish_post_ingest_refill() noexcept;
 
+    // Carve `num_slots` contiguous unpinned tail VRAM slots for elastic KV/Indexer paging while
+    // keeping at least `min_floor_slots` slots available for routed experts. Displaced VRAM
+    // experts drop to `Ssd` (0 D2H), preserving `VRAM ∩ RAM ∩ SSD = ∅`.
+    bool carve_vram_tail(uint32_t num_slots,
+                         uint32_t min_floor_slots,
+                         uint32_t& out_first_slot,
+                         std::vector<uint32_t>* out_evicted_gids = nullptr);
+
+    // Reclaim all previously carved tail VRAM slots back to the unpinned expert pool.
+    uint32_t reclaim_vram_tail() noexcept;
+
     // Accessors & strict invariant checker.
     ExpertTier tier_of(uint32_t gid) const noexcept { return tier_[gid]; }
     int32_t vram_slot_of(uint32_t gid) const noexcept { return vram_slot_[gid]; }
@@ -459,6 +470,10 @@ public:
     }
     bool demote_to_ssd() const noexcept { return demote_to_ssd_; }
     uint32_t vram_resident_count() const noexcept { return vram_resident_; }
+    uint32_t active_vram_slots() const noexcept {
+        return cfg_.vram_slots > carved_tail_slots_ ? (cfg_.vram_slots - carved_tail_slots_) : 0u;
+    }
+    uint32_t carved_tail_slots() const noexcept { return carved_tail_slots_; }
     uint32_t ram_resident_count() const noexcept { return ram_arena_.live_count(); }
     uint32_t vacated_vram_count() const noexcept { return vacated_vram_count_; }
     const CompactRamArena& ram_arena() const noexcept { return ram_arena_; }
@@ -513,8 +528,9 @@ private:
     std::vector<uint32_t> promo_empty_slots_;
     std::vector<uint32_t> promo_popped_victims_;
 
-    // 3-Tier prefill vacation state (`SlotLender(vacate_drop=true)`).
+    // 3-Tier prefill vacation state (`SlotLender(vacate_drop=true)`) and KV tail carving state.
     uint32_t vacated_vram_count_{0u};
+    uint32_t carved_tail_slots_{0u};
     std::vector<uint32_t> vacated_prior_gids_;
 
     TierStats stats_{};

@@ -502,9 +502,9 @@ bool is_s2_rht128_projection(std::string_view name) {
 }
 
 uint32_t default_hot_kv_pages_for_vram(uint64_t total_vram_bytes) {
-    if (total_vram_bytes <= (8ull << 30)) return 8u;
-    if (total_vram_bytes <= (12ull << 30)) return 16u;
-    if (total_vram_bytes <= (16ull << 30)) return 32u;
+    if (total_vram_bytes <= (10ull << 30)) return 8u;
+    if (total_vram_bytes <= (14ull << 30)) return 16u;
+    if (total_vram_bytes <= (20ull << 30)) return 32u;
     return 64u;
 }
 

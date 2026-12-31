@@ -1548,6 +1548,79 @@ void run_redteam_regression_tests() {
         EXTENSA_ASSERT(eng.gdp_state.front() == 0xEEu);
         coord.close();
     }
+
+    // --- Step 2A: DsaKvView Fp8_528_Split + has_host_pages + Mistral5CacheAdapter dflash_ring_bytes ---
+    {
+        MockKvMemoryBackend mem;
+        mem.init(/*slots=*/64u, /*sbytes=*/3342336ull);
+        Mistral5KvPager pager;
+        Mistral5KvPagerConfig pcfg;
+        pcfg.max_ctx_tokens = 16384u;
+        pcfg.num_dsa_layers = 8u;
+        pcfg.mtp_enabled = true;
+        pcfg.mtp_fp8_kv = true;
+        pcfg.main_layout = KvPageLayout::Fp8Split512_16;
+        pcfg.hot_vram_window_pages = 2u;
+        std::string err;
+        EXTENSA_ASSERT(pager.init(pcfg, mem.ops(), err));
+
+        EXTENSA_ASSERT(pager.ensure_pages(2u, err));
+        const auto v_hot = pager.main_kv_view(3u);
+        EXTENSA_ASSERT(v_hot.format == kernels::DsaKvFormat::Fp8_528_Split);
+        EXTENSA_ASSERT(v_hot.split_scale_offset_bytes == Mistral5KvPager::kFp8SplitCodesBytes);
+        EXTENSA_ASSERT(!v_hot.has_host_pages);
+        EXTENSA_ASSERT(!pager.mtp_kv_view().has_host_pages);
+
+        // Allocate page 2 -> spills page 1 to HostMapped; has_host_pages must flip true!
+        EXTENSA_ASSERT(pager.ensure_pages(3u, err));
+        const auto v_spill = pager.main_kv_view(3u);
+        EXTENSA_ASSERT(v_spill.format == kernels::DsaKvFormat::Fp8_528_Split);
+        EXTENSA_ASSERT(v_spill.has_host_pages);
+        EXTENSA_ASSERT(pager.mtp_kv_view().has_host_pages);
+
+        // Verify Mistral5CacheAdapter threads dflash_ring_bytes + capture/restore callbacks cleanly.
+        struct DFlashRingEng {
+            std::vector<uint8_t> gdp{std::vector<uint8_t>(4096u, 0x31u)};
+            std::vector<uint8_t> ring{std::vector<uint8_t>(2048u, 0x5Au)};
+        } deng;
+        Mistral5StateOps sops{};
+        sops.ctx = &deng;
+        sops.capture_gdp_state = [](void* c, std::vector<uint8_t>& out, std::string&) {
+            out = static_cast<DFlashRingEng*>(c)->gdp;
+            return true;
+        };
+        sops.restore_gdp_state = [](void* c, const uint8_t* s, uint64_t n, int32_t, std::string&) {
+            static_cast<DFlashRingEng*>(c)->gdp.assign(s, s + n);
+            return true;
+        };
+        sops.capture_dflash_ring = [](void* c, std::vector<uint8_t>& out, std::string&) {
+            out = static_cast<DFlashRingEng*>(c)->ring;
+            return true;
+        };
+        sops.restore_dflash_ring = [](void* c, const uint8_t* s, uint64_t n, std::string&) {
+            static_cast<DFlashRingEng*>(c)->ring.assign(s, s + n);
+            return true;
+        };
+        Mistral5CacheConfig ccfg;
+        ccfg.gdp_state_bytes = deng.gdp.size();
+        ccfg.dflash_ring_bytes = deng.ring.size();
+        ccfg.include_mtp_in_pages = false;
+        Mistral5CacheAdapter adapter;
+        EXTENSA_ASSERT(adapter.configure(ccfg, &pager, sops, err));
+        std::vector<int32_t> tok_a(1024u);
+        std::iota(tok_a.begin(), tok_a.end(), 100);
+        EXTENSA_ASSERT(adapter.capture_checkpoint(tok_a, CheckpointPinRole::Root, err));
+        std::fill(deng.ring.begin(), deng.ring.end(), 0x00u);
+        adapter.invalidate_live_kv();
+        std::vector<int32_t> probe = tok_a;
+        probe.push_back(999);
+        kit::PrefixLookupResult res;
+        EXTENSA_ASSERT(adapter.lookup_and_restore(probe, false, res, err, {}, false));
+        EXTENSA_ASSERT(res.mode == kit::PrefixCacheHitMode::RadixRam && res.matched_tokens == 1024u);
+        EXTENSA_ASSERT(deng.ring.size() == 2048u && deng.ring.front() == 0x5Au && deng.ring.back() == 0x5Au);
+        adapter.close();
+        pager.release();
+    }
 }
 
 }  // namespace
