@@ -5,12 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <string>
 #include <vector>
-
-#ifdef __linux__
-struct io_uring;
-#endif
 
 namespace extensa::models::qwen4_moe {
 
@@ -280,52 +275,5 @@ inline void nvme_stage_phase_c_commit(const NvmePendingStageRead* pending,
         ++nvme_kv_page_reads;
     }
 }
-
-#ifdef __linux__
-struct NvmeReadSlice {
-    uint64_t file_off{0};
-    void* dst_ptr{nullptr};
-    uint64_t nbytes{0};
-};
-
-// Lazy-initialized QD=64 Linux io_uring reader operating directly on an unlinked spill fd.
-// - n <= 1 or ring init failure -> pread() fallback
-// - n > 1 -> batched io_uring_prep_read (QD=64, IOSQE_ASYNC), partial short-read completion
-//   via pread, -EINTR/-EAGAIN retry, -ETIME ring teardown + pread fallback, and 4 KiB-aligned
-//   POSIX_FADV_DONTNEED after verified reads.
-class NvmeLinuxBatchReader {
-public:
-    NvmeLinuxBatchReader() = default;
-    ~NvmeLinuxBatchReader() { close(); }
-
-    NvmeLinuxBatchReader(const NvmeLinuxBatchReader&) = delete;
-    NvmeLinuxBatchReader& operator=(const NvmeLinuxBatchReader&) = delete;
-
-    void close();
-    void force_pread_fallback_for_test(bool force) {
-        if (force) close();
-        ring_failed_ = force;
-    }
-    void set_timeout_ms_for_test(uint32_t ms) { timeout_ms_ = ms; }
-    bool ring_active() const { return ring_ != nullptr; }
-    bool ring_failed() const { return ring_failed_; }
-    uint64_t uring_batches() const { return uring_batches_; }
-    uint64_t pread_fallbacks() const { return pread_fallbacks_; }
-
-    bool read_single_pread(int fd, uint64_t offset, void* dst, uint64_t nbytes,
-                           bool evict_page_cache, std::string& err) const;
-    bool read_batch(int fd, const NvmeReadSlice* slices, uint32_t count,
-                    bool evict_page_cache, std::string& err);
-
-private:
-    bool ensure_ring();
-
-    ::io_uring* ring_{nullptr};
-    bool ring_failed_{false};
-    uint32_t timeout_ms_{30000u};
-    uint64_t uring_batches_{0};
-    uint64_t pread_fallbacks_{0};
-};
-#endif
 
 }  // namespace extensa::models::qwen4_moe

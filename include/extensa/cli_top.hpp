@@ -3,6 +3,7 @@
 // Zero-dependency ANSI terminal monitor (`extensa top`) polling `GET /metrics`.
 // Strictly CUDA-free and portable across Linux and Windows.
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -16,6 +17,10 @@ struct TopOptions {
     uint32_t interval_ms{500};
     bool once{false};
 };
+
+// Strip terminal control bytes (C0, DEL, raw 0x80..0x9F, UTF-8 C1) and invalid UTF-8 while preserving
+// valid multi-byte UTF-8 without splitting a sequence at `max_len` (0 = unlimited).
+std::string sanitize_terminal_text(std::string_view s, size_t max_len = 0u);
 
 // Parse `extensa top [...]` arguments without performing network I/O.
 bool parse_top_args(int argc, const char* const* argv, TopOptions& out, std::string& err);

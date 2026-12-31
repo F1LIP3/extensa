@@ -1203,6 +1203,79 @@ void check_dsa_kv_gather_fp8_parity() {
                                                      dst_cap_rows, src_cap_rows, nullptr, err),
                    "undersized dst split_scale_offset_bytes must be rejected");
     }
+    // Malformed source layout & alignment negative guards (contiguous + paged).
+    {
+        // Misaligned contiguous src pointer (Fp8_528_Split and Fp8_528).
+        DsaKvView bad_contig_split = dst_view;
+        bad_contig_split.contiguous = d_ws + 8u;
+        err.clear();
+        CHECK_COND(!dsa_kv_gather_fp8_to_split_range(bad_contig_split, dst_view, 0ull, 16ull,
+                                                     dst_cap_rows, dst_cap_rows, nullptr, err),
+                   "misaligned contiguous Fp8_528_Split src must be rejected");
+        CHECK_COND(!err.empty(), "misaligned contiguous split src must populate err");
+
+        DsaKvView bad_contig_interleaved{};
+        bad_contig_interleaved.contiguous = d_ws + 8u;
+        bad_contig_interleaved.format = DsaKvFormat::Fp8_528;
+        err.clear();
+        CHECK_COND(!dsa_kv_gather_fp8_to_split_range(bad_contig_interleaved, dst_view, 0ull, 16ull,
+                                                     dst_cap_rows, dst_cap_rows, nullptr, err),
+                   "misaligned contiguous Fp8_528 src must be rejected");
+
+        // Misaligned contiguous src split_scale_offset_bytes.
+        DsaKvView bad_contig_stride = dst_view;
+        bad_contig_stride.split_scale_offset_bytes = split_off + 8ull;
+        err.clear();
+        CHECK_COND(!dsa_kv_gather_fp8_to_split_range(bad_contig_stride, dst_view, 0ull, 16ull,
+                                                     dst_cap_rows, dst_cap_rows, nullptr, err),
+                   "misaligned contiguous src split_scale_offset_bytes must be rejected");
+
+        // Overflowing paged split_scale_offset_bytes (exceeds layer_stride_bytes and u64 wrap).
+        DsaKvView bad_paged_scale = src_view;
+        bad_paged_scale.split_scale_offset_bytes = kLayerStride - 16ull;
+        err.clear();
+        CHECK_COND(!dsa_kv_gather_fp8_to_split_range(bad_paged_scale, dst_view, 0ull, kPrefix,
+                                                     dst_cap_rows, src_cap_rows, nullptr, err),
+                   "paged src split_scale_offset_bytes + page_tokens*16 > layer_stride_bytes must be rejected");
+
+        bad_paged_scale.split_scale_offset_bytes = UINT64_MAX - 15ull;
+        err.clear();
+        CHECK_COND(!dsa_kv_gather_fp8_to_split_range(bad_paged_scale, dst_view, 0ull, kPrefix,
+                                                     dst_cap_rows, src_cap_rows, nullptr, err),
+                   "wrapping paged src split_scale_offset_bytes must be rejected");
+
+        // Paged split_scale_offset_bytes overlapping codes (< kPageTok * 512) or misaligned.
+        bad_paged_scale.split_scale_offset_bytes = (kPageTok - 1ull) * sizeof(DsaFp8KvCodes);
+        CHECK_COND(!dsa_kv_gather_fp8_to_split_range(bad_paged_scale, dst_view, 0ull, kPrefix,
+                                                     dst_cap_rows, src_cap_rows, nullptr, err),
+                   "paged src split_scale_offset_bytes overlapping codes must be rejected");
+
+        bad_paged_scale.split_scale_offset_bytes = kPageTok * sizeof(DsaFp8KvCodes) + 8ull;
+        CHECK_COND(!dsa_kv_gather_fp8_to_split_range(bad_paged_scale, dst_view, 0ull, kPrefix,
+                                                     dst_cap_rows, src_cap_rows, nullptr, err),
+                   "misaligned paged src split_scale_offset_bytes must be rejected");
+
+        // Misaligned or overflowing paged layer_stride_bytes / layer_idx.
+        DsaKvView bad_paged_stride = src_view;
+        bad_paged_stride.layer_stride_bytes = kLayerStride + 8ull;
+        CHECK_COND(!dsa_kv_gather_fp8_to_split_range(bad_paged_stride, dst_view, 0ull, kPrefix,
+                                                     dst_cap_rows, src_cap_rows, nullptr, err),
+                   "misaligned paged src layer_stride_bytes must be rejected");
+
+        bad_paged_stride.layer_stride_bytes = (UINT64_MAX / 2ull) & ~15ull;
+        bad_paged_stride.layer_idx = 4u;
+        CHECK_COND(!dsa_kv_gather_fp8_to_split_range(bad_paged_stride, dst_view, 0ull, kPrefix,
+                                                     dst_cap_rows, src_cap_rows, nullptr, err),
+                   "overflowing paged src layer_idx * layer_stride_bytes must be rejected");
+
+        // Undersized Fp8_528 paged layer_stride_bytes.
+        DsaKvView bad_paged_interleaved = src_view;
+        bad_paged_interleaved.format = DsaKvFormat::Fp8_528;
+        bad_paged_interleaved.layer_stride_bytes = kPageTok * sizeof(DsaFp8KvRow) - 16ull;
+        CHECK_COND(!dsa_kv_gather_fp8_to_split_range(bad_paged_interleaved, dst_view, 0ull, kPrefix,
+                                                     dst_cap_rows, src_cap_rows, nullptr, err),
+                   "undersized paged Fp8_528 src layer_stride_bytes must be rejected");
+    }
     err.clear();
 
     // Append prefix [0..kPrefix) to host-mapped paged cache, gather into VRAM dst_view,

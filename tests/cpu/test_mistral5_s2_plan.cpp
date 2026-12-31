@@ -268,6 +268,7 @@ void check_s2_and_elastic_vram_budgets(const m5::Mistral5Config& cfg) {
         {"RTX 5060 8GB", 8, 8, m5::DenseQuantMode::SelectiveS2},
         {"RTX 4070 12GB", 12, 16, m5::DenseQuantMode::SelectiveS2},
         {"RTX 5070 Ti 16GB", 16, 32, m5::DenseQuantMode::SelectiveS2},
+        {"RTX 4000 Ada 20GB", 20, 32, m5::DenseQuantMode::HybridQ6MxFp8},
         {"RTX 4090 24GB", 24, 64, m5::DenseQuantMode::HybridQ6MxFp8},
         {"RTX 5090 32GB", 32, 64, m5::DenseQuantMode::HybridQ6MxFp8},
     };
@@ -316,9 +317,29 @@ void check_s2_and_elastic_vram_budgets(const m5::Mistral5Config& cfg) {
                     legacy.expert_cache_slots);
     }
 
-    // Verify 20 GiB boundary, explicit dense-mode overrides, and EXTENSA_M5_DENSE_S3 opt-in on 8 & 32 GiB.
+    // Verify 20 GiB boundary (both default_auto_dense_mode AND full compute_memory_plan fits()!),
+    // explicit dense-mode overrides, and EXTENSA_M5_DENSE_S3 opt-in on 8 & 32 GiB.
     EXTENSA_ASSERT(m5::default_auto_dense_mode(19ull << 30) == m5::DenseQuantMode::SelectiveS2);
     EXTENSA_ASSERT(m5::default_auto_dense_mode(20ull << 30) == m5::DenseQuantMode::HybridQ6MxFp8);
+    {
+        extensa::DeviceInfo dev19;
+        dev19.name = "Synthetic 19GB";
+        dev19.vram_total_bytes = 19ull << 30;
+        m5::MemoryPlanOptions o19;
+        o19.ctx_tokens = 131072;
+        o19.host_ram_bytes = 96ull << 30;
+        o19.elastic_kv = true;
+        o19.host_mapped_kv = true;
+        const auto p19 = m5::compute_memory_plan(cfg, dev19, o19);
+        EXTENSA_ASSERT(p19.fits && p19.dense_mode == m5::DenseQuantMode::SelectiveS2);
+
+        extensa::DeviceInfo dev20;
+        dev20.name = "Exact 20GB Boundary";
+        dev20.vram_total_bytes = 20ull << 30;
+        const auto p20 = m5::compute_memory_plan(cfg, dev20, o19);
+        EXTENSA_ASSERT(p20.fits && p20.dense_mode == m5::DenseQuantMode::HybridQ6MxFp8);
+        EXTENSA_ASSERT(p20.hot_kv_pages == 32u && p20.expert_cache_slots > 0u);
+    }
     {
         extensa::DeviceInfo dev32;
         dev32.name = "RTX 5090 32GB";

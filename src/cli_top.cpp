@@ -88,26 +88,6 @@ std::string read_api_key_line(const std::string& path, std::string& err) {
     return {};
 }
 
-std::string sanitize_terminal_text(std::string_view s, size_t max_len = 0u) {
-    std::string out;
-    out.reserve(max_len > 0u ? std::min(s.size(), max_len) : s.size());
-    for (size_t i = 0; i < s.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c < 0x20u || c == 0x7Fu) continue;
-        // Also strip UTF-8 C1 control codes (U+0080..U+009F, encoded 0xC2 0x80..0x9F, incl. 8-bit CSI).
-        if (c == 0xC2u && i + 1u < s.size()) {
-            const unsigned char next = static_cast<unsigned char>(s[i + 1u]);
-            if (next >= 0x80u && next <= 0x9Fu) {
-                ++i;
-                continue;
-            }
-        }
-        out.push_back(static_cast<char>(c));
-        if (max_len > 0u && out.size() >= max_len) break;
-    }
-    return out;
-}
-
 std::string format_http_error(int status, std::string_view body) {
     std::string msg = "HTTP " + std::to_string(status);
     if (status == 401) msg += " Unauthorized";
@@ -239,6 +219,71 @@ bool http_get_metrics(const std::string& host, uint16_t port, const std::string&
 }
 
 }  // namespace
+
+std::string sanitize_terminal_text(std::string_view s, size_t max_len) {
+    std::string out;
+    out.reserve(max_len > 0u ? std::min(s.size(), max_len) : s.size());
+    auto is_cont = [](unsigned char b) { return b >= 0x80u && b <= 0xBFu; };
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80u) {
+            // Strip ASCII C0 controls (< 0x20) and DEL (0x7F).
+            ++i;
+            if (c < 0x20u || c == 0x7Fu) continue;
+            if (max_len > 0u && out.size() + 1u > max_len) break;
+            out.push_back(static_cast<char>(c));
+            continue;
+        }
+        // Strip raw single-byte 0x80..0x9F (8-bit C1 controls), orphan continuations (0xA0..0xBF),
+        // overlong leads (0xC0..0xC1), and out-of-range UTF-8 leads (0xF5..0xFF).
+        if (c < 0xC2u || c > 0xF4u) {
+            ++i;
+            continue;
+        }
+        // Validate multi-byte UTF-8 strictly per RFC 3629 so valid UTF-8 is preserved without ever
+        // splitting a codepoint at max_len, while stripping UTF-8 C1 controls (U+0080..U+009F).
+        size_t seq_len = 0u;
+        if (c <= 0xDFu) {
+            if (i + 1u < s.size()) {
+                const unsigned char c1 = static_cast<unsigned char>(s[i + 1u]);
+                if (is_cont(c1)) {
+                    if (c == 0xC2u && c1 <= 0x9Fu) {
+                        i += 2u;
+                        continue;
+                    }
+                    seq_len = 2u;
+                }
+            }
+        } else if (c <= 0xEFu) {
+            if (i + 2u < s.size()) {
+                const unsigned char c1 = static_cast<unsigned char>(s[i + 1u]);
+                const unsigned char c2 = static_cast<unsigned char>(s[i + 2u]);
+                const bool valid_c1 = (c == 0xE0u)   ? (c1 >= 0xA0u && c1 <= 0xBFu)
+                                      : (c == 0xEDu) ? (c1 >= 0x80u && c1 <= 0x9Fu)
+                                                     : is_cont(c1);
+                if (valid_c1 && is_cont(c2)) seq_len = 3u;
+            }
+        } else {
+            if (i + 3u < s.size()) {
+                const unsigned char c1 = static_cast<unsigned char>(s[i + 1u]);
+                const unsigned char c2 = static_cast<unsigned char>(s[i + 2u]);
+                const unsigned char c3 = static_cast<unsigned char>(s[i + 3u]);
+                const bool valid_c1 = (c == 0xF0u)   ? (c1 >= 0x90u && c1 <= 0xBFu)
+                                      : (c == 0xF4u) ? (c1 >= 0x80u && c1 <= 0x8Fu)
+                                                     : is_cont(c1);
+                if (valid_c1 && is_cont(c2) && is_cont(c3)) seq_len = 4u;
+            }
+        }
+        if (seq_len == 0u) {
+            ++i;
+            continue;
+        }
+        if (max_len > 0u && out.size() + seq_len > max_len) break;
+        out.append(s.data() + i, seq_len);
+        i += seq_len;
+    }
+    return out;
+}
 
 bool parse_top_args(int argc, const char* const* argv, TopOptions& out, std::string& err) {
     out = TopOptions{};

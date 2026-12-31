@@ -3939,22 +3939,75 @@ bool dsa_kv_gather_fp8_to_split_range(DsaKvView src_fp8_kv,
         return false;
     }
     if (dst_cap_rows > UINT64_MAX / sizeof(DsaFp8KvCodes) ||
-        dst_split_view.split_scale_offset_bytes < dst_cap_rows * sizeof(DsaFp8KvCodes)) {
-        err = "dsa_kv_gather_fp8_to_split_range: dst split_scale_offset_bytes too small for dst_cap_rows";
+        dst_split_view.split_scale_offset_bytes < dst_cap_rows * sizeof(DsaFp8KvCodes) ||
+        dst_cap_rows > (UINT64_MAX - dst_split_view.split_scale_offset_bytes) / sizeof(DsaFp8KvScales)) {
+        err = "dsa_kv_gather_fp8_to_split_range: dst split_scale_offset_bytes out of bounds for dst_cap_rows";
         return false;
     }
-    if (src_fp8_kv.pages == nullptr && src_fp8_kv.format == DsaKvFormat::Fp8_528_Split) {
-        if (end_row > UINT64_MAX / sizeof(DsaFp8KvCodes) ||
-            src_fp8_kv.split_scale_offset_bytes < end_row * sizeof(DsaFp8KvCodes)) {
-            err = "dsa_kv_gather_fp8_to_split_range: src split_scale_offset_bytes too small for row range";
+    if (src_fp8_kv.pages == nullptr) {
+        if ((reinterpret_cast<uintptr_t>(src_fp8_kv.contiguous) & 15u) != 0u) {
+            err = "dsa_kv_gather_fp8_to_split_range: contiguous src_fp8_kv.contiguous must be 16-byte aligned";
             return false;
         }
-    } else if (src_fp8_kv.pages != nullptr) {
-        if (src_fp8_kv.page_shift >= 32u ||
-            src_fp8_kv.page_mask != ((1u << src_fp8_kv.page_shift) - 1u) ||
-            src_fp8_kv.layer_stride_bytes < (1ull << src_fp8_kv.page_shift) * sizeof(DsaFp8KvRow)) {
-            err = "dsa_kv_gather_fp8_to_split_range: invalid paged src_fp8_kv layout";
+        if (src_fp8_kv.format == DsaKvFormat::Fp8_528_Split) {
+            if ((src_fp8_kv.split_scale_offset_bytes & 15u) != 0u) {
+                err = "dsa_kv_gather_fp8_to_split_range: contiguous src split_scale_offset_bytes must be 16-byte aligned";
+                return false;
+            }
+            if (end_row > UINT64_MAX / sizeof(DsaFp8KvCodes) ||
+                src_fp8_kv.split_scale_offset_bytes < end_row * sizeof(DsaFp8KvCodes) ||
+                end_row > (UINT64_MAX - src_fp8_kv.split_scale_offset_bytes) / sizeof(DsaFp8KvScales)) {
+                err = "dsa_kv_gather_fp8_to_split_range: src split_scale_offset_bytes out of bounds for row range";
+                return false;
+            }
+        } else {
+            if (end_row > UINT64_MAX / sizeof(DsaFp8KvRow)) {
+                err = "dsa_kv_gather_fp8_to_split_range: contiguous src row byte offset overflow";
+                return false;
+            }
+        }
+    } else {
+        if (src_fp8_kv.page_shift >= 32u) {
+            err = "dsa_kv_gather_fp8_to_split_range: invalid paged src_fp8_kv page_shift";
             return false;
+        }
+        const uint64_t page_tokens = 1ull << src_fp8_kv.page_shift;
+        if (src_fp8_kv.page_mask != static_cast<uint32_t>(page_tokens - 1ull)) {
+            err = "dsa_kv_gather_fp8_to_split_range: invalid paged src_fp8_kv page_mask";
+            return false;
+        }
+        if ((src_fp8_kv.layer_stride_bytes & 15u) != 0u) {
+            err = "dsa_kv_gather_fp8_to_split_range: paged src layer_stride_bytes must be 16-byte aligned";
+            return false;
+        }
+        if (src_fp8_kv.layer_stride_bytes == 0ull ||
+            static_cast<uint64_t>(src_fp8_kv.layer_idx) >
+                (UINT64_MAX - src_fp8_kv.layer_stride_bytes) / src_fp8_kv.layer_stride_bytes) {
+            err = "dsa_kv_gather_fp8_to_split_range: paged src layer_idx * layer_stride_bytes invalid or overflow";
+            return false;
+        }
+        if (src_fp8_kv.format == DsaKvFormat::Fp8_528_Split) {
+            const uint64_t codes_bytes = page_tokens * sizeof(DsaFp8KvCodes);
+            const uint64_t scales_bytes = page_tokens * sizeof(DsaFp8KvScales);
+            const uint64_t eff_scale_off = (src_fp8_kv.split_scale_offset_bytes != 0ull)
+                                               ? src_fp8_kv.split_scale_offset_bytes
+                                               : codes_bytes;
+            if ((eff_scale_off & 15u) != 0u) {
+                err = "dsa_kv_gather_fp8_to_split_range: paged src split_scale_offset_bytes must be 16-byte aligned";
+                return false;
+            }
+            if (eff_scale_off < codes_bytes ||
+                scales_bytes > UINT64_MAX - eff_scale_off ||
+                eff_scale_off + scales_bytes > src_fp8_kv.layer_stride_bytes) {
+                err = "dsa_kv_gather_fp8_to_split_range: paged src split_scale_offset_bytes exceeds layer_stride_bytes";
+                return false;
+            }
+        } else {
+            const uint64_t rows_bytes = page_tokens * sizeof(DsaFp8KvRow);
+            if (src_fp8_kv.layer_stride_bytes < rows_bytes) {
+                err = "dsa_kv_gather_fp8_to_split_range: paged src layer_stride_bytes too small for Fp8_528 page";
+                return false;
+            }
         }
     }
     const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(num_rows, 4096ull));

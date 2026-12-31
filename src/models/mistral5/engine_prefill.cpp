@@ -1897,10 +1897,10 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
             // Keep non-bulk run() batches <= kMaxTapBatch (32) when DFlash2 tap capture is active.
             if (dflash2_active_ && dflash2_)
                 n = std::min<size_t>(n, extensa::kit::DFlash2Drafter::kMaxTapBatch);
-            if (capture_pre_tail_anchor && cache_adapter_active_ && n == ids.size() && ids.size() > 1u &&
-                history_.empty()) {
-                // Single-chunk non-bulk prompt: leave the final token as the tail so the pre-tail
-                // TurnAnchor captures cleanly before the tail even when run_bulk() never ran.
+            if (capture_pre_tail_anchor && cache_adapter_active_ && n == ids.size() &&
+                ids.size() >= kBulkMinTokens && history_.empty()) {
+                // Single-chunk non-bulk prompt (>= kBulkMinTokens): leave the final token as the tail
+                // so the pre-tail TurnAnchor captures cleanly before the tail even when run_bulk() never ran.
                 n = ids.size() - 1u;
             }
             if (capture_pre_tail_anchor && cache_adapter_active_ && n == ids.size() && !history_.empty()) {

@@ -1751,10 +1751,110 @@ void test_disk_prefix_cache() {
             std::unique_ptr<PrefixCheckpoint> restored;
             EXTENSA_ASSERT_MSG(dc_reopen.load_longest_prefix(q_base, false, restored, err), err.c_str());
             EXTENSA_ASSERT(restored && restored->tokens == cp_base->tokens && restored->state_bytes == cp_base->state_bytes);
+            dc_reopen.close();
         }
+
+        // Case D: Unrelated files in cache root and pages/ MUST be preserved across open(), clear(),
+        // and clear_directory_recognized_files(); symlinked pages/ MUST be rejected with zero deletions!
+        {
+            const fs::path keep_root = rec_dir / "keep.txt";
+            const fs::path keep_page = rec_dir / "pages" / "keep.txt";
+            const fs::path sidecar_exlg = rec_dir / "sidecar-test.exlg";
+            {
+                std::ofstream(keep_root, std::ios::binary) << "do-not-delete-root";
+                std::ofstream(keep_page, std::ios::binary) << "do-not-delete-page";
+                std::ofstream(sidecar_exlg, std::ios::binary) << "sidecar-data";
+            }
+
+            // open() orphan sweep must preserve pages/keep.txt and keep.txt.
+            DiskPrefixCache dc_safe;
+            EXTENSA_ASSERT_MSG(dc_safe.open(opts, ctx, err, abundant_space), err.c_str());
+            EXTENSA_ASSERT(fs::exists(keep_root) && fs::exists(keep_page));
+            EXTENSA_ASSERT(dc_safe.matching_checkpoint_count() == 1u);
+
+            // clear() deletes recognized .ecpk, .exlg, and pages/*.kvpg, preserving keep.txt in both dirs.
+            err.clear();
+            EXTENSA_ASSERT_MSG(dc_safe.clear(&err), err.c_str());
+            EXTENSA_ASSERT(fs::exists(keep_root) && fs::exists(keep_page));
+            EXTENSA_ASSERT(!fs::exists(sidecar_exlg));
+            EXTENSA_ASSERT(dc_safe.matching_checkpoint_count() == 0u && dc_safe.unique_page_count() == 0u);
+            for (const auto& ent : fs::directory_iterator(rec_dir)) {
+                const auto ext = ent.path().extension();
+                EXTENSA_ASSERT(ext != ".ecpk" && ext != ".exlg");
+            }
+            for (const auto& ent : fs::directory_iterator(rec_dir / "pages")) {
+                EXTENSA_ASSERT(ent.path().extension() != ".kvpg");
+            }
+            dc_safe.close();
+
+            // Direct clear_directory_recognized_files() removes recognized files and preserves unrelated files.
+            const fs::path extra_ecpk = rec_dir / "orphan.ecpk";
+            const fs::path extra_exlg = rec_dir / "orphan.exlg";
+            const fs::path extra_kvpg = rec_dir / "pages" / "0123456789abcdef-16.kvpg";
+            {
+                std::ofstream(extra_ecpk, std::ios::binary) << "ecpk";
+                std::ofstream(extra_exlg, std::ios::binary) << "exlg";
+                std::ofstream(extra_kvpg, std::ios::binary) << "kvpg";
+            }
+            uint64_t pages_removed = 0u;
+            err.clear();
+            EXTENSA_ASSERT_MSG(DiskPrefixCache::clear_directory_recognized_files(rec_dir.string(), err, &pages_removed),
+                               err.c_str());
+            EXTENSA_ASSERT(pages_removed == 1u);
+            EXTENSA_ASSERT(!fs::exists(extra_ecpk) && !fs::exists(extra_exlg) && !fs::exists(extra_kvpg));
+            EXTENSA_ASSERT(fs::exists(keep_root) && fs::exists(keep_page));
+        }
+
+#ifndef _WIN32
+        // Case E: Symlinked pages/ directory is rejected by open(), clear(), and clear_directory_recognized_files()
+        // without traversing or deleting any file inside the symlink target!
+        {
+            const fs::path outside_dir = root / "outside-victim-dir";
+            const fs::path sym_cache = root / "cache-symlink-pages";
+            fs::create_directories(outside_dir);
+            fs::create_directories(sym_cache);
+            const fs::path victim_kvpg = outside_dir / "0123456789abcdef-16.kvpg";
+            const fs::path victim_txt = outside_dir / "victim.txt";
+            const fs::path root_ecpk = sym_cache / "sample.ecpk";
+            {
+                std::ofstream(victim_kvpg, std::ios::binary) << "victim-page";
+                std::ofstream(victim_txt, std::ios::binary) << "victim-note";
+                std::ofstream(root_ecpk, std::ios::binary) << "sample-ecpk";
+            }
+            fs::create_directory_symlink(outside_dir, sym_cache / "pages");
+
+            DiskPrefixCacheOptions sym_opts = opts;
+            sym_opts.dir = sym_cache.string();
+            DiskPrefixCache dc_sym;
+            err.clear();
+            EXTENSA_ASSERT(!dc_sym.open(sym_opts, ctx, err, abundant_space));
+            EXTENSA_ASSERT(!err.empty());
+            EXTENSA_ASSERT(fs::exists(victim_kvpg) && fs::exists(victim_txt) && fs::exists(root_ecpk));
+
+            err.clear();
+            EXTENSA_ASSERT(!DiskPrefixCache::clear_directory_recognized_files(sym_cache.string(), err));
+            EXTENSA_ASSERT(!err.empty());
+            EXTENSA_ASSERT(fs::exists(victim_kvpg) && fs::exists(victim_txt) && fs::exists(root_ecpk));
+
+            // Also verify swapping pages/ to a symlink after open() fails closed on clear().
+            const fs::path live_sym_cache = root / "cache-live-symlink-pages";
+            DiskPrefixCacheOptions live_opts = opts;
+            live_opts.dir = live_sym_cache.string();
+            DiskPrefixCache dc_live;
+            err.clear();
+            EXTENSA_ASSERT_MSG(dc_live.open(live_opts, ctx, err, abundant_space), err.c_str());
+            fs::remove_all(live_sym_cache / "pages");
+            fs::create_directory_symlink(outside_dir, live_sym_cache / "pages");
+            err.clear();
+            EXTENSA_ASSERT(!dc_live.clear(&err));
+            EXTENSA_ASSERT(!err.empty());
+            EXTENSA_ASSERT(fs::exists(victim_kvpg) && fs::exists(victim_txt));
+            dc_live.close();
+        }
+#endif
     }
 
-    std::printf("[PASS] disk_prefix_cache (v3 dedup, lazy write-back, leaf flush, orphan GC, v1/v2 auto-purge, corrupt .kvpg recovery OK)\n");
+    std::printf("[PASS] disk_prefix_cache (v3 dedup, lazy write-back, leaf flush, orphan GC, v1/v2 auto-purge, corrupt .kvpg recovery, safe clear & symlink guard OK)\n");
 }
 
 

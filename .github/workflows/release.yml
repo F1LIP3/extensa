@@ -83,6 +83,11 @@ jobs:
               echo "::error::tag $GITHUB_REF_NAME but ./build/extensa --version reports '$got': bump kExtensaVersion in include/extensa/version.hpp"
               exit 1
             fi
+            inst_tag=$(sed -n 's/^[[:space:]]*tag=\${EXTENSA_TAG:-\([^}]*\)}$/\1/p' install.sh | head -n 1)
+            if [ "$inst_tag" != "$GITHUB_REF_NAME" ]; then
+              echo "::error::tag $GITHUB_REF_NAME but install.sh defaults EXTENSA_TAG to '${inst_tag:-<missing>}': update tag=\${EXTENSA_TAG:-$GITHUB_REF_NAME} in install.sh"
+              exit 1
+            fi
           fi
 
       - name: Package
@@ -150,7 +155,7 @@ jobs:
           hf download sharar-project/NemoChonk-Nano-95B-A7B-DFly2 --local-dir ./nemochonk-dfly2
           ./extensa serve ./nemochonk --dflash ./nemochonk-dfly2 --ctx 131072 --lazy-start --idle-sleep 300
           # Loads raw Hugging Face safetensors directly with 0 B offline repack.
-          # --dense-mode auto picks hybrid on >= 20 GiB GPUs and selective-s2 on <= 16 GiB GPUs (--dense-mode hybrid overrides).
+          # --dense-mode auto picks hybrid on >= 20 GiB GPUs (KLD <= 0.025 vs BF16 gold) and selective-s2 on < 20 GiB GPUs (decode KLD ~0.033 vs BF16 gold; --dense-mode hybrid overrides).
 
           # In a second terminal in the unpacked directory, preview coding-agent setup (pi, omp, claude-code, codex, opencode) or monitor live telemetry:
           ./extensa setup claude-code --ctx 131072
@@ -250,6 +255,11 @@ jobs:
               echo "::error::tag $GITHUB_REF_NAME but ./build/extensa.exe --version reports '$got': bump kExtensaVersion in include/extensa/version.hpp"
               exit 1
             fi
+            inst_tag=$(sed -n 's/^[[:space:]]*tag=\${EXTENSA_TAG:-\([^}]*\)}$/\1/p' install.sh | head -n 1)
+            if [ "$inst_tag" != "$GITHUB_REF_NAME" ]; then
+              echo "::error::tag $GITHUB_REF_NAME but install.sh defaults EXTENSA_TAG to '${inst_tag:-<missing>}': update tag=\${EXTENSA_TAG:-$GITHUB_REF_NAME} in install.sh"
+              exit 1
+            fi
           fi
 
       - name: Package
@@ -328,7 +338,7 @@ jobs:
           hf download sharar-project/NemoChonk-Nano-95B-A7B-DFly2   --local-dir .\nemochonk-dfly2
           .\extensa.exe serve .\nemochonk --dflash .\nemochonk-dfly2 --ctx 131072 --lazy-start --idle-sleep 300
           # Loads raw Hugging Face safetensors directly with 0 B offline repack.
-          # --dense-mode auto picks hybrid on >= 20 GiB GPUs and selective-s2 on <= 16 GiB GPUs (--dense-mode hybrid overrides).
+          # --dense-mode auto picks hybrid on >= 20 GiB GPUs (KLD <= 0.025 vs BF16 gold) and selective-s2 on < 20 GiB GPUs (decode KLD ~0.033 vs BF16 gold; --dense-mode hybrid overrides).
 
           # In a second terminal in the unpacked directory, preview coding-agent setup (pi, omp, claude-code, codex, opencode) or monitor live telemetry:
           .\extensa.exe setup claude-code --ctx 131072
@@ -382,7 +392,7 @@ jobs:
           case "$GITHUB_REF_NAME" in *-*) prerelease=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Extensa $GITHUB_REF_NAME" "${prerelease[@]}" \
-            --notes 'Prebuilt dual-model (qwen4_moe,mistral5) Linux x86_64 (.tar.gz, Ubuntu 24.04 / glibc 2.39+, liburing, PCRE2) and Windows x64 (.zip, static /MT CRT + static PCRE2) archives supporting both Qwen4-35B-A3B and Mistral 5 / NemoChonk-Nano-95B-A7B. All require an x86_64 CPU with AVX2/FMA/F16C and a dynamically linked CUDA runtime plus cuBLAS. sm_86 for RTX 30 / Ampere and sm_89 for RTX 40 / Ada (CUDA 12.8 runtime and cuBLAS, driver 570+). sm_120a: NVIDIA RTX 50 / consumer Blackwell only (CUDA 13.1 runtime and cuBLAS, driver 580+). Verify with sha256sum -c (Linux) or Get-FileHash (Windows PowerShell) and see README-RELEASE.txt inside each archive for Qwen4-35B-A3B and Mistral 5 / NemoChonk-Nano-95B-A7B quickstarts.' \
+            --notes 'Prebuilt dual-model (qwen4_moe,mistral5) Linux x86_64 (.tar.gz, Ubuntu 24.04 / glibc 2.39+, liburing, PCRE2) and Windows x64 (.zip, static /MT CRT + static PCRE2) archives supporting both Qwen4-35B-A3B and Mistral 5 / NemoChonk-Nano-95B-A7B. On Mistral 5, --dense-mode auto selects hybrid on >= 20 GiB GPUs (decode KLD <= 0.025 vs BF16 gold) and selective-s2 on < 20 GiB GPUs (decode KLD ~0.033 vs BF16 gold; pass --dense-mode hybrid to override). All require an x86_64 CPU with AVX2/FMA/F16C and a dynamically linked CUDA runtime plus cuBLAS. sm_86 for RTX 30 / Ampere and sm_89 for RTX 40 / Ada (CUDA 12.8 runtime and cuBLAS, driver 570+). sm_120a: NVIDIA RTX 50 / consumer Blackwell only (CUDA 13.1 runtime and cuBLAS, driver 580+). Verify with sha256sum -c (Linux) or Get-FileHash (Windows PowerShell) and see README-RELEASE.txt inside each archive for Qwen4-35B-A3B and Mistral 5 / NemoChonk-Nano-95B-A7B quickstarts.' \
             "${files[@]}"
 
       # actions/attest-build-provenance v4.2.2

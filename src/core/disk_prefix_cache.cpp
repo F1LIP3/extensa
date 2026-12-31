@@ -40,6 +40,21 @@ bool is_strict_token_prefix(const std::vector<int32_t>& shorter, const std::vect
            std::equal(shorter.begin(), shorter.end(), longer.begin());
 }
 
+bool has_filename_suffix(const std::string& name, const char* suffix, size_t suffix_len) {
+    return name.size() > suffix_len &&
+           name.compare(name.size() - suffix_len, suffix_len, suffix, suffix_len) == 0;
+}
+
+bool is_recognized_root_cache_filename(const std::string& name) {
+    if (name.find(".tmp.") != std::string::npos) return false;
+    return has_filename_suffix(name, ".ecpk", 5u) || has_filename_suffix(name, ".exlg", 5u);
+}
+
+bool is_recognized_page_cache_filename(const std::string& name) {
+    if (name.find(".tmp.") != std::string::npos) return false;
+    return has_filename_suffix(name, ".kvpg", 5u);
+}
+
 }  // namespace
 
 std::string default_prefix_cache_dir() {
@@ -161,29 +176,181 @@ bool flush_disk_prompt(RadixPrefixCache& ram, DiskPrefixCache& disk, std::string
     return true;
 }
 
-void DiskPrefixCache::clear() {
-    if (!enabled_) return;
-    committed_prompt_.clear();
-    pending_prompt_.clear();
-    while (!entries_.empty()) {
-        remove_entry_at(entries_.size() - 1u, /*unlink_file=*/true);
+bool DiskPrefixCache::clear_directory_recognized_files(const std::string& dir,
+                                                       std::string& err,
+                                                       uint64_t* out_pages_removed) {
+    if (out_pages_removed) *out_pages_removed = 0u;
+    if (dir.empty()) return true;
+    namespace fs = std::filesystem;
+
+    std::error_code dir_ec;
+    const auto dir_st = fs::symlink_status(dir, dir_ec);
+    if (dir_ec) {
+        if (dir_ec == std::errc::no_such_file_or_directory || dir_ec == std::errc::not_a_directory) {
+            return true;
+        }
+        err = "failed to inspect disk prefix cache directory '" + dir + "': " + dir_ec.message();
+        return false;
     }
-    std::error_code ec;
-    const std::string pdir = pages_dir();
-    for (const auto& ent : std::filesystem::directory_iterator(pdir, ec)) {
-        if (!ent.is_regular_file(ec)) continue;
-        const std::string name = ent.path().filename().string();
-        if (name.find(".tmp.") != std::string::npos) continue;
-        std::error_code rec;
-        if (std::filesystem::remove(ent.path(), rec)) {
-            ++pages_gc_deleted_;
+    if (dir_st.type() == fs::file_type::not_found) return true;
+    if (fs::is_symlink(dir_st)) {
+        err = "refusing to clear symlinked disk prefix cache directory '" + dir + "'";
+        return false;
+    }
+    if (!fs::is_directory(dir_st)) {
+        err = "disk prefix cache path '" + dir + "' is not a directory";
+        return false;
+    }
+
+    // Validate pages/ BEFORE deleting anything so a redirected symlink fails closed with zero deletions.
+    const fs::path pdir = fs::path(dir) / "pages";
+    std::error_code pst_ec;
+    const auto pdir_st = fs::symlink_status(pdir, pst_ec);
+    if (pst_ec && pst_ec != std::errc::no_such_file_or_directory && pst_ec != std::errc::not_a_directory) {
+        err = "failed to inspect disk prefix cache pages directory '" + pdir.string() + "': " + pst_ec.message();
+        return false;
+    }
+    const bool has_pdir = (!pst_ec && pdir_st.type() != fs::file_type::not_found);
+    if (has_pdir) {
+        if (fs::is_symlink(pdir_st)) {
+            err = "refusing to clear symlinked disk prefix cache pages directory '" + pdir.string() + "'";
+            return false;
+        }
+        if (!fs::is_directory(pdir_st)) {
+            err = "disk prefix cache pages path '" + pdir.string() + "' is not a directory";
+            return false;
         }
     }
+
+    // Delete strictly recognized root cache files (.ecpk, .exlg); preserve all unrelated files.
+    std::error_code it_ec;
+    for (const auto& ent : fs::directory_iterator(dir, it_ec)) {
+        if (it_ec) break;
+        std::error_code st_ec;
+        const auto est = ent.symlink_status(st_ec);
+        if (st_ec) {
+            err = "failed to stat disk prefix cache entry '" + ent.path().string() + "': " + st_ec.message();
+            return false;
+        }
+        if (!fs::is_regular_file(est)) continue;
+        const std::string name = ent.path().filename().string();
+        if (!is_recognized_root_cache_filename(name)) continue;
+        std::error_code rm_ec;
+        fs::remove(ent.path(), rm_ec);
+        if (rm_ec) {
+            err = "failed to remove disk prefix cache file '" + ent.path().string() + "': " + rm_ec.message();
+            return false;
+        }
+    }
+    if (it_ec) {
+        err = "failed to iterate disk prefix cache directory '" + dir + "': " + it_ec.message();
+        return false;
+    }
+
+    // Delete strictly recognized page cache files (.kvpg) inside non-symlink pages/.
+    if (has_pdir) {
+        std::error_code pit_ec;
+        for (const auto& ent : fs::directory_iterator(pdir, pit_ec)) {
+            if (pit_ec) break;
+            std::error_code st_ec;
+            const auto est = ent.symlink_status(st_ec);
+            if (st_ec) {
+                err = "failed to stat disk prefix cache page '" + ent.path().string() + "': " + st_ec.message();
+                return false;
+            }
+            if (!fs::is_regular_file(est)) continue;
+            const std::string name = ent.path().filename().string();
+            if (!is_recognized_page_cache_filename(name)) continue;
+            std::error_code rm_ec;
+            const bool removed = fs::remove(ent.path(), rm_ec);
+            if (rm_ec) {
+                err = "failed to remove disk prefix cache page '" + ent.path().string() + "': " + rm_ec.message();
+                return false;
+            }
+            if (removed && out_pages_removed) {
+                ++(*out_pages_removed);
+            }
+        }
+        if (pit_ec) {
+            err = "failed to iterate disk prefix cache pages directory '" + pdir.string() + "': " + pit_ec.message();
+            return false;
+        }
+    }
+
+    // Residual verification pass: confirm no recognized cache files remain under dir or dir/pages.
+    std::error_code vit_ec;
+    for (const auto& ent : fs::directory_iterator(dir, vit_ec)) {
+        if (vit_ec) break;
+        std::error_code st_ec;
+        const auto est = ent.symlink_status(st_ec);
+        if (st_ec) {
+            err = "failed to verify disk prefix cache entry '" + ent.path().string() + "': " + st_ec.message();
+            return false;
+        }
+        if (!fs::is_regular_file(est)) continue;
+        if (is_recognized_root_cache_filename(ent.path().filename().string())) {
+            err = "disk prefix cache residual file remains after clear: " + ent.path().string();
+            return false;
+        }
+    }
+    if (vit_ec) {
+        err = "failed to verify disk prefix cache directory '" + dir + "': " + vit_ec.message();
+        return false;
+    }
+    if (has_pdir) {
+        std::error_code vpst_ec;
+        const auto vpst = fs::symlink_status(pdir, vpst_ec);
+        if (vpst_ec && vpst_ec != std::errc::no_such_file_or_directory && vpst_ec != std::errc::not_a_directory) {
+            err = "failed to re-inspect disk prefix cache pages directory '" + pdir.string() + "': " + vpst_ec.message();
+            return false;
+        }
+        if (!vpst_ec && vpst.type() != fs::file_type::not_found) {
+            if (fs::is_symlink(vpst) || !fs::is_directory(vpst)) {
+                err = "disk prefix cache pages directory changed unexpectedly during clear: " + pdir.string();
+                return false;
+            }
+            std::error_code vpit_ec;
+            for (const auto& ent : fs::directory_iterator(pdir, vpit_ec)) {
+                if (vpit_ec) break;
+                std::error_code st_ec;
+                const auto est = ent.symlink_status(st_ec);
+                if (st_ec) {
+                    err = "failed to verify disk prefix cache page '" + ent.path().string() + "': " + st_ec.message();
+                    return false;
+                }
+                if (!fs::is_regular_file(est)) continue;
+                if (is_recognized_page_cache_filename(ent.path().filename().string())) {
+                    err = "disk prefix cache residual page remains after clear: " + ent.path().string();
+                    return false;
+                }
+            }
+            if (vpit_ec) {
+                err = "failed to verify disk prefix cache pages directory '" + pdir.string() + "': " + vpit_ec.message();
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool DiskPrefixCache::clear(std::string* err) {
+    if (!enabled_) return true;
+    std::string local_err;
+    uint64_t pages_removed = 0u;
+    if (!clear_directory_recognized_files(opts_.dir, local_err, &pages_removed)) {
+        if (err) *err = std::move(local_err);
+        return false;
+    }
+    committed_prompt_.clear();
+    pending_prompt_.clear();
+    entries_.clear();
     page_refcounts_.clear();
     manifest_disk_bytes_ = 0;
     page_disk_bytes_ = 0;
     total_disk_bytes_ = 0;
     lru_seq_ = 0;
+    pages_gc_deleted_ += pages_removed;
+    return true;
 }
 
 void DiskPrefixCache::close() {
@@ -424,12 +591,40 @@ bool DiskPrefixCache::open(const DiskPrefixCacheOptions& opts,
 
     namespace fs = std::filesystem;
     std::error_code ec;
+    {
+        std::error_code dst_ec;
+        const auto dst_st = fs::symlink_status(opts_.dir, dst_ec);
+        if (!dst_ec && dst_st.type() != fs::file_type::not_found) {
+            if (fs::is_symlink(dst_st)) {
+                err = "prefix cache directory '" + opts_.dir + "' must not be a symlink";
+                return false;
+            }
+            if (!fs::is_directory(dst_st)) {
+                err = "prefix cache path '" + opts_.dir + "' is not a directory";
+                return false;
+            }
+        }
+    }
     fs::create_directories(opts_.dir, ec);
     if (ec) {
         err = "cannot create prefix cache directory '" + opts_.dir + "': " + ec.message();
         return false;
     }
     const std::string pdir = pages_dir();
+    {
+        std::error_code pst_ec;
+        const auto pst_st = fs::symlink_status(pdir, pst_ec);
+        if (!pst_ec && pst_st.type() != fs::file_type::not_found) {
+            if (fs::is_symlink(pst_st)) {
+                err = "prefix cache pages directory '" + pdir + "' must not be a symlink";
+                return false;
+            }
+            if (!fs::is_directory(pst_st)) {
+                err = "prefix cache pages path '" + pdir + "' is not a directory";
+                return false;
+            }
+        }
+    }
     fs::create_directories(pdir, ec);
     if (ec) {
         err = "cannot create prefix cache pages directory '" + pdir + "': " + ec.message();
@@ -440,6 +635,11 @@ bool DiskPrefixCache::open(const DiskPrefixCacheOptions& opts,
         struct stat dst{};
         if (::lstat(opts_.dir.c_str(), &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != ::geteuid()) {
             err = "prefix cache directory '" + opts_.dir + "' must be a directory owned by current user";
+            return false;
+        }
+        struct stat pst{};
+        if (::lstat(pdir.c_str(), &pst) != 0 || !S_ISDIR(pst.st_mode) || pst.st_uid != ::geteuid()) {
+            err = "prefix cache pages directory '" + pdir + "' must be a directory owned by current user";
             return false;
         }
         (void) ::chmod(opts_.dir.c_str(), 0700);
@@ -477,10 +677,12 @@ bool DiskPrefixCache::open(const DiskPrefixCacheOptions& opts,
     remove_stale_tmp_files_in_dir(pdir);
 
     for (const auto& ent : fs::directory_iterator(opts_.dir, ec)) {
-        if (!ent.is_regular_file(ec)) continue;
+        std::error_code st_ec;
+        const auto est = ent.symlink_status(st_ec);
+        if (st_ec || !fs::is_regular_file(est)) continue;
         const std::string path = ent.path().string();
         const std::string name = ent.path().filename().string();
-        if (name.size() <= 5 || name.compare(name.size() - 5, 5, ".ecpk") != 0) continue;
+        if (name.find(".tmp.") != std::string::npos || !has_filename_suffix(name, ".ecpk", 5u)) continue;
 
         uint64_t fsz = 0;
         int64_t mtime_ns = 0;
@@ -692,10 +894,13 @@ bool DiskPrefixCache::open(const DiskPrefixCacheOptions& opts,
     }
 
     // Sweep pages/ directory: remove any orphan or malformed .kvpg files not referenced by any surviving .ecpk!
+    // Unrelated files inside pages/ are strictly preserved.
     for (const auto& ent : fs::directory_iterator(pdir, ec)) {
-        if (!ent.is_regular_file(ec)) continue;
+        std::error_code st_ec;
+        const auto est = ent.symlink_status(st_ec);
+        if (st_ec || !fs::is_regular_file(est)) continue;
         const std::string name = ent.path().filename().string();
-        if (name.find(".tmp.") != std::string::npos) continue;  // live tmp from another PID
+        if (!is_recognized_page_cache_filename(name)) continue;  // skip .tmp.* and non-.kvpg files
         uint64_t phash = 0;
         uint64_t pbytes = 0;
         uint64_t fsz = 0;

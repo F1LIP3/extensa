@@ -107,8 +107,16 @@ public:
 
     void close();
 
-    // Remove all cached manifests and .kvpg page files while keeping the cache directory open and usable.
-    void clear();
+    // Remove all cached manifests, logit sidecars, and .kvpg page files while keeping the cache directory
+    // open and usable. Unrelated files are preserved; symlinked cache or pages directories are rejected.
+    bool clear(std::string* err = nullptr);
+
+    // Remove recognized Extensa disk prefix-cache files under `dir` (.ecpk, .exlg) and `dir/pages` (.kvpg),
+    // preserving unrelated files, refusing symlinked cache or pages directories, and verifying no recognized
+    // cache files remain. Returns false with `err` on inspection, symlink, deletion, or residual failure.
+    static bool clear_directory_recognized_files(const std::string& dir,
+                                                 std::string& err,
+                                                 uint64_t* out_pages_removed = nullptr);
 
     bool enabled() const { return enabled_; }
     uint32_t min_persist_tokens() const { return opts_.min_persist_tokens; }

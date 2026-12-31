@@ -4,6 +4,7 @@
 
 #include "../support/temp_dir.hpp"
 #include "extensa/core/assert.hpp"
+#include "extensa/core/nvme_kv_spill.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/nvme_spill.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
@@ -22,7 +23,19 @@
 
 namespace extensa::tests {
 
-using namespace extensa::models::qwen4_moe;
+using extensa::models::qwen4_moe::compute_nvme_stage_target_slots;
+using extensa::models::qwen4_moe::kMaxProactiveNvmeStageSlots;
+using extensa::models::qwen4_moe::kNvmePageAlign;
+using extensa::models::qwen4_moe::nvme_align_covering_range;
+using extensa::models::qwen4_moe::nvme_slot_from_array;
+using extensa::models::qwen4_moe::nvme_stage_phase_a_reserve;
+using extensa::models::qwen4_moe::nvme_stage_phase_b_rollback;
+using extensa::models::qwen4_moe::nvme_stage_phase_c_commit;
+using extensa::models::qwen4_moe::NvmePendingStageRead;
+using extensa::models::qwen4_moe::NvmeStageSlot;
+using extensa::models::qwen4_moe::NvmeWriteEvictTracker;
+using extensa::models::qwen4_moe::Qwen4A3BShape;
+namespace kernels = extensa::models::qwen4_moe::kernels;
 
 void test_nvme_spill_page_cache_alignment_and_lag_cpu() {
     using KV = kernels::QsaKvView;

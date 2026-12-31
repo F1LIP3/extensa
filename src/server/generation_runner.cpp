@@ -1508,13 +1508,16 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                     clear_disk = dv->as_bool();
                 }
             }
+            if (!hooks.clear_cache) {
+                send_error_response(cfd, false, 501, "Not Implemented", "not_implemented_error",
+                                    "cache clear is not supported for this backend", cfg.cors_origin);
+                closer.finish(cfd);
+                continue;
+            }
             turn_tracker.clear();
             pending_compact.reset();
             std::string cerr;
-            bool ok = true;
-            if (hooks.clear_cache) {
-                ok = hooks.clear_cache(clear_disk, cerr);
-            }
+            const bool ok = hooks.clear_cache(clear_disk, cerr);
             if (!ok) {
                 engine_dirty = true;
             }

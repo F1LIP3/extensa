@@ -713,23 +713,51 @@ void test_additive_endpoints_and_top_tui() {
         EXTENSA_ASSERT(topts.host == "127.0.0.1" && topts.port == 9090u && topts.interval_ms == 250u && topts.once);
     }
     {
-        // Control characters (ESC, BEL, CR, LF, TAB, DEL, and UTF-8 C1 CSI) must be stripped from rendered frame.
+        // Control characters (ESC, BEL, CR, LF, TAB, DEL, UTF-8 C1 CSI, and raw single-byte 0x80..0x9F)
+        // must be stripped while valid multi-byte UTF-8 is preserved intact.
         const std::string hostile_json =
-            "{\"status\":\"awake\\u001b[31m\",\"model\":\"qwen\\u001b]0;title\\u0007\\r\\n\\u007f4\","
+            "{\"status\":\"awake\\u001b[31m\",\"model\":\"qwen\\u001b]0;title\\u0007\\r\\n\\u007f4-caf\xC3\xA9\xE4\xB8\xAD\","
             "\"guardrails\":{\"ram_total_mib\":16384,\"ram_avail_mib\":8192,"
             "\"vram_state\":\"ok\\u001b[2J\",\"ram_state\":\"ok\\t\",\"cpu_state\":\"ok\\u0008\"},"
             "\"vision\":{\"device_mode\":\"gpu\\u001b[0m\",\"last_device\":\"cpu\\u007f\"},"
             "\"recent_requests\":[{\"protocol\":\"openai\\u001b[32m\",\"prompt_toks\":10,\"cached_toks\":5,"
             "\"cache_mode\":\"radix\xC2\x9B" "31m\",\"gen_toks\":2,\"ttft_ms\":1.5,\"decode_tps\":50.0}]}";
-        const std::string hostile_ep = "http://127.0.0.1:8087/metrics\x1b[31m\x07";
+        const std::string hostile_ep = "http://127.0.0.1:8087/metrics\x1b[31m\x07\x9B" "31m\x85";
         const std::string frame = render_top_frame(hostile_json, hostile_ep, /*use_ansi=*/false);
         EXTENSA_ASSERT(frame.find("qwen") != std::string::npos);
+        EXTENSA_ASSERT(frame.find("4-caf\xC3\xA9\xE4\xB8\xAD") != std::string::npos);
         EXTENSA_ASSERT(frame.find("openai") != std::string::npos);
         EXTENSA_ASSERT(frame.find("radix") != std::string::npos);
         EXTENSA_ASSERT(frame.find("\xC2\x9B") == std::string::npos);
-        for (unsigned char c : frame) {
-            EXTENSA_ASSERT(c == '\n' || (c >= 0x20u && c != 0x7Fu));
+        for (size_t i = 0; i < frame.size();) {
+            const unsigned char c = static_cast<unsigned char>(frame[i]);
+            if (c < 0x80u) {
+                EXTENSA_ASSERT(c == '\n' || (c >= 0x20u && c != 0x7Fu));
+                ++i;
+            } else if (c >= 0xC2u && c <= 0xDFu) {
+                EXTENSA_ASSERT(i + 1u < frame.size());
+                const unsigned char c1 = static_cast<unsigned char>(frame[i + 1u]);
+                EXTENSA_ASSERT(c1 >= 0x80u && c1 <= 0xBFu);
+                EXTENSA_ASSERT(!(c == 0xC2u && c1 <= 0x9Fu));
+                i += 2u;
+            } else if (c >= 0xE0u && c <= 0xEFu) {
+                EXTENSA_ASSERT(i + 2u < frame.size());
+                i += 3u;
+            } else if (c >= 0xF0u && c <= 0xF4u) {
+                EXTENSA_ASSERT(i + 3u < frame.size());
+                i += 4u;
+            } else {
+                EXTENSA_ASSERT(false);  // Raw 0x80..0x9F or invalid UTF-8 lead must never appear.
+            }
         }
+        // Direct sanitize_terminal_text checks: strip raw 0x80..0x9F & UTF-8 C1, preserve valid UTF-8,
+        // and never split a multi-byte UTF-8 sequence across max_len.
+        EXTENSA_ASSERT(sanitize_terminal_text("a\x80\x9B""b\xC2\x9B""c\xC3\xA9") == "abc\xC3\xA9");
+        EXTENSA_ASSERT(sanitize_terminal_text("abc\xE4\xB8\xAD", 4u) == "abc");
+        EXTENSA_ASSERT(sanitize_terminal_text("abc\xE4\xB8\xAD", 5u) == "abc");
+        EXTENSA_ASSERT(sanitize_terminal_text("abc\xE4\xB8\xAD", 6u) == "abc\xE4\xB8\xAD");
+        EXTENSA_ASSERT(sanitize_terminal_text("a\xF0\x9F\x9A\x80z", 4u) == "a");
+        EXTENSA_ASSERT(sanitize_terminal_text("a\xF0\x9F\x9A\x80z", 5u) == "a\xF0\x9F\x9A\x80");
     }
     {
         // --once must exit 1 on HTTP 401 (no key / bad key) and exit 0 on HTTP 200 (valid key).
@@ -758,6 +786,51 @@ void test_additive_endpoints_and_top_tui() {
 
     request_server_stop();
     if (srv_th.joinable()) srv_th.join();
+
+    // 5b. Missing clear_cache hook (e.g. standalone Vulkan) must return honest HTTP 501 Not Implemented,
+    //     never 200 {"cleared":true}.
+    {
+        std::atomic<uint16_t> noclear_port{0};
+        ServerHooks noclear_hooks;
+        noclear_hooks.ensure_awake = [&](std::string&) -> ServeEngine* { return &facade; };
+        noclear_hooks.is_awake = []() { return true; };
+        noclear_hooks.peek_engine = [&]() -> ServeEngine* { return &facade; };
+        noclear_hooks.on_listening = [&](uint16_t p) { noclear_port.store(p, std::memory_order_release); };
+        // Intentionally leave noclear_hooks.clear_cache empty!
+
+        ServerConfig noclear_cfg = cfg;
+        noclear_cfg.port = 0;
+        std::string noclear_err;
+        std::thread noclear_th([&]() { (void) run_openai_server(noclear_hooks, tok, noclear_cfg, noclear_err); });
+
+        for (int i = 0; i < 200 && noclear_port.load(std::memory_order_acquire) == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const uint16_t np = noclear_port.load(std::memory_order_acquire);
+        EXTENSA_ASSERT(np != 0u);
+
+        auto req_nc = [&](const std::string& body) {
+            std::string r = "POST /v1/cache/clear HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(np) + "\r\n" +
+                            "Authorization: Bearer secret-ux-key\r\n" +
+                            "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+                            "\r\nConnection: close\r\n\r\n" + body;
+            return send_loopback_http(np, r);
+        };
+        for (const char* body : {"{}", R"({"disk":true})"}) {
+            const std::string raw = req_nc(body);
+            EXTENSA_ASSERT(http_headers_of(raw).find("501 Not Implemented") != std::string::npos);
+            const auto parsed = json::parse(http_body_of(raw));
+            EXTENSA_ASSERT(parsed.ok && parsed.value.is_object());
+            const auto* err_obj = parsed.value.get("error");
+            EXTENSA_ASSERT(err_obj && err_obj->is_object());
+            const auto* msg = err_obj->get("message");
+            EXTENSA_ASSERT(msg && msg->is_string() &&
+                           msg->as_string().find("cache clear is not supported for this backend") != std::string::npos);
+        }
+
+        request_server_stop();
+        if (noclear_th.joinable()) noclear_th.join();
+    }
 
     // 6. Verify extensa top --once exits 1 on HTTP 503 and continuous --interval-ms 60000 exits promptly on SIGINT.
     {

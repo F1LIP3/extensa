@@ -68,91 +68,22 @@ void print_doctor();
 namespace {
 
 #if defined(EXTENSA_MODEL_QWEN4_MOE) || defined(EXTENSA_MODEL_MISTRAL5)
-bool remove_disk_cache_residuals_and_verify(const std::string& dir, std::string& err) {
-    if (dir.empty()) return true;
-    namespace fs = std::filesystem;
-    std::error_code dir_ec;
-    if (!fs::exists(dir, dir_ec)) {
-        if (dir_ec) {
-            err = "failed to inspect disk prefix cache directory '" + dir + "': " + dir_ec.message();
-            return false;
-        }
-        return true;
-    }
-    std::error_code it_ec;
-    for (const auto& ent : fs::directory_iterator(dir, it_ec)) {
-        if (it_ec) break;
-        std::error_code st_ec;
-        if (!ent.is_regular_file(st_ec)) {
-            if (st_ec) {
-                err = "failed to stat disk prefix cache entry '" + ent.path().string() + "': " + st_ec.message();
-                return false;
-            }
-            continue;
-        }
-        const std::string name = ent.path().filename().string();
-        if (name.find(".tmp.") != std::string::npos) continue;
-        const bool is_ecpk = name.size() > 5u && name.compare(name.size() - 5u, 5u, ".ecpk") == 0;
-        const bool is_exlg = name.size() > 5u && name.compare(name.size() - 5u, 5u, ".exlg") == 0;
-        if (is_ecpk || is_exlg) {
-            std::error_code rm_ec;
-            fs::remove(ent.path(), rm_ec);
-            if (rm_ec) {
-                err = "failed to remove disk prefix cache file '" + ent.path().string() + "': " + rm_ec.message();
-                return false;
-            }
-        }
-    }
-    if (it_ec) {
-        err = "failed to iterate disk prefix cache directory '" + dir + "': " + it_ec.message();
-        return false;
-    }
-    const fs::path pdir = fs::path(dir) / "pages";
-    std::error_code pexist_ec;
-    const bool has_pdir = fs::exists(pdir, pexist_ec);
-    if (pexist_ec) {
-        err = "failed to inspect disk prefix cache pages directory '" + pdir.string() + "': " + pexist_ec.message();
-        return false;
-    }
-    if (has_pdir) {
-        std::error_code pit_ec;
-        for (const auto& ent : fs::directory_iterator(pdir, pit_ec)) {
-            if (pit_ec) break;
-            std::error_code st_ec;
-            if (!ent.is_regular_file(st_ec)) {
-                if (st_ec) {
-                    err = "failed to stat disk prefix cache page '" + ent.path().string() + "': " + st_ec.message();
-                    return false;
-                }
-                continue;
-            }
-            const std::string name = ent.path().filename().string();
-            if (name.find(".tmp.") != std::string::npos) continue;
-            std::error_code rm_ec;
-            fs::remove(ent.path(), rm_ec);
-            if (rm_ec) {
-                err = "failed to remove disk prefix cache page '" + ent.path().string() + "': " + rm_ec.message();
-                return false;
-            }
-        }
-        if (pit_ec) {
-            err = "failed to iterate disk prefix cache pages directory '" + pdir.string() + "': " + pit_ec.message();
-            return false;
-        }
-    }
-    return true;
-}
-
 bool clear_unloaded_disk_prefix_cache(const extensa::DiskPrefixCacheOptions& opts, std::string& err) {
     if (!opts.enabled()) return true;
     namespace fs = std::filesystem;
     std::error_code dir_ec;
-    if (!fs::exists(opts.dir, dir_ec)) {
-        if (dir_ec) {
-            err = "cannot inspect prefix cache directory '" + opts.dir + "': " + dir_ec.message();
-            return false;
+    const auto dir_st = fs::symlink_status(opts.dir, dir_ec);
+    if (dir_ec) {
+        if (dir_ec == std::errc::no_such_file_or_directory || dir_ec == std::errc::not_a_directory) {
+            return true;
         }
-        return true;
+        err = "cannot inspect prefix cache directory '" + opts.dir + "': " + dir_ec.message();
+        return false;
+    }
+    if (dir_st.type() == fs::file_type::not_found) return true;
+    if (fs::is_symlink(dir_st)) {
+        err = "refusing to clear symlinked prefix cache directory '" + opts.dir + "'";
+        return false;
     }
     extensa::DiskPrefixCache dc;
     extensa::DiskPrefixCacheContext ctx{};
@@ -160,8 +91,7 @@ bool clear_unloaded_disk_prefix_cache(const extensa::DiskPrefixCacheOptions& opt
     if (!dc.open(opts, ctx, err)) {
         return false;
     }
-    dc.clear();
-    const bool ok = remove_disk_cache_residuals_and_verify(opts.dir, err);
+    const bool ok = dc.clear(&err);
     dc.close();
     return ok;
 }
@@ -1547,7 +1477,7 @@ int serve_mistral5(const std::string& dir, m5::EngineOptions opt, bool prefix_ca
         engine->clear_prefix_cache(clear_disk);
         if (clear_disk && opt.prefix_cache_opts.enabled()) {
             if (engine->radix_cache_stats().disk_enabled) {
-                if (!remove_disk_cache_residuals_and_verify(opt.prefix_cache_opts.dir, cerr)) {
+                if (!extensa::DiskPrefixCache::clear_directory_recognized_files(opt.prefix_cache_opts.dir, cerr)) {
                     return false;
                 }
             } else if (!clear_unloaded_disk_prefix_cache(opt.prefix_cache_opts, cerr)) {

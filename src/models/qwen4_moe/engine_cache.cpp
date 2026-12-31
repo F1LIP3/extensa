@@ -353,79 +353,17 @@ bool Qwen4Engine::clear_prefix_cache(bool clear_disk, std::string* err) {
     has_stream_saved_ = false;
     last_stream_save_tokens_ = 0u;
     last_stream_save_time_ = {};
+    std::string local_err;
     if (disk_cache_.enabled()) {
-        disk_cache_.clear();
+        if (!disk_cache_.clear(&local_err)) {
+            if (err) *err = std::move(local_err);
+            return false;
+        }
     }
-    if (!disk_cache_dir_.empty()) {
-        namespace fs = std::filesystem;
-        std::error_code dir_ec;
-        if (!fs::exists(disk_cache_dir_, dir_ec)) {
-            if (dir_ec) {
-                if (err) *err = "failed to inspect disk prefix cache directory '" + disk_cache_dir_ + "': " + dir_ec.message();
-                return false;
-            }
-            return true;
-        }
-        std::error_code it_ec;
-        for (const auto& ent : fs::directory_iterator(disk_cache_dir_, it_ec)) {
-            if (it_ec) break;
-            std::error_code st_ec;
-            if (!ent.is_regular_file(st_ec)) {
-                if (st_ec) {
-                    if (err) *err = "failed to stat disk prefix cache entry '" + ent.path().string() + "': " + st_ec.message();
-                    return false;
-                }
-                continue;
-            }
-            const std::string name = ent.path().filename().string();
-            if (name.find(".tmp.") != std::string::npos) continue;
-            const bool is_ecpk = name.size() > 5u && name.compare(name.size() - 5u, 5u, ".ecpk") == 0;
-            const bool is_exlg = name.size() > 5u && name.compare(name.size() - 5u, 5u, ".exlg") == 0;
-            if (is_ecpk || is_exlg) {
-                std::error_code rm_ec;
-                fs::remove(ent.path(), rm_ec);
-                if (rm_ec) {
-                    if (err) *err = "failed to remove disk prefix cache file '" + ent.path().string() + "': " + rm_ec.message();
-                    return false;
-                }
-            }
-        }
-        if (it_ec) {
-            if (err) *err = "failed to iterate disk prefix cache directory '" + disk_cache_dir_ + "': " + it_ec.message();
+    if (!disk_cache_dir_.empty() && (!disk_cache_.enabled() || disk_cache_dir_ != disk_cache_.cache_dir())) {
+        if (!DiskPrefixCache::clear_directory_recognized_files(disk_cache_dir_, local_err)) {
+            if (err) *err = std::move(local_err);
             return false;
-        }
-        const fs::path pdir = fs::path(disk_cache_dir_) / "pages";
-        std::error_code pexist_ec;
-        const bool has_pdir = fs::exists(pdir, pexist_ec);
-        if (pexist_ec) {
-            if (err) *err = "failed to inspect disk prefix cache pages directory '" + pdir.string() + "': " + pexist_ec.message();
-            return false;
-        }
-        if (has_pdir) {
-            std::error_code pit_ec;
-            for (const auto& ent : fs::directory_iterator(pdir, pit_ec)) {
-                if (pit_ec) break;
-                std::error_code st_ec;
-                if (!ent.is_regular_file(st_ec)) {
-                    if (st_ec) {
-                        if (err) *err = "failed to stat disk prefix cache page '" + ent.path().string() + "': " + st_ec.message();
-                        return false;
-                    }
-                    continue;
-                }
-                const std::string name = ent.path().filename().string();
-                if (name.find(".tmp.") != std::string::npos) continue;
-                std::error_code rm_ec;
-                fs::remove(ent.path(), rm_ec);
-                if (rm_ec) {
-                    if (err) *err = "failed to remove disk prefix cache page '" + ent.path().string() + "': " + rm_ec.message();
-                    return false;
-                }
-            }
-            if (pit_ec) {
-                if (err) *err = "failed to iterate disk prefix cache pages directory '" + pdir.string() + "': " + pit_ec.message();
-                return false;
-            }
         }
     }
     return true;

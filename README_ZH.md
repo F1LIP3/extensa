@@ -24,17 +24,17 @@
   <a href="#参与贡献">参与贡献</a>
 </p>
 
-**Extensa** 是面向 **Qwen4-35B-A3B** 的本地 AI 编程全栈系统：原生引擎、编程 LoRA 与投机解码草稿模型协同设计，直接从 Hugging Face 原始 safetensors 权重启动，零 Python 运行时依赖。在 131K 上下文、无损校验下，RTX 5090 最高可达 **1,542 tok/s**，8 GB 笔记本独显（RTX 5060 Laptop）最高可达 **432 tok/s**。对 **NemoChonk Nano (Mistral)** 的支持正在 `main` 分支推进中。
+**Extensa** 是面向 **Qwen4-35B-A3B** 与 **Mistral 5 / NemoChonk-Nano-95B-A7B** 的本地 AI 编程全栈系统：原生引擎、编程 LoRA 与投机解码草稿模型协同设计，直接从 Hugging Face 原始 safetensors 权重启动，零 Python 运行时依赖。在 131K 上下文、无损校验下，Qwen4-35B-A3B 在 RTX 5090 最高可达 **1,542 tok/s**，8 GB 笔记本独显（RTX 5060 Laptop）最高可达 **432 tok/s**；同时在 8–32 GB 显卡上免重打包直读运行 **NemoChonk-Nano-95B-A7B**。
 
 <a id="三大组件"></a>
 
 ![三大组件，一套系统](assets/stack-system.png)
 
-- **01 · [Extensa 推理引擎](https://github.com/dialectmaterial/extensa)：** 原生 C++20/CUDA 运行时，直读 Hugging Face 原始权重（无需转 GGUF）。同一份二进制自动适配 8 GB 笔记本混合分层到 32 GB 工作站全显存 CUDA Graph，原生提供 OpenAI、Anthropic 与 Gemini（`main`）接口。
+- **01 · [Extensa 推理引擎](https://github.com/dialectmaterial/extensa)：** 原生 C++20/CUDA 运行时，直读 Hugging Face 原始权重（无需转 GGUF）。同一份二进制自动适配 8 GB 笔记本混合分层到 32 GB 工作站全显存 CUDA Graph，原生提供 OpenAI、Anthropic 与 Gemini `/v1beta` 接口。
 - **02 · [Extensa 编程 LoRA](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-LoRA)：** 从零 RFT 训练的 45 MiB 编程适配器，加载时直接合并进 BF16 稠密权重，**零额外显存占用**；在长会话 Agent 任务中显著减少 30 轮死循环（`7/60 → 0/60`，汇总 `16/180 → 1/120`），中位解题耗时降低 22%。
 - **03 · [Extensa 7-Tap 草稿模型](https://huggingface.co/dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2)：** 量化感知训练（QAT）的 7-tap DFlash2 投机解码草稿模型，严格按目标模型概率分布无损校验，将 8 GB 笔记本冷启动解码速度提升近三倍（`2.73×`），并与编程 LoRA 联合调优。
 
-[`v1.0.0`](https://github.com/dialectmaterial/extensa/releases/tag/v1.0.0) 提供 Qwen4-35B-A3B 的预编译 Linux 二进制包（`sm_86` RTX 30 / `sm_89` RTX 40 / `sm_120a` RTX 50）。`main` 分支正在持续加入 **NemoChonk Nano**（`--models=mistral5`）、独立 **Vulkan 1.3** 后端（`--vulkan`，无需 CUDA）及 **Gemini `/v1beta`** 接口。
+[`v1.1.0`](https://github.com/dialectmaterial/extensa/releases/tag/v1.1.0) 提供双模型预编译 Linux 与 Windows 二进制包（`qwen4_moe,mistral5`，覆盖 `sm_86` RTX 30 / `sm_89` RTX 40 / `sm_120a` RTX 50），原生支持 Qwen4-35B-A3B 与 **Mistral 5 / NemoChonk-Nano-95B-A7B**、**Gemini `/v1beta`** 接口、`extensa top` 监控，以及源码可选编译的独立 **Vulkan 1.3** 后端（`--vulkan`，无需 CUDA）。
 
 - **Hugging Face 完整合集：** [Extensa v1.0.0 — Local Qwen4-35B-A3B Coding Stack](https://huggingface.co/collections/dialectmaterial/extensa-v100-local-qwen4-35b-a3b-coding-stack-6b364d0c2d943a79cb6232ae)
 - **在线交互体验（零 GPU Space）：** [Extensa Live Speed & Stack Builder](https://huggingface.co/spaces/dialectmaterial/extensa-live-speed) · [extensa.run](https://extensa.run)
@@ -44,8 +44,8 @@
 Linux x86_64 · NVIDIA RTX 30 / 40 / 50 系列（8 GB+ 显存）· 16 GB+ 内存（推荐 32 GB）· 约 56 GB 可用磁盘空间
 
 ```bash
-# 1. 一键安装 Extensa v1.0.0、基座 NVFP4 权重、编程 LoRA 与 7-Tap 草稿模型
-curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.0.0/install.sh | bash -s -- --preset coding
+# 1. 一键安装 Extensa v1.1.0、基座 NVFP4 权重、编程 LoRA 与 7-Tap 草稿模型
+curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.1.0/install.sh | bash -s -- --preset coding
 
 # 2. 启动本地服务（终端 A；空闲 300 秒后自动释放 100% 显存至 0 MiB）
 ~/.local/bin/extensa serve ~/.local/share/extensa/base \
@@ -62,7 +62,7 @@ curl -fsSL https://raw.githubusercontent.com/dialectmaterial/extensa/v1.0.0/inst
 ```bash
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8087" ANTHROPIC_API_KEY="local-extensa"
 export OPENAI_BASE_URL="http://127.0.0.1:8087/v1"  OPENAI_API_KEY="local-extensa"
-export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:8087" GEMINI_API_KEY="local-extensa"  # main 源码编译版
+export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:8087" GEMINI_API_KEY="local-extensa"
 ```
 
 ### 从源码编译
@@ -70,19 +70,15 @@ export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:8087" GEMINI_API_KEY="local-exte
 适用于旧卡 / 数据中心 NVIDIA GPU（`sm_61`–`sm_80`、`sm_90a`/`sm_100a`/`sm_121a`）、原生 [Windows MSVC](docs/WINDOWS.md) 或 `main` 分支新特性：
 
 ```bash
-# 编译与 v1.0.0 发布版一致的源码
-git clone --branch v1.0.0 https://github.com/dialectmaterial/extensa.git && cd extensa
-python3 configure.py --models=qwen4_moe && ninja
-
-# 编译最新 main 分支（含 NemoChonk Nano、独立 Vulkan 1.3 后端与 Gemini /v1beta）
-git clone https://github.com/dialectmaterial/extensa.git && cd extensa
-python3 configure.py --models=qwen4_moe,mistral5 && ninja   # 或 --vulkan（无需 CUDA）
+# 编译与 v1.1.0 发布版一致的双模型源码（Qwen4 + Mistral 5 / NemoChonk Nano）
+git clone --branch v1.1.0 https://github.com/dialectmaterial/extensa.git && cd extensa
+python3 configure.py --models=qwen4_moe,mistral5 && ninja   # 或 --models=qwen4_moe / --models=mistral5 / --vulkan（无需 CUDA）
 ```
 
 <details>
 <summary>详细系统要求、手动下载命令与 Windows MSVC 编译指南</summary>
 
-- **预编译 Linux `v1.0.0` 二进制（`sm_86`、`sm_89`、`sm_120a`）：**
+- **预编译 `v1.1.0` 双模型二进制（Linux `.tar.gz` 与 Windows `.zip`，`sm_86`、`sm_89`、`sm_120a`，含 `qwen4_moe,mistral5`）：**
   - **系统与 CPU：** Linux x86_64（`glibc 2.39+`，Ubuntu 24.04+），CPU 需支持 `AVX2`、`FMA`、`F16C`（自动检测 `AVX-VNNI`）。
   - **系统库：** `liburing2` 与 `libpcre2-8-0`。
   - **RTX 30（`sm_86`）与 RTX 40（`sm_89`）：** NVIDIA 驱动 **570+** + **CUDA 12.8 运行时与 cuBLAS**。
@@ -97,7 +93,7 @@ python3 configure.py --models=qwen4_moe,mistral5 && ninja   # 或 --vulkan（无
 - **Windows 原生编译（MSVC + Ninja + IOCP，详见 [`docs/WINDOWS.md`](docs/WINDOWS.md)）：** 在 VS 2022 `x64 Native Tools Command Prompt` 中执行：
   ```bat
   vcpkg install pcre2:x64-windows-static
-  python configure.py --models=qwen4_moe --static --pcre2-dir C:\vcpkg\installed\x64-windows-static
+  python configure.py --models=qwen4_moe,mistral5 --static --pcre2-dir C:\vcpkg\installed\x64-windows-static
   ninja
   build\extensa-test.exe --cpu-only
   ```

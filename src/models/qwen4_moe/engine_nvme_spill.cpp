@@ -136,45 +136,6 @@ void Qwen4Engine::close_nvme_spill_file() {
     }
 }
 
-#ifdef __linux__
-void NvmeLinuxBatchReader::close() {
-    extensa::nvme_linux_ring_close(ring_, ring_failed_);
-}
-
-bool NvmeLinuxBatchReader::ensure_ring() {
-    return extensa::nvme_linux_ring_ensure(ring_, ring_failed_);
-}
-
-bool NvmeLinuxBatchReader::read_single_pread(int fd, uint64_t offset, void* dst, uint64_t nbytes,
-                                             bool evict_page_cache, std::string& err) const {
-    return extensa::nvme_linux_pread_exact(fd, offset, dst, nbytes, evict_page_cache,
-                                           /*direct_io=*/false, err);
-}
-
-bool NvmeLinuxBatchReader::read_batch(int fd, const NvmeReadSlice* slices, uint32_t count,
-                                      bool evict_page_cache, std::string& err) {
-    if (count == 0u) return true;
-    extensa::NvmeReadSlice stack_buf[kNvmeSpillUringQd];
-    std::vector<extensa::NvmeReadSlice> heap_buf;
-    extensa::NvmeReadSlice* core_slices = stack_buf;
-    if (count > kNvmeSpillUringQd) {
-        heap_buf.resize(count);
-        core_slices = heap_buf.data();
-    }
-    for (uint32_t i = 0u; i < count; ++i) {
-        core_slices[i] = extensa::NvmeReadSlice{slices[i].file_off, slices[i].dst_ptr, slices[i].nbytes};
-    }
-    bool drain_failed = false;
-    const bool ok = extensa::nvme_linux_read_batch(ring_, ring_failed_, &drain_failed, timeout_ms_, uring_batches_,
-                                                   pread_fallbacks_, fd, core_slices, count, evict_page_cache,
-                                                   /*direct_io=*/false, err);
-    if (drain_failed) {
-        ring_failed_ = true;
-    }
-    return ok;
-}
-#endif
-
 bool Qwen4Engine::write_nvme_spill_bytes(uint64_t offset, const void* src, uint64_t nbytes, std::string& err) {
     if (nbytes == 0u) return true;
 #ifdef _WIN32

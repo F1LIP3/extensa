@@ -2899,24 +2899,36 @@ void test_pcie_link_calibration() {
             EXTENSA_ASSERT(count_ext(cache_tmp.path() / "pages", ".kvpg") == 1u);
             EXTENSA_ASSERT(count_ext(cache_tmp.path(), ".exlg") == 1u);
 
+            // Place unrelated files in both cache root and pages/ — clear must preserve them!
+            const auto keep_root = cache_tmp.path() / "keep.txt";
+            const auto keep_page = cache_tmp.path() / "pages" / "keep.txt";
+            {
+                std::ofstream(keep_root, std::ios::binary) << "preserve-root";
+                std::ofstream(keep_page, std::ios::binary) << "preserve-page";
+            }
+
             EXTENSA_ASSERT_MSG(life.configure_disk_prefix_cache(dopts, fp, lerr), lerr.c_str());
             EXTENSA_ASSERT(life.disk_prefix_cache_enabled());
             EXTENSA_ASSERT(life.radix_cache_stats().disk_checkpoints == 1u);
+            EXTENSA_ASSERT(std::filesystem::exists(keep_root) && std::filesystem::exists(keep_page));
 
-            // RAM-only clear preserves disk checkpoints and logit sidecars.
+            // RAM-only clear preserves disk checkpoints, logit sidecars, and unrelated files.
             EXTENSA_ASSERT(life.clear_prefix_cache(/*clear_disk=*/false, &lerr));
             EXTENSA_ASSERT(life.radix_cache_stats().disk_checkpoints == 1u);
             EXTENSA_ASSERT(count_ext(cache_tmp.path(), ".ecpk") == 1u);
             EXTENSA_ASSERT(count_ext(cache_tmp.path() / "pages", ".kvpg") == 1u);
             EXTENSA_ASSERT(count_ext(cache_tmp.path(), ".exlg") == 1u);
+            EXTENSA_ASSERT(std::filesystem::exists(keep_root) && std::filesystem::exists(keep_page));
 
-            // Disk clear removes .ecpk manifests, .kvpg pages, and .exlg logit sidecars.
+            // Disk clear removes .ecpk manifests, .kvpg pages, and .exlg logit sidecars,
+            // while strictly preserving unrelated user files in root and pages/.
             EXTENSA_ASSERT_MSG(life.clear_prefix_cache(/*clear_disk=*/true, &lerr), lerr.c_str());
             EXTENSA_ASSERT(life.radix_cache_stats().disk_checkpoints == 0u);
             EXTENSA_ASSERT(life.radix_cache_stats().disk_bytes == 0u);
             EXTENSA_ASSERT(count_ext(cache_tmp.path(), ".ecpk") == 0u);
             EXTENSA_ASSERT(count_ext(cache_tmp.path() / "pages", ".kvpg") == 0u);
             EXTENSA_ASSERT(count_ext(cache_tmp.path(), ".exlg") == 0u);
+            EXTENSA_ASSERT(std::filesystem::exists(keep_root) && std::filesystem::exists(keep_page));
         }
 
         life.release();

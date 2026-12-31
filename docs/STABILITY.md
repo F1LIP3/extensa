@@ -90,7 +90,7 @@ The threshold and the gold configuration are part of the contract. Tightening th
 ### Mistral 5 numerical fidelity gate
 
 - **`>= 20 GiB` GPUs (default `--dense-mode auto -> hybrid`):** Mean decode KL divergence `<= 0.025` against the BF16-dense + INT8/BF16-KV gold reference (verified at `0.01641` vs Torch gold and `0.01397` vs `native+bf16kv` on the canonical 26-token gate).
-- **`<= 16 GiB` sub-VRAM GPUs (default `--dense-mode auto -> selective-s2`):** Automatically selects `selective-s2` (`-558 MiB` dense footprint, recovering `+174` VRAM expert slots) with documented decode KLD `~0.033` vs BF16/Torch gold (`0.03318` on the 26-token gate) and `0.008–0.019` vs `hybrid+bf16kv` (`0.00765` across 590 rows of `kld_gate_corpus.txt`). Pass an explicit `--dense-mode hybrid` on any GPU to enforce the `<= 0.025` BF16-gold gate.
+- **`< 20 GiB` sub-VRAM GPUs (default `--dense-mode auto -> selective-s2`):** Automatically selects `selective-s2` (`-558 MiB` dense footprint, recovering `+174` VRAM expert slots) with documented decode KLD `~0.033` vs BF16/Torch gold (`0.03318` on the 26-token gate) and `0.008–0.019` vs `hybrid+bf16kv` (`0.00765` across 590 rows of `kld_gate_corpus.txt`). Pass an explicit `--dense-mode hybrid` on any GPU to enforce the `<= 0.025` BF16-gold gate.
 - **Blackwell `sm_120a` FP4 prefill:** Checked against the `<= 0.10` prefill KLD tolerance (`0.01182` on 9× stride-64 probes on RTX 5060; `0.06369` vs `FP4=0` on 24× stride-128 probes on RTX 5090).
 
 ### Mistral 5 experimental / evolving surface
