@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -48,6 +49,13 @@ inline bool image_spans_match_prefix(const std::vector<ImageSpanKey>& cached_spa
     return matched == cached_spans.size();
 }
 
+enum class CheckpointPinRole : uint8_t {
+    Normal = 0,
+    Root = 1,        // System + tools anchor (protected from eviction)
+    TurnAnchor = 2,  // Recent pre-gen turn anchor (3 freshest protected; LIFO-safe)
+    Fork = 3,        // Branch divergence point
+};
+
 struct PrefixCheckpoint {
     std::vector<int32_t> tokens;
     int32_t pos{0};
@@ -60,6 +68,11 @@ struct PrefixCheckpoint {
     uint32_t kv_pages{0};
     std::vector<std::shared_ptr<std::vector<uint8_t>>> kv_page_data;
     uint64_t last_used_seq{0};
+    // True for lightweight recurrent-state-only turn anchors (e.g. 30.19 MiB FP32 GDP state,
+    // 0 B duplicated KV) that remain valid only while live KV still matches `live_kv_epoch`.
+    bool state_only_live_kv{false};
+    uint64_t live_kv_epoch{0};
+    CheckpointPinRole pin_role{CheckpointPinRole::Normal};
 
     uint64_t metadata_bytes() const {
         return state_bytes.size() + dflash_ring_bytes.size() + tokens.size() * sizeof(int32_t);
@@ -161,6 +174,7 @@ public:
     int32_t common_prefix(const std::vector<int32_t>& ids) const;
 
     enum class Role { System, Prompt, Optional };
+    static constexpr size_t kFreshTurnAnchorKeep = 3u;
     static constexpr uint64_t kLowMemoryCap = 384ull << 20;
     static constexpr uint64_t protect_cap_for(uint64_t ram_cap) {
         const uint64_t half = ram_cap / 2u;
@@ -172,6 +186,35 @@ public:
     const PrefixCheckpoint* pinned(Role role) const;
     // Find the deepest checkpoint whose token sequence is a strict prefix of `prompt` (or exact match if allow_exact).
     PrefixCheckpoint* find_longest_prefix(const std::vector<int32_t>& prompt, bool allow_exact = false);
+
+    // Epoch-aware lookup: skips `state_only_live_kv` checkpoints whose `live_kv_epoch != active_kv_epoch`
+    // (or `pos > live_kv_valid_pos`), while always allowing full materialized checkpoints.
+    PrefixCheckpoint* find_longest_prefix_valid(const std::vector<int32_t>& prompt,
+                                                bool allow_exact,
+                                                uint64_t active_kv_epoch,
+                                                int32_t live_kv_valid_pos = std::numeric_limits<int32_t>::max());
+
+    // Owning epoch- and image-span-aware lookup: holds a shared_ptr to the deepest usable checkpoint
+    // whose `image_spans` match `prompt_image_spans` (falling back to earlier matching ancestors on mismatch).
+    std::shared_ptr<PrefixCheckpoint> find_longest_prefix_valid_shared(
+        const std::vector<int32_t>& prompt,
+        bool allow_exact,
+        uint64_t active_kv_epoch,
+        int32_t live_kv_valid_pos = std::numeric_limits<int32_t>::max(),
+        const std::vector<ImageSpanKey>* prompt_image_spans = nullptr);
+
+    // Remove all `state_only_live_kv` checkpoints tied to `stale_epoch` (or all epochs when `all_epochs` is true).
+    size_t invalidate_state_only_for_epoch(uint64_t stale_epoch, bool all_epochs = false);
+
+    // Remove all `state_only_live_kv` checkpoints on `epoch` whose tokens are NOT a prefix of `kept_prefix`
+    // (e.g. deeper or sibling dead-branch anchors invalidated after rewinding live KV to `kept_prefix`).
+    size_t prune_state_only_not_prefix_of(uint64_t epoch, const std::vector<int32_t>& kept_prefix);
+
+    // Count currently resident `state_only_live_kv` turn anchors.
+    uint32_t count_state_only_anchors() const;
+
+    // Evict the single oldest `state_only_live_kv` turn anchor (returns true if one was evicted).
+    bool evict_oldest_state_only_anchor();
 
     // Find exact checkpoint for `tokens` if already present, else nullptr.
     PrefixCheckpoint* find_exact(const std::vector<int32_t>& tokens);
@@ -193,9 +236,11 @@ public:
 
     // Transactional reserve(): returns an active ReserveGuard on success. If the caller exits before
     // calling guard.commit() (e.g. D2H/NVMe copy failure), any still-resident prior pins_ are restored.
+    // Optional `extra_protect` shields an additional checkpoint (e.g. an incoming restore target) from eviction.
     [[nodiscard]] ReserveGuard reserve_transaction(const PrefixCheckpoint& pending, uint64_t unallocated, Role role,
                                                    uint32_t max_ckpts, uint64_t cap,
-                                                   const EvictCallback& on_evict = {});
+                                                   const EvictCallback& on_evict = {},
+                                                   const PrefixCheckpoint* extra_protect = nullptr);
 
     bool evict_to_budget(uint32_t max_ckpts, uint64_t max_ram_bytes,
                          const PrefixCheckpoint* transient = nullptr,
@@ -207,7 +252,8 @@ private:
     std::shared_ptr<PrefixCheckpoint> find_exact_shared(const std::vector<int32_t>& tokens) const;
     bool reserve_impl(const PrefixCheckpoint& pending, uint64_t unallocated, Role role,
                       uint32_t max_ckpts, uint64_t cap, const EvictCallback& on_evict,
-                      std::array<std::weak_ptr<const PrefixCheckpoint>, 2>* out_prev_pins);
+                      std::array<std::weak_ptr<const PrefixCheckpoint>, 2>* out_prev_pins,
+                      const PrefixCheckpoint* extra_protect = nullptr);
     bool trim(uint32_t max_ckpts, uint64_t max_ram_bytes, const Protected& protect,
               const EvictCallback& on_evict, const PrefixCheckpoint* pending = nullptr);
 
@@ -225,7 +271,30 @@ private:
 
     static bool has_descendant_ckpt(const Node* n);
 
+    static bool has_descendant_materialized_ckpt(const Node* n);
+
     static void collect_leaves(const Node* n, std::vector<const PrefixCheckpoint*>& out);
+
+    static void collect_fresh_turn_anchors(const Node* n,
+                                           std::array<const PrefixCheckpoint*, kFreshTurnAnchorKeep>& out);
+
+    static void collect_roles_present(const Node* n, bool& has_special_role);
+
+    static void find_victim_tiered(Node* n,
+                                   const Protected& protect,
+                                   const std::array<const PrefixCheckpoint*, kFreshTurnAnchorKeep>& fresh_anchors,
+                                   Node*& best_tier0_chain,
+                                   uint64_t& best_tier0_seq,
+                                   Node*& best_tier1_leaf,
+                                   uint64_t& best_tier1_seq,
+                                   Node*& best_tier2_old_anchor,
+                                   uint64_t& best_tier2_seq,
+                                   Node*& best_tier3_fork_or_other,
+                                   uint64_t& best_tier3_seq,
+                                   Node*& best_tier4_fresh_anchor,
+                                   uint64_t& best_tier4_seq,
+                                   Node*& best_tier5_root,
+                                   uint64_t& best_tier5_seq);
 
     static void find_victim(Node* n,
                             const Protected& protect,

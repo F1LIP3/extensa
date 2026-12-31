@@ -132,6 +132,7 @@ bool parse_turn(const Value& turn, bool system, GeminiRequest& out, std::string&
                 std::string raw;
                 append_json(raw, *args);
                 if (!tool_call_prompt_args(raw, tc.args)) return fail(err, "Invalid functionCall arguments");
+                tc.raw_arguments = std::move(raw);
             }
         } else {
             const auto* value = result->get("response");
@@ -412,7 +413,8 @@ void handle_gemini_count(socket_t fd, const std::string& body, const tokenizer::
 
 void handle_gemini(InferenceSocket fd, const HttpRequest& req, bool stream, ServeEngine& engine,
                    const tokenizer::TiktokenTokenizer& tok, const ServerConfig& cfg, bool& dirty,
-                   Metrics& metrics, std::optional<PendingThinkCompact>& pending) {
+                   Metrics& metrics, std::optional<PendingThinkCompact>& pending,
+                   TurnContinuationTracker* tracker) {
     GeminiRequest request;
     std::string err;
     auto bad_request = [&] {
@@ -422,6 +424,8 @@ void handle_gemini(InferenceSocket fd, const HttpRequest& req, bool stream, Serv
 
     GenerationParams gen;
     gen.req_id = "gemini-" + std::to_string(next_request_seq());
+    gen.protocol = "gemini";
+    gen.continuation_tracker = tracker;
     gen.preserve_tool_thinking = request.include_thoughts;
     gen.messages = std::move(request.messages);
     gen.images.reserve(request.images.size());

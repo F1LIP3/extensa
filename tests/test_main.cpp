@@ -60,6 +60,7 @@ void test_mistral5_spec_decode();
 void test_mistral5_lookup_drafter();
 void test_mistral5_suffix_cache();
 void test_mistral5_s2_plan();
+void test_mistral5_radix_pager();
 #endif
 void test_auto_config();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -205,6 +206,7 @@ constexpr TestCase cases[] = {
     test_case<test_mistral5_lookup_drafter>("mistral5_lookup_drafter", TestDomain::Cpu),
     test_case<test_mistral5_suffix_cache>("mistral5_suffix_cache", TestDomain::Cpu),
     test_case<test_mistral5_s2_plan>("mistral5_s2_plan", TestDomain::Cpu),
+    test_case<test_mistral5_radix_pager>("mistral5_radix_pager", TestDomain::Cpu),
 #endif
     test_case<test_auto_config>("auto_config", TestDomain::Cpu),
 #ifdef EXTENSA_MODEL_QWEN4_MOE

@@ -388,21 +388,34 @@ void run_generation(socket_t fd,
         return;
     }
 
-    std::vector<uint32_t> turn_bounds;
-    std::vector<uint32_t> priority_bounds;
-    const auto prompt_ids = tok.encode_chat(params.messages, params.chat_opts, &turn_bounds, &priority_bounds);
-    if (prompt_ids.empty() || prompt_ids.size() >= engine.max_ctx()) {
-        res.prompt_invalid = true;
-        res.err = "prompt empty or exceeds context length";
-        return;
-    }
-
+    std::vector<int32_t> prompt_ids;
     uint32_t sys_prefix_hint = 0;
     std::vector<uint32_t> extra_ckpt_hints;
-    compute_prefix_hints_from_boundaries(params.messages, params.tools_enabled, tok.chat_format().tool_syntax,
-                                         static_cast<uint32_t>(prompt_ids.size()),
-                                         turn_bounds, priority_bounds,
-                                         sys_prefix_hint, extra_ckpt_hints);
+    std::vector<uint32_t> priority_bounds;
+    if (params.continuation_tracker != nullptr && params.trace == nullptr && params.images.empty()) {
+        ContinuationMatch cm = params.continuation_tracker->match_and_build(
+            params.messages, params.chat_opts, params.tools_enabled, tok);
+        if (cm.kind != ContinuationKind::None && !cm.prompt_ids.empty() && cm.prompt_ids.size() < engine.max_ctx()) {
+            res.continuation_kind = cm.kind;
+            prompt_ids = std::move(cm.prompt_ids);
+            sys_prefix_hint = cm.sys_prefix_hint;
+            extra_ckpt_hints = std::move(cm.extra_ckpt_hints);
+            priority_bounds = std::move(cm.priority_ckpt_hints);
+        }
+    }
+    if (prompt_ids.empty()) {
+        std::vector<uint32_t> turn_bounds;
+        prompt_ids = tok.encode_chat(params.messages, params.chat_opts, &turn_bounds, &priority_bounds);
+        if (prompt_ids.empty() || prompt_ids.size() >= engine.max_ctx()) {
+            res.prompt_invalid = true;
+            res.err = "prompt empty or exceeds context length";
+            return;
+        }
+        compute_prefix_hints_from_boundaries(params.messages, params.tools_enabled, tok.chat_format().tool_syntax,
+                                             static_cast<uint32_t>(prompt_ids.size()),
+                                             turn_bounds, priority_bounds,
+                                             sys_prefix_hint, extra_ckpt_hints);
+    }
 
     std::optional<SseKeepalive> keepalive;
     if (cb.on_stream_open) {
@@ -675,14 +688,20 @@ void run_generation(socket_t fd,
 
     auto emit_mistral_tok = [&](int32_t next_tok) -> bool {
         MistralToolCallParser& parser = *mistral_parser;
+        const bool was_reasoning = parser.in_reasoning();
         const bool special = next_tok < fmt.num_leading_specials;
-        if (parser.in_reasoning() && !special) ++res.reasoning_tokens;
+        if (was_reasoning && !special) ++res.reasoning_tokens;
         const bool call_token =
             next_tok == fmt.tool_open_id || next_tok == fmt.tool_args_id || next_tok == fmt.tool_call_id_id;
         if (call_token && !params.tools_enabled) {
             parser.on_text(tok.decode_token(next_tok), mistral_events);  // no tools declared: plain text, as for Qwen4
         } else {
             parser.on_token(next_tok, special ? std::string{} : tok.decode_token(next_tok), mistral_events);
+        }
+        if (was_reasoning && !parser.in_reasoning() && think_end_id >= 0 && next_tok == think_end_id &&
+            !saw_think_end) {
+            saw_think_end = true;
+            think_span_tokens = res.reasoning_tokens;
         }
         if (!dispatch_mistral_events()) return false;
         if (first_tool_done) {
@@ -844,11 +863,13 @@ void run_generation(socket_t fd,
                                   params.tool_choice_runner.get());
     };
 
+    bool hit_natural_eos = false;
     if (max_tokens > 0 && !cancel_check.is_cancelled()) {
         int32_t cur_tok = -1;
         if (!(params.trace ? sample_traced(cur_tok) : sample_first_tok(cur_tok))) {
             res.stop_reason = StopReasonKind::Error;
         } else if (cur_tok == eos_id || cur_tok == eot_id) {
+            hit_natural_eos = true;
             res.stop_reason = StopReasonKind::Eos;
         } else if (emit_generated_tok(cur_tok)) {
             std::vector<int32_t> step_toks;
@@ -966,6 +987,7 @@ void run_generation(socket_t fd,
                     bool stop_now = false;
                     for (int32_t t : step_toks) {
                         if (t == eos_id || t == eot_id) {
+                            hit_natural_eos = true;
                             res.stop_reason = StopReasonKind::Eos;
                             stop_now = true;
                             break;
@@ -992,6 +1014,7 @@ void run_generation(socket_t fd,
                         break;
                     }
                     if (cur_tok == eos_id || cur_tok == eot_id) {
+                        hit_natural_eos = true;
                         res.stop_reason = StopReasonKind::Eos;
                         break;
                     }
@@ -1093,19 +1116,47 @@ void run_generation(socket_t fd,
                                         params.sampling.temperature, token_ids);
     }
 
-    // Prepare idle <think>-strip prefix compaction candidate when Qwen4 generated a non-empty
-    // <think>...</think> block followed by visible output (and client history doesn't preserve thinking).
+    // Prepare idle <think>/[THINK]-strip prefix compaction candidate when the model generated a non-empty
+    // thinking block followed by visible output (and client history doesn't preserve thinking).
     const bool clean_finish =
         res.client_alive && !is_result_dirty(res) &&
         (res.stop_reason == StopReasonKind::Eos || res.stop_reason == StopReasonKind::ToolCalls ||
          res.stop_reason == StopReasonKind::MaxTokens || res.stop_reason == StopReasonKind::StopSequence);
+    if (params.continuation_tracker != nullptr && clean_finish && params.images.empty()) {
+        ConversationTurnSnapshot snap;
+        snap.protocol = params.protocol;
+        snap.messages = params.messages;
+        snap.tools_canonical = params.chat_opts.tools;
+        snap.effort = params.chat_opts.reasoning_effort;
+        snap.tools_enabled = params.tools_enabled;
+        snap.preserve_thinking = params.chat_opts.preserve_thinking;
+        snap.pre_gen_pos = static_cast<uint32_t>(prompt_ids.size());
+        snap.post_gen_pos = static_cast<uint32_t>(prompt_ids.size() + generated.size());
+        snap.sys_prefix_hint = sys_prefix_hint;
+        for (uint32_t b : priority_bounds) {
+            if (b > 0u && b < snap.pre_gen_pos) snap.priority_ckpt_hints.push_back(b);
+        }
+        snap.prompt_tokens = prompt_ids;
+        snap.generated_tokens = generated;
+        snap.emitted_content = res.full_content;
+        snap.emitted_reasoning = res.full_reasoning;
+        snap.emitted_tool_calls = res.tool_calls;
+        snap.hit_eos = hit_natural_eos;
+        params.continuation_tracker->record_turn(std::move(snap));
+    }
+
     const bool preserve_tool_loop = params.preserve_tool_thinking && !res.tool_calls.empty();
-    if (fmt.supports_idle_think_compact && idle_think_compact_enabled() && engine.supports_idle_compact() &&
+    const bool compact_format_ok =
+        fmt.supports_idle_think_compact &&
+        (tekken ? (think_start_id >= 0 && think_end_id >= 0 && !prompt_ids.empty() && !is_currently_thinking())
+                : (think_start_id >= 0 && !prompt_ids.empty() && prompt_ids.back() == think_start_id && !in_think));
+    const bool compact_effort_ok =
+        tekken ? (tokenizer::normalize_reasoning_effort(params.chat_opts.reasoning_effort) != "off")
+               : (tokenizer::qwen4_template_effort(params.chat_opts.reasoning_effort) != "off");
+    if (compact_format_ok && idle_think_compact_enabled() && engine.supports_idle_compact() &&
         params.images.empty() && params.chat_opts.add_generation_prompt &&
-        tokenizer::qwen4_template_effort(params.chat_opts.reasoning_effort) != "off" &&
-        clean_finish && saw_think_end && !in_think && think_span_tokens > 0u &&
+        compact_effort_ok && clean_finish && saw_think_end && think_span_tokens > 0u &&
         !preserve_tool_loop &&
-        think_start_id >= 0 && !prompt_ids.empty() && prompt_ids.back() == think_start_id &&
         (!trim_ws(res.full_content).empty() || !res.tool_calls.empty())) {
         bool client_preserves_thinking = false;
         if (params.chat_opts.preserve_thinking) {
@@ -1155,12 +1206,14 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
     auto last_sleep_attempt = Clock::time_point::min();
     bool engine_dirty = false;
     std::optional<PendingThinkCompact> pending_compact;
+    TurnContinuationTracker turn_tracker;
     bool idle_work = bool(hooks.idle_step);
 
     // Both sleep_now and the caller after return flush the live prefix. Reset
     // invalid history first, leaving completed radix checkpoints available.
     auto prepare_teardown = [&]() {
         pending_compact.reset();
+        turn_tracker.clear();
         if (!engine_dirty || (hooks.is_awake && !hooks.is_awake())) return true;
         auto* eng = hooks.peek_engine ? hooks.peek_engine() : nullptr;
         if (!eng) return true;
@@ -1208,7 +1261,8 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                     for (const auto& tc : job.raw_tool_calls) {
                         tokenizer::ToolCall call;
                         call.name = tc.name;
-                        if (!tool_call_prompt_args(tc.arguments_json, call.args)) {
+                        call.raw_arguments = tc.arguments_json;
+                        if (!is_tekken(tokenizer) && !tool_call_prompt_args(tc.arguments_json, call.args)) {
                             tools_ok = false;
                             break;
                         }
@@ -1216,7 +1270,9 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                     }
                     std::vector<int32_t> suffix_ids;
                     if (tools_ok) {
-                        suffix_ids = tokenizer.encode_qwen4_stripped_assistant_suffix(assistant_msg);
+                        suffix_ids = is_tekken(tokenizer)
+                                         ? encode_tekken_stripped_assistant_suffix(tokenizer, assistant_msg)
+                                         : tokenizer.encode_qwen4_stripped_assistant_suffix(assistant_msg);
                     }
                     if (!suffix_ids.empty() &&
                         job.base_tokens.size() < eng->max_ctx() &&
@@ -1238,6 +1294,7 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                         if (compact_dirty) engine_dirty = true;
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
                         if (cst == CompactPrefixStatus::Compacted) {
+                            turn_tracker.on_idle_compacted(job.base_tokens, suffix_ids);
                             metrics.publish();
                             std::fprintf(stderr,
                                          "[extensa-srv] idle-compact: base=%zu +suffix=%zu (dropped %u think tok) in %.1f ms\n",
@@ -1386,6 +1443,7 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
             } else {
                 bool ready = true;
                 if (engine_dirty) {
+                    turn_tracker.clear();
                     std::string rerr;
                     if (!eng->reset(rerr)) {
                         ready = false;
@@ -1400,13 +1458,16 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                     pending_compact.reset();
                     if (cfd.gemini) {
                         handle_gemini(cfd, req, route == GeminiRoute::Stream, *eng, tokenizer, cfg,
-                                      engine_dirty, metrics, pending_compact);
+                                      engine_dirty, metrics, pending_compact, &turn_tracker);
                     } else if (req.path == "/v1/messages") {
-                        handle_anthropic_messages(cfd, req.body, *eng, tokenizer, cfg, engine_dirty, metrics, pending_compact);
+                        handle_anthropic_messages(cfd, req.body, *eng, tokenizer, cfg, engine_dirty, metrics,
+                                                  pending_compact, &turn_tracker);
                     } else if (req.path == "/v1/responses") {
-                        handle_openai_responses(cfd, req.body, *eng, tokenizer, cfg, engine_dirty, metrics, pending_compact);
+                        handle_openai_responses(cfd, req.body, *eng, tokenizer, cfg, engine_dirty, metrics,
+                                                pending_compact, &turn_tracker);
                     } else {
-                        handle_chat_completions(cfd, req.body, *eng, tokenizer, cfg, engine_dirty, metrics, pending_compact);
+                        handle_chat_completions(cfd, req.body, *eng, tokenizer, cfg, engine_dirty, metrics,
+                                                pending_compact, &turn_tracker);
                     }
                     metrics.publish();
                     last_activity = Clock::now();

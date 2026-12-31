@@ -795,7 +795,8 @@ void handle_anthropic_messages(InferenceSocket fd,
                                const ServerConfig& cfg,
                                bool& out_engine_dirty,
                                Metrics& metrics,
-                               std::optional<PendingThinkCompact>& out_pending_compact) {
+                               std::optional<PendingThinkCompact>& out_pending_compact,
+                               TurnContinuationTracker* tracker) {
     AnthropicDefaults defaults;
     defaults.model_id = cfg.model_id;
     defaults.reasoning_effort = cfg.default_effort;
@@ -824,6 +825,8 @@ void handle_anthropic_messages(InferenceSocket fd,
 
     GenerationParams gen;
     gen.req_id = msg_id;
+    gen.protocol = "anthropic";
+    gen.continuation_tracker = tracker;
     gen.preserve_tool_thinking = true;
     gen.messages = std::move(areq.messages);
     gen.images.reserve(areq.images.size());

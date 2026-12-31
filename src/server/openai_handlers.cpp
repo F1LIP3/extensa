@@ -303,7 +303,8 @@ void handle_chat_completions(InferenceSocket fd,
                              const ServerConfig& cfg,
                              bool& out_engine_dirty,
                              Metrics& metrics,
-                             std::optional<PendingThinkCompact>& out_pending_compact) {
+                             std::optional<PendingThinkCompact>& out_pending_compact,
+                             TurnContinuationTracker* tracker) {
     const auto parsed = json::parse(body);
     if (!parsed.ok || !parsed.value.is_object()) {
         send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
@@ -336,6 +337,8 @@ void handle_chat_completions(InferenceSocket fd,
     };
 
     GenerationParams gen;
+    gen.protocol = "openai";
+    gen.continuation_tracker = tracker;
     for (const auto& m : msgs_val->as_array()) {
         if (!m.is_object()) continue;
         tokenizer::ChatMessage cm;
@@ -805,7 +808,8 @@ void handle_openai_responses(InferenceSocket fd,
                              const ServerConfig& cfg,
                              bool& out_engine_dirty,
                              Metrics& metrics,
-                             std::optional<PendingThinkCompact>& out_pending_compact) {
+                             std::optional<PendingThinkCompact>& out_pending_compact,
+                             TurnContinuationTracker* tracker) {
     const auto parsed = json::parse(body);
     if (!parsed.ok || !parsed.value.is_object()) {
         send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
@@ -1184,6 +1188,8 @@ void handle_openai_responses(InferenceSocket fd,
     const std::string resp_id = "resp_extensa_" + std::to_string(created) + "_" + std::to_string(seq_no);
     const std::string msg_item_id = "msg_extensa_" + std::to_string(created) + "_" + std::to_string(seq_no);
     gen.req_id = resp_id;
+    gen.protocol = "responses";
+    gen.continuation_tracker = tracker;
 
     auto make_call_id = [&](size_t idx) {
         return "call_" + std::to_string(created) + "_" + std::to_string(seq_no) + "_" + std::to_string(idx);
