@@ -76,7 +76,7 @@ public:
                    DiskPrefixCache::FreeSpaceFn free_space_fn = {});
 
     void close();
-    void clear(bool clear_disk = false);
+    bool clear(bool clear_disk = false, std::string* err = nullptr);
     void invalidate_live_kv();
     void note_live_history(const std::vector<int32_t>& history);
 

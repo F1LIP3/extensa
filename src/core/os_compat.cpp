@@ -1,7 +1,6 @@
 #include "extensa/core/os_compat.hpp"
 
 #include <cerrno>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -15,6 +14,34 @@
 #endif
 
 namespace extensa::os_compat {
+
+namespace {
+
+std::string strip_trailing_separators(const std::string& path) {
+    std::string out = path;
+    while (out.size() > 1u && (out.back() == '/' || out.back() == '\\')) {
+#ifdef _WIN32
+        if (out.size() == 3u && out[1] == ':') break;
+#endif
+        out.pop_back();
+    }
+    return out;
+}
+
+bool parse_strict_unsigned_digits(std::string_view sv, uint64_t& out) {
+    if (sv.empty()) return false;
+    uint64_t val = 0u;
+    for (const char ch : sv) {
+        if (ch < '0' || ch > '9') return false;
+        const uint64_t digit = static_cast<uint64_t>(ch - '0');
+        if (val > (std::numeric_limits<uint64_t>::max() - digit) / 10u) return false;
+        val = val * 10u + digit;
+    }
+    out = val;
+    return true;
+}
+
+}  // namespace
 
 #ifndef _WIN32
 
@@ -82,30 +109,6 @@ bool default_query_free_space(const std::string& dir, uint64_t& out_avail_bytes)
     return true;
 }
 
-void remove_stale_tmp_files_in_dir(const std::string& dir) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    if (!fs::is_directory(dir, ec)) return;
-    for (const auto& ent : fs::directory_iterator(dir, ec)) {
-        if (!ent.is_regular_file(ec)) continue;
-        const std::string name = ent.path().filename().string();
-        const size_t pos = name.find(".tmp.");
-        if (pos == std::string::npos) continue;
-        const size_t pid_start = pos + 5;
-        size_t pid_end = pid_start;
-        while (pid_end < name.size() && name[pid_end] >= '0' && name[pid_end] <= '9') ++pid_end;
-        if (pid_end == pid_start) continue;
-        const std::string pid_str = name.substr(pid_start, pid_end - pid_start);
-        errno = 0;
-        const long pid = std::strtol(pid_str.c_str(), nullptr, 10);
-        if (errno == ERANGE || pid > static_cast<long>(std::numeric_limits<pid_t>::max())) continue;
-        if (pid <= 0 || (::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH)) {
-            std::error_code rec;
-            fs::remove(ent.path(), rec);
-        }
-    }
-}
-
 void fsync_directory(const std::string& dir) {
     const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd >= 0) {
@@ -153,23 +156,76 @@ bool default_query_free_space(const std::string& dir, uint64_t& out_avail_bytes)
     return true;
 }
 
-void remove_stale_tmp_files_in_dir(const std::string& dir) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    if (!fs::is_directory(dir, ec)) return;
-    for (const auto& ent : fs::directory_iterator(dir, ec)) {
-        if (!ent.is_regular_file(ec)) continue;
-        const std::string name = ent.path().filename().string();
-        if (name.find(".tmp.") != std::string::npos) {
-            std::error_code rec;
-            fs::remove(ent.path(), rec);
-        }
-    }
-}
-
 void fsync_directory(const std::string&) {}
 
 #endif  // _WIN32
+
+bool parse_recognized_tmp_filename(std::string_view name,
+                                   std::span<const std::string_view> recognized_base_suffixes,
+                                   int64_t* out_pid) {
+    if (recognized_base_suffixes.empty()) return false;
+    constexpr std::string_view kTmpMarker = ".tmp.";
+    const size_t pos = name.find(kTmpMarker);
+    if (pos == std::string_view::npos || pos == 0u) return false;
+
+    const std::string_view base = name.substr(0u, pos);
+    bool base_ok = false;
+    for (const std::string_view suffix : recognized_base_suffixes) {
+        if (!suffix.empty() && base.size() > suffix.size() &&
+            base.compare(base.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            base_ok = true;
+            break;
+        }
+    }
+    if (!base_ok) return false;
+
+    const std::string_view rest = name.substr(pos + kTmpMarker.size());
+    const size_t dot = rest.find('.');
+    if (dot == std::string_view::npos || dot == 0u || dot + 1u >= rest.size()) return false;
+
+    const std::string_view pid_sv = rest.substr(0u, dot);
+    const std::string_view seq_sv = rest.substr(dot + 1u);
+
+    uint64_t pid_u64 = 0u;
+    uint64_t seq_u64 = 0u;
+    if (!parse_strict_unsigned_digits(pid_sv, pid_u64) ||
+        !parse_strict_unsigned_digits(seq_sv, seq_u64)) {
+        return false;
+    }
+    if (pid_u64 > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+    if (out_pid) *out_pid = static_cast<int64_t>(pid_u64);
+    return true;
+}
+
+void remove_stale_tmp_files_in_dir(const std::string& dir,
+                                   std::span<const std::string_view> recognized_base_suffixes) {
+    if (dir.empty() || recognized_base_suffixes.empty()) return;
+    namespace fs = std::filesystem;
+    const std::string clean_dir = strip_trailing_separators(dir);
+    std::error_code ec;
+    const auto dir_st = fs::symlink_status(clean_dir, ec);
+    if (ec || fs::is_symlink(dir_st) || !fs::is_directory(dir_st)) return;
+    for (const auto& ent : fs::directory_iterator(clean_dir, ec)) {
+        if (ec) break;
+        std::error_code st_ec;
+        const auto est = ent.symlink_status(st_ec);
+        if (st_ec || fs::is_symlink(est) || !fs::is_regular_file(est)) continue;
+        const std::string name = ent.path().filename().string();
+#ifndef _WIN32
+        int64_t pid = 0;
+        if (!parse_recognized_tmp_filename(name, recognized_base_suffixes, &pid)) continue;
+        if (pid > static_cast<int64_t>(std::numeric_limits<pid_t>::max())) continue;
+        if (pid <= 0 || (::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH)) {
+            std::error_code rec;
+            fs::remove(ent.path(), rec);
+        }
+#else
+        if (!parse_recognized_tmp_filename(name, recognized_base_suffixes, nullptr)) continue;
+        std::error_code rec;
+        fs::remove(ent.path(), rec);
+#endif
+    }
+}
 
 bool get_file_stat(const std::string& path, uint64_t& out_size, int64_t& out_mtime_ns) {
     return stat_regular_file(path, out_size, out_mtime_ns) == FileStatResult::Ok;

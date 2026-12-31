@@ -13,6 +13,7 @@
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -149,7 +150,10 @@ bool PrefixLogitCache::save_to_disk(const std::string& dir,
     if (dir.empty() || tokens.empty() || logits == nullptr || vocab_size == 0u) return true;
     const uint64_t h = hash_token_prefix(tokens.data(), tokens.size());
     const std::string final_path = logit_sidecar_path(dir, fingerprint, kv_mode, h, tokens.size());
-    const std::string tmp_path = final_path + ".tmp";
+    static std::atomic<uint64_t> s_exlg_tmp_seq{0u};
+    const uint64_t seq = s_exlg_tmp_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const std::string tmp_path =
+        final_path + ".tmp." + std::to_string(compat::current_pid()) + "." + std::to_string(seq);
 
     FastHash64 csum(0x517cc1b727220a95ull);
     csum.update_pod(fingerprint);

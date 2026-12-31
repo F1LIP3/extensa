@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <numeric>
@@ -1514,7 +1515,7 @@ void run_redteam_regression_tests() {
         EXTENSA_ASSERT(coord.flush_for_idle_sleep(&ops, err, &flushed));
         EXTENSA_ASSERT(coord.stats().disk_enabled && coord.stats().disk_checkpoints >= 1u && coord.stats().disk_bytes > 0u);
 
-        coord.clear(/*clear_disk=*/true);
+        EXTENSA_ASSERT_MSG(coord.clear(/*clear_disk=*/true, &err), err.c_str());
         const auto st_cleared = coord.stats();
         EXTENSA_ASSERT(st_cleared.disk_enabled);          // disk cache stays enabled!
         EXTENSA_ASSERT(st_cleared.disk_checkpoints == 0u);
@@ -1540,14 +1541,102 @@ void run_redteam_regression_tests() {
         EXTENSA_ASSERT(coord.stats().disk_enabled && coord.stats().disk_checkpoints == 1u);
 
         // Drop RAM only (clear_disk=false) -> fresh_toks MUST hit RadixNvme!
-        coord.clear(/*clear_disk=*/false);
+        EXTENSA_ASSERT_MSG(coord.clear(/*clear_disk=*/false, &err), err.c_str());
         std::vector<int32_t> probe_fresh = fresh_toks;
         probe_fresh.push_back(888);
         kit::PrefixLookupResult nvme_res;
         EXTENSA_ASSERT(coord.lookup_and_restore(probe_fresh, false, ops, nvme_res, err, {}, false));
         EXTENSA_ASSERT(nvme_res.mode == kit::PrefixCacheHitMode::RadixNvme && nvme_res.matched_tokens == 1024u);
         EXTENSA_ASSERT(eng.gdp_state.front() == 0xEEu);
+
+        // Disk clear failure propagation: replace pages/ with an invalid obstacle -> PrefixCacheCoordinator::clear(true, &err)
+        // MUST return false with non-empty err AND reset disk bookkeeping to 0, then succeed on retry once fixed!
+        {
+            namespace fs = std::filesystem;
+            const fs::path pages_path = dir.path() / "pages";
+            const fs::path pages_saved = dir.path() / "pages-saved";
+            fs::rename(pages_path, pages_saved);
+#ifndef _WIN32
+            const fs::path sym_target = dir.path() / "outside-target";
+            fs::create_directories(sym_target);
+            fs::create_directory_symlink(sym_target, pages_path);
+#else
+            std::ofstream(pages_path, std::ios::binary) << "not-a-dir";
+#endif
+            std::string cerr;
+            EXTENSA_ASSERT(!coord.clear(/*clear_disk=*/true, &cerr));
+            EXTENSA_ASSERT(!cerr.empty());
+            const auto st_fail = coord.stats();
+            EXTENSA_ASSERT(st_fail.disk_enabled);
+            EXTENSA_ASSERT(st_fail.disk_checkpoints == 0u);
+            EXTENSA_ASSERT(st_fail.disk_bytes == 0u);
+
+            // Remove obstacle, restore real pages/, and verify retry succeeds cleanly.
+            fs::remove(pages_path);
+            fs::rename(pages_saved, pages_path);
+            cerr.clear();
+            EXTENSA_ASSERT_MSG(coord.clear(/*clear_disk=*/true, &cerr), cerr.c_str());
+            EXTENSA_ASSERT(coord.stats().disk_enabled && coord.stats().disk_checkpoints == 0u &&
+                           coord.stats().disk_bytes == 0u);
+            for (const auto& ent : fs::directory_iterator(dir.path())) {
+                EXTENSA_ASSERT(ent.path().extension() != ".ecpk");
+            }
+            for (const auto& ent : fs::directory_iterator(pages_path)) {
+                EXTENSA_ASSERT(ent.path().extension() != ".kvpg");
+            }
+        }
         coord.close();
+
+        // Also verify Mistral5CacheAdapter::clear(true, &err) propagates disk clear failure & retry cleanly!
+        {
+            namespace fs = std::filesystem;
+            extensa::tests::TempDir adir("extensa-m5-adapter-clear-prop");
+            Mistral5CacheConfig acfg = ccfg;
+            acfg.disk_opts.dir = adir.path().string();
+            Mistral5StateOps asops{};
+            asops.ctx = &eng;
+            asops.capture_gdp_state = [](void* raw, std::vector<uint8_t>& out, std::string&) -> bool {
+                out = static_cast<SimEngine*>(raw)->gdp_state;
+                return true;
+            };
+            asops.restore_gdp_state = [](void* raw, const uint8_t* s, uint64_t n, int32_t pos, std::string&) -> bool {
+                auto* e = static_cast<SimEngine*>(raw);
+                e->gdp_state.assign(s, s + n);
+                e->pos = pos;
+                return true;
+            };
+            Mistral5CacheAdapter adapter;
+            EXTENSA_ASSERT_MSG(adapter.configure(acfg, &pager, asops, err,
+                                                 [](const std::string&, uint64_t& avail) {
+                                                     avail = 16ull << 30;
+                                                     return true;
+                                                 }),
+                               err.c_str());
+            EXTENSA_ASSERT(pager.ensure_pages(1u, err));
+            EXTENSA_ASSERT(pager.import_packed_page(0u, pg_fresh.data(), pg_bytes, err));
+            adapter.note_live_history(fresh_toks);
+            uint32_t aflushed = 0u;
+            EXTENSA_ASSERT(adapter.flush_for_idle_sleep(err, &aflushed) && aflushed == 1u);
+            EXTENSA_ASSERT(adapter.radix_cache_stats().disk_checkpoints == 1u);
+
+            const fs::path apages = adir.path() / "pages";
+            const fs::path apages_saved = adir.path() / "pages-saved";
+            fs::rename(apages, apages_saved);
+            {
+                std::ofstream(apages, std::ios::binary) << "not-a-directory";
+            }
+            std::string acerr;
+            EXTENSA_ASSERT(!adapter.clear(/*clear_disk=*/true, &acerr));
+            EXTENSA_ASSERT(!acerr.empty());
+            EXTENSA_ASSERT(adapter.radix_cache_stats().disk_checkpoints == 0u);
+            EXTENSA_ASSERT(adapter.radix_cache_stats().disk_bytes == 0u);
+
+            fs::remove(apages);
+            fs::rename(apages_saved, apages);
+            acerr.clear();
+            EXTENSA_ASSERT_MSG(adapter.clear(/*clear_disk=*/true, &acerr), acerr.c_str());
+            adapter.close();
+        }
     }
 
     // --- Step 2A: DsaKvView Fp8_528_Split + has_host_pages + Mistral5CacheAdapter dflash_ring_bytes ---

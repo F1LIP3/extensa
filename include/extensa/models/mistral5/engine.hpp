@@ -562,7 +562,7 @@ class Mistral5Engine {
     Mistral5KvPagerStats kv_pager_stats() const noexcept {
         return kv_pager_active_ ? kv_pager_.stats() : Mistral5KvPagerStats{};
     }
-    void clear_prefix_cache(bool clear_disk = false);
+    bool clear_prefix_cache(bool clear_disk = false, std::string* err = nullptr);
     bool apply_guardrails_pressure(const GuardrailDecision& gd, std::string& err);
     bool prefill_multimodal_cached(const std::vector<int32_t>& prompt_ids,
                                    const std::vector<RgbImage>& images,

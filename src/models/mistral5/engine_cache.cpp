@@ -52,8 +52,8 @@ void Mistral5CacheAdapter::close() {
     mtp_in_pages_ = false;
 }
 
-void Mistral5CacheAdapter::clear(bool clear_disk) {
-    coord_.clear(clear_disk);
+bool Mistral5CacheAdapter::clear(bool clear_disk, std::string* err) {
+    return coord_.clear(clear_disk, err);
 }
 
 void Mistral5CacheAdapter::invalidate_live_kv() {

@@ -83,7 +83,7 @@ jobs:
               echo "::error::tag $GITHUB_REF_NAME but ./build/extensa --version reports '$got': bump kExtensaVersion in include/extensa/version.hpp"
               exit 1
             fi
-            inst_tag=$(sed -n 's/^[[:space:]]*tag=\${EXTENSA_TAG:-\([^}]*\)}$/\1/p' install.sh | head -n 1)
+            inst_tag=$(tr -d '\r' < install.sh | sed -n 's/^[[:space:]]*tag=\${EXTENSA_TAG:-\([^}]*\)}$/\1/p' | head -n 1)
             if [ "$inst_tag" != "$GITHUB_REF_NAME" ]; then
               echo "::error::tag $GITHUB_REF_NAME but install.sh defaults EXTENSA_TAG to '${inst_tag:-<missing>}': update tag=\${EXTENSA_TAG:-$GITHUB_REF_NAME} in install.sh"
               exit 1
@@ -255,7 +255,7 @@ jobs:
               echo "::error::tag $GITHUB_REF_NAME but ./build/extensa.exe --version reports '$got': bump kExtensaVersion in include/extensa/version.hpp"
               exit 1
             fi
-            inst_tag=$(sed -n 's/^[[:space:]]*tag=\${EXTENSA_TAG:-\([^}]*\)}$/\1/p' install.sh | head -n 1)
+            inst_tag=$(tr -d '\r' < install.sh | sed -n 's/^[[:space:]]*tag=\${EXTENSA_TAG:-\([^}]*\)}$/\1/p' | head -n 1)
             if [ "$inst_tag" != "$GITHUB_REF_NAME" ]; then
               echo "::error::tag $GITHUB_REF_NAME but install.sh defaults EXTENSA_TAG to '${inst_tag:-<missing>}': update tag=\${EXTENSA_TAG:-$GITHUB_REF_NAME} in install.sh"
               exit 1

@@ -1989,13 +1989,14 @@ PixtralVisionStats Mistral5Engine::vision_stats() const {
     return vision_->stats();
 }
 
-void Mistral5Engine::clear_prefix_cache(bool clear_disk) {
-    if (cache_adapter_active_) {
-        cache_adapter_.clear(clear_disk);
-    }
+bool Mistral5Engine::clear_prefix_cache(bool clear_disk, std::string* err) {
     if (vision_) {
         vision_->cache().clear();
     }
+    if (cache_adapter_active_) {
+        return cache_adapter_.clear(clear_disk, err);
+    }
+    return true;
 }
 
 bool Mistral5Engine::apply_guardrails_pressure(const GuardrailDecision& gd, std::string& err) {
@@ -2006,7 +2007,7 @@ bool Mistral5Engine::apply_guardrails_pressure(const GuardrailDecision& gd, std:
         }
     }
     if (gd.drop_non_root_radix && cache_adapter_active_) {
-        cache_adapter_.clear(/*clear_disk=*/false);
+        (void) cache_adapter_.clear(/*clear_disk=*/false);
     }
     if (gd.trim_vision_lru_to_one && vision_) {
         vision_->cache().trim_to(1u);

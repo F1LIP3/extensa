@@ -116,7 +116,7 @@ public:
                    DiskPrefixCache::FreeSpaceFn free_space_fn = {});
 
     void close();
-    void clear(bool clear_disk = false);
+    bool clear(bool clear_disk = false, std::string* err = nullptr);
 
     // Advance live KV epoch and drop stale `state_only_live_kv` anchors (call on reset or branch switch).
     void invalidate_live_kv();

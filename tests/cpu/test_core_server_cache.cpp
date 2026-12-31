@@ -6,6 +6,7 @@
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/core/json.hpp"
 #include "extensa/core/memory.hpp"
+#include "extensa/core/os_compat.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/server/anthropic_protocol.hpp"
 #include "extensa/server/http_server.hpp"
@@ -43,6 +44,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <string_view>
 #include <string>
 #include <thread>
 #include <vector>
@@ -61,6 +63,7 @@
 #include <mutex>
 #ifndef _WIN32
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 using extensa::tests::ScopedEnv;
@@ -1754,28 +1757,116 @@ void test_disk_prefix_cache() {
             dc_reopen.close();
         }
 
-        // Case D: Unrelated files in cache root and pages/ MUST be preserved across open(), clear(),
-        // and clear_directory_recognized_files(); symlinked pages/ MUST be rejected with zero deletions!
+        // Case D: Unrelated files (including unrelated .tmp.* files) in cache root and pages/ MUST be preserved
+        // across open(), loaded clear(), unloaded clear (open+clear+close), and clear_directory_recognized_files();
+        // genuine stale cache temp files (.ecpk/.exlg/.kvpg + .tmp.<pid>.<seq>) ARE cleaned up on open().
         {
+            // Direct unit test of os_compat::parse_recognized_tmp_filename (shared Linux + Windows matching logic).
+            {
+                static constexpr std::string_view kRootSfx[] = {".ecpk", ".exlg"};
+                static constexpr std::string_view kPageSfx[] = {".kvpg"};
+                int64_t parsed_pid = -1;
+
+                // Recognized root & page temp files match strictly.
+                EXTENSA_ASSERT(os_compat::parse_recognized_tmp_filename(
+                    "ckpt-dead.ecpk.tmp.99999999.1", kRootSfx, &parsed_pid));
+                EXTENSA_ASSERT(parsed_pid == 99999999);
+                EXTENSA_ASSERT(os_compat::parse_recognized_tmp_filename(
+                    "logits_dead.exlg.tmp.99999999.42", kRootSfx, &parsed_pid));
+                EXTENSA_ASSERT(parsed_pid == 99999999);
+                EXTENSA_ASSERT(os_compat::parse_recognized_tmp_filename(
+                    "ckpt-zero.ecpk.tmp.0.1", kRootSfx, &parsed_pid));
+                EXTENSA_ASSERT(parsed_pid == 0);
+                EXTENSA_ASSERT(os_compat::parse_recognized_tmp_filename(
+                    "0123456789abcdef-8192.kvpg.tmp.99999999.1", kPageSfx, &parsed_pid));
+                EXTENSA_ASSERT(parsed_pid == 99999999);
+
+                // Unrelated user files containing ".tmp." MUST NEVER match (Windows or Linux).
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename("keep.tmp.txt", kRootSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename("keep.tmp.txt", kPageSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename("keep.tmp.99999999.1", kRootSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename("keep.tmp.99999999.1", kPageSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename("notes.txt.tmp.99999999.1", kRootSfx));
+
+                // Wrong directory suffix, missing stem, malformed pid/seq, trailing chars, or empty suffix list fail.
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename(
+                    "0123456789abcdef-8192.kvpg.tmp.99999999.1", kRootSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename(
+                    "ckpt-dead.ecpk.tmp.99999999.1", kPageSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename(".ecpk.tmp.99999999.1", kRootSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename(".exlg.tmp.99999999.1", kRootSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename(".kvpg.tmp.99999999.1", kPageSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename("ckpt-dead.ecpk.tmp.99999999", kRootSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename("ckpt-dead.ecpk.tmp.99999999.", kRootSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename("ckpt-dead.ecpk.tmp..1", kRootSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename("ckpt-dead.ecpk.tmp.99999999.1.bak", kRootSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename("ckpt-dead.ecpk.tmp.-1.1", kRootSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename("ckpt-dead.ecpk.tmp.abc.1", kRootSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename(
+                    "ckpt-dead.ecpk.tmp.999999999999999999999999999.1", kRootSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename(
+                    "foo.tmp.bar.ecpk.tmp.99999999.1", kRootSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename("ckpt-dead.ecpk", kRootSfx));
+                EXTENSA_ASSERT(!os_compat::parse_recognized_tmp_filename(
+                    "ckpt-dead.ecpk.tmp.99999999.1", std::span<const std::string_view>{}));
+            }
+
             const fs::path keep_root = rec_dir / "keep.txt";
             const fs::path keep_page = rec_dir / "pages" / "keep.txt";
+            const fs::path keep_root_tmp_txt = rec_dir / "keep.tmp.txt";
+            const fs::path keep_root_tmp_num = rec_dir / "keep.tmp.99999999.1";
+            const fs::path keep_page_tmp_txt = rec_dir / "pages" / "keep.tmp.txt";
+            const fs::path keep_page_tmp_num = rec_dir / "pages" / "keep.tmp.99999999.1";
+            const fs::path stale_ecpk_tmp = rec_dir / "ckpt-stale.ecpk.tmp.99999999.1";
+            const fs::path stale_exlg_tmp = rec_dir / "logits-stale.exlg.tmp.99999999.1";
+            const fs::path stale_kvpg_tmp = rec_dir / "pages" / "0123456789abcdef-8192.kvpg.tmp.99999999.1";
             const fs::path sidecar_exlg = rec_dir / "sidecar-test.exlg";
+#ifndef _WIN32
+            const fs::path live_ecpk_tmp =
+                rec_dir / ("ckpt-live.ecpk.tmp." + std::to_string(compat::current_pid()) + ".1");
+            const fs::path sym_target = root / "tmp-symlink-target.txt";
+            const fs::path sym_ecpk_tmp = rec_dir / "ckpt-sym.ecpk.tmp.99999999.1";
+#endif
             {
                 std::ofstream(keep_root, std::ios::binary) << "do-not-delete-root";
                 std::ofstream(keep_page, std::ios::binary) << "do-not-delete-page";
+                std::ofstream(keep_root_tmp_txt, std::ios::binary) << "keep-root-tmp-txt";
+                std::ofstream(keep_root_tmp_num, std::ios::binary) << "keep-root-tmp-num";
+                std::ofstream(keep_page_tmp_txt, std::ios::binary) << "keep-page-tmp-txt";
+                std::ofstream(keep_page_tmp_num, std::ios::binary) << "keep-page-tmp-num";
+                std::ofstream(stale_ecpk_tmp, std::ios::binary) << "stale-ecpk";
+                std::ofstream(stale_exlg_tmp, std::ios::binary) << "stale-exlg";
+                std::ofstream(stale_kvpg_tmp, std::ios::binary) << "stale-kvpg";
                 std::ofstream(sidecar_exlg, std::ios::binary) << "sidecar-data";
+#ifndef _WIN32
+                std::ofstream(live_ecpk_tmp, std::ios::binary) << "live-pid-ecpk";
+                std::ofstream(sym_target, std::ios::binary) << "outside-symlink-target";
+                fs::create_symlink(sym_target, sym_ecpk_tmp);
+#endif
             }
 
-            // open() orphan sweep must preserve pages/keep.txt and keep.txt.
+            // open() sweeps genuine stale cache temp files while preserving unrelated .tmp.* files,
+            // live-PID temp files, and symlinks!
             DiskPrefixCache dc_safe;
             EXTENSA_ASSERT_MSG(dc_safe.open(opts, ctx, err, abundant_space), err.c_str());
             EXTENSA_ASSERT(fs::exists(keep_root) && fs::exists(keep_page));
+            EXTENSA_ASSERT(fs::exists(keep_root_tmp_txt) && fs::exists(keep_root_tmp_num));
+            EXTENSA_ASSERT(fs::exists(keep_page_tmp_txt) && fs::exists(keep_page_tmp_num));
+            EXTENSA_ASSERT(!fs::exists(stale_ecpk_tmp));
+            EXTENSA_ASSERT(!fs::exists(stale_exlg_tmp));
+            EXTENSA_ASSERT(!fs::exists(stale_kvpg_tmp));
+#ifndef _WIN32
+            EXTENSA_ASSERT(fs::exists(live_ecpk_tmp));
+            EXTENSA_ASSERT(fs::is_symlink(fs::symlink_status(sym_ecpk_tmp)) && fs::exists(sym_target));
+#endif
             EXTENSA_ASSERT(dc_safe.matching_checkpoint_count() == 1u);
 
-            // clear() deletes recognized .ecpk, .exlg, and pages/*.kvpg, preserving keep.txt in both dirs.
+            // Loaded clear() deletes recognized .ecpk, .exlg, and pages/*.kvpg, preserving all keep.* files.
             err.clear();
             EXTENSA_ASSERT_MSG(dc_safe.clear(&err), err.c_str());
             EXTENSA_ASSERT(fs::exists(keep_root) && fs::exists(keep_page));
+            EXTENSA_ASSERT(fs::exists(keep_root_tmp_txt) && fs::exists(keep_root_tmp_num));
+            EXTENSA_ASSERT(fs::exists(keep_page_tmp_txt) && fs::exists(keep_page_tmp_num));
             EXTENSA_ASSERT(!fs::exists(sidecar_exlg));
             EXTENSA_ASSERT(dc_safe.matching_checkpoint_count() == 0u && dc_safe.unique_page_count() == 0u);
             for (const auto& ent : fs::directory_iterator(rec_dir)) {
@@ -1787,10 +1878,34 @@ void test_disk_prefix_cache() {
             }
             dc_safe.close();
 
-            // Direct clear_directory_recognized_files() removes recognized files and preserves unrelated files.
+            // Unloaded clear (open + clear + close) & direct clear_directory_recognized_files() also preserve
+            // keep.tmp.txt and keep.tmp.99999999.1 in both root and pages/, while removing recognized files.
             const fs::path extra_ecpk = rec_dir / "orphan.ecpk";
             const fs::path extra_exlg = rec_dir / "orphan.exlg";
             const fs::path extra_kvpg = rec_dir / "pages" / "0123456789abcdef-16.kvpg";
+            {
+                std::ofstream(extra_ecpk, std::ios::binary) << "ecpk";
+                std::ofstream(extra_exlg, std::ios::binary) << "exlg";
+                std::ofstream(extra_kvpg, std::ios::binary) << "kvpg";
+                std::ofstream(stale_ecpk_tmp, std::ios::binary) << "stale-ecpk-2";
+                std::ofstream(stale_exlg_tmp, std::ios::binary) << "stale-exlg-2";
+                std::ofstream(stale_kvpg_tmp, std::ios::binary) << "stale-kvpg-2";
+            }
+            {
+                DiskPrefixCache dc_unloaded;
+                DiskPrefixCacheContext any_ctx{};
+                any_ctx.check_dflash_bytes = false;
+                err.clear();
+                EXTENSA_ASSERT_MSG(dc_unloaded.open(opts, any_ctx, err, abundant_space), err.c_str());
+                EXTENSA_ASSERT_MSG(dc_unloaded.clear(&err), err.c_str());
+                dc_unloaded.close();
+            }
+            EXTENSA_ASSERT(!fs::exists(extra_ecpk) && !fs::exists(extra_exlg) && !fs::exists(extra_kvpg));
+            EXTENSA_ASSERT(!fs::exists(stale_ecpk_tmp) && !fs::exists(stale_exlg_tmp) && !fs::exists(stale_kvpg_tmp));
+            EXTENSA_ASSERT(fs::exists(keep_root) && fs::exists(keep_page));
+            EXTENSA_ASSERT(fs::exists(keep_root_tmp_txt) && fs::exists(keep_root_tmp_num));
+            EXTENSA_ASSERT(fs::exists(keep_page_tmp_txt) && fs::exists(keep_page_tmp_num));
+
             {
                 std::ofstream(extra_ecpk, std::ios::binary) << "ecpk";
                 std::ofstream(extra_exlg, std::ios::binary) << "exlg";
@@ -1803,6 +1918,52 @@ void test_disk_prefix_cache() {
             EXTENSA_ASSERT(pages_removed == 1u);
             EXTENSA_ASSERT(!fs::exists(extra_ecpk) && !fs::exists(extra_exlg) && !fs::exists(extra_kvpg));
             EXTENSA_ASSERT(fs::exists(keep_root) && fs::exists(keep_page));
+            EXTENSA_ASSERT(fs::exists(keep_root_tmp_txt) && fs::exists(keep_root_tmp_num));
+            EXTENSA_ASSERT(fs::exists(keep_page_tmp_txt) && fs::exists(keep_page_tmp_num));
+#ifndef _WIN32
+            fs::remove(live_ecpk_tmp);
+            fs::remove(sym_ecpk_tmp);
+#endif
+        }
+
+        // Case F (cross-platform): Failed DiskPrefixCache::clear(&err) MUST return false with non-empty err AND still
+        // reset all in-memory index/refcount/byte counters to 0, and a subsequent retry via clear(&err) MUST succeed!
+        {
+            const fs::path fail_xplat = root / "cache-clear-fail-xplat";
+            DiskPrefixCacheOptions xopts = opts;
+            xopts.dir = fail_xplat.string();
+            DiskPrefixCache dc_xfail;
+            err.clear();
+            EXTENSA_ASSERT_MSG(dc_xfail.open(xopts, ctx, err, abundant_space), err.c_str());
+
+            bool saved_x = false;
+            EXTENSA_ASSERT_MSG(dc_xfail.save(*cp_base, err, &saved_x) && saved_x, err.c_str());
+            dc_xfail.track_prompt(tok_base);
+            EXTENSA_ASSERT(dc_xfail.matching_checkpoint_count() == 1u && dc_xfail.unique_page_count() == 2u &&
+                           dc_xfail.total_disk_bytes() > 0u);
+
+            const fs::path saved_xpages = root / "cache-clear-fail-xplat-pages-bak";
+            fs::rename(fail_xplat / "pages", saved_xpages);
+            {
+                std::ofstream(fail_xplat / "pages", std::ios::binary) << "not-a-directory";
+            }
+            err.clear();
+            EXTENSA_ASSERT(!dc_xfail.clear(&err));
+            EXTENSA_ASSERT(!err.empty());
+            EXTENSA_ASSERT(dc_xfail.enabled());
+            EXTENSA_ASSERT(dc_xfail.matching_checkpoint_count() == 0u && dc_xfail.total_file_count() == 0u);
+            EXTENSA_ASSERT(dc_xfail.unique_page_count() == 0u);
+            EXTENSA_ASSERT(dc_xfail.manifest_disk_bytes() == 0u && dc_xfail.page_disk_bytes() == 0u &&
+                           dc_xfail.total_disk_bytes() == 0u);
+            EXTENSA_ASSERT(dc_xfail.committed_prompt().empty() && dc_xfail.pending_prompt().empty());
+
+            fs::remove(fail_xplat / "pages");
+            fs::rename(saved_xpages, fail_xplat / "pages");
+            const uint64_t gc_before = dc_xfail.pages_gc_deleted_count();
+            err.clear();
+            EXTENSA_ASSERT_MSG(dc_xfail.clear(&err), err.c_str());
+            EXTENSA_ASSERT(dc_xfail.pages_gc_deleted_count() == gc_before + 2u);
+            dc_xfail.close();
         }
 
 #ifndef _WIN32
@@ -1849,6 +2010,124 @@ void test_disk_prefix_cache() {
             EXTENSA_ASSERT(!dc_live.clear(&err));
             EXTENSA_ASSERT(!err.empty());
             EXTENSA_ASSERT(fs::exists(victim_kvpg) && fs::exists(victim_txt));
+            // Also verify symlinked cache root (even with trailing slash) is rejected by open() and
+            // remove_stale_tmp_files_in_dir() without deleting anything inside the symlink target!
+            const fs::path sym_root = root / "cache-symlink-root";
+            const fs::path outside_tmp = outside_dir / "victim.ecpk.tmp.99999999.1";
+            {
+                std::ofstream(outside_tmp, std::ios::binary) << "victim-tmp";
+            }
+            fs::create_directory_symlink(outside_dir, sym_root);
+            {
+                DiskPrefixCacheOptions sym_root_opts = opts;
+                sym_root_opts.dir = sym_root.string() + "/";
+                DiskPrefixCache dc_sym_root;
+                err.clear();
+                EXTENSA_ASSERT(!dc_sym_root.open(sym_root_opts, ctx, err, abundant_space));
+                EXTENSA_ASSERT(!err.empty());
+                EXTENSA_ASSERT(fs::exists(outside_tmp) && fs::exists(victim_kvpg) && fs::exists(victim_txt));
+
+                static constexpr std::string_view kRootSfx[] = {".ecpk", ".exlg"};
+                os_compat::remove_stale_tmp_files_in_dir(sym_root.string(), kRootSfx);
+                os_compat::remove_stale_tmp_files_in_dir(sym_root.string() + "/", kRootSfx);
+                EXTENSA_ASSERT(fs::exists(outside_tmp));
+            }
+
+            // Case F: Failed DiskPrefixCache::clear(&err) MUST return false with non-empty err AND still reset
+            // all in-memory index/refcount/byte counters to 0 (preventing stale bookkeeping on partial clear),
+            // and a subsequent retry via clear(&err) MUST succeed once the obstacle is resolved!
+            {
+                const fs::path fail_cache = root / "cache-clear-fail-retry";
+                DiskPrefixCacheOptions fail_opts = opts;
+                fail_opts.dir = fail_cache.string();
+                DiskPrefixCache dc_fail;
+                err.clear();
+                EXTENSA_ASSERT_MSG(dc_fail.open(fail_opts, ctx, err, abundant_space), err.c_str());
+
+                bool saved_fail = false;
+                EXTENSA_ASSERT_MSG(dc_fail.save(*cp_base, err, &saved_fail) && saved_fail, err.c_str());
+                dc_fail.track_prompt(tok_base);
+                std::vector<int32_t> pend_toks = tok_base;
+                pend_toks.push_back(77777);
+                dc_fail.track_pending_prompt(pend_toks);
+                EXTENSA_ASSERT(dc_fail.matching_checkpoint_count() == 1u);
+                EXTENSA_ASSERT(dc_fail.total_file_count() == 1u);
+                EXTENSA_ASSERT(dc_fail.unique_page_count() == 2u);
+                EXTENSA_ASSERT(dc_fail.manifest_disk_bytes() > 0u);
+                EXTENSA_ASSERT(dc_fail.page_disk_bytes() > 0u);
+                EXTENSA_ASSERT(dc_fail.total_disk_bytes() > 0u);
+                EXTENSA_ASSERT(!dc_fail.committed_prompt().empty() && !dc_fail.pending_prompt().empty());
+
+                // F1: Swap pages/ to a symlink -> clear(&err) fails closed on filesystem, resets all in-memory state.
+                const fs::path saved_pages = root / "cache-clear-fail-retry-pages-bak";
+                fs::rename(fail_cache / "pages", saved_pages);
+                fs::create_directory_symlink(outside_dir, fail_cache / "pages");
+                err.clear();
+                EXTENSA_ASSERT(!dc_fail.clear(&err));
+                EXTENSA_ASSERT(!err.empty());
+                EXTENSA_ASSERT(dc_fail.enabled());
+                EXTENSA_ASSERT(dc_fail.matching_checkpoint_count() == 0u);
+                EXTENSA_ASSERT(dc_fail.total_file_count() == 0u);
+                EXTENSA_ASSERT(dc_fail.unique_page_count() == 0u);
+                EXTENSA_ASSERT(dc_fail.manifest_disk_bytes() == 0u);
+                EXTENSA_ASSERT(dc_fail.page_disk_bytes() == 0u);
+                EXTENSA_ASSERT(dc_fail.total_disk_bytes() == 0u);
+                EXTENSA_ASSERT(dc_fail.committed_prompt().empty() && dc_fail.pending_prompt().empty());
+                EXTENSA_ASSERT(fs::exists(victim_kvpg) && fs::exists(victim_txt));
+
+                // Restore real pages/ and retry clear(&err) -> succeeds and removes remaining on-disk files.
+                fs::remove(fail_cache / "pages");
+                fs::rename(saved_pages, fail_cache / "pages");
+                const uint64_t gc_before_retry = dc_fail.pages_gc_deleted_count();
+                err.clear();
+                EXTENSA_ASSERT_MSG(dc_fail.clear(&err), err.c_str());
+                EXTENSA_ASSERT(dc_fail.pages_gc_deleted_count() == gc_before_retry + 2u);
+                for (const auto& ent : fs::directory_iterator(fail_cache)) {
+                    EXTENSA_ASSERT(ent.path().extension() != ".ecpk");
+                }
+                for (const auto& ent : fs::directory_iterator(fail_cache / "pages")) {
+                    EXTENSA_ASSERT(ent.path().extension() != ".kvpg");
+                }
+
+                // F2: Partial deletion failure (non-root only): make pages/ read-only so root .ecpk is deleted
+                // while pages/*.kvpg fails with EACCES -> clear() returns false, resets in-memory bookkeeping,
+                // and retry after chmod 0700 removes the residual .kvpg files cleanly!
+                if (::geteuid() != 0) {
+                    saved_fail = false;
+                    EXTENSA_ASSERT_MSG(dc_fail.save(*cp_base, err, &saved_fail) && saved_fail, err.c_str());
+                    EXTENSA_ASSERT(dc_fail.matching_checkpoint_count() == 1u && dc_fail.unique_page_count() == 2u);
+                    EXTENSA_ASSERT(::chmod((fail_cache / "pages").c_str(), 0500) == 0);
+                    err.clear();
+                    EXTENSA_ASSERT(!dc_fail.clear(&err));
+                    EXTENSA_ASSERT(!err.empty());
+                    EXTENSA_ASSERT(dc_fail.matching_checkpoint_count() == 0u);
+                    EXTENSA_ASSERT(dc_fail.total_file_count() == 0u);
+                    EXTENSA_ASSERT(dc_fail.unique_page_count() == 0u);
+                    EXTENSA_ASSERT(dc_fail.manifest_disk_bytes() == 0u && dc_fail.page_disk_bytes() == 0u &&
+                                   dc_fail.total_disk_bytes() == 0u);
+                    // Root .ecpk was already removed during the partial clear while pages/*.kvpg remain.
+                    size_t remaining_ecpk = 0u, remaining_kvpg = 0u;
+                    for (const auto& ent : fs::directory_iterator(fail_cache)) {
+                        if (ent.path().extension() == ".ecpk") ++remaining_ecpk;
+                    }
+                    for (const auto& ent : fs::directory_iterator(fail_cache / "pages")) {
+                        if (ent.path().extension() == ".kvpg") ++remaining_kvpg;
+                    }
+                    EXTENSA_ASSERT(remaining_ecpk == 0u && remaining_kvpg == 2u);
+
+                    EXTENSA_ASSERT(::chmod((fail_cache / "pages").c_str(), 0700) == 0);
+                    const uint64_t gc_before_f2 = dc_fail.pages_gc_deleted_count();
+                    err.clear();
+                    EXTENSA_ASSERT_MSG(dc_fail.clear(&err), err.c_str());
+                    EXTENSA_ASSERT(dc_fail.pages_gc_deleted_count() == gc_before_f2 + 2u);
+                    remaining_kvpg = 0u;
+                    for (const auto& ent : fs::directory_iterator(fail_cache / "pages")) {
+                        if (ent.path().extension() == ".kvpg") ++remaining_kvpg;
+                    }
+                    EXTENSA_ASSERT(remaining_kvpg == 0u);
+                }
+                dc_fail.close();
+            }
             dc_live.close();
         }
 #endif

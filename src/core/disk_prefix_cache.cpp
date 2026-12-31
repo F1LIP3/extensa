@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <string_view>
 #include <unordered_set>
 
 #ifndef _WIN32
@@ -43,6 +44,17 @@ bool is_strict_token_prefix(const std::vector<int32_t>& shorter, const std::vect
 bool has_filename_suffix(const std::string& name, const char* suffix, size_t suffix_len) {
     return name.size() > suffix_len &&
            name.compare(name.size() - suffix_len, suffix_len, suffix, suffix_len) == 0;
+}
+
+std::string strip_trailing_separators(const std::string& path) {
+    std::string out = path;
+    while (out.size() > 1u && (out.back() == '/' || out.back() == '\\')) {
+#ifdef _WIN32
+        if (out.size() == 3u && out[1] == ':') break;
+#endif
+        out.pop_back();
+    }
+    return out;
 }
 
 bool is_recognized_root_cache_filename(const std::string& name) {
@@ -182,9 +194,10 @@ bool DiskPrefixCache::clear_directory_recognized_files(const std::string& dir,
     if (out_pages_removed) *out_pages_removed = 0u;
     if (dir.empty()) return true;
     namespace fs = std::filesystem;
+    const std::string check_dir = strip_trailing_separators(dir);
 
     std::error_code dir_ec;
-    const auto dir_st = fs::symlink_status(dir, dir_ec);
+    const auto dir_st = fs::symlink_status(check_dir, dir_ec);
     if (dir_ec) {
         if (dir_ec == std::errc::no_such_file_or_directory || dir_ec == std::errc::not_a_directory) {
             return true;
@@ -203,7 +216,7 @@ bool DiskPrefixCache::clear_directory_recognized_files(const std::string& dir,
     }
 
     // Validate pages/ BEFORE deleting anything so a redirected symlink fails closed with zero deletions.
-    const fs::path pdir = fs::path(dir) / "pages";
+    const fs::path pdir = fs::path(check_dir) / "pages";
     std::error_code pst_ec;
     const auto pdir_st = fs::symlink_status(pdir, pst_ec);
     if (pst_ec && pst_ec != std::errc::no_such_file_or_directory && pst_ec != std::errc::not_a_directory) {
@@ -337,10 +350,7 @@ bool DiskPrefixCache::clear(std::string* err) {
     if (!enabled_) return true;
     std::string local_err;
     uint64_t pages_removed = 0u;
-    if (!clear_directory_recognized_files(opts_.dir, local_err, &pages_removed)) {
-        if (err) *err = std::move(local_err);
-        return false;
-    }
+    const bool ok = clear_directory_recognized_files(opts_.dir, local_err, &pages_removed);
     committed_prompt_.clear();
     pending_prompt_.clear();
     entries_.clear();
@@ -350,6 +360,10 @@ bool DiskPrefixCache::clear(std::string* err) {
     total_disk_bytes_ = 0;
     lru_seq_ = 0;
     pages_gc_deleted_ += pages_removed;
+    if (!ok) {
+        if (err) *err = std::move(local_err);
+        return false;
+    }
     return true;
 }
 
@@ -591,9 +605,14 @@ bool DiskPrefixCache::open(const DiskPrefixCacheOptions& opts,
 
     namespace fs = std::filesystem;
     std::error_code ec;
+    const std::string check_dir = strip_trailing_separators(opts_.dir);
     {
         std::error_code dst_ec;
-        const auto dst_st = fs::symlink_status(opts_.dir, dst_ec);
+        const auto dst_st = fs::symlink_status(check_dir, dst_ec);
+        if (dst_ec && dst_ec != std::errc::no_such_file_or_directory && dst_ec != std::errc::not_a_directory) {
+            err = "cannot inspect prefix cache directory '" + opts_.dir + "': " + dst_ec.message();
+            return false;
+        }
         if (!dst_ec && dst_st.type() != fs::file_type::not_found) {
             if (fs::is_symlink(dst_st)) {
                 err = "prefix cache directory '" + opts_.dir + "' must not be a symlink";
@@ -605,7 +624,7 @@ bool DiskPrefixCache::open(const DiskPrefixCacheOptions& opts,
             }
         }
     }
-    fs::create_directories(opts_.dir, ec);
+    fs::create_directories(check_dir, ec);
     if (ec) {
         err = "cannot create prefix cache directory '" + opts_.dir + "': " + ec.message();
         return false;
@@ -614,6 +633,10 @@ bool DiskPrefixCache::open(const DiskPrefixCacheOptions& opts,
     {
         std::error_code pst_ec;
         const auto pst_st = fs::symlink_status(pdir, pst_ec);
+        if (pst_ec && pst_ec != std::errc::no_such_file_or_directory && pst_ec != std::errc::not_a_directory) {
+            err = "cannot inspect prefix cache pages directory '" + pdir + "': " + pst_ec.message();
+            return false;
+        }
         if (!pst_ec && pst_st.type() != fs::file_type::not_found) {
             if (fs::is_symlink(pst_st)) {
                 err = "prefix cache pages directory '" + pdir + "' must not be a symlink";
@@ -633,7 +656,7 @@ bool DiskPrefixCache::open(const DiskPrefixCacheOptions& opts,
 #ifndef _WIN32
     {
         struct stat dst{};
-        if (::lstat(opts_.dir.c_str(), &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != ::geteuid()) {
+        if (::lstat(check_dir.c_str(), &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != ::geteuid()) {
             err = "prefix cache directory '" + opts_.dir + "' must be a directory owned by current user";
             return false;
         }
@@ -642,9 +665,9 @@ bool DiskPrefixCache::open(const DiskPrefixCacheOptions& opts,
             err = "prefix cache pages directory '" + pdir + "' must be a directory owned by current user";
             return false;
         }
-        (void) ::chmod(opts_.dir.c_str(), 0700);
+        (void) ::chmod(check_dir.c_str(), 0700);
         (void) ::chmod(pdir.c_str(), 0700);
-        const std::string lock_path = (fs::path(opts_.dir) / ".extensa-cache.lock").string();
+        const std::string lock_path = (fs::path(check_dir) / ".extensa-cache.lock").string();
         const int lfd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (lfd < 0) {
             err = "cannot open prefix cache lockfile '" + lock_path + "': " + errno_str();
@@ -661,7 +684,7 @@ bool DiskPrefixCache::open(const DiskPrefixCacheOptions& opts,
     }
 #else
     {
-        const std::string lock_path = (fs::path(opts_.dir) / ".extensa-cache.lock").string();
+        const std::string lock_path = (fs::path(check_dir) / ".extensa-cache.lock").string();
         HANDLE lh = ::CreateFileA(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0 /* exclusive */, nullptr,
                                   OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (lh == INVALID_HANDLE_VALUE) {
@@ -673,8 +696,28 @@ bool DiskPrefixCache::open(const DiskPrefixCacheOptions& opts,
     }
 #endif
 
-    remove_stale_tmp_files_in_dir(opts_.dir);
-    remove_stale_tmp_files_in_dir(pdir);
+    // Re-verify non-symlink directory invariants after lock acquisition before any cleanup or scan.
+    {
+        std::error_code dst_ec;
+        const auto dst_st = fs::symlink_status(check_dir, dst_ec);
+        if (dst_ec || fs::is_symlink(dst_st) || !fs::is_directory(dst_st)) {
+            err = "prefix cache directory '" + opts_.dir + "' must be a non-symlink directory";
+            close();
+            return false;
+        }
+        std::error_code pst_ec;
+        const auto pst_st = fs::symlink_status(pdir, pst_ec);
+        if (pst_ec || fs::is_symlink(pst_st) || !fs::is_directory(pst_st)) {
+            err = "prefix cache pages directory '" + pdir + "' must be a non-symlink directory";
+            close();
+            return false;
+        }
+    }
+
+    static constexpr std::string_view kRootCacheTmpSuffixes[] = {".ecpk", ".exlg"};
+    static constexpr std::string_view kPageCacheTmpSuffixes[] = {".kvpg"};
+    remove_stale_tmp_files_in_dir(check_dir, kRootCacheTmpSuffixes);
+    remove_stale_tmp_files_in_dir(pdir, kPageCacheTmpSuffixes);
 
     for (const auto& ent : fs::directory_iterator(opts_.dir, ec)) {
         std::error_code st_ec;

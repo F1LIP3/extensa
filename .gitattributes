@@ -1,2 +1,4 @@
 # Preserve LF line endings on the fixed KLD gate corpus so binary --prompt-file reads yield identical tokens across Windows and Linux checkouts.
 tools/suites/kld_gate_corpus.txt text eol=lf
+# Preserve LF line endings on shell scripts so bash execution and release tag guards behave identically across Windows and Linux checkouts.
+*.sh text eol=lf

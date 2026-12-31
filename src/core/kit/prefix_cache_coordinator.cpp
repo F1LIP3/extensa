@@ -54,7 +54,7 @@ void PrefixCacheCoordinator::close() {
     diag_.live_kv_epoch = live_kv_epoch_;
 }
 
-void PrefixCacheCoordinator::clear(bool clear_disk) {
+bool PrefixCacheCoordinator::clear(bool clear_disk, std::string* err) {
     radix_.clear();
     live_tokens_.clear();
     live_image_spans_.clear();
@@ -63,8 +63,9 @@ void PrefixCacheCoordinator::clear(bool clear_disk) {
     diag_.gdp_only_anchors = 0u;
     if (clear_disk && disk_.enabled()) {
         // Clear all disk entries while keeping the cache open and usable for subsequent turns.
-        disk_.clear();
+        return disk_.clear(err);
     }
+    return true;
 }
 
 void PrefixCacheCoordinator::invalidate_live_kv() {

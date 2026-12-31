@@ -71,8 +71,15 @@ namespace {
 bool clear_unloaded_disk_prefix_cache(const extensa::DiskPrefixCacheOptions& opts, std::string& err) {
     if (!opts.enabled()) return true;
     namespace fs = std::filesystem;
+    std::string check_dir = opts.dir;
+    while (check_dir.size() > 1u && (check_dir.back() == '/' || check_dir.back() == '\\')) {
+#ifdef _WIN32
+        if (check_dir.size() == 3u && check_dir[1] == ':') break;
+#endif
+        check_dir.pop_back();
+    }
     std::error_code dir_ec;
-    const auto dir_st = fs::symlink_status(opts.dir, dir_ec);
+    const auto dir_st = fs::symlink_status(check_dir, dir_ec);
     if (dir_ec) {
         if (dir_ec == std::errc::no_such_file_or_directory || dir_ec == std::errc::not_a_directory) {
             return true;
@@ -1474,15 +1481,9 @@ int serve_mistral5(const std::string& dir, m5::EngineOptions opt, bool prefix_ca
             }
             return true;
         }
-        engine->clear_prefix_cache(clear_disk);
-        if (clear_disk && opt.prefix_cache_opts.enabled()) {
-            if (engine->radix_cache_stats().disk_enabled) {
-                if (!extensa::DiskPrefixCache::clear_directory_recognized_files(opt.prefix_cache_opts.dir, cerr)) {
-                    return false;
-                }
-            } else if (!clear_unloaded_disk_prefix_cache(opt.prefix_cache_opts, cerr)) {
-                return false;
-            }
+        if (!engine->clear_prefix_cache(clear_disk, &cerr)) return false;
+        if (clear_disk && opt.prefix_cache_opts.enabled() && !engine->radix_cache_stats().disk_enabled) {
+            if (!clear_unloaded_disk_prefix_cache(opt.prefix_cache_opts, cerr)) return false;
         }
         return engine->reset(cerr);
     };
