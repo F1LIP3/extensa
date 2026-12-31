@@ -229,6 +229,8 @@ public:
                           std::string& err);
 
     // Path 2: Borrowed-VRAM GPU forward pass (0 cudaMalloc; runs strictly inside borrowed_vram).
+    // Callers owning an idle pre-allocated pinned staging buffer (e.g. engine bulk_compact_stage_)
+    // may pass it via external_host_ring to avoid any runtime cudaHostAlloc compaction stall.
     bool encode_image_gpu(const PixtralPreprocessedImage& img,
                           PixtralEncodedImage& out,
                           ::extensa::ops::BlasContext* blas,
@@ -236,7 +238,9 @@ public:
                           void* copy_stream,
                           uint8_t* borrowed_vram,
                           uint64_t borrowed_vram_bytes,
-                          std::string& err);
+                          std::string& err,
+                          uint8_t* external_host_ring = nullptr,
+                          uint64_t external_host_ring_bytes = 0);
 
     void record_cache_hit() noexcept;
     void record_encode(const char* device_label, double elapsed_ms) noexcept;

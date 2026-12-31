@@ -192,10 +192,10 @@ SUITE6_KLD_PROMPT = (
     "Explain why memory-bandwidth-bound MoE decoding benefits from quantized dense projections "
     "and sparse expert caching."
 )
+# Keep Suite 6 greedy parity prompt <= 28 formatted tokens (< DFlash2 kMaxTapBatch=32) so both
+# DFlash2 and DFly2 match the non-spec baseline's exact single-chunk prefill geometry.
 SUITE6_PARITY_PROMPT = (
-    "Write a thorough, step-by-step C++20 implementation of a fixed-capacity open-addressing "
-    "hash table using Robin Hood probing, backward-shift deletion, power-of-two masking, and "
-    "a full complexity analysis of lookup, insertion, and tombstone-free erasure."
+    "Implement a C++20 Robin Hood hash table with backward-shift deletion."
 )
 SUITE6_STOCHASTIC_PROMPT = (
     "Propose three distinct, non-obvious systems optimizations for streaming large sparse expert "

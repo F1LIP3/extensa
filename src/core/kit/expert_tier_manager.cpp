@@ -160,6 +160,243 @@ uint64_t CompactRamArena::reclaim_empty_chunks(uint64_t min_bytes_needed) noexce
     return freed;
 }
 
+bool CompactRamArena::plan_warm_preserving_reclaim(uint32_t base_cls,
+                                                   float cand_lrfu,
+                                                   std::span<const float> expert_lrfu,
+                                                   std::span<const uint32_t> gid_last_hit_round,
+                                                   uint32_t current_round,
+                                                   uint32_t lock_rounds,
+                                                   std::span<const uint32_t> protected_gids,
+                                                   WarmReclaimPlan& out) const {
+    out.src_cls = kNumClasses;
+    out.src_chunk = 0u;
+    out.same_class_relocate = false;
+    out.evict_gids.clear();
+    out.keep_gids.clear();
+    if (base_cls == 0u || base_cls >= kNumClasses) return false;
+
+    const uint32_t limit = std::min(base_cls, kNumClasses);
+    const size_t target_stride = class_bytes_[base_cls];
+    if (target_stride == 0u) return false;
+
+    auto is_protected = [&](uint32_t g) -> bool {
+        for (uint32_t pg : protected_gids) {
+            if (pg == g) return true;
+        }
+        return false;
+    };
+
+    // Classify an occupied resident `g` in `< base_cls`:
+    //   0 = 100%-cold never-hit unlocked expert (evict first — zero warm impact)
+    //   1 = unlocked stale expert strictly >2x colder than `base_cls`'s coldest victim
+    //   2 = warm/locked expert that MUST be preserved (relocated, never evicted)
+    const float stale_thresh = cand_lrfu * 0.5f;
+    auto classify_gid = [&](uint32_t g) -> uint8_t {
+        if (!protected_gids.empty() && is_protected(g)) return 2u;
+        const uint32_t last_r = (g < gid_last_hit_round.size()) ? gid_last_hit_round[g] : 0u;
+        if (is_slot_victim_locked(last_r, current_round, lock_rounds)) return 2u;
+        const float sc = (g < expert_lrfu.size()) ? expert_lrfu[g] : 0.0f;
+        if (last_r == 0u && sc <= 0.0f) return 0u;
+        if (sc < stale_thresh) return 1u;
+        return 2u;
+    };
+
+    bool found = false;
+    bool best_zero_stale = false;
+    bool best_same_class = false;
+    uint32_t best_keep = UINT32_MAX;
+    uint32_t best_stale = UINT32_MAX;
+    uint32_t best_cls = kNumClasses;
+    uint32_t best_ci = 0u;
+
+    const uint64_t rem_budget = (budget_bytes_ > allocated_bytes_) ? (budget_bytes_ - allocated_bytes_) : 0ull;
+
+    for (uint32_t c = 0u; c < limit; ++c) {
+        const auto& chunks = classes_[c].chunks;
+        if (chunks.empty()) continue;
+
+        uint32_t tot_free = 0u;
+        uint32_t tot_t0 = 0u;
+        uint32_t tot_t1 = 0u;
+        // Stack-friendly per-chunk summary (typical <= 64 chunks per class).
+        struct ChunkInfo {
+            bool live{false};
+            bool has_prot{false};
+            uint32_t free_cnt{0u};
+            uint32_t t0_cnt{0u};
+            uint32_t t1_cnt{0u};
+            uint32_t keep_cnt{0u};
+        };
+        std::vector<ChunkInfo> infos(chunks.size());
+        for (size_t ci = 0u; ci < chunks.size(); ++ci) {
+            const Chunk& ch = chunks[ci];
+            if (ch.base == nullptr || ch.slots == 0u) continue;
+            auto& inf = infos[ci];
+            inf.live = true;
+            inf.free_cnt = static_cast<uint32_t>(ch.free_slots.size());
+            for (uint32_t owner : ch.owners) {
+                if (owner == kInvalidSlot) continue;
+                if (!protected_gids.empty() && is_protected(owner)) inf.has_prot = true;
+                const uint8_t cls_t = classify_gid(owner);
+                if (cls_t == 0u) ++inf.t0_cnt;
+                else if (cls_t == 1u) ++inf.t1_cnt;
+                else ++inf.keep_cnt;
+            }
+            tot_free += inf.free_cnt;
+            tot_t0 += inf.t0_cnt;
+            tot_t1 += inf.t1_cnt;
+        }
+
+        for (size_t ci = 0u; ci < chunks.size(); ++ci) {
+            const auto& inf = infos[ci];
+            if (!inf.live || inf.has_prot) continue;
+            const Chunk& ch = chunks[ci];
+            if (ch.live_slots == 0u) continue;
+
+            const uint32_t k_keep = inf.keep_cnt;
+            const uint32_t other_free = tot_free - inf.free_cnt;
+            const uint32_t other_t0 = tot_t0 - inf.t0_cnt;
+            const uint32_t other_t1 = tot_t1 - inf.t1_cnt;
+            const uint32_t other_avail = other_free + other_t0 + other_t1;
+
+            auto consider = [&](bool same_cls, uint32_t stale_ev) {
+                const bool zero_stale = (stale_ev == 0u);
+                bool better = !found;
+                if (!better) {
+                    if (zero_stale != best_zero_stale) better = zero_stale;
+                    else if (same_cls != best_same_class) better = same_cls;
+                    else if (k_keep != best_keep) better = (k_keep < best_keep);
+                    else if (stale_ev != best_stale) better = (stale_ev < best_stale);
+                }
+                if (better) {
+                    found = true;
+                    best_zero_stale = zero_stale;
+                    best_same_class = same_cls;
+                    best_keep = k_keep;
+                    best_stale = stale_ev;
+                    best_cls = c;
+                    best_ci = static_cast<uint32_t>(ci);
+                }
+            };
+
+            // Method 1: Same-class compaction into other chunks of class `c` (0 size-class inflation!).
+            if (other_avail >= k_keep && (inf.t0_cnt + inf.t1_cnt > 0u || other_free >= k_keep)) {
+                const uint32_t need_other_ev = (k_keep > other_free) ? (k_keep - other_free) : 0u;
+                const uint32_t other_t1_ev = (need_other_ev > other_t0) ? (need_other_ev - other_t0) : 0u;
+                const uint32_t total_stale_ev = inf.t1_cnt + other_t1_ev;
+                consider(/*same_cls=*/true, total_stale_ev);
+                continue;
+            }
+
+            // Method 2: Single-chunk up-migration into `base_cls` when class `c` has no room in other
+            // chunks and the reclaimed chunk guarantees `(k_keep + 1)` slots in `base_cls` (0 warm loss!).
+            if (k_keep <= 3u && (inf.t0_cnt + inf.t1_cnt) > 0u) {
+                const uint64_t need_bytes = align_up_sz(static_cast<size_t>(k_keep + 1u) * target_stride, 4096u);
+                if (rem_budget + ch.bytes >= need_bytes) {
+                    consider(/*same_cls=*/false, inf.t1_cnt);
+                }
+            }
+        }
+    }
+
+    if (!found) return false;
+
+    out.src_cls = best_cls;
+    out.src_chunk = best_ci;
+    out.same_class_relocate = best_same_class;
+
+    const auto& chunks = classes_[best_cls].chunks;
+    const Chunk& src_ch = chunks[best_ci];
+    for (uint32_t owner : src_ch.owners) {
+        if (owner == kInvalidSlot) continue;
+        if (classify_gid(owner) < 2u) {
+            out.evict_gids.push_back(owner);
+        } else {
+            out.keep_gids.push_back(owner);
+        }
+    }
+
+    if (best_same_class && !out.keep_gids.empty()) {
+        uint32_t other_free = 0u;
+        struct OtherCand {
+            uint32_t gid;
+            uint8_t tier;
+            float score;
+        };
+        std::vector<OtherCand> other_cands;
+        for (size_t ci = 0u; ci < chunks.size(); ++ci) {
+            if (ci == best_ci) continue;
+            const Chunk& ch = chunks[ci];
+            if (ch.base == nullptr || ch.slots == 0u) continue;
+            other_free += static_cast<uint32_t>(ch.free_slots.size());
+            for (uint32_t owner : ch.owners) {
+                if (owner == kInvalidSlot) continue;
+                const uint8_t t = classify_gid(owner);
+                if (t < 2u) {
+                    const float sc = (owner < expert_lrfu.size()) ? expert_lrfu[owner] : 0.0f;
+                    other_cands.push_back(OtherCand{owner, t, sc});
+                }
+            }
+        }
+        if (other_free < out.keep_gids.size()) {
+            const size_t need = out.keep_gids.size() - other_free;
+            if (other_cands.size() < need) return false;
+            std::partial_sort(other_cands.begin(), other_cands.begin() + static_cast<std::ptrdiff_t>(need),
+                              other_cands.end(), [](const OtherCand& a, const OtherCand& b) {
+                                  if (a.tier != b.tier) return a.tier < b.tier;
+                                  return a.score < b.score;
+                              });
+            for (size_t i = 0u; i < need; ++i) {
+                out.evict_gids.push_back(other_cands[i].gid);
+            }
+        }
+    }
+    return true;
+}
+
+uint32_t CompactRamArena::relocate_slot_within_class(uint32_t old_handle, uint32_t exclude_chunk) noexcept {
+    if (old_handle == kInvalidSlot) return kInvalidSlot;
+    const uint32_t cls = handle_class(old_handle);
+    const uint32_t src_ci = handle_chunk(old_handle);
+    const uint32_t src_slot = handle_slot(old_handle);
+    if (cls >= kNumClasses || src_ci >= classes_[cls].chunks.size()) return kInvalidSlot;
+    auto& chunks = classes_[cls].chunks;
+    Chunk& src_ch = chunks[src_ci];
+    if (!src_ch.base || src_slot >= src_ch.slots || src_ch.owners[src_slot] == kInvalidSlot) {
+        return kInvalidSlot;
+    }
+
+    uint32_t dst_ci = kMaxChunksPerClass;
+    for (uint32_t ci = 0u; ci < static_cast<uint32_t>(chunks.size()); ++ci) {
+        if (ci == exclude_chunk || ci == src_ci) continue;
+        if (chunks[ci].base != nullptr && !chunks[ci].free_slots.empty()) {
+            dst_ci = ci;
+            break;
+        }
+    }
+    if (dst_ci == kMaxChunksPerClass) return kInvalidSlot;
+
+    Chunk& dst_ch = chunks[dst_ci];
+    const uint32_t dst_slot = dst_ch.free_slots.back();
+    dst_ch.free_slots.pop_back();
+
+    const uint32_t owner = src_ch.owners[src_slot];
+    const uint32_t payload = src_ch.payload_bytes[src_slot];
+    const size_t stride = class_bytes_[cls];
+    std::memcpy(dst_ch.base + static_cast<size_t>(dst_slot) * stride,
+                src_ch.base + static_cast<size_t>(src_slot) * stride,
+                payload);
+    dst_ch.owners[dst_slot] = owner;
+    dst_ch.payload_bytes[dst_slot] = payload;
+    ++dst_ch.live_slots;
+
+    src_ch.owners[src_slot] = kInvalidSlot;
+    src_ch.payload_bytes[src_slot] = 0u;
+    src_ch.free_slots.push_back(src_slot);
+    --src_ch.live_slots;
+    return pack_handle(cls, dst_ci, dst_slot);
+}
+
 bool CompactRamArena::pick_drain_chunk(uint32_t max_cls_exclusive,
                                        std::vector<uint32_t>& out_resident_gids,
                                        std::span<const uint32_t> gid_last_hit_round,
@@ -301,7 +538,10 @@ bool CompactRamArena::grow_class(uint32_t cls) {
     return true;
 }
 
-uint32_t CompactRamArena::allocate_slot_uninitialized(size_t record_bytes, uint32_t owner_gid, uint8_t** out_dst) {
+uint32_t CompactRamArena::allocate_slot_uninitialized(size_t record_bytes,
+                                                      uint32_t owner_gid,
+                                                      uint8_t** out_dst,
+                                                      bool allow_larger_class_borrow) {
     if (out_dst) *out_dst = nullptr;
     if (record_bytes == 0u) return kInvalidSlot;
     const uint32_t base_cls = choose_class(record_bytes);
@@ -324,7 +564,7 @@ uint32_t CompactRamArena::allocate_slot_uninitialized(size_t record_bytes, uint3
             chosen_chunk = find_free_chunk(chosen_cls);
         }
     }
-    if (chosen_chunk == kMaxChunksPerClass) {
+    if (chosen_chunk == kMaxChunksPerClass && allow_larger_class_borrow) {
         // 3. Fallback: borrow a free slot from the next larger class that already has space.
         for (uint32_t c = base_cls + 1u; c < kNumClasses; ++c) {
             const uint32_t ci = find_free_chunk(c);
@@ -354,10 +594,13 @@ uint32_t CompactRamArena::allocate_slot_uninitialized(size_t record_bytes, uint3
     return handle;
 }
 
-uint32_t CompactRamArena::allocate_and_copy(const uint8_t* src_compact, size_t record_bytes, uint32_t owner_gid) {
+uint32_t CompactRamArena::allocate_and_copy(const uint8_t* src_compact,
+                                            size_t record_bytes,
+                                            uint32_t owner_gid,
+                                            bool allow_larger_class_borrow) {
     if (!src_compact || record_bytes == 0u) return kInvalidSlot;
     uint8_t* dst = nullptr;
-    const uint32_t handle = allocate_slot_uninitialized(record_bytes, owner_gid, &dst);
+    const uint32_t handle = allocate_slot_uninitialized(record_bytes, owner_gid, &dst, allow_larger_class_borrow);
     if (handle == kInvalidSlot) return kInvalidSlot;
     std::memcpy(dst, src_compact, record_bytes);
     return handle;
@@ -405,6 +648,17 @@ uint32_t CompactRamArena::record_owner(uint32_t handle) const noexcept {
     const Chunk& ch = classes_[cls].chunks[ci];
     if (!ch.base || slot >= ch.slots) return kInvalidSlot;
     return ch.owners[slot];
+}
+
+size_t CompactRamArena::record_payload_bytes(uint32_t handle) const noexcept {
+    if (handle == kInvalidSlot) return 0u;
+    const uint32_t cls = handle_class(handle);
+    const uint32_t ci = handle_chunk(handle);
+    const uint32_t slot = handle_slot(handle);
+    if (cls >= kNumClasses || ci >= classes_[cls].chunks.size()) return 0u;
+    const Chunk& ch = classes_[cls].chunks[ci];
+    if (!ch.base || slot >= ch.slots || ch.owners[slot] == kInvalidSlot) return 0u;
+    return ch.payload_bytes[slot];
 }
 
 size_t CompactRamArena::slot_capacity_bytes(uint32_t handle) const noexcept {
@@ -2490,48 +2744,158 @@ uint32_t ExpertTierManager::admit_compact_to_ram(uint32_t gid,
     const uint32_t base_cls = ram_arena_.class_for_bytes(compact_bytes);
     if (base_cls >= CompactRamArena::kNumClasses) return CompactRamArena::kInvalidSlot;
 
-    uint32_t handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
+    // First try exact `base_cls` allocation (or growing `base_cls`) WITHOUT stealing free slots
+    // from larger classes (`> base_cls`), preventing small experts from starving high-class slots.
+    uint32_t handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid,
+                                                   /*allow_larger_class_borrow=*/false);
     if (handle == CompactRamArena::kInvalidSlot) {
-        // Case 0: Check whether the coldest unlocked victim in classes >= base_cls is WARM
-        // (actively used in this session). If so, prefer reclaiming a 100%-cold never-hit startup
-        // chunk in smaller classes (< base_cls) instead of evicting a warm prompt expert!
         size_t cand_pos = ram_resident_gids_.size();
         bool cand_is_warm = false;
+        float cand_lrfu = 0.0f;
         if (ram_arena_.has_capacity_in_or_above(base_cls)) {
             cand_pos = find_ram_victim_pos(base_cls, /*allow_locked_fallback=*/false, protected_gids);
             if (cand_pos < ram_resident_gids_.size()) {
                 const uint32_t vg = ram_resident_gids_[cand_pos];
-                cand_is_warm = (gid_last_hit_round_[vg] > 0u && vram_policy_.expert_lrfu[vg] > 0.0f);
+                cand_lrfu = vram_policy_.expert_lrfu[vg];
+                cand_is_warm = (gid_last_hit_round_[vg] > 0u && cand_lrfu > 0.0f);
             }
         }
-        if (cand_is_warm && base_cls > 0u) {
+
+        // Fast path: if a 100%-cold unlocked victim exists right inside `>= base_cls`, evict it
+        // immediately (0 warm loss, 0 chunk churn) before borrowing larger classes or compacting.
+        if (!cand_is_warm && cand_pos < ram_resident_gids_.size()) {
+            if (evict_specific_ram_gid(ram_resident_gids_[cand_pos])) {
+                handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid,
+                                                      /*allow_larger_class_borrow=*/true);
+            }
+        }
+
+        // Case 0: If `>= base_cls` only holds WARM experts (or has 0 chunks), try warm-preserving
+        // chunk coalescing / migration from `< base_cls` so cold/stale smaller-class slots convert
+        // dynamically into `base_cls` capacity with ZERO warm experts evicted!
+        if (handle == CompactRamArena::kInvalidSlot &&
+            (cand_is_warm || !ram_arena_.has_capacity_in_or_above(base_cls)) && base_cls > 0u) {
             const uint64_t need_bytes = ram_arena_.min_chunk_bytes_for_class(base_cls);
             if (ram_arena_.budget_bytes() >= need_bytes) {
-                while (ram_arena_.allocated_bytes() + need_bytes > ram_arena_.budget_bytes()) {
-                    const uint64_t deficit = (ram_arena_.allocated_bytes() + need_bytes) - ram_arena_.budget_bytes();
-                    ram_arena_.reclaim_empty_chunks(deficit);
-                    if (ram_arena_.allocated_bytes() + need_bytes <= ram_arena_.budget_bytes()) break;
-                    if (!ram_arena_.pick_drain_chunk(base_cls, drain_gids_,
-                                                     gid_last_hit_round_, current_round_, cfg_.victim_lock_rounds,
-                                                     protected_gids, /*only_cold_chunks=*/true)) {
+                const float ref_lrfu = cand_is_warm ? cand_lrfu : 1e30f;
+                for (int attempt = 0; attempt < 4 && handle == CompactRamArena::kInvalidSlot; ++attempt) {
+                    if (ram_arena_.allocated_bytes() + need_bytes > ram_arena_.budget_bytes()) {
+                        const uint64_t deficit =
+                            (ram_arena_.allocated_bytes() + need_bytes) - ram_arena_.budget_bytes();
+                        ram_arena_.reclaim_empty_chunks(deficit);
+                    }
+                    if (ram_arena_.allocated_bytes() + need_bytes <= ram_arena_.budget_bytes()) {
+                        handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid,
+                                                              /*allow_larger_class_borrow=*/false);
                         break;
                     }
-                    for (uint32_t dg : drain_gids_) {
-                        evict_specific_ram_gid(dg);
+                    if (!ram_arena_.plan_warm_preserving_reclaim(
+                            base_cls, ref_lrfu, vram_policy_.expert_lrfu, gid_last_hit_round_,
+                            current_round_, cfg_.victim_lock_rounds, protected_gids, warm_reclaim_plan_)) {
+                        break;
                     }
-                    const uint64_t post_deficit =
-                        (ram_arena_.allocated_bytes() + need_bytes > ram_arena_.budget_bytes())
-                            ? ((ram_arena_.allocated_bytes() + need_bytes) - ram_arena_.budget_bytes())
-                            : 0ull;
-                    if (post_deficit > 0ull) ram_arena_.reclaim_empty_chunks(post_deficit);
+
+                    if (warm_reclaim_plan_.same_class_relocate) {
+                        // Evict ONLY cold/stale experts, relocate the chunk's warm residents into
+                        // other chunks of the exact same class (0 padding waste, 0 warm loss),
+                        // then reclaim the emptied chunk!
+                        for (uint32_t eg : warm_reclaim_plan_.evict_gids) {
+                            evict_specific_ram_gid(eg);
+                        }
+                        bool reloc_ok = true;
+                        for (uint32_t wg : warm_reclaim_plan_.keep_gids) {
+                            if (tier_[wg] != ExpertTier::Ram) continue;
+                            quiesce_warm_list();
+                            const uint32_t nh = ram_arena_.relocate_slot_within_class(
+                                ram_handle_[wg], warm_reclaim_plan_.src_chunk);
+                            if (nh == CompactRamArena::kInvalidSlot) {
+                                reloc_ok = false;
+                                break;
+                            }
+                            ram_handle_[wg] = nh;
+                        }
+                        if (!reloc_ok) break;
+                        const uint64_t post_def =
+                            (ram_arena_.allocated_bytes() + need_bytes > ram_arena_.budget_bytes())
+                                ? ((ram_arena_.allocated_bytes() + need_bytes) - ram_arena_.budget_bytes())
+                                : 0ull;
+                        if (post_def > 0ull) ram_arena_.reclaim_empty_chunks(post_def);
+                        handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid,
+                                                              /*allow_larger_class_borrow=*/false);
+                    } else {
+                        // Single-chunk up-migration: save <= 3 warm experts, free chunk, grow
+                        // `base_cls`, admit `gid`, and immediately re-admit the saved warm experts!
+                        struct SavedWarm {
+                            uint32_t gid;
+                            size_t bytes;
+                        };
+                        std::array<SavedWarm, 4u> saved{};
+                        uint32_t saved_cnt = 0u;
+                        if (migrate_bufs_.size() < warm_reclaim_plan_.keep_gids.size()) {
+                            migrate_bufs_.resize(warm_reclaim_plan_.keep_gids.size());
+                        }
+                        for (uint32_t wg : warm_reclaim_plan_.keep_gids) {
+                            if (saved_cnt >= saved.size() || tier_[wg] != ExpertTier::Ram) continue;
+                            const uint32_t h = ram_handle_[wg];
+                            const uint8_t* ptr = ram_arena_.record_ptr(h);
+                            const size_t pb = ram_arena_.record_payload_bytes(h);
+                            if (!ptr || pb == 0u) continue;
+                            auto& buf = migrate_bufs_[saved_cnt];
+                            if (buf.size() < pb) buf.resize(pb);
+                            std::memcpy(buf.data(), ptr, pb);
+                            saved[saved_cnt++] = SavedWarm{wg, pb};
+                        }
+                        for (uint32_t eg : warm_reclaim_plan_.evict_gids) {
+                            evict_specific_ram_gid(eg);
+                        }
+                        for (uint32_t si = 0u; si < saved_cnt; ++si) {
+                            if (evict_specific_ram_gid(saved[si].gid) && stats_.ram_evictions > 0ull) {
+                                --stats_.ram_evictions;  // Relocated, not evicted!
+                            }
+                        }
+                        const uint64_t need_all = std::max<uint64_t>(
+                            need_bytes,
+                            align_up_sz(static_cast<size_t>(saved_cnt + 1u) * ram_arena_.class_slot_bytes(base_cls),
+                                        4096u));
+                        const uint64_t post_def =
+                            (ram_arena_.allocated_bytes() + need_all > ram_arena_.budget_bytes())
+                                ? ((ram_arena_.allocated_bytes() + need_all) - ram_arena_.budget_bytes())
+                                : 0ull;
+                        if (post_def > 0ull) ram_arena_.reclaim_empty_chunks(post_def);
+                        handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid,
+                                                              /*allow_larger_class_borrow=*/false);
+                        for (uint32_t si = 0u; si < saved_cnt; ++si) {
+                            const uint32_t wg = saved[si].gid;
+                            const uint32_t nh = ram_arena_.allocate_and_copy(
+                                migrate_bufs_[si].data(), saved[si].bytes, wg,
+                                /*allow_larger_class_borrow=*/true);
+                            if (nh != CompactRamArena::kInvalidSlot) {
+                                tier_[wg] = ExpertTier::Ram;
+                                ram_handle_[wg] = nh;
+                                gid_to_ram_pos_[wg] = static_cast<int32_t>(ram_resident_gids_.size());
+                                ram_resident_gids_.push_back(wg);
+                            } else {
+                                ++stats_.ram_evictions;
+                            }
+                        }
+                        break;
+                    }
                 }
-                handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
             }
         }
-        // Case 1: Evict an UNLOCKED non-protected victim from classes >= base_cls.
+
+        // Case 1a: If a free slot already sits idle in a larger class (`> base_cls`, e.g. freed by
+        // a VRAM promotion), reuse it BEFORE evicting any warm resident.
+        if (handle == CompactRamArena::kInvalidSlot) {
+            handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid,
+                                                  /*allow_larger_class_borrow=*/true);
+        }
+
+        // Case 1b: Evict the coldest UNLOCKED non-protected victim from classes >= base_cls.
         if (handle == CompactRamArena::kInvalidSlot && ram_arena_.has_capacity_in_or_above(base_cls)) {
             if (evict_one_ram_victim(base_cls, /*allow_locked_fallback=*/false, protected_gids)) {
-                handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
+                handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid,
+                                                      /*allow_larger_class_borrow=*/true);
             }
         }
     }
@@ -2666,18 +3030,13 @@ void ExpertTierManager::plan_tail_promotions(uint32_t ssd_loads_this_round, std:
     if (budget == 0u) return;
 
     // Pick top-`budget` hottest RAM residents (partial selection, zero hot-path allocations),
-    // and track the coldest RAM resident's LRFU so warm VRAM victims can demote to CompactRamArena
-    // during the idle post-round tail instead of hard-dropping to SSD when RAM still holds colder slots.
+    // and detect whether RAM still holds any 100%-cold never-hit startup slots.
     promo_cands_.clear();
     bool ram_has_cold_resident = false;
-    float min_ram_lrfu = 1e38f;
     for (uint32_t g : ram_resident_gids_) {
         const float sc = vram_policy_.expert_lrfu[g];
         if (gid_last_hit_round_[g] == 0u || sc <= 0.0f) {
             ram_has_cold_resident = true;
-            min_ram_lrfu = 0.0f;
-        } else if (sc < min_ram_lrfu) {
-            min_ram_lrfu = sc;
         }
         if (sc > 0.0f) promo_cands_.push_back(PromoCand{g, sc});
     }
@@ -2713,10 +3072,11 @@ void ExpertTierManager::plan_tail_promotions(uint32_t ssd_loads_this_round, std:
         if (!demote_to_ram && ev_gid >= 0) {
             const uint32_t ev_u = static_cast<uint32_t>(ev_gid);
             const float ev_score = vram_policy_.expert_lrfu[ev_u];
-            // Preserve actively-used VRAM victims in CompactRamArena when RAM still holds colder
-            // (or never-hit startup) experts — eliminating warm-working-set VRAM->SSD ping-pong!
-            if (gid_last_hit_round_[ev_u] > 0u && ev_score > 0.0f &&
-                (ram_has_cold_resident || ev_score > min_ram_lrfu)) {
+            // Only preserve actively-used VRAM victims in CompactRamArena while RAM STILL holds
+            // 100%-cold never-hit startup experts; once RAM is warm, drop cleanly to SSD so
+            // `launch_tail_promotions_async()` runs fully overlapped with 0 D2H/encode stall and
+            // never displaces warm RAM residents in other size classes!
+            if (ram_has_cold_resident && gid_last_hit_round_[ev_u] > 0u && ev_score > 0.0f) {
                 demote_to_ram = true;
             }
         }

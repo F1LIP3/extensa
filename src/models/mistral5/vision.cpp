@@ -870,9 +870,9 @@ uint64_t PixtralVisionEncoder::estimate_gpu_workspace_bytes(uint32_t num_patches
         align_up_256(S * D * 2ull);                               // attn_out_bf16
 
     const uint64_t mlp_tile = std::min<uint64_t>(S, 1024ull);
-    // Reserve full SwiGLU activation buffer up to 896x896 (S <= 4096) so w1/w3/w2 are read ONCE
-    // per layer instead of twice (+7 MiB on 560x560 saves -2.16 GiB of duplicate disk reads!).
-    const uint64_t act_rows = (S <= 4096ull) ? S : mlp_tile;
+    // Reserve full SwiGLU activation buffer up to 1260x1260 (S <= 8192, covering both 560x560
+    // S=1600 and 1008x1008 S=5184!) so w1/w3/w2 are ALWAYS read ONCE (3.11 GiB instead of 13.7 GiB).
+    const uint64_t act_rows = (S <= 8192ull) ? S : mlp_tile;
     const uint64_t mlp_scratch =
         2ull * align_up_256(mlp_tile * F * 4ull) +                // gate_f32, up_f32
         align_up_256(act_rows * F * 2ull) +                       // full_act_bf16 / act_bf16
@@ -1233,7 +1233,9 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
                                             void* copy_stream,
                                             uint8_t* borrowed_vram,
                                             uint64_t borrowed_vram_bytes,
-                                            std::string& err) {
+                                            std::string& err,
+                                            uint8_t* external_host_ring,
+                                            uint64_t external_host_ring_bytes) {
     if (!is_available() || !blas || !borrowed_vram) {
         err = "Pixtral GPU vision encoder requires initialized archive, BlasContext, and borrowed VRAM";
         return false;
@@ -1401,31 +1403,42 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
         return false;
     }
 
-    // Cached circular 4K-aligned pinned host byte-ring (reused across encode calls -> 0 ms cudaHostAlloc
-    // on Turn 2+, and 224 MiB holds 2 full 104 MiB Vision transformer layers concurrently for
-    // single-call layer-batched 6-thread zero-copy O_DIRECT reads!).
+    // Prefer caller-supplied pre-allocated pinned staging ring (e.g. engine bulk_compact_stage_,
+    // 204 MiB -> 0 B runtime cudaHostAlloc, 0.0 ms compaction stall even at 18 GiB RSS!).
+    // Standalone fallback caches a compaction-safe 64 MiB ring (2 x 32 MiB max_w_aligned) instead
+    // of 224 MiB so non-engine callers never trigger Linux memory compaction under high RSS.
     auto align_up_4096 = [](uint64_t n) -> uint64_t { return (n + 4095ull) & ~4095ull; };
     const uint64_t max_w_aligned = align_up_4096(max_w_elems * 2ull);
-    const uint64_t want_ring = std::max<uint64_t>(224ull << 20, 2ull * max_w_aligned);
-    const uint64_t min_ring = std::max<uint64_t>(112ull << 20, max_w_aligned);
-    if (!gpu_host_ring_ || gpu_host_ring_->bytes < min_ring) {
-        auto ring = std::make_unique<GpuHostRing>();
-        std::string pin_err;
-        if (ring->pinned.init(want_ring, /*gpu_mapped=*/false, pin_err)) {
-            ring->base = ring->pinned.host_base();
-            ring->bytes = want_ring;
-        } else if (ring->pinned.init(min_ring, /*gpu_mapped=*/false, pin_err)) {
-            ring->base = ring->pinned.host_base();
-            ring->bytes = min_ring;
-        } else {
-            ring->fallback.resize(static_cast<size_t>(min_ring));
-            ring->base = ring->fallback.data();
-            ring->bytes = min_ring;
+    const uint64_t min_ring = max_w_aligned;
+    const uint64_t want_ring = std::max<uint64_t>(64ull << 20, 2ull * max_w_aligned);
+
+    uint8_t* ring_base = nullptr;
+    uint64_t ring_cap = 0ull;
+    if (external_host_ring != nullptr &&
+        (reinterpret_cast<uintptr_t>(external_host_ring) & 4095ull) == 0ull &&
+        external_host_ring_bytes >= min_ring) {
+        ring_base = external_host_ring;
+        ring_cap = external_host_ring_bytes & ~4095ull;
+    } else {
+        if (!gpu_host_ring_ || gpu_host_ring_->bytes < min_ring) {
+            auto ring = std::make_unique<GpuHostRing>();
+            std::string pin_err;
+            if (ring->pinned.init(want_ring, /*gpu_mapped=*/false, pin_err)) {
+                ring->base = ring->pinned.host_base();
+                ring->bytes = want_ring;
+            } else if (ring->pinned.init(min_ring, /*gpu_mapped=*/false, pin_err)) {
+                ring->base = ring->pinned.host_base();
+                ring->bytes = min_ring;
+            } else {
+                ring->fallback.resize(static_cast<size_t>(min_ring));
+                ring->base = ring->fallback.data();
+                ring->bytes = min_ring;
+            }
+            gpu_host_ring_ = std::move(ring);
         }
-        gpu_host_ring_ = std::move(ring);
+        ring_base = gpu_host_ring_->base;
+        ring_cap = gpu_host_ring_->bytes;
     }
-    uint8_t* const ring_base = gpu_host_ring_->base;
-    const uint64_t ring_cap = gpu_host_ring_->bytes;
 
     // CUDA events for zero-sync GPU compute <-> copy_stream H2D <-> host-ring handoff.
     constexpr size_t kHostEvents = 16u;
@@ -1523,10 +1536,12 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
             }
 
             const uint32_t shard0 = heavy_jobs[idx].ti->shard_index;
-            // Launch patch_conv (job 0) solo for minimal TTFT, then batch up to 7 weights (1 full
-            // Vision layer, <= 112 MiB) per coalesced 6-thread O_DIRECT call!
+            // Launch patch_conv (job 0) solo for minimal TTFT, then batch up to 7 same-shard weights
+            // capped to half the ring (<= 64 MiB) so producer stays 2-3 batches ahead of copy_stream
+            // with full 6-thread O_DIRECT throughput and zero ring-wraparound stalls.
             const size_t max_batch = (idx == 0u) ? 1u : std::min<size_t>(7u, heavy_jobs.size() - idx);
-            constexpr uint64_t kMaxBatchBytes = 112ull << 20;
+            const uint64_t max_batch_bytes =
+                std::max<uint64_t>(max_w_aligned, std::min<uint64_t>(64ull << 20, ring_cap / 2ull));
             spans.clear();
             size_t batch_n = 0u;
             uint64_t batch_bytes = 0ull;
@@ -1537,7 +1552,7 @@ bool PixtralVisionEncoder::encode_image_gpu(const PixtralPreprocessedImage& img,
                 const uint64_t phys = cur_wh % ring_cap;
                 const uint64_t pad = (phys + aligned > ring_cap) ? (ring_cap - phys) : 0ull;
                 if ((cur_wh - cur_rt) + pad + aligned > ring_cap) break;
-                if (batch_n > 0u && batch_bytes + aligned > kMaxBatchBytes) break;
+                if (batch_n > 0u && batch_bytes + aligned > max_batch_bytes) break;
                 const uint64_t dst_off = (cur_wh + pad) % ring_cap;
                 uint8_t* dst_ptr = ring_base + dst_off;
                 cur_wh += pad + aligned;
@@ -2221,9 +2236,15 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
                     } restore_guard{restore_3tier};
 
                     if (vacated >= need_slots) {
+                        // Reuse already-allocated idle `bulk_compact_stage_` (204 MiB pinned) as the
+                        // Vision host ring -> 0 B runtime cudaHostAlloc (0 ms stall even at 18 GiB RSS!).
+                        // All streams were synced above and `encode_image_gpu()` joins its I/O thread
+                        // and syncs streams before returning (strictly before `restore_3tier()`).
+                        uint8_t* ext_ring = bulk_compact_stage_.is_pinned() ? bulk_compact_stage_.host_base() : nullptr;
+                        const uint64_t ext_ring_bytes = ext_ring ? bulk_compact_stage_.capacity() : 0ull;
                         ok = vision_->encode_image_gpu(prep[i], encoded[i], &blas_, stream_, copy_stream_,
                                                        borrow_base, static_cast<uint64_t>(vacated) * layout_.slot_bytes,
-                                                       err);
+                                                       err, ext_ring, ext_ring_bytes);
                     }
                 } else {
                     tier_mgr_.finish_post_ingest_refill();

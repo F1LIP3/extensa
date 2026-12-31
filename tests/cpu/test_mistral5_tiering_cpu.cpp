@@ -2628,6 +2628,167 @@ void test_prefill_parallel_cold_io_and_parked_prefix() {
     }
 }
 
+void test_multiclass_warm_preserving_coalescing() {
+    // 1. Realistic 16-class Mistral-5-proportioned distribution (cls 1..14): verify warm-preserving
+    //    cross-class chunk coalescing eliminates Pass 4..8 inter-class starvation when WS fits in VRAM+RAM!
+    static constexpr int kHist[16] = {0, 1, 1, 2, 3, 2, 4, 8, 6, 12, 15, 6, 18, 16, 7, 0};
+    TierManagerConfig cfg{};
+    cfg.geom.num_layers = 8u;
+    cfg.geom.experts_per_layer = 128u;  // 1024 total experts
+    cfg.geom.top_k = 4u;
+    cfg.latent_dim = 64u;
+    cfg.inter_dim = 256u;
+    cfg.vram_slots = 120u;
+    cfg.ram_chunk_bytes = 96ull << 10;  // ~6 slots/chunk (matches 16 MiB / 2.75 MiB real Nano ratio)
+    cfg.ram_budget_bytes = 7500ull << 10;  // ~480 RAM slots -> ~600 total > WS (~520)
+    cfg.steady_promote_moves = 4u;
+    cfg.burst_promote_moves = 8u;
+
+    ExpertTierManager mgr;
+    std::string err;
+    require(mgr.init(cfg, err), "multiclass coalesce init: " + err);
+
+    std::vector<int> cdf;
+    for (int c = 0; c < 16; ++c) {
+        for (int k = 0; k < kHist[c]; ++k) cdf.push_back(c);
+    }
+    const uint32_t total_g = cfg.geom.total_experts();
+    std::mt19937 rng(42u);
+    std::vector<size_t> gsize(total_g);
+    for (uint32_t g = 0u; g < total_g; ++g) {
+        const int c = cdf[rng() % cdf.size()];
+        const size_t lo = (c == 0) ? 1024u : (mgr.ram_arena().class_slot_bytes(static_cast<uint32_t>(c - 1)) + 64u);
+        const size_t hi = mgr.ram_arena().class_slot_bytes(static_cast<uint32_t>(c));
+        gsize[g] = (lo + hi) / 2u;
+    }
+
+    uint32_t vslot = 0u;
+    for (uint32_t e = 0u; e < 128u && vslot < cfg.vram_slots; ++e) {
+        for (uint32_t l = 0u; l < 8u && vslot < cfg.vram_slots; ++l) {
+            require(mgr.bind_initial_vram(cfg.geom.gid(l, e), vslot++, false), "bind vram");
+        }
+    }
+    std::vector<uint8_t> dummy(65536u, 0x5Au);
+    uint32_t consec_fails = 0u;
+    for (uint32_t e = 0u; e < 128u && consec_fails < 32u; ++e) {
+        for (uint32_t l = 0u; l < 8u && consec_fails < 32u; ++l) {
+            const uint32_t g = cfg.geom.gid(l, e);
+            if (mgr.tier_of(g) != ExpertTier::Ssd) continue;
+            if (mgr.try_admit_initial_ram(g, dummy.data(), gsize[g])) {
+                consec_fails = 0u;
+            } else {
+                ++consec_fails;
+            }
+        }
+    }
+    require(mgr.verify_invariants(err), "invariants after multiclass init: " + err);
+
+    // Working set of ~460 unique experts skewed heavily toward high classes (cls 9..14) so
+    // cold smaller-class chunks MUST coalesce and migrate budget upward!
+    std::vector<std::vector<int32_t>> picks(8u);
+    std::mt19937 prng(12345u);
+    for (uint32_t l = 0u; l < 8u; ++l) {
+        std::vector<int32_t> pool;
+        for (uint32_t e = 0u; e < 128u && pool.size() < 56u; ++e) {
+            const uint32_t g = cfg.geom.gid(l, (e * 7u + l * 11u + 40u) % 128u);
+            if (mgr.ram_arena().class_for_bytes(gsize[g]) >= 8u) {
+                pool.push_back(static_cast<int32_t>(g % 128u));
+            }
+        }
+        std::vector<double> w(pool.size());
+        for (size_t i = 0u; i < pool.size(); ++i) w[i] = 1.0 / std::pow(static_cast<double>(i) + 2.0, 0.8);
+        std::discrete_distribution<size_t> dist(w.begin(), w.end());
+        for (uint32_t r = 0u; r < 30u * 16u; ++r) picks[l].push_back(pool[dist(prng)]);
+    }
+
+    uint32_t round_id = 0u;
+    std::vector<ExpertTierManager::RouteHit> vh, rh, sm;
+    std::vector<PromotionMove> moves;
+    std::array<uint64_t, 5> pass_ssd{};
+    for (int pass = 1; pass <= 4; ++pass) {
+        uint64_t uniq_ssd = 0ull;
+        for (uint32_t r = 0u; r < 30u; ++r) {
+            mgr.begin_round(++round_id);
+            uint32_t r_ssd = 0u;
+            for (uint32_t l = 0u; l < 8u; ++l) {
+                mgr.classify_layer_picks(l, picks[l].data() + r * 16u, 16u, vh, rh, sm);
+                std::vector<uint32_t> uniq;
+                for (const auto& m : sm) {
+                    if (std::find(uniq.begin(), uniq.end(), m.gid) == uniq.end()) uniq.push_back(m.gid);
+                }
+                r_ssd += static_cast<uint32_t>(uniq.size());
+                uniq_ssd += uniq.size();
+                for (uint32_t g : uniq) {
+                    require(mgr.admit_compact_to_ram(g, dummy.data(), gsize[g], uniq) !=
+                                CompactRamArena::kInvalidSlot,
+                            "multiclass admit failed");
+                }
+            }
+            mgr.plan_tail_promotions(r_ssd, moves);
+            for (const auto& mv : moves) {
+                const uint8_t* ep = (mv.evict_gid >= 0 && mv.demote_evicted_to_ram) ? dummy.data() : nullptr;
+                require(mgr.commit_promotion(mv, ep, ep ? gsize[static_cast<uint32_t>(mv.evict_gid)] : 0u),
+                        "multiclass commit_promotion failed");
+            }
+        }
+        pass_ssd[static_cast<size_t>(pass)] = uniq_ssd;
+        require(mgr.verify_invariants(err), "invariants after multiclass pass: " + err);
+    }
+    require(pass_ssd[1] > 0ull, "expected cold SSD misses on pass 1");
+    require(pass_ssd[4] == 0ull, "expected ZERO SSD misses on pass 4 after warm-preserving cross-class coalescing!");
+
+    // 2. Single-chunk up-migration (Method 2): 1 chunk in cls 0 (1 warm + 3 cold) + 1 chunk in cls 14 (all warm).
+    //    Admitting a new cls 14 expert must migrate the 1 warm cls 0 expert intact (0 warm loss!).
+    {
+        TierManagerConfig ucfg{};
+        ucfg.geom.num_layers = 1u;
+        ucfg.geom.experts_per_layer = 32u;
+        ucfg.geom.top_k = 2u;
+        ucfg.latent_dim = 64u;
+        ucfg.inter_dim = 256u;
+        ucfg.vram_slots = 0u;
+        const size_t max_rec = compact_mxfp4_max_bytes(64u, 256u);
+        const uint64_t ch_b = ((max_rec * 4ull) + 4095ull) & ~4095ull;
+        ucfg.ram_chunk_bytes = ch_b;
+        ucfg.ram_budget_bytes = ch_b * 2ull;  // Exactly 2 chunks total!
+
+        ExpertTierManager umgr;
+        require(umgr.init(ucfg, err), "up-migrate init: " + err);
+        const size_t sz_small = umgr.ram_arena().class_slot_bytes(0u) - 64u;
+        const size_t sz_large = umgr.ram_arena().class_slot_bytes(14u) - 64u;
+
+        // Fill cls 0 chunk (gids 0..3) and cls 14 chunk (gids 10..13).
+        std::vector<uint8_t> small_rec(sz_small, 0x33u);
+        std::vector<uint8_t> large_rec(sz_large, 0x77u);
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            small_rec[0] = static_cast<uint8_t>(g + 1u);
+            require(umgr.try_admit_initial_ram(g, small_rec.data(), sz_small), "init cls0");
+        }
+        for (uint32_t g = 10u; g < 14u; ++g) {
+            large_rec[0] = static_cast<uint8_t>(g + 1u);
+            require(umgr.try_admit_initial_ram(g, large_rec.data(), sz_large), "init cls14");
+        }
+        // Warm up gid 0 (in cls 0) and gids 10..13 (all of cls 14), leaving gids 1..3 cold.
+        umgr.begin_round(1u);
+        const int32_t warm_ids[] = {0, 10, 11, 12, 13};
+        umgr.classify_layer_picks(0u, warm_ids, 5u, vh, rh, sm);
+        umgr.begin_round(10u);  // Unlock victim lock so cls 14 warm experts are unlocked candidates
+
+        large_rec[0] = 0xEEu;
+        const uint32_t h_new = umgr.admit_compact_to_ram(20u, large_rec.data(), sz_large);
+        require(h_new != CompactRamArena::kInvalidSlot, "up-migrate admit failed");
+        require(umgr.tier_of(20u) == ExpertTier::Ram, "gid 20 must be in RAM");
+        require(umgr.tier_of(0u) == ExpertTier::Ram, "warm cls0 gid 0 MUST survive up-migration!");
+        require(umgr.ram_record_ptr(0u)[0] == 1u, "migrated gid 0 payload corrupted!");
+        for (uint32_t g = 10u; g < 14u; ++g) {
+            require(umgr.tier_of(g) == ExpertTier::Ram, "warm cls14 expert must not be evicted!");
+        }
+        require(umgr.verify_invariants(err), "invariants after up-migration: " + err);
+    }
+    std::cout << "[multiclass-coalesce] PASS (pass_ssd=" << pass_ssd[1] << " -> " << pass_ssd[4]
+              << ", Method 1 + Method 2 warm-preserving migration verified)\n";
+}
+
 }  // namespace
 
 void test_mistral5_tiering_cpu() {
@@ -2644,6 +2805,7 @@ void test_mistral5_tiering_cpu() {
     test_cold_miss_batch_never_self_evicts();
     test_warm_working_set_zero_ssd_churn_and_ring_parity();
     test_prefill_parallel_cold_io_and_parked_prefix();
+    test_multiclass_warm_preserving_coalescing();
     run_mxfp4_compact_microbench();
     std::cout << "[PASS] All Mistral 5 3-Tier & Compact CPU MXFP4 tests passed\n";
 }

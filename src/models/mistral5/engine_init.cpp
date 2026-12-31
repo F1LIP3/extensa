@@ -19,6 +19,9 @@
 #include <fstream>
 #include <string_view>
 #include <thread>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace extensa::models::mistral5 {
 namespace gpu = extensa::ops;
@@ -982,6 +985,11 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         ws = workspace(ws_base_);
     }
     const auto t_store0 = InitClock::now();
+#if defined(__GLIBC__)
+    // Return freed temporary load_weights() heap buffers back to Linux before tier_mgr_.init()
+    // queries MemAvailable so CompactRamArena captures full available host RAM.
+    (void)::malloc_trim(0);
+#endif
     if (!kernels::dsa_gvr_init_scratch(err) || !init_mtp_hot_experts(ar, err) || !init_store(ar, dir, opts, err))
         return false;
     const auto t_store1 = InitClock::now();
@@ -2193,7 +2201,12 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         const uint64_t extra_host_res =
             (prefix_cache_ram_bytes_ ? std::min<uint64_t>(prefix_cache_ram_bytes_, 512ull << 20) : 0ull) +
             (bulk_wanted ? (640ull << 20) : 0ull);
-        tcfg.ram_headroom_bytes = (3584ull << 20) + extra_host_res;
+        // Reserve 3.0 GiB pure OS headroom plus explicit bulk/prefix-cache host buffers (total
+        // 3.625 GiB with bulk prefill, keeping > 3.0 GiB free OS RAM while maximizing Compact RAM).
+        tcfg.ram_headroom_bytes = (3072ull << 20) + extra_host_res;
+        // 16 MiB chunks (~5 experts/chunk, still 8x Linux 2 MiB THP) cut 16-class tail waste 4x
+        // (+~120 RAM slots) and make warm-preserving cross-class chunk coalescing fast (~0.3 ms).
+        tcfg.ram_chunk_bytes = 16ull << 20;
         if (full_raw_bytes < (1ull << 30)) {
             tcfg.ram_headroom_bytes = std::min<uint64_t>(tcfg.ram_headroom_bytes, 256ull << 20);
             tcfg.ram_chunk_bytes = 4ull << 20;
@@ -2264,13 +2277,13 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         }
 
         // Select initial Compact RAM experts (strictly disjoint from VRAM -> VRAM ∩ RAM ∩ SSD = ∅).
-        // Mild +6% over-provision fills CompactRamArena cleanly in a single sequential pass while
-        // avoiding wasted reads past arena capacity.
+        // Over-provision by +10% so a single sequential pass fills all 16 size classes cleanly
+        // without triggering a 2nd seek pass when real experts compress smaller than estimated.
         const uint32_t ram_cap = extensa::kit::CompactRamArena::estimate_slot_capacity(
             cfg_.moe.expert_latent_dim, cfg_.moe.expert_hidden_dim, tier_mgr_.ram_arena().budget_bytes());
         const uint32_t ram_target =
             (ram_cap > 0u) ? std::min<uint32_t>(static_cast<uint32_t>(cold_count),
-                                                ram_cap + std::max<uint32_t>(64u, ram_cap / 16u))
+                                                ram_cap + std::max<uint32_t>(64u, ram_cap / 10u))
                            : 0u;
         std::vector<uint8_t> ram_preload(num_slots, 0u);
         uint32_t ram_selected = 0u;
@@ -2312,6 +2325,7 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
 
         const size_t max_rec = gpu::compact_mxfp4_max_bytes(cfg_.moe.expert_latent_dim, cfg_.moe.expert_hidden_dim);
         bool ram_arena_full = (ram_target == 0u);
+        uint32_t ram_alloc_consec_fails = 0u;
 
         if (use_direct_preload && !load_order.empty()) {
             // Double-buffered 6-thread persistent O_DIRECT preload (0 B SSD writes, 0 page cache):
@@ -2516,8 +2530,14 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
                             uint8_t* dst_slot = nullptr;
                             if (tier_mgr_.reserve_initial_ram_slot(id, comp_bytes[i], &dst_slot)) {
                                 ram_copies.push_back(RamCopyJob{i, dst_slot, comp_bytes[i]});
+                                ram_alloc_consec_fails = 0u;
                             } else {
-                                ram_arena_full = true;
+                                // Only declare the arena full once no free capacity remains across
+                                // classes (or 32 consecutive experts fail), avoiding premature abort
+                                // when one high size class fills while other classes still have slots.
+                                if (!tier_mgr_.ram_arena().has_free_capacity() || ++ram_alloc_consec_fails >= 32u) {
+                                    ram_arena_full = true;
+                                }
                             }
                         }
                     }

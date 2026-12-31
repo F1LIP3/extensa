@@ -722,14 +722,12 @@ bool SafeTensorsArchive::read_spans_parallel(uint32_t shard_index,
     constexpr uint64_t kMergeGap = 64ull << 10;             // 64 KiB (coalesce parts, never skip-read whole experts)
 
     std::vector<std::pair<uint64_t, uint64_t>> segs;
-    bool has_overlap = false;
     {
         uint64_t cs = spans[0].file_off;
         uint64_t ce = spans[0].file_off + spans[0].nbytes;
         for (size_t i = 1; i < spans.size(); ++i) {
             const uint64_t ns = spans[i].file_off;
             const uint64_t ne = ns + spans[i].nbytes;
-            if (ns < ce) has_overlap = true;
             if (ns <= ce + kMergeGap) {
                 if (ne > ce) ce = ne;
             } else {
@@ -745,7 +743,6 @@ bool SafeTensorsArchive::read_spans_parallel(uint32_t shard_index,
         uint64_t off;
         uint64_t len;
         size_t first_span;
-        uint8_t* direct_dst;  // Non-null when single span covers [off, off+len) with 4K-aligned dst (0-copy O_DIRECT)
     };
     std::vector<ChunkJob> jobs;
     size_t si = 0;
@@ -755,19 +752,7 @@ bool SafeTensorsArchive::read_spans_parallel(uint32_t shard_index,
         for (uint64_t off = as; off < ae; off += kChunk) {
             const uint64_t len = std::min(kChunk, ae - off);
             while (si < spans.size() && spans[si].file_off + spans[si].nbytes <= off) ++si;
-            uint8_t* zc_dst = nullptr;
-            if (using_direct && !has_overlap && (len & (kAlign - 1ull)) == 0ull && si < spans.size()) {
-                const auto& sp = spans[si];
-                const bool covers = (sp.file_off <= off) && (sp.file_off + sp.nbytes >= off + len);
-                const bool no_next = (si + 1u >= spans.size()) || (spans[si + 1u].file_off >= off + len);
-                if (covers && no_next) {
-                    uint8_t* cand = sp.dst + (off - sp.file_off);
-                    if ((reinterpret_cast<uintptr_t>(cand) & (kAlign - 1ull)) == 0ull) {
-                        zc_dst = cand;
-                    }
-                }
-            }
-            jobs.push_back(ChunkJob{off, len, si, zc_dst});
+            jobs.push_back(ChunkJob{off, len, si});
         }
     }
 
@@ -787,6 +772,10 @@ bool SafeTensorsArchive::read_spans_parallel(uint32_t shard_index,
         failed.store(true, std::memory_order_release);
     };
 
+    // Always issue O_DIRECT pread() into DirectIoPool's normal aligned_alloc 1 MiB bounce buffer
+    // rather than directly into caller `dst`: callers frequently pass cudaHostAlloc pinned memory
+    // (Vision host ring, lm_head tiles, startup banks), where Linux O_DIRECT hits EFAULT/FOLL_PIN
+    // stalls and double syscalls.
     auto worker = [&](uint32_t /*tid*/, uint8_t* buf) {
         if (!buf) {
             set_err("aligned_alloc_bytes failed for shard reader");
@@ -799,24 +788,6 @@ bool SafeTensorsArchive::read_spans_parallel(uint32_t shard_index,
             const uint64_t expect = std::min(job.len, file_size - job.off);
             uint64_t got = 0;
             bool ok = true;
-            // Zero-copy aligned O_DIRECT read straight into caller's destination buffer when eligible.
-            if (using_direct && job.direct_dst != nullptr && expect == job.len) {
-                while (got < expect) {
-                    const ssize_t n = ::pread(fd_direct, job.direct_dst + got,
-                                              static_cast<size_t>(expect - got),
-                                              static_cast<off_t>(job.off + got));
-                    if (n > 0) {
-                        got += static_cast<uint64_t>(n);
-                        continue;
-                    }
-                    if (n < 0 && errno == EINTR) continue;
-                    ok = false;
-                    break;
-                }
-                if (ok) continue;
-                got = 0;
-                ok = true;
-            }
             if (using_direct) {
                 const uint64_t req = align_up_u64(expect, kAlign);
                 while (got < expect) {
@@ -864,7 +835,11 @@ bool SafeTensorsArchive::read_spans_parallel(uint32_t shard_index,
 
     io_pool_->run(nt, worker);
 
-    if (!using_direct && fd_buf >= 0) {
+    // Evict read ranges from OS page cache unconditionally (even when `using_direct` is true):
+    // on Linux btrfs with `compress=zstd`, O_DIRECT silently falls back to buffered page-cache
+    // reads inside the kernel; POSIX_FADV_DONTNEED is a ~2 us no-op on true O_DIRECT filesystems
+    // (ext4/XFS) and prevents multi-GiB page-cache bloat + kswapd stalls on compressed btrfs!
+    if (fd_buf >= 0) {
         for (const auto& [ss, se] : segs) {
             evict_range_dontneed(shard_index, ss, se - ss);
         }

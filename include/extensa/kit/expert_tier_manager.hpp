@@ -81,11 +81,17 @@ public:
     // Allocate a slot in the smallest class `c` with `class_bytes[c] >= record_bytes`,
     // copy `record_bytes` from `src_compact`, and record `owner_gid`.
     // Returns encoded handle `(class_idx << 28) | (chunk_idx << 14) | slot_idx`, or `kInvalidSlot` if full.
-    uint32_t allocate_and_copy(const uint8_t* src_compact, size_t record_bytes, uint32_t owner_gid);
+    uint32_t allocate_and_copy(const uint8_t* src_compact,
+                               size_t record_bytes,
+                               uint32_t owner_gid,
+                               bool allow_larger_class_borrow = true);
 
     // Reserve a slot without copying payload bytes so startup preload can fault THP pages and
     // memcpy records in parallel across worker threads. Caller MUST write `record_bytes` to `*out_dst`.
-    uint32_t allocate_slot_uninitialized(size_t record_bytes, uint32_t owner_gid, uint8_t** out_dst);
+    uint32_t allocate_slot_uninitialized(size_t record_bytes,
+                                         uint32_t owner_gid,
+                                         uint8_t** out_dst,
+                                         bool allow_larger_class_borrow = true);
 
     // Free a previously allocated handle so its slot can be reused in O(1).
     void free_slot(uint32_t handle) noexcept;
@@ -94,6 +100,7 @@ public:
     const uint8_t* record_ptr(uint32_t handle) const noexcept;
     uint8_t* record_ptr_mut(uint32_t handle) noexcept;
     uint32_t record_owner(uint32_t handle) const noexcept;
+    size_t record_payload_bytes(uint32_t handle) const noexcept;
     size_t slot_capacity_bytes(uint32_t handle) const noexcept;
 
     // Decode a resident compact handle back into a canonical GPU slot buffer.
@@ -120,6 +127,24 @@ public:
     bool has_capacity_in_or_above(uint32_t min_cls) const noexcept;
     bool has_free_capacity() const noexcept;
     uint64_t reclaim_empty_chunks(uint64_t min_bytes_needed = UINT64_MAX) noexcept;
+    struct WarmReclaimPlan {
+        uint32_t src_cls{kNumClasses};
+        uint32_t src_chunk{0u};
+        bool same_class_relocate{false};
+        std::vector<uint32_t> evict_gids;
+        std::vector<uint32_t> keep_gids;
+    };
+
+    bool plan_warm_preserving_reclaim(uint32_t base_cls,
+                                      float cand_lrfu,
+                                      std::span<const float> expert_lrfu,
+                                      std::span<const uint32_t> gid_last_hit_round,
+                                      uint32_t current_round,
+                                      uint32_t lock_rounds,
+                                      std::span<const uint32_t> protected_gids,
+                                      WarmReclaimPlan& out) const;
+    uint32_t relocate_slot_within_class(uint32_t old_handle, uint32_t exclude_chunk) noexcept;
+
     bool pick_drain_chunk(uint32_t max_cls_exclusive,
                           std::vector<uint32_t>& out_resident_gids,
                           std::span<const uint32_t> gid_last_hit_round = {},
@@ -783,6 +808,8 @@ private:
     std::vector<uint8_t> encode_buf_;
     std::vector<std::vector<uint8_t>> batch_encode_bufs_;
     std::vector<uint32_t> drain_gids_;
+    CompactRamArena::WarmReclaimPlan warm_reclaim_plan_;
+    std::vector<std::vector<uint8_t>> migrate_bufs_;
     std::vector<uint32_t> miss_unique_gids_;
     std::vector<uint32_t> miss_map_idx_;
     std::vector<uint8_t*> miss_dst_ptrs_;
