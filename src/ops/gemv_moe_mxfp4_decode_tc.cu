@@ -523,11 +523,13 @@ mxfp4_w2_partial_f16tc_kernel(const uint8_t* const* __restrict__ slots,
                               uint32_t expert_hidden_dim,
                               uint64_t w2_data_off,
                               uint64_t w2_scale_off,
-                              const uint32_t* __restrict__ num_unique_dev) {
+                              const uint32_t* __restrict__ num_unique_dev,
+                              const uint8_t* __restrict__ slot_colmajor_dev = nullptr) {
     const uint32_t u_idx = blockIdx.y;
     if constexpr (IsGrouped) {
         if (num_unique_dev && u_idx >= *num_unique_dev) return;
     }
+    if (slot_colmajor_dev && slot_colmajor_dev[u_idx] != 0u) return;
     const uint32_t cnt = IsGrouped ? unique_cnt[u_idx] : 1u;
     if (cnt == 0u) return;
     const uint32_t off = IsGrouped ? unique_off[u_idx] : u_idx;
@@ -791,11 +793,13 @@ mxfp4_w2_partial_simt_v2_kernel(const uint8_t* const* __restrict__ slots,
                                 uint32_t expert_hidden_dim,
                                 uint64_t w2_data_off,
                                 uint64_t w2_scale_off,
-                                const uint32_t* __restrict__ num_unique_dev) {
+                                const uint32_t* __restrict__ num_unique_dev,
+                                const uint8_t* __restrict__ slot_colmajor_dev = nullptr) {
     const uint32_t u_idx = blockIdx.y;
     if constexpr (IsGrouped) {
         if (num_unique_dev && u_idx >= *num_unique_dev) return;
     }
+    if (slot_colmajor_dev && slot_colmajor_dev[u_idx] != 0u) return;
     const uint32_t cnt = IsGrouped ? unique_cnt[u_idx] : 1u;
     if (cnt == 0u) return;
     const uint32_t off = IsGrouped ? unique_off[u_idx] : u_idx;
@@ -893,6 +897,315 @@ mxfp4_w2_partial_simt_v2_kernel(const uint8_t* const* __restrict__ slots,
     }
 }
 
+// =============================================================================
+// Coalesced Col-Major ReLU^2 Sparse-W2 (ey_c2) for Lazy Warm VRAM MoE Slots
+// =============================================================================
+// In-place W2 layout inside expert slot (EXACT same bytes = w2_data_bytes + w2_scale_bytes, 0.000 KLD):
+//   w2_data  [H][D/2]  : packed E2M1 nibbles (low nibble = row 2*t, high nibble = row 2*t+1)
+//   w2_scale [H/32][D] : exact UE8M0 group scales (group g = h >> 5, row r)
+// 4-warp Split-H (64 rows/CTA, RL=2 contiguous rows/lane -> exact 32B sector loads, zero atomics):
+//   - Sparse ey_c2 (B <= 2, hard cutoff <= 6): warp __ballot_sync skips zero groups & zero columns via __ffs.
+//   - Dense col-major ey_c2 (B = 3..32): tiles expert occurrences in 4-pair slices with the EXACT same
+//     4-warp Split-H & ascending per-group-32 FMA order (skipping act == 0.0f) -> 0-ULP bit-identical B=1..32!
+
+__global__ void __launch_bounds__(64)
+mxfp4_turn_w2_data_kernel(uint8_t* const* __restrict__ slot_ptrs,
+                          uint8_t* __restrict__ scratch_base,
+                          uint64_t slot_scratch_stride,
+                          uint32_t slot_offset,
+                          uint32_t latent_dim,
+                          uint32_t expert_hidden_dim,
+                          uint64_t w2_data_off,
+                          bool to_colmajor) {
+    const uint32_t s_local = blockIdx.z;
+    const uint8_t* src_slot = slot_ptrs[slot_offset + s_local];
+    const uint8_t* src = src_slot + w2_data_off;
+    uint8_t* dst = scratch_base + static_cast<size_t>(s_local) * slot_scratch_stride;
+
+    if (to_colmajor) {
+        const uint32_t r2 = (blockIdx.x * 64u + threadIdx.x) * 2u;
+        const uint32_t h = blockIdx.y;
+        if (r2 >= latent_dim || h >= expert_hidden_dim) return;
+        const size_t src_stride = static_cast<size_t>(expert_hidden_dim >> 1);
+        const uint8_t b0 = src[static_cast<size_t>(r2 + 0u) * src_stride + (h >> 1)];
+        const uint8_t b1 = src[static_cast<size_t>(r2 + 1u) * src_stride + (h >> 1)];
+        const uint8_t n0 = (h & 1u) ? static_cast<uint8_t>(b0 >> 4) : static_cast<uint8_t>(b0 & 0xFu);
+        const uint8_t n1 = (h & 1u) ? static_cast<uint8_t>(b1 >> 4) : static_cast<uint8_t>(b1 & 0xFu);
+        dst[static_cast<size_t>(h) * (latent_dim >> 1) + (r2 >> 1)] = static_cast<uint8_t>(n0 | (n1 << 4));
+    } else {
+        const uint32_t h2 = (blockIdx.x * 64u + threadIdx.x) * 2u;
+        const uint32_t r = blockIdx.y;
+        if (h2 >= expert_hidden_dim || r >= latent_dim) return;
+        const size_t col_stride = static_cast<size_t>(latent_dim >> 1);
+        const uint8_t b0 = src[static_cast<size_t>(h2 + 0u) * col_stride + (r >> 1)];
+        const uint8_t b1 = src[static_cast<size_t>(h2 + 1u) * col_stride + (r >> 1)];
+        const uint8_t n0 = (r & 1u) ? static_cast<uint8_t>(b0 >> 4) : static_cast<uint8_t>(b0 & 0xFu);
+        const uint8_t n1 = (r & 1u) ? static_cast<uint8_t>(b1 >> 4) : static_cast<uint8_t>(b1 & 0xFu);
+        dst[static_cast<size_t>(r) * (expert_hidden_dim >> 1) + (h2 >> 1)] = static_cast<uint8_t>(n0 | (n1 << 4));
+    }
+}
+
+__global__ void __launch_bounds__(64)
+mxfp4_turn_w2_scale_kernel(uint8_t* const* __restrict__ slot_ptrs,
+                           uint8_t* __restrict__ scratch_base,
+                           uint64_t slot_scratch_stride,
+                           uint64_t scale_scratch_off,
+                           uint32_t slot_offset,
+                           uint32_t latent_dim,
+                           uint32_t num_groups,
+                           uint64_t w2_scale_off,
+                           bool to_colmajor) {
+    const uint32_t s_local = blockIdx.z;
+    const uint8_t* src = slot_ptrs[slot_offset + s_local] + w2_scale_off;
+    uint8_t* dst = scratch_base + static_cast<size_t>(s_local) * slot_scratch_stride + scale_scratch_off;
+
+    const uint32_t r = blockIdx.x * 64u + threadIdx.x;
+    const uint32_t g = blockIdx.y;
+    if (r >= latent_dim || g >= num_groups) return;
+    if (to_colmajor) {
+        dst[static_cast<size_t>(g) * latent_dim + r] = src[static_cast<size_t>(r) * num_groups + g];
+    } else {
+        dst[static_cast<size_t>(r) * num_groups + g] = src[static_cast<size_t>(g) * latent_dim + r];
+    }
+}
+
+__global__ void __launch_bounds__(256)
+mxfp4_copyback_w2_slots_kernel(uint8_t* const* __restrict__ slot_ptrs,
+                               const uint8_t* __restrict__ scratch_base,
+                               uint64_t slot_scratch_stride,
+                               uint64_t scale_scratch_off,
+                               uint32_t slot_offset,
+                               uint64_t w2_data_off,
+                               uint64_t w2_data_bytes,
+                               uint64_t w2_scale_off,
+                               uint64_t w2_scale_bytes) {
+    const uint32_t s_local = blockIdx.y;
+    uint8_t* dst_slot = slot_ptrs[slot_offset + s_local];
+    const uint8_t* src_base = scratch_base + static_cast<size_t>(s_local) * slot_scratch_stride;
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * 256ull + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * 256ull;
+
+    const uint64_t data_u4 = w2_data_bytes >> 4;
+    auto* dst_d4 = reinterpret_cast<uint4*>(dst_slot + w2_data_off);
+    const auto* src_d4 = reinterpret_cast<const uint4*>(src_base);
+    for (uint64_t i = tid; i < data_u4; i += stride) dst_d4[i] = src_d4[i];
+
+    const uint64_t scale_u4 = w2_scale_bytes >> 4;
+    auto* dst_s4 = reinterpret_cast<uint4*>(dst_slot + w2_scale_off);
+    const auto* src_s4 = reinterpret_cast<const uint4*>(src_base + scale_scratch_off);
+    for (uint64_t i = tid; i < scale_u4; i += stride) dst_s4[i] = src_s4[i];
+}
+
+template <bool IsGrouped, bool InterF16Pair, int MaxTile, bool Sparse>
+__global__ void __launch_bounds__(128, 4)
+mxfp4_w2_colmajor_kernel(const uint8_t* const* __restrict__ slots,
+                         const uint32_t* __restrict__ unique_off,
+                         const uint32_t* __restrict__ unique_cnt,
+                         const uint16_t* __restrict__ inter_f16,
+                         const float* __restrict__ inter_f32,
+                         float* __restrict__ partial_f32,
+                         uint32_t latent_dim,
+                         uint32_t expert_hidden_dim,
+                         uint64_t w2_data_off,
+                         uint64_t w2_scale_off,
+                         const uint32_t* __restrict__ num_unique_dev,
+                         const uint8_t* __restrict__ slot_colmajor_dev) {
+    const uint32_t u_idx = blockIdx.y;
+    if constexpr (IsGrouped) {
+        if (num_unique_dev && u_idx >= *num_unique_dev) return;
+    }
+    if (slot_colmajor_dev && slot_colmajor_dev[u_idx] == 0u) return;
+
+    const uint32_t cnt = IsGrouped ? unique_cnt[u_idx] : 1u;
+    if (cnt == 0u) return;
+    const uint32_t off = IsGrouped ? unique_off[u_idx] : u_idx;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row0 = blockIdx.x * 64u;
+    const uint32_t r0 = row0 + lane * 2u;
+    const bool r_ok = (r0 + 1u < latent_dim);
+    const uint32_t r0_s = r_ok ? r0 : 0u;
+
+    const uint32_t num_groups = expert_hidden_dim >> 5;
+    const size_t col_stride = static_cast<size_t>(latent_dim >> 1);
+    const uint8_t* slot = slots[u_idx];
+    const uint8_t* w2_col = slot + w2_data_off;
+    const uint8_t* s2_col = slot + w2_scale_off;
+
+    __shared__ float s_red[4][MaxTile][64];
+
+    for (uint32_t t0 = 0u; t0 < cnt; t0 += static_cast<uint32_t>(MaxTile)) {
+        const uint32_t tc = (cnt - t0 < static_cast<uint32_t>(MaxTile))
+                                ? (cnt - t0)
+                                : static_cast<uint32_t>(MaxTile);
+        float acc0[MaxTile];
+        float acc1[MaxTile];
+#pragma unroll
+        for (int ti = 0; ti < MaxTile; ++ti) {
+            acc0[ti] = 0.0f;
+            acc1[ti] = 0.0f;
+        }
+
+        for (uint32_t g = warp; g < num_groups; g += 4u) {
+            const uint32_t h_lane = (g << 5) + lane;
+            float xv[MaxTile];
+            bool nz = false;
+#pragma unroll
+            for (int ti = 0; ti < MaxTile; ++ti) {
+                float v = 0.0f;
+                if (static_cast<uint32_t>(ti) < tc) {
+                    const size_t p_idx = static_cast<size_t>(off + t0 + static_cast<uint32_t>(ti));
+                    if constexpr (InterF16Pair) {
+                        const uint16_t hi_u = inter_f16[(p_idx * 2u + 0u) * expert_hidden_dim + h_lane];
+                        const uint16_t lo_u = inter_f16[(p_idx * 2u + 1u) * expert_hidden_dim + h_lane];
+                        const float vh = __half2float(*reinterpret_cast<const __half*>(&hi_u));
+                        const float vl = __half2float(*reinterpret_cast<const __half*>(&lo_u));
+                        v = fmaf(vl, 1.0f / 1024.0f, vh);
+                    } else {
+                        v = inter_f32[p_idx * expert_hidden_dim + h_lane];
+                    }
+                }
+                xv[ti] = v;
+                if (v != 0.0f) nz = true;
+            }
+            uint32_t mask = __ballot_sync(0xffffffffu, nz);
+            if (mask == 0u) continue;
+
+            const size_t gs_off = static_cast<size_t>(g) * latent_dim + r0_s;
+            const float sc0 = ue8m0_to_f32(__ldg(s2_col + gs_off + 0u));
+            const float sc1 = ue8m0_to_f32(__ldg(s2_col + gs_off + 1u));
+
+            float gsum0[MaxTile];
+            float gsum1[MaxTile];
+#pragma unroll
+            for (int ti = 0; ti < MaxTile; ++ti) {
+                gsum0[ti] = 0.0f;
+                gsum1[ti] = 0.0f;
+            }
+
+            if constexpr (Sparse) {
+                while (mask != 0u) {
+                    const uint32_t j = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
+                    mask &= (mask - 1u);
+                    const uint32_t h = (g << 5) + j;
+                    const float2 wf = e2m1x2_to_f32x2(w2_col[static_cast<size_t>(h) * col_stride + (r0_s >> 1)]);
+#pragma unroll
+                    for (int ti = 0; ti < MaxTile; ++ti) {
+                        const float xh = __shfl_sync(0xffffffffu, xv[ti], static_cast<int>(j));
+                        if (xh != 0.0f) {
+                            gsum0[ti] = fmaf(wf.x, xh, gsum0[ti]);
+                            gsum1[ti] = fmaf(wf.y, xh, gsum1[ti]);
+                        }
+                    }
+                }
+            } else {
+#pragma unroll 1
+                for (uint32_t j = 0u; j < 32u; ++j) {
+                    const uint32_t h = (g << 5) + j;
+                    const float2 wf = e2m1x2_to_f32x2(w2_col[static_cast<size_t>(h) * col_stride + (r0_s >> 1)]);
+#pragma unroll
+                    for (int ti = 0; ti < MaxTile; ++ti) {
+                        const float xh = __shfl_sync(0xffffffffu, xv[ti], static_cast<int>(j));
+                        if (xh != 0.0f) {
+                            gsum0[ti] = fmaf(wf.x, xh, gsum0[ti]);
+                            gsum1[ti] = fmaf(wf.y, xh, gsum1[ti]);
+                        }
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int ti = 0; ti < MaxTile; ++ti) {
+                acc0[ti] = fmaf(gsum0[ti], sc0, acc0[ti]);
+                acc1[ti] = fmaf(gsum1[ti], sc1, acc1[ti]);
+            }
+        }
+
+#pragma unroll
+        for (int ti = 0; ti < MaxTile; ++ti) {
+            s_red[warp][ti][lane * 2u + 0u] = acc0[ti];
+            s_red[warp][ti][lane * 2u + 1u] = acc1[ti];
+        }
+        __syncthreads();
+
+        if (warp < tc && r_ok) {
+            const uint32_t ti = warp;
+            const float v0 = (s_red[0][ti][lane * 2u + 0u] + s_red[1][ti][lane * 2u + 0u]) +
+                             (s_red[2][ti][lane * 2u + 0u] + s_red[3][ti][lane * 2u + 0u]);
+            const float v1 = (s_red[0][ti][lane * 2u + 1u] + s_red[1][ti][lane * 2u + 1u]) +
+                             (s_red[2][ti][lane * 2u + 1u] + s_red[3][ti][lane * 2u + 1u]);
+            const size_t p_idx = static_cast<size_t>(off + t0 + ti);
+            partial_f32[p_idx * latent_dim + r0 + 0u] = v0;
+            partial_f32[p_idx * latent_dim + r0 + 1u] = v1;
+        }
+        if (t0 + static_cast<uint32_t>(MaxTile) < cnt) __syncthreads();
+    }
+}
+
+bool turn_w2_slots_impl(uint8_t* const* slot_ptrs_dev,
+                        uint32_t num_slots,
+                        const MxFp4ExpertLayout& layout,
+                        void* scratch_dev,
+                        uint64_t scratch_bytes,
+                        void* stream,
+                        bool to_colmajor,
+                        std::string& err) {
+    if (num_slots == 0u) return true;
+    if (!slot_ptrs_dev || !scratch_dev) {
+        err = "mxfp4_turn_w2: null pointer";
+        return false;
+    }
+    if ((layout.latent_dim & 31u) != 0u || (layout.expert_hidden_dim & 31u) != 0u ||
+        layout.latent_dim == 0u || layout.expert_hidden_dim == 0u) {
+        err = "mxfp4_turn_w2 requires latent_dim and expert_hidden_dim > 0 and % 32 == 0";
+        return false;
+    }
+    const uint64_t w2_data_b = static_cast<uint64_t>(layout.latent_dim) * (layout.expert_hidden_dim >> 1);
+    const uint64_t w2_scale_b = static_cast<uint64_t>(layout.latent_dim) * (layout.expert_hidden_dim >> 5);
+    const uint64_t scale_off = align256(w2_data_b);
+    const uint64_t slot_stride = align256(scale_off + w2_scale_b);
+    if (scratch_bytes < slot_stride) {
+        err = "mxfp4_turn_w2: scratch_bytes too small for 1 slot";
+        return false;
+    }
+    const uint32_t max_chunk = static_cast<uint32_t>(std::min<uint64_t>(num_slots, scratch_bytes / slot_stride));
+    const uint32_t num_groups = layout.expert_hidden_dim >> 5;
+    auto cs = static_cast<cudaStream_t>(stream);
+    auto* scratch_u8 = static_cast<uint8_t*>(scratch_dev);
+
+    for (uint32_t s0 = 0u; s0 < num_slots; s0 += max_chunk) {
+        const uint32_t cur = std::min<uint32_t>(max_chunk, num_slots - s0);
+        if (to_colmajor) {
+            const dim3 grid_d(((layout.latent_dim >> 1) + 63u) >> 6, layout.expert_hidden_dim, cur);
+            mxfp4_turn_w2_data_kernel<<<grid_d, 64u, 0, cs>>>(
+                slot_ptrs_dev, scratch_u8, slot_stride, s0, layout.latent_dim, layout.expert_hidden_dim,
+                layout.w2_data_off, true);
+        } else {
+            const dim3 grid_d(((layout.expert_hidden_dim >> 1) + 63u) >> 6, layout.latent_dim, cur);
+            mxfp4_turn_w2_data_kernel<<<grid_d, 64u, 0, cs>>>(
+                slot_ptrs_dev, scratch_u8, slot_stride, s0, layout.latent_dim, layout.expert_hidden_dim,
+                layout.w2_data_off, false);
+        }
+        if (!check_cuda("mxfp4_turn_w2_data_kernel", err)) return false;
+
+        const dim3 grid_s((layout.latent_dim + 63u) >> 6, num_groups, cur);
+        mxfp4_turn_w2_scale_kernel<<<grid_s, 64u, 0, cs>>>(
+            slot_ptrs_dev, scratch_u8, slot_stride, scale_off, s0, layout.latent_dim, num_groups,
+            layout.w2_scale_off, to_colmajor);
+        if (!check_cuda("mxfp4_turn_w2_scale_kernel", err)) return false;
+
+        const uint32_t copy_ctas = std::min<uint32_t>(
+            256u, static_cast<uint32_t>(((w2_data_b >> 4) + 255ull) >> 8));
+        mxfp4_copyback_w2_slots_kernel<<<dim3(std::max(1u, copy_ctas), cur), 256u, 0, cs>>>(
+            slot_ptrs_dev, scratch_u8, slot_stride, scale_off, s0,
+            layout.w2_data_off, w2_data_b, layout.w2_scale_off, w2_scale_b);
+        if (!check_cuda("mxfp4_copyback_w2_slots_kernel", err)) return false;
+    }
+    return true;
+}
+
 inline MxFp4DecodeMoeMode resolve_mode(int mode_override) {
     if (mode_override >= 0 && mode_override <= 2) {
         return static_cast<MxFp4DecodeMoeMode>(mode_override);
@@ -938,6 +1251,32 @@ uint64_t mxfp4_decode_tc_scratch_bytes(uint32_t batch,
     return std::max({f16tc_need, simt_need, legacy_need});
 }
 
+uint64_t mxfp4_turn_down_slot_scratch_bytes(const MxFp4ExpertLayout& layout) {
+    const uint64_t w2_data_b = static_cast<uint64_t>(layout.latent_dim) * (layout.expert_hidden_dim >> 1);
+    const uint64_t w2_scale_b = static_cast<uint64_t>(layout.latent_dim) * (layout.expert_hidden_dim >> 5);
+    return align256(align256(w2_data_b) + w2_scale_b);
+}
+
+bool mxfp4_turn_down_colmajor_inplace(uint8_t* const* slot_ptrs_dev,
+                                      uint32_t num_slots,
+                                      const MxFp4ExpertLayout& layout,
+                                      void* scratch_dev,
+                                      uint64_t scratch_bytes,
+                                      void* stream,
+                                      std::string& err) {
+    return turn_w2_slots_impl(slot_ptrs_dev, num_slots, layout, scratch_dev, scratch_bytes, stream, true, err);
+}
+
+bool mxfp4_unturn_down_rowmajor_inplace(uint8_t* const* slot_ptrs_dev,
+                                        uint32_t num_slots,
+                                        const MxFp4ExpertLayout& layout,
+                                        void* scratch_dev,
+                                        uint64_t scratch_bytes,
+                                        void* stream,
+                                        std::string& err) {
+    return turn_w2_slots_impl(slot_ptrs_dev, num_slots, layout, scratch_dev, scratch_bytes, stream, false, err);
+}
+
 bool mxfp4_experts_decode_tc(const uint8_t* const* slot_ptrs_dev,
                              const float* weights_dev,
                              const float* x_dev,
@@ -949,7 +1288,9 @@ bool mxfp4_experts_decode_tc(const uint8_t* const* slot_ptrs_dev,
                              void* stream,
                              std::string& err,
                              bool zero_out,
-                             int mode_override) {
+                             int mode_override,
+                             const uint8_t* slot_colmajor_dev,
+                             bool all_slots_colmajor) {
     auto cs = static_cast<cudaStream_t>(stream);
     if (topk == 0u) {
         if (zero_out && layout.latent_dim > 0u) {
@@ -1008,14 +1349,27 @@ bool mxfp4_experts_decode_tc(const uint8_t* const* slot_ptrs_dev,
             clamp_scale, inv_clamp, nullptr);
         if (!check_cuda("mxfp4_w1_act_f16tc_kernel(b1)", err)) return false;
 
-        // HalfTile=true (8 rows/CTA -> 96 * 10 = 960 CTAs on Nano) saturates 170 SMs at B=1.
-        const dim3 grid_w2((layout.latent_dim + 7u) >> 3, topk);
-        mxfp4_w2_partial_f16tc_kernel<false, true, false><<<grid_w2, 128u, 0, cs>>>(
-            slot_ptrs_dev, nullptr, nullptr,
-            inter_f16, partial_f32,
-            layout.latent_dim, layout.expert_hidden_dim,
-            layout.w2_data_off, layout.w2_scale_off, nullptr);
-        if (!check_cuda("mxfp4_w2_partial_f16tc_kernel(b1)", err)) return false;
+        const bool has_colmajor = all_slots_colmajor || (slot_colmajor_dev != nullptr);
+        if (!all_slots_colmajor) {
+            // HalfTile=true (8 rows/CTA -> 96 * 10 = 960 CTAs on Nano) saturates 170 SMs at B=1.
+            const dim3 grid_w2((layout.latent_dim + 7u) >> 3, topk);
+            mxfp4_w2_partial_f16tc_kernel<false, true, false><<<grid_w2, 128u, 0, cs>>>(
+                slot_ptrs_dev, nullptr, nullptr,
+                inter_f16, partial_f32,
+                layout.latent_dim, layout.expert_hidden_dim,
+                layout.w2_data_off, layout.w2_scale_off, nullptr, slot_colmajor_dev);
+            if (!check_cuda("mxfp4_w2_partial_f16tc_kernel(b1)", err)) return false;
+        }
+        if (has_colmajor) {
+            const dim3 grid_cm((layout.latent_dim + 63u) >> 6, topk);
+            mxfp4_w2_colmajor_kernel<false, true, 1, true><<<grid_cm, 128u, 0, cs>>>(
+                slot_ptrs_dev, nullptr, nullptr,
+                inter_f16, nullptr, partial_f32,
+                layout.latent_dim, layout.expert_hidden_dim,
+                layout.w2_data_off, layout.w2_scale_off, nullptr,
+                all_slots_colmajor ? nullptr : slot_colmajor_dev);
+            if (!check_cuda("mxfp4_w2_colmajor_kernel(b1)", err)) return false;
+        }
     } else {
         const uint64_t inter_f32_b = align256(static_cast<uint64_t>(topk) * layout.expert_hidden_dim * sizeof(float));
         auto* inter_f32 = reinterpret_cast<float*>(base);
@@ -1030,13 +1384,26 @@ bool mxfp4_experts_decode_tc(const uint8_t* const* slot_ptrs_dev,
             clamp_scale, inv_clamp, nullptr);
         if (!check_cuda("mxfp4_w1_act_simt_v2_kernel(b1)", err)) return false;
 
-        const dim3 grid_w2((layout.latent_dim + 7u) >> 3, topk);
-        mxfp4_w2_partial_simt_v2_kernel<false><<<grid_w2, 256u, 0, cs>>>(
-            slot_ptrs_dev, nullptr, nullptr,
-            inter_f32, partial_f32,
-            layout.latent_dim, layout.expert_hidden_dim,
-            layout.w2_data_off, layout.w2_scale_off, nullptr);
-        if (!check_cuda("mxfp4_w2_partial_simt_v2_kernel(b1)", err)) return false;
+        const bool has_colmajor = all_slots_colmajor || (slot_colmajor_dev != nullptr);
+        if (!all_slots_colmajor) {
+            const dim3 grid_w2((layout.latent_dim + 7u) >> 3, topk);
+            mxfp4_w2_partial_simt_v2_kernel<false><<<grid_w2, 256u, 0, cs>>>(
+                slot_ptrs_dev, nullptr, nullptr,
+                inter_f32, partial_f32,
+                layout.latent_dim, layout.expert_hidden_dim,
+                layout.w2_data_off, layout.w2_scale_off, nullptr, slot_colmajor_dev);
+            if (!check_cuda("mxfp4_w2_partial_simt_v2_kernel(b1)", err)) return false;
+        }
+        if (has_colmajor) {
+            const dim3 grid_cm((layout.latent_dim + 63u) >> 6, topk);
+            mxfp4_w2_colmajor_kernel<false, false, 1, true><<<grid_cm, 128u, 0, cs>>>(
+                slot_ptrs_dev, nullptr, nullptr,
+                nullptr, inter_f32, partial_f32,
+                layout.latent_dim, layout.expert_hidden_dim,
+                layout.w2_data_off, layout.w2_scale_off, nullptr,
+                all_slots_colmajor ? nullptr : slot_colmajor_dev);
+            if (!check_cuda("mxfp4_w2_colmajor_kernel(b1,simt)", err)) return false;
+        }
     }
 
     const dim3 red_grid((layout.latent_dim + 255u) >> 8, 1u);
@@ -1068,7 +1435,9 @@ bool mxfp4_experts_grouped_decode_tc(const uint8_t* const* unique_slots_dev,
                                      std::string& err,
                                      bool zero_out,
                                      const uint32_t* num_unique_dev,
-                                     int mode_override) {
+                                     int mode_override,
+                                     const uint8_t* slot_colmajor_dev,
+                                     bool all_slots_colmajor) {
     auto cs = static_cast<cudaStream_t>(stream);
     if (batch == 0u || topk == 0u || max_unique == 0u) {
         if (zero_out && batch > 0u && layout.latent_dim > 0u) {
@@ -1158,29 +1527,57 @@ bool mxfp4_experts_grouped_decode_tc(const uint8_t* const* unique_slots_dev,
         }
         if (!check_cuda("mxfp4_w1_act_f16tc_kernel(grouped)", err)) return false;
 
-        if (batch == 1u) {
-            const dim3 grid_w2((layout.latent_dim + 7u) >> 3, max_unique);
-            mxfp4_w2_partial_f16tc_kernel<true, true, false><<<grid_w2, 128u, 0, cs>>>(
-                unique_slots_dev, unique_off_dev, unique_cnt_dev,
-                inter_f16, partial_f32,
-                layout.latent_dim, layout.expert_hidden_dim,
-                layout.w2_data_off, layout.w2_scale_off, num_unique_dev);
-        } else if (use_two_n) {
-            const dim3 grid_w2((layout.latent_dim + 15u) >> 4, max_unique);
-            mxfp4_w2_partial_f16tc_kernel<true, false, true><<<grid_w2, 128u, 0, cs>>>(
-                unique_slots_dev, unique_off_dev, unique_cnt_dev,
-                inter_f16, partial_f32,
-                layout.latent_dim, layout.expert_hidden_dim,
-                layout.w2_data_off, layout.w2_scale_off, num_unique_dev);
-        } else {
-            const dim3 grid_w2((layout.latent_dim + 15u) >> 4, max_unique);
-            mxfp4_w2_partial_f16tc_kernel<true, false, false><<<grid_w2, 128u, 0, cs>>>(
-                unique_slots_dev, unique_off_dev, unique_cnt_dev,
-                inter_f16, partial_f32,
-                layout.latent_dim, layout.expert_hidden_dim,
-                layout.w2_data_off, layout.w2_scale_off, num_unique_dev);
+        const bool has_colmajor = all_slots_colmajor || (slot_colmajor_dev != nullptr);
+        if (!all_slots_colmajor) {
+            if (batch == 1u) {
+                const dim3 grid_w2((layout.latent_dim + 7u) >> 3, max_unique);
+                mxfp4_w2_partial_f16tc_kernel<true, true, false><<<grid_w2, 128u, 0, cs>>>(
+                    unique_slots_dev, unique_off_dev, unique_cnt_dev,
+                    inter_f16, partial_f32,
+                    layout.latent_dim, layout.expert_hidden_dim,
+                    layout.w2_data_off, layout.w2_scale_off, num_unique_dev, slot_colmajor_dev);
+            } else if (use_two_n) {
+                const dim3 grid_w2((layout.latent_dim + 15u) >> 4, max_unique);
+                mxfp4_w2_partial_f16tc_kernel<true, false, true><<<grid_w2, 128u, 0, cs>>>(
+                    unique_slots_dev, unique_off_dev, unique_cnt_dev,
+                    inter_f16, partial_f32,
+                    layout.latent_dim, layout.expert_hidden_dim,
+                    layout.w2_data_off, layout.w2_scale_off, num_unique_dev, slot_colmajor_dev);
+            } else {
+                const dim3 grid_w2((layout.latent_dim + 15u) >> 4, max_unique);
+                mxfp4_w2_partial_f16tc_kernel<true, false, false><<<grid_w2, 128u, 0, cs>>>(
+                    unique_slots_dev, unique_off_dev, unique_cnt_dev,
+                    inter_f16, partial_f32,
+                    layout.latent_dim, layout.expert_hidden_dim,
+                    layout.w2_data_off, layout.w2_scale_off, num_unique_dev, slot_colmajor_dev);
+            }
+            if (!check_cuda("mxfp4_w2_partial_f16tc_kernel(grouped)", err)) return false;
         }
-        if (!check_cuda("mxfp4_w2_partial_f16tc_kernel(grouped)", err)) return false;
+        if (has_colmajor) {
+            const dim3 grid_cm((layout.latent_dim + 63u) >> 6, max_unique);
+            const uint8_t* flags = all_slots_colmajor ? nullptr : slot_colmajor_dev;
+            // Strict B <= 2 sparse cutoff for MoE ey_c2; B >= 3 uses 0-ULP-matched dense col-major.
+            if (batch == 1u) {
+                mxfp4_w2_colmajor_kernel<true, true, 1, true><<<grid_cm, 128u, 0, cs>>>(
+                    unique_slots_dev, unique_off_dev, unique_cnt_dev,
+                    inter_f16, nullptr, partial_f32,
+                    layout.latent_dim, layout.expert_hidden_dim,
+                    layout.w2_data_off, layout.w2_scale_off, num_unique_dev, flags);
+            } else if (batch == 2u) {
+                mxfp4_w2_colmajor_kernel<true, true, 2, true><<<grid_cm, 128u, 0, cs>>>(
+                    unique_slots_dev, unique_off_dev, unique_cnt_dev,
+                    inter_f16, nullptr, partial_f32,
+                    layout.latent_dim, layout.expert_hidden_dim,
+                    layout.w2_data_off, layout.w2_scale_off, num_unique_dev, flags);
+            } else {
+                mxfp4_w2_colmajor_kernel<true, true, 4, false><<<grid_cm, 128u, 0, cs>>>(
+                    unique_slots_dev, unique_off_dev, unique_cnt_dev,
+                    inter_f16, nullptr, partial_f32,
+                    layout.latent_dim, layout.expert_hidden_dim,
+                    layout.w2_data_off, layout.w2_scale_off, num_unique_dev, flags);
+            }
+            if (!check_cuda("mxfp4_w2_colmajor_kernel(grouped)", err)) return false;
+        }
     } else {
         const uint64_t inter_f32_b = align256(static_cast<uint64_t>(total_pairs) * layout.expert_hidden_dim * sizeof(float));
         auto* inter_f32 = reinterpret_cast<float*>(base);
@@ -1195,13 +1592,40 @@ bool mxfp4_experts_grouped_decode_tc(const uint8_t* const* unique_slots_dev,
             clamp_scale, inv_clamp, num_unique_dev);
         if (!check_cuda("mxfp4_w1_act_simt_v2_kernel(grouped)", err)) return false;
 
-        const dim3 grid_w2((layout.latent_dim + 7u) >> 3, max_unique);
-        mxfp4_w2_partial_simt_v2_kernel<true><<<grid_w2, 256u, 0, cs>>>(
-            unique_slots_dev, unique_off_dev, unique_cnt_dev,
-            inter_f32, partial_f32,
-            layout.latent_dim, layout.expert_hidden_dim,
-            layout.w2_data_off, layout.w2_scale_off, num_unique_dev);
-        if (!check_cuda("mxfp4_w2_partial_simt_v2_kernel(grouped)", err)) return false;
+        const bool has_colmajor = all_slots_colmajor || (slot_colmajor_dev != nullptr);
+        if (!all_slots_colmajor) {
+            const dim3 grid_w2((layout.latent_dim + 7u) >> 3, max_unique);
+            mxfp4_w2_partial_simt_v2_kernel<true><<<grid_w2, 256u, 0, cs>>>(
+                unique_slots_dev, unique_off_dev, unique_cnt_dev,
+                inter_f32, partial_f32,
+                layout.latent_dim, layout.expert_hidden_dim,
+                layout.w2_data_off, layout.w2_scale_off, num_unique_dev, slot_colmajor_dev);
+            if (!check_cuda("mxfp4_w2_partial_simt_v2_kernel(grouped)", err)) return false;
+        }
+        if (has_colmajor) {
+            const dim3 grid_cm((layout.latent_dim + 63u) >> 6, max_unique);
+            const uint8_t* flags = all_slots_colmajor ? nullptr : slot_colmajor_dev;
+            if (batch == 1u) {
+                mxfp4_w2_colmajor_kernel<true, false, 1, true><<<grid_cm, 128u, 0, cs>>>(
+                    unique_slots_dev, unique_off_dev, unique_cnt_dev,
+                    nullptr, inter_f32, partial_f32,
+                    layout.latent_dim, layout.expert_hidden_dim,
+                    layout.w2_data_off, layout.w2_scale_off, num_unique_dev, flags);
+            } else if (batch == 2u) {
+                mxfp4_w2_colmajor_kernel<true, false, 2, true><<<grid_cm, 128u, 0, cs>>>(
+                    unique_slots_dev, unique_off_dev, unique_cnt_dev,
+                    nullptr, inter_f32, partial_f32,
+                    layout.latent_dim, layout.expert_hidden_dim,
+                    layout.w2_data_off, layout.w2_scale_off, num_unique_dev, flags);
+            } else {
+                mxfp4_w2_colmajor_kernel<true, false, 4, false><<<grid_cm, 128u, 0, cs>>>(
+                    unique_slots_dev, unique_off_dev, unique_cnt_dev,
+                    nullptr, inter_f32, partial_f32,
+                    layout.latent_dim, layout.expert_hidden_dim,
+                    layout.w2_data_off, layout.w2_scale_off, num_unique_dev, flags);
+            }
+            if (!check_cuda("mxfp4_w2_colmajor_kernel(grouped,simt)", err)) return false;
+        }
     }
 
     const dim3 red_grid((layout.latent_dim + 255u) >> 8, batch);

@@ -1053,7 +1053,284 @@ gemv_nvfp4_warp_batch_exact_tiled_kernel(const uint8_t* __restrict__ w_data,
     }
 }
 
+// =============================================================================
+// Coalesced Col-Major ReLU^2 Sparse-W2 NVFP4 Kernels (0.000 KLD, 0-ULP B=1..32)
+// =============================================================================
+// In-place layout (0 extra VRAM, exact checkpoint scales preserved):
+//   data         [H][D/2]   : packed E2M1 nibbles (low nibble = row 2*t, high nibble = row 2*t+1)
+//   group_scales [H/16][D]  : exact FP8-E4M3 group scales (group g = h >> 4, row r)
+//   row_scales   [D]        : unchanged F32 row scales
+
+__device__ __forceinline__ float2 nvfp4_e2m1x2_to_f32x2(uint8_t byte) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    const uint32_t u = static_cast<uint32_t>(byte);
+    const uint32_t lo = u & 0xFu;
+    const uint32_t hi = (u >> 4) & 0xFu;
+    const uint32_t e0 = (lo >> 1) & 3u, m0 = lo & 1u;
+    const uint32_t e1 = (hi >> 1) & 3u, m1 = hi & 1u;
+    const uint32_t exp0 = e0 ? (126u + e0) : (m0 ? 126u : 0u);
+    const uint32_t exp1 = e1 ? (126u + e1) : (m1 ? 126u : 0u);
+    const uint32_t bits0 = ((lo & 8u) << 28) | (exp0 << 23) | (e0 ? (m0 << 22) : 0u);
+    const uint32_t bits1 = ((hi & 8u) << 28) | (exp1 << 23) | (e1 ? (m1 << 22) : 0u);
+    return make_float2(__uint_as_float(bits0), __uint_as_float(bits1));
+#else
+    const __half2_raw h2 = fp4x2_e2m1_to_halfraw2(byte);
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+#endif
+}
+
+__global__ void __launch_bounds__(64)
+nvfp4_repack_colmajor_data_kernel(const uint8_t* __restrict__ src_data,
+                                  uint8_t* __restrict__ dst_data,
+                                  uint32_t rows,
+                                  uint32_t cols) {
+    const uint32_t r2 = (blockIdx.x * 64u + threadIdx.x) * 2u;
+    const uint32_t h = blockIdx.y;
+    if (r2 >= rows || h >= cols) return;
+    const size_t src_stride = static_cast<size_t>(cols >> 1);
+    const uint8_t b0 = src_data[static_cast<size_t>(r2 + 0u) * src_stride + (h >> 1)];
+    const uint8_t b1 = src_data[static_cast<size_t>(r2 + 1u) * src_stride + (h >> 1)];
+    const uint8_t n0 = (h & 1u) ? static_cast<uint8_t>(b0 >> 4) : static_cast<uint8_t>(b0 & 0xFu);
+    const uint8_t n1 = (h & 1u) ? static_cast<uint8_t>(b1 >> 4) : static_cast<uint8_t>(b1 & 0xFu);
+    dst_data[static_cast<size_t>(h) * (rows >> 1) + (r2 >> 1)] = static_cast<uint8_t>(n0 | (n1 << 4));
+}
+
+__global__ void __launch_bounds__(64)
+nvfp4_repack_colmajor_scales_kernel(const uint8_t* __restrict__ src_gs,
+                                    uint8_t* __restrict__ dst_gs,
+                                    uint32_t rows,
+                                    uint32_t n_groups) {
+    const uint32_t r = blockIdx.x * 64u + threadIdx.x;
+    const uint32_t g = blockIdx.y;
+    if (r >= rows || g >= n_groups) return;
+    dst_gs[static_cast<size_t>(g) * rows + r] = src_gs[static_cast<size_t>(r) * n_groups + g];
+}
+
+template <int B, bool Sparse>
+__global__ void __launch_bounds__(128, 4)
+gemv_nvfp4_colmajor_kernel(const uint8_t* __restrict__ data_col,
+                           const uint8_t* __restrict__ gs_col,
+                           const float* __restrict__ r_scales,
+                           const float* __restrict__ x,
+                           float* __restrict__ y,
+                           uint32_t batch,
+                           uint32_t rows,
+                           uint32_t cols) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t b0 = Sparse ? 0u : (blockIdx.y * static_cast<uint32_t>(B));
+    const uint32_t b_cnt = Sparse ? static_cast<uint32_t>(B)
+                                  : ((batch - b0 < static_cast<uint32_t>(B)) ? (batch - b0) : static_cast<uint32_t>(B));
+
+    const uint32_t row0 = blockIdx.x * 64u;
+    const uint32_t r0 = row0 + lane * 2u;
+    const bool r_ok = (r0 + 1u < rows);
+    const uint32_t r0_s = r_ok ? r0 : 0u;
+
+    const uint32_t n_groups = cols >> 4;
+    const uint32_t n_gpairs = (n_groups + 1u) >> 1;
+    const size_t col_stride = static_cast<size_t>(rows >> 1);
+
+    float acc0[B];
+    float acc1[B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        acc0[b] = 0.0f;
+        acc1[b] = 0.0f;
+    }
+
+    auto process_group = [&](uint32_t g, uint32_t lane_off, uint32_t mask16, const float (&xv)[B]) {
+        if (mask16 == 0u) return;
+        const size_t gs_off = static_cast<size_t>(g) * rows + r0_s;
+        const float sc0 = fp8_e4m3_to_f32(gs_col[gs_off + 0u]);
+        const float sc1 = fp8_e4m3_to_f32(gs_col[gs_off + 1u]);
+        float gsum0[B];
+        float gsum1[B];
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            gsum0[b] = 0.0f;
+            gsum1[b] = 0.0f;
+        }
+        if constexpr (Sparse) {
+            while (mask16 != 0u) {
+                const uint32_t j = static_cast<uint32_t>(__ffs(static_cast<int>(mask16)) - 1);
+                mask16 &= (mask16 - 1u);
+                const uint32_t h = (g << 4) + j;
+                const float2 wf = nvfp4_e2m1x2_to_f32x2(data_col[static_cast<size_t>(h) * col_stride + (r0_s >> 1)]);
+                const int src_lane = static_cast<int>(lane_off + j);
+#pragma unroll
+                for (int b = 0; b < B; ++b) {
+                    const float xh = __shfl_sync(0xffffffffu, xv[b], src_lane);
+                    if (xh != 0.0f) {
+                        gsum0[b] = fmaf(wf.x, xh, gsum0[b]);
+                        gsum1[b] = fmaf(wf.y, xh, gsum1[b]);
+                    }
+                }
+            }
+        } else {
+#pragma unroll 1
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                const uint32_t h = (g << 4) + j;
+                const float2 wf = nvfp4_e2m1x2_to_f32x2(data_col[static_cast<size_t>(h) * col_stride + (r0_s >> 1)]);
+                const int src_lane = static_cast<int>(lane_off + j);
+#pragma unroll
+                for (int b = 0; b < B; ++b) {
+                    const float xh = __shfl_sync(0xffffffffu, xv[b], src_lane);
+                    if (xh != 0.0f) {
+                        gsum0[b] = fmaf(wf.x, xh, gsum0[b]);
+                        gsum1[b] = fmaf(wf.y, xh, gsum1[b]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            acc0[b] = fmaf(gsum0[b], sc0, acc0[b]);
+            acc1[b] = fmaf(gsum1[b], sc1, acc1[b]);
+        }
+    };
+
+    for (uint32_t gp = warp; gp < n_gpairs; gp += 4u) {
+        const uint32_t g0 = gp * 2u;
+        const uint32_t k_lane = (g0 << 4) + lane;
+        const bool k_ok = (k_lane < cols);
+        float xv[B];
+        bool nz = false;
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float v = (k_ok && (Sparse || static_cast<uint32_t>(b) < b_cnt))
+                                ? x[static_cast<size_t>(b0 + static_cast<uint32_t>(b)) * cols + k_lane]
+                                : 0.0f;
+            xv[b] = v;
+            if (v != 0.0f) nz = true;
+        }
+        const uint32_t full_mask = __ballot_sync(0xffffffffu, nz);
+        process_group(g0, 0u, full_mask & 0xFFFFu, xv);
+        if (g0 + 1u < n_groups) {
+            process_group(g0 + 1u, 16u, full_mask >> 16, xv);
+        }
+    }
+
+    __shared__ float s_red[4][B][64];
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        s_red[warp][b][lane * 2u + 0u] = acc0[b];
+        s_red[warp][b][lane * 2u + 1u] = acc1[b];
+    }
+    __syncthreads();
+
+    if (warp < b_cnt && r_ok) {
+        const uint32_t b = warp;
+        const float v0 = (s_red[0][b][lane * 2u + 0u] + s_red[1][b][lane * 2u + 0u]) +
+                         (s_red[2][b][lane * 2u + 0u] + s_red[3][b][lane * 2u + 0u]);
+        const float v1 = (s_red[0][b][lane * 2u + 1u] + s_red[1][b][lane * 2u + 1u]) +
+                         (s_red[2][b][lane * 2u + 1u] + s_red[3][b][lane * 2u + 1u]);
+        const size_t y_base = static_cast<size_t>(b0 + b) * rows + r0;
+        y[y_base + 0u] = v0 * r_scales[r0 + 0u];
+        y[y_base + 1u] = v1 * r_scales[r0 + 1u];
+    }
+}
+
+bool launch_gemv_nvfp4_colmajor(const Nvfp4Matrix& w,
+                                const float* x_dev,
+                                float* y_dev,
+                                uint32_t batch,
+                                cudaStream_t cs,
+                                std::string& err) {
+    if (batch == 0u || w.rows == 0u || w.cols == 0u) return true;
+    if ((w.rows & 1u) != 0u || (w.cols & 15u) != 0u) {
+        err = "launch_gemv_nvfp4_colmajor requires rows % 2 == 0 and cols % 16 == 0";
+        return false;
+    }
+    const uint32_t row_blks = (w.rows + 63u) >> 6;
+    // Strict B <= 4 sparse cutoff for dense_ffn.w2 / shared.w2; B >= 5 uses 0-ULP-matched dense col-major.
+    switch (batch) {
+        case 1u:
+            gemv_nvfp4_colmajor_kernel<1, true><<<dim3(row_blks), 128u, 0, cs>>>(
+                w.data, w.group_scales, w.row_scales, x_dev, y_dev, 1u, w.rows, w.cols);
+            break;
+        case 2u:
+            gemv_nvfp4_colmajor_kernel<2, true><<<dim3(row_blks), 128u, 0, cs>>>(
+                w.data, w.group_scales, w.row_scales, x_dev, y_dev, 2u, w.rows, w.cols);
+            break;
+        case 3u:
+            gemv_nvfp4_colmajor_kernel<3, true><<<dim3(row_blks), 128u, 0, cs>>>(
+                w.data, w.group_scales, w.row_scales, x_dev, y_dev, 3u, w.rows, w.cols);
+            break;
+        case 4u:
+            gemv_nvfp4_colmajor_kernel<4, true><<<dim3(row_blks), 128u, 0, cs>>>(
+                w.data, w.group_scales, w.row_scales, x_dev, y_dev, 4u, w.rows, w.cols);
+            break;
+        default: {
+            const uint32_t b_tiles = (batch + 3u) >> 2;
+            gemv_nvfp4_colmajor_kernel<4, false><<<dim3(row_blks, b_tiles), 128u, 0, cs>>>(
+                w.data, w.group_scales, w.row_scales, x_dev, y_dev, batch, w.rows, w.cols);
+            break;
+        }
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("gemv_nvfp4_colmajor launch: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
+
+bool nvfp4_is_colmajor(const Nvfp4Matrix& w) {
+    return w.colmajor && w.data != nullptr && w.group_scales != nullptr;
+}
+
+bool nvfp4_repack_colmajor_inplace(Nvfp4Matrix& w, void* stream, std::string& err) {
+    if (w.rows == 0u || w.cols == 0u || w.data == nullptr || w.group_scales == nullptr) return true;
+    if (w.colmajor) return true;  // Idempotent
+    if ((w.rows & 1u) != 0u || (w.cols & 15u) != 0u) {
+        err = "nvfp4_repack_colmajor_inplace requires rows % 2 == 0 and cols % 16 == 0";
+        return false;
+    }
+    const size_t data_b = static_cast<size_t>(w.data_bytes());
+    const size_t gs_b = static_cast<size_t>(w.group_scale_bytes());
+    void* tmp_data = nullptr;
+    void* tmp_gs = nullptr;
+    if (cudaMalloc(&tmp_data, data_b) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;  // Graceful fallback on ultra-tight VRAM: stay canonical row-major.
+    }
+    if (cudaMalloc(&tmp_gs, gs_b) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cudaFree(tmp_data);
+        return true;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const uint32_t n_groups = w.cols >> 4;
+    nvfp4_repack_colmajor_data_kernel<<<dim3(((w.rows >> 1) + 63u) >> 6, w.cols), 64u, 0, cs>>>(
+        w.data, static_cast<uint8_t*>(tmp_data), w.rows, w.cols);
+    cudaError_t ce = cudaGetLastError();
+    if (ce == cudaSuccess) {
+        nvfp4_repack_colmajor_scales_kernel<<<dim3((w.rows + 63u) >> 6, n_groups), 64u, 0, cs>>>(
+            w.group_scales, static_cast<uint8_t*>(tmp_gs), w.rows, n_groups);
+        ce = cudaGetLastError();
+    }
+    if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(w.data, tmp_data, data_b, cudaMemcpyDeviceToDevice, cs);
+    }
+    if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(w.group_scales, tmp_gs, gs_b, cudaMemcpyDeviceToDevice, cs);
+    }
+    if (ce == cudaSuccess) {
+        ce = cudaStreamSynchronize(cs);
+    }
+    (void) cudaFree(tmp_gs);
+    (void) cudaFree(tmp_data);
+    if (ce != cudaSuccess) {
+        err = std::string("nvfp4_repack_colmajor_inplace failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    w.colmajor = true;
+    return true;
+}
 
 bool rht128_rotate_f32(const float* x_dev,
                        float* y_dev,
@@ -1089,6 +1366,9 @@ bool gemv_nvfp4_batch_exact(const Nvfp4Matrix& w,
         w.row_scales == nullptr || x_dev == nullptr || y_dev == nullptr) {
         err = "gemv_nvfp4_batch_exact requires non-null pointers and cols % 16 == 0";
         return false;
+    }
+    if (w.colmajor) {
+        return launch_gemv_nvfp4_colmajor(w, x_dev, y_dev, batch, static_cast<cudaStream_t>(stream), err);
     }
     if ((reinterpret_cast<uintptr_t>(x_dev) & 15u) != 0u) {
         err = "gemv_nvfp4_batch_exact requires 16-byte aligned x_dev";

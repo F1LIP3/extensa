@@ -219,7 +219,16 @@ enum class DenseQuantMode : uint8_t {
     AllMxFp8,          // every 2-D projection, router included, as MXFP8
     HybridQ6MxFp8,     // Q6Block1024 when cols % 1024 == 0, MXFP8 otherwise, router in BF16
     SelectiveS2,       // S2 default: RHT-128 NVFP4 on {gdp.wqkvg, dsa.wqkv, shared.w1, dense.w1}; Q6_1024/Q6_256 elsewhere (moe.down_proj protected in Q6_1024)
-    SelectiveS3,       // S3 opt-in (EXTENSA_M5_DENSE_S3=1): S2 + unrotated NVFP4 {shared.w2, dense.w2} + RHT-128 NVFP4 {moe.down_proj, gdp.wo}
+    SelectiveS3,       // S3 opt-in (EXTENSA_M5_DENSE_S3=1|<mask>): S2 + unrotated NVFP4-4/6 on {shared.w2, dense.w2, gdp.wo}; moe.down_proj stays protected in Q6_32 unless opted in via down_proj
+};
+
+enum class DenseS3Mask : uint32_t {
+    None = 0u,
+    SharedDown = 1u << 0,   // shared_experts.w2.weight -> unrotated NVFP4-4/6 (preserves ReLU^2 sparsity)
+    DenseDown = 1u << 1,    // ffn.ffn.w2.weight        -> unrotated NVFP4-4/6 (preserves ReLU^2 sparsity)
+    GdpWo = 1u << 2,        // GDP attention.wo.weight  -> unrotated NVFP4-4/6 (zero extra RHT launch)
+    MoeDownProj = 1u << 3,  // routed_expert_down_proj  -> RHT-128 NVFP4 (explicit solo-gate opt-in only)
+    DefaultS3 = SharedDown | DenseDown | GdpWo,
 };
 
 enum class DenseFormat : uint8_t {
@@ -233,7 +242,11 @@ enum class DenseFormat : uint8_t {
 };
 
 const char* dense_quant_mode_name(DenseQuantMode mode);
-// Reads EXTENSA_M5_DENSE_S3 (default off). When enabled, default_s2_dense_mode() promotes to SelectiveS3.
+// Parses EXTENSA_M5_DENSE_S3 spec: "0"/"off" -> None, "1"/"all"/"default" -> DefaultS3 ({shared_w2, dense_w2, gdp_wo}),
+// or comma-separated tensor tokens ("shared_w2", "dense_w2", "gdp_wo", "down_proj").
+uint32_t parse_dense_s3_mask(std::string_view spec);
+// Reads EXTENSA_M5_DENSE_S3 (default off). When non-zero, default_s2_dense_mode() promotes to SelectiveS3.
+uint32_t m5_dense_s3_mask();
 bool m5_dense_s3_enabled();
 DenseQuantMode default_s2_dense_mode();
 
@@ -243,6 +256,12 @@ DenseFormat select_dense_format(DenseQuantMode mode,
                                 DenseRole role,
                                 uint32_t cols,
                                 bool has_qscale);
+DenseFormat select_dense_format(DenseQuantMode mode,
+                                std::string_view tensor_name,
+                                DenseRole role,
+                                uint32_t cols,
+                                bool has_qscale,
+                                uint32_t s3_mask);
 // Bytes of a [rows, cols] tensor in `format`, including block and row scales.
 uint64_t dense_format_bytes(DenseFormat format, uint64_t rows, uint32_t cols);
 // 256-byte-aligned sum over all dense tensors that live in VRAM.

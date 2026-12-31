@@ -2309,6 +2309,7 @@ template bool launch_grouped_scalar_fallback<true>(const uint8_t* const*, const 
 }  // namespace moe_internal
 
 bool gemv_nvfp4(const Nvfp4Matrix& w, const float* x_dev, float* y_dev, void* stream, std::string& err) {
+    if (w.colmajor) return gemv_nvfp4_batch_exact(w, x_dev, y_dev, 1u, stream, err);
     if ((w.cols & 15u) != 0) {
         err = "gemv_nvfp4 requires cols % 16 == 0";
         return false;
@@ -2332,6 +2333,7 @@ bool gemv_nvfp4_batch(const Nvfp4Matrix& w,
                       void* stream,
                       std::string& err) {
     if (batch == 0) return true;
+    if (w.colmajor) return gemv_nvfp4_batch_exact(w, x_dev, y_dev, batch, stream, err);
     if (batch == 1) return gemv_nvfp4(w, x_dev, y_dev, stream, err);
     if ((w.cols & 63u) != 0) {
         err = "gemv_nvfp4_batch requires cols % 64 == 0";

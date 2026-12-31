@@ -10,16 +10,18 @@ namespace extensa::ops {
 // Value ≈ e2m1(data) * fp8(group_scales[r, c/16]) * row_scales[r].
 // Memory: 0.5625 bytes/weight (4.5 bits/weight) — 1.78x smaller & faster than FP8!
 struct Nvfp4Matrix {
-    uint8_t* data{nullptr};         // [rows, cols / 2] packed E2M1 (low nibble even, high nibble odd)
-    uint8_t* group_scales{nullptr}; // [rows, cols / 16] FP8-E4M3
+    uint8_t* data{nullptr};         // [rows, cols / 2] packed E2M1 (row-major, or col-major [cols, rows / 2] when colmajor)
+    uint8_t* group_scales{nullptr}; // [rows, cols / 16] FP8-E4M3 (row-major, or col-major [cols / 16, rows] when colmajor)
     float* row_scales{nullptr};     // [rows] F32 (row_amax / (6.0f * 240.0f))
     uint32_t rows{0};
     uint32_t cols{0};
+    bool colmajor{false};           // true iff data & group_scales were repacked in-place to col-major sparse-W2 layout
 
     uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * (cols >> 1); }
     uint64_t group_scale_bytes() const { return static_cast<uint64_t>(rows) * (cols >> 4); }
     uint64_t row_scale_bytes() const { return static_cast<uint64_t>(rows) * sizeof(float); }
 };
+static_assert(std::is_trivially_copyable_v<Nvfp4Matrix>, "Nvfp4Matrix must remain trivially copyable");
 
 // Quantize a [rows, cols] BF16 matrix on device into NVFP4 using Four-over-Six per-group MSE search.
 // Requires cols % 16 == 0.
@@ -142,9 +144,10 @@ struct Q6Matrix {
     uint8_t* nvfp4_gscales{nullptr}; // optional NVFP4 [rows, cols / 16] UE4M3 group scales
     uint32_t bitplane_total_rows{0}; // >0 iff blocks was repacked in-place to hi4+lo2 bitplane layout
     uint32_t bitplane_epoch{0};      // monotonic repack epoch (lock-free invalidation without global mutex)
+    bool colmajor{false};            // true iff blocks was repacked in-place to col-major [H][D] sparse-W2 layout
 
     bool is_nvfp4() const { return nvfp4_gscales != nullptr; }
-    Nvfp4Matrix as_nvfp4() const { return Nvfp4Matrix{blocks, nvfp4_gscales, row_scales, rows, cols}; }
+    Nvfp4Matrix as_nvfp4() const { return Nvfp4Matrix{blocks, nvfp4_gscales, row_scales, rows, cols, colmajor}; }
 
     uint64_t row_bytes() const { return static_cast<uint64_t>(cols >> 10) * 800ull; }
     uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * row_bytes(); }

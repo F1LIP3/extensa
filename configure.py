@@ -180,6 +180,7 @@ TEST_CXX_BY_MODEL = {
         "tests/gpu/test_mistral5_gdp.cpp",
         "tests/gpu/test_mistral5_mxfp4_moe.cpp",
         "tests/gpu/test_mistral5_rht_nvfp4.cpp",
+        "tests/gpu/test_mistral5_sparse_down_cs_lmhead.cpp",
         "tests/gpu/test_mistral5_vision_gpu.cpp",
     ],
     "qwen4_moe": [

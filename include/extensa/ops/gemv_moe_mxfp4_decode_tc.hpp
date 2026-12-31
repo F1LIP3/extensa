@@ -33,11 +33,33 @@ uint64_t mxfp4_decode_tc_scratch_bytes(uint32_t batch,
                                        uint32_t latent_dim,
                                        uint32_t expert_hidden_dim);
 
+// Lazy warm-VRAM col-major W2 repack (ey_c2): exact in-place footprint (0 extra VRAM, 0.000 KLD):
+//   w2_data  [H][D/2]  (packed E2M1, low nibble = row 2*t, high nibble = row 2*t+1)
+//   w2_scale [H/32][D] (exact UE8M0 group scales per (group g = h/32, row r))
+// scratch_dev must hold >= (w2_data_bytes + w2_scale_bytes) per slot turned concurrently (min 1 slot).
+uint64_t mxfp4_turn_down_slot_scratch_bytes(const MxFp4ExpertLayout& layout);
+bool mxfp4_turn_down_colmajor_inplace(uint8_t* const* slot_ptrs_dev,
+                                      uint32_t num_slots,
+                                      const MxFp4ExpertLayout& layout,
+                                      void* scratch_dev,
+                                      uint64_t scratch_bytes,
+                                      void* stream,
+                                      std::string& err);
+bool mxfp4_unturn_down_rowmajor_inplace(uint8_t* const* slot_ptrs_dev,
+                                        uint32_t num_slots,
+                                        const MxFp4ExpertLayout& layout,
+                                        void* scratch_dev,
+                                        uint64_t scratch_bytes,
+                                        void* stream,
+                                        std::string& err);
+
 // Single-token (B=1) unified FP16-TC W4A16 / Path B2 SIMT-v2 / Legacy MXFP4 routed experts:
 //   inter[k, r] = ClampedReLU2(W1_k[r, :] @ x[:], clamp_scale)
 //   out[r]      = sum_{k=0..topk-1} weights[k] * (W2_k[r, :] @ inter[k, :])
 // Zero-atomic deterministic router-order summation; bit-identical to mxfp4_experts_grouped_decode_tc
 // for B=1..32. Pass mode_override < 0 to use mxfp4_decode_moe_mode().
+// Optional slot_colmajor_dev[k] != 0 (or all_slots_colmajor == true) dispatches turned warm VRAM slots
+// to coalesced col-major ReLU^2 sparse-W2 (ey_c2, 0.000 KLD, 0-ULP bit-exact across B=1..32).
 bool mxfp4_experts_decode_tc(const uint8_t* const* slot_ptrs_dev,
                              const float* weights_dev,
                              const float* x_dev,
@@ -49,7 +71,9 @@ bool mxfp4_experts_decode_tc(const uint8_t* const* slot_ptrs_dev,
                              void* stream,
                              std::string& err,
                              bool zero_out = true,
-                             int mode_override = -1);
+                             int mode_override = -1,
+                             const uint8_t* slot_colmajor_dev = nullptr,
+                             bool all_slots_colmajor = false);
 
 // Grouped batched (B=1..32+) unified FP16-TC W4A16 / Path B2 SIMT-v2 / Legacy MXFP4 routed experts:
 //   - Consumes unique-expert plan (unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev)
@@ -59,6 +83,9 @@ bool mxfp4_experts_decode_tc(const uint8_t* const* slot_ptrs_dev,
 //   - Zero atomicAdd in W2: writes partial_f32[p, :] and reduces in exact router order k=0..topk-1,
 //     guaranteeing B=2..32 verify outputs are bit-identical to B=1 decode.
 //   - Pass mode_override < 0 to use mxfp4_decode_moe_mode().
+//   - Optional slot_colmajor_dev[u] != 0 (or all_slots_colmajor == true) dispatches turned warm VRAM slots
+//     to coalesced col-major sparse-W2 (ey_c2) for B <= 2 and 0-ULP-matched dense col-major for B = 3..32
+//     (turned slots NEVER dispatch to row-major TC).
 bool mxfp4_experts_grouped_decode_tc(const uint8_t* const* unique_slots_dev,
                                      const uint32_t* unique_off_dev,
                                      const uint32_t* unique_cnt_dev,
@@ -77,6 +104,8 @@ bool mxfp4_experts_grouped_decode_tc(const uint8_t* const* unique_slots_dev,
                                      std::string& err,
                                      bool zero_out = true,
                                      const uint32_t* num_unique_dev = nullptr,
-                                     int mode_override = -1);
+                                     int mode_override = -1,
+                                     const uint8_t* slot_colmajor_dev = nullptr,
+                                     bool all_slots_colmajor = false);
 
 }  // namespace extensa::ops

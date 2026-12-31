@@ -89,6 +89,7 @@ void test_mistral5_mxfp4_moe_kernels();
 void test_mistral5_engine();
 void test_mistral5_rht_nvfp4();
 void test_mistral5_doorbell_gpu();
+void test_mistral5_sparse_down_cs_lmhead();
 void test_mistral5_vision_gpu_parity();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -239,6 +240,7 @@ constexpr TestCase cases[] = {
     test_case<test_mistral5_engine>("mistral5_engine", TestDomain::Gpu),
     test_case<test_mistral5_rht_nvfp4>("mistral5_rht_nvfp4", TestDomain::Gpu),
     test_case<test_mistral5_doorbell_gpu>("mistral5_doorbell_gpu", TestDomain::Gpu),
+    test_case<test_mistral5_sparse_down_cs_lmhead>("mistral5_sparse_down_cs_lmhead", TestDomain::Gpu),
     test_case<test_mistral5_vision_gpu_parity>("mistral5_vision_gpu_parity", TestDomain::Gpu),
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE

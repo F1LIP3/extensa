@@ -86,9 +86,10 @@ struct MtpEngineTest {
     static void verify_s3_packing(const Mistral5Engine& e) {
         EXTENSA_ASSERT(e.plan_.dense_mode == DenseQuantMode::SelectiveS3);
         EXTENSA_ASSERT(e.blocks_.size() == 3u);
-        EXTENSA_ASSERT(e.blocks_[0].wo.nvfp4.data != nullptr && e.blocks_[0].wo.rht128);
+        // S3 puts unrotated NVFP4 on {shared.w2, dense.w2, gdp.wo} while keeping routed_expert_down_proj in Q6_32.
+        EXTENSA_ASSERT(e.blocks_[0].wo.nvfp4.data != nullptr && !e.blocks_[0].wo.rht128);
         EXTENSA_ASSERT(e.blocks_[0].w2.nvfp4.data != nullptr && !e.blocks_[0].w2.rht128);
-        EXTENSA_ASSERT(e.blocks_[2].down.nvfp4.data != nullptr && e.blocks_[2].down.rht128);
+        EXTENSA_ASSERT(e.blocks_[2].down.q6.blocks != nullptr && !e.blocks_[2].down.rht128);
         EXTENSA_ASSERT(e.blocks_[2].w2.nvfp4.data != nullptr && !e.blocks_[2].w2.rht128);
         EXTENSA_ASSERT(e.blocks_[2].wo.q6.blocks != nullptr && !e.blocks_[2].wo.rht128);
         EXTENSA_ASSERT(e.blocks_[2].up.q6_256.blocks != nullptr && !e.blocks_[2].up.rht128);

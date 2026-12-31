@@ -182,32 +182,53 @@ void check_format_selection_rules() {
     EXTENSA_ASSERT(m5::select_dense_format(M::SelectiveS2, "output.weight", R::Projection, 3072, false) == F::Q6Block1024);
     EXTENSA_ASSERT(m5::select_dense_format(M::SelectiveS2, "layers.5.gate.weight", R::RouterGate, 3072, false) == F::Bf16);
 
-    // S3 opt-in: extends NVFP4 to unrotated shared/dense output projections + RHT-128 NVFP4 moe.down_proj & gdp.wo;
-    // DSA wo, indexer, lm_head, moe.up_proj, and router gate stay protected!
+    // S3 opt-in: unrotated NVFP4-4/6 on {shared.w2, dense.w2, gdp.wo};
+    // moe.down_proj stays protected in Q6Block1024 by default unless explicitly opted in via "down_proj"!
+    // DSA wo, indexer, lm_head, moe.up_proj, and router gate always stay protected!
     EXTENSA_ASSERT(m5::select_dense_format(M::SelectiveS3, "layers.5.shared_experts.w2.weight", R::Projection, 4096, true) ==
                    F::Nvfp4);
     EXTENSA_ASSERT(m5::select_dense_format(M::SelectiveS3, "layers.1.ffn.ffn.w2.weight", R::Projection, 12288, true) ==
                    F::Nvfp4);
     EXTENSA_ASSERT(m5::select_dense_format(M::SelectiveS3, "layers.5.routed_expert_down_proj.weight", R::Projection, 3072, false) ==
-                   F::Rht128Nvfp4);
+                   F::Q6Block1024);
     EXTENSA_ASSERT(m5::select_dense_format(M::SelectiveS3, "layers.0.attention.wo.weight", R::Projection, 1536, false) ==
-                   F::Rht128Nvfp4);
+                   F::Nvfp4);
     EXTENSA_ASSERT(m5::select_dense_format(M::SelectiveS3, "layers.5.attention.wo.weight", R::Projection, 4096, true) ==
                    F::Q6Block1024);
     EXTENSA_ASSERT(m5::select_dense_format(M::SelectiveS3, "layers.5.routed_expert_up_proj.weight", R::Projection, 768, false) ==
                    F::Q6Block256);
     EXTENSA_ASSERT(m5::select_dense_format(M::SelectiveS3, "output.weight", R::Projection, 3072, false) == F::Q6Block1024);
 
-    // Env toggle: EXTENSA_M5_DENSE_S3 defaults off (S2); =1 promotes default_s2_dense_mode() to S3.
+    // Env toggle: EXTENSA_M5_DENSE_S3 defaults off (S2); =1 promotes to default S3 ({shared_w2, dense_w2, gdp_wo});
+    // comma-separated per-tensor tokens enable solo KLD gating (including explicit "down_proj").
     {
         EnvRestore guard("EXTENSA_M5_DENSE_S3");
         set_env_var("EXTENSA_M5_DENSE_S3", nullptr);
         EXTENSA_ASSERT(!m5::m5_dense_s3_enabled());
+        EXTENSA_ASSERT(m5::m5_dense_s3_mask() == 0u);
         EXTENSA_ASSERT(m5::default_s2_dense_mode() == M::SelectiveS2);
 
         set_env_var("EXTENSA_M5_DENSE_S3", "1");
         EXTENSA_ASSERT(m5::m5_dense_s3_enabled());
+        EXTENSA_ASSERT(m5::m5_dense_s3_mask() == static_cast<uint32_t>(m5::DenseS3Mask::DefaultS3));
         EXTENSA_ASSERT(m5::default_s2_dense_mode() == M::SelectiveS3);
+
+        set_env_var("EXTENSA_M5_DENSE_S3", "shared_w2");
+        EXTENSA_ASSERT(m5::m5_dense_s3_enabled());
+        EXTENSA_ASSERT(m5::select_dense_format(M::SelectiveS3, "layers.5.shared_experts.w2.weight", R::Projection, 4096, true) ==
+                       F::Nvfp4);
+        EXTENSA_ASSERT(m5::select_dense_format(M::SelectiveS3, "layers.1.ffn.ffn.w2.weight", R::Projection, 12288, true) ==
+                       F::Q6Block1024);
+        EXTENSA_ASSERT(m5::select_dense_format(M::SelectiveS3, "layers.0.attention.wo.weight", R::Projection, 1536, false) ==
+                       F::Q6Block256);
+
+        set_env_var("EXTENSA_M5_DENSE_S3", "gdp_wo,down_proj");
+        EXTENSA_ASSERT(m5::select_dense_format(M::SelectiveS3, "layers.0.attention.wo.weight", R::Projection, 1536, false) ==
+                       F::Nvfp4);
+        EXTENSA_ASSERT(m5::select_dense_format(M::SelectiveS3, "layers.5.routed_expert_down_proj.weight", R::Projection, 3072, false) ==
+                       F::Rht128Nvfp4);
+        EXTENSA_ASSERT(m5::select_dense_format(M::SelectiveS3, "layers.5.shared_experts.w2.weight", R::Projection, 4096, true) ==
+                       F::Q6Block1024);
 
         set_env_var("EXTENSA_M5_DENSE_S3", "0");
         EXTENSA_ASSERT(!m5::m5_dense_s3_enabled());
