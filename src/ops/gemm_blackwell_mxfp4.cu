@@ -20,8 +20,16 @@
 
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000) && defined(__has_include)
 #if __has_include(<cuda.h>) && __has_include(<cudaTypedefs.h>)
-#if !defined(__CUDA_ARCH_LIST__) || ((0, __CUDA_ARCH_LIST__) >= 1200)
+#if !defined(__CUDA_ARCH_LIST__)
 #define EXTENSA_MXFP4_HAVE_TMA 1
+#elif defined(_MSC_VER)
+#if __CUDA_ARCH_LIST__ >= 1200
+#define EXTENSA_MXFP4_HAVE_TMA 1
+#endif
+#else
+#if ((0, __CUDA_ARCH_LIST__) >= 1200)
+#define EXTENSA_MXFP4_HAVE_TMA 1
+#endif
 #endif
 #endif
 #endif
