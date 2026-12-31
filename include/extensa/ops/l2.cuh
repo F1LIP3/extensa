@@ -5,20 +5,34 @@
 //
 // Ported from qwengine 2.0 (Apache 2.0) and guarded cleanly for Extensa's multi-arch
 // target matrix (sm_61 / sm_75 / sm_86 / sm_89 / sm_120a):
-//   - PTX L2 cache hints & discard.global.L2 require sm_120a+ and CUDA >= 13.4
-//     (CUDA 13.1 ptxas left hint operands uninitialized on some fills).
-//   - On older architectures (sm_61/75/86/89) or older CUDA toolkits, every helper
-//     compiles to a clean, warning-free fallback / no-op.
+//   - PTX L2 cache hints & discard.global.L2: enabled on sm_120a+ with CUDA >= 13.4
+//     (CUDA 13.1 ptxas left hint operands uninitialized on some fills), and L2 cache hints
+//     also enabled on sm_80..sm_89 with CUDA >= 12.0.
+//   - Streaming weight loads omit `L1::no_allocate` (`LDG.E.NA` regressed +0.25 ms/r in
+//     DEAD_ENDS #16 by disabling L1 coalescing/sector combining); pure `ld.global.L2::cache_hint`
+//     keeps L1 combining intact while protecting L2 from streaming weight eviction.
+//   - On older architectures (sm_61/75) or older CUDA toolkits, every helper compiles
+//     to a clean, warning-free fallback / no-op.
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
 #ifndef EXTENSA_L2_HINTS
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(CUDART_VERSION) && CUDART_VERSION >= 13040
+#if defined(__CUDA_ARCH__) &&                                                                      \
+    ((__CUDA_ARCH__ >= 1200 && defined(CUDART_VERSION) && CUDART_VERSION >= 13040) ||              \
+     (__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 1200 && defined(CUDART_VERSION) && CUDART_VERSION >= 12000))
 #define EXTENSA_L2_HINTS 1
 #else
 #define EXTENSA_L2_HINTS 0
+#endif
+#endif
+
+#ifndef EXTENSA_L2_DISCARD
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(CUDART_VERSION) && CUDART_VERSION >= 13040
+#define EXTENSA_L2_DISCARD 1
+#else
+#define EXTENSA_L2_DISCARD 0
 #endif
 #endif
 
@@ -45,20 +59,19 @@ __device__ __forceinline__ uint64_t policy() {
     return static_cast<uint64_t>(p);
 }
 
-// 16-byte non-coherent streaming load bypassing L1 allocation (with optional L2 eviction hint).
+// 16-byte streaming load with L2 eviction policy WITHOUT L1::no_allocate (keeps L1 sector
+// combining intact while preventing large streaming weights from thrashing L2; resolves DEAD_ENDS #16).
 template <Evict E>
 __device__ __forceinline__ uint4 ld_stream(const void* p, uint64_t pol) {
     uint4 r;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (hinted<E>) {
-        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
                      : "l"(p), "l"(static_cast<unsigned long long>(pol)));
     } else {
         (void) pol;
-        asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-                     : "l"(p));
+        r = *reinterpret_cast<const uint4*>(p);
     }
 #else
     (void) pol;
@@ -72,14 +85,12 @@ __device__ __forceinline__ uint2 ld_stream_u2(const void* p, uint64_t pol) {
     uint2 r;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (hinted<E>) {
-        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+        asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
                      : "=r"(r.x), "=r"(r.y)
                      : "l"(p), "l"(static_cast<unsigned long long>(pol)));
     } else {
         (void) pol;
-        asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
-                     : "=r"(r.x), "=r"(r.y)
-                     : "l"(p));
+        r = *reinterpret_cast<const uint2*>(p);
     }
 #else
     (void) pol;
@@ -93,14 +104,12 @@ __device__ __forceinline__ uint32_t ld_stream_u32(const void* p, uint64_t pol) {
     uint32_t r;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (hinted<E>) {
-        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+        asm volatile("ld.global.L2::cache_hint.u32 %0, [%1], %2;"
                      : "=r"(r)
                      : "l"(p), "l"(static_cast<unsigned long long>(pol)));
     } else {
         (void) pol;
-        asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];"
-                     : "=r"(r)
-                     : "l"(p));
+        r = *reinterpret_cast<const uint32_t*>(p);
     }
 #else
     (void) pol;
@@ -184,7 +193,7 @@ __device__ __forceinline__ void st16(void* p, uint4 v, uint64_t pol) {
 // Caller MUST guarantee `line` is 128-byte aligned and the entire 128-byte line is dead
 // (every future read of those bytes must follow a new write).
 __device__ __forceinline__ void discard_l2_128B(const void* line) {
-#if EXTENSA_L2_HINTS
+#if EXTENSA_L2_DISCARD
     asm volatile("discard.global.L2 [%0], 128;" : : "l"(line) : "memory");
 #else
     (void) line;

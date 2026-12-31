@@ -437,7 +437,11 @@ namespace {
 bool finish_dense(HostDenseMatrix& m, std::span<const float> qscale, DynamicQuantSite site, std::string& err) {
     m.needs_gpu_quant = false;
     if (m.format == DenseFormat::Bf16) return true;
-    if (m.format == DenseFormat::Q6Block1024 || (qscale.empty() && site == DynamicQuantSite::Gpu)) {
+    const bool always_gpu = (m.format == DenseFormat::Q6Block1024 ||
+                             m.format == DenseFormat::Q6Block256 ||
+                             m.format == DenseFormat::Nvfp4 ||
+                             m.format == DenseFormat::Rht128Nvfp4);
+    if (always_gpu || (qscale.empty() && site == DynamicQuantSite::Gpu)) {
         m.needs_gpu_quant = true;
         return true;
     }
@@ -459,7 +463,7 @@ bool load_dense_matrix(const SafeTensorsArchive& ar, const DenseRef& ref, DenseR
     out = HostDenseMatrix{};
     out.rows = static_cast<uint32_t>(ref.weight->shape[0]);
     out.cols = static_cast<uint32_t>(ref.weight->shape[1]);
-    out.format = select_dense_format(mode, role, out.cols, ref.qscale != nullptr);
+    out.format = select_dense_format(mode, ref.weight->name, role, out.cols, ref.qscale != nullptr);
     if (!load_bf16_tensor(ar, *ref.weight, out.bf16, err)) return false;
     std::vector<float> qscale;
     if (out.format == DenseFormat::MxFp8 && ref.qscale != nullptr && !load_f32_tensor(ar, *ref.qscale, qscale, err)) return false;
@@ -493,7 +497,7 @@ bool load_gdp_host(const SafeTensorsArchive& ar, const Mistral5Config& cfg, cons
     HostDenseMatrix& in = out.wqkv_gate;
     in.rows = l.wqkv_gate_rows;
     in.cols = cfg.dim;
-    in.format = select_dense_format(mode, DenseRole::Projection, cfg.dim, /*has_qscale=*/false);
+    in.format = select_dense_format(mode, refs.wq.weight->name, DenseRole::Projection, cfg.dim, /*has_qscale=*/false);
     in.bf16.resize(static_cast<uint64_t>(in.rows) * in.cols);
     if (!place(*refs.wq.weight, in.bf16, l.q_row, cfg.dim, 1, hq, g.qk_head_dim) ||
         !place(*refs.wk.weight, in.bf16, l.k_row, cfg.dim, nh, hq, g.qk_head_dim) ||

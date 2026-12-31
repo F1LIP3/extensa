@@ -31,6 +31,18 @@ bool quantize_bf16_to_nvfp4_46(const void* src_bf16_dev,
                                uint32_t cols,
                                std::string& err);
 
+// Quantize a [rows, cols] BF16 matrix on device into RHT-128 rotated NVFP4 using Four-over-Six
+// per-group MSE search: applies deterministic SplitMix64 sign flip + normalized 128-point FWHT
+// along input columns before per-16 Four-over-Six NVFP4 packing.
+// Requires cols % 128 == 0.
+bool quantize_bf16_to_nvfp4_46_rht128(const void* src_bf16_dev,
+                                      uint8_t* dst_data_dev,
+                                      uint8_t* dst_group_scales_dev,
+                                      float* dst_row_scales_dev,
+                                      uint32_t rows,
+                                      uint32_t cols,
+                                      std::string& err);
+
 // Quantize a [rows, cols] BF16 matrix on device into NVFP4 using exact 10-code E4M3 per-group L2 MSE search
 // (strictly <= Four-over-Six MSE; used for lossless Blackwell dense packing of shared_expert / QSA / HC).
 // Requires cols % 16 == 0.

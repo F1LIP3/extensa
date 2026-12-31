@@ -25,6 +25,7 @@
 
 #include "extensa/models/mistral5/ops_wide_res.hpp"
 #include "extensa/core/pdl.cuh"
+#include "extensa/ops/rht128.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -580,7 +581,7 @@ wide_res_write_scalar_kernel(uint16_t* __restrict__ H_bf16,
 //    Warp-0 12-lane sigmoid prologue before pdl_wait(), single reduction __syncthreads(), ~292 SASS instrs.
 //    When EmitQ8 == true: 8 threads = 32 elements = 1 exact Q8_1 block (3 shfl_xor + uint32 store, 0 SMEM).
 // ===========================================================================
-template <bool DoWrite, bool DoRead2, bool EmitQ8>
+template <bool DoWrite, bool DoRead2, bool EmitQ8, bool EmitRht>
 __global__ void __launch_bounds__(kVecBlockThreads, 1)
 wide_res_fused_hot3_3072_kernel(WideWriteDualReadParams p, float inv_dim) {
     constexpr uint32_t kDim = 3072u;
@@ -703,13 +704,21 @@ wide_res_fused_hot3_3072_kernel(WideWriteDualReadParams p, float inv_dim) {
                                   x1.y * inv_rms1 * g1.y,
                                   x1.z * inv_rms1 * g1.z,
                                   x1.w * inv_rms1 * g1.w);
-    if constexpr (EmitQ8) {
+    if constexpr (EmitQ8 || EmitRht) {
         if (p.out1_f32 != nullptr) {
             *reinterpret_cast<float4*>(p.out1_f32 + d_tok_base + d4) = y1;
         }
-        if (p.out1_q8 != nullptr) {
-            quantize_subwarp8_vec4_q8_1(y1, true, b, d4 >> 5, kDim, d4, d_tok_base,
-                                        p.out1_q8, p.out1_q8_sc, p.out1_q8_sum);
+        if constexpr (EmitQ8) {
+            if (p.out1_q8 != nullptr) {
+                quantize_subwarp8_vec4_q8_1(y1, true, b, d4 >> 5, kDim, d4, d_tok_base,
+                                            p.out1_q8, p.out1_q8_sc, p.out1_q8_sum);
+            }
+        }
+        if constexpr (EmitRht) {
+            if (p.out1_rht128_f32 != nullptr) {
+                const float4 r1 = ::extensa::ops::rht128_warp_f4(y1, wid << 7, lane);
+                *reinterpret_cast<float4*>(p.out1_rht128_f32 + d_tok_base + d4) = r1;
+            }
         }
     } else {
         *reinterpret_cast<float4*>(p.out1_f32 + d_tok_base + d4) = y1;
@@ -722,13 +731,21 @@ wide_res_fused_hot3_3072_kernel(WideWriteDualReadParams p, float inv_dim) {
                                       x2.y * inv_rms2 * g2.y,
                                       x2.z * inv_rms2 * g2.z,
                                       x2.w * inv_rms2 * g2.w);
-        if constexpr (EmitQ8) {
+        if constexpr (EmitQ8 || EmitRht) {
             if (p.out2_f32 != nullptr) {
                 *reinterpret_cast<float4*>(p.out2_f32 + d_tok_base + d4) = y2;
             }
-            if (p.out2_q8 != nullptr) {
-                quantize_subwarp8_vec4_q8_1(y2, true, b, d4 >> 5, kDim, d4, d_tok_base,
-                                            p.out2_q8, p.out2_q8_sc, p.out2_q8_sum);
+            if constexpr (EmitQ8) {
+                if (p.out2_q8 != nullptr) {
+                    quantize_subwarp8_vec4_q8_1(y2, true, b, d4 >> 5, kDim, d4, d_tok_base,
+                                                p.out2_q8, p.out2_q8_sc, p.out2_q8_sum);
+                }
+            }
+            if constexpr (EmitRht) {
+                if (p.out2_rht128_f32 != nullptr) {
+                    const float4 r2 = ::extensa::ops::rht128_warp_f4(y2, wid << 7, lane);
+                    *reinterpret_cast<float4*>(p.out2_rht128_f32 + d_tok_base + d4) = r2;
+                }
             }
         } else {
             *reinterpret_cast<float4*>(p.out2_f32 + d_tok_base + d4) = y2;
@@ -801,6 +818,8 @@ wide_res_fused_vec4_kernel(WideWriteDualReadParams p, float inv_dim) {
     const bool q2 = DoRead2 && (p.out2_fp8.fp8_out != nullptr);
     const bool q8_1 = (p.out1_q8 != nullptr);
     const bool q8_2 = DoRead2 && (p.out2_q8 != nullptr);
+    const bool rht_1 = (p.out1_rht128_f32 != nullptr);
+    const bool rht_2 = DoRead2 && (p.out2_rht128_f32 != nullptr);
 
     auto write_and_read_elem4 = [&](uint32_t d4, float4& x1, float4& x2) {
         float4 dv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -909,6 +928,11 @@ wide_res_fused_vec4_kernel(WideWriteDualReadParams p, float inv_dim) {
             quantize_subwarp8_vec4_q8_1(y1, active, b, d4 >> 5, dim, d4, d_tok_base,
                                         p.out1_q8, p.out1_q8_sc, p.out1_q8_sum);
         }
+        if (rht_1 && active) {
+            // dim % 128 == 0 is enforced by launcher, so active is warp-uniform across each 128-elem chunk.
+            const float4 r1 = ::extensa::ops::rht128_warp_f4(y1, d4 & ~127u, lane);
+            *reinterpret_cast<float4*>(p.out1_rht128_f32 + d_tok_base + d4) = r1;
+        }
         if constexpr (DoRead2) {
             float4 y2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (active) {
@@ -931,6 +955,10 @@ wide_res_fused_vec4_kernel(WideWriteDualReadParams p, float inv_dim) {
             if (q8_2) {
                 quantize_subwarp8_vec4_q8_1(y2, active, b, d4 >> 5, dim, d4, d_tok_base,
                                             p.out2_q8, p.out2_q8_sc, p.out2_q8_sum);
+            }
+            if (rht_2 && active) {
+                const float4 r2 = ::extensa::ops::rht128_warp_f4(y2, d4 & ~127u, lane);
+                *reinterpret_cast<float4*>(p.out2_rht128_f32 + d_tok_base + d4) = r2;
             }
         }
     };
@@ -1150,6 +1178,26 @@ wide_res_fused_scalar_kernel(WideWriteDualReadParams p, float inv_dim) {
     const bool q2 = DoRead2 && (p.out2_fp8.fp8_out != nullptr);
     const bool q8_1 = (p.out1_q8 != nullptr);
     const bool q8_2 = DoRead2 && (p.out2_q8 != nullptr);
+    const bool rht_1 = (p.out1_rht128_f32 != nullptr);
+    const bool rht_2 = DoRead2 && (p.out2_rht128_f32 != nullptr);
+    __shared__ float s_rht[256];
+    auto emit_rht128_scalar = [&](float y_val, uint32_t d, bool active, float* dst) {
+        const uint32_t local = tid & 127u;
+        const uint32_t half128 = tid & 128u;
+        float v = active ? (y_val * ::extensa::ops::rht128_sign(d)) : 0.0f;
+        s_rht[tid] = v;
+        __syncthreads();
+        for (uint32_t step = 1u; step < 128u; step <<= 1) {
+            const float peer = s_rht[half128 + (local ^ step)];
+            v = (local & step) ? (peer - v) : (v + peer);
+            __syncthreads();
+            s_rht[tid] = v;
+            __syncthreads();
+        }
+        if (active) {
+            dst[d_tok_base + d] = v * ::extensa::ops::kRht128InvSqrt;
+        }
+    };
     for (uint32_t c = 0u; c < n_chunks; ++c) {
         const uint32_t g = c * kNumWarps + wid;
         const uint32_t d = g * 32u + lane;
@@ -1176,6 +1224,9 @@ wide_res_fused_scalar_kernel(WideWriteDualReadParams p, float inv_dim) {
             quantize_warp32_q8_1(y1, active, b, g, dim, d, d_tok_base,
                                  p.out1_q8, p.out1_q8_sc, p.out1_q8_sum);
         }
+        if (rht_1) {
+            emit_rht128_scalar(y1, d, active, p.out1_rht128_f32);
+        }
         if constexpr (DoRead2) {
             float y2 = 0.0f;
             if (active) {
@@ -1189,6 +1240,9 @@ wide_res_fused_scalar_kernel(WideWriteDualReadParams p, float inv_dim) {
             if (q8_2) {
                 quantize_warp32_q8_1(y2, active, b, g, dim, d, d_tok_base,
                                      p.out2_q8, p.out2_q8_sc, p.out2_q8_sum);
+            }
+            if (rht_2) {
+                emit_rht128_scalar(y2, d, active, p.out2_rht128_f32);
             }
         }
     }
@@ -1210,13 +1264,15 @@ inline bool can_use_vec4_fused(const WideWriteDualReadParams& p, bool do_write, 
     const uintptr_t gm = p.gamma_is_bf16 ? 7u : 15u;
     if (!is_aligned(p.gamma1, gm)) return false;
     if (!is_aligned(p.out1_bf16, 7u) || !is_aligned(p.out1_f32, 15u) || !is_aligned(p.out1_fp8.fp8_out, 3u) ||
-        !is_aligned(p.out1_q8, 3u) || !is_aligned(p.out1_q8_sc, 3u) || !is_aligned(p.out1_q8_sum, 3u)) {
+        !is_aligned(p.out1_q8, 3u) || !is_aligned(p.out1_q8_sc, 3u) || !is_aligned(p.out1_q8_sum, 3u) ||
+        !is_aligned(p.out1_rht128_f32, 15u)) {
         return false;
     }
     if (do_read2) {
         if (!is_aligned(p.gamma2, gm)) return false;
         if (!is_aligned(p.out2_bf16, 7u) || !is_aligned(p.out2_f32, 15u) || !is_aligned(p.out2_fp8.fp8_out, 3u) ||
-            !is_aligned(p.out2_q8, 3u) || !is_aligned(p.out2_q8_sc, 3u) || !is_aligned(p.out2_q8_sum, 3u)) {
+            !is_aligned(p.out2_q8, 3u) || !is_aligned(p.out2_q8_sc, 3u) || !is_aligned(p.out2_q8_sum, 3u) ||
+            !is_aligned(p.out2_rht128_f32, 15u)) {
             return false;
         }
     }
@@ -1228,8 +1284,9 @@ bool launch_wide_fused(const WideWriteDualReadParams& p, cudaStream_t s, std::st
     const float inv_dim = 1.0f / static_cast<float>(p.dim);
     if (can_use_vec4_fused(p, DoWrite, DoRead2)) {
         const bool emit_q8 = (p.out1_q8 != nullptr) || (DoRead2 && p.out2_q8 != nullptr);
-        const bool has_out1 = (p.out1_f32 != nullptr) || (p.out1_q8 != nullptr);
-        const bool has_out2 = !DoRead2 || (p.out2_f32 != nullptr) || (p.out2_q8 != nullptr);
+        const bool emit_rht = (p.out1_rht128_f32 != nullptr) || (DoRead2 && p.out2_rht128_f32 != nullptr);
+        const bool has_out1 = (p.out1_f32 != nullptr) || (p.out1_q8 != nullptr) || (p.out1_rht128_f32 != nullptr);
+        const bool has_out2 = !DoRead2 || (p.out2_f32 != nullptr) || (p.out2_q8 != nullptr) || (p.out2_rht128_f32 != nullptr);
         const bool is_hot_3072 =
             (p.dim == 3072u) &&
             (p.num_streams == 3u) &&
@@ -1238,13 +1295,23 @@ bool launch_wide_fused(const WideWriteDualReadParams& p, cudaStream_t s, std::st
             (has_out1 && p.out1_bf16 == nullptr && p.out1_fp8.fp8_out == nullptr) &&
             (has_out2 && (!DoRead2 || (p.out2_bf16 == nullptr && p.out2_fp8.fp8_out == nullptr)));
         if (is_hot_3072) {
+            if (emit_q8 && emit_rht) {
+                return ::extensa::pdl_launch("wide_res_fused_hot3_3072_q8_rht", err,
+                                             wide_res_fused_hot3_3072_kernel<DoWrite, DoRead2, true, true>,
+                                             dim3(p.batch), dim3(kVecBlockThreads), 0, s, p, inv_dim);
+            }
+            if (emit_rht) {
+                return ::extensa::pdl_launch("wide_res_fused_hot3_3072_rht", err,
+                                             wide_res_fused_hot3_3072_kernel<DoWrite, DoRead2, false, true>,
+                                             dim3(p.batch), dim3(kVecBlockThreads), 0, s, p, inv_dim);
+            }
             if (emit_q8) {
                 return ::extensa::pdl_launch("wide_res_fused_hot3_3072_q8", err,
-                                             wide_res_fused_hot3_3072_kernel<DoWrite, DoRead2, true>,
+                                             wide_res_fused_hot3_3072_kernel<DoWrite, DoRead2, true, false>,
                                              dim3(p.batch), dim3(kVecBlockThreads), 0, s, p, inv_dim);
             }
             return ::extensa::pdl_launch("wide_res_fused_hot3_3072", err,
-                                         wide_res_fused_hot3_3072_kernel<DoWrite, DoRead2, false>,
+                                         wide_res_fused_hot3_3072_kernel<DoWrite, DoRead2, false, false>,
                                          dim3(p.batch), dim3(kVecBlockThreads), 0, s, p, inv_dim);
         }
         return ::extensa::pdl_launch("wide_res_fused_vec4", err,
@@ -1463,6 +1530,11 @@ bool wide_write_dual_read_rmsnorm(const WideWriteDualReadParams& p,
     }
     if ((p.out1_q8 != nullptr || (p.read2_logits != nullptr && p.out2_q8 != nullptr)) && ((p.dim & 31u) != 0u)) {
         err = "wide_write_dual_read_rmsnorm: dim must be a multiple of 32 for per-32 Q8_1 quant";
+        return false;
+    }
+    if ((p.out1_rht128_f32 != nullptr || (p.read2_logits != nullptr && p.out2_rht128_f32 != nullptr)) &&
+        ((p.dim & 127u) != 0u)) {
+        err = "wide_write_dual_read_rmsnorm: dim must be a multiple of 128 for RHT-128 rotation";
         return false;
     }
     auto s = static_cast<cudaStream_t>(stream);
