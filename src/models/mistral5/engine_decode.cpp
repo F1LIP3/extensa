@@ -3963,7 +3963,7 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
         if (uint32_t copied = lookup_drafter_.draft(history_, anchor, slots)) {
             const uint32_t match_len = std::max(copied, lookup_drafter_.last_match_score());
             bool take_lookup = true;
-            if (dflash2_active_) {
+            if (dflash2_active_ || (dfly2_active_ && dfly2_)) {
                 if (is_stoch) {
                     // Pass true suffix match_len (not level_=0 budget-capped copied <= 4!) to avoid
                     // permanently deadlocking LookupDrafter at T > 0!
@@ -3975,14 +3975,6 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
                                   (copied >= 3u || (copied >= 2u && match_len >= sam_min)) &&
                                   sam_ctrl.should_skip(match_len, sam_min, /*stochastic=*/false, history_.size(),
                                                        sam_min_explicit, /*from_prompt=*/true);
-                }
-            } else if (dfly2_active_ && dfly2_) {
-                auto& sam_ctrl = dfly2_->sam_skip(is_stoch);
-                if (is_stoch) {
-                    take_lookup = (copied >= 4u) &&
-                                  sam_ctrl.should_skip(copied, 5u, /*stochastic=*/true, history_.size());
-                } else {
-                    take_lookup = (copied >= 3u);
                 }
             }
             if (take_lookup) {
@@ -4044,6 +4036,8 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
                                 sam_ctrl.observe_skip(take, accepted);
                                 if (dflash2_active_ && dflash2_)
                                     dflash2_->sam_skip(is_stoch).observe_skip(take, accepted);
+                                else if (dfly2_active_ && dfly2_)
+                                    dfly2_->sam_skip(is_stoch).observe_skip(take, accepted);
                                 record_suffix_tokens(anchor, out);
                                 return true;
                             }
@@ -4366,6 +4360,7 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
             cost_model.observe_round(chosen_W, n_draft_verify, matched_drafts, score_probs, draft_ms, verify_ms,
                                      static_cast<float>(sc.cpu_miss_ms), /*update_acceptance=*/true,
                                      static_cast<float>(sc.nvme_miss_ms));
+            sam_ctrl.tick_dflash_round();
             dfly2_->sam_skip(is_stoch).tick_dflash_round();
             record_suffix_tokens(anchor, out);
             return true;
