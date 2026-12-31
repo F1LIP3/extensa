@@ -2552,7 +2552,13 @@ bool Mistral5Engine::reset(std::string& err) {
         cpu_.clear_warm_list();
         tier_mgr_.cancel_and_drain_l3_lookahead();
         if (tier_mgr_.vacated_vram_count() > 0u) {
-            tier_mgr_.finish_post_ingest_refill();
+            // Fast RAM-only refill (0 SSD stall) so a reset before decode token 2 (e.g. dump-logits,
+            // --max-tokens 1, client disconnect, or prompt switch) never leaves vacated VRAM slots empty.
+            std::string rerr;
+            tier_mgr_.set_refill_ssd_cap_override(0u);
+            (void)finish_3tier_bulk_refill(rerr);
+            if (tier_mgr_.vacated_vram_count() > 0u)
+                tier_mgr_.finish_post_ingest_refill();
             pending_post_ingest_refill_ = false;
             post_ingest_decode_tokens_ = 0u;
         }

@@ -1991,7 +1991,28 @@ void test_deferred_refill_and_kv_tail_coexistence() {
     }
     mgr.finish_post_ingest_refill();
     require(mgr.refill_ssd_cap_override() == UINT32_MAX, "override resets on finish");
+    require(mgr.vram_resident_count() == 8u, "all 8 active VRAM slots repopulated after RAM-only refill");
     require(mgr.verify_invariants(err), "invariants after deferred refill + tail carve: " + err);
+
+    // Pre-token-2 reset recovery: vacate [2..5] again, reload 4 RAM experts, and verify RAM-only
+    // reset recovery repopulates [2..5] with 0 abandoned empty VRAM slots.
+    for (uint32_t g = 2u; g < 6u; ++g) {
+        if (mgr.tier_of(g) == ExpertTier::Ssd) {
+            require(mgr.load_initial_ram_from_raw(g, raw.data(), err), "reload ram for reset recovery: " + err);
+        }
+    }
+    require(mgr.vacate_vram_prefix(4u, true) == 4u, "second vacate for reset recovery");
+    mgr.set_refill_ssd_cap_override(0u);
+    std::vector<uint32_t> empty_hits;
+    mgr.plan_post_ingest_refill(empty_hits, mgr.refill_ssd_cap_override(), plan);
+    require(plan.size() == 4u, "reset recovery must schedule 4 RAM experts with empty prompt hits");
+    for (const auto& item : plan) {
+        require(item.from_ram && mgr.commit_post_ingest_refill(item), "commit reset recovery refill");
+    }
+    mgr.finish_post_ingest_refill();
+    require(mgr.vram_resident_count() == 8u && mgr.vacated_vram_count() == 0u,
+            "reset recovery must leave 0 empty VRAM slots");
+    require(mgr.verify_invariants(err), "invariants after pre-tok2 reset recovery: " + err);
 }
 
 }  // namespace

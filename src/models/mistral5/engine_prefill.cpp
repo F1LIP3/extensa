@@ -444,8 +444,9 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
                 // Sort wave SSD experts by (shard, offset) so SafetensorsColdReader coalesces adjacent
                 // O_DIRECT spans into large sequential DMA reads!
                 if (ssd_gids.size() > 1u) {
-                    std::array<uint32_t, kBulkStage> perm{};
                     const size_t ns = ssd_gids.size();
+                    EXTENSA_ASSERT(ns <= kBulkStage);
+                    std::array<uint32_t, kBulkStage> perm{};
                     for (size_t i = 0u; i < ns; ++i)
                         perm[i] = static_cast<uint32_t>(i);
                     std::sort(perm.begin(), perm.begin() + static_cast<std::ptrdiff_t>(ns), [&](uint32_t a, uint32_t b) {
