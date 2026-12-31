@@ -1416,4 +1416,109 @@ void handle_openai_responses(InferenceSocket fd,
     }
 }
 
+void handle_openai_tokenize(socket_t fd,
+                            const std::string& body,
+                            const tokenizer::TiktokenTokenizer& tok,
+                            const ServerConfig& cfg) {
+    const auto parsed = json::parse(body);
+    if (!parsed.ok || !parsed.value.is_object()) {
+        send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
+                            "invalid_request_error", "invalid JSON body", cfg.cors_origin);
+        return;
+    }
+    const auto& root = parsed.value;
+    std::vector<int32_t> tokens;
+
+    if (const auto* prompt_v = root.get("prompt"); prompt_v && !prompt_v->is_null()) {
+        if (!prompt_v->is_string()) {
+            send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
+                                "'prompt' must be a string", cfg.cors_origin, "prompt");
+            return;
+        }
+        bool add_special = false;
+        if (const auto* sp = root.get("add_special"); sp && sp->is_bool()) {
+            add_special = sp->as_bool();
+        }
+        tokens = tok.encode(prompt_v->as_string(), add_special);
+    } else if (const auto* msgs_v = root.get("messages"); msgs_v && msgs_v->is_array()) {
+        std::vector<tokenizer::ChatMessage> messages;
+        messages.reserve(msgs_v->as_array().size());
+        for (const auto& mv : msgs_v->as_array()) {
+            if (!mv.is_object()) {
+                send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
+                                    "each entry in 'messages' must be an object", cfg.cors_origin, "messages");
+                return;
+            }
+            const auto* role_v = mv.get("role");
+            if (!role_v || !role_v->is_string()) {
+                send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
+                                    "message missing string 'role'", cfg.cors_origin, "messages");
+                return;
+            }
+            tokenizer::ChatMessage cm;
+            cm.role = role_v->as_string();
+            if (const auto* cv = mv.get("content"); cv && !cv->is_null()) {
+                if (cv->is_string()) {
+                    cm.content = cv->as_string();
+                } else if (cv->is_array()) {
+                    std::vector<RawImagePayload> ignored_imgs;
+                    std::string cerr;
+                    if (!parse_openai_content_array_raw(*cv, cm, ignored_imgs, cerr)) {
+                        send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
+                                            cerr, cfg.cors_origin, "messages");
+                        return;
+                    }
+                } else {
+                    send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
+                                        "message 'content' must be a string or array", cfg.cors_origin, "messages");
+                    return;
+                }
+            }
+            messages.push_back(std::move(cm));
+        }
+        tokenizer::ChatOptions chat_opts;
+        chat_opts.reasoning_effort = tokenizer::normalize_reasoning_effort(cfg.default_effort);
+        if (const auto* ef = root.get("effort"); ef && ef->is_string()) {
+            if (auto norm = tokenizer::normalize_reasoning_effort(ef->as_string()); !norm.empty()) {
+                chat_opts.reasoning_effort = std::move(norm);
+            }
+        }
+        if (const auto* agp = root.get("add_generation_prompt"); agp && agp->is_bool()) {
+            chat_opts.add_generation_prompt = agp->as_bool();
+        }
+        if (const auto* tools_v = root.get("tools"); tools_v && tools_v->is_array() && !tools_v->as_array().empty()) {
+            std::vector<std::string> raw;
+            if (raw_top_level_array(body, "tools", raw) && raw.size() == tools_v->as_array().size()) {
+                for (size_t i = 0; i < raw.size(); ++i) {
+                    if (tools_v->as_array()[i].is_object()) chat_opts.tools.push_back(py_json(raw[i]));
+                }
+            }
+            std::string terr;
+            if (!chat_opts.tools.empty() && !render_tools_for_format(tok, chat_opts.tools, terr)) {
+                send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
+                                    terr, cfg.cors_origin, "tools");
+                return;
+            }
+        }
+        tokens = tok.encode_chat(messages, chat_opts);
+    } else {
+        send_error_response(fd, false, 400, "Bad Request", "invalid_request_error",
+                            "tokenize requires 'prompt' (string) or 'messages' (array)",
+                            cfg.cors_origin, "prompt");
+        return;
+    }
+
+    std::string resp;
+    resp.reserve(32u + tokens.size() * 7u);
+    resp += "{\"tokens\":[";
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (i) resp.push_back(',');
+        resp += std::to_string(tokens[i]);
+    }
+    resp += "],\"count\":";
+    resp += std::to_string(tokens.size());
+    resp.push_back('}');
+    send_json_response(fd, 200, "OK", resp, cfg.cors_origin);
+}
+
 }  // namespace extensa::server

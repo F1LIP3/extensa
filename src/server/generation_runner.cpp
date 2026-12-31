@@ -1180,6 +1180,26 @@ void run_generation(socket_t fd,
 
     const uint32_t new_pf_tokens =
         (res.prompt_tokens >= res.cached_tokens) ? (res.prompt_tokens - res.cached_tokens) : 0u;
+    {
+        RecentRequestRecord rec;
+        rec.ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+        rec.protocol = params.protocol;
+        rec.prompt_toks = res.prompt_tokens;
+        rec.cached_toks = res.cached_tokens;
+        switch (res.continuation_kind) {
+            case ContinuationKind::MsgContinue: rec.cache_mode = "msg-continue"; break;
+            case ContinuationKind::TurnRewind: rec.cache_mode = "turn-rewind"; break;
+            default: rec.cache_mode = (res.cached_tokens > 0u) ? "prefix-hit" : "cold"; break;
+        }
+        rec.gen_toks = res.completion_tokens;
+        rec.ttft_ms = res.prefill_sec * 1000.0;
+        rec.decode_tps = (res.decode_sec > 1e-6 && res.completion_tokens > 0u)
+                             ? (static_cast<double>(res.completion_tokens) / res.decode_sec)
+                             : 0.0;
+        metrics.record_request(std::move(rec));
+    }
     std::fprintf(stderr,
                  "[extensa-srv] req=%s prompt=%u/%uc (%.1f tok/s) gen=%u (%.2f tok/s%s) finish=%s\n",
                  params.req_id.c_str(), res.prompt_tokens, res.cached_tokens,
@@ -1441,6 +1461,74 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
 
         compat::set_socket_timeout_ms(cfd, SO_SNDTIMEO, 30000);
 
+        // POST /v1/cache/flush: flush dirty Radix leaves to NVMe v3 disk cache.
+        if (req.method == "POST" && req.path == "/v1/cache/flush") {
+            const auto t0 = Clock::now();
+            uint32_t flushed = 0u;
+            std::string ferr;
+            bool ok = true;
+            if (hooks.flush_cache) {
+                ok = hooks.flush_cache(flushed, ferr);
+            }
+            const double elapsed_ms =
+                std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            metrics.publish();
+            if (!ok) {
+                send_error_response(cfd, false, 500, "Internal Server Error", "server_error",
+                                    ferr.empty() ? "cache flush failed" : ferr, cfg.cors_origin);
+            } else {
+                char buf[128];
+                std::snprintf(buf, sizeof(buf),
+                              "{\"ok\":true,\"flushed_checkpoints\":%u,\"elapsed_ms\":%.2f}",
+                              flushed, elapsed_ms);
+                send_json_response(cfd, 200, "OK", buf, cfg.cors_origin);
+            }
+            closer.finish(cfd);
+            continue;
+        }
+
+        // POST /v1/cache/clear: clear Radix RAM cache (and optionally disk cache via {"disk": true}).
+        if (req.method == "POST" && req.path == "/v1/cache/clear") {
+            bool clear_disk = false;
+            if (!req.body.empty()) {
+                const auto parsed = json::parse(req.body);
+                if (!parsed.ok || !parsed.value.is_object()) {
+                    send_error_response(cfd, false, 400, "Bad Request", "invalid_request_error",
+                                        "invalid JSON body for /v1/cache/clear", cfg.cors_origin);
+                    closer.finish(cfd);
+                    continue;
+                }
+                if (const auto* dv = parsed.value.get("disk"); dv && !dv->is_null()) {
+                    if (!dv->is_bool()) {
+                        send_error_response(cfd, false, 400, "Bad Request", "invalid_request_error",
+                                            "'disk' must be a boolean", cfg.cors_origin, "disk");
+                        closer.finish(cfd);
+                        continue;
+                    }
+                    clear_disk = dv->as_bool();
+                }
+            }
+            turn_tracker.clear();
+            pending_compact.reset();
+            std::string cerr;
+            bool ok = true;
+            if (hooks.clear_cache) {
+                ok = hooks.clear_cache(clear_disk, cerr);
+            }
+            metrics.publish();
+            if (!ok) {
+                send_error_response(cfd, false, 500, "Internal Server Error", "server_error",
+                                    cerr.empty() ? "cache clear failed" : cerr, cfg.cors_origin);
+            } else {
+                send_json_response(cfd, 200, "OK",
+                                   std::string("{\"ok\":true,\"cleared\":true,\"disk\":") +
+                                       (clear_disk ? "true}" : "false}"),
+                                   cfg.cors_origin);
+            }
+            closer.finish(cfd);
+            continue;
+        }
+
         // {"lend_mib": N}: another program is about to use N MiB of the GPU, or has finished when N is 0.
         // An engine that cannot spare as much goes to sleep, and wakes with the next request.
         if (req.path == "/v1/memory") {
@@ -1539,6 +1627,13 @@ bool run_gpu_worker_loop(const ServerHooks& hooks,
                     }
                 }
                 if (ready && !is_client_disconnected(cfd)) {
+                    if (hooks.on_guardrails) {
+                        const auto gs = global_guardrail_monitor().sample();
+                        if (gs.decision.ram_state != PressureLevel::Ok ||
+                            gs.decision.vram_state == PressureLevel::Hard) {
+                            hooks.on_guardrails(gs.decision);
+                        }
+                    }
                     pending_compact.reset();
                     if (cfd.gemini) {
                         handle_gemini(cfd, req, route == GeminiRoute::Stream, *eng, tokenizer, cfg,

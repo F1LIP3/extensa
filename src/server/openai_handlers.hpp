@@ -13,6 +13,11 @@ std::string format_openai_models_json(const ServerConfig& cfg, const std::string
 
 void handle_openai_models(socket_t fd, const Metrics& metrics, const ServerConfig& cfg);
 
+void handle_openai_tokenize(socket_t fd,
+                            const std::string& body,
+                            const tokenizer::TiktokenTokenizer& tok,
+                            const ServerConfig& cfg);
+
 void handle_chat_completions(InferenceSocket fd,
                              const std::string& body,
                              ServeEngine& engine,

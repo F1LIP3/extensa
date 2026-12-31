@@ -9,7 +9,7 @@
 
 namespace extensa {
 
-enum class CliAction { Dispatch, Help, Version, Doctor, Setup, Error };
+enum class CliAction { Dispatch, Help, Version, Doctor, Setup, Top, Error };
 enum class ModelArch : uint8_t { Unknown, Qwen4Moe, Mistral5 };
 
 struct CliOptions {

@@ -41,6 +41,7 @@ void test_disk_prefix_cache();
 void test_json_schema_grammar();
 void test_server_security_and_protocols();
 void test_thinking_controls();
+void test_guardrails_vision_ux();
 namespace extensa::tests { bool test_fp16_scalar_rounding(); }
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_npu_probe_cpu();
@@ -88,6 +89,7 @@ void test_mistral5_mxfp4_moe_kernels();
 void test_mistral5_engine();
 void test_mistral5_rht_nvfp4();
 void test_mistral5_doorbell_gpu();
+void test_mistral5_vision_gpu_parity();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_idle_think_compact_gpu();
@@ -189,6 +191,7 @@ constexpr TestCase cases[] = {
     test_case<test_json_schema_grammar>("json_schema_grammar", TestDomain::Cpu),
     test_case<test_server_security_and_protocols>("server_security_and_protocols", TestDomain::Cpu),
     test_case<test_thinking_controls>("thinking_controls", TestDomain::Cpu),
+    test_case<test_guardrails_vision_ux>("guardrails_vision_ux", TestDomain::Cpu),
     test_case<extensa::tests::test_fp16_scalar_rounding>("fp16_scalar_rounding", TestDomain::Cpu),
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_case<test_npu_probe_cpu>("npu_probe_cpu", TestDomain::Cpu),
@@ -236,6 +239,7 @@ constexpr TestCase cases[] = {
     test_case<test_mistral5_engine>("mistral5_engine", TestDomain::Gpu),
     test_case<test_mistral5_rht_nvfp4>("mistral5_rht_nvfp4", TestDomain::Gpu),
     test_case<test_mistral5_doorbell_gpu>("mistral5_doorbell_gpu", TestDomain::Gpu),
+    test_case<test_mistral5_vision_gpu_parity>("mistral5_vision_gpu_parity", TestDomain::Gpu),
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_case<test_idle_think_compact_gpu>("idle_think_compact_gpu", TestDomain::Gpu),

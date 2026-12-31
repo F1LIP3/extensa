@@ -13,6 +13,7 @@
 #include "extensa/kit/workspace_binder.hpp"
 #include "extensa/models/mistral5/engine_cache.hpp"
 #include "extensa/models/mistral5/kv_pager.hpp"
+#include "extensa/models/mistral5/vision.hpp"
 #include "extensa/models/mistral5/weights.hpp"
 #include "extensa/models/mistral5/hidden_dump.hpp"
 #include "extensa/models/mistral5/mtp.hpp"
@@ -485,5 +486,28 @@ class Mistral5Engine {
     std::string dump_last_hidden_path_;
     MtpHiddenWriter hidden_writer_;
     VramArena hidden_dump_scratch_;
+
+  public:
+    // Vision, cache-management, and guardrail hooks (implemented in src/models/mistral5/vision.cpp).
+    bool init_vision(const std::string& model_dir, std::string& err);
+    bool has_vision() const noexcept;
+    PixtralVisionStats vision_stats() const;
+    Mistral5KvPagerStats kv_pager_stats() const noexcept {
+        return kv_pager_active_ ? kv_pager_.stats() : Mistral5KvPagerStats{};
+    }
+    void clear_prefix_cache(bool clear_disk = false);
+    bool apply_guardrails_pressure(const GuardrailDecision& gd, std::string& err);
+    bool prefill_multimodal_cached(const std::vector<int32_t>& prompt_ids,
+                                   const std::vector<RgbImage>& images,
+                                   std::vector<int32_t>& out_expanded_ids,
+                                   uint32_t& out_cached_tokens,
+                                   std::string& err,
+                                   uint32_t sys_prefix_hint = 0u,
+                                   CancelCheck cancel = {},
+                                   bool* out_cancelled = nullptr);
+
+  private:
+    bool host_ram_experts_disabled() const noexcept;
+    std::unique_ptr<PixtralVisionEncoder> vision_;
 };
 } // namespace extensa::models::mistral5

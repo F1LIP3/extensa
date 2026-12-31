@@ -27,6 +27,26 @@ struct RawImagePayload {
     std::vector<uint8_t> decoded_rgb;
 };
 
+struct VisionMetricsStats {
+    bool enabled{false};
+    std::string device_mode{"auto"};
+    std::string last_device{"none"};
+    uint64_t images_encoded{0};
+    uint64_t cache_hits{0};
+    double last_encode_ms{0.0};
+    uint32_t lru_entries{0};
+    uint64_t lru_bytes{0};
+};
+
+struct KvPagerMetricsStats {
+    uint32_t vram_kv_pages{0};
+    uint32_t host_kv_pages{0};
+    uint32_t nvme_kv_pages{0};
+    uint32_t vram_idx_pages{0};
+    uint64_t vram_kv_bytes{0};
+    uint64_t host_kv_bytes{0};
+};
+
 struct ServeEngineStats {
     uint64_t tokens_processed{0};
     uint64_t expert_cache_hits{0};
@@ -41,6 +61,8 @@ struct ServeEngineStats {
     uint32_t kv_spill_pages{0};
     int32_t live_lcp{-1}, radix_lcp{-1};
     RadixCacheStats radix{};
+    VisionMetricsStats vision{};
+    KvPagerMetricsStats kv_pager{};
     // Zero is a valid effective cap. Engines without paged KV leave both unset.
     std::optional<uint32_t> kv_vram_cap_pages;
     std::optional<uint32_t> kv_page_tokens;
@@ -333,6 +355,25 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
         if constexpr (requires { e->kv_page_tokens(); }) out.kv_page_tokens = e->kv_page_tokens();
         if constexpr (requires { e->live_lcp(); }) out.live_lcp = e->live_lcp();
         if constexpr (requires { e->radix_lcp(); }) out.radix_lcp = e->radix_lcp();
+        if constexpr (requires { e->vision_stats(); }) {
+            const auto vs = e->vision_stats();
+            out.vision.enabled = vs.enabled;
+            out.vision.device_mode = vision_device_mode_name(vs.configured_mode);
+            out.vision.last_device = vs.last_device;
+            out.vision.images_encoded = vs.images_encoded;
+            out.vision.cache_hits = vs.cache_hits;
+            out.vision.last_encode_ms = vs.last_encode_ms;
+            out.vision.lru_entries = vs.lru_entries;
+            out.vision.lru_bytes = vs.lru_bytes;
+        }
+        if constexpr (requires { e->kv_pager_stats(); }) {
+            const auto ks = e->kv_pager_stats();
+            out.kv_pager.vram_kv_pages = ks.vram_kv_pages;
+            out.kv_pager.host_kv_pages = ks.host_kv_pages;
+            out.kv_pager.vram_idx_pages = ks.vram_idx_pages;
+            out.kv_pager.vram_kv_bytes = ks.vram_kv_bytes;
+            out.kv_pager.host_kv_bytes = ks.host_kv_bytes;
+        }
         return out;
     };
     se.prefill_cached_fn = [](void* p,

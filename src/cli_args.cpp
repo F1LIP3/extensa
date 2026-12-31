@@ -202,6 +202,7 @@ std::string cli_usage() {
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "                      [--suffix-cache-path PATH] [--suffix-seed-dir DIR]\n"
         "  extensa doctor      Print system diagnostics for bug reports\n"
+        "  extensa top         [--url http://127.0.0.1:8087] [--host HOST] [--port PORT] [--api-key-file PATH] [--interval-ms N] [--once]\n"
         "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME] [--api-key KEY] [--ctx N] [--config-path PATH])\n"
         "  extensa --help | --version\n"
         "\n"
@@ -249,6 +250,10 @@ CliParseResult parse_cli_args(int argc, const char* const* argv) {
         }
         if (command == "setup") {
             result.action = CliAction::Setup;
+            return result;
+        }
+        if (command == "top") {
+            result.action = CliAction::Top;
             return result;
         }
         for (int i = 2; i < argc; ++i) {
@@ -538,8 +543,8 @@ const char* validate_cli_model_options(const CliOptions& opts, ModelArch arch) {
 #ifdef EXTENSA_MODEL_MISTRAL5
     if (arch == ModelArch::Mistral5 &&
         ((opts.kv_mode_explicit && !opts.fp8_kv && !opts.bf16_kv) ||
-         !opts.image_paths.empty() || opts.json_object_mode || !opts.json_schema_file.empty())) {
-        return "unsupported Mistral 5 option (text only, fp8 or bf16 KV)";
+         opts.json_object_mode || !opts.json_schema_file.empty())) {
+        return "unsupported Mistral 5 option (fp8 or bf16 KV, no JSON grammar)";
     }
 #endif
     return nullptr;

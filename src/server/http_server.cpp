@@ -1,4 +1,5 @@
 #define EXTENSA_WIN_COMPAT_NET
+#include "extensa/core/guardrails.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/server/http_server.hpp"
 #include "generation_runner.hpp"
@@ -94,33 +95,115 @@ std::string format_double_fixed(double v, int prec) {
     return std::string(b);
 }
 
+std::string format_guardrail_and_gpu_fields(const GuardrailSnapshot& gs) {
+    constexpr double kMiB = 1024.0 * 1024.0;
+    std::string out;
+    out.reserve(512);
+    out += ",\"gpu\":{\"nvml_ok\":";
+    out += gs.gpu.nvml_ok ? "true" : "false";
+    out += ",\"vram_phys_total_mib\":";
+    out += format_double_fixed(static_cast<double>(gs.gpu.vram_phys_total_bytes) / kMiB, 1);
+    out += ",\"vram_phys_used_mib\":";
+    out += format_double_fixed(static_cast<double>(gs.gpu.vram_phys_used_bytes) / kMiB, 1);
+    out += ",\"vram_phys_free_mib\":";
+    out += format_double_fixed(static_cast<double>(gs.gpu.vram_phys_free_bytes) / kMiB, 1);
+    out += ",\"temp_c\":";
+    out += std::to_string(gs.gpu.temp_c);
+    out += ",\"power_w\":";
+    out += format_double_fixed(gs.gpu.power_w, 1);
+    out += ",\"sm_clock_mhz\":";
+    out += std::to_string(gs.gpu.sm_clock_mhz);
+    out += ",\"mem_clock_mhz\":";
+    out += std::to_string(gs.gpu.mem_clock_mhz);
+    out += ",\"pcie_gen\":";
+    out += std::to_string(gs.gpu.pcie_gen);
+    out += ",\"pcie_width\":";
+    out += std::to_string(gs.gpu.pcie_width);
+    out += ",\"throttle_reasons\":";
+    out += std::to_string(gs.gpu.throttle_reasons);
+    out += "},\"guardrails\":{\"enabled\":";
+    out += global_guardrail_monitor().config().enabled ? "true" : "false";
+    out += ",\"vram_state\":\"";
+    out += pressure_level_name(gs.decision.vram_state);
+    out += "\",\"ram_avail_mib\":";
+    out += format_double_fixed(static_cast<double>(gs.ram_available_bytes) / kMiB, 1);
+    out += ",\"ram_total_mib\":";
+    out += format_double_fixed(static_cast<double>(gs.ram_total_bytes) / kMiB, 1);
+    out += ",\"ram_state\":\"";
+    out += pressure_level_name(gs.decision.ram_state);
+    out += "\",\"cpu_state\":\"";
+    out += pressure_level_name(gs.decision.cpu_state);
+    out += "\",\"cpu_phys_cores\":";
+    out += std::to_string(gs.cpu.physical_cores);
+    out += ",\"cpu_loadavg_1m\":";
+    out += format_double_fixed(gs.cpu.loadavg_1m, 2);
+    out += ",\"cpu_threads_active\":";
+    out += std::to_string(gs.decision.recommended_cpu_threads);
+    out += ",\"cpu_throttled\":";
+    out += gs.decision.cpu_throttled ? "true" : "false";
+    out += "}";
+    return out;
+}
+
+std::string format_recent_requests_json(const std::deque<RecentRequestRecord>& recent) {
+    std::string out;
+    out.reserve(64 + recent.size() * 140);
+    out += ",\"recent_requests\":[";
+    for (size_t i = 0; i < recent.size(); ++i) {
+        if (i) out.push_back(',');
+        const auto& r = recent[i];
+        out += "{\"ts_ms\":";
+        out += std::to_string(r.ts_ms);
+        out += ",\"protocol\":\"";
+        out += json_escape(r.protocol);
+        out += "\",\"prompt_toks\":";
+        out += std::to_string(r.prompt_toks);
+        out += ",\"cached_toks\":";
+        out += std::to_string(r.cached_toks);
+        out += ",\"cache_mode\":\"";
+        out += json_escape(r.cache_mode);
+        out += "\",\"gen_toks\":";
+        out += std::to_string(r.gen_toks);
+        out += ",\"ttft_ms\":";
+        out += format_double_fixed(r.ttft_ms, 1);
+        out += ",\"decode_tps\":";
+        out += format_double_fixed(r.decode_tps, 2);
+        out.push_back('}');
+    }
+    out.push_back(']');
+    return out;
+}
+
 std::string format_metrics_json(const ServeEngine* eng, const ServerConfig& cfg, double hit_ratio,
-                                const ServeEngineStats& st, bool sleep_failed, const std::string& capabilities) {
+                                const ServeEngineStats& st, bool sleep_failed, const std::string& capabilities,
+                                const std::deque<RecentRequestRecord>& recent) {
     const std::string esc_model = json_escape(cfg.model_id);
     const unsigned long long reqs_total =
         static_cast<unsigned long long>(total_requests_count());
+    const GuardrailSnapshot gs = global_guardrail_monitor().sample();
+    const std::string hw_fields = format_guardrail_and_gpu_fields(gs);
     if (sleep_failed) {
         std::string out;
-        out.reserve(160 + esc_model.size());
+        out.reserve(320 + esc_model.size() + hw_fields.size());
         out += "{\"status\":\"error\",\"error\":\"cuda teardown failed\",\"sleeping\":false,\"model\":\"";
         out += esc_model;
         out += "\",\"max_ctx\":";
         out += std::to_string(cfg.max_ctx);
         out += ",\"requests_total\":";
         out += std::to_string(reqs_total);
-        out += capabilities + "}";
+        out += capabilities + hw_fields + "}";
         return out;
     }
     if (!eng) {
         std::string out;
-        out.reserve(128 + esc_model.size());
+        out.reserve(256 + esc_model.size() + hw_fields.size());
         out += "{\"status\":\"sleeping\",\"model\":\"";
         out += esc_model;
         out += "\",\"max_ctx\":";
         out += std::to_string(cfg.max_ctx);
         out += ",\"requests_total\":";
         out += std::to_string(reqs_total);
-        out += capabilities + "}";
+        out += capabilities + hw_fields + format_recent_requests_json(recent) + "}";
         return out;
     }
     const auto rc = st.radix;
@@ -223,7 +306,39 @@ std::string format_metrics_json(const ServeEngine* eng, const ServerConfig& cfg,
     out += std::to_string(rc.disk_corrupt_deleted);
     out += ",\"disk_skipped_low_space\":";
     out += std::to_string(rc.disk_skipped_low_space);
-    out += "}}";
+    out += "}";
+    out += hw_fields;
+    out += ",\"kv_pager\":{\"vram_kv_pages\":";
+    out += std::to_string(st.kv_pager.vram_kv_pages);
+    out += ",\"host_kv_pages\":";
+    out += std::to_string(st.kv_pager.host_kv_pages);
+    out += ",\"nvme_kv_pages\":";
+    out += std::to_string(st.kv_pager.nvme_kv_pages);
+    out += ",\"vram_idx_pages\":";
+    out += std::to_string(st.kv_pager.vram_idx_pages);
+    out += ",\"vram_kv_bytes\":";
+    out += std::to_string(st.kv_pager.vram_kv_bytes);
+    out += ",\"host_kv_bytes\":";
+    out += std::to_string(st.kv_pager.host_kv_bytes);
+    out += "},\"vision\":{\"enabled\":";
+    out += st.vision.enabled ? "true" : "false";
+    out += ",\"device_mode\":\"";
+    out += json_escape(st.vision.device_mode);
+    out += "\",\"last_device\":\"";
+    out += json_escape(st.vision.last_device);
+    out += "\",\"images_encoded\":";
+    out += std::to_string(st.vision.images_encoded);
+    out += ",\"cache_hits\":";
+    out += std::to_string(st.vision.cache_hits);
+    out += ",\"last_encode_ms\":";
+    out += format_double_fixed(st.vision.last_encode_ms, 2);
+    out += ",\"lru_entries\":";
+    out += std::to_string(st.vision.lru_entries);
+    out += ",\"lru_bytes\":";
+    out += std::to_string(st.vision.lru_bytes);
+    out += "}";
+    out += format_recent_requests_json(recent);
+    out += "}";
     return out;
 }
 
@@ -266,7 +381,7 @@ void Metrics::publish(bool sleep_failed) {
     auto next = std::make_shared<MetricsSnapshot>(MetricsSnapshot{
         sleep_failed ? 503 : 200,
         sleep_failed ? "Service Unavailable" : "OK",
-        format_metrics_json(eng, cfg, hit_ratio, stats, sleep_failed, capabilities),
+        format_metrics_json(eng, cfg, hit_ratio, stats, sleep_failed, capabilities, recent_requests),
         format_openai_models_json(cfg, capabilities),
     });
     snapshot.store(std::move(next), std::memory_order_release);
@@ -501,6 +616,11 @@ int run_openai_server(const ServerHooks& hooks,
                     closer.finish(cfd);
                     continue;
                 }
+                if (req.method == "POST" && req.path == "/v1/tokenize") {
+                    handle_openai_tokenize(cfd, req.body, tokenizer, cfg);
+                    closer.finish(cfd);
+                    continue;
+                }
                 if (req.method == "GET" && req.path == "/metrics") {
                     const auto snapshot = metrics.snapshot.load(std::memory_order_acquire);
                     send_json_response(cfd, snapshot->status, snapshot->reason, snapshot->body, cfg.cors_origin);
@@ -521,6 +641,8 @@ int run_openai_server(const ServerHooks& hooks,
                     (req.method == "POST" && (req.path == "/v1/chat/completions" ||
                                               req.path == "/v1/messages" ||
                                               req.path == "/v1/responses" ||
+                                              req.path == "/v1/cache/flush" ||
+                                              req.path == "/v1/cache/clear" ||
                                               (req.path == "/v1/memory" && hooks.lend_memory)));
                 if (!is_gpu_route) {
                     send_error_response(client, is_anthropic_path, 404, "Not Found",
