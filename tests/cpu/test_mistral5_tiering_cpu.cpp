@@ -2321,6 +2321,146 @@ void test_warm_working_set_zero_ssd_churn_and_ring_parity() {
     }
 }
 
+void test_prefill_parallel_cold_io_and_parked_prefix() {
+    // 1. SafetensorsColdReader::fetch_raw_canonical_parallel() exact byte parity vs
+    //    fetch_raw_canonical_batch() across 2 shards (unaligned offsets + unpadded EOF tail +
+    //    trailing slot_bytes zero-padding + cooperative cancel_flag abort).
+    {
+        const uint32_t L = 128u, H = 256u, E = 10u;
+        const size_t raw_bytes = cpu_mxfp4_expert_slot_bytes(L, H);
+        const size_t padded_slot = raw_bytes + 512u;
+        const size_t w1_b = static_cast<size_t>(H) * (L / 2u);
+        const size_t w1s_b = static_cast<size_t>(H) * (L / 32u);
+        const size_t w2_b = static_cast<size_t>(L) * (H / 2u);
+        const size_t w2s_b = static_cast<size_t>(L) * (H / 32u);
+
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "extensa_cold_parallel_test";
+        std::filesystem::remove_all(tmp_dir);
+        std::filesystem::create_directories(tmp_dir);
+        const std::string s0 = (tmp_dir / "shard0.bin").string();
+        const std::string s1 = (tmp_dir / "shard1.bin").string();
+
+        std::vector<std::vector<uint8_t>> expected(E);
+        std::vector<ExpertShardLoc> locs(E);
+        std::vector<uint8_t> buf0(777u, 0xA5u);   // intentionally unaligned start
+        std::vector<uint8_t> buf1(123u, 0x5Au);   // intentionally unaligned start + unpadded EOF
+        for (uint32_t e = 0u; e < E; ++e) {
+            expected[e] = make_raw_expert(L, H, 7700u + e, 0u, false);
+            const uint32_t si = (e < 5u) ? 0u : 1u;
+            auto& dst_file = (si == 0u) ? buf0 : buf1;
+            // Insert a 128 KiB gap between e=2 and e=3 to exercise disjoint segment coalescing!
+            if (e == 3u) dst_file.insert(dst_file.end(), 131072u, 0xEEu);
+            auto append_part = [&](const uint8_t* p, size_t n) -> TensorSpan {
+                const uint64_t off = dst_file.size();
+                dst_file.insert(dst_file.end(), p, p + n);
+                return TensorSpan{si, off, static_cast<uint32_t>(n)};
+            };
+            const uint8_t* raw = expected[e].data();
+            locs[e].w1_nib = append_part(raw, w1_b);
+            locs[e].w1_scale = append_part(raw + w1_b, w1s_b);
+            locs[e].w2_nib = append_part(raw + w1_b + w1s_b, w2_b);
+            locs[e].w2_scale = append_part(raw + w1_b + w1s_b + w2_b, w2s_b);
+        }
+        // Leave shard1 ending at an unpadded non-4K multiple to exercise EOF buffered fallback!
+        {
+            std::ofstream f0(s0, std::ios::binary);
+            f0.write(reinterpret_cast<const char*>(buf0.data()), static_cast<std::streamsize>(buf0.size()));
+            std::ofstream f1(s1, std::ios::binary);
+            f1.write(reinterpret_cast<const char*>(buf1.data()), static_cast<std::streamsize>(buf1.size()));
+        }
+
+        SafetensorsColdReader reader;
+        std::string err;
+        require(reader.init({s0, s1}, E, L, H, 16u, /*use_direct_io=*/true, err),
+                "cold reader parallel test init: " + err);
+        for (uint32_t e = 0u; e < E; ++e) reader.register_expert(e, locs[e]);
+
+        std::vector<uint32_t> gids = {9u, 2u, 7u, 0u, 4u, 5u, 1u, 8u, 3u, 6u};
+        std::vector<uint8_t> ref_slab(static_cast<size_t>(E) * padded_slot, 0xCCu);
+        std::vector<uint8_t> par_slab(static_cast<size_t>(E) * padded_slot, 0xDDu);
+        std::vector<uint8_t*> par_ptrs(E);
+        for (uint32_t i = 0u; i < E; ++i) par_ptrs[i] = par_slab.data() + static_cast<size_t>(i) * padded_slot;
+
+        require(reader.fetch_raw_canonical_batch(gids.data(), E, ref_slab.data(), padded_slot, err),
+                "fetch_raw_canonical_batch: " + err);
+        require(reader.fetch_raw_canonical_parallel(gids.data(), E, par_ptrs.data(), padded_slot, 4u, err),
+                "fetch_raw_canonical_parallel: " + err);
+        require(par_slab == ref_slab, "fetch_raw_canonical_parallel mismatch vs fetch_raw_canonical_batch!");
+        for (uint32_t i = 0u; i < E; ++i) {
+            const uint8_t* got = par_ptrs[i];
+            require(std::memcmp(got, expected[gids[i]].data(), raw_bytes) == 0,
+                    "parallel expert payload mismatch vs source!");
+            for (size_t z = raw_bytes; z < padded_slot; ++z) {
+                require(got[z] == 0u, "parallel slot padding not zero-filled!");
+            }
+        }
+        require(reader.total_experts_read() >= 2u * E, "parallel_experts_read stats missing");
+
+        // Verify cancel_flag aborts cleanly.
+        std::atomic<bool> cancel{true};
+        std::string cerr;
+        require(!reader.fetch_raw_canonical_parallel(gids.data(), E, par_ptrs.data(), padded_slot, 4u, cerr, &cancel),
+                "expected cancel_flag to abort fetch_raw_canonical_parallel");
+
+        reader.close();
+        std::filesystem::remove_all(tmp_dir);
+    }
+
+    // 2. ExpertTierManager::expand_vacated_vram_prefix() preserves vacated_prior_gids_, drops
+    //    only the delta [old .. new), preserves invariants, and leaves CompactRamArena untouched!
+    {
+        const uint32_t L = 128u, H = 256u, E = 24u;
+        const size_t raw_bytes = cpu_mxfp4_expert_slot_bytes(L, H);
+        const size_t max_rec = compact_mxfp4_max_bytes(L, H);
+        std::vector<std::vector<uint8_t>> compact_exp(E, std::vector<uint8_t>(max_rec));
+        for (uint32_t e = 0u; e < E; ++e) {
+            const auto raw = make_raw_expert(L, H, 9900u + e, 0u, false);
+            const size_t enc = compact_mxfp4_encode(raw.data(), L, H, compact_exp[e].data(), max_rec);
+            require(enc > 0u, "compact encode failed");
+            compact_exp[e].resize(enc);
+        }
+
+        TierManagerConfig cfg{};
+        cfg.geom.num_layers = 1u;
+        cfg.geom.experts_per_layer = E;
+        cfg.geom.top_k = 4u;
+        cfg.geom.slot_bytes = raw_bytes;
+        cfg.latent_dim = L;
+        cfg.inter_dim = H;
+        cfg.vram_slots = 10u;
+        cfg.ram_chunk_bytes = ((max_rec + 4095ull) & ~4095ull) * 4ull;
+        cfg.ram_budget_bytes = cfg.ram_chunk_bytes * 4ull;
+
+        ExpertTierManager mgr;
+        std::string err;
+        require(mgr.init(cfg, err), "expand_vacated mgr init: " + err);
+        for (uint32_t s = 0u; s < 10u; ++s) {
+            require(mgr.bind_initial_vram(s, s, /*pinned=*/s < 2u), "bind vram");
+        }
+        uint32_t ram_init = 0u;
+        for (uint32_t g = 10u; g < E; ++g) {
+            if (mgr.try_admit_initial_ram(g, compact_exp[g].data(), compact_exp[g].size())) ++ram_init;
+        }
+        require(ram_init >= 8u, "expected >= 8 RAM experts");
+
+        // Initial vacation of 3 unpinned slots [2..4].
+        require(mgr.expand_vacated_vram_prefix(3u, true) == 3u, "initial vacate 3");
+        require(mgr.vacated_vram_start() == 2u && mgr.vacated_vram_count() == 3u, "vacated [2..4]");
+        require(mgr.vram_resident_count() == 7u && mgr.ram_arena().live_count() == ram_init,
+                "RAM must be untouched on initial vacate");
+        // Reusing parked prefix for <= 3 drops 0 additional VRAM or RAM experts.
+        require(mgr.expand_vacated_vram_prefix(2u, true) == 3u, "reuse parked prefix");
+        require(mgr.vram_resident_count() == 7u && mgr.ram_arena().live_count() == ram_init,
+                "RAM must stay untouched on parked reuse");
+        // Expanding parked prefix from 3 -> 5 drops ONLY delta [5..6] (2 experts), keeps RAM untouched!
+        require(mgr.expand_vacated_vram_prefix(5u, true) == 5u, "expand parked prefix 3->5");
+        require(mgr.vacated_vram_start() == 2u && mgr.vacated_vram_count() == 5u, "expanded [2..6]");
+        require(mgr.vram_resident_count() == 5u && mgr.ram_arena().live_count() == ram_init,
+                "RAM must stay untouched on delta expand");
+        require(mgr.verify_invariants(err), "invariants after expand_vacated_vram_prefix: " + err);
+    }
+}
+
 }  // namespace
 
 void test_mistral5_tiering_cpu() {
@@ -2336,6 +2476,7 @@ void test_mistral5_tiering_cpu() {
     test_deferred_refill_and_kv_tail_coexistence();
     test_cold_miss_batch_never_self_evicts();
     test_warm_working_set_zero_ssd_churn_and_ring_parity();
+    test_prefill_parallel_cold_io_and_parked_prefix();
     run_mxfp4_compact_microbench();
     std::cout << "[PASS] All Mistral 5 3-Tier & Compact CPU MXFP4 tests passed\n";
 }

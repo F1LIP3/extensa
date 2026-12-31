@@ -564,6 +564,111 @@ struct SafetensorsColdReader::CodecPool {
     }
 };
 
+struct SafetensorsColdReader::ParallelIoPool {
+    static constexpr size_t kChunkBytes = 4ull << 20;  // 4 MiB per O_DIRECT pread
+    using WorkerFn = void (*)(uint32_t worker_id, uint8_t* bounce_buf, void* ctx);
+
+    std::vector<std::thread> workers;
+    std::vector<uint8_t*> bounce_bufs;  // [num_workers + 1], worker 0 = caller thread
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    WorkerFn fn{nullptr};
+    void* ctx{nullptr};
+    uint32_t active_workers{0u};
+    uint32_t pending_workers{0u};
+    uint64_t epoch{0ull};
+    bool stop{false};
+
+    explicit ParallelIoPool(uint32_t total_threads) {
+        const uint32_t nt = std::clamp<uint32_t>(total_threads, 1u, 6u);
+#ifndef _WIN32
+        bounce_bufs.resize(nt, nullptr);
+        for (uint32_t i = 0u; i < nt; ++i) {
+            bounce_bufs[i] = static_cast<uint8_t*>(extensa::compat::aligned_alloc_bytes(kAlign, kChunkBytes));
+        }
+#else
+        bounce_bufs.assign(nt, nullptr);
+#endif
+        const uint32_t bg = (nt > 1u) ? (nt - 1u) : 0u;
+        workers.reserve(bg);
+        for (uint32_t w = 0u; w < bg; ++w) {
+            const uint32_t wid = w + 1u;
+            workers.emplace_back([this, wid]() {
+                uint64_t my_epoch = 0ull;
+                for (;;) {
+                    WorkerFn local_fn = nullptr;
+                    void* local_ctx = nullptr;
+                    bool should_run = false;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return stop || epoch != my_epoch; });
+                        if (stop) return;
+                        my_epoch = epoch;
+                        should_run = (wid < active_workers);
+                        local_fn = fn;
+                        local_ctx = ctx;
+                    }
+                    if (should_run && local_fn) {
+                        local_fn(wid, bounce_bufs[wid], local_ctx);
+                    }
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (pending_workers > 0u && --pending_workers == 0u) {
+                        cv_done.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    ~ParallelIoPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+        for (uint8_t* p : bounce_bufs) {
+            extensa::compat::aligned_free_bytes(p);
+        }
+    }
+
+    uint32_t max_threads() const noexcept { return static_cast<uint32_t>(bounce_bufs.size()); }
+
+    bool buffers_ok() const noexcept {
+#ifdef _WIN32
+        return true;
+#else
+        for (uint8_t* p : bounce_bufs) {
+            if (!p) return false;
+        }
+        return !bounce_bufs.empty();
+#endif
+    }
+
+    void run(uint32_t want_threads, WorkerFn work_fn, void* work_ctx) {
+        const uint32_t nt = std::clamp<uint32_t>(want_threads, 1u, max_threads());
+        if (nt <= 1u || workers.empty()) {
+            work_fn(0u, bounce_bufs[0], work_ctx);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = work_fn;
+            ctx = work_ctx;
+            active_workers = nt;
+            pending_workers = static_cast<uint32_t>(workers.size());
+            ++epoch;
+        }
+        cv_work.notify_all();
+        work_fn(0u, bounce_bufs[0], work_ctx);
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&]() { return pending_workers == 0u; });
+    }
+};
+
 SafetensorsColdReader::SafetensorsColdReader() = default;
 
 SafetensorsColdReader::~SafetensorsColdReader() {
@@ -648,8 +753,9 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
     }
 #else
     buffered_fds_.assign(shard_paths.size(), -1);
+    direct_fds_.assign(shard_paths.size(), -1);
     for (size_t s = 0u; s < shard_paths.size(); ++s) {
-        const int fd = ::open(shard_paths[s].c_str(), O_RDONLY);
+        const int fd = ::open(shard_paths[s].c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
             err = "SafetensorsColdReader: failed to open buffered fd for " + shard_paths[s] +
                   ": " + std::strerror(errno);
@@ -665,6 +771,10 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
         }
         buffered_fds_[s] = fd;
         shard_sizes_[s] = static_cast<uint64_t>(st.st_size);
+        if (store_.direct_io()) {
+            const int dfd = ::open(shard_paths[s].c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+            if (dfd >= 0) direct_fds_[s] = dfd;
+        }
     }
 #endif
 
@@ -685,6 +795,8 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
     max_batch_ = eff_batch;
     bytes_read_ = 0ull;
     experts_read_ = 0ull;
+    parallel_bytes_read_.store(0ull, std::memory_order_relaxed);
+    parallel_experts_read_.store(0ull, std::memory_order_relaxed);
     coalesced_io_reqs_ = 0ull;
     uncoalesced_io_spans_ = 0ull;
     open_ = true;
@@ -692,6 +804,10 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
 }
 
 void SafetensorsColdReader::close() {
+    {
+        std::lock_guard<std::mutex> lk(par_io_mu_);
+        par_io_pool_.reset();
+    }
     pool_.reset();
     store_.close();
 #ifdef _WIN32
@@ -700,6 +816,10 @@ void SafetensorsColdReader::close() {
     }
     buffered_handles_.clear();
 #else
+    for (int fd : direct_fds_) {
+        if (fd >= 0) ::close(fd);
+    }
+    direct_fds_.clear();
     for (int fd : buffered_fds_) {
         if (fd >= 0) ::close(fd);
     }
@@ -1103,6 +1223,294 @@ bool SafetensorsColdReader::fetch_raw_canonical_batch(const uint32_t* gids,
     }
     return fetch_raw_canonical_ptrs(gids, count, raw_dst_ptrs_scratch_.data(), slot_bytes, err,
                                     /*use_parallel_copy=*/true);
+}
+
+bool SafetensorsColdReader::fetch_raw_canonical_parallel(const uint32_t* gids,
+                                                         uint32_t count,
+                                                         uint8_t* const* dst_canon_ptrs,
+                                                         size_t slot_bytes,
+                                                         uint32_t num_threads,
+                                                         std::string& err,
+                                                         const std::atomic<bool>* cancel_flag) const {
+    if (!open_) {
+        err = "SafetensorsColdReader not initialized";
+        return false;
+    }
+    if (count == 0u) return true;
+    if (!gids || !dst_canon_ptrs) {
+        err = "SafetensorsColdReader::fetch_raw_canonical_parallel: null batch pointer";
+        return false;
+    }
+    const size_t part_off[4] = {
+        0u,
+        part_expected_bytes_[0],
+        part_expected_bytes_[0] + part_expected_bytes_[1],
+        part_expected_bytes_[0] + part_expected_bytes_[1] + part_expected_bytes_[2],
+    };
+    const size_t total_expected = part_off[3] + part_expected_bytes_[3];
+    if (slot_bytes < total_expected) {
+        err = "SafetensorsColdReader::fetch_raw_canonical_parallel: slot_bytes smaller than canonical expert size";
+        return false;
+    }
+
+    struct ParSpan {
+        uint32_t shard_idx;
+        uint64_t file_off;
+        uint32_t nbytes;
+        uint8_t* dst;
+    };
+    std::vector<ParSpan> spans;
+    spans.reserve(static_cast<size_t>(count) * 4u);
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            err = "prefill cancelled";
+            return false;
+        }
+        const uint32_t gid = gids[i];
+        uint8_t* dst_base = dst_canon_ptrs[i];
+        if (!dst_base || gid >= locs_.size() || !locs_[gid].valid()) {
+            err = "SafetensorsColdReader::fetch_raw_canonical_parallel: invalid gid or dst";
+            return false;
+        }
+        const ExpertShardLoc& loc = locs_[gid];
+        const TensorSpan parts[4] = {loc.w1_nib, loc.w1_scale, loc.w2_nib, loc.w2_scale};
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            const uint32_t si = parts[p].shard_index;
+            const uint64_t off = parts[p].file_offset;
+            const uint32_t nb = parts[p].nbytes;
+            if (nb != part_expected_bytes_[p]) {
+                err = "SafetensorsColdReader::fetch_raw_canonical_parallel: unexpected part size";
+                return false;
+            }
+            if (si >= shard_sizes_.size() || nb > shard_sizes_[si] || off > shard_sizes_[si] - nb) {
+                err = "SafetensorsColdReader::fetch_raw_canonical_parallel: span exceeds shard EOF";
+                return false;
+            }
+            spans.push_back(ParSpan{si, off, nb, dst_base + part_off[p]});
+        }
+        if (slot_bytes > total_expected) {
+            std::memset(dst_base + total_expected, 0, slot_bytes - total_expected);
+        }
+    }
+
+    std::sort(spans.begin(), spans.end(), [](const ParSpan& a, const ParSpan& b) {
+        if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
+        return a.file_off < b.file_off;
+    });
+
+    std::lock_guard<std::mutex> lk(par_io_mu_);
+    const uint32_t hw = std::thread::hardware_concurrency();
+    const uint32_t default_nt = std::clamp<uint32_t>(hw >= 8u ? 6u : (hw >= 4u ? 4u : 2u), 1u, 6u);
+    const uint32_t want_nt = (num_threads > 0u) ? std::clamp<uint32_t>(num_threads, 1u, 6u) : default_nt;
+    if (!par_io_pool_) {
+        par_io_pool_ = std::make_unique<ParallelIoPool>(std::max(want_nt, default_nt));
+    }
+    if (!par_io_pool_->buffers_ok()) {
+        err = "SafetensorsColdReader::fetch_raw_canonical_parallel: aligned bounce allocation failed";
+        return false;
+    }
+
+#ifdef _WIN32
+    struct WinCtx {
+        const SafetensorsColdReader* self;
+        const std::vector<ParSpan>* spans;
+        const std::atomic<bool>* cancel;
+        std::atomic<size_t> next_i{0u};
+        std::atomic<uint64_t> bytes_done{0ull};
+        std::atomic<bool> failed{false};
+        std::atomic<bool> err_taken{false};
+        std::string first_err;
+    } wctx;
+    wctx.self = this;
+    wctx.spans = &spans;
+    wctx.cancel = cancel_flag;
+
+    auto win_worker = [](uint32_t, uint8_t*, void* raw) {
+        auto& c = *static_cast<WinCtx*>(raw);
+        while (!c.failed.load(std::memory_order_relaxed)) {
+            if (c.cancel && c.cancel->load(std::memory_order_acquire)) {
+                if (!c.err_taken.exchange(true, std::memory_order_acq_rel)) c.first_err = "prefill cancelled";
+                c.failed.store(true, std::memory_order_release);
+                return;
+            }
+            const size_t idx = c.next_i.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= c.spans->size()) break;
+            const ParSpan& sp = (*c.spans)[idx];
+            HANDLE h = static_cast<HANDLE>(c.self->buffered_handles_[sp.shard_idx]);
+            size_t done = 0u;
+            while (done < sp.nbytes) {
+                const uint64_t cur_off = sp.file_off + done;
+                OVERLAPPED ov{};
+                ov.Offset = static_cast<DWORD>(cur_off & 0xFFFFFFFFull);
+                ov.OffsetHigh = static_cast<DWORD>(cur_off >> 32);
+                DWORD got = 0;
+                if (!::ReadFile(h, sp.dst + done, static_cast<DWORD>(sp.nbytes - done), &got, &ov) || got == 0) {
+                    if (!c.err_taken.exchange(true, std::memory_order_acq_rel)) {
+                        c.first_err = "SafetensorsColdReader::fetch_raw_canonical_parallel: ReadFile failed";
+                    }
+                    c.failed.store(true, std::memory_order_release);
+                    return;
+                }
+                done += got;
+            }
+            c.bytes_done.fetch_add(sp.nbytes, std::memory_order_relaxed);
+        }
+    };
+    const uint32_t run_nt = std::min<uint32_t>(want_nt, static_cast<uint32_t>(spans.size()));
+    par_io_pool_->run(run_nt, win_worker, &wctx);
+    if (wctx.failed.load(std::memory_order_acquire)) {
+        err = wctx.first_err.empty() ? "fetch_raw_canonical_parallel failed on Windows" : wctx.first_err;
+        return false;
+    }
+    parallel_bytes_read_.fetch_add(wctx.bytes_done.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    parallel_experts_read_.fetch_add(count, std::memory_order_relaxed);
+    return true;
+#else
+    // Coalesce spans per shard with a 64 KiB merge gap: merges all 4 parts of each expert and
+    // back-to-back SSD experts without over-reading RAM-resident experts (3.19 MiB) in between!
+    constexpr uint64_t kParMergeGap = 65536ull;
+    constexpr uint64_t kChunk = ParallelIoPool::kChunkBytes;
+
+    struct ChunkJob {
+        uint32_t shard_idx;
+        uint64_t off;
+        uint64_t len;
+        size_t first_span;
+        size_t end_span;
+    };
+    std::vector<ChunkJob> jobs;
+    jobs.reserve(static_cast<size_t>(count) + 8u);
+
+    size_t i = 0u;
+    const size_t n_spans = spans.size();
+    while (i < n_spans) {
+        const uint32_t si = spans[i].shard_idx;
+        size_t shard_end = i;
+        while (shard_end < n_spans && spans[shard_end].shard_idx == si) ++shard_end;
+
+        const uint64_t fsz = shard_sizes_[si];
+        size_t seg_s = i;
+        size_t scan = i;
+        while (seg_s < shard_end) {
+            const uint64_t ss = spans[seg_s].file_off;
+            uint64_t se = ss + spans[seg_s].nbytes;
+            size_t seg_e = seg_s + 1u;
+            while (seg_e < shard_end) {
+                const uint64_t ns = spans[seg_e].file_off;
+                if (ns > se + kParMergeGap) break;
+                const uint64_t ne = ns + spans[seg_e].nbytes;
+                if (ne > se) se = ne;
+                ++seg_e;
+            }
+            const uint64_t as = align_down_u64(ss, kAlign);
+            const uint64_t ae = std::min<uint64_t>(fsz, align_up_u64(se, kAlign));
+            for (uint64_t off = as; off < ae; off += kChunk) {
+                const uint64_t len = std::min<uint64_t>(kChunk, ae - off);
+                while (scan < seg_e && spans[scan].file_off + spans[scan].nbytes <= off) ++scan;
+                jobs.push_back(ChunkJob{si, off, len, scan, seg_e});
+            }
+            seg_s = seg_e;
+        }
+        i = shard_end;
+    }
+
+    struct PosixCtx {
+        const SafetensorsColdReader* self;
+        const std::vector<ParSpan>* spans;
+        const std::vector<ChunkJob>* jobs;
+        const std::atomic<bool>* cancel;
+        std::atomic<size_t> next_job{0u};
+        std::atomic<uint64_t> bytes_done{0ull};
+        std::atomic<bool> failed{false};
+        std::atomic<bool> err_taken{false};
+        std::string first_err;
+    } pctx;
+    pctx.self = this;
+    pctx.spans = &spans;
+    pctx.jobs = &jobs;
+    pctx.cancel = cancel_flag;
+
+    auto posix_worker = [](uint32_t, uint8_t* buf, void* raw) {
+        auto& c = *static_cast<PosixCtx*>(raw);
+        while (!c.failed.load(std::memory_order_relaxed)) {
+            if (c.cancel && c.cancel->load(std::memory_order_acquire)) {
+                if (!c.err_taken.exchange(true, std::memory_order_acq_rel)) c.first_err = "prefill cancelled";
+                c.failed.store(true, std::memory_order_release);
+                return;
+            }
+            const size_t ji = c.next_job.fetch_add(1u, std::memory_order_relaxed);
+            if (ji >= c.jobs->size()) break;
+            const ChunkJob& job = (*c.jobs)[ji];
+            const uint64_t fsz = c.self->shard_sizes_[job.shard_idx];
+            const uint64_t expect = std::min<uint64_t>(job.len, fsz - job.off);
+            const int dfd = c.self->direct_fds_[job.shard_idx];
+            const int bfd = c.self->buffered_fds_[job.shard_idx];
+
+            uint64_t got = 0ull;
+            bool ok = false;
+            if (dfd >= 0 && (job.off & (kAlign - 1ull)) == 0ull && (expect & (kAlign - 1ull)) == 0ull &&
+                job.off + expect <= fsz) {
+                ok = true;
+                while (got < expect) {
+                    const ssize_t n = ::pread(dfd, buf + got, static_cast<size_t>(expect - got),
+                                              static_cast<off_t>(job.off + got));
+                    if (n > 0) {
+                        got += static_cast<uint64_t>(n);
+                        continue;
+                    }
+                    if (n < 0 && errno == EINTR) continue;
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) {
+                got = 0ull;
+                while (got < expect) {
+                    const ssize_t n = ::pread(bfd, buf + got, static_cast<size_t>(expect - got),
+                                              static_cast<off_t>(job.off + got));
+                    if (n > 0) {
+                        got += static_cast<uint64_t>(n);
+                        continue;
+                    }
+                    if (n < 0 && errno == EINTR) continue;
+                    if (!c.err_taken.exchange(true, std::memory_order_acq_rel)) {
+                        c.first_err = "SafetensorsColdReader::fetch_raw_canonical_parallel: pread failed: " +
+                                      std::string(std::strerror(errno));
+                    }
+                    c.failed.store(true, std::memory_order_release);
+                    return;
+                }
+#if defined(POSIX_FADV_DONTNEED)
+                (void) ::posix_fadvise(bfd, static_cast<off_t>(job.off),
+                                       static_cast<off_t>(align_up_u64(expect, kAlign)), POSIX_FADV_DONTNEED);
+#endif
+            }
+
+            c.bytes_done.fetch_add(got, std::memory_order_relaxed);
+            const uint64_t got_end = job.off + std::min<uint64_t>(got, expect);
+            for (size_t si = job.first_span; si < job.end_span; ++si) {
+                const ParSpan& sp = (*c.spans)[si];
+                if (sp.file_off >= got_end) break;
+                const uint64_t sp_end = sp.file_off + sp.nbytes;
+                if (sp_end <= job.off) continue;
+                const uint64_t ov_s = std::max<uint64_t>(job.off, sp.file_off);
+                const uint64_t ov_e = std::min<uint64_t>(got_end, sp_end);
+                std::memcpy(sp.dst + (ov_s - sp.file_off), buf + (ov_s - job.off),
+                            static_cast<size_t>(ov_e - ov_s));
+            }
+        }
+    };
+
+    const uint32_t run_nt = std::min<uint32_t>(want_nt, std::max<uint32_t>(1u, static_cast<uint32_t>(jobs.size())));
+    par_io_pool_->run(run_nt, posix_worker, &pctx);
+    if (pctx.failed.load(std::memory_order_acquire)) {
+        err = pctx.first_err.empty() ? "fetch_raw_canonical_parallel failed" : pctx.first_err;
+        return false;
+    }
+    parallel_bytes_read_.fetch_add(pctx.bytes_done.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    parallel_experts_read_.fetch_add(count, std::memory_order_relaxed);
+    return true;
+#endif
 }
 
 // ============================================================================
@@ -2386,6 +2794,33 @@ uint32_t ExpertTierManager::vacate_vram_prefix(uint32_t count, bool vacate_drop)
     vacated_vram_start_ = start;
     vacated_vram_count_ = vacated;
     return vacated;
+}
+
+uint32_t ExpertTierManager::expand_vacated_vram_prefix(uint32_t count, bool vacate_drop) {
+    if (vacated_vram_count_ == 0u) return vacate_vram_prefix(count, vacate_drop);
+    if (vacated_vram_count_ >= count) return vacated_vram_count_;
+    cancel_and_drain_l3_lookahead();
+    const uint32_t active = active_vram_slots();
+    const uint32_t cur_end = std::min(vacated_vram_start_ + vacated_vram_count_, active);
+    const uint32_t limit = std::min(vacated_vram_start_ + count, active);
+    uint32_t added = 0u;
+    for (uint32_t s = cur_end; s < limit; ++s) {
+        const int32_t g = vram_slot_to_gid_[s];
+        if (g >= 0) {
+            const uint32_t gid = static_cast<uint32_t>(g);
+            if (vram_pinned_[gid]) break;  // Stop before any pinned slot!
+            vram_policy_.remove(s, vram_slot_to_gid_, vram_policy_.expert_lrfu);
+            vram_slot_[gid] = -1;
+            vram_slot_to_gid_[s] = -1;
+            tier_[gid] = ExpertTier::Ssd;  // vacate_drop=true: 0 D2H traffic!
+            --vram_resident_;
+            if (vacate_drop) ++stats_.vram_demotions_ssd;
+            vacated_prior_gids_.push_back(gid);
+        }
+        ++added;
+    }
+    vacated_vram_count_ += added;
+    return vacated_vram_count_;
 }
 
 void ExpertTierManager::plan_post_ingest_refill(std::span<const uint32_t> prompt_hit_counts,

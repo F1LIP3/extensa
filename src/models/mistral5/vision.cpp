@@ -2280,7 +2280,7 @@ bool Mistral5Engine::prefill_multimodal_cached(const std::vector<int32_t>& promp
             };
             while (total_len - pos > kBulkMinTokens) {
                 uint32_t bn = std::min<uint32_t>(eff_bulk_max, total_len - pos - 1u);
-                if (bn % kBulkRows == 1u) --bn;
+                if (bn % bulk_dense_rows() == 1u) --bn;
                 if (bn < kBulkMinTokens) break;
                 MmBulkCtx ctx{pos, d, &img_pos_map, &encoded};
                 BulkEmbedOverride ov{};

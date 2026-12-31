@@ -188,7 +188,8 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     auto& d = cfg_.dsa;
     auto& m = cfg_.moe;
     // Dense scratch holds b rows. Residual streams, routing and expert latents hold every row of the pass.
-    uint64_t b = bulk_n_ ? std::min(bulk_n_, kBulkRows) : chunk_, all = bulk_n_ ? bulk_n_ : chunk_;
+    const uint32_t bulk_rows = bulk_dense_rows();
+    uint64_t b = bulk_n_ ? std::min(bulk_n_, bulk_rows) : chunk_, all = bulk_n_ ? bulk_n_ : chunk_;
     uint64_t dim = cfg_.dim, e = m.num_experts, l = m.expert_latent_dim, i = m.expert_hidden_dim;
     uint32_t pairs = static_cast<uint32_t>(all * m.top_k);
     // These outlive a pass, so bulk prefill keeps the regular allocation.
@@ -264,7 +265,7 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
     keep(dev_slots_, cfg_.total_routed_slots(true));
     keep(dev_dummy_mail_, ops::kRouteMailboxWords);
     keep(dev_dummy_ctrl_, 2);
-    const uint64_t entries = e;
+    const uint64_t entries = bulk_n_ ? bulk_entries_cap(bulk_n_) : e;
     reserve(unique_, entries);
     reserve(off_, entries);
     reserve(count_, entries);
@@ -384,12 +385,16 @@ uint64_t Mistral5Engine::workspace(uint8_t* base) {
                 reserve(rows.conv, b * g_.qkv_channels());
                 reserve(rows.out, b * g_.z_dim());
             }
-            scratch(rows.wy, gdp_wy_prefill_scratch_bytes(static_cast<uint32_t>(b), g_, kBulkRows));
+            scratch(rows.wy, gdp_wy_prefill_scratch_bytes(static_cast<uint32_t>(b), g_, bulk_rows));
         }
-    if (bulk_n_ && cfg_.dsa.fp8_kv_cache)
-        reserve(kv_ws_, std::min<uint64_t>(max_ctx(), 65536ull));
-    else if (bulk_n_)
+    if (bulk_n_ && cfg_.dsa.fp8_kv_cache) {
+        const uint64_t kv_ws_rows = std::min<uint64_t>(max_ctx(), 65536ull);
+        reserve(kv_ws_, kv_ws_rows);
+        kv_ws_bytes_ = kv_ws_rows * sizeof(DsaBf16KvRow);
+    } else if (bulk_n_) {
         kv_ws_ = nullptr;
+        kv_ws_bytes_ = 0ull;
+    }
     if (bulk_n_)
         reserve(bulk_stage_, 2 * kBulkStage * plan_.expert_slot_bytes);
     if (bulk_n_ && dflash2_active_ && dflash2_) {
@@ -2166,7 +2171,7 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         tcfg.ram_budget_bytes = 0ull; // auto-sized from live MemAvailable - headroom
         const uint64_t extra_host_res =
             (prefix_cache_ram_bytes_ ? std::min<uint64_t>(prefix_cache_ram_bytes_, 512ull << 20) : 0ull) +
-            (bulk_wanted ? (256ull << 20) : 0ull);
+            (bulk_wanted ? (640ull << 20) : 0ull);
         tcfg.ram_headroom_bytes = (3584ull << 20) + extra_host_res;
         if (full_raw_bytes < (1ull << 30)) {
             tcfg.ram_headroom_bytes = std::min<uint64_t>(tcfg.ram_headroom_bytes, 256ull << 20);
@@ -2649,11 +2654,13 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
 
         // Decouple 3-tier layer-major bulk prefill from lru_ and !io_base_ (vacate_drop=true, 0 D2H).
         // `vacate_vram_prefix` skips any contiguous pinned prefix [0..pinned_slots) cleanly.
+        // With `kBulkRows3Tier = 512`, `bulk_slots(32768)` shrinks from ~567 -> ~469 slots, allowing
+        // 32K (1 sweep for 28.5K-30K) and up to 64K (2 sweeps for 109K) on 8 GB VRAM!
         const uint32_t unpinned_active = active > pinned_slots ? (active - pinned_slots) : 0u;
         if (bulk_wanted && unpinned_active >= 4u) {
             uint32_t chosen_tokens = 0u;
             const uint32_t max_lend = std::max<uint32_t>(1u, (unpinned_active * 3u) / 4u);
-            for (uint32_t cand : {16384u, 8192u, 4096u, 2048u, 1024u, 512u, 256u}) {
+            for (uint32_t cand : {65536u, 32768u, 16384u, 8192u, 4096u, 2048u, 1024u, 512u, 256u}) {
                 const uint32_t t = std::min(cand, max_ctx());
                 if (t >= kBulkMinTokens && bulk_slots(t) <= max_lend) {
                     chosen_tokens = t;
@@ -2662,7 +2669,7 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
             }
             if (chosen_tokens >= kBulkMinTokens) {
                 const uint64_t pairs = uint64_t(chosen_tokens) * k;
-                const uint64_t entries = E;
+                const uint64_t entries = bulk_entries_cap(chosen_tokens);
                 const uint64_t stage_bytes = 2ull * kBulkStage * layout_.slot_bytes;
                 if (bulk_host_.init(16ull * pairs + 16ull * entries, false, err) &&
                     bulk_compact_stage_.init(stage_bytes, false, err)) {
@@ -2677,6 +2684,18 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
                     if (!ev_ok)
                         return false;
                     bulk_max_ = chosen_tokens;
+                    // Optional pinned host ring for continuous layer-ahead multi-thread O_DIRECT SSD
+                    // streaming during bulk prefill (4 -> 3 -> 2 -> 0 graceful fallback if RAM is tight).
+                    bulk_ssd_ring_slots_ = 0u;
+                    for (uint32_t rslots : {4u, 3u, 2u}) {
+                        std::string ring_err;
+                        const uint64_t ring_bytes =
+                            static_cast<uint64_t>(rslots) * kBulkStage * layout_.slot_bytes;
+                        if (bulk_ssd_ring_.init(ring_bytes, false, ring_err)) {
+                            bulk_ssd_ring_slots_ = rslots;
+                            break;
+                        }
+                    }
                 } else {
                     // Non-fatal: fall back to chunked prefill if pinned staging RAM is tight.
                     err.clear();
@@ -2846,7 +2865,7 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         const uint32_t max_lend = std::min<uint32_t>(
             unpinned_active, cold_index_.empty() ? final_active / 4 : lender_.host_parking_capacity());
         if (bulk_wanted && tokens >= kBulkMinTokens && bulk_slots(tokens) <= max_lend) {
-            const uint64_t entries = E;
+            const uint64_t entries = bulk_entries_cap(tokens);
             if (!bulk_host_.init(16ull * pairs + 16ull * entries, false, err))
                 return false;
             for (auto ev : {&bulk_ready_[0], &bulk_ready_[1], &bulk_done_[0], &bulk_done_[1], &down_done_,
@@ -3134,14 +3153,11 @@ bool Mistral5Engine::reset(std::string& err) {
         cpu_.clear_warm_list();
         tier_mgr_.cancel_and_drain_l3_lookahead();
         if (tier_mgr_.vacated_vram_count() > 0u) {
-            // Fast RAM-only refill (0 SSD stall) so a reset before decode token 2 (e.g. dump-logits,
-            // --max-tokens 1, client disconnect, or prompt switch) never leaves vacated VRAM slots empty.
-            std::string rerr;
-            tier_mgr_.set_refill_ssd_cap_override(0u);
-            (void)finish_3tier_bulk_refill(rerr);
-            if (tier_mgr_.vacated_vram_count() > 0u)
-                tier_mgr_.finish_post_ingest_refill();
-            pending_post_ingest_refill_ = false;
+            // Keep vacated VRAM prefix parked across reset() so repeated prefill requests (or
+            // --max-tokens 1 / prompt switches) reuse the parked slab with ZERO CompactRamArena
+            // drain! Any subsequent decode still sees pending_post_ingest_refill_ = true and
+            // lazily refills all vacated slots by decode token 2.
+            pending_post_ingest_refill_ = true;
             post_ingest_decode_tokens_ = 0u;
         }
     }
@@ -3291,12 +3307,7 @@ bool Mistral5Engine::configure_prefix_cache(const DiskPrefixCacheOptions& disk_o
             self->cpu_.clear_warm_list();
             self->tier_mgr_.cancel_and_drain_l3_lookahead();
             if (self->tier_mgr_.vacated_vram_count() > 0u) {
-                std::string rerr;
-                self->tier_mgr_.set_refill_ssd_cap_override(0u);
-                (void)self->finish_3tier_bulk_refill(rerr);
-                if (self->tier_mgr_.vacated_vram_count() > 0u)
-                    self->tier_mgr_.finish_post_ingest_refill();
-                self->pending_post_ingest_refill_ = false;
+                self->pending_post_ingest_refill_ = true;
                 self->post_ingest_decode_tokens_ = 0u;
             }
         }

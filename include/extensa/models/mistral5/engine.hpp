@@ -276,6 +276,10 @@ class Mistral5Engine {
     bool finish_moe(const Block&, uint32_t, std::string&, size_t block_idx = SIZE_MAX,
                     uint32_t moe_layer = UINT32_MAX);
     bool prefill_tokens(std::span<const int32_t>, std::string&, CancelCheck = {}, bool* = nullptr);
+    uint32_t bulk_dense_rows() const noexcept { return three_tier_compact_ ? kBulkRows3Tier : kBulkRows; }
+    uint64_t bulk_entries_cap(uint32_t max_tokens) const noexcept {
+        return uint64_t(cfg_.moe.num_experts) + (uint64_t(max_tokens) * cfg_.moe.top_k) / kBulkPairs + 1ull;
+    }
     uint64_t bulk_bytes(uint32_t);
     uint32_t bulk_slots(uint32_t);
     bool lend_slots(uint32_t, std::string&);
@@ -286,6 +290,7 @@ class Mistral5Engine {
         const uint16_t* (*get_row)(void* ctx, uint32_t rel_idx){nullptr};
         void* ctx{nullptr};
     };
+    struct PrefillSsdStreamer;
     bool run_bulk(std::span<const int32_t>, std::string&, CancelCheck, bool*,
                   const BulkEmbedOverride* embed_override = nullptr);
     struct PreparedMatrix {
@@ -310,7 +315,7 @@ class Mistral5Engine {
     bool bulk_block(size_t, uint32_t, std::string&);
     bool bulk_gdp(const Block&, uint32_t, std::string&);
     bool bulk_dsa(const Block&, uint32_t, std::string&);
-    bool bulk_experts(uint32_t, uint32_t, std::string&, bool routes_copied = false);
+    bool bulk_experts(uint32_t, uint32_t, uint32_t, std::string&, bool routes_copied = false);
     bool dump_last_hidden_rows(std::span<const int32_t>, const float*, uint32_t, std::string&);
 
     Mistral5Config cfg_;
@@ -395,10 +400,10 @@ class Mistral5Engine {
     uint32_t active_doorbell_gen_{0u};
     kernels::DoorbellGraphState doorbell_;
     extensa::kit::CudaGraphManager<GraphKey, extensa::kit::StandardGraphParams, kMaxGraphSegments, 1u> graphs_;
-    // Bulk prefill runs up to kBulkTokens through one layer at a time, so each cold expert crosses PCIe once per
-    // pass. Its workspace is borrowed from a contiguous run of expert cache slots and returned afterwards.
-    // Dense layers and mixers still work on kBulkRows at a time.
-    static constexpr uint32_t kBulkTokens = 16384, kBulkRows = 2048, kBulkMinTokens = 128;
+    // Bulk prefill runs up to kBulkTokens (2-tier) or 64K (3-tier) through one layer at a time, so each cold
+    // expert crosses PCIe/NVMe once per pass. Dense layers and mixers tile over bulk_dense_rows() (2048 in 2-tier;
+    // 512 in 3-tier so 32K-64K single-sweep passes fit comfortably inside 8 GB VRAM while saturating 26 SMs).
+    static constexpr uint32_t kBulkTokens = 16384, kBulkRows = 2048, kBulkRows3Tier = 512, kBulkMinTokens = 128;
     static constexpr uint32_t kBulkPairs = 16384;  // pairs per expert launch, at least kBulkTokens
     static constexpr uint32_t kBulkStage = 32;     // cold experts per staging buffer, two buffers
     static constexpr uint32_t kScoreRows = 256;    // rows of indexer scores held at once
@@ -410,7 +415,9 @@ class Mistral5Engine {
     uint32_t bulk_n_{}, bulk_max_{}, bulk_wave_{};
     uint8_t* bulk_stage_{};
     void* blas_ws_{};
-    kernels::DsaBf16KvRow* kv_ws_{};  // BF16 copy of one layer's KV for tensor-core attention, bulk passes only
+    kernels::DsaBf16KvRow* kv_ws_{};  // VRAM KV gather workspace (FP8 split on sm_80+, BF16 on sm_61/75), bulk passes only
+    uint64_t kv_ws_bytes_{0ull};
+    PrefillSsdStreamer* bulk_ssd_streamer_{nullptr};
     void *bulk_ready_[2]{}, *bulk_done_[2]{}, *down_done_{};
     // The GDP scan is sequential and leaves most of the GPU idle, so it gets its own stream. The main stream prepares
     // the next rows meanwhile, which needs a second set of scan inputs.
@@ -495,6 +502,8 @@ class Mistral5Engine {
     std::vector<extensa::kit::PromotionMove> promo_moves_;
     std::vector<uint8_t> promo_expand_buf_;
     PinnedArena bulk_compact_stage_;
+    PinnedArena bulk_ssd_ring_;
+    uint32_t bulk_ssd_ring_slots_{0u};
     std::vector<uint32_t> prefill_prompt_hits_;
     bool pending_post_ingest_refill_{false};
     uint32_t post_ingest_decode_tokens_{0u};

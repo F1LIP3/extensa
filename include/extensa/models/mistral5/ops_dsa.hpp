@@ -251,6 +251,16 @@ bool dsa_kv_dequant_fp8_to_bf16_range(DsaKvView fp8_kv,
                                       void* stream,
                                       std::string& err);
 
+// Bit-exact 0-ULP gather of [start_row .. start_row + num_rows - 1] rows from any FP8 KV view
+// (contiguous or paged, interleaved Fp8_528 or split Fp8_528_Split, VRAM or host-mapped) into
+// a contiguous VRAM Fp8_528_Split view (`dst_split_view`, has_host_pages == false).
+bool dsa_kv_gather_fp8_to_split_range(DsaKvView src_fp8_kv,
+                                      DsaKvView dst_split_view,
+                                      uint64_t start_row,
+                                      uint64_t num_rows,
+                                      void* stream,
+                                      std::string& err);
+
 // Required split-K workspace bytes for dsa_mqa_decode with given (batch, h_q, num_splits).
 inline constexpr uint64_t dsa_decode_splitk_workspace_bytes(uint32_t batch,
                                                             uint32_t h_q,

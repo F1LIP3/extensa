@@ -2231,6 +2231,24 @@ __global__ void dsa_kv_dequant_fp8_to_bf16_kernel(DsaKvView fp8_kv,
     }
 }
 
+// Bit-exact 0-ULP gather of FP8 KV rows (paged/interleaved/host-mapped) into a contiguous VRAM
+// Fp8_528_Split workspace so dsa_mqa_prefill_fp8_tc runs with UseCpAsync=true at full GDDR7 BW.
+__global__ void dsa_kv_gather_fp8_to_split_kernel(DsaKvView src_kv,
+                                                  DsaKvView dst_kv,
+                                                  uint64_t start_row,
+                                                  uint64_t num_rows) {
+    const uint32_t tid = threadIdx.x;  // 0..31: 1 warp per row (32 x 16B = 512B coalesced!)
+    for (uint64_t off = blockIdx.x; off < num_rows; off += static_cast<uint64_t>(gridDim.x)) {
+        const uint64_t r = start_row + off;
+        const DsaFp8PtrsRo src = kv_fp8_ptrs_ro(src_kv, r);
+        const DsaFp8PtrsRw dst = kv_fp8_ptrs_rw(dst_kv, r);
+        reinterpret_cast<uint4*>(dst.codes)[tid] = reinterpret_cast<const uint4*>(src.codes)[tid];
+        if (tid == 0u) {
+            *reinterpret_cast<float4*>(dst.scales) = *reinterpret_cast<const float4*>(src.scales);
+        }
+    }
+}
+
 // ============================================================================
 // 9. Factored-Scale Sparse/Dense MQA Decode & Direct-FP8 Prefill (with Split-K)
 //    1 CTA = 8 warps = 8 query heads sharing ONE SMEM tile of 8 KV rows!
@@ -3881,6 +3899,30 @@ bool dsa_kv_dequant_fp8_to_bf16(DsaKvView fp8_kv,
                                 void* stream,
                                 std::string& err) {
     return dsa_kv_dequant_fp8_to_bf16_range(fp8_kv, bf16_ws_dev, 0ull, num_rows, stream, err);
+}
+
+bool dsa_kv_gather_fp8_to_split_range(DsaKvView src_fp8_kv,
+                                      DsaKvView dst_split_view,
+                                      uint64_t start_row,
+                                      uint64_t num_rows,
+                                      void* stream,
+                                      std::string& err) {
+    if (num_rows == 0ull) return true;
+    if ((src_fp8_kv.contiguous == nullptr && src_fp8_kv.pages == nullptr) ||
+        !is_fp8_kv_format(src_fp8_kv.format) ||
+        dst_split_view.contiguous == nullptr || dst_split_view.pages != nullptr ||
+        dst_split_view.format != DsaKvFormat::Fp8_528_Split || dst_split_view.has_host_pages) {
+        err = "dsa_kv_gather_fp8_to_split_range: invalid argument";
+        return false;
+    }
+    if (!validate_fp8_split_view(src_fp8_kv, "dsa_kv_gather_fp8_to_split_range(src)", err) ||
+        !validate_fp8_split_view(dst_split_view, "dsa_kv_gather_fp8_to_split_range(dst)", err)) {
+        return false;
+    }
+    const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(num_rows, 4096ull));
+    dsa_kv_gather_fp8_to_split_kernel<<<gx, 32u, 0, static_cast<cudaStream_t>(stream)>>>(
+        src_fp8_kv, dst_split_view, start_row, num_rows);
+    return check_launch("dsa_kv_gather_fp8_to_split_range", err);
 }
 
 bool dsa_mqa_decode(const void* q_dev,

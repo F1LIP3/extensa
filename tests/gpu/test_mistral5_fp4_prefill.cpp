@@ -8,6 +8,7 @@
 //   - Paired compute microbench vs QMMA.SF W4A8 MoE and cuBLASLt FP8 dense prefill
 
 #include "extensa/core/win_compat.hpp"
+#include "extensa/models/mistral5/ops_dsa.hpp"
 #include "extensa/ops/fp8_pack.hpp"
 #include "extensa/ops/gemm.hpp"
 #include "extensa/ops/gemm_blackwell_mxfp4.hpp"
@@ -1055,11 +1056,142 @@ void run_prefill_compute_microbench() {
     CHECK_CUDA(cudaEventDestroy(ev1));
 }
 
+// Verify 0-ULP bit-exact parity between dsa_mqa_prefill directly on a paged host-mapped
+// Fp8_528_Split KV cache (UseCpAsync=false) vs dsa_kv_gather_fp8_to_split_range into a contiguous
+// VRAM Fp8_528_Split workspace (UseCpAsync=true), covering both dense and sparse top-K rows.
+void check_dsa_kv_gather_fp8_parity() {
+    using namespace extensa::models::mistral5::kernels;
+    constexpr uint32_t kNumPages = 4u;
+    constexpr uint32_t kPageShift = 7u;  // 128 tokens/page
+    constexpr uint32_t kPageTok = 1u << kPageShift;
+    constexpr uint32_t kNumLayers = 3u;
+    constexpr uint32_t kLayerIdx = 2u;
+    constexpr uint32_t kPrefix = 192u;
+    constexpr uint32_t kNewTok = 192u;
+    constexpr uint32_t kSeqLen = kPrefix + kNewTok;  // 384 tokens across 3 pages
+    constexpr uint32_t kHeads = 16u;
+    constexpr uint32_t kTopK = 128u;
+    const uint64_t kLayerStride = static_cast<uint64_t>(kPageTok) * (sizeof(DsaFp8KvCodes) + sizeof(DsaFp8KvScales));
+    const uint64_t kPageBytes = kNumLayers * kLayerStride;
+
+    std::mt19937 rng(0x5A17D5A4u);
+    std::normal_distribution<float> dist(0.0f, 0.75f);
+
+    std::vector<float> h_k(static_cast<size_t>(kSeqLen) * kDsaHeadDim);
+    std::vector<float> h_v(static_cast<size_t>(kSeqLen) * kDsaHeadDim);
+    std::vector<float> h_q(static_cast<size_t>(kNewTok) * kHeads * kDsaHeadDim);
+    for (float& x : h_k) x = dist(rng);
+    for (float& x : h_v) x = dist(rng);
+    for (float& x : h_q) x = dist(rng);
+
+    std::vector<int32_t> h_sel(static_cast<size_t>(kNewTok) * kTopK, -1);
+    for (uint32_t t = 0u; t < kNewTok; ++t) {
+        const uint32_t lim = kPrefix + t + 1u;
+        for (uint32_t k = 0u; k < kTopK; ++k) {
+            h_sel[static_cast<size_t>(t) * kTopK + k] = static_cast<int32_t>((k * 3u + t) % lim);
+        }
+        std::sort(h_sel.begin() + static_cast<std::ptrdiff_t>(t * kTopK),
+                  h_sel.begin() + static_cast<std::ptrdiff_t>((t + 1u) * kTopK));
+    }
+
+    uint8_t* h_pages[kNumPages]{};
+    uint8_t* d_page_ptrs_host[kNumPages]{};
+    for (uint32_t p = 0u; p < kNumPages; ++p) {
+        CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&h_pages[p]), kPageBytes, cudaHostAllocMapped));
+        std::memset(h_pages[p], 0, kPageBytes);
+        CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_page_ptrs_host[p]), h_pages[p], 0));
+    }
+    uint8_t** d_pages_tbl = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_pages_tbl, kNumPages * sizeof(uint8_t*)));
+    CHECK_CUDA(cudaMemcpy(d_pages_tbl, d_page_ptrs_host, kNumPages * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+
+    float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr, *d_out_ref = nullptr, *d_out_gath = nullptr;
+    int32_t* d_sel = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_k, h_k.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_v, h_v.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_sel, h_sel.size() * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_out_ref, h_q.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_out_gath, h_q.size() * sizeof(float)));
+    CHECK_CUDA(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_sel, h_sel.data(), h_sel.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    DsaKvView src_view{};
+    src_view.pages = d_pages_tbl;
+    src_view.layer_stride_bytes = kLayerStride;
+    src_view.layer_idx = kLayerIdx;
+    src_view.page_shift = kPageShift;
+    src_view.page_mask = kPageTok - 1u;
+    src_view.format = DsaKvFormat::Fp8_528_Split;
+    src_view.has_host_pages = true;
+
+    const uint64_t split_off = (static_cast<uint64_t>(kSeqLen) * sizeof(DsaFp8KvCodes) + 255ull) & ~255ull;
+    const uint64_t ws_bytes = split_off + static_cast<uint64_t>(kSeqLen) * sizeof(DsaFp8KvScales);
+    uint8_t* d_ws = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_ws, ws_bytes));
+    CHECK_CUDA(cudaMemset(d_ws, 0, ws_bytes));
+
+    DsaKvView dst_view{};
+    dst_view.contiguous = d_ws;
+    dst_view.format = DsaKvFormat::Fp8_528_Split;
+    dst_view.split_scale_offset_bytes = split_off;
+    dst_view.has_host_pages = false;
+
+    std::string err;
+    // Append prefix [0..kPrefix) to host-mapped paged cache, gather into VRAM dst_view,
+    // then append [kPrefix..kSeqLen) directly to both views (exact engine bulk_dsa flow).
+    CHECK_OK(dsa_kv_append(d_k, d_v, false, src_view, 0ull, kPrefix, nullptr, err));
+    CHECK_OK(dsa_kv_gather_fp8_to_split_range(src_view, dst_view, 0ull, kPrefix, nullptr, err));
+    CHECK_OK(dsa_kv_append(d_k + static_cast<size_t>(kPrefix) * kDsaHeadDim,
+                           d_v + static_cast<size_t>(kPrefix) * kDsaHeadDim,
+                           false, src_view, kPrefix, kNewTok, nullptr, err));
+    CHECK_OK(dsa_kv_append(d_k + static_cast<size_t>(kPrefix) * kDsaHeadDim,
+                           d_v + static_cast<size_t>(kPrefix) * kDsaHeadDim,
+                           false, dst_view, kPrefix, kNewTok, nullptr, err));
+
+    // Sparse top-K parity (UseCpAsync=false on host-mapped paged vs UseCpAsync=true on VRAM gather).
+    CHECK_OK(dsa_mqa_prefill(d_q, false, src_view, d_sel, d_out_ref, false, kPrefix, kNewTok, kHeads, kTopK,
+                             kDsaDefaultSoftmaxScale, nullptr, nullptr, err));
+    CHECK_OK(dsa_mqa_prefill(d_q, false, dst_view, d_sel, d_out_gath, false, kPrefix, kNewTok, kHeads, kTopK,
+                             kDsaDefaultSoftmaxScale, nullptr, nullptr, err));
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<float> h_ref(h_q.size()), h_gath(h_q.size());
+    CHECK_CUDA(cudaMemcpy(h_ref.data(), d_out_ref, h_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_gath.data(), d_out_gath, h_gath.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    size_t bit_diffs = 0u;
+    for (size_t i = 0u; i < h_ref.size(); ++i) {
+        uint32_t b0 = 0u, b1 = 0u;
+        std::memcpy(&b0, &h_ref[i], 4);
+        std::memcpy(&b1, &h_gath[i], 4);
+        if (b0 != b1) ++bit_diffs;
+    }
+    std::printf("[fp4_prefill] dsa_kv_gather_fp8_to_split (host-mapped paged -> VRAM cp.async): bit_diffs=%zu\n",
+                bit_diffs);
+    if (bit_diffs != 0u) {
+        std::fprintf(stderr, "FAIL: dsa_kv_gather_fp8_to_split_range parity mismatch (%zu bit_diffs)\n", bit_diffs);
+        std::abort();
+    }
+
+    CHECK_CUDA(cudaFree(d_ws));
+    CHECK_CUDA(cudaFree(d_out_gath));
+    CHECK_CUDA(cudaFree(d_out_ref));
+    CHECK_CUDA(cudaFree(d_sel));
+    CHECK_CUDA(cudaFree(d_q));
+    CHECK_CUDA(cudaFree(d_v));
+    CHECK_CUDA(cudaFree(d_k));
+    CHECK_CUDA(cudaFree(d_pages_tbl));
+    for (uint32_t p = 0u; p < kNumPages; ++p) CHECK_CUDA(cudaFreeHost(h_pages[p]));
+}
+
 }  // namespace
 
 void test_mistral5_fp4_prefill() {
     check_env_and_guards();
     check_mxfp4_quant_accuracy();
+    check_dsa_kv_gather_fp8_parity();
 
     if (!ops::mxfp4_prefill_w4a4_supported() || !ops::nvfp4_prefill_w4a4_supported()) {
         std::printf("[fp4_prefill] SKIP sm_120a mxf4nvf4 kernels (not running on Blackwell sm_120a)\n");

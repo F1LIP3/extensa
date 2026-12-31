@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #include <thread>
 
@@ -152,6 +154,8 @@ bool Mistral5Engine::reclaim_slots(std::string& err) {
 }
 
 // 3-tier bulk-prefill slot vacation (vacate_drop=true -> 0 D2H traffic!).
+// Reuses any already-parked vacated prefix cleanly and expands ONLY the delta when count grows,
+// eliminating the per-request RAM->VRAM->SSD drain across back-to-back prefill calls.
 bool Mistral5Engine::lend_slots_3tier(uint32_t count, std::string& err) {
     if (!three_tier_compact_)
         return lend_slots(count, err);
@@ -160,15 +164,16 @@ bool Mistral5Engine::lend_slots_3tier(uint32_t count, std::string& err) {
         return false;
     const uint32_t already_vacated = tier_mgr_.vacated_vram_count();
     if (already_vacated >= count) {
+        if (history_.empty())
+            prefill_prompt_hits_.assign(slots_.size(), 0u);
         pending_post_ingest_refill_ = true;
         post_ingest_decode_tokens_ = 0u;
         return true;
     }
-    if (already_vacated > 0u)
-        tier_mgr_.finish_post_ingest_refill();
-    const uint32_t vacated = tier_mgr_.vacate_vram_prefix(count, /*vacate_drop=*/true);
+    const uint32_t vacated = tier_mgr_.expand_vacated_vram_prefix(count, /*vacate_drop=*/true);
     if (vacated < count) {
-        tier_mgr_.finish_post_ingest_refill();
+        if (already_vacated == 0u)
+            tier_mgr_.finish_post_ingest_refill();
         err = "lend_slots_3tier: insufficient unpinned VRAM slots for bulk prefill workspace";
         return false;
     }
@@ -180,7 +185,7 @@ bool Mistral5Engine::lend_slots_3tier(uint32_t count, std::string& err) {
             slots_[id] = nullptr;
     }
     slots_dirty_ = true;
-    if (already_vacated == 0u)
+    if (already_vacated == 0u || history_.empty())
         prefill_prompt_hits_.assign(slots_.size(), 0u);
     pending_post_ingest_refill_ = true;
     post_ingest_decode_tokens_ = 0u;
@@ -325,20 +330,175 @@ bool Mistral5Engine::finish_3tier_bulk_refill(std::string& err) {
     return true;
 }
 
-// Run one layer's experts for a whole pass on the auxiliary stream. Resident experts start at once while the cold
-// ones stream through two staging buffers. The plan is built on the host, which has to see the routes anyway.
-bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, bool routes_copied) {
+// Background continuous layer-ahead multi-thread O_DIRECT SSD streamer for 3-tier bulk prefill.
+// Reads ONLY an immutable per-layer SSD snapshot into `bulk_ssd_ring_` (zero CUDA calls off main
+// thread, zero `tier_mgr_`/`ram_arena_` mutation off main thread), with RAII abort+join teardown.
+struct Mistral5Engine::PrefillSsdStreamer {
+    struct BatchJob {
+        uint32_t moe_layer{0u};
+        uint32_t count{0u};
+        std::array<uint32_t, kBulkStage> gids{};
+    };
+
+    Mistral5Engine* engine{nullptr};
+    const extensa::kit::SafetensorsColdReader* reader{nullptr};
+    uint8_t* ring_base{nullptr};
+    uint32_t ring_slots{0u};
+    uint64_t slot_bytes{0ull};
+    std::vector<BatchJob> jobs;
+    std::vector<std::pair<size_t, size_t>> layer_range;
+
+    std::mutex mu;
+    std::condition_variable cv_prod;
+    std::condition_variable cv_cons;
+    std::vector<int64_t> slot_job;  // -1 = free for producer; >= 0 = ready job id
+    std::atomic<bool> abort{false};
+    bool prod_failed{false};
+    std::string prod_err;
+    std::thread worker;
+
+    PrefillSsdStreamer(Mistral5Engine* eng, uint32_t n) : engine(eng) {
+        if (!eng || !eng->three_tier_compact_ || n < 2048u || eng->bulk_ssd_ring_slots_ < 2u ||
+            !eng->bulk_ssd_ring_.host_base() || eng->cfg_.num_moe_layers == 0u) {
+            return;
+        }
+        reader = &eng->cold_reader_;
+        ring_base = eng->bulk_ssd_ring_.host_base();
+        ring_slots = eng->bulk_ssd_ring_slots_;
+        slot_bytes = eng->layout_.slot_bytes;
+        const uint32_t num_layers = eng->cfg_.num_moe_layers;
+        const uint32_t E = eng->cfg_.moe.num_experts;
+        layer_range.assign(num_layers, {0u, 0u});
+        std::vector<uint32_t> layer_gids;
+        layer_gids.reserve(E);
+        for (uint32_t ml = 0u; ml < num_layers; ++ml) {
+            layer_gids.clear();
+            const uint32_t base = eng->cfg_.expert_slot_id(ml, 0u);
+            for (uint32_t e = 0u; e < E; ++e) {
+                const uint32_t gid = base + e;
+                if (!eng->slots_[gid] && eng->tier_mgr_.tier_of(gid) == extensa::kit::ExpertTier::Ssd) {
+                    layer_gids.push_back(gid);
+                }
+            }
+            std::sort(layer_gids.begin(), layer_gids.end(), [&](uint32_t a, uint32_t b) {
+                const auto& la = reader->location(a);
+                const auto& lb = reader->location(b);
+                if (la.w1_nib.shard_index != lb.w1_nib.shard_index)
+                    return la.w1_nib.shard_index < lb.w1_nib.shard_index;
+                return la.w1_nib.file_offset < lb.w1_nib.file_offset;
+            });
+            const size_t begin = jobs.size();
+            for (size_t off = 0u; off < layer_gids.size(); off += kBulkStage) {
+                BatchJob job{};
+                job.moe_layer = ml;
+                job.count = static_cast<uint32_t>(std::min<size_t>(kBulkStage, layer_gids.size() - off));
+                for (uint32_t c = 0u; c < job.count; ++c)
+                    job.gids[c] = layer_gids[off + c];
+                jobs.push_back(job);
+            }
+            layer_range[ml] = {begin, jobs.size()};
+        }
+        if (jobs.empty())
+            return;
+        slot_job.assign(ring_slots, -1);
+        worker = std::thread([this]() { run_producer(); });
+        eng->bulk_ssd_streamer_ = this;
+    }
+
+    ~PrefillSsdStreamer() { stop(); }
+
+    PrefillSsdStreamer(const PrefillSsdStreamer&) = delete;
+    PrefillSsdStreamer& operator=(const PrefillSsdStreamer&) = delete;
+
+    void stop() {
+        if (engine && engine->bulk_ssd_streamer_ == this)
+            engine->bulk_ssd_streamer_ = nullptr;
+        abort.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+        }
+        cv_prod.notify_all();
+        cv_cons.notify_all();
+        if (worker.joinable())
+            worker.join();
+    }
+
+    bool active() const noexcept { return !jobs.empty() && worker.joinable(); }
+
+    void run_producer() {
+        std::array<uint8_t*, kBulkStage> dst_ptrs{};
+        for (size_t jid = 0u; jid < jobs.size(); ++jid) {
+            const uint32_t r = static_cast<uint32_t>(jid % ring_slots);
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_prod.wait(lk, [&]() { return abort.load(std::memory_order_acquire) || slot_job[r] == -1; });
+                if (abort.load(std::memory_order_acquire))
+                    return;
+            }
+            const BatchJob& job = jobs[jid];
+            uint8_t* slot_base = ring_base + static_cast<uint64_t>(r) * kBulkStage * slot_bytes;
+            for (uint32_t c = 0u; c < job.count; ++c)
+                dst_ptrs[c] = slot_base + static_cast<uint64_t>(c) * slot_bytes;
+            std::string lerr;
+            const bool ok = reader->fetch_raw_canonical_parallel(
+                job.gids.data(), job.count, dst_ptrs.data(), static_cast<size_t>(slot_bytes), 0u, lerr, &abort);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!ok) {
+                    if (!abort.load(std::memory_order_acquire)) {
+                        prod_failed = true;
+                        prod_err = lerr.empty() ? "PrefillSsdStreamer: parallel SSD fetch failed" : std::move(lerr);
+                    }
+                    cv_cons.notify_all();
+                    return;
+                }
+                slot_job[r] = static_cast<int64_t>(jid);
+            }
+            cv_cons.notify_all();
+        }
+    }
+
+    bool acquire_job(size_t jid, uint32_t& out_slot, uint8_t*& out_buf, std::string& err) {
+        const uint32_t r = static_cast<uint32_t>(jid % ring_slots);
+        std::unique_lock<std::mutex> lk(mu);
+        cv_cons.wait(lk, [&]() {
+            return slot_job[r] == static_cast<int64_t>(jid) || prod_failed || abort.load(std::memory_order_acquire);
+        });
+        if (slot_job[r] != static_cast<int64_t>(jid)) {
+            err = prod_failed ? prod_err : "PrefillSsdStreamer aborted";
+            return false;
+        }
+        out_slot = r;
+        out_buf = ring_base + static_cast<uint64_t>(r) * kBulkStage * slot_bytes;
+        return true;
+    }
+
+    void release_slot(uint32_t r) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            slot_job[r] = -1;
+        }
+        cv_prod.notify_one();
+    }
+};
+
+// Run one layer's experts for a whole pass on the auxiliary stream. In 3-tier mode, waves are
+// ordered cleanly into 3 buckets (VRAM -> RAM -> SSD) so VRAM/RAM GPU waves overlap with the
+// background multi-thread O_DIRECT SSD streamer (`PrefillSsdStreamer`). Any single super-hot
+// expert with `uses[id] > kBulkPairs` splits cleanly across consecutive sub-waves so `experts_`
+// scratch is never overrun even at n = 32K..64K.
+bool Mistral5Engine::bulk_experts(uint32_t moe_layer, uint32_t base, uint32_t n, std::string& err, bool routes_copied) {
     const auto& m = cfg_.moe;
     const uint32_t pairs = n * m.top_k, limit = std::min(bulk_n_ * m.top_k, kBulkPairs);
     const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
-    const uint64_t entries = m.num_experts;
+    const uint64_t entries_cap = bulk_entries_cap(bulk_max_);
     auto* ids = reinterpret_cast<int32_t*>(bulk_host_.host_base());
     auto* weights = reinterpret_cast<float*>(ids + uint64_t(bulk_max_) * m.top_k);
     auto* tok = reinterpret_cast<uint32_t*>(weights + uint64_t(bulk_max_) * m.top_k);
     auto* pair_w = reinterpret_cast<float*>(tok + uint64_t(bulk_max_) * m.top_k);
     auto* slot = reinterpret_cast<const uint8_t**>(pair_w + uint64_t(bulk_max_) * m.top_k);
-    auto* off = reinterpret_cast<uint32_t*>(slot + entries);
-    auto* count = off + entries;
+    auto* off = reinterpret_cast<uint32_t*>(slot + entries_cap);
+    auto* count = off + entries_cap;
     if (routes_copied) {
         // Routes were queued on copy_stream_ before b.down; wait only for copy_stream_ so PCIe DMA overlaps b.down.
         if (!cuda_stream_sync(copy_stream_, err))
@@ -361,37 +521,186 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
                 prefill_prompt_hits_[base + id] += uses[id];
         }
     }
+
+    enum class WaveKind : uint8_t { Vram = 0, Ram = 1, SsdStream = 2, SsdSync = 3, TwoTierCold = 4 };
     struct Wave {
-        uint32_t entry, entries, pair, pairs, cold, colds;
+        WaveKind kind{WaveKind::Vram};
+        uint32_t entry{0u}, entries{0u}, pair{0u}, pairs{0u};
+        uint32_t cold{0u}, colds{0u};
+        uint32_t stage_buf{0u};
+        size_t ssd_job_id{SIZE_MAX};
+        bool start_transfer{false};
+        bool end_transfer{false};
     };
     std::vector<Wave> waves;
     std::vector<uint32_t> cold;
-    uint32_t entry = 0, pair = 0;
-    for (bool resident : {true, false}) {
-        bool open = false;
-        for (uint32_t id = 0; id < m.num_experts; ++id) {
-            if (!uses[id] || bool(slots_[base + id]) != resident)
-                continue;
-            if (!open || waves.back().pairs + uses[id] > limit || waves.back().colds == kBulkStage)
-                waves.push_back({entry, 0, pair, 0, uint32_t(cold.size()), 0});
-            open = true;
-            auto& w = waves.back();
-            const uint8_t* src = slots_[base + id];
-            if (!resident) {
-                src = bulk_stage_ + (((bulk_wave_ + waves.size()) & 1) * kBulkStage + w.colds++) * layout_.slot_bytes;
-                cold.push_back(base + id);
+    uint32_t entry = 0u, pair = 0u;
+    uint32_t plan_stage_seq = bulk_wave_;
+
+    // Emit one expert (splitting cleanly across consecutive waves if uses[id] > limit).
+    auto append_expert_chunks = [&](uint32_t id, const uint8_t* src, WaveKind kind, uint32_t stage_buf,
+                                    bool& batch_open) {
+        next[id] = pair;
+        uint32_t rem = uses[id];
+        while (rem > 0u) {
+            const uint32_t take = std::min(rem, limit);
+            if (!batch_open || waves.back().pairs + take > limit) {
+                waves.push_back(Wave{kind, entry, 0u, pair, 0u, 0u, 0u, stage_buf, SIZE_MAX, false, false});
+                batch_open = true;
             }
-            next[id] = pair;
+            auto& w = waves.back();
             slot[entry] = src;
             off[entry] = w.pairs;
-            count[entry] = uses[id];
+            count[entry] = take;
             ++entry;
             ++w.entries;
-            w.pairs += uses[id];
-            pair += uses[id];
-            (resident ? stats_.expert_cache_hits : stats_.expert_cache_misses) += uses[id];
+            w.pairs += take;
+            pair += take;
+            rem -= take;
+        }
+    };
+
+    if (three_tier_compact_) {
+        // Bucket 0: VRAM-resident experts (0 host work, 0 H2D).
+        bool vram_open = false;
+        for (uint32_t id = 0u; id < m.num_experts; ++id) {
+            if (!uses[id] || !slots_[base + id])
+                continue;
+            stats_.expert_cache_hits += uses[id];
+            append_expert_chunks(id, slots_[base + id], WaveKind::Vram, 0u, vram_open);
+        }
+
+        // Bucket 1: Compact-RAM experts packed into full <= kBulkStage transfer batches.
+        std::vector<uint32_t> ram_ids;
+        ram_ids.reserve(m.num_experts);
+        for (uint32_t id = 0u; id < m.num_experts; ++id) {
+            if (!uses[id] || slots_[base + id])
+                continue;
+            if (tier_mgr_.tier_of(base + id) == extensa::kit::ExpertTier::Ram)
+                ram_ids.push_back(id);
+        }
+        for (size_t off_r = 0u; off_r < ram_ids.size(); off_r += kBulkStage) {
+            const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(kBulkStage, ram_ids.size() - off_r));
+            const uint32_t buf = (++plan_stage_seq) & 1u;
+            const uint32_t cold_start = static_cast<uint32_t>(cold.size());
+            const size_t first_wave = waves.size();
+            bool batch_open = false;
+            for (uint32_t c = 0u; c < cnt; ++c) {
+                const uint32_t id = ram_ids[off_r + c];
+                cold.push_back(base + id);
+                stats_.expert_cache_misses += uses[id];
+                const uint8_t* src = bulk_stage_ + (buf * kBulkStage + c) * layout_.slot_bytes;
+                append_expert_chunks(id, src, WaveKind::Ram, buf, batch_open);
+            }
+            waves[first_wave].cold = cold_start;
+            waves[first_wave].colds = cnt;
+            waves[first_wave].start_transfer = true;
+            waves.back().end_transfer = true;
+        }
+
+        // Bucket 2: SSD-tier experts (continuous layer-ahead stream when active, else sorted parallel O_DIRECT).
+        if (bulk_ssd_streamer_ && moe_layer < bulk_ssd_streamer_->layer_range.size()) {
+            const auto [jbegin, jend] = bulk_ssd_streamer_->layer_range[moe_layer];
+            for (size_t jid = jbegin; jid < jend; ++jid) {
+                const auto& job = bulk_ssd_streamer_->jobs[jid];
+                uint32_t active_in_job = 0u;
+                for (uint32_t c = 0u; c < job.count; ++c) {
+                    const uint32_t id = job.gids[c] - base;
+                    if (id < m.num_experts && uses[id])
+                        ++active_in_job;
+                }
+                if (active_in_job == 0u) {
+                    // Drain unused pre-fetched ring slot cleanly with 0 H2D / 0 kernel launches.
+                    waves.push_back(Wave{WaveKind::SsdStream, entry, 0u, pair, 0u, 0u, 0u, 0u, jid, true, true});
+                    continue;
+                }
+                const uint32_t buf = (++plan_stage_seq) & 1u;
+                const size_t first_wave = waves.size();
+                bool batch_open = false;
+                for (uint32_t c = 0u; c < job.count; ++c) {
+                    const uint32_t id = job.gids[c] - base;
+                    if (id >= m.num_experts || !uses[id])
+                        continue;
+                    stats_.expert_cache_misses += uses[id];
+                    const uint8_t* src = bulk_stage_ + (buf * kBulkStage + c) * layout_.slot_bytes;
+                    append_expert_chunks(id, src, WaveKind::SsdStream, buf, batch_open);
+                }
+                waves[first_wave].colds = job.count;
+                waves[first_wave].ssd_job_id = jid;
+                waves[first_wave].start_transfer = true;
+                waves.back().end_transfer = true;
+            }
+        } else {
+            std::vector<uint32_t> ssd_ids;
+            ssd_ids.reserve(m.num_experts);
+            for (uint32_t id = 0u; id < m.num_experts; ++id) {
+                if (!uses[id] || slots_[base + id])
+                    continue;
+                if (tier_mgr_.tier_of(base + id) != extensa::kit::ExpertTier::Ram)
+                    ssd_ids.push_back(id);
+            }
+            std::sort(ssd_ids.begin(), ssd_ids.end(), [&](uint32_t a, uint32_t b) {
+                const auto& la = cold_reader_.location(base + a);
+                const auto& lb = cold_reader_.location(base + b);
+                if (la.w1_nib.shard_index != lb.w1_nib.shard_index)
+                    return la.w1_nib.shard_index < lb.w1_nib.shard_index;
+                return la.w1_nib.file_offset < lb.w1_nib.file_offset;
+            });
+            for (size_t off_s = 0u; off_s < ssd_ids.size(); off_s += kBulkStage) {
+                const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(kBulkStage, ssd_ids.size() - off_s));
+                const uint32_t buf = (++plan_stage_seq) & 1u;
+                const uint32_t cold_start = static_cast<uint32_t>(cold.size());
+                const size_t first_wave = waves.size();
+                bool batch_open = false;
+                for (uint32_t c = 0u; c < cnt; ++c) {
+                    const uint32_t id = ssd_ids[off_s + c];
+                    cold.push_back(base + id);
+                    stats_.expert_cache_misses += uses[id];
+                    const uint8_t* src = bulk_stage_ + (buf * kBulkStage + c) * layout_.slot_bytes;
+                    append_expert_chunks(id, src, WaveKind::SsdSync, buf, batch_open);
+                }
+                waves[first_wave].cold = cold_start;
+                waves[first_wave].colds = cnt;
+                waves[first_wave].start_transfer = true;
+                waves.back().end_transfer = true;
+            }
+        }
+    } else {
+        // 2-tier DMA / all-VRAM mode: VRAM first, then pinned host RAM cold experts.
+        bool vram_open = false;
+        for (uint32_t id = 0u; id < m.num_experts; ++id) {
+            if (!uses[id] || !slots_[base + id])
+                continue;
+            stats_.expert_cache_hits += uses[id];
+            append_expert_chunks(id, slots_[base + id], WaveKind::Vram, 0u, vram_open);
+        }
+        std::vector<uint32_t> cold_ids;
+        cold_ids.reserve(m.num_experts);
+        for (uint32_t id = 0u; id < m.num_experts; ++id) {
+            if (uses[id] && !slots_[base + id])
+                cold_ids.push_back(id);
+        }
+        for (size_t off_c = 0u; off_c < cold_ids.size(); off_c += kBulkStage) {
+            const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(kBulkStage, cold_ids.size() - off_c));
+            const uint32_t buf = (++plan_stage_seq) & 1u;
+            const uint32_t cold_start = static_cast<uint32_t>(cold.size());
+            const size_t first_wave = waves.size();
+            bool batch_open = false;
+            for (uint32_t c = 0u; c < cnt; ++c) {
+                const uint32_t id = cold_ids[off_c + c];
+                cold.push_back(base + id);
+                stats_.expert_cache_misses += uses[id];
+                const uint8_t* src = bulk_stage_ + (buf * kBulkStage + c) * layout_.slot_bytes;
+                append_expert_chunks(id, src, WaveKind::TwoTierCold, buf, batch_open);
+            }
+            waves[first_wave].cold = cold_start;
+            waves[first_wave].colds = cnt;
+            waves[first_wave].start_transfer = true;
+            waves.back().end_transfer = true;
         }
     }
+
+    EXTENSA_ASSERT(entry <= entries_cap);
     for (uint32_t j = 0; j < pairs; ++j) {
         const uint32_t dst = next[ids[j]]++;
         tok[dst] = j / m.top_k;
@@ -406,20 +715,6 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
         return false;
     if (routes_copied && !cuda_stream_wait_event(s, down_done_, err))
         return false;
-
-    // Reusable per-wave 3-tier scratch (zero compact encode/decode round-trip for SSD experts!).
-    std::vector<uint32_t> ssd_gids;
-    std::vector<uint8_t*> ssd_dst_ptrs;
-    struct RamExpandItem {
-        uint32_t slot_c;
-        uint32_t ram_handle;
-    };
-    std::vector<RamExpandItem> ram_items;
-    if (three_tier_compact_) {
-        ssd_gids.reserve(kBulkStage);
-        ssd_dst_ptrs.reserve(kBulkStage);
-        ram_items.reserve(kBulkStage);
-    }
 
     const uint32_t l_dim = m.expert_latent_dim;
     const uint32_t i_dim = m.expert_hidden_dim;
@@ -436,84 +731,100 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
         gpu::m5_prefill_fp4_moe_enabled() && ((l_dim & 127u) == 0u) && ((i_dim & 127u) == 0u) &&
         (gpu::mxfp4_prefill_w4a4_scratch_bytes(n, limit, m.num_experts, l_dim, i_dim) <= avail_experts_bytes);
 
+    // Opportunistic main-thread CompactRamArena top-up (zero evictions, zero extra SSD reads):
+    // when CompactRamArena has free budget (e.g. after a prior decode's post-ingest refill pulled
+    // experts into VRAM), re-admit already-streamed SSD experts from `host_buf` into RAM!
+    std::vector<std::vector<uint8_t>> topup_comp_bufs;
+    std::array<size_t, kBulkStage> topup_enc_bytes{};
+    const size_t max_compact_rec =
+        three_tier_compact_ ? gpu::compact_mxfp4_max_bytes(l_dim, i_dim) : 0u;
+    auto maybe_topup_ram = [&](const uint32_t* gids, uint32_t cnt, const uint8_t* host_buf) {
+        if (!three_tier_compact_ || cnt == 0u || max_compact_rec == 0u || !host_buf ||
+            !tier_mgr_.ram_arena().has_capacity_in_or_above(0u)) {
+            return;
+        }
+        std::array<uint32_t, kBulkStage> cand_idx{};
+        uint32_t ncand = 0u;
+        for (uint32_t c = 0u; c < cnt; ++c) {
+            if (tier_mgr_.tier_of(gids[c]) == extensa::kit::ExpertTier::Ssd)
+                cand_idx[ncand++] = c;
+        }
+        if (ncand == 0u)
+            return;
+        if (topup_comp_bufs.size() < ncand)
+            topup_comp_bufs.resize(ncand, std::vector<uint8_t>(max_compact_rec));
+        cold_reader_.parallel_for(ncand, [&](uint32_t k_idx) {
+            const uint8_t* raw = host_buf + static_cast<uint64_t>(cand_idx[k_idx]) * layout_.slot_bytes;
+            topup_enc_bytes[k_idx] = gpu::compact_mxfp4_encode_parts(
+                raw + layout_.w1_data_off, raw + layout_.w1_scale_off,
+                raw + layout_.w2_data_off, raw + layout_.w2_scale_off,
+                l_dim, i_dim, topup_comp_bufs[k_idx].data(), topup_comp_bufs[k_idx].size());
+        });
+        for (uint32_t k_idx = 0u; k_idx < ncand; ++k_idx) {
+            const size_t enc = topup_enc_bytes[k_idx];
+            if (enc == 0u)
+                continue;
+            if (!tier_mgr_.try_admit_initial_ram(gids[cand_idx[k_idx]], topup_comp_bufs[k_idx].data(), enc))
+                break;
+        }
+    };
+
+    // Track in-flight streamed SSD ring slots per GPU staging half [0..1] so slots return to the
+    // producer the instant copy_stream_ finishes DMA (zero CUDA calls off main thread!).
+    struct HeldRingSlot {
+        int32_t slot{-1};
+        size_t job_id{SIZE_MAX};
+        uint8_t* host_buf{nullptr};
+    };
+    HeldRingSlot held_ring[2]{};
+    auto release_held_ring = [&](uint32_t buf, bool sync_event, std::string& rerr) -> bool {
+        if (held_ring[buf].slot < 0)
+            return true;
+        if (sync_event && !cuda_event_sync(bulk_ready_[buf], rerr))
+            return false;
+        if (bulk_ssd_streamer_ && held_ring[buf].job_id < bulk_ssd_streamer_->jobs.size()) {
+            const auto& prev_job = bulk_ssd_streamer_->jobs[held_ring[buf].job_id];
+            maybe_topup_ram(prev_job.gids.data(), prev_job.count, held_ring[buf].host_buf);
+            bulk_ssd_streamer_->release_slot(static_cast<uint32_t>(held_ring[buf].slot));
+        }
+        held_ring[buf] = {};
+        return true;
+    };
+    struct RingReleaseGuard {
+        Mistral5Engine* self;
+        HeldRingSlot (&held)[2];
+        ~RingReleaseGuard() {
+            if (!self->bulk_ssd_streamer_)
+                return;
+            std::string ignored;
+            for (uint32_t b_i = 0u; b_i < 2u; ++b_i) {
+                if (held[b_i].slot >= 0) {
+                    (void)cuda_event_sync(self->bulk_ready_[b_i], ignored);
+                    self->bulk_ssd_streamer_->release_slot(static_cast<uint32_t>(held[b_i].slot));
+                    held[b_i] = {};
+                }
+            }
+        }
+    } ring_guard{this, held_ring};
+
+    bool first_gpu_wave = true;
     for (size_t j = 0; j < waves.size(); ++j) {
         const auto& w = waves[j];
-        const uint32_t buf = (bulk_wave_ + j + 1) & 1;
-        if (w.colds) {
-            if (three_tier_compact_) {
-                // Ensure previous H2D from pinned host staging buffer `buf` has completed before refilling it.
-                if (!cuda_event_sync(bulk_ready_[buf], err))
+        const uint32_t buf = w.stage_buf;
+        if (w.start_transfer) {
+            if (w.kind == WaveKind::Ram) {
+                if (!cuda_event_sync(bulk_ready_[buf], err) || !release_held_ring(buf, false, err))
                     return false;
                 uint8_t* host_buf = bulk_compact_stage_.host_base() + buf * kBulkStage * layout_.slot_bytes;
-                ram_items.clear();
-                ssd_gids.clear();
-                ssd_dst_ptrs.clear();
-                for (uint32_t c = 0; c < w.colds; ++c) {
-                    const uint32_t gid = cold[w.cold + c];
-                    if (tier_mgr_.tier_of(gid) == extensa::kit::ExpertTier::Ram) {
-                        ram_items.push_back({c, tier_mgr_.ram_handle_of(gid)});
-                    } else {
-                        ssd_gids.push_back(gid);
-                        ssd_dst_ptrs.push_back(host_buf + c * layout_.slot_bytes);
-                    }
-                }
-                // Sort wave SSD experts by (shard, offset) so SafetensorsColdReader coalesces adjacent
-                // O_DIRECT spans into large sequential DMA reads!
-                if (ssd_gids.size() > 1u) {
-                    const size_t ns = ssd_gids.size();
-                    EXTENSA_ASSERT(ns <= kBulkStage);
-                    std::array<uint32_t, kBulkStage> perm{};
-                    for (size_t i = 0u; i < ns; ++i)
-                        perm[i] = static_cast<uint32_t>(i);
-                    std::sort(perm.begin(), perm.begin() + static_cast<std::ptrdiff_t>(ns), [&](uint32_t a, uint32_t b) {
-                        const auto& la = cold_reader_.location(ssd_gids[a]);
-                        const auto& lb = cold_reader_.location(ssd_gids[b]);
-                        if (la.w1_nib.shard_index != lb.w1_nib.shard_index)
-                            return la.w1_nib.shard_index < lb.w1_nib.shard_index;
-                        return la.w1_nib.file_offset < lb.w1_nib.file_offset;
-                    });
-                    std::array<uint32_t, kBulkStage> sorted_gids{};
-                    std::array<uint8_t*, kBulkStage> sorted_dsts{};
-                    for (size_t i = 0u; i < ns; ++i) {
-                        sorted_gids[i] = ssd_gids[perm[i]];
-                        sorted_dsts[i] = ssd_dst_ptrs[perm[i]];
-                    }
-                    for (size_t i = 0u; i < ns; ++i) {
-                        ssd_gids[i] = sorted_gids[i];
-                        ssd_dst_ptrs[i] = sorted_dsts[i];
-                    }
-                }
-                // Expand RAM experts in parallel across persistent workers OVERLAPPED with direct
-                // zero-round-trip raw canonical SSD reads into pinned `host_buf`!
                 std::atomic<bool> ram_ok{true};
-                auto expand_ram_one = [&](uint32_t idx) {
-                    const auto& ri = ram_items[idx];
+                cold_reader_.parallel_for(w.colds, [&](uint32_t c) {
+                    const uint32_t gid = cold[w.cold + c];
+                    const uint32_t handle = tier_mgr_.ram_handle_of(gid);
                     if (!tier_mgr_.ram_arena().expand_to_canonical(
-                            ri.ram_handle, host_buf + ri.slot_c * layout_.slot_bytes, layout_.slot_bytes)) {
+                            handle, host_buf + static_cast<uint64_t>(c) * layout_.slot_bytes, layout_.slot_bytes)) {
                         ram_ok.store(false, std::memory_order_relaxed);
                     }
-                };
-
-                bool ssd_ok = true;
-                if (!ram_items.empty() && !ssd_gids.empty()) {
-                    struct AsyncWaitGuard {
-                        extensa::kit::SafetensorsColdReader& reader;
-                        ~AsyncWaitGuard() { reader.wait_parallel_async(); }
-                    };
-                    cold_reader_.launch_parallel_async(static_cast<uint32_t>(ram_items.size()), expand_ram_one);
-                    AsyncWaitGuard wait_guard{cold_reader_};
-                    ssd_ok = cold_reader_.fetch_raw_canonical_ptrs(
-                        ssd_gids.data(), static_cast<uint32_t>(ssd_gids.size()), ssd_dst_ptrs.data(),
-                        layout_.slot_bytes, err, /*use_parallel_copy=*/false);
-                } else if (!ram_items.empty()) {
-                    cold_reader_.parallel_for(static_cast<uint32_t>(ram_items.size()), expand_ram_one);
-                } else if (!ssd_gids.empty()) {
-                    ssd_ok = cold_reader_.fetch_raw_canonical_ptrs(
-                        ssd_gids.data(), static_cast<uint32_t>(ssd_gids.size()), ssd_dst_ptrs.data(),
-                        layout_.slot_bytes, err, /*use_parallel_copy=*/true);
-                }
-                if (!ssd_ok)
-                    return false;
+                });
                 if (!ram_ok.load(std::memory_order_relaxed)) {
                     err = "bulk_experts(3-tier): expand_to_canonical failed";
                     return false;
@@ -524,7 +835,61 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
                     !cuda_event_record(bulk_ready_[buf], copy_stream_, err) ||
                     !cuda_stream_wait_event(s, bulk_ready_[buf], err))
                     return false;
-            } else {
+            } else if (w.kind == WaveKind::SsdStream) {
+                // Always release the target ring slot (and `buf`'s previous held slot) BEFORE waiting
+                // on `acquire_job` so `ring_slots == 2` can never deadlock and `ring_slots == 4` gets
+                // maximum producer lookahead.
+                const int32_t target_rslot =
+                    static_cast<int32_t>(w.ssd_job_id % bulk_ssd_streamer_->ring_slots);
+                for (uint32_t b_i = 0u; b_i < 2u; ++b_i) {
+                    if (held_ring[b_i].slot == target_rslot) {
+                        if (!release_held_ring(b_i, true, err))
+                            return false;
+                    }
+                }
+                if (w.entries > 0u) {
+                    if (!cuda_event_sync(bulk_ready_[buf], err) || !release_held_ring(buf, false, err))
+                        return false;
+                }
+                uint32_t rslot = 0u;
+                uint8_t* ring_buf = nullptr;
+                if (!bulk_ssd_streamer_->acquire_job(w.ssd_job_id, rslot, ring_buf, err))
+                    return false;
+                if (w.entries == 0u) {
+                    const auto& job = bulk_ssd_streamer_->jobs[w.ssd_job_id];
+                    maybe_topup_ram(job.gids.data(), job.count, ring_buf);
+                    bulk_ssd_streamer_->release_slot(rslot);
+                    continue;
+                }
+                if (!cuda_stream_wait_event(copy_stream_, bulk_done_[buf], err) ||
+                    !cuda_copy_h2d_async(bulk_stage_ + buf * kBulkStage * layout_.slot_bytes, ring_buf,
+                                         uint64_t(w.colds) * layout_.slot_bytes, copy_stream_, err) ||
+                    !cuda_event_record(bulk_ready_[buf], copy_stream_, err) ||
+                    !cuda_stream_wait_event(s, bulk_ready_[buf], err)) {
+                    std::string ignored;
+                    (void)cuda_stream_sync(copy_stream_, ignored);
+                    bulk_ssd_streamer_->release_slot(rslot);
+                    return false;
+                }
+                held_ring[buf] = {static_cast<int32_t>(rslot), w.ssd_job_id, ring_buf};
+            } else if (w.kind == WaveKind::SsdSync) {
+                if (!cuda_event_sync(bulk_ready_[buf], err) || !release_held_ring(buf, false, err))
+                    return false;
+                uint8_t* host_buf = bulk_compact_stage_.host_base() + buf * kBulkStage * layout_.slot_bytes;
+                std::array<uint8_t*, kBulkStage> dst_ptrs{};
+                for (uint32_t c = 0u; c < w.colds; ++c)
+                    dst_ptrs[c] = host_buf + static_cast<uint64_t>(c) * layout_.slot_bytes;
+                if (!cold_reader_.fetch_raw_canonical_parallel(&cold[w.cold], w.colds, dst_ptrs.data(),
+                                                               layout_.slot_bytes, 0u, err))
+                    return false;
+                if (!cuda_stream_wait_event(copy_stream_, bulk_done_[buf], err) ||
+                    !cuda_copy_h2d_async(bulk_stage_ + buf * kBulkStage * layout_.slot_bytes, host_buf,
+                                         uint64_t(w.colds) * layout_.slot_bytes, copy_stream_, err) ||
+                    !cuda_event_record(bulk_ready_[buf], copy_stream_, err) ||
+                    !cuda_stream_wait_event(s, bulk_ready_[buf], err))
+                    return false;
+                maybe_topup_ram(&cold[w.cold], w.colds, host_buf);
+            } else if (w.kind == WaveKind::TwoTierCold) {
                 if (!cuda_stream_wait_event(copy_stream_, bulk_done_[buf], err))
                     return false;
                 for (uint32_t c = 0; c < w.colds; ++c) {
@@ -539,22 +904,34 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
                     return false;
             }
         }
-        const bool wave_ok =
-            use_w4a4_moe
-                ? gpu::mxfp4_experts_batch_grouped_w4a4(unique_ + w.entry, off_ + w.entry, count_ + w.entry, w.entries,
-                                                        pair_tok_ + w.pair, pair_w_ + w.pair, latent_, experts_, gpu_,
-                                                        n, w.pairs, layout_, cfg_.squared_relu_tanh_clamp_scale, s, err,
-                                                        j == 0, nullptr, j > 0, det_acc_)
-                : gpu::mxfp4_experts_batch_grouped(unique_ + w.entry, off_ + w.entry, count_ + w.entry, w.entries,
-                                                   pair_tok_ + w.pair, pair_w_ + w.pair, latent_, experts_, gpu_, n,
-                                                   w.pairs, layout_, cfg_.squared_relu_tanh_clamp_scale, s, err,
-                                                   bulk_path_, j == 0, nullptr, j > 0, det_acc_);
-        if (!wave_ok || (w.colds && !cuda_event_record(bulk_done_[buf], s, err)))
+        if (w.entries > 0u) {
+            const bool wave_ok =
+                use_w4a4_moe
+                    ? gpu::mxfp4_experts_batch_grouped_w4a4(unique_ + w.entry, off_ + w.entry, count_ + w.entry,
+                                                            w.entries, pair_tok_ + w.pair, pair_w_ + w.pair, latent_,
+                                                            experts_, gpu_, n, w.pairs, layout_,
+                                                            cfg_.squared_relu_tanh_clamp_scale, s, err, first_gpu_wave,
+                                                            nullptr, !first_gpu_wave, det_acc_)
+                    : gpu::mxfp4_experts_batch_grouped(unique_ + w.entry, off_ + w.entry, count_ + w.entry, w.entries,
+                                                       pair_tok_ + w.pair, pair_w_ + w.pair, latent_, experts_, gpu_, n,
+                                                       w.pairs, layout_, cfg_.squared_relu_tanh_clamp_scale, s, err,
+                                                       bulk_path_, first_gpu_wave, nullptr, !first_gpu_wave, det_acc_);
+            if (!wave_ok)
+                return false;
+            first_gpu_wave = false;
+        }
+        if (w.end_transfer && !cuda_event_record(bulk_done_[buf], s, err))
+            return false;
+    }
+    // Release held SSD ring slots immediately once copy_stream_ finishes H2D (~<=4 ms, overlapped
+    // with the final GPU MoE wave) so the producer gets all ring slots for layer L+1 during GDP/DSA!
+    for (uint32_t b_i = 0u; b_i < 2u; ++b_i) {
+        if (!release_held_ring(b_i, true, err))
             return false;
     }
     if (det_acc_ && !gpu::mxfp4_det_acc_finalize_f32(det_acc_, gpu_, uint64_t(n) * m.expert_latent_dim, s, err))
         return false;
-    bulk_wave_ += static_cast<uint32_t>(waves.size());
+    bulk_wave_ = plan_stage_seq;
     return cuda_event_record(done_, s, err);
 }
 
@@ -775,13 +1152,14 @@ bool Mistral5Engine::bulk_gdp(const Block& b, uint32_t n, std::string& err) {
                wide_res_write(h_ + 3 * d * t, delta_, nullptr, false, b.mix.write, b.mix.retention, d, count,
                               cfg_.wide_residual.retention_max_forget, s, err);
     };
-    for (uint32_t t = 0; t < n; t += kBulkRows) {
-        const uint32_t set = (t / kBulkRows) & 1;
-        if (!prepare(t, std::min(kBulkRows, n - t), set) || (t && !finish(t - kBulkRows, kBulkRows, set ^ 1)))
+    const uint32_t bulk_rows = bulk_dense_rows();
+    for (uint32_t t = 0; t < n; t += bulk_rows) {
+        const uint32_t set = (t / bulk_rows) & 1;
+        if (!prepare(t, std::min(bulk_rows, n - t), set) || (t && !finish(t - bulk_rows, bulk_rows, set ^ 1)))
             return false;
     }
-    const uint32_t last = (n - 1) / kBulkRows * kBulkRows;
-    return finish(last, n - last, (last / kBulkRows) & 1);
+    const uint32_t last = (n - 1) / bulk_rows * bulk_rows;
+    return finish(last, n - last, (last / bulk_rows) & 1);
 }
 
 // One DSA layer over n rows. Hoists all 6 projection weights once per layer and shares x_ quantization.
@@ -827,8 +1205,28 @@ bool Mistral5Engine::bulk_dsa(const Block& b, uint32_t n, std::string& err) {
                gpu::nvfp4_prefill_act_scratch_bytes(cnt, pm.cols) <= 2ull * ws_x_elements_;
     };
 
-    for (uint32_t t = 0; t < n; t += kBulkRows) {
-        const uint32_t count = std::min(kBulkRows, n - t);
+    const uint32_t bulk_rows = bulk_dense_rows();
+    const uint64_t base_pos0 = static_cast<uint64_t>(current_pos());
+    const uint64_t max_seq_layer = base_pos0 + n;
+    const uint64_t split_scale_off = (max_seq_layer * sizeof(DsaFp8KvCodes) + 255ull) & ~255ull;
+    const uint64_t gather_bytes = split_scale_off + max_seq_layer * sizeof(DsaFp8KvScales);
+    const bool kv_spilled_to_nvme = (kv_pager_active_ && kv_pager_.has_nvme_spilled_pages());
+    const bool use_vram_fp8_gather =
+        dsa.fp8_kv_cache && !blas_.is_sm61() && kv_view.has_host_pages && !kv_spilled_to_nvme &&
+        kv_ws_ != nullptr && split_scale_off > 0ull && (gather_bytes <= kv_ws_bytes_);
+    DsaKvView gather_kv_view{};
+    if (use_vram_fp8_gather) {
+        gather_kv_view.contiguous = reinterpret_cast<uint8_t*>(kv_ws_);
+        gather_kv_view.format = DsaKvFormat::Fp8_528_Split;
+        gather_kv_view.split_scale_offset_bytes = split_scale_off;
+        gather_kv_view.has_host_pages = false;
+        if (base_pos0 > 0ull &&
+            !dsa_kv_gather_fp8_to_split_range(kv_view, gather_kv_view, 0ull, base_pos0, s, err))
+            return false;
+    }
+
+    for (uint32_t t = 0; t < n; t += bulk_rows) {
+        const uint32_t count = std::min(bulk_rows, n - t);
         const uint32_t pos = current_pos() + t;
         uint16_t* h = h_ + 3 * d * t;
         if (!wide_res_read_rmsnorm(h, b.mix.read, b.mix.norm, nullptr, x_, d, count, cfg_.norm_eps, s, err))
@@ -858,6 +1256,7 @@ bool Mistral5Engine::bulk_dsa(const Block& b, uint32_t n, std::string& err) {
                 !gpu::nvfp4_prefill_dense_gemm_prequant(pm_wv.fallback->nvfp4, x_fp4, x_gsc, ws_x_sc_, v_, count, s,
                                                         err) ||
                 !dsa_kv_append(k_, v_, false, kv_view, pos, count, s, err) ||
+                (use_vram_fp8_gather && !dsa_kv_append(k_, v_, false, gather_kv_view, pos, count, s, err)) ||
                 !gpu::nvfp4_prefill_dense_gemm_prequant(pm_wq.fallback->nvfp4, x_fp4, x_gsc, ws_x_sc_, q_, count, s,
                                                         err) ||
                 !run_prepared(pm_ik, x_, ik_, count, err) ||
@@ -897,6 +1296,7 @@ bool Mistral5Engine::bulk_dsa(const Block& b, uint32_t n, std::string& err) {
             if (!run_prepared(pm_wk, x_rht_, k_, count, err, xr_fp8, xr_sc, xr_bf16) ||
                 !run_prepared(pm_wv, x_rht_, v_, count, err, xr_fp8, xr_sc, xr_bf16) ||
                 !dsa_kv_append(k_, v_, false, kv_view, pos, count, s, err) ||
+                (use_vram_fp8_gather && !dsa_kv_append(k_, v_, false, gather_kv_view, pos, count, s, err)) ||
                 !run_prepared(pm_wq, x_rht_, q_, count, err, xr_fp8, xr_sc, xr_bf16) ||
                 !run_prepared(pm_ik, x_, ik_, count, err) ||
                 !dsa_indexer_append_k(ik_, false, b.kgamma, b.kbias, idx_view, pos, count, dsa.indexer_eps, s, err))
@@ -933,6 +1333,7 @@ bool Mistral5Engine::bulk_dsa(const Block& b, uint32_t n, std::string& err) {
             if (!run_prepared(pm_wk, x_, k_, count, err, x_fp8, x_sc, x_bf16) ||
                 !run_prepared(pm_wv, x_, v_, count, err, x_fp8, x_sc, x_bf16) ||
                 !dsa_kv_append(k_, v_, false, kv_view, pos, count, s, err) ||
+                (use_vram_fp8_gather && !dsa_kv_append(k_, v_, false, gather_kv_view, pos, count, s, err)) ||
                 !run_prepared(pm_ik, x_, ik_, count, err, x_fp8, x_sc, x_bf16) ||
                 !dsa_indexer_append_k(ik_, false, b.kgamma, b.kbias, idx_view, pos, count, dsa.indexer_eps, s, err) ||
                 !run_prepared(pm_wq, x_, q_, count, err, x_fp8, x_sc, x_bf16))
@@ -956,18 +1357,17 @@ bool Mistral5Engine::bulk_dsa(const Block& b, uint32_t n, std::string& err) {
             }
             selection = selected_;
         }
-        if (kv_pager_active_ && kv_pager_.has_nvme_spilled_pages()) {
+        if (kv_spilled_to_nvme) {
             const bool all_sparse = (selection != nullptr && pos >= topk);
             if (!kv_pager_.stage_nvme_pages(dsa_idx, all_sparse ? selection : nullptr,
                                             all_sparse ? (count * topk) : 0u, pos + count - 1u, s, err))
                 return false;
         }
+        const DsaKvView mqa_kv_view = use_vram_fp8_gather ? gather_kv_view : kv_view;
         DsaBf16KvRow* bf16_ws =
-            (dsa.fp8_kv_cache && (pos + count) <= 65536u &&
-             !(kv_pager_active_ && kv_pager_.has_nvme_spilled_pages()))
-                ? kv_ws_
-                : nullptr;
-        if (!dsa_mqa_prefill(q_, false, kv_view, selection, out_, false, pos, count, dsa.n_heads, topk,
+            (!use_vram_fp8_gather && dsa.fp8_kv_cache && (pos + count) <= 65536u && !kv_spilled_to_nvme) ? kv_ws_
+                                                                                                         : nullptr;
+        if (!dsa_mqa_prefill(q_, false, mqa_kv_view, selection, out_, false, pos, count, dsa.n_heads, topk,
                              kDsaDefaultSoftmaxScale, bf16_ws, s, err) ||
             !run_prepared(pm_wo, out_, delta_, count, err) ||
             !wide_res_write(h, delta_, nullptr, false, b.mix.write, b.mix.retention, d, count,
@@ -983,9 +1383,10 @@ bool Mistral5Engine::bulk_block(size_t j, uint32_t n, std::string& err) {
     const auto& m = cfg_.moe;
     const uint64_t d = cfg_.dim;
     const bool moe = desc.ffn == FfnKind::Moe;
+    const uint32_t bulk_rows = bulk_dense_rows();
     auto rows = [&](auto&& body) {
-        for (uint32_t t = 0; t < n; t += kBulkRows)
-            if (!body(t, std::min(kBulkRows, n - t), h_ + 3 * d * t))
+        for (uint32_t t = 0; t < n; t += bulk_rows)
+            if (!body(t, std::min(bulk_rows, n - t), h_ + 3 * d * t))
                 return false;
         return true;
     };
@@ -1006,8 +1407,9 @@ bool Mistral5Engine::bulk_block(size_t j, uint32_t n, std::string& err) {
                 return kernels::wide_res_read_rmsnorm(h, b.shortcut, b.pre_norm, nullptr, route_x_, d, count,
                                                       cfg_.norm_eps, stream_, err) &&
                        blas_.gemm_bf16_batch(b.gate, route_x_, router_, count, m.num_experts, d, ws_x_, stream_, err) &&
-                       ops::router_topk_m5(router_, b.bias, routes_ + t * m.top_k, route_w_ + t * m.top_k, count,
-                                           m.num_experts, m.top_k, space, m.routed_scale, stream_, err);
+                       ops::router_topk_m5(router_, b.bias, routes_ + uint64_t(t) * m.top_k,
+                                           route_w_ + uint64_t(t) * m.top_k, count, m.num_experts, m.top_k, space,
+                                           m.routed_scale, stream_, err);
             }))
             return false;
         const uint32_t pairs = n * m.top_k;
@@ -1022,17 +1424,17 @@ bool Mistral5Engine::bulk_block(size_t j, uint32_t n, std::string& err) {
         if (!prepare_bulk_matrix(b.down, false, cur, 2ull * ws_elements_, pm_down, err))
             return false;
         // Last chunk's normalized input is still live in route_x_ from the router pass.
-        const uint32_t last_t = ((n - 1) / kBulkRows) * kBulkRows;
+        const uint32_t last_t = ((n - 1) / bulk_rows) * bulk_rows;
         if (!run_prepared(pm_down, route_x_, latent_ + uint64_t(last_t) * m.expert_latent_dim, n - last_t, err))
             return false;
-        for (uint32_t t = 0; t < last_t; t += kBulkRows) {
+        for (uint32_t t = 0; t < last_t; t += bulk_rows) {
             if (!kernels::wide_res_read_rmsnorm(h_ + 3 * d * t, b.shortcut, b.pre_norm, nullptr, route_x_, d,
-                                                kBulkRows, cfg_.norm_eps, stream_, err) ||
-                !run_prepared(pm_down, route_x_, latent_ + uint64_t(t) * m.expert_latent_dim, kBulkRows, err))
+                                                bulk_rows, cfg_.norm_eps, stream_, err) ||
+                !run_prepared(pm_down, route_x_, latent_ + uint64_t(t) * m.expert_latent_dim, bulk_rows, err))
                 return false;
         }
         if (!cuda_event_record(down_done_, stream_, err) ||
-            !bulk_experts(cfg_.expert_slot_id(desc.moe_index, 0), n, err, true))
+            !bulk_experts(desc.moe_index, cfg_.expert_slot_id(desc.moe_index, 0), n, err, true))
             return false;
     }
     if (b.state ? !bulk_gdp(b, n, err) : !bulk_dsa(b, n, err))
@@ -1075,8 +1477,8 @@ bool Mistral5Engine::bulk_block(size_t j, uint32_t n, std::string& err) {
         const uint32_t tap_slot = static_cast<uint32_t>(dflash2_block_tap_slot_[j]);
         const uint32_t tap_tail_rows = bulk_dflash_tap_rows_;
         const uint32_t tap_tail_start = (n > tap_tail_rows) ? (n - tap_tail_rows) : 0u;
-        for (uint32_t t = tap_tail_start; t < n; t += kBulkRows) {
-            const uint32_t count = std::min(kBulkRows, n - t);
+        for (uint32_t t = tap_tail_start; t < n; t += bulk_rows) {
+            const uint32_t count = std::min(bulk_rows, n - t);
             float* dst = bulk_dflash_taps_ + (static_cast<size_t>(tap_slot) * tap_tail_rows + (t - tap_tail_start)) * d;
             if (!kernels::wide_res_read_rmsnorm(h_ + 3 * d * t, readout_, final_norm_, nullptr, dst, d, count,
                                                 cfg_.norm_eps, stream_, err))
@@ -1201,16 +1603,18 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
                   : lender_.lent_base());
     bool blas_ws_bound = false;
     const size_t before = history_.size();
+    const uint32_t bulk_rows = bulk_dense_rows();
+    PrefillSsdStreamer ssd_streamer(this, n);
     auto pass = [&] {
         if (blas_ws_ && !blas_.set_workspace(blas_ws_, kBulkBlasWsBytes, err))
             return false;
         blas_ws_bound = blas_ws_ != nullptr;
-        std::vector<uint16_t> input(std::min<uint64_t>(n, kBulkRows) * d);
+        std::vector<uint16_t> input(std::min<uint64_t>(n, bulk_rows) * d);
         std::vector<uint32_t> embed_tile_ids;
         if (hot_embed_active_)
-            embed_tile_ids.reserve(std::min<uint64_t>(n, kBulkRows));
-        for (uint32_t t = 0; t < n; t += kBulkRows) {
-            const uint32_t rows = std::min(kBulkRows, n - t);
+            embed_tile_ids.reserve(std::min<uint64_t>(n, bulk_rows));
+        for (uint32_t t = 0; t < n; t += bulk_rows) {
+            const uint32_t rows = std::min(bulk_rows, n - t);
             if (hot_embed_active_) {
                 embed_tile_ids.clear();
                 for (uint32_t j = 0; j < rows; ++j) {
@@ -1254,8 +1658,8 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
         const uint32_t tap_tail_start = (want_dflash_taps && n > tap_tail_rows) ? (n - tap_tail_rows) : 0u;
         const bool want_trunk = mtp_active() || !dump_last_hidden_path_.empty() ||
                                 (want_dflash_taps && dflash2_final_tap_slot_ >= 0);
-        for (uint32_t t = 0; want_trunk && t < n; t += kBulkRows) {
-            const uint32_t part_len = std::min(kBulkRows, n - t);
+        for (uint32_t t = 0; want_trunk && t < n; t += bulk_rows) {
+            const uint32_t part_len = std::min(bulk_rows, n - t);
             const auto part = tokens.subspan(t, part_len);
             const bool need_this_tile =
                 mtp_active() || !dump_last_hidden_path_.empty() ||
@@ -1307,6 +1711,8 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
         return true;
     };
     bool ok = pass();
+    // Always stop and join background SSD streamer BEFORE draining streams / rebinding workspace!
+    ssd_streamer.stop();
     // Nothing may still touch the borrowed slots when their experts return.
     std::string restore_err;
     for (auto s : {copy_stream_, moe_aux_stream_, scan_stream_, stream_})
@@ -1327,12 +1733,7 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
         }
     }
     if (!ok) {
-        // Recover slabs cleanly on cancellation or error without stalling on SSD reads
-        // (RAM-only fast restore, then reset() guarantees clean engine + KV state).
-        if (three_tier_compact_) {
-            tier_mgr_.set_refill_ssd_cap_override(0u);
-            (void)finish_3tier_bulk_refill(restore_err);
-        }
+        // Recover cleanly via reset() (preserves parked 3-tier prefix without draining CompactRamArena).
         reset(restore_err);
         return false;
     }
@@ -1413,7 +1814,7 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
         if (eff_bulk_max && ids.size() > kBulkMinTokens) {
             // The last token takes the regular path, which leaves its logits in the regular workspace.
             n = std::min<size_t>(eff_bulk_max, ids.size() - 1);
-            if (n % kBulkRows == 1)
+            if (n % bulk_dense_rows() == 1)
                 --n;  // single rows select the decode kernels
             if (!run_bulk(ids.first(n), err, cancel, cancelled))
                 return false;
@@ -1453,7 +1854,8 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
     // is never stalled. Set `EXTENSA_M5_DEFER_REFILL=0` for immediate post-prefill refill.
     const char* defer_env = std::getenv("EXTENSA_M5_DEFER_REFILL");
     const bool defer_refill = (!defer_env || !*defer_env || std::atoi(defer_env) != 0);
-    if (ran_bulk && three_tier_compact_ && !defer_refill && !finish_3tier_bulk_refill(err))
+    if (three_tier_compact_ && (ran_bulk || tier_mgr_.vacated_vram_count() > 0u) && !defer_refill &&
+        !finish_3tier_bulk_refill(err))
         return false;
     return true;
 }

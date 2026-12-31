@@ -3013,7 +3013,7 @@ bool Mistral5Engine::catchup(std::span<const int32_t> tokens, std::string& err, 
         RouteGuard restore_verify{[this, saved_verifying] { verifying_ = saved_verifying; }};
         if (exact)
             verifying_ = true;
-        const uint32_t tile_max = std::min<uint32_t>(chunk_, bulk_n_ ? kBulkRows : chunk_);
+        const uint32_t tile_max = std::min<uint32_t>(chunk_, bulk_n_ ? bulk_dense_rows() : chunk_);
         auto cs = static_cast<cudaStream_t>(stream_);
         const size_t row_bytes = size_t(d) * sizeof(float);
         const uint32_t ring_cap = mtp_hot_plan_.kv_ring.capacity_tokens;
