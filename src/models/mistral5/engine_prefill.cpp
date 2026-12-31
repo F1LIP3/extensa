@@ -1,7 +1,9 @@
 #include "extensa/models/mistral5/engine.hpp"
 #include "extensa/models/mistral5/ops_moe_m5.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <thread>
@@ -139,6 +141,11 @@ bool Mistral5Engine::lend_slots(uint32_t count, std::string& err) {
 }
 
 bool Mistral5Engine::reclaim_slots(std::string& err) {
+    if (three_tier_compact_) {
+        // Fast RAM-only restore (0 SSD stall) for borrowed 3-tier slots (Vision / cancel).
+        tier_mgr_.set_refill_ssd_cap_override(0u);
+        return finish_3tier_bulk_refill(err);
+    }
     const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
     return lender_.reclaim_prefix(layout_.slot_bytes, stride, host_.host_base(), slots_, cold_index_, copy_stream_, err);
 }
@@ -164,7 +171,8 @@ bool Mistral5Engine::lend_slots_3tier(uint32_t count, std::string& err) {
         err = "lend_slots_3tier: insufficient unpinned VRAM slots for bulk prefill workspace";
         return false;
     }
-    const uint8_t* base = cache_.base();
+    const uint32_t start = tier_mgr_.vacated_vram_start();
+    const uint8_t* base = cache_.base() + static_cast<uint64_t>(start) * layout_.slot_bytes;
     const uint8_t* end = base + static_cast<uint64_t>(vacated) * layout_.slot_bytes;
     for (size_t id = 0; id < slots_.size(); ++id) {
         if (slots_[id] >= base && slots_[id] < end)
@@ -186,6 +194,7 @@ bool Mistral5Engine::finish_3tier_bulk_refill(std::string& err) {
     if (!pending_post_ingest_refill_ && vacated == 0u)
         return true;
     if (vacated == 0u) {
+        tier_mgr_.finish_post_ingest_refill();
         pending_post_ingest_refill_ = false;
         post_ingest_decode_tokens_ = 0u;
         return true;
@@ -194,7 +203,12 @@ bool Mistral5Engine::finish_3tier_bulk_refill(std::string& err) {
         !cuda_stream_sync(copy_stream_, err))
         return false;
 
-    const uint32_t max_ssd = std::min<uint32_t>(vacated / 3u, 64u);
+    const uint32_t ssd_override = tier_mgr_.refill_ssd_cap_override();
+    const uint32_t max_ssd = (ssd_override != UINT32_MAX) ? std::min<uint32_t>(vacated, ssd_override)
+                                                          : std::min<uint32_t>(vacated / 3u, 64u);
+    if (ssd_override == UINT32_MAX && !prefill_prompt_hits_.empty()) {
+        tier_mgr_.record_prefill_hits(prefill_prompt_hits_, 0.25);
+    }
     tier_mgr_.plan_post_ingest_refill(prefill_prompt_hits_, max_ssd, post_ingest_plan_);
 
     uint8_t* stage_base = bulk_compact_stage_.host_base();
@@ -258,7 +272,15 @@ bool Mistral5Engine::finish_3tier_bulk_refill(std::string& err) {
 
     // 2. Fetch capped SSD refill items directly into canonical staging (0 compact encode/decode round-trip!).
     if (!ssd_items.empty()) {
-        const size_t batch_cap = std::min<size_t>(stage_cap, 16u);
+        // Sort SSD refill items by (shard, offset) to maximize O_DIRECT span coalescing.
+        std::sort(ssd_items.begin(), ssd_items.end(), [&](const auto& a, const auto& b) {
+            const auto& la = cold_reader_.location(a.gid);
+            const auto& lb = cold_reader_.location(b.gid);
+            if (la.w1_nib.shard_index != lb.w1_nib.shard_index)
+                return la.w1_nib.shard_index < lb.w1_nib.shard_index;
+            return la.w1_nib.file_offset < lb.w1_nib.file_offset;
+        });
+        const size_t batch_cap = std::min<size_t>(stage_cap, cold_reader_.max_batch());
         std::vector<uint32_t> gids(batch_cap);
 
         for (size_t off = 0; off < ssd_items.size(); off += batch_cap) {
@@ -417,6 +439,31 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
                     } else {
                         ssd_gids.push_back(gid);
                         ssd_dst_ptrs.push_back(host_buf + c * layout_.slot_bytes);
+                    }
+                }
+                // Sort wave SSD experts by (shard, offset) so SafetensorsColdReader coalesces adjacent
+                // O_DIRECT spans into large sequential DMA reads!
+                if (ssd_gids.size() > 1u) {
+                    std::array<uint32_t, kBulkStage> perm{};
+                    const size_t ns = ssd_gids.size();
+                    for (size_t i = 0u; i < ns; ++i)
+                        perm[i] = static_cast<uint32_t>(i);
+                    std::sort(perm.begin(), perm.begin() + static_cast<std::ptrdiff_t>(ns), [&](uint32_t a, uint32_t b) {
+                        const auto& la = cold_reader_.location(ssd_gids[a]);
+                        const auto& lb = cold_reader_.location(ssd_gids[b]);
+                        if (la.w1_nib.shard_index != lb.w1_nib.shard_index)
+                            return la.w1_nib.shard_index < lb.w1_nib.shard_index;
+                        return la.w1_nib.file_offset < lb.w1_nib.file_offset;
+                    });
+                    std::array<uint32_t, kBulkStage> sorted_gids{};
+                    std::array<uint8_t*, kBulkStage> sorted_dsts{};
+                    for (size_t i = 0u; i < ns; ++i) {
+                        sorted_gids[i] = ssd_gids[perm[i]];
+                        sorted_dsts[i] = ssd_dst_ptrs[perm[i]];
+                    }
+                    for (size_t i = 0u; i < ns; ++i) {
+                        ssd_gids[i] = sorted_gids[i];
+                        ssd_dst_ptrs[i] = sorted_dsts[i];
                     }
                 }
                 // Expand RAM experts in parallel across persistent workers OVERLAPPED with direct
@@ -1063,7 +1110,9 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
         return false;
     }
     bulk_n_ = n;
-    workspace(three_tier_compact_ ? cache_.base() : lender_.lent_base());
+    workspace(three_tier_compact_
+                  ? (cache_.base() + static_cast<uint64_t>(tier_mgr_.vacated_vram_start()) * layout_.slot_bytes)
+                  : lender_.lent_base());
     bool blas_ws_bound = false;
     const size_t before = history_.size();
     auto pass = [&] {
@@ -1181,9 +1230,12 @@ bool Mistral5Engine::run_bulk(std::span<const int32_t> tokens, std::string& err,
         }
     }
     if (!ok) {
-        // Recover slabs cleanly on cancellation or error (reset() also clears vacated_vram_count_).
-        if (three_tier_compact_)
+        // Recover slabs cleanly on cancellation or error without stalling on SSD reads
+        // (RAM-only fast restore, then reset() guarantees clean engine + KV state).
+        if (three_tier_compact_) {
+            tier_mgr_.set_refill_ssd_cap_override(0u);
             (void)finish_3tier_bulk_refill(restore_err);
+        }
         reset(restore_err);
         return false;
     }
@@ -1205,6 +1257,7 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
     auto cleanup_bulk_on_fail = [&]() {
         if (ran_bulk && three_tier_compact_) {
             std::string rerr;
+            tier_mgr_.set_refill_ssd_cap_override(0u);
             (void)finish_3tier_bulk_refill(rerr);
         }
     };
@@ -1218,8 +1271,11 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
         }
         uint32_t eff_bulk_max = bulk_max_;
         if (eff_bulk_max && three_tier_compact_) {
-            // Respect live active VRAM slots after any KV tail carving.
-            const uint32_t avail_slots = tier_mgr_.active_vram_slots();
+            // Respect live unpinned active VRAM slots after any KV tail carving.
+            const uint32_t pinned = static_cast<uint32_t>(
+                std::count(pinned_slot_.begin(), pinned_slot_.end(), uint8_t{1u}));
+            const uint32_t active_slots = tier_mgr_.active_vram_slots();
+            const uint32_t avail_slots = active_slots > pinned ? (active_slots - pinned) : 0u;
             while (eff_bulk_max >= kBulkMinTokens && bulk_slots(eff_bulk_max) > avail_slots)
                 eff_bulk_max >>= 1;
             if (eff_bulk_max < kBulkMinTokens)
@@ -1265,7 +1321,11 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
         cleanup_bulk_on_fail();
         return false;
     }
-    if (ran_bulk && three_tier_compact_ && !finish_3tier_bulk_refill(err))
+    // Defer 3-tier post-ingest VRAM refill past token 2 (`IngestRefill::after(tok=2)`) so TTFT
+    // is never stalled. Set `EXTENSA_M5_DEFER_REFILL=0` for immediate post-prefill refill.
+    const char* defer_env = std::getenv("EXTENSA_M5_DEFER_REFILL");
+    const bool defer_refill = (!defer_env || !*defer_env || std::atoi(defer_env) != 0);
+    if (ran_bulk && three_tier_compact_ && !defer_refill && !finish_3tier_bulk_refill(err))
         return false;
     return true;
 }

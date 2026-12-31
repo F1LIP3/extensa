@@ -21,6 +21,8 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -30,12 +32,17 @@ using extensa::kit::ExpertShardLoc;
 using extensa::kit::ExpertTier;
 using extensa::kit::ExpertTierManager;
 using extensa::kit::HotEmbeddingCache;
+using extensa::kit::LookaheadConfig;
+using extensa::kit::LookaheadMode;
 using extensa::kit::MoeCacheGeometry;
 using extensa::kit::PostIngestRefillItem;
 using extensa::kit::PromotionMove;
 using extensa::kit::SafetensorsColdReader;
 using extensa::kit::TensorSpan;
 using extensa::kit::TierManagerConfig;
+using extensa::kit::WarmProfileV2;
+using extensa::kit::resolve_domain_warm_profile_path;
+using extensa::kit::sanitize_warm_domain;
 using extensa::ops::CompactMxfp4EncodeInfo;
 using extensa::ops::CompactMxfp4Header;
 using extensa::ops::CpuMxfp4Isa;
@@ -1601,12 +1608,390 @@ void test_vram_tail_carving_for_kv_pager() {
     require(!mgr.carve_vram_tail(2u, /*min_floor_slots=*/4u, bad_slot), "floor guard failed");
     // Pinned slot protection: carving down to 0 would hit pinned slot 0 -> must fail.
     require(!mgr.carve_vram_tail(5u, /*min_floor_slots=*/0u, bad_slot), "pinned guard failed");
-    // Prefix vacation must respect active_vram_slots() (never touch carved tail).
-    require(mgr.vacate_vram_prefix(8u, true) == 0u, "vacate_vram_prefix stopped at pinned slot 0");
+    // Prefix vacation skips pinned prefix slot 0 and vacates unpinned slots [1..4] without touching
+    // pinned slot 0 or the carved tail [5..7].
+    require(mgr.vacate_vram_prefix(8u, true) == 4u, "vacate_vram_prefix should vacate 4 unpinned slots");
+    require(mgr.vacated_vram_start() == 1u && mgr.vacated_vram_count() == 4u, "vacate range mismatch");
+    require(mgr.tier_of(0u) == ExpertTier::Vram, "pinned slot 0 must stay in VRAM");
+    for (uint32_t g = 1u; g <= 4u; ++g) {
+        require(mgr.tier_of(g) == ExpertTier::Ssd, "vacated unpinned slot must drop to SSD");
+    }
+    require(mgr.verify_invariants(err), "invariants after pinned-prefix vacate: " + err);
+    mgr.finish_post_ingest_refill();
+    require(mgr.vacated_vram_start() == 0u && mgr.vacated_vram_count() == 0u, "finish refill cleared");
     // Reclaim restores all 8 slots cleanly.
     require(mgr.reclaim_vram_tail() == 3u && mgr.active_vram_slots() == 8u && mgr.carved_tail_slots() == 0u,
             "reclaim_vram_tail failed");
     require(mgr.verify_invariants(err), "invariants after reclaim: " + err);
+}
+
+void test_direct_preload_and_span_coalescing() {
+    namespace fs = std::filesystem;
+    const uint32_t L = 64u;
+    const uint32_t I = 128u;
+    const size_t w1_b = static_cast<size_t>(I) * (L / 2u);
+    const size_t w1s_b = static_cast<size_t>(I) * (L / 32u);
+    const size_t w2_b = static_cast<size_t>(L) * (I / 2u);
+    const size_t w2s_b = static_cast<size_t>(L) * (I / 32u);
+    const size_t slot_b = w1_b + w1s_b + w2_b + w2s_b;
+    const uint32_t kNumExperts = 12u;
+
+    const fs::path tmp_shard =
+        fs::temp_directory_path() / ("extensa_p2b_coalesce_" + std::to_string(extensa::compat::current_pid()) + ".bin");
+    struct FileCleanup {
+        fs::path p;
+        ~FileCleanup() {
+            std::error_code ec;
+            fs::remove(p, ec);
+        }
+    } cleanup{tmp_shard};
+
+    std::vector<std::vector<uint8_t>> expected_slots(kNumExperts, std::vector<uint8_t>(slot_b));
+    std::vector<ExpertShardLoc> locs(kNumExperts);
+    std::vector<uint8_t> file_bytes;
+    // Place an unaligned 333-byte header + contiguous experts + unpadded non-4K tail expert at EOF.
+    file_bytes.resize(333u, 0xA5u);
+    for (uint32_t e = 0u; e < kNumExperts; ++e) {
+        auto& raw = expected_slots[e];
+        for (size_t i = 0u; i < slot_b; ++i) {
+            raw[i] = static_cast<uint8_t>(((e * 37u + i * 13u) & 0x7Fu) | 0x01u);
+        }
+        auto append_part = [&](const uint8_t* ptr, size_t nbytes) -> TensorSpan {
+            TensorSpan sp{};
+            sp.shard_index = 0u;
+            sp.file_offset = file_bytes.size();
+            sp.nbytes = static_cast<uint32_t>(nbytes);
+            file_bytes.insert(file_bytes.end(), ptr, ptr + nbytes);
+            return sp;
+        };
+        locs[e].w1_nib = append_part(raw.data(), w1_b);
+        locs[e].w1_scale = append_part(raw.data() + w1_b, w1s_b);
+        locs[e].w2_nib = append_part(raw.data() + w1_b + w1s_b, w2_b);
+        locs[e].w2_scale = append_part(raw.data() + w1_b + w1s_b + w2_b, w2s_b);
+    }
+    // Deliberately make EOF non-4K-multiple so the final expert exercises EOF buffered tail fallback.
+    if ((file_bytes.size() % 4096u) == 0u) file_bytes.push_back(0x5Au);
+    {
+        std::ofstream ofs(tmp_shard, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(file_bytes.data()), static_cast<std::streamsize>(file_bytes.size()));
+        require(static_cast<bool>(ofs), "failed writing synthetic preload shard");
+    }
+
+    SafetensorsColdReader reader;
+    std::string err;
+    require(reader.init({tmp_shard.string()}, kNumExperts, L, I, /*max_batch=*/8u, /*use_direct_io=*/true, err),
+            "SafetensorsColdReader::init failed: " + err);
+    for (uint32_t e = 0u; e < kNumExperts; ++e) reader.register_expert(e, locs[e]);
+
+    TierManagerConfig tcfg{};
+    tcfg.geom.num_layers = 1u;
+    tcfg.geom.experts_per_layer = kNumExperts;
+    tcfg.geom.top_k = 2u;
+    tcfg.geom.slot_bytes = slot_b;
+    tcfg.latent_dim = L;
+    tcfg.inter_dim = I;
+    tcfg.vram_slots = 2u;
+    tcfg.ram_budget_bytes = 2ull << 20;
+    tcfg.ram_chunk_bytes = 256ull << 10;
+
+    ExpertTierManager mgr;
+    require(mgr.init(tcfg, err), "ExpertTierManager::init failed: " + err);
+    require(mgr.bind_initial_vram(0u, 0u, false), "bind vram 0");
+    require(mgr.bind_initial_vram(1u, 1u, false), "bind vram 1");
+
+    std::vector<uint32_t> ram_gids;
+    for (uint32_t e = 2u; e < kNumExperts; ++e) ram_gids.push_back(e);
+
+    uint32_t admitted = 0u;
+    require(mgr.preload_compact_ram_parallel(reader, ram_gids.data(), static_cast<uint32_t>(ram_gids.size()),
+                                             admitted, err),
+            "preload_compact_ram_parallel failed: " + err);
+    require(admitted == kNumExperts - 2u, "expected all 10 RAM experts admitted");
+    require(mgr.stats().ssd_bytes_written == 0ull, "zero-repack preload must write 0 B to SSD");
+    require(reader.uncoalesced_io_spans() > 0u && reader.coalesced_io_reqs() < reader.uncoalesced_io_spans(),
+            "adjacent spans should coalesce into fewer O_DIRECT I/O requests");
+    require(mgr.verify_invariants(err), "invariants after parallel preload: " + err);
+
+    std::vector<uint8_t> expanded(slot_b);
+    for (uint32_t e = 2u; e < kNumExperts; ++e) {
+        require(mgr.tier_of(e) == ExpertTier::Ram, "preloaded expert must be in RAM");
+        require(mgr.ram_arena().expand_to_canonical(mgr.ram_handle_of(e), expanded.data(), expanded.size()),
+                "expand_to_canonical failed for preloaded expert");
+        require(std::memcmp(expanded.data(), expected_slots[e].data(), slot_b) == 0,
+                "parallel O_DIRECT preloaded expert data mismatch");
+    }
+    reader.close();
+}
+
+void test_domain_warm_profile_persistence() {
+    namespace fs = std::filesystem;
+    // Domain tag sanitization: fail-closed on traversal/slashes/dots/NUL/oversized.
+    require(sanitize_warm_domain("Coding") == "coding", "lowercase normalization");
+    require(sanitize_warm_domain("math_ops-01") == "math_ops-01", "valid alphanumeric/hyphen/underscore");
+    require(sanitize_warm_domain("").empty(), "empty domain rejected");
+    require(sanitize_warm_domain("../escape").empty(), "path traversal rejected");
+    require(sanitize_warm_domain("a/b").empty(), "slash rejected");
+    require(sanitize_warm_domain("a\\b").empty(), "backslash rejected");
+    require(sanitize_warm_domain("a.b").empty(), "dot rejected");
+    require(sanitize_warm_domain(std::string_view("cod\0ing", 7)).empty(), "NUL byte rejected");
+    require(sanitize_warm_domain(std::string(49u, 'a')).empty(), "oversized domain rejected");
+
+    // Path resolution: modifies auto warm-cache/*.bin only; explicit user path stays untouched.
+    const std::string auto_base = "/home/user/.cache/extensa/warm-cache/model-deadbeef.bin";
+    const std::string resolved = resolve_domain_warm_profile_path(auto_base, "Coding");
+    require(resolved == "/home/user/.cache/extensa/warm-cache/model-deadbeef-coding.bin",
+            "expected domain suffix on auto warm-cache path, got: " + resolved);
+    const std::string explicit_path = "/tmp/my-custom-profile.bin";
+    require(resolve_domain_warm_profile_path(explicit_path, "coding") == explicit_path,
+            "explicit --expert-profile path must remain untouched");
+
+    // End-to-end WarmProfileV2 session accumulation -> save -> reload ranking.
+    const uint32_t kTotal = 16u;
+    TierManagerConfig tcfg{};
+    tcfg.geom.num_layers = 2u;
+    tcfg.geom.experts_per_layer = 8u;
+    tcfg.geom.top_k = 2u;
+    tcfg.latent_dim = 64u;
+    tcfg.inter_dim = 128u;
+    tcfg.vram_slots = 4u;
+    tcfg.ram_budget_bytes = 2ull << 20;
+    tcfg.ram_chunk_bytes = 256ull << 10;
+
+    ExpertTierManager mgr;
+    std::string err;
+    require(mgr.init(tcfg, err), "warm profile test init failed: " + err);
+    for (uint32_t s = 0u; s < 4u; ++s) require(mgr.bind_initial_vram(s, s, false), "bind initial vram");
+
+    // Simulate a coding session heavily hitting experts {12, 5, 2} across rounds + prefill hits on {9}.
+    std::vector<ExpertTierManager::RouteHit> vh, rh, sm;
+    for (uint32_t r = 1u; r <= 10u; ++r) {
+        mgr.begin_round(r);
+        const int32_t picks_l0[2] = {2, 5};
+        const int32_t picks_l1[2] = {4, 4};  // gid 12 hit twice per round
+        mgr.classify_layer_picks(0u, picks_l0, 2u, vh, rh, sm);
+        mgr.classify_layer_picks(1u, picks_l1, 2u, vh, rh, sm);
+    }
+    std::vector<uint32_t> prefill_hits(kTotal, 0u);
+    prefill_hits[9] = 16u;  // weighted * 0.25 = 4.0
+    mgr.record_prefill_hits(prefill_hits, 0.25);
+    require(mgr.session_hits_sum() > 40.0, "session hits must accumulate");
+
+    std::vector<uint32_t> order;
+    mgr.export_warm_ranking(order, false);
+    const fs::path prof =
+        fs::temp_directory_path() / ("extensa_p2b_warm_" + std::to_string(extensa::compat::current_pid()) + ".bin");
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::remove(p, ec);
+        }
+    } cleanup{prof};
+
+    require(WarmProfileV2::save_atomic_v2(prof.string(), kTotal, mgr.session_hits(), order, 0.85f, err),
+            "save_atomic_v2 failed: " + err);
+    WarmProfileV2::Loaded loaded;
+    require(WarmProfileV2::load(prof.string(), kTotal, loaded), "WarmProfileV2::load failed");
+    require(loaded.format == WarmProfileV2::Format::Exwp0002, "expected EXWP0002 format");
+
+    std::vector<uint32_t> ranked_desc;
+    ExpertTierManager::rank_warm_profile_experts(loaded, kTotal, ranked_desc);
+    require(ranked_desc.size() >= 4u, "ranked_desc must contain hit experts");
+    require(ranked_desc[0] == 12u, "hottest expert gid=12 must rank #1");
+    require((ranked_desc[1] == 2u && ranked_desc[2] == 5u) || (ranked_desc[1] == 5u && ranked_desc[2] == 2u),
+            "experts 2 and 5 must rank #2/#3");
+    require(ranked_desc[3] == 9u, "prefill-hit expert 9 must rank #4");
+}
+
+void test_script_a_lookahead_and_warmlist() {
+    namespace fs = std::filesystem;
+    const uint32_t L = 64u;
+    const uint32_t I = 128u;
+    const size_t w1_b = static_cast<size_t>(I) * (L / 2u);
+    const size_t w1s_b = static_cast<size_t>(I) * (L / 32u);
+    const size_t w2_b = static_cast<size_t>(L) * (I / 2u);
+    const size_t w2s_b = static_cast<size_t>(L) * (I / 32u);
+    const size_t slot_b = w1_b + w1s_b + w2_b + w2s_b;
+    const uint32_t kLayers = 4u;
+    const uint32_t kE = 4u;
+    const uint32_t kTotal = kLayers * kE;
+
+    const fs::path tmp_shard =
+        fs::temp_directory_path() / ("extensa_p2b_la_" + std::to_string(extensa::compat::current_pid()) + ".bin");
+    struct FileCleanup {
+        fs::path p;
+        ~FileCleanup() {
+            std::error_code ec;
+            fs::remove(p, ec);
+        }
+    } cleanup{tmp_shard};
+
+    std::vector<std::vector<uint8_t>> expected_slots(kTotal, std::vector<uint8_t>(slot_b));
+    std::vector<ExpertShardLoc> locs(kTotal);
+    std::vector<uint8_t> file_bytes;
+    for (uint32_t g = 0u; g < kTotal; ++g) {
+        auto& raw = expected_slots[g];
+        for (size_t i = 0u; i < slot_b; ++i) {
+            raw[i] = static_cast<uint8_t>(((g * 53u + i * 7u) & 0x7Fu) | 0x01u);
+        }
+        auto append_part = [&](const uint8_t* ptr, size_t nbytes) -> TensorSpan {
+            TensorSpan sp{};
+            sp.shard_index = 0u;
+            sp.file_offset = file_bytes.size();
+            sp.nbytes = static_cast<uint32_t>(nbytes);
+            file_bytes.insert(file_bytes.end(), ptr, ptr + nbytes);
+            return sp;
+        };
+        locs[g].w1_nib = append_part(raw.data(), w1_b);
+        locs[g].w1_scale = append_part(raw.data() + w1_b, w1s_b);
+        locs[g].w2_nib = append_part(raw.data() + w1_b + w1s_b, w2_b);
+        locs[g].w2_scale = append_part(raw.data() + w1_b + w1s_b + w2_b, w2s_b);
+    }
+    {
+        std::ofstream ofs(tmp_shard, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(file_bytes.data()), static_cast<std::streamsize>(file_bytes.size()));
+        require(static_cast<bool>(ofs), "failed writing lookahead shard");
+    }
+
+    SafetensorsColdReader reader;
+    std::string err;
+    require(reader.init({tmp_shard.string()}, kTotal, L, I, 8u, true, err), "reader init failed: " + err);
+    for (uint32_t g = 0u; g < kTotal; ++g) reader.register_expert(g, locs[g]);
+
+    TierManagerConfig tcfg{};
+    tcfg.geom.num_layers = kLayers;
+    tcfg.geom.experts_per_layer = kE;
+    tcfg.geom.top_k = 2u;
+    tcfg.geom.slot_bytes = slot_b;
+    tcfg.latent_dim = L;
+    tcfg.inter_dim = I;
+    tcfg.vram_slots = 2u;
+    tcfg.ram_budget_bytes = 2ull << 20;
+    tcfg.ram_chunk_bytes = 256ull << 10;
+
+    ExpertTierManager mgr;
+    require(mgr.init(tcfg, err), "mgr init failed: " + err);
+    LookaheadConfig lcfg{};
+    lcfg.mode = LookaheadMode::Auto;
+    mgr.configure_lookahead(lcfg);
+    require(mgr.init_l3_lookahead_prefetcher(reader, err), "init_l3_lookahead_prefetcher failed: " + err);
+
+    // 1. Hysteresis gate check: starts OFF, stays OFF <= 5.0, ON > 5.0, stays ON in [3.0, 5.0], OFF < 3.0.
+    require(!mgr.l3_lookahead_active(), "L-3 lookahead must start OFF");
+    mgr.observe_round_ssd_misses(4u, 1u);  // EMA = 4.0
+    require(!mgr.l3_lookahead_active(), "L-3 must stay OFF at 4.0/tok");
+    const int32_t pred_l3[2] = {1, 2};
+    require(mgr.submit_l3_lookahead(3u, pred_l3, 2u) == 0u, "submit must be no-op while OFF");
+
+    mgr.observe_round_ssd_misses(12u, 1u);  // EMA = 0.75*4 + 0.25*12 = 6.0 > 5.0 -> ON!
+    require(mgr.l3_lookahead_active(), "L-3 must activate when EMA > 5.0");
+    require(mgr.lookahead_stats().l3_activations == 1ull, "activation counter == 1");
+
+    // 2. Async L-3 NVMe->RAM prefetch admits predicted SSD experts without touching VRAM.
+    const uint32_t queued = mgr.submit_l3_lookahead(3u, pred_l3, 2u);
+    require(queued == 2u, "expected 2 SSD candidates queued for layer 3");
+    uint32_t admitted = 0u;
+    for (int tries = 0; tries < 2000 && admitted == 0u; ++tries) {
+        admitted += mgr.drain_ready_l3_lookahead();
+        if (admitted == 0u) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    require(admitted == 2u, "expected 2 prefetched experts admitted to CompactRamArena");
+    const uint32_t gid_a = tcfg.geom.gid(3u, 1u);
+    const uint32_t gid_b = tcfg.geom.gid(3u, 2u);
+    require(mgr.tier_of(gid_a) == ExpertTier::Ram && mgr.tier_of(gid_b) == ExpertTier::Ram,
+            "prefetched experts must reside in RAM (never PCIe H2D VRAM!)");
+    require(mgr.vram_resident_count() == 0u, "L-3 lookahead must NEVER perform mid-layer VRAM promotion");
+    std::vector<uint8_t> expanded(slot_b);
+    require(mgr.ram_arena().expand_to_canonical(mgr.ram_handle_of(gid_a), expanded.data(), expanded.size()),
+            "expand prefetched expert failed");
+    require(std::memcmp(expanded.data(), expected_slots[gid_a].data(), slot_b) == 0, "prefetched bytes mismatch");
+
+    // 3. Hysteresis stay-ON at 4.0 and turn-OFF below 3.0.
+    for (int i = 0; i < 6; ++i) mgr.observe_round_ssd_misses(4u, 1u);
+    require(mgr.l3_lookahead_active(), "L-3 must remain ON inside hysteresis band [3.0, 5.0]");
+    for (int i = 0; i < 10; ++i) mgr.observe_round_ssd_misses(1u, 1u);
+    require(!mgr.l3_lookahead_active(), "L-3 must turn OFF when EMA < 3.0");
+    require(mgr.lookahead_stats().l3_deactivations == 1ull, "deactivation counter == 1");
+
+    // 4. L-1 WarmList collector enforces strict B <= 2 and WarmQuiesceFn fires before RAM eviction.
+    uint32_t quiesce_calls = 0u;
+    mgr.set_warm_quiesce_hook([](void* ctx) { ++(*static_cast<uint32_t*>(ctx)); }, &quiesce_calls);
+    const uint8_t* warm_ptrs[8]{};
+    require(mgr.collect_l1_warm_records(3u, pred_l3, 2u, /*batch_size=*/3u, warm_ptrs, 8u) == 0u,
+            "L-1 WarmList must disable strictly at B > 2");
+    const uint32_t wcnt = mgr.collect_l1_warm_records(3u, pred_l3, 2u, /*batch_size=*/2u, warm_ptrs, 8u);
+    require(wcnt == 2u && warm_ptrs[0] == mgr.ram_record_ptr(gid_a) && warm_ptrs[1] == mgr.ram_record_ptr(gid_b),
+            "L-1 WarmList must collect exact RAM pointers at B <= 2");
+
+    // Triggering a promotion frees a RAM slot and MUST invoke the WarmList quiesce hook first.
+    PromotionMove mv{gid_a, 0u, -1, mgr.ram_handle_of(gid_a), false};
+    require(mgr.commit_promotion(mv), "commit_promotion failed");
+    require(quiesce_calls == 1u, "WarmList quiesce hook must fire before freeing a RAM slot");
+    require(mgr.verify_invariants(err), "invariants after lookahead + warmlist: " + err);
+
+    mgr.cancel_and_drain_l3_lookahead();
+    mgr.stop_l3_lookahead_prefetcher();
+    reader.close();
+}
+
+void test_deferred_refill_and_kv_tail_coexistence() {
+    TierManagerConfig cfg{};
+    cfg.geom.num_layers = 1u;
+    cfg.geom.experts_per_layer = 16u;
+    cfg.geom.top_k = 2u;
+    cfg.latent_dim = 64u;
+    cfg.inter_dim = 128u;
+    cfg.vram_slots = 10u;
+    cfg.ram_budget_bytes = 2ull << 20;
+    cfg.ram_chunk_bytes = 256ull << 10;
+
+    ExpertTierManager mgr;
+    std::string err;
+    require(mgr.init(cfg, err), "deferred refill test init failed: " + err);
+
+    // Pin prefix [0..1], populate unpinned [2..9] in VRAM, and admit gids [10..13] into RAM.
+    require(mgr.bind_initial_vram(0u, 0u, true), "pin 0");
+    require(mgr.bind_initial_vram(1u, 1u, true), "pin 1");
+    for (uint32_t s = 2u; s < 10u; ++s) require(mgr.bind_initial_vram(s, s, false), "bind unpinned");
+    const size_t slot_b = extensa::ops::cpu_mxfp4_expert_slot_bytes(cfg.latent_dim, cfg.inter_dim);
+    std::vector<uint8_t> raw(slot_b, 0x11u);
+    for (uint32_t g = 10u; g < 14u; ++g) {
+        require(mgr.load_initial_ram_from_raw(g, raw.data(), err), "load ram expert: " + err);
+    }
+
+    // Vacate 4 unpinned slots -> skips pinned [0..1], vacates [2..5].
+    require(mgr.vacate_vram_prefix(4u, true) == 4u, "vacate 4 unpinned");
+    require(mgr.vacated_vram_start() == 2u && mgr.vacated_vram_count() == 4u, "vacated [2..5]");
+
+    // While deferred refill is pending (tokens 0..1), carving 2 tail slots [8..9] does NOT overlap [2..5] -> succeeds!
+    uint32_t first_slot = 0u;
+    std::vector<uint32_t> evicted;
+    require(mgr.carve_vram_tail(2u, /*min_floor_slots=*/2u, first_slot, &evicted),
+            "non-overlapping tail carve during deferred refill must succeed");
+    require(first_slot == 8u && evicted.size() == 2u, "carved tail slots [8..9]");
+
+    // Carving 3 more tail slots would collide with vacated [2..5] (new_active=5 < vacated_end=6) -> must reject!
+    uint32_t bad_slot = 0u;
+    require(!mgr.carve_vram_tail(3u, /*min_floor_slots=*/2u, bad_slot),
+            "overlapping tail carve into vacated prefix must be rejected");
+
+    // RAM-only refill override (max_ssd = 0, used by cancellation / Vision reclaim) restores [2..5] from RAM only.
+    mgr.set_refill_ssd_cap_override(0u);
+    require(mgr.refill_ssd_cap_override() == 0u, "override stored");
+    std::vector<uint32_t> prompt_hits(16u, 0u);
+    prompt_hits[10] = 5u;
+    prompt_hits[11] = 4u;
+    std::vector<PostIngestRefillItem> plan;
+    mgr.plan_post_ingest_refill(prompt_hits, mgr.refill_ssd_cap_override(), plan);
+    require(plan.size() == 4u, "4 RAM experts refill [2..5]");
+    for (size_t i = 0u; i < plan.size(); ++i) {
+        require(plan[i].from_ram, "max_ssd=0 must only schedule RAM items");
+        require(plan[i].vram_slot == 2u + static_cast<uint32_t>(i), "refill must target [2..5]");
+        require(mgr.commit_post_ingest_refill(plan[i]), "commit refill item");
+    }
+    mgr.finish_post_ingest_refill();
+    require(mgr.refill_ssd_cap_override() == UINT32_MAX, "override resets on finish");
+    require(mgr.verify_invariants(err), "invariants after deferred refill + tail carve: " + err);
 }
 
 }  // namespace
@@ -1618,6 +2003,10 @@ void test_mistral5_tiering_cpu() {
     test_hot_embedding_cache();
     test_exclusive_tier_manager_and_cold_io();
     test_vram_tail_carving_for_kv_pager();
+    test_direct_preload_and_span_coalescing();
+    test_domain_warm_profile_persistence();
+    test_script_a_lookahead_and_warmlist();
+    test_deferred_refill_and_kv_tail_coexistence();
     run_mxfp4_compact_microbench();
     std::cout << "[PASS] All Mistral 5 3-Tier & Compact CPU MXFP4 tests passed\n";
 }

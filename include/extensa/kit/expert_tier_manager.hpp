@@ -22,6 +22,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -176,7 +177,8 @@ public:
               uint32_t inter_dim,
               uint32_t max_batch_experts,
               bool use_direct_io,
-              std::string& err);
+              std::string& err,
+              uint32_t codec_threads = 0u);
     void close();
 
     // Register an individual expert's 4 tensor spans.
@@ -219,6 +221,17 @@ public:
                                   std::string& err,
                                   bool use_parallel_copy = true);
 
+    // Read up to `max_batch()` experts via coalesced O_DIRECT (or Windows IOCP) into a caller-owned
+    // 4 KiB-aligned scratch bank (`bank_bytes >= scratch_bank_bytes()`), populating `out_part_ptrs`
+    // with `4 * chunk` pointers `[w1, w1_scale, w2, w2_scale]` per expert. Used by double-buffered
+    // parallel startup preload to overlap NVMe reads with CodecPool MXC2 encoding and async H2D.
+    bool read_raw_chunk_into_bank(const uint32_t* gids,
+                                  uint32_t chunk,
+                                  uint8_t* bank_base,
+                                  size_t bank_bytes,
+                                  std::vector<const uint8_t*>& out_part_ptrs,
+                                  std::string& err);
+
     // Execute `fn(0..count-1)` across the persistent worker pool (0% idle CPU burn via CV sleep).
     template <class Fn>
     void parallel_for(uint32_t count, Fn&& fn) {
@@ -247,16 +260,36 @@ public:
     bool direct_io() const noexcept { return store_.direct_io(); }
     uint64_t total_bytes_read() const noexcept { return bytes_read_; }
     uint64_t total_experts_read() const noexcept { return experts_read_; }
+    uint64_t coalesced_io_reqs() const noexcept { return coalesced_io_reqs_; }
+    uint64_t uncoalesced_io_spans() const noexcept { return uncoalesced_io_spans_; }
+    uint32_t max_batch() const noexcept { return max_batch_; }
+    uint32_t latent_dim() const noexcept { return latent_dim_; }
+    uint32_t inter_dim() const noexcept { return inter_dim_; }
+    size_t scratch_per_expert_bytes() const noexcept { return scratch_per_expert_; }
+    size_t scratch_bank_bytes() const noexcept { return scratch_per_expert_ * static_cast<size_t>(max_batch_); }
+    const std::vector<std::string>& shard_paths() const noexcept { return shard_paths_; }
+    const std::vector<ExpertShardLoc>& locations() const noexcept { return locs_; }
     const ExpertShardLoc& location(uint32_t gid) const noexcept { return locs_[gid]; }
 
 private:
     struct CodecPool;
     static constexpr size_t kAlign = 4096u;
+    static constexpr uint64_t kCoalesceMaxGap = 4096ull;
+    static constexpr uint64_t kCoalesceMaxReadBytes = 8ull << 20;
     struct EofReadReq {
         uint32_t shard_index;
         uint64_t offset;
         uint32_t nbytes;
         uint8_t* dst;
+    };
+    struct AlignedSpan {
+        uint32_t expert_idx;
+        uint32_t part_idx;
+        uint32_t shard_idx;
+        uint64_t raw_off;
+        uint64_t aligned_off;
+        uint64_t aligned_end;
+        uint32_t nbytes;
     };
     bool read_eof_span_buffered(uint32_t shard_idx, uint64_t offset, uint32_t nbytes,
                                 uint8_t* dst, std::string& err);
@@ -265,6 +298,7 @@ private:
     void start_parallel_async(uint32_t count, void (*fn)(uint32_t, void*), void* ctx);
 
     IoUringStore store_;
+    std::vector<std::string> shard_paths_;
     std::vector<uint64_t> shard_sizes_;
 #ifdef _WIN32
     std::vector<void*> buffered_handles_;
@@ -281,12 +315,15 @@ private:
     size_t part_expected_bytes_[4]{};
     std::vector<IoReadReq> io_reqs_;
     std::vector<EofReadReq> eof_reqs_;
+    std::vector<AlignedSpan> aligned_spans_;
     std::vector<const uint8_t*> part_ptrs_;
     std::vector<uint8_t*> raw_dst_ptrs_scratch_;
     std::unique_ptr<CodecPool> pool_;
     bool open_{false};
     uint64_t bytes_read_{0ull};
     uint64_t experts_read_{0ull};
+    uint64_t coalesced_io_reqs_{0ull};
+    uint64_t uncoalesced_io_spans_{0ull};
 };
 
 // ---------------------------------------------------------------------------
@@ -401,10 +438,53 @@ struct TierStats {
     uint64_t ssd_bytes_written{0ull};  // Strictly 0 in zero-repack mode!
 };
 
+// Demand-gated Script A lookahead configuration (L-3 NVMe->RAM prefetch + L-1 CPU L3 WarmList).
+enum class LookaheadMode : uint8_t {
+    Off = 0,
+    Auto = 1,     // Demand-gated: ON when SSD misses > 5.0/tok, OFF when < 3.0/tok
+    ForceOn = 2,  // Always active (for testing/benchmarking)
+};
+
+struct LookaheadConfig {
+    LookaheadMode mode{LookaheadMode::Auto};
+    float on_ssd_misses_per_tok{5.0f};
+    float off_ssd_misses_per_tok{3.0f};
+    float ema_alpha{0.25f};
+    uint32_t max_l3_candidates{16u};  // Script A L-3 Miss@16 (69.13%)
+    uint32_t max_l3_batch{8u};        // Bounded per-submit NVMe->RAM batch size
+    uint32_t max_l1_warm{10u};        // Script A L-1 Miss@10 (75.93%)
+    uint32_t max_l1_batch{2u};        // Strict B <= 2 L3 working-set cutoff
+    bool l1_warmlist_enabled{true};
+};
+
+struct LookaheadStats {
+    uint64_t l3_submits{0ull};
+    uint64_t l3_candidates_ssd{0ull};
+    uint64_t l3_admitted_ram{0ull};
+    uint64_t l3_skipped_busy{0ull};
+    uint64_t l3_activations{0ull};
+    uint64_t l3_deactivations{0ull};
+    uint64_t l1_warm_calls{0ull};
+    uint64_t l1_warm_records{0ull};
+};
+
+// Strictly sanitize a domain tag to lowercase ASCII [a-z0-9_-] (rejects '/', '\\', '.', "..", NUL, >48 chars).
+// Returns empty string on empty or invalid input (fail-closed).
+std::string sanitize_warm_domain(std::string_view domain);
+
+// Resolve a domain-scoped warm-profile path from an auto-resolved `warm-cache/...bin` base path.
+// Explicit user `--expert-profile` paths outside `warm-cache/` are returned unchanged.
+std::string resolve_domain_warm_profile_path(const std::string& base_path, std::string_view domain);
+
+// Parse `EXTENSA_M5_NVME_LOOKAHEAD` / `EXTENSA_M5_L1_WARMLIST` env toggles into a LookaheadConfig.
+LookaheadConfig read_lookahead_config_from_env();
+
 class ExpertTierManager {
 public:
-    ExpertTierManager() = default;
-    ~ExpertTierManager() = default;
+    using WarmQuiesceFn = void (*)(void*);
+
+    ExpertTierManager();
+    ~ExpertTierManager();
 
     ExpertTierManager(const ExpertTierManager&) = delete;
     ExpertTierManager& operator=(const ExpertTierManager&) = delete;
@@ -435,6 +515,26 @@ public:
     // Export all VRAM + RAM resident experts sorted ascending by LRFU score (coldest RAM first,
     // hottest VRAM last — matching WarmProfileV2 / M5LW ordering for warm reload).
     void export_warm_ranking(std::vector<uint32_t>& out_asc_gids, bool include_pinned = false) const;
+
+    // Session hit accumulation for WarmProfileV2 (`EXWP0002`) persistence across sessions.
+    void record_prefill_hits(std::span<const uint32_t> prompt_hits, double weight = 0.25) noexcept;
+    std::span<const double> session_hits() const noexcept { return session_hits_; }
+    double session_hits_sum() const noexcept { return session_hits_sum_; }
+
+    // Rank experts descending (hottest first) from a loaded WarmProfileV2 (using decayed `scores`
+    // for EXWP0002/EXWP0001 and falling back to reversed `lru_order` for legacy M5LW).
+    static void rank_warm_profile_experts(const WarmProfileV2::Loaded& loaded,
+                                          uint32_t num_slots,
+                                          std::vector<uint32_t>& out_desc_gids);
+
+    // Double-buffered parallel O_DIRECT preload helper for CompactRamArena (0 B SSD writes).
+    // Streams `ram_gids[0..count)` via `cold_reader` using coalesced O_DIRECT reads overlapped
+    // with `CodecPool` parallel MXC2 encoding until all experts are admitted or the arena fills.
+    bool preload_compact_ram_parallel(SafetensorsColdReader& cold_reader,
+                                      const uint32_t* ram_gids,
+                                      uint32_t count,
+                                      uint32_t& out_admitted,
+                                      std::string& err);
 
     // Compact-encode `gid` directly from raw safetensors parts and place into CompactRamArena.
     bool load_initial_ram_from_parts(uint32_t gid,
@@ -510,6 +610,51 @@ public:
     // refill so idle-tail promotions immediately resume to populate any remaining empty VRAM slots).
     void finish_post_ingest_refill() noexcept;
 
+    // Override the SSD read cap for the next `finish_3tier_bulk_refill` call (e.g. `0` for fast
+    // RAM-only restore on cancellation or Vision borrowed-VRAM return). Automatically resets on
+    // `finish_post_ingest_refill()`.
+    void set_refill_ssd_cap_override(uint32_t max_ssd) noexcept { refill_ssd_cap_override_ = max_ssd; }
+    uint32_t refill_ssd_cap_override() const noexcept { return refill_ssd_cap_override_; }
+
+    // Register a quiesce hook (e.g. `CpuMxfp4Pool::clear_warm_list`) invoked automatically before
+    // any CompactRamArena slot eviction/reclamation while WarmList pointers are live (prevents UAF).
+    void set_warm_quiesce_hook(WarmQuiesceFn fn, void* ctx) noexcept {
+        warm_quiesce_fn_ = fn;
+        warm_quiesce_ctx_ = ctx;
+    }
+
+    // Script A demand-gated L-3 NVMe->RAM lookahead & L-1 CPU L3 WarmList controller:
+    // Strictly NVMe -> Compact RAM ONLY (ZERO mid-layer PCIe H2D DMA per DEAD_ENDS #2).
+    void configure_lookahead(const LookaheadConfig& lcfg) noexcept;
+    bool init_l3_lookahead_prefetcher(const SafetensorsColdReader& cold_reader, std::string& err);
+    void stop_l3_lookahead_prefetcher() noexcept;
+    void observe_round_ssd_misses(uint32_t ssd_misses, uint32_t tokens) noexcept;
+    bool l3_lookahead_active() const noexcept { return l3_active_; }
+    float ssd_misses_per_tok_ema() const noexcept { return ssd_miss_ema_; }
+
+    // Non-blocking L-3 NVMe->RAM lookahead submit (returns number of unique SSD experts queued).
+    // Returns 0 immediately if L-3 lookahead is OFF or the background prefetcher is busy.
+    uint32_t submit_l3_lookahead(uint32_t target_layer, const int32_t* pred_ids, uint32_t count);
+
+    // Non-blocking drain of completed L-3 NVMe->RAM prefetches into CompactRamArena on main thread
+    // (1 atomic acquire load when nothing is ready). Returns number of experts admitted to RAM.
+    uint32_t drain_ready_l3_lookahead();
+
+    // Synchronous drain of any in-flight L-3 prefetch (called on vacate/reset/shutdown).
+    void cancel_and_drain_l3_lookahead() noexcept;
+
+    // Script A L-1 WarmList collector (strictly B <= max_l1_batch, default B <= 2):
+    // Filters predicted next-layer expert IDs to RAM-resident compact pointers for CPU L3 pre-warm.
+    uint32_t collect_l1_warm_records(uint32_t next_layer,
+                                     const int32_t* predicted_expert_ids,
+                                     uint32_t count,
+                                     uint32_t batch_size,
+                                     const uint8_t** out_records,
+                                     uint32_t max_out) noexcept;
+
+    const LookaheadConfig& lookahead_config() const noexcept { return lookahead_cfg_; }
+    const LookaheadStats& lookahead_stats() const noexcept { return lookahead_stats_; }
+
     // Carve `num_slots` contiguous unpinned tail VRAM slots for elastic KV/Indexer paging while
     // keeping at least `min_floor_slots` slots available for routed experts. Displaced VRAM
     // experts drop to `Ssd` (0 D2H), preserving `VRAM ∩ RAM ∩ SSD = ∅`.
@@ -535,6 +680,7 @@ public:
     }
     uint32_t carved_tail_slots() const noexcept { return carved_tail_slots_; }
     uint32_t ram_resident_count() const noexcept { return ram_arena_.live_count(); }
+    uint32_t vacated_vram_start() const noexcept { return vacated_vram_start_; }
     uint32_t vacated_vram_count() const noexcept { return vacated_vram_count_; }
     const CompactRamArena& ram_arena() const noexcept { return ram_arena_; }
     const TierStats& stats() const noexcept { return stats_; }
@@ -544,9 +690,12 @@ public:
     bool verify_invariants(std::string& err) const;
 
 private:
+    struct AsyncLookaheadWorker;
+
     bool evict_one_ram_victim(uint32_t min_class = 0u, bool allow_locked_fallback = true);
     bool evict_specific_ram_gid(uint32_t victim_gid);
     void bump_lrfu(uint32_t gid) noexcept;
+    void quiesce_warm_list() noexcept;
 
     TierManagerConfig cfg_{};
     uint32_t total_experts_{0u};
@@ -563,6 +712,8 @@ private:
     std::vector<uint8_t> vram_pinned_;
     std::vector<uint32_t> conv_hits_;
     std::vector<uint8_t> conv_seen_;
+    std::vector<double> session_hits_;
+    double session_hits_sum_{0.0};
     uint32_t vram_resident_{0u};
 
     // B7 LRFU policies (shared score array in vram_policy_.expert_lrfu; separate VRAM & RAM heaps).
@@ -589,9 +740,22 @@ private:
     std::vector<uint32_t> promo_popped_victims_;
 
     // 3-Tier prefill vacation state (`SlotLender(vacate_drop=true)`) and KV tail carving state.
+    uint32_t vacated_vram_start_{0u};
     uint32_t vacated_vram_count_{0u};
     uint32_t carved_tail_slots_{0u};
+    uint32_t refill_ssd_cap_override_{UINT32_MAX};
     std::vector<uint32_t> vacated_prior_gids_;
+
+    // Script A L-3 NVMe->RAM lookahead & L-1 WarmList state (strictly zero PCIe H2D DMA).
+    LookaheadConfig lookahead_cfg_{};
+    LookaheadStats lookahead_stats_{};
+    bool l3_active_{false};
+    float ssd_miss_ema_{0.0f};
+    uint32_t lookahead_rounds_observed_{0u};
+    std::unique_ptr<AsyncLookaheadWorker> l3_worker_;
+    WarmQuiesceFn warm_quiesce_fn_{nullptr};
+    void* warm_quiesce_ctx_{nullptr};
+    bool warm_list_dirty_{false};
 
     TierStats stats_{};
 };

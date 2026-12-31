@@ -9,9 +9,12 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cctype>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 
@@ -542,7 +545,8 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
                                  uint32_t inter_dim,
                                  uint32_t max_batch_experts,
                                  bool use_direct_io,
-                                 std::string& err) {
+                                 std::string& err,
+                                 uint32_t codec_threads) {
     close();
     if (shard_paths.empty() || total_experts == 0u || max_batch_experts == 0u) {
         err = "SafetensorsColdReader::init: invalid arguments";
@@ -633,18 +637,25 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
     }
 #endif
 
+    shard_paths_ = shard_paths;
     locs_.assign(total_experts, ExpertShardLoc{});
     io_reqs_.reserve(static_cast<size_t>(eff_batch) * 4u);
     eof_reqs_.reserve(static_cast<size_t>(eff_batch) * 4u);
+    aligned_spans_.reserve(static_cast<size_t>(eff_batch) * 4u);
     part_ptrs_.reserve(static_cast<size_t>(eff_batch) * 4u);
     raw_dst_ptrs_scratch_.reserve(eff_batch);
     const uint32_t hw = std::thread::hardware_concurrency();
-    const uint32_t total_threads = std::clamp<uint32_t>(hw > 2u ? (hw - 2u) : hw, 1u, 12u);
+    const uint32_t auto_threads = std::clamp<uint32_t>(hw > 2u ? (hw - 2u) : hw, 1u, 12u);
+    const uint32_t total_threads = (codec_threads > 0u) ? std::min<uint32_t>(codec_threads, 16u) : auto_threads;
     const uint32_t n_workers = (total_threads > 1u && eff_batch > 1u) ? (total_threads - 1u) : 0u;
     pool_ = std::make_unique<CodecPool>(n_workers);
     latent_dim_ = latent_dim;
     inter_dim_ = inter_dim;
     max_batch_ = eff_batch;
+    bytes_read_ = 0ull;
+    experts_read_ = 0ull;
+    coalesced_io_reqs_ = 0ull;
+    uncoalesced_io_spans_ = 0ull;
     open_ = true;
     return true;
 }
@@ -663,12 +674,14 @@ void SafetensorsColdReader::close() {
     }
     buffered_fds_.clear();
 #endif
+    shard_paths_.clear();
     shard_sizes_.clear();
     extensa::compat::aligned_free_bytes(aligned_scratch_);
     aligned_scratch_ = nullptr;
     locs_.clear();
     io_reqs_.clear();
     eof_reqs_.clear();
+    aligned_spans_.clear();
     part_ptrs_.clear();
     raw_dst_ptrs_scratch_.clear();
     open_ = false;
@@ -796,10 +809,36 @@ uint32_t SafetensorsColdReader::index_mistral5_archive(const SafeTensorsArchive&
     return indexed;
 }
 
-bool SafetensorsColdReader::read_raw_chunk_to_scratch(const uint32_t* gids, uint32_t chunk, std::string& err) {
+bool SafetensorsColdReader::read_raw_chunk_into_bank(const uint32_t* gids,
+                                                     uint32_t chunk,
+                                                     uint8_t* bank_base,
+                                                     size_t bank_bytes,
+                                                     std::vector<const uint8_t*>& out_part_ptrs,
+                                                     std::string& err) {
+    if (!open_) {
+        err = "SafetensorsColdReader not initialized";
+        return false;
+    }
+    if (chunk == 0u) {
+        out_part_ptrs.clear();
+        return true;
+    }
+    if (!gids || !bank_base || (reinterpret_cast<uintptr_t>(bank_base) & (kAlign - 1u)) != 0u) {
+        err = "SafetensorsColdReader::read_raw_chunk_into_bank: invalid or unaligned bank buffer";
+        return false;
+    }
+    if (chunk > max_batch_ || bank_bytes < static_cast<size_t>(chunk) * scratch_per_expert_) {
+        err = "SafetensorsColdReader::read_raw_chunk_into_bank: chunk exceeds bank capacity";
+        return false;
+    }
+
     io_reqs_.clear();
     eof_reqs_.clear();
-    part_ptrs_.resize(static_cast<size_t>(chunk) * 4u);
+    aligned_spans_.clear();
+    out_part_ptrs.assign(static_cast<size_t>(chunk) * 4u, nullptr);
+
+    size_t cursor = 0u;
+    uint64_t remaining_unmerged_bytes = 0ull;
 
     for (uint32_t i = 0u; i < chunk; ++i) {
         const uint32_t gid = gids[i];
@@ -809,9 +848,7 @@ bool SafetensorsColdReader::read_raw_chunk_to_scratch(const uint32_t* gids, uint
         }
         const ExpertShardLoc& loc = locs_[gid];
         const TensorSpan spans[4] = {loc.w1_nib, loc.w1_scale, loc.w2_nib, loc.w2_scale};
-        uint8_t* base = aligned_scratch_ + static_cast<size_t>(i) * scratch_per_expert_;
-        size_t part_off = 0u;
-        for (int p = 0; p < 4; ++p) {
+        for (uint32_t p = 0u; p < 4u; ++p) {
             const uint32_t shard_idx = spans[p].shard_index;
             const uint64_t raw_off = spans[p].file_offset;
             const uint32_t nbytes = spans[p].nbytes;
@@ -825,39 +862,101 @@ bool SafetensorsColdReader::read_raw_chunk_to_scratch(const uint32_t* gids, uint
                 return false;
             }
             const uint64_t aligned_off = align_down_u64(raw_off, kAlign);
-            const size_t head_skip = static_cast<size_t>(raw_off - aligned_off);
             const uint64_t aligned_end = align_up_u64(raw_off + nbytes, kAlign);
-            uint8_t* dst = base + part_off;
-            EXTENSA_ASSERT(head_skip + nbytes <= part_stride_[p]);
-            part_off += part_stride_[p];
 
             if (aligned_end <= shard_sizes_[shard_idx]) {
-                const uint32_t read_len = static_cast<uint32_t>(aligned_end - aligned_off);
-                EXTENSA_ASSERT(read_len <= part_stride_[p]);
-                IoReadReq r{};
-                r.file_index = shard_idx;
-                r.file_offset = aligned_off;
-                r.nbytes = read_len;
-                r.dst = dst;
-                io_reqs_.push_back(r);
-                part_ptrs_[i * 4u + p] = dst + head_skip;
-                bytes_read_ += read_len;
+                const uint64_t aligned_len = aligned_end - aligned_off;
+                EXTENSA_ASSERT(aligned_len <= part_stride_[p]);
+                aligned_spans_.push_back(AlignedSpan{i, p, shard_idx, raw_off, aligned_off, aligned_end, nbytes});
+                remaining_unmerged_bytes += aligned_len;
             } else {
                 // Span lies within final unpadded <4 KiB tail of shard: use buffered pread/ReadFile
                 // instead of O_DIRECT past EOF (avoids short io_uring read on real HF safetensors!).
+                const size_t eof_stride = align_up_sz(nbytes, kAlign);
+                EXTENSA_ASSERT(cursor + eof_stride <= bank_bytes);
+                uint8_t* dst = bank_base + cursor;
+                cursor += eof_stride;
                 eof_reqs_.push_back(EofReadReq{shard_idx, raw_off, nbytes, dst});
-                part_ptrs_[i * 4u + p] = dst;
+                out_part_ptrs[static_cast<size_t>(i) * 4u + p] = dst;
                 bytes_read_ += nbytes;
             }
         }
     }
 
-    // Submit all 4K-aligned SQEs in ONE batched io_uring / IOCP call, then finish any unpadded EOF tail spans.
+    // Sort 4 KiB-aligned spans by (shard, offset) and coalesce adjacent/overlapping spans into large
+    // sequential O_DIRECT reads (reducing 4-SQE/expert overhead while keeping strict bank_bytes bounds).
+    if (!aligned_spans_.empty()) {
+        std::sort(aligned_spans_.begin(), aligned_spans_.end(), [](const AlignedSpan& a, const AlignedSpan& b) {
+            if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
+            if (a.aligned_off != b.aligned_off) return a.aligned_off < b.aligned_off;
+            return a.aligned_end < b.aligned_end;
+        });
+
+        size_t s_idx = 0u;
+        const size_t n_spans = aligned_spans_.size();
+        while (s_idx < n_spans) {
+            const AlignedSpan& first = aligned_spans_[s_idx];
+            const uint32_t run_shard = first.shard_idx;
+            const uint64_t run_off = first.aligned_off;
+            uint64_t run_end = first.aligned_end;
+            const uint64_t first_len = first.aligned_end - first.aligned_off;
+            remaining_unmerged_bytes -= first_len;
+
+            size_t run_last = s_idx;
+            while (run_last + 1u < n_spans) {
+                const AlignedSpan& cand = aligned_spans_[run_last + 1u];
+                if (cand.shard_idx != run_shard) break;
+                if (cand.aligned_off > run_end + kCoalesceMaxGap) break;
+                const uint64_t new_end = std::max(run_end, cand.aligned_end);
+                const uint64_t new_len = new_end - run_off;
+                if (new_len > kCoalesceMaxReadBytes) break;
+                const uint64_t cand_len = cand.aligned_end - cand.aligned_off;
+                if (static_cast<uint64_t>(cursor) + new_len + (remaining_unmerged_bytes - cand_len) >
+                    static_cast<uint64_t>(bank_bytes)) {
+                    break;
+                }
+                run_end = new_end;
+                remaining_unmerged_bytes -= cand_len;
+                ++run_last;
+            }
+
+            const uint64_t run_len = run_end - run_off;
+            EXTENSA_ASSERT((run_len & (kAlign - 1ull)) == 0ull);
+            EXTENSA_ASSERT(cursor + static_cast<size_t>(run_len) <= bank_bytes);
+            uint8_t* run_dst = bank_base + cursor;
+            cursor += static_cast<size_t>(run_len);
+
+            IoReadReq r{};
+            r.file_index = run_shard;
+            r.file_offset = run_off;
+            r.nbytes = static_cast<uint32_t>(run_len);
+            r.dst = run_dst;
+            io_reqs_.push_back(r);
+            bytes_read_ += run_len;
+
+            for (size_t k = s_idx; k <= run_last; ++k) {
+                const AlignedSpan& sp = aligned_spans_[k];
+                const size_t rel = static_cast<size_t>(sp.raw_off - run_off);
+                EXTENSA_ASSERT(rel + sp.nbytes <= run_len);
+                out_part_ptrs[static_cast<size_t>(sp.expert_idx) * 4u + sp.part_idx] = run_dst + rel;
+            }
+            s_idx = run_last + 1u;
+        }
+        coalesced_io_reqs_ += io_reqs_.size();
+        uncoalesced_io_spans_ += n_spans;
+    }
+
+    // Submit all coalesced 4K-aligned SQEs in ONE batched io_uring / IOCP call, then finish any EOF tail spans.
     if (!io_reqs_.empty() && !store_.read_batch(io_reqs_.data(), io_reqs_.size(), err)) return false;
     for (const EofReadReq& er : eof_reqs_) {
         if (!read_eof_span_buffered(er.shard_index, er.offset, er.nbytes, er.dst, err)) return false;
     }
+    experts_read_ += chunk;
     return true;
+}
+
+bool SafetensorsColdReader::read_raw_chunk_to_scratch(const uint32_t* gids, uint32_t chunk, std::string& err) {
+    return read_raw_chunk_into_bank(gids, chunk, aligned_scratch_, scratch_bank_bytes(), part_ptrs_, err);
 }
 
 bool SafetensorsColdReader::fetch_and_compact_batch(const uint32_t* gids,
@@ -900,7 +999,6 @@ bool SafetensorsColdReader::fetch_and_compact_batch(const uint32_t* gids,
             err = "SafetensorsColdReader: compact_mxfp4_encode_parts failed";
             return false;
         }
-        experts_read_ += chunk;
         done += chunk;
     }
     return true;
@@ -953,7 +1051,6 @@ bool SafetensorsColdReader::fetch_raw_canonical_ptrs(const uint32_t* gids,
         } else {
             for (uint32_t i = 0u; i < chunk; ++i) copy_one(i);
         }
-        experts_read_ += chunk;
         done += chunk;
     }
     return true;
@@ -1200,8 +1297,188 @@ bool HotEmbeddingCache::prefetch_rows(const uint32_t* token_ids, uint32_t count,
 }
 
 // ============================================================================
-// 4. ExpertTierManager (Exclusive VRAM ∩ Compact-RAM ∩ SSD = ∅)
+// 4. Domain Warm-Profile Helpers & Exclusive 3-Tier ExpertTierManager
 // ============================================================================
+
+std::string sanitize_warm_domain(std::string_view domain) {
+    if (domain.empty() || domain.size() > 48u) return {};
+    std::string out;
+    out.reserve(domain.size());
+    for (char c : domain) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc >= 'A' && uc <= 'Z') {
+            out.push_back(static_cast<char>(uc - 'A' + 'a'));
+        } else if ((uc >= 'a' && uc <= 'z') || (uc >= '0' && uc <= '9') || c == '-' || c == '_') {
+            out.push_back(c);
+        } else {
+            // Fail closed on '/', '\\', '.', "..", NUL, whitespace, or control chars.
+            return {};
+        }
+    }
+    return out;
+}
+
+std::string resolve_domain_warm_profile_path(const std::string& base_path, std::string_view domain) {
+    const std::string clean = sanitize_warm_domain(domain);
+    if (clean.empty() || base_path.empty()) return base_path;
+    namespace fs = std::filesystem;
+    const fs::path p(base_path);
+    if (p.parent_path().filename() != "warm-cache" || p.extension() != ".bin") {
+        return base_path;
+    }
+    const std::string stem = p.stem().string();
+    if (stem.empty()) return base_path;
+    return (p.parent_path() / (stem + "-" + clean + ".bin")).string();
+}
+
+LookaheadConfig read_lookahead_config_from_env() {
+    LookaheadConfig cfg{};
+    if (const char* env = std::getenv("EXTENSA_M5_NVME_LOOKAHEAD")) {
+        std::string v(env);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v == "0" || v == "off" || v == "false" || v == "no") {
+            cfg.mode = LookaheadMode::Off;
+        } else if (v == "1" || v == "on" || v == "true" || v == "yes" || v == "force") {
+            cfg.mode = LookaheadMode::ForceOn;
+        } else {
+            cfg.mode = LookaheadMode::Auto;
+        }
+    }
+    if (const char* env = std::getenv("EXTENSA_M5_L1_WARMLIST")) {
+        std::string v(env);
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v == "0" || v == "off" || v == "false" || v == "no") {
+            cfg.l1_warmlist_enabled = false;
+        } else if (v == "1" || v == "on" || v == "true" || v == "yes") {
+            cfg.l1_warmlist_enabled = true;
+        }
+    }
+    return cfg;
+}
+
+struct ExpertTierManager::AsyncLookaheadWorker {
+    enum class State : uint8_t { Idle = 0, Pending = 1, Running = 2, Ready = 3 };
+
+    SafetensorsColdReader reader;
+    std::vector<uint32_t> req_gids;
+    std::vector<std::vector<uint8_t>> staged_bufs;
+    std::vector<uint8_t*> staged_ptrs;
+    std::vector<size_t> staged_bytes;
+    uint32_t max_batch{8u};
+    uint32_t req_count{0u};
+    uint32_t ready_count{0u};
+    uint64_t ready_bytes_read{0ull};
+
+    std::atomic<uint8_t> state{static_cast<uint8_t>(State::Idle)};
+    bool stop{false};
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_idle;
+    std::thread th;
+
+    ~AsyncLookaheadWorker() { shutdown(); }
+
+    bool init(const SafetensorsColdReader& src, uint32_t batch_cap, std::string& err) {
+        shutdown();
+        if (!src.is_open() || src.shard_paths().empty()) {
+            err = "AsyncLookaheadWorker::init: source SafetensorsColdReader not open";
+            return false;
+        }
+        max_batch = std::clamp<uint32_t>(batch_cap, 1u, 16u);
+        const uint32_t total_exp = static_cast<uint32_t>(src.locations().size());
+        if (!reader.init(src.shard_paths(), total_exp, src.latent_dim(), src.inter_dim(),
+                         max_batch, src.direct_io(), err, /*codec_threads=*/1u)) {
+            return false;
+        }
+        for (uint32_t gid = 0u; gid < total_exp; ++gid) {
+            if (src.location(gid).valid()) {
+                reader.register_expert(gid, src.location(gid));
+            }
+        }
+        const size_t max_rec = extensa::ops::compact_mxfp4_max_bytes(src.latent_dim(), src.inter_dim());
+        req_gids.resize(max_batch, 0u);
+        staged_bufs.assign(max_batch, std::vector<uint8_t>(max_rec));
+        staged_ptrs.resize(max_batch, nullptr);
+        staged_bytes.assign(max_batch, 0u);
+        for (uint32_t i = 0u; i < max_batch; ++i) staged_ptrs[i] = staged_bufs[i].data();
+        req_count = 0u;
+        ready_count = 0u;
+        ready_bytes_read = 0ull;
+        stop = false;
+        state.store(static_cast<uint8_t>(State::Idle), std::memory_order_release);
+        th = std::thread([this]() { loop(); });
+        return true;
+    }
+
+    void shutdown() noexcept {
+        if (th.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv_work.notify_all();
+            th.join();
+        }
+        reader.close();
+        req_count = 0u;
+        ready_count = 0u;
+        ready_bytes_read = 0ull;
+        state.store(static_cast<uint8_t>(State::Idle), std::memory_order_release);
+    }
+
+    void cancel_and_drain() noexcept {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_idle.wait(lk, [&]() {
+            const uint8_t s = state.load(std::memory_order_acquire);
+            return s == static_cast<uint8_t>(State::Idle) || s == static_cast<uint8_t>(State::Ready);
+        });
+        req_count = 0u;
+        ready_count = 0u;
+        ready_bytes_read = 0ull;
+        state.store(static_cast<uint8_t>(State::Idle), std::memory_order_release);
+    }
+
+    void loop() {
+        while (true) {
+            uint32_t cnt = 0u;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_work.wait(lk, [&]() {
+                    return stop || state.load(std::memory_order_acquire) == static_cast<uint8_t>(State::Pending);
+                });
+                if (stop) break;
+                cnt = req_count;
+                state.store(static_cast<uint8_t>(State::Running), std::memory_order_release);
+            }
+            const uint64_t b0 = reader.total_bytes_read();
+            std::string werr;
+            const bool ok = (cnt > 0u) &&
+                            reader.fetch_and_compact_batch(req_gids.data(), cnt, staged_ptrs.data(),
+                                                           staged_bufs[0].size(), staged_bytes.data(), werr);
+            const uint64_t bdelta = reader.total_bytes_read() - b0;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (stop) {
+                    ready_count = 0u;
+                    ready_bytes_read = 0ull;
+                    state.store(static_cast<uint8_t>(State::Idle), std::memory_order_release);
+                    cv_idle.notify_all();
+                    break;
+                }
+                ready_count = ok ? cnt : 0u;
+                ready_bytes_read = ok ? bdelta : 0ull;
+                state.store(static_cast<uint8_t>(ok ? State::Ready : State::Idle), std::memory_order_release);
+                cv_idle.notify_all();
+            }
+        }
+    }
+};
+
+ExpertTierManager::ExpertTierManager() = default;
+
+ExpertTierManager::~ExpertTierManager() {
+    stop_l3_lookahead_prefetcher();
+}
 
 uint64_t ExpertTierManager::compute_ram_arena_budget(uint32_t total_experts,
                                                      uint32_t vram_slots,
@@ -1250,6 +1527,8 @@ bool ExpertTierManager::init(const TierManagerConfig& cfg, std::string& err) {
     vram_pinned_.assign(total_experts_, 0u);
     conv_hits_.assign(total_experts_, 0u);
     conv_seen_.assign(total_experts_, 0u);
+    session_hits_.assign(total_experts_, 0.0);
+    session_hits_sum_ = 0.0;
     vram_resident_ = 0u;
 
     vram_policy_.reset(total_experts_, cfg.vram_slots);
@@ -1269,14 +1548,24 @@ bool ExpertTierManager::init(const TierManagerConfig& cfg, std::string& err) {
     promo_cands_.reserve(total_experts_);
     promo_empty_slots_.reserve(std::max(cfg.steady_promote_moves, cfg.burst_promote_moves));
     promo_popped_victims_.reserve(std::max(cfg.steady_promote_moves, cfg.burst_promote_moves));
+    vacated_vram_start_ = 0u;
     vacated_vram_count_ = 0u;
     carved_tail_slots_ = 0u;
+    refill_ssd_cap_override_ = UINT32_MAX;
     vacated_prior_gids_.clear();
+    lookahead_cfg_ = LookaheadConfig{};
+    lookahead_stats_ = LookaheadStats{};
+    l3_active_ = false;
+    ssd_miss_ema_ = 0.0f;
+    lookahead_rounds_observed_ = 0u;
+    warm_list_dirty_ = false;
     stats_ = TierStats{};
     return true;
 }
 
 void ExpertTierManager::reset() {
+    stop_l3_lookahead_prefetcher();
+    quiesce_warm_list();
     ram_arena_.release();
     tier_.clear();
     vram_slot_.clear();
@@ -1285,6 +1574,8 @@ void ExpertTierManager::reset() {
     vram_pinned_.clear();
     conv_hits_.clear();
     conv_seen_.clear();
+    session_hits_.clear();
+    session_hits_sum_ = 0.0;
     ram_resident_gids_.clear();
     gid_to_ram_pos_.clear();
     gid_last_hit_round_.clear();
@@ -1293,8 +1584,15 @@ void ExpertTierManager::reset() {
     vacated_prior_gids_.clear();
     total_experts_ = 0u;
     vram_resident_ = 0u;
+    vacated_vram_start_ = 0u;
     vacated_vram_count_ = 0u;
     carved_tail_slots_ = 0u;
+    refill_ssd_cap_override_ = UINT32_MAX;
+    lookahead_stats_ = LookaheadStats{};
+    l3_active_ = false;
+    ssd_miss_ema_ = 0.0f;
+    lookahead_rounds_observed_ = 0u;
+    warm_list_dirty_ = false;
     stats_ = TierStats{};
 }
 
@@ -1360,6 +1658,165 @@ void ExpertTierManager::export_warm_ranking(std::vector<uint32_t>& out_asc_gids,
     });
 }
 
+void ExpertTierManager::record_prefill_hits(std::span<const uint32_t> prompt_hits, double weight) noexcept {
+    if (!(weight > 0.0) || session_hits_.empty()) return;
+    const size_t n = std::min<size_t>(prompt_hits.size(), session_hits_.size());
+    for (size_t g = 0u; g < n; ++g) {
+        if (prompt_hits[g] > 0u) {
+            const double delta = static_cast<double>(prompt_hits[g]) * weight;
+            session_hits_[g] += delta;
+            session_hits_sum_ += delta;
+        }
+    }
+}
+
+void ExpertTierManager::rank_warm_profile_experts(const WarmProfileV2::Loaded& loaded,
+                                                  uint32_t num_slots,
+                                                  std::vector<uint32_t>& out_desc_gids) {
+    out_desc_gids.clear();
+    if (num_slots == 0u || loaded.format == WarmProfileV2::Format::None) return;
+
+    std::vector<uint8_t> seen(num_slots, 0u);
+    if ((loaded.format == WarmProfileV2::Format::Exwp0002 || loaded.format == WarmProfileV2::Format::Exwp0001) &&
+        !loaded.scores.empty()) {
+        // Assign optional tie-break rank from lru_order (higher = hotter).
+        std::vector<uint32_t> lru_rank(num_slots, 0u);
+        for (size_t r = 0u; r < loaded.lru_order.size(); ++r) {
+            const uint32_t id = loaded.lru_order[r];
+            if (id < num_slots) lru_rank[id] = static_cast<uint32_t>(r + 1u);
+        }
+        const uint32_t n_sc = static_cast<uint32_t>(std::min<size_t>(loaded.scores.size(), num_slots));
+        out_desc_gids.reserve(num_slots);
+        for (uint32_t g = 0u; g < n_sc; ++g) {
+            if (std::isfinite(loaded.scores[g]) && loaded.scores[g] > 0.0f) {
+                out_desc_gids.push_back(g);
+                seen[g] = 1u;
+            }
+        }
+        std::sort(out_desc_gids.begin(), out_desc_gids.end(), [&](uint32_t a, uint32_t b) {
+            if (loaded.scores[a] != loaded.scores[b]) return loaded.scores[a] > loaded.scores[b];
+            if (lru_rank[a] != lru_rank[b]) return lru_rank[a] > lru_rank[b];
+            return a < b;
+        });
+        for (size_t j = loaded.lru_order.size(); j-- > 0u;) {
+            const uint32_t id = loaded.lru_order[j];
+            if (id < num_slots && !seen[id]) {
+                seen[id] = 1u;
+                out_desc_gids.push_back(id);
+            }
+        }
+        return;
+    }
+
+    // Legacy M5LW format: lru_order is coldest -> hottest, so walk backwards.
+    out_desc_gids.reserve(loaded.lru_order.size());
+    for (size_t j = loaded.lru_order.size(); j-- > 0u;) {
+        const uint32_t id = loaded.lru_order[j];
+        if (id < num_slots && !seen[id]) {
+            seen[id] = 1u;
+            out_desc_gids.push_back(id);
+        }
+    }
+}
+
+bool ExpertTierManager::preload_compact_ram_parallel(SafetensorsColdReader& cold_reader,
+                                                     const uint32_t* ram_gids,
+                                                     uint32_t count,
+                                                     uint32_t& out_admitted,
+                                                     std::string& err) {
+    out_admitted = 0u;
+    if (count == 0u) return true;
+    if (!cold_reader.is_open() || !ram_gids) {
+        err = "ExpertTierManager::preload_compact_ram_parallel: reader not open or null gids";
+        return false;
+    }
+    const uint32_t batch_cap = std::min<uint32_t>(cold_reader.max_batch(), 31u);
+    if (batch_cap == 0u) return true;
+
+    const size_t bank_bytes = cold_reader.scratch_per_expert_bytes() * static_cast<size_t>(batch_cap);
+    const size_t max_rec = extensa::ops::compact_mxfp4_max_bytes(cfg_.latent_dim, cfg_.inter_dim);
+    uint8_t* bank0 = static_cast<uint8_t*>(extensa::compat::aligned_alloc_bytes(4096u, bank_bytes));
+    uint8_t* bank1 = static_cast<uint8_t*>(extensa::compat::aligned_alloc_bytes(4096u, bank_bytes));
+    struct BankGuard {
+        uint8_t* a;
+        uint8_t* b;
+        ~BankGuard() {
+            extensa::compat::aligned_free_bytes(a);
+            extensa::compat::aligned_free_bytes(b);
+        }
+    } bank_guard{bank0, bank1};
+    if (!bank0 || !bank1) {
+        err = "ExpertTierManager::preload_compact_ram_parallel: failed to allocate aligned banks";
+        return false;
+    }
+
+    uint8_t* banks[2] = {bank0, bank1};
+    std::vector<const uint8_t*> part_ptrs[2];
+    std::vector<std::vector<uint8_t>> comp_bufs(batch_cap, std::vector<uint8_t>(max_rec));
+    std::vector<size_t> comp_bytes(batch_cap, 0u);
+
+    const uint64_t bytes_before = cold_reader.total_bytes_read();
+    uint32_t cur_off = 0u;
+    uint32_t cur_cnt = std::min<uint32_t>(batch_cap, count);
+    uint32_t cur_bank = 0u;
+    if (!cold_reader.read_raw_chunk_into_bank(ram_gids + cur_off, cur_cnt, banks[cur_bank], bank_bytes,
+                                              part_ptrs[cur_bank], err)) {
+        return false;
+    }
+
+    bool arena_full = false;
+    while (cur_cnt > 0u) {
+        const uint32_t next_off = cur_off + cur_cnt;
+        const uint32_t next_cnt = (!arena_full && next_off < count) ? std::min<uint32_t>(batch_cap, count - next_off) : 0u;
+        const uint32_t next_bank = cur_bank ^ 1u;
+
+        std::atomic<bool> enc_failed{false};
+        const auto& cur_parts = part_ptrs[cur_bank];
+        auto encode_one = [&](uint32_t idx) {
+            const size_t enc = extensa::ops::compact_mxfp4_encode_parts(
+                cur_parts[static_cast<size_t>(idx) * 4u + 0u], cur_parts[static_cast<size_t>(idx) * 4u + 1u],
+                cur_parts[static_cast<size_t>(idx) * 4u + 2u], cur_parts[static_cast<size_t>(idx) * 4u + 3u],
+                cfg_.latent_dim, cfg_.inter_dim, comp_bufs[idx].data(), comp_bufs[idx].size());
+            if (enc == 0u) enc_failed.store(true, std::memory_order_relaxed);
+            comp_bytes[idx] = enc;
+        };
+
+        bool next_io_ok = true;
+        if (next_cnt > 0u) {
+            struct AsyncWaitGuard {
+                SafetensorsColdReader& r;
+                ~AsyncWaitGuard() { r.wait_parallel_async(); }
+            };
+            cold_reader.launch_parallel_async(cur_cnt, encode_one);
+            AsyncWaitGuard wait_guard{cold_reader};
+            next_io_ok = cold_reader.read_raw_chunk_into_bank(ram_gids + next_off, next_cnt, banks[next_bank],
+                                                              bank_bytes, part_ptrs[next_bank], err);
+        } else {
+            cold_reader.parallel_for(cur_cnt, encode_one);
+        }
+        if (!next_io_ok) return false;
+        if (enc_failed.load(std::memory_order_relaxed)) {
+            err = "ExpertTierManager::preload_compact_ram_parallel: compact encode failed";
+            return false;
+        }
+
+        for (uint32_t i = 0u; i < cur_cnt; ++i) {
+            if (!try_admit_initial_ram(ram_gids[cur_off + i], comp_bufs[i].data(), comp_bytes[i])) {
+                arena_full = true;
+                break;
+            }
+            ++out_admitted;
+        }
+        if (arena_full) break;
+        cur_off = next_off;
+        cur_cnt = next_cnt;
+        cur_bank = next_bank;
+    }
+
+    stats_.ssd_bytes_read += (cold_reader.total_bytes_read() - bytes_before);
+    return true;
+}
+
 bool ExpertTierManager::load_initial_ram_from_parts(uint32_t gid,
                                                     const uint8_t* w1_nib,
                                                     const uint8_t* w1_scale,
@@ -1413,9 +1870,18 @@ void ExpertTierManager::begin_round(uint32_t round_id) noexcept {
 void ExpertTierManager::bump_lrfu(uint32_t gid) noexcept {
     vram_policy_.expert_lrfu[gid] += static_cast<float>(vram_policy_.inv_decay);
     gid_last_hit_round_[gid] = current_round_;
+    session_hits_[gid] += 1.0;
+    session_hits_sum_ += 1.0;
     if (conv_seen_[gid] == 0u) {
         conv_seen_[gid] = 1u;
         conv_hits_[gid]++;
+    }
+}
+
+void ExpertTierManager::quiesce_warm_list() noexcept {
+    if (warm_list_dirty_ && warm_quiesce_fn_) {
+        warm_quiesce_fn_(warm_quiesce_ctx_);
+        warm_list_dirty_ = false;
     }
 }
 
@@ -1464,6 +1930,7 @@ bool ExpertTierManager::evict_specific_ram_gid(uint32_t victim_gid) {
     const int32_t rpos = gid_to_ram_pos_[victim_gid];
     if (rpos < 0 || static_cast<size_t>(rpos) >= ram_resident_gids_.size()) return false;
 
+    quiesce_warm_list();
     ram_arena_.free_slot(ram_handle_[victim_gid]);
     ram_handle_[victim_gid] = CompactRamArena::kInvalidSlot;
     tier_[victim_gid] = ExpertTier::Ssd;
@@ -1720,6 +2187,7 @@ bool ExpertTierManager::commit_promotion(const PromotionMove& move,
     if (cur_ev >= 0 && vram_pinned_[static_cast<uint32_t>(cur_ev)]) return false;
 
     // 1. Remove promoted expert from CompactRamArena FIRST (frees space if evict_gid returns to RAM!).
+    quiesce_warm_list();
     const uint32_t old_handle = ram_handle_[move.promote_gid];
     ram_arena_.free_slot(old_handle);
     ram_handle_[move.promote_gid] = CompactRamArena::kInvalidSlot;
@@ -1766,15 +2234,28 @@ bool ExpertTierManager::commit_promotion(const PromotionMove& move,
 
 uint32_t ExpertTierManager::vacate_vram_prefix(uint32_t count, bool vacate_drop) {
     if (vacated_vram_count_ > 0u) return vacated_vram_count_;
-    const uint32_t limit = std::min(count, active_vram_slots());
+    cancel_and_drain_l3_lookahead();
+    const uint32_t active = active_vram_slots();
+    // Skip any contiguous pinned slots at the VRAM prefix [0 .. start) so pinned slots stay intact
+    // while elastic KV carving keeps ownership of the unpinned VRAM tail.
+    uint32_t start = 0u;
+    while (start < active) {
+        const int32_t g = vram_slot_to_gid_[start];
+        if (g >= 0 && vram_pinned_[static_cast<uint32_t>(g)] != 0u) {
+            ++start;
+        } else {
+            break;
+        }
+    }
+    const uint32_t limit = std::min(start + count, active);
     vacated_prior_gids_.clear();
     uint32_t vacated = 0u;
 
-    for (uint32_t s = 0u; s < limit; ++s) {
+    for (uint32_t s = start; s < limit; ++s) {
         const int32_t g = vram_slot_to_gid_[s];
         if (g >= 0) {
             const uint32_t gid = static_cast<uint32_t>(g);
-            if (vram_pinned_[gid]) break;  // Stop before pinned tail slots (e.g. MTP)!
+            if (vram_pinned_[gid]) break;  // Stop before any pinned slot!
             vram_policy_.remove(s, vram_slot_to_gid_, vram_policy_.expert_lrfu);
             vram_slot_[gid] = -1;
             vram_slot_to_gid_[s] = -1;
@@ -1785,6 +2266,7 @@ uint32_t ExpertTierManager::vacate_vram_prefix(uint32_t count, bool vacate_drop)
         }
         ++vacated;
     }
+    vacated_vram_start_ = start;
     vacated_vram_count_ = vacated;
     return vacated;
 }
@@ -1816,12 +2298,13 @@ void ExpertTierManager::plan_post_ingest_refill(std::span<const uint32_t> prompt
         return a.in_ram && !b.in_ram;
     });
 
-    uint32_t slot = 0u;
+    const uint32_t slot_end = std::min<uint32_t>(vacated_vram_start_ + vacated_vram_count_, active_vram_slots());
+    uint32_t slot = vacated_vram_start_;
     uint32_t ssd_used = 0u;
     // Pass 1: assign top-ranked experts respecting `max_ssd_reads` cap (so TTFT stays fast!).
     for (const Ranked& r : pool) {
-        while (slot < vacated_vram_count_ && vram_slot_to_gid_[slot] >= 0) ++slot;
-        if (slot >= vacated_vram_count_) break;
+        while (slot < slot_end && vram_slot_to_gid_[slot] >= 0) ++slot;
+        if (slot >= slot_end) break;
         if (!r.in_ram) {
             if (ssd_used >= max_ssd_reads) continue;
             ++ssd_used;
@@ -1837,6 +2320,7 @@ bool ExpertTierManager::commit_post_ingest_refill(const PostIngestRefillItem& it
     if (vram_slot_to_gid_[item.vram_slot] >= 0 || tier_[item.gid] == ExpertTier::Vram) return false;
 
     if (tier_[item.gid] == ExpertTier::Ram) {
+        quiesce_warm_list();
         ram_arena_.free_slot(ram_handle_[item.gid]);
         ram_handle_[item.gid] = CompactRamArena::kInvalidSlot;
         const int32_t rpos = gid_to_ram_pos_[item.gid];
@@ -1859,8 +2343,182 @@ bool ExpertTierManager::commit_post_ingest_refill(const PostIngestRefillItem& it
 }
 
 void ExpertTierManager::finish_post_ingest_refill() noexcept {
+    vacated_vram_start_ = 0u;
     vacated_vram_count_ = 0u;
+    refill_ssd_cap_override_ = UINT32_MAX;
     vacated_prior_gids_.clear();
+}
+
+void ExpertTierManager::configure_lookahead(const LookaheadConfig& lcfg) noexcept {
+    lookahead_cfg_ = lcfg;
+    if (lookahead_cfg_.mode == LookaheadMode::Off) {
+        l3_active_ = false;
+    } else if (lookahead_cfg_.mode == LookaheadMode::ForceOn) {
+        l3_active_ = true;
+    } else {
+        l3_active_ = false;
+    }
+    ssd_miss_ema_ = 0.0f;
+    lookahead_rounds_observed_ = 0u;
+}
+
+bool ExpertTierManager::init_l3_lookahead_prefetcher(const SafetensorsColdReader& cold_reader, std::string& err) {
+    stop_l3_lookahead_prefetcher();
+    if (lookahead_cfg_.mode == LookaheadMode::Off) return true;
+    auto worker = std::make_unique<AsyncLookaheadWorker>();
+    if (!worker->init(cold_reader, lookahead_cfg_.max_l3_batch, err)) {
+        return false;
+    }
+    l3_worker_ = std::move(worker);
+    return true;
+}
+
+void ExpertTierManager::stop_l3_lookahead_prefetcher() noexcept {
+    if (l3_worker_) {
+        l3_worker_->shutdown();
+        l3_worker_.reset();
+    }
+}
+
+void ExpertTierManager::observe_round_ssd_misses(uint32_t ssd_misses, uint32_t tokens) noexcept {
+    const uint32_t denom = std::max<uint32_t>(1u, tokens);
+    const float rate = static_cast<float>(ssd_misses) / static_cast<float>(denom);
+    const float alpha = std::clamp(lookahead_cfg_.ema_alpha, 0.01f, 1.0f);
+    if (lookahead_rounds_observed_ == 0u) {
+        ssd_miss_ema_ = rate;
+    } else {
+        ssd_miss_ema_ = (1.0f - alpha) * ssd_miss_ema_ + alpha * rate;
+    }
+    ++lookahead_rounds_observed_;
+
+    if (lookahead_cfg_.mode == LookaheadMode::Off) {
+        l3_active_ = false;
+        return;
+    }
+    if (lookahead_cfg_.mode == LookaheadMode::ForceOn) {
+        l3_active_ = true;
+        return;
+    }
+    // Hysteresis gate: ON strictly > 5.0 SSD misses/tok, OFF strictly < 3.0 SSD misses/tok.
+    if (!l3_active_ && ssd_miss_ema_ > lookahead_cfg_.on_ssd_misses_per_tok) {
+        l3_active_ = true;
+        ++lookahead_stats_.l3_activations;
+    } else if (l3_active_ && ssd_miss_ema_ < lookahead_cfg_.off_ssd_misses_per_tok) {
+        l3_active_ = false;
+        ++lookahead_stats_.l3_deactivations;
+    }
+}
+
+uint32_t ExpertTierManager::drain_ready_l3_lookahead() {
+    if (!l3_worker_) return 0u;
+    if (l3_worker_->state.load(std::memory_order_acquire) !=
+        static_cast<uint8_t>(AsyncLookaheadWorker::State::Ready)) {
+        return 0u;
+    }
+    uint32_t admitted = 0u;
+    const uint32_t cnt = l3_worker_->ready_count;
+    stats_.ssd_bytes_read += l3_worker_->ready_bytes_read;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        const uint32_t gid = l3_worker_->req_gids[i];
+        if (gid >= total_experts_ || tier_[gid] != ExpertTier::Ssd) continue;
+        const size_t enc = l3_worker_->staged_bytes[i];
+        if (enc == 0u) continue;
+        if (admit_compact_to_ram(gid, l3_worker_->staged_ptrs[i], enc) != CompactRamArena::kInvalidSlot) {
+            ++admitted;
+            ++lookahead_stats_.l3_admitted_ram;
+        }
+    }
+    l3_worker_->ready_count = 0u;
+    l3_worker_->ready_bytes_read = 0ull;
+    l3_worker_->state.store(static_cast<uint8_t>(AsyncLookaheadWorker::State::Idle), std::memory_order_release);
+    return admitted;
+}
+
+uint32_t ExpertTierManager::submit_l3_lookahead(uint32_t target_layer, const int32_t* pred_ids, uint32_t count) {
+    if (!l3_active_ || !l3_worker_ || !pred_ids || count == 0u || target_layer >= cfg_.geom.num_layers) {
+        return 0u;
+    }
+    // Admit any previously completed batch first so we free the single-slot worker immediately.
+    const uint8_t cur_state = l3_worker_->state.load(std::memory_order_acquire);
+    if (cur_state == static_cast<uint8_t>(AsyncLookaheadWorker::State::Ready)) {
+        (void)drain_ready_l3_lookahead();
+    } else if (cur_state != static_cast<uint8_t>(AsyncLookaheadWorker::State::Idle)) {
+        ++lookahead_stats_.l3_skipped_busy;
+        return 0u;
+    }
+
+    const uint32_t scan_n = std::min<uint32_t>(count, lookahead_cfg_.max_l3_candidates);
+    const uint32_t batch_cap = std::min<uint32_t>(lookahead_cfg_.max_l3_batch, l3_worker_->max_batch);
+    uint32_t n_sub = 0u;
+    for (uint32_t i = 0u; i < scan_n && n_sub < batch_cap; ++i) {
+        const int32_t eid = pred_ids[i];
+        if (eid < 0 || static_cast<uint32_t>(eid) >= cfg_.geom.experts_per_layer) continue;
+        const uint32_t gid = cfg_.geom.gid(target_layer, static_cast<uint32_t>(eid));
+        if (gid >= total_experts_ || tier_[gid] != ExpertTier::Ssd) continue;
+        bool dup = false;
+        for (uint32_t j = 0u; j < n_sub; ++j) {
+            if (l3_worker_->req_gids[j] == gid) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) l3_worker_->req_gids[n_sub++] = gid;
+    }
+    if (n_sub == 0u) return 0u;
+
+    {
+        std::lock_guard<std::mutex> lk(l3_worker_->mu);
+        l3_worker_->req_count = n_sub;
+        l3_worker_->ready_count = 0u;
+        l3_worker_->ready_bytes_read = 0ull;
+        l3_worker_->state.store(static_cast<uint8_t>(AsyncLookaheadWorker::State::Pending), std::memory_order_release);
+    }
+    l3_worker_->cv_work.notify_one();
+    ++lookahead_stats_.l3_submits;
+    lookahead_stats_.l3_candidates_ssd += n_sub;
+    return n_sub;
+}
+
+void ExpertTierManager::cancel_and_drain_l3_lookahead() noexcept {
+    if (l3_worker_) l3_worker_->cancel_and_drain();
+}
+
+uint32_t ExpertTierManager::collect_l1_warm_records(uint32_t next_layer,
+                                                    const int32_t* predicted_expert_ids,
+                                                    uint32_t count,
+                                                    uint32_t batch_size,
+                                                    const uint8_t** out_records,
+                                                    uint32_t max_out) noexcept {
+    if (!lookahead_cfg_.l1_warmlist_enabled || batch_size == 0u || batch_size > lookahead_cfg_.max_l1_batch ||
+        !predicted_expert_ids || !out_records || count == 0u || max_out == 0u ||
+        next_layer >= cfg_.geom.num_layers) {
+        return 0u;
+    }
+    const uint32_t scan_n = std::min<uint32_t>(count, lookahead_cfg_.max_l1_warm);
+    const uint32_t cap = std::min<uint32_t>(max_out, lookahead_cfg_.max_l1_warm);
+    uint32_t out_n = 0u;
+    for (uint32_t i = 0u; i < scan_n && out_n < cap; ++i) {
+        const int32_t eid = predicted_expert_ids[i];
+        if (eid < 0 || static_cast<uint32_t>(eid) >= cfg_.geom.experts_per_layer) continue;
+        const uint32_t gid = cfg_.geom.gid(next_layer, static_cast<uint32_t>(eid));
+        if (gid >= total_experts_ || tier_[gid] != ExpertTier::Ram) continue;
+        const uint8_t* ptr = ram_arena_.record_ptr(ram_handle_[gid]);
+        if (!ptr) continue;
+        bool dup = false;
+        for (uint32_t j = 0u; j < out_n; ++j) {
+            if (out_records[j] == ptr) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out_records[out_n++] = ptr;
+    }
+    if (out_n > 0u) {
+        warm_list_dirty_ = true;
+        ++lookahead_stats_.l1_warm_calls;
+        lookahead_stats_.l1_warm_records += out_n;
+    }
+    return out_n;
 }
 
 bool ExpertTierManager::carve_vram_tail(uint32_t num_slots,
@@ -1868,11 +2526,14 @@ bool ExpertTierManager::carve_vram_tail(uint32_t num_slots,
                                         uint32_t& out_first_slot,
                                         std::vector<uint32_t>* out_evicted_gids) {
     out_first_slot = 0u;
-    if (num_slots == 0u || vacated_vram_count_ > 0u) return false;
+    if (num_slots == 0u) return false;
     const uint32_t active = active_vram_slots();
     if (num_slots > active) return false;
     const uint32_t new_active = active - num_slots;
-    if (new_active < min_floor_slots) return false;
+    // Allow non-overlapping coexistence with deferred post-ingest refill (`vacated_vram_start_ + count`)
+    // so tokens 0..1 crossing a 1K KV page boundary never fail KV allocation!
+    const uint32_t vacated_end = vacated_vram_start_ + vacated_vram_count_;
+    if (new_active < min_floor_slots || new_active < vacated_end) return false;
 
     // Never carve into permanently pinned VRAM slots.
     for (uint32_t s = new_active; s < active; ++s) {
@@ -1908,6 +2569,10 @@ bool ExpertTierManager::verify_invariants(std::string& err) const {
     const uint32_t active = active_vram_slots();
     if (carved_tail_slots_ > cfg_.vram_slots) {
         err = "invariant fail: carved_tail_slots exceeds vram_slots";
+        return false;
+    }
+    if (vacated_vram_count_ > 0u && vacated_vram_start_ + vacated_vram_count_ > active) {
+        err = "invariant fail: vacated VRAM range overlaps carved tail";
         return false;
     }
     for (uint32_t s = active; s < cfg_.vram_slots; ++s) {
