@@ -1372,8 +1372,9 @@ bool Mistral5Engine::run(std::span<const int32_t> tokens, bool logits, std::stri
     if (!ensure_kv_pages_for(static_cast<uint32_t>(history_.size()) + n, err))
         return false;
 
+    ++decode_round_id_;
     if (three_tier_compact_) {
-        tier_mgr_.begin_round(++decode_round_id_);
+        tier_mgr_.begin_round(decode_round_id_);
         round_ssd_misses_ = 0u;
     }
 
@@ -2690,8 +2691,14 @@ bool Mistral5Engine::speculative_step(int32_t anchor, uint32_t remaining, const 
                 static_cast<float>(std::chrono::duration<double, std::milli>(SteadyClock::now() - t_d0).count());
 
             const uint32_t cand_max_V = std::min<uint32_t>(max_V, req.exec_block_size);
-            const uint32_t chosen_W =
-                cost_model.choose_verify_window(draft_probs.data(), cand_max_V, /*min_V=*/1u, is_stoch);
+            // Once draft() has executed, draft_ms is a sunk cost (pre_bypass above already accounts
+            // for draft_overhead_ms). Force min_V=2 on initial calibration (cost_obs < 2) and periodic
+            // re-probe rounds so SpecCostModel always observes live verify timings & acceptance.
+            const bool must_probe = (cost_model.cost_obs < 2u) || ((decode_round_id_ & 15u) == 0u);
+            auto post_draft_cost = cost_model;
+            post_draft_cost.draft_overhead_ms = 0.0f;
+            const uint32_t chosen_W = post_draft_cost.choose_verify_window(
+                draft_probs.data(), cand_max_V, /*min_V=*/must_probe ? 2u : 1u, is_stoch);
             if (chosen_W <= 1u) {
                 sc.reset_timers();
                 const auto t_p0 = SteadyClock::now();
