@@ -259,6 +259,9 @@ private:
     // Bytes LRU eviction can never free: protected prompt manifests plus the unique pages they or
     // `pinned` reference. Eviction is pointless when this plus the incoming delta exceeds the budget.
     uint64_t retained_floor_bytes(const std::vector<PageKey>& pinned, const std::string& exclude_path) const;
+    // Bytes the recent-prompt ring alone pins: manifests + unique pages of ring members that are
+    // actually persisted. Used to bound the ring's floor so it cannot starve new saves under a tight budget.
+    uint64_t ring_floor_bytes() const;
     void remove_entry_at(size_t idx, bool unlink_file);
     void add_page_ref(const PageKey& key);
     void release_page_ref(const PageKey& key);
@@ -286,6 +289,7 @@ private:
     uint64_t corrupt_deleted_{0};
     uint64_t legacy_deleted_{0};
     uint64_t skipped_low_space_{0};
+    uint64_t skipped_floor_blocked_{0};
     uint64_t pages_written_{0};
     uint64_t bytes_written_{0};
     uint64_t pages_gc_deleted_{0};

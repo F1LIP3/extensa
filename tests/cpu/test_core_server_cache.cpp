@@ -1319,34 +1319,153 @@ void test_disk_prefix_cache() {
         EXTENSA_ASSERT(should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, true, 268192u, 260000u, 120));   // < 16384 toks
         EXTENSA_ASSERT(should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, true, 280000u, 260000u, 59));    // < 60s
         EXTENSA_ASSERT(!should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, true, 276384u, 260000u, 60));   // exact threshold!
-        EXTENSA_ASSERT(!should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, true, 330000u, 260000u, 1));    // very stale: gap 70000 >= 4*16384 bypasses throttle even when elapsed<60s
     }
 
-    // 6b. Ring buffer smoke test: tracks 10 prompts (exceeds depth-8 cap), verifies dedup and close() reset.
+    // 6b. Ring buffer: caps at 8, dedups a re-pushed member (so a duplicate cannot evict an older
+    // prompt), and resets on close().
     {
-        const fs::path ring_dir = root / "cache-ring-buffer";
-        DiskPrefixCacheOptions opts;
-        opts.dir = ring_dir.string();
-        opts.disk_budget_bytes = 10ull << 20;  // 10 MiB
-        opts.min_free_disk_bytes = 4ull << 30;
-        opts.min_persist_tokens = 1024u;
-        DiskPrefixCacheContext ctx{123, 0, 0, 0, 0, false};
-        std::string err;
-        DiskPrefixCache dc;
-        EXTENSA_ASSERT(dc.open(opts, ctx, err));
+        // Cap at 8 + close() reset.
+        {
+            const fs::path cap_dir = root / "cache-ring-cap";
+            DiskPrefixCacheOptions opts;
+            opts.dir = cap_dir.string();
+            opts.disk_budget_bytes = 10ull << 20;  // 10 MiB
+            opts.min_free_disk_bytes = 4ull << 30;
+            opts.min_persist_tokens = 1024u;
+            DiskPrefixCacheContext ctx{123, 0, 0, 0, 0, false};
+            std::string err;
+            DiskPrefixCache dc;
+            EXTENSA_ASSERT(dc.open(opts, ctx, err));
 
-        // Track 10 distinct prompts (ring buffer caps at 8, so first 2 are evicted).
-        for (uint32_t i = 0; i < 10; ++i) {
-            std::vector<int32_t> tokens(2048, static_cast<int32_t>(i));
-            dc.track_prompt(tokens);
+            // Track 10 distinct prompts: the ring caps at 8, so the oldest (P0) loses protection while
+            // P1..P8 stay protected as ring members and P9 is the committed prompt.
+            std::vector<std::vector<int32_t>> prompts;
+            for (uint32_t i = 0; i < 10; ++i) {
+                prompts.push_back(std::vector<int32_t>(2048, static_cast<int32_t>(i)));
+                dc.track_prompt(prompts.back());
+            }
+            EXTENSA_ASSERT(!dc.is_protected_prompt(prompts[0]));
+            for (uint32_t i = 1; i < 10; ++i) EXTENSA_ASSERT(dc.is_protected_prompt(prompts[i]));
+
+            // close() clears the ring: nothing stays protected.
+            dc.close();
+            for (uint32_t i = 0; i < 10; ++i) EXTENSA_ASSERT(!dc.is_protected_prompt(prompts[i]));
+        }
+        // Dedup: with the ring full (8), re-pushing a member must not take a second slot. Without dedup
+        // the duplicate rp[6] would push rp[0] out of the ring, losing its protection.
+        {
+            const fs::path dedup_dir = root / "cache-ring-dedup";
+            DiskPrefixCacheOptions opts;
+            opts.dir = dedup_dir.string();
+            opts.disk_budget_bytes = 10ull << 20;
+            opts.min_free_disk_bytes = 4ull << 30;
+            opts.min_persist_tokens = 1024u;
+            DiskPrefixCacheContext ctx{123, 0, 0, 0, 0, false};
+            std::string err;
+            DiskPrefixCache dc;
+            EXTENSA_ASSERT(dc.open(opts, ctx, err));
+
+            std::vector<std::vector<int32_t>> rp;
+            for (uint32_t i = 0; i < 8; ++i) {
+                rp.push_back(std::vector<int32_t>(2048, static_cast<int32_t>(i)));
+                dc.track_prompt(rp.back());
+            }
+            // committed = rp[7]; ring = [rp[6] .. rp[0]] (7 entries).
+            dc.track_prompt(rp[6]);  // pushes rp[7] -> ring full (8 entries); committed = rp[6]
+            dc.track_prompt(rp[7]);  // pushes rp[6] (already in ring) -> dedup, no duplicate slot
+            EXTENSA_ASSERT(dc.is_protected_prompt(rp[0]));
+            dc.close();
+        }
+    }
+
+    // 6c. Ring protection with persisted prompts: ring members survive LRU eviction that drops
+    // unprotected saves, and the ring's own floor is bounded to half the disk budget.
+    {
+        // Each 2048-token checkpoint = 128 + 8192 + 4096 + 1024 + 2*8192 = 29,824 bytes (distinct pages).
+        auto mk = [&](int32_t base, uint8_t pseed) {
+            std::vector<int32_t> t(2048);
+            std::iota(t.begin(), t.end(), base);
+            return make_cp(t, base + 2047, base + 2046, static_cast<uint8_t>(base & 0xFF), 0x11, 2, 8192, pseed);
+        };
+        auto ring_ctx = [] {
+            DiskPrefixCacheContext ctx;
+            ctx.model_fingerprint = 0xC0FFEEull;
+            ctx.kv_mode = 1u;
+            ctx.state_bytes = 4096u;
+            ctx.kv_page_bytes = 8192u;
+            ctx.dflash_ring_bytes = 1024u;
+            return ctx;
+        };
+        auto probe = [](const std::unique_ptr<PrefixCheckpoint>& cp) {
+            std::vector<int32_t> t = cp->tokens;
+            t.push_back(1);
+            return t;
+        };
+
+        // Eviction protection: a tight budget forces eviction; ring members + committed survive while the
+        // oldest unprotected save is evicted instead (P0 is oldest overall, so only protection saves it).
+        {
+            const fs::path evict_dir = root / "cache-ring-evict";
+            DiskPrefixCacheOptions opts;
+            opts.dir = evict_dir.string();
+            opts.disk_budget_bytes = 160000;  // fits 5 checkpoints (149,120 B), not 6
+            opts.min_free_disk_bytes = 4ull << 30;
+            opts.min_persist_tokens = 2048u;
+            auto ctx = ring_ctx();
+            std::string err;
+            DiskPrefixCache dc;
+            EXTENSA_ASSERT_MSG(dc.open(opts, ctx, err, abundant_space), err.c_str());
+
+            auto p0 = mk(10000, 0x21), p1 = mk(20000, 0x22), p2 = mk(30000, 0x23);
+            bool saved = false;
+            EXTENSA_ASSERT_MSG(dc.save(*p0, err, &saved), err.c_str()); EXTENSA_ASSERT(saved);
+            dc.track_prompt(p0->tokens);
+            EXTENSA_ASSERT_MSG(dc.save(*p1, err, &saved), err.c_str()); EXTENSA_ASSERT(saved);
+            dc.track_prompt(p1->tokens);
+            EXTENSA_ASSERT_MSG(dc.save(*p2, err, &saved), err.c_str()); EXTENSA_ASSERT(saved);
+            dc.track_prompt(p2->tokens);  // committed = P2; ring = [P1, P0]
+
+            // Untracked saves fill the disk; the 6th save must evict an unprotected entry, never a ring member.
+            auto p3 = mk(40000, 0x24), p4 = mk(50000, 0x25), p5 = mk(60000, 0x26);
+            EXTENSA_ASSERT_MSG(dc.save(*p3, err, &saved), err.c_str()); EXTENSA_ASSERT(saved);
+            EXTENSA_ASSERT_MSG(dc.save(*p4, err, &saved), err.c_str()); EXTENSA_ASSERT(saved);
+            EXTENSA_ASSERT_MSG(dc.save(*p5, err, &saved), err.c_str()); EXTENSA_ASSERT(saved);
+
+            EXTENSA_ASSERT(dc.find_longest_prefix_len(probe(p0)) == 2048u);  // ring-protected: survived
+            EXTENSA_ASSERT(dc.find_longest_prefix_len(probe(p1)) == 2048u);  // ring-protected: survived
+            EXTENSA_ASSERT(dc.find_longest_prefix_len(probe(p2)) == 2048u);  // committed: survived
+            EXTENSA_ASSERT(dc.find_longest_prefix_len(probe(p3)) == 0u);     // unprotected: evicted first (LRU)
+            EXTENSA_ASSERT(dc.total_disk_bytes() <= opts.disk_budget_bytes);
         }
 
-        // Track a duplicate of prompt 9 (should dedup, not add a second entry).
-        std::vector<int32_t> dup_tokens(2048, 9);
-        dc.track_prompt(dup_tokens);
+        // Budget bound: under a tight budget the ring trims its oldest persisted member so the protected
+        // floor stays <= budget/2 and new saves are not starved.
+        {
+            const fs::path bound_dir = root / "cache-ring-bound";
+            DiskPrefixCacheOptions opts;
+            opts.dir = bound_dir.string();
+            opts.disk_budget_bytes = 64ull << 10;  // ring_cap = 32 KiB ~ one 29,824 B checkpoint
+            opts.min_free_disk_bytes = 4ull << 30;
+            opts.min_persist_tokens = 2048u;
+            auto ctx = ring_ctx();
+            std::string err;
+            DiskPrefixCache dc;
+            EXTENSA_ASSERT_MSG(dc.open(opts, ctx, err, abundant_space), err.c_str());
 
-        // close() should clear the ring buffer without crashing.
-        dc.close();
+            auto p0 = mk(70000, 0x31), p1 = mk(80000, 0x32), p2 = mk(90000, 0x33);
+            bool saved = false;
+            EXTENSA_ASSERT_MSG(dc.save(*p0, err, &saved), err.c_str()); EXTENSA_ASSERT(saved);
+            dc.track_prompt(p0->tokens);
+            EXTENSA_ASSERT_MSG(dc.save(*p1, err, &saved), err.c_str()); EXTENSA_ASSERT(saved);
+            dc.track_prompt(p1->tokens);
+            // Tracking P2 rotates P1 into the ring; the ring floor (P1+P0 = 59,648 B) now exceeds the
+            // 32 KiB cap, so the oldest member P0 is trimmed and loses protection.
+            dc.track_prompt(p2->tokens);
+
+            EXTENSA_ASSERT(!dc.is_protected_prompt(p0->tokens));  // trimmed by the budget-aware cap
+            EXTENSA_ASSERT(dc.is_protected_prompt(p1->tokens));   // newest ring member kept
+            EXTENSA_ASSERT(dc.is_protected_prompt(p2->tokens));   // committed
+        }
     }
 
     // 7. v3 Content-addressed page deduplication (10-page -> 12-page writes ONLY 2 new .kvpg, existing 10 untouched!),

@@ -151,10 +151,16 @@ void DiskPrefixCache::push_recent_prompt(const std::vector<int32_t>& tokens) {
         recent_prompts_.end());
     // Push front.
     recent_prompts_.push_front(tokens);
-    // Cap at 8. Under tight disk budgets (< 8 prompts worth of space), retained_floor_bytes()
-    // will include these protected prompts, which could prevent new saves if the budget is exhausted.
-    // This is intentional: recent prompts are protected to enable fast history-rewrite restores.
+    // Hard cap at 8 recent prompts.
     if (recent_prompts_.size() > 8) recent_prompts_.pop_back();
+    // Budget-aware trim: ring members are protected from LRU eviction, so their persisted bytes count
+    // toward the non-evictable floor in retained_floor_bytes(). Bound the ring's own floor to half the
+    // disk budget so protecting recent prompts can never starve new saves under a tight budget. Members
+    // without a persisted entry occupy no disk space and contribute nothing, so they are never trimmed.
+    const uint64_t ring_cap = opts_.disk_budget_bytes / 2;
+    while (!recent_prompts_.empty() && ring_floor_bytes() > ring_cap) {
+        recent_prompts_.pop_back();
+    }
 }
 
 bool DiskPrefixCache::is_protected_prompt(const std::vector<int32_t>& tokens) const {
@@ -176,6 +182,24 @@ uint64_t DiskPrefixCache::retained_floor_bytes(const std::vector<PageKey>& pinne
         if (!e.matches_ctx || e.path == exclude_path || !is_protected_prompt(e.tokens)) continue;
         (void) checked_add_u64(bytes, e.file_size, bytes);
         for (const auto& k : e.page_keys) add_page(k);
+    }
+    return bytes;
+}
+
+uint64_t DiskPrefixCache::ring_floor_bytes() const {
+    uint64_t bytes = 0;
+    std::unordered_set<PageKey, PageKeyHash> pages;
+    const auto add_page = [&](const PageKey& k) {
+        if (pages.insert(k).second) (void) checked_add_u64(bytes, k.bytes, bytes);
+    };
+    for (const auto& tokens : recent_prompts_) {
+        for (const auto& e : entries_) {
+            if (e.matches_ctx && e.tokens == tokens) {
+                (void) checked_add_u64(bytes, e.file_size, bytes);
+                for (const auto& k : e.page_keys) add_page(k);
+                break;
+            }
+        }
     }
     return bytes;
 }
@@ -414,6 +438,7 @@ void DiskPrefixCache::close() {
     corrupt_deleted_ = 0;
     legacy_deleted_ = 0;
     skipped_low_space_ = 0;
+    skipped_floor_blocked_ = 0;
     pages_written_ = 0;
     bytes_written_ = 0;
     pages_gc_deleted_ = 0;
@@ -1193,6 +1218,14 @@ bool DiskPrefixCache::save(const PrefixCheckpoint& cp, std::string& err, bool* o
     uint64_t floor_total = 0;
     if (!checked_add_u64(retained_floor_bytes(pinned_existing_keys, target_path), bytes_to_write_now, floor_total) ||
         floor_total > opts_.disk_budget_bytes) {
+        ++skipped_floor_blocked_;
+        if (skipped_floor_blocked_ == 1) {
+            std::fprintf(stderr,
+                         "[extensa] prefix-cache: save skipped - protected floor %llu B + incoming %llu B exceeds "
+                         "%llu B disk budget (recent-prompt ring may be pinning space); see disk_skipped_floor_blocked\n",
+                         (unsigned long long) floor_total, (unsigned long long) bytes_to_write_now,
+                         (unsigned long long) opts_.disk_budget_bytes);
+        }
         return true;
     }
 
@@ -2599,6 +2632,7 @@ void DiskPrefixCache::fill_stats(RadixCacheStats& st) const {
     st.disk_evictions = evictions_;
     st.disk_corrupt_deleted = corrupt_deleted_;
     st.disk_skipped_low_space = skipped_low_space_;
+    st.disk_skipped_floor_blocked = skipped_floor_blocked_;
 }
 
 bool flush_radix_leaves_to_disk(const RadixPrefixCache& radix,
@@ -2678,9 +2712,6 @@ bool should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode mode,
     if (mode == DiskPrefixCacheWriteMode::Eager || force_flush) return false;
     if (!has_prev_save) return false;
     const uint32_t new_tokens = (cur_tokens >= prev_tokens) ? (cur_tokens - prev_tokens) : cur_tokens;
-    // Throttle bypass: when the gap is very large (>= 4× the lazy threshold), bypass throttle
-    // entirely so turn-boundary saves stay close to live context even after long idle periods.
-    if (new_tokens >= 4u * min_new_tokens) return false;
     return (new_tokens < min_new_tokens) || (elapsed_sec < min_interval_sec);
 }
 
