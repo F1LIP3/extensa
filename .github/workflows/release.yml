@@ -57,20 +57,32 @@ jobs:
 
       - name: Build and smoke test without a GPU
         run: |
-          python3 configure.py --models=qwen4_moe --cuda-arch=${{ matrix.arch }} --portable --cxx=g++
+          python3 configure.py --models=qwen4_moe,mistral5 --cuda-arch=${{ matrix.arch }} --portable --cxx=g++
           ninja
           ./build/extensa --help
           ./build/extensa-test --cpu-only
 
-      - name: Check the binary version matches the tag
-        if: github.event_name == 'push'
+      - name: Check binary version and compiled models
         shell: bash
         run: |
-          got=$(./build/extensa --version | awk 'NR == 1 { print $2 }')
-          want=${GITHUB_REF_NAME#v}
-          if [ "$got" != "$want" ]; then
-            echo "::error::tag $GITHUB_REF_NAME but ./build/extensa --version reports '$got': bump kExtensaVersion in include/extensa/version.hpp"
-            exit 1
+          ver_line=$(./build/extensa --version | head -n 1)
+          echo "$ver_line"
+          models=$(printf '%s\n' "$ver_line" | sed -n 's/.*\[models=\([^]]*\)\].*/\1/p')
+          case ",$models," in
+            *,qwen4_moe,*) ;;
+            *) echo "::error::./build/extensa --version ('$ver_line') is missing qwen4_moe"; exit 1 ;;
+          esac
+          case ",$models," in
+            *,mistral5,*) ;;
+            *) echo "::error::./build/extensa --version ('$ver_line') is missing mistral5"; exit 1 ;;
+          esac
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            got=$(printf '%s\n' "$ver_line" | awk '{ print $2 }')
+            want=${GITHUB_REF_NAME#v}
+            if [ "$got" != "$want" ]; then
+              echo "::error::tag $GITHUB_REF_NAME but ./build/extensa --version reports '$got': bump kExtensaVersion in include/extensa/version.hpp"
+              exit 1
+            fi
           fi
 
       - name: Package
@@ -122,6 +134,9 @@ jobs:
           EOF
           fi
           cat >> "$readme" <<'EOF'
+          This dual-model binary supports both Qwen4-35B-A3B (qwen4_moe) and Mistral 5 / NemoChonk-Nano-95B-A7B (mistral5).
+
+          --- Qwen4-35B-A3B ---
           hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./base
           hf download dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2 --local-dir ./dflash2-b8
           # Optional coding-agent LoRA (0 MiB extra persistent VRAM):
@@ -129,8 +144,17 @@ jobs:
           ./extensa serve ./base --lora ./lora --dflash ./dflash2-b8 --ctx 131072 --lazy-start --idle-sleep 300
           # Omit --lora ./lora to run with the base model alone. On <30 GB RAM Linux hosts, add --expert-store mmap.
 
-          # In a second terminal in the unpacked directory, preview coding-agent setup (pi, omp, claude-code, codex, opencode).
+          --- Mistral 5 / NemoChonk-Nano-95B-A7B ---
+          hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ./nemochonk
+          # Optional 0-KV long-context DFly2 drafter (or pass any compatible DFlash2 drafter to --dflash):
+          hf download sharar-project/NemoChonk-Nano-95B-A7B-DFly2 --local-dir ./nemochonk-dfly2
+          ./extensa serve ./nemochonk --dflash ./nemochonk-dfly2 --ctx 131072 --lazy-start --idle-sleep 300
+          # Loads raw Hugging Face safetensors directly with 0 B offline repack.
+          # --dense-mode auto picks hybrid on >= 20 GiB GPUs and selective-s2 on <= 16 GiB GPUs (--dense-mode hybrid overrides).
+
+          # In a second terminal in the unpacked directory, preview coding-agent setup (pi, omp, claude-code, codex, opencode) or monitor live telemetry:
           ./extensa setup claude-code --ctx 131072
+          ./extensa top
           EOF
           tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - "$PACKAGE" |
             gzip -n > "$PACKAGE.tar.gz"
@@ -198,22 +222,34 @@ jobs:
       - name: Build and smoke test without a GPU
         shell: cmd
         run: |
-          python configure.py --models=qwen4_moe --cuda-arch=${{ matrix.arch }} --static --pcre2-dir "%VCPKG_INSTALLATION_ROOT%\installed\x64-windows-static"
+          python configure.py --models=qwen4_moe,mistral5 --cuda-arch=${{ matrix.arch }} --static --pcre2-dir "%VCPKG_INSTALLATION_ROOT%\installed\x64-windows-static"
           ninja
           set PATH=%CUDA_PATH%\bin\x64;%CUDA_PATH%\bin;%PATH%
           build\extensa.exe --help
           build\extensa-test.exe --cpu-only
 
-      - name: Check the binary version matches the tag
-        if: github.event_name == 'push'
+      - name: Check binary version and compiled models
         shell: bash
         run: |
           export PATH="$CUDA_PATH/bin/x64:$CUDA_PATH/bin:$PATH"
-          got=$(./build/extensa.exe --version | tr -d '\r' | awk 'NR == 1 { print $2 }')
-          want=${GITHUB_REF_NAME#v}
-          if [ "$got" != "$want" ]; then
-            echo "::error::tag $GITHUB_REF_NAME but ./build/extensa.exe --version reports '$got': bump kExtensaVersion in include/extensa/version.hpp"
-            exit 1
+          ver_line=$(./build/extensa.exe --version | tr -d '\r' | head -n 1)
+          echo "$ver_line"
+          models=$(printf '%s\n' "$ver_line" | sed -n 's/.*\[models=\([^]]*\)\].*/\1/p')
+          case ",$models," in
+            *,qwen4_moe,*) ;;
+            *) echo "::error::./build/extensa.exe --version ('$ver_line') is missing qwen4_moe"; exit 1 ;;
+          esac
+          case ",$models," in
+            *,mistral5,*) ;;
+            *) echo "::error::./build/extensa.exe --version ('$ver_line') is missing mistral5"; exit 1 ;;
+          esac
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            got=$(printf '%s\n' "$ver_line" | awk '{ print $2 }')
+            want=${GITHUB_REF_NAME#v}
+            if [ "$got" != "$want" ]; then
+              echo "::error::tag $GITHUB_REF_NAME but ./build/extensa.exe --version reports '$got': bump kExtensaVersion in include/extensa/version.hpp"
+              exit 1
+            fi
           fi
 
       - name: Package
@@ -276,6 +312,9 @@ jobs:
 
           $tail = @"
 
+          This dual-model binary supports both Qwen4-35B-A3B (qwen4_moe) and Mistral 5 / NemoChonk-Nano-95B-A7B (mistral5).
+
+          --- Qwen4-35B-A3B ---
           hf download RadixArk/Qwen4-35B-A3B-NVFP4                  --local-dir .\base
           hf download dialectmaterial/Qwen4-35B-A3B-Extensa-DFlash2 --local-dir .\dflash2-b8
           # Optional coding-agent LoRA (0 MiB extra persistent VRAM):
@@ -283,8 +322,17 @@ jobs:
           .\extensa.exe serve .\base --lora .\lora --dflash .\dflash2-b8 --ctx 131072 --lazy-start --idle-sleep 300
           # Omit --lora .\lora to run with the base model alone.
 
-          # In a second terminal in the unpacked directory, preview coding-agent setup (pi, omp, claude-code, codex, opencode):
+          --- Mistral 5 / NemoChonk-Nano-95B-A7B ---
+          hf download mistralai/NemoChonk-Nano-95B-A7B-Preview      --local-dir .\nemochonk
+          # Optional 0-KV long-context DFly2 drafter (or pass any compatible DFlash2 drafter to --dflash):
+          hf download sharar-project/NemoChonk-Nano-95B-A7B-DFly2   --local-dir .\nemochonk-dfly2
+          .\extensa.exe serve .\nemochonk --dflash .\nemochonk-dfly2 --ctx 131072 --lazy-start --idle-sleep 300
+          # Loads raw Hugging Face safetensors directly with 0 B offline repack.
+          # --dense-mode auto picks hybrid on >= 20 GiB GPUs and selective-s2 on <= 16 GiB GPUs (--dense-mode hybrid overrides).
+
+          # In a second terminal in the unpacked directory, preview coding-agent setup (pi, omp, claude-code, codex, opencode) or monitor live telemetry:
           .\extensa.exe setup claude-code --ctx 131072
+          .\extensa.exe top
           "@
 
           Set-Content -Path "$pkg\README-RELEASE.txt" -Value ($header + $fetch + $tail) -Encoding UTF8
@@ -334,7 +382,7 @@ jobs:
           case "$GITHUB_REF_NAME" in *-*) prerelease=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Extensa $GITHUB_REF_NAME" "${prerelease[@]}" \
-            --notes 'Prebuilt Linux x86_64 (.tar.gz, Ubuntu 24.04 / glibc 2.39+, liburing, PCRE2) and Windows x64 (.zip, static /MT CRT + static PCRE2) archives. All require an x86_64 CPU with AVX2/FMA/F16C and a dynamically linked CUDA runtime plus cuBLAS. sm_86 for RTX 30 / Ampere and sm_89 for RTX 40 / Ada (CUDA 12.8 runtime and cuBLAS, driver 570+). sm_120a: NVIDIA RTX 50 / consumer Blackwell only (CUDA 13.1 runtime and cuBLAS, driver 580+). Verify with sha256sum -c (Linux) or Get-FileHash (Windows PowerShell) and see README-RELEASE.txt inside each archive, which also downloads the Extensa DFlash2 drafter and optional Coding LoRA.' \
+            --notes 'Prebuilt dual-model (qwen4_moe,mistral5) Linux x86_64 (.tar.gz, Ubuntu 24.04 / glibc 2.39+, liburing, PCRE2) and Windows x64 (.zip, static /MT CRT + static PCRE2) archives supporting both Qwen4-35B-A3B and Mistral 5 / NemoChonk-Nano-95B-A7B. All require an x86_64 CPU with AVX2/FMA/F16C and a dynamically linked CUDA runtime plus cuBLAS. sm_86 for RTX 30 / Ampere and sm_89 for RTX 40 / Ada (CUDA 12.8 runtime and cuBLAS, driver 570+). sm_120a: NVIDIA RTX 50 / consumer Blackwell only (CUDA 13.1 runtime and cuBLAS, driver 580+). Verify with sha256sum -c (Linux) or Get-FileHash (Windows PowerShell) and see README-RELEASE.txt inside each archive for Qwen4-35B-A3B and Mistral 5 / NemoChonk-Nano-95B-A7B quickstarts.' \
             "${files[@]}"
 
       # actions/attest-build-provenance v4.2.2

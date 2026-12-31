@@ -76,18 +76,39 @@ Each protocol route accepts the subset of its upstream request schema that Exten
 
 ### Numerical fidelity gate
 
-A release, and any change to numerics, must pass `tools/eval_kld.py` against a BF16 weights + INT8 KV gold run of `dump-logits` on the same prompts:
+A release, and any change to numerics, must pass `tools/eval_kld.py` against the BF16-dense + INT8 KV gold path (`EXTENSA_DENSE_BF16=1` on `Qwen4-35B-A3B-NVFP4`) using `dump-logits` on the same prompts. This keeps dense weights in BF16 while the routed experts remain NVFP4; it is not a full-BF16 model run.
 
 - mean KL divergence `<= 0.025`, the tool's default `--limit`;
 - per-row `p95` and `max` KL reported alongside the mean, so a regression in the tail is visible even when the mean passes.
 
-The threshold and the gold configuration are part of the contract. Tightening the threshold is allowed in a minor release; loosening it is a major change.
+The threshold and the gold configuration are part of the contract. Tightening the threshold is allowed in a minor release; loosening it is a major change. For Mistral 5 / NemoChonk fidelity gates, see [Mistral 5 / NemoChonk](#mistral-5--nemochonk-added-in-v110) below.
+
+## Mistral 5 / NemoChonk (added in `v1.1.0`)
+
+`v1.1.0` ships dual-model release builds (`--models=qwen4_moe,mistral5`, with single-model `--models=mistral5` also supported from source) loading raw Hugging Face `NemoChonk-Nano-95B-A7B` safetensors directly with zero offline repacking (`0 B` repack writes).
+
+### Mistral 5 numerical fidelity gate
+
+- **`>= 20 GiB` GPUs (default `--dense-mode auto -> hybrid`):** Mean decode KL divergence `<= 0.025` against the BF16-dense + INT8/BF16-KV gold reference (verified at `0.01641` vs Torch gold and `0.01397` vs `native+bf16kv` on the canonical 26-token gate).
+- **`<= 16 GiB` sub-VRAM GPUs (default `--dense-mode auto -> selective-s2`):** Automatically selects `selective-s2` (`-558 MiB` dense footprint, recovering `+174` VRAM expert slots) with documented decode KLD `~0.033` vs BF16/Torch gold (`0.03318` on the 26-token gate) and `0.008–0.019` vs `hybrid+bf16kv` (`0.00765` across 590 rows of `kld_gate_corpus.txt`). Pass an explicit `--dense-mode hybrid` on any GPU to enforce the `<= 0.025` BF16-gold gate.
+- **Blackwell `sm_120a` FP4 prefill:** Checked against the `<= 0.10` prefill KLD tolerance (`0.01182` on 9× stride-64 probes on RTX 5060; `0.06369` vs `FP4=0` on 24× stride-128 probes on RTX 5090).
+
+### Mistral 5 experimental / evolving surface
+
+Until promoted in a future release, the following Mistral 5 capabilities are **Experimental / Evolving**:
+
+- Model-specific CLI flags: `--dense-mode auto|s2|s3|hybrid|mxfp8|native`, `--kv-mode fp8|bf16`, `--min-p`, `--mtp`, `--no-mtp`, `--spec-draft-k`, `--lora-partial`, `--dump-last-hidden`, and Mistral 5 `--dflash` (`DFlash2` and 0-KV `DFly2` drafters).
+- Blackwell `sm_120a` `mxf4nvf4` FP4 prefill (`EXTENSA_M5_PREFILL_FP4`).
+- Borrowed-VRAM Pixtral 1.67B vision (`EXTENSA_M5_VISION_DEVICE`, default `auto` GPU with `0` permanent VRAM slots lost).
 
 ## Experimental and unstable
 
 These may change or disappear in any release, with no deprecation period:
 
 - **Every `EXTENSA_*` environment variable.** They are tuning and diagnostic knobs; [ENV.md](ENV.md) lists all of them. Use a frozen CLI flag where one exists.
+- **Mistral 5 / NemoChonk experimental features** listed above (`--dense-mode`, Mistral 5 `--dflash` (`DFlash2`/`DFly2`), `sm_120a` FP4 prefill, and Pixtral 1.67B vision).
+- **`extensa top`** (`--url`, `--host`, `--port`, `--api-key-file`, `--interval-ms`, `--once`). Live terminal monitor polling `GET /metrics`; its flags and output layout may evolve.
+- **Additive HTTP routes (added in `v1.1.0`):** `POST /v1/tokenize` (prompt/messages tokenization), `POST /v1/cache/flush` (flush dirty Radix Prefix Cache leaves to NVMe v3 disk cache), `POST /v1/cache/clear` (clear RAM and optional `{"disk": true}` prefix caches), and `POST /v1/memory` (`{"lend_mib": N}`, cooperative VRAM lending; enabled only on backends wiring `hooks.lend_memory`, currently standalone `--vulkan`, returning 404 otherwise). Auth applies identically to `/v1/*` once `--api-key-file` is set; request/response schemas may evolve.
 - **The standalone Vulkan 1.3 backend** (`--vulkan`, `--vulkan-test-only`), **the Intel NPU vision backend** (`--enable-npu-vision`, `EXTENSA_NPU_VISION*`), and **the Vulkan iGPU MoE co-processor** (`--enable-vk-igpu`, `EXTENSA_IGPU*`). All are off by default, and none have GPU CI hardware coverage.
 - **`--spec-relaxed TAU[/H]`** (and `EXTENSA_SPEC_RELAXED`). Relaxed acceptance trades exactness for speed: output no longer follows the target distribution exactly, and the flag's syntax and presets may change.
 - **`--deterministic-promotions`.** Drains async expert-cache promotions synchronously at fixed boundaries to remove promotion-timing races (the same mechanism `dump-logits` uses); it does not guarantee byte-identical `generate` text, because serving prefill (unless `EXTENSA_DETERMINISTIC_PREFILL=1`), chunked decode and speculative verify GPU kernels use floating-point `atomicAdd` reductions and dynamic VRAM cache sizing can vary across runs. Its semantics may change.
@@ -102,7 +123,7 @@ The `extensa.*` name prefix (in request and response JSON, such as an `extensa` 
 
 ## Prefill fidelity
 
-By default, `dump-logits` runs each token through decode, and the [decode gate](#numerical-fidelity-gate) above (`<= 0.025`) applies to that. Batched prefill is checked against the same full BF16 + INT8 KV decode gold with identical prompt IDs and matching strides, but under its own two-part gate. The 0.025 decode limit is not achievable for prefill on this release, for two measured reasons:
+By default, `dump-logits` runs each token through decode, and the [decode gate](#numerical-fidelity-gate) above (`<= 0.025`) applies to that. Batched prefill is checked against the same BF16-dense + INT8 KV gold path (`EXTENSA_DENSE_BF16=1` on `Qwen4-35B-A3B-NVFP4`; routed experts remain NVFP4) with identical prompt IDs and matching strides, but under its own two-part gate. The 0.025 decode limit is not achievable for prefill on this release, for two measured reasons:
 
 - **W4A4 MoE prefill.** On Blackwell the grouped MoE prefill kernels quantize activations to FP4 as well as weights. This is the largest systematic part of the prefill gap: with FP16 MoE activations the same probe scores 0.034–0.037 instead of about 0.052.
 - **A chaotic 51-row metric.** The stride-64 sweep of the gate corpus has 51 rows, and a few rows at 0.1–0.4 dominate the mean. Bit-level arithmetic changes that do not change accuracy (two exact-sum designs that differ only in sub-ULP rounding) moved it between 0.052 and 0.075. Decode at the same 51 positions already scores about 0.031.

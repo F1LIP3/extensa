@@ -50,30 +50,49 @@ jobs:
       matrix:
         include:
           - name: gcc-release
+            models: "qwen4_moe"
+            cxx: g++
+            cuda: '12.8.0'
+            cuda_arch: "89"
+            extra_flags: ""
+            env_asan: ""
+          - name: gcc-dual-sm89
+            models: "qwen4_moe,mistral5"
+            cxx: g++
+            cuda: '12.8.0'
+            cuda_arch: "89"
+            extra_flags: ""
+            env_asan: ""
+          - name: gcc-mistral5
+            models: "mistral5"
             cxx: g++
             cuda: '12.8.0'
             cuda_arch: "89"
             extra_flags: ""
             env_asan: ""
           - name: gcc-asan-ubsan
+            models: "qwen4_moe"
             cxx: g++
             cuda: '12.8.0'
             cuda_arch: "89"
             extra_flags: "--asan --ubsan"
             env_asan: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
           - name: gcc-tsan
+            models: "qwen4_moe"
             cxx: g++
             cuda: '12.8.0'
             cuda_arch: "89"
             extra_flags: "--tsan"
             env_asan: ""
           - name: clang-npu
+            models: "qwen4_moe"
             cxx: clang++
             cuda: '12.8.0'
             cuda_arch: "89"
             extra_flags: "--enable-npu-vision"
             env_asan: ""
           - name: gcc-cuda13-sm120a
+            models: "qwen4_moe,mistral5"
             cxx: g++
             cuda: '13.1.0'
             cuda_arch: "120a"
@@ -81,6 +100,7 @@ jobs:
             env_asan: ""
           # Runtime Vulkan loading and embedded SPIR-V mean this compile check needs no Vulkan SDK.
           - name: gcc-vk-igpu
+            models: "qwen4_moe"
             cxx: g++
             cuda: '12.8.0'
             cuda_arch: "89"
@@ -115,7 +135,7 @@ jobs:
 
       - name: Configure Ninja build (${{ matrix.name }})
         run: |
-          python3 configure.py --models=qwen4_moe --cuda-arch=${{ matrix.cuda_arch }} --portable --werror --cxx=${{ matrix.cxx }} ${{ matrix.extra_flags }}
+          python3 configure.py --models=${{ matrix.models }} --cuda-arch=${{ matrix.cuda_arch }} --portable --werror --cxx=${{ matrix.cxx }} ${{ matrix.extra_flags }}
 
       - name: Check standalone public headers
         if: matrix.name == 'gcc-release'

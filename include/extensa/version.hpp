@@ -2,6 +2,6 @@
 
 namespace extensa {
 
-inline constexpr char kExtensaVersion[] = "0.9.0";
+inline constexpr char kExtensaVersion[] = "1.1.0";
 
 }  // namespace extensa

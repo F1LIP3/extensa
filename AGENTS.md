@@ -21,7 +21,7 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 
 | Path | Owns |
 |---|---|
-| `src/main.cpp` | CLI entry: `inspect`, `tokenize`, `load-test`, `generate`, `dump-logits`, `serve`, `setup`, `--help`, `--version` |
+| `src/main.cpp`, `src/cli_top.cpp` | CLI entry (`inspect`, `tokenize`, `load-test`, `generate`, `dump-logits`, `serve`, `doctor`, `top`, `setup`, `--help`, `--version`) and live `extensa top` telemetry monitor |
 | `src/main_vulkan.cpp` | Standalone `--vulkan` CLI entry (no CUDA): `generate`, `dump-logits`, `serve`, `tokenize`, `check` |
 | `src/extensa.manifest` | Windows UTF-8 activeCodePage manifest embedded by `--vulkan` MSVC builds |
 | `src/core/` | Shared runtime: safetensors loader, `RuntimeConfig` & env parsers (`runtime_config.cpp`), generic image codecs (`image_codec.cpp`), device memory arenas (`memory.cu`), expert store (RAM/mmap), `io_uring`/IOCP NVMe reads, radix prefix cache, JSON |
@@ -65,12 +65,12 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/models/mistral5/ops_wide_res.cu` | Wide residual projections (`ops_moe_m5.hpp` delegates generic MoE routing/norms/activations to `src/ops/`) |
 | `src/models/mistral5/mtp.cpp`, `mtp_fast_draft.cpp` | Multi-Token Prediction (MTP) drafter and fast draft vocab pruning (`lookup_drafter.hpp` delegates to `extensa::kit::LookupDrafter`) |
 | `src/models/mistral5/config.cpp`, `weights.cpp`, `lora.cpp` | Mistral 5 config parsing, safetensors/MXFP4/MXFP8/Q6 weight loading & packing, LoRA |
-| `src/server/` | OpenAI/Anthropic/Gemini-compatible HTTP server (`http_server.cpp`), Anthropic/Gemini/Mistral protocols, tool calling, JSON grammar |
+| `src/server/` | OpenAI/Anthropic/Gemini-compatible HTTP server (`http_server.cpp`, including `/v1/tokenize`, `/v1/cache/{flush,clear}`, `/v1/memory`), Anthropic/Gemini/Mistral protocols, tool calling, JSON grammar |
 | `src/tokenizer/` | tiktoken-style BPE + Mistral Tekken tokenizer (`tiktoken_bpe.cpp`, PCRE2, chat templates & tool syntax for Qwen4 and Tekken) |
 | `include/extensa/core/detail/cache_paths.hpp` | Shared `extensa_cache_root()` & XDG warm-profile path builder (optional LoRA key, legacy fallback) |
 | `tests/` | `test_main.cpp` registers the `extensa-test` cases. `cpu/` covers host runtime, CLI, setup, server, tokenizers and model logic. `gpu/` covers CUDA kernels and engine integration. `support/` holds shared fixtures and the registry runner (`--cpu-only`, `--filter <substr>`, `--list`). Standalone Vulkan tests (`vulkan_test.hpp`, `test_vulkan_*.cpp`) and configure generation tests (`test_configure.py`) live at the root. |
-| `tools/` | Dev-only Python verification harnesses: `bench_ab.py` (A/B/B/A judge), `bench_suite.py` (chat + long-context suite, `suites/`), `eval_kld.py` (deterministic KLD + `p95`/`max` over `dump-logits`), `lora_eval_gate.py` (LoRA release gate), `mistral5_gold_oracle.py` |
-| `.github/workflows/` | `ci-linux.yml` (CUDA 12.8/13.1, `--vulkan` + shader validation, tool/env/header/kernel-resource self-tests), `ci-windows.yml` (3 CUDA MSVC configs + `--vulkan`), `release.yml` (tag-triggered draft Linux tarballs) |
+| `tools/` | Dev-only Python verification harnesses: `bench_ab.py` (A/B/B/A judge), `bench_suite.py` (chat + long-context suite, `suites/`), `bench_vs_nimblechonk.py` (7-suite apples-to-apples Extensa vs NimbleChonk benchmark & quality receipt harness), `eval_kld.py` (deterministic KLD + `p95`/`max` over `dump-logits`), `lora_eval_gate.py` (LoRA release gate), `mistral5_gold_oracle.py` |
+| `.github/workflows/` | `ci-linux.yml` (CUDA 12.8/13.1 across `qwen4_moe`, `mistral5`, and dual `qwen4_moe,mistral5`, `--vulkan` + shader validation, tool/env/header/kernel-resource self-tests), `ci-windows.yml` (4 CUDA MSVC configs including dual `qwen4_moe,mistral5` + `--vulkan`), `release.yml` (tag-triggered dual-model `qwen4_moe,mistral5` Linux `.tar.gz` and Windows `.zip` releases) |
 | `scripts/` | `check_env_docs.py` (enforces `docs/ENV.md` parity with `EXTENSA_*` reads), `check_headers.py` (standalone `-Werror` header check), `check_kernel_resources.py` (CUDA kernel stack/lmem check), `build_vk_router.py` (rebuilds embedded Vulkan SPIR-V headers from `src/ops/shaders/*.comp` via `glslc` + `spirv-val`) |
 | `docs/` | `STABILITY.md`, `WINDOWS.md`, `ENV.md`, `HISTORY.md`, `SM61_DP4A_REPORT.md` (plus root `CONTRIBUTING.md`, `SECURITY.md`) |
 
