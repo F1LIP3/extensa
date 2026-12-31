@@ -1449,8 +1449,9 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
     const uint32_t route = k * window_rows();
 
     // Size the expert cache against live free VRAM (post CUDA/cuBLAS/DFlash2/Hot-K MTP allocations).
-    // When EXTENSA_M5_DOORBELL_GRAPH=1 is explicitly opted-in on <= 12.5 GiB GPUs, reserve 48 MiB
-    // so bounded CUDA graph capture clears min_free_floor even at default --vram-headroom (0 MiB delta when off).
+    // Reserve 32 MiB on < 23 GiB GPUs for lazy cuBLASLt (Pixtral vision) + promote_stream allocations
+    // (48 MiB when EXTENSA_M5_DOORBELL_GRAPH=1 is explicitly opted-in on <= 12.5 GiB so bounded CUDA
+    // graph capture clears min_free_floor even at default --vram-headroom).
     uint64_t vram_free = 0, vram_total = 0;
     if (!query_vram_usage(vram_free, vram_total, err))
         return false;
@@ -1458,7 +1459,7 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
     const bool db_explicit_on = (db_env != nullptr && *db_env != '\0' && std::atoi(db_env) != 0);
     const uint64_t runtime =
         vram_total < (23ull << 30)
-            ? ((db_explicit_on && vram_total <= (12ull << 30) + (512ull << 20)) ? (48ull << 20) : 0ull)
+            ? ((db_explicit_on && vram_total <= (12ull << 30) + (512ull << 20)) ? (48ull << 20) : (32ull << 20))
             : (64ull << 20);
     const uint64_t usable = vram_free - std::min(vram_free, opts.headroom_bytes + runtime);
     if (plan_.expert_cache_vram_bytes > usable) {
