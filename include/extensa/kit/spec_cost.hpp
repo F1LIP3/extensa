@@ -21,7 +21,13 @@ struct SpecCostModel {
     float draft_overhead_ms{1.2f};
     float verify_fixed_ms{11.5f};
     float verify_var_unit_ms{0.85f};
+    float nvme_miss_unit_ms{0.0f};
+    float plain_step_ms{0.0f};
+    float gpu_var_ms_per_tok{0.0f};
+    float overlap_shadow_ms{0.0f};
+    bool overlap_model_active{false};
     uint32_t cost_obs{0u};
+    uint32_t plain_obs{0u};
     float dflash2_acc_ema{0.0f};
     uint32_t dflash2_acc_obs{0u};
 
@@ -29,16 +35,27 @@ struct SpecCostModel {
     void reset_acceptance();
     void reset_all();
 
+    // Seed hybrid GPU/CPU overlap cost priors (e.g. 8/12/16/32 GB tiers) where CPU+NVMe cold
+    // misses hide behind `shadow_ms` of GPU work and expose only max(0, offload(W) - shadow_ms).
+    void configure_hybrid_tier(float draft_ms,
+                               float gpu_fixed_ms,
+                               float gpu_var_ms,
+                               float cpu_unit_ms,
+                               float shadow_ms);
+
     static bool enabled();
 
     float predict_step_ms(uint32_t W) const;
     float calibrated_slot_prob(uint32_t j, float raw_p) const;
     float expected_accepted_drafts(uint32_t max_drafts = 7u) const;
     float expected_accepted_ema() const;
+    // When `min_V == 1u`, W=1 (plain decode, zero draft overhead) is evaluated in the candidate set
+    // so SSD-miss spikes or collapsing acceptance bypass drafting smoothly with zero thrashing.
     uint32_t choose_verify_window(const float* draft_probs,
                                   uint32_t max_V,
                                   uint32_t min_V = 3u,
                                   bool stochastic = false) const;
+    void observe_plain_step(float step_ms, float nvme_miss_ms = 0.0f);
     void observe_round(uint32_t W_verified,
                        uint32_t n_draft_verify,
                        uint32_t matched_drafts,
@@ -46,7 +63,8 @@ struct SpecCostModel {
                        float draft_plus_commit_ms,
                        float verify_ms,
                        float cpu_miss_ms,
-                       bool update_acceptance = true);
+                       bool update_acceptance = true,
+                       float nvme_miss_ms = 0.0f);
 };
 
 // Adaptive SAM-Skip drafter controller (EXTENSA_SAM_SKIP_DRAFT=1/0, default 1;

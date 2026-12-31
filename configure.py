@@ -60,6 +60,7 @@ CORE_CXX = [
     "src/core/kit/suffix_cache_persist.cpp",
     "src/core/kit/spec_cost.cpp",
     "src/core/kit/spec_tree.cpp",
+    "src/core/kit/dflash2_drafter.cpp",
     "src/core/kit/cuda_graph_manager.cpp",
     "src/core/kit/moe_cache.cpp",
     "src/core/kit/expert_tier_manager.cpp",
@@ -76,6 +77,7 @@ CORE_CU = [
     "src/core/memory.cu",
     "src/core/kit/lora_merger_ops.cu",
     "src/core/kit/spec_verify.cu",
+    "src/core/kit/dflash2_drafter_ops.cu",
 ]
 
 # Modular Blackwell/CUDA kernel groups opted into per model via MODEL_SOURCES[m]["ops_groups"].
@@ -162,7 +164,9 @@ TEST_CXX_BY_MODEL = {
         "tests/cpu/test_mistral5_mtp_fast_draft.cpp",
         "tests/cpu/test_mistral5_mtp_lora.cpp",
         "tests/cpu/test_mistral5_s2_plan.cpp",
+        "tests/cpu/test_mistral5_spec_decode.cpp",
         "tests/cpu/test_mistral5_tekken.cpp",
+        "tests/gpu/test_mistral5_dflash2_kit.cpp",
         "tests/gpu/test_mistral5_dsa_res.cpp",
         "tests/gpu/test_mistral5_engine.cpp",
         "tests/gpu/test_mistral5_gdp.cpp",
@@ -222,6 +226,7 @@ MODEL_SOURCES = {
             "src/models/mistral5/ops_gdp.cu",
             "src/models/mistral5/ops_dsa.cu",
             "src/models/mistral5/ops_wide_res.cu",
+            "src/models/mistral5/ops_mtp_q2.cu",
         ],
         "define": "EXTENSA_MODEL_MISTRAL5=1",
     },
