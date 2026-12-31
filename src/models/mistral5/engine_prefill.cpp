@@ -56,28 +56,25 @@ bool Mistral5Engine::grouped_experts(uint32_t base, uint32_t n, std::string& err
             }
             end++;
         }
-        // A direct read or 3-tier stage reuse must not overwrite slots still being consumed by the previous wave.
-        if (miss && (io_base_ || three_tier_compact_) && begin && !cuda_stream_sync(stream_, err))
+        // Sync stream_ before overwriting stage_: in 3-tier mode we must also sync on begin == 0 because
+        // cuda_copy_h2d runs on stream 0 while stream_ is cudaStreamNonBlocking and may still be executing
+        // the prior layer's grouped kernel against stage_.
+        if (miss && (three_tier_compact_ || (io_base_ && begin)) && !cuda_stream_sync(stream_, err))
             return false;
         if (miss) {
             if (three_tier_compact_) {
-                miss_gids_scratch_.clear();
-                for (uint32_t j = 0; j < miss; ++j) {
-                    const uint32_t gid = cold_[j];
-                    if (tier_mgr_.tier_of(gid) == extensa::kit::ExpertTier::Ssd)
-                        miss_gids_scratch_.push_back(gid);
-                }
-                if (!miss_gids_scratch_.empty() &&
-                    !tier_mgr_.fetch_and_admit_cold_misses(cold_reader_, miss_gids_scratch_.data(),
-                                                           static_cast<uint32_t>(miss_gids_scratch_.size()),
-                                                           miss_handles_scratch_, err))
+                // Pass ALL cold_[0..miss-1] into fetch_and_admit_cold_misses so already-in-RAM siblings
+                // in this wave are victim-locked (gid_last_hit_round_) and cannot be evicted while admitting
+                // SSD misses on a full CompactRamArena.
+                if (!tier_mgr_.fetch_and_admit_cold_misses(cold_reader_, cold_.data(), miss, miss_handles_scratch_,
+                                                           err))
                     return false;
                 if (promo_expand_buf_.size() < layout_.slot_bytes)
                     promo_expand_buf_.resize(layout_.slot_bytes);
                 for (uint32_t j = 0; j < miss; ++j) {
-                    const uint32_t gid = cold_[j];
-                    const uint32_t h = tier_mgr_.ram_handle_of(gid);
-                    if (!tier_mgr_.ram_arena().expand_to_canonical(h, promo_expand_buf_.data(), layout_.slot_bytes)) {
+                    const uint32_t h = miss_handles_scratch_[j];
+                    if (h == extensa::kit::CompactRamArena::kInvalidSlot ||
+                        !tier_mgr_.ram_arena().expand_to_canonical(h, promo_expand_buf_.data(), layout_.slot_bytes)) {
                         err = "grouped_experts(3-tier): expand_to_canonical failed";
                         return false;
                     }
@@ -1209,15 +1206,18 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
         return false;
 
     bool ran_bulk = false;
+    auto cleanup_bulk_on_fail = [&]() {
+        if (ran_bulk && three_tier_compact_) {
+            std::string rerr;
+            (void)finish_3tier_bulk_refill(rerr);
+        }
+    };
     while (!ids.empty()) {
         if (cancel.is_cancelled()) {
             if (cancelled)
                 *cancelled = true;
             err = "prefill cancelled";
-            if (ran_bulk && three_tier_compact_) {
-                std::string rerr;
-                (void)finish_3tier_bulk_refill(rerr);
-            }
+            cleanup_bulk_on_fail();
             return false;
         }
         uint32_t eff_bulk_max = bulk_max_;
@@ -1242,8 +1242,10 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
             // Keep non-bulk run() batches <= kMaxTapBatch (32) when DFlash2 tap capture is active.
             if (dflash2_active_ && dflash2_)
                 n = std::min<size_t>(n, extensa::kit::DFlash2Drafter::kMaxTapBatch);
-            if (!run(ids.first(n), n == ids.size(), err))
+            if (!run(ids.first(n), n == ids.size(), err)) {
+                cleanup_bulk_on_fail();
                 return false;
+            }
             if (dflash2_active_ && dflash2_)
                 dflash2_->add_supplement_tokens(ids.data(), static_cast<uint32_t>(n));
             if (!dump_last_hidden_path_.empty()) {
@@ -1251,16 +1253,22 @@ bool Mistral5Engine::prefill_tokens(std::span<const int32_t> ids, std::string& e
                 float* h_src = mtp_active() ? trunk_ : x_;
                 if (!mtp_active() &&
                     !kernels::wide_res_read_rmsnorm(h_, readout_, final_norm_, nullptr, h_src, cfg_.dim, rows,
-                                                    cfg_.norm_eps, stream_, err))
+                                                    cfg_.norm_eps, stream_, err)) {
+                    cleanup_bulk_on_fail();
                     return false;
-                if (!dump_last_hidden_rows(ids.first(n), h_src, static_cast<uint32_t>(history_.size() - n), err))
+                }
+                if (!dump_last_hidden_rows(ids.first(n), h_src, static_cast<uint32_t>(history_.size() - n), err)) {
+                    cleanup_bulk_on_fail();
                     return false;
+                }
             }
         }
         ids = ids.subspan(n);
     }
-    if (!cuda_stream_sync(stream_, err))
+    if (!cuda_stream_sync(stream_, err)) {
+        cleanup_bulk_on_fail();
         return false;
+    }
     if (ran_bulk && three_tier_compact_ && !finish_3tier_bulk_refill(err))
         return false;
     return true;
@@ -1347,6 +1355,16 @@ server::CompactPrefixStatus Mistral5Engine::compact_prefix(const std::vector<int
         if (mtp_hot_quant_active_) {
             mtp_kv_ring_len_ = 0u;
             mtp_kv_ring_base_pos_ = static_cast<uint32_t>(base_tokens.size());
+        } else if (plan_.mtp_enabled && !kv_pager_.mtp_enabled() &&
+                   (lres.mode == extensa::kit::PrefixCacheHitMode::RadixRam ||
+                    lres.mode == extensa::kit::PrefixCacheHitMode::RadixNvme)) {
+            if ((mtp_.kv.contiguous &&
+                 !cuda_memset_zero_async(mtp_.kv.contiguous, sizeof(kernels::DsaBf16KvRow) * max_ctx(), stream_, err)) ||
+                (mtp_.index.contiguous &&
+                 !cuda_memset_zero_async(mtp_.index.contiguous, sizeof(kernels::DsaIdxKRow) * max_ctx(), stream_, err))) {
+                out_engine_dirty = true;
+                return Status::Error;
+            }
         }
         if (dflash2_active_ && dflash2_) {
             dflash2_->reset_supplement();
@@ -1444,6 +1462,14 @@ bool Mistral5Engine::prefill_cached(const std::vector<int32_t>& ids, uint32_t& c
         if (mtp_hot_quant_active_) {
             mtp_kv_ring_len_ = 0u;
             mtp_kv_ring_base_pos_ = lres.matched_tokens;
+        } else if (plan_.mtp_enabled && !kv_pager_.mtp_enabled() &&
+                   (lres.mode == extensa::kit::PrefixCacheHitMode::RadixRam ||
+                    lres.mode == extensa::kit::PrefixCacheHitMode::RadixNvme)) {
+            if ((mtp_.kv.contiguous &&
+                 !cuda_memset_zero_async(mtp_.kv.contiguous, sizeof(kernels::DsaBf16KvRow) * max_ctx(), stream_, err)) ||
+                (mtp_.index.contiguous &&
+                 !cuda_memset_zero_async(mtp_.index.contiguous, sizeof(kernels::DsaIdxKRow) * max_ctx(), stream_, err)))
+                return false;
         }
         if (dflash2_active_ && dflash2_) {
             dflash2_->reset_supplement();

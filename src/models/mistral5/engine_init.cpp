@@ -779,6 +779,8 @@ bool Mistral5Engine::init(const std::string& dir, const EngineOptions& opts, std
         dflash2_active_ = false;
         dflash2_block_tap_slot_.fill(-1);
         dflash2_final_tap_slot_ = -1;
+        // Re-bind workspace pointers for the reduced non-DFlash2 window (always <= original ws).
+        ws = workspace(ws_base_);
     }
     if (!kernels::dsa_gvr_init_scratch(err) || !init_mtp_hot_experts(ar, err) || !init_store(ar, dir, opts, err))
         return false;
@@ -1423,8 +1425,8 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         plan_.expert_cache_slots = static_cast<uint32_t>(usable / plan_.expert_slot_bytes);
         plan_.expert_cache_vram_bytes = plan_.expert_cache_slots * plan_.expert_slot_bytes;
     }
-    const uint32_t active = active_expert_slots();
-    const uint64_t cold_count = num_slots > active ? uint64_t(num_slots - active) : 0ull;
+    uint32_t active = active_expert_slots();
+    uint64_t cold_count = num_slots > active ? uint64_t(num_slots - active) : 0ull;
     const uint64_t cold_raw_bytes = cold_count * s.slot_bytes;
     const uint64_t full_raw_bytes = s.payload_bytes();
     const uint64_t avail_ram = query_host_mem_available();
@@ -1441,6 +1443,59 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         (opts.expert_store.mode == ExpertStoreMode::Mmap ||
          (!dma_ && full_raw_bytes >= (4ull << 30)) ||
          (avail_ram < cold_raw_bytes + (12ull << 30) && full_raw_bytes >= (1ull << 30)));
+
+    // In Path B (2-tier / all-VRAM), reserve a tail KV carve region outside active_expert_slots()
+    // BEFORE building pinned_slot_ and hot-set masks so pinning/hot-set always match final active!
+    // Uses exact per-pool Mistral5KvPager slab rounding (including 2-in-3 main KV & paged MTP KV/Idx).
+    uint32_t kv_reserve_slots = 0u;
+    if (!use_three_tier && elastic_kv_ && cfg_.num_dsa_layers > 0u) {
+        auto pool_slots = [&](uint32_t pages, uint64_t pbytes, bool allow_pair_2in3) -> uint32_t {
+            if (pages == 0u || pbytes == 0ull)
+                return 0u;
+            const uint32_t slots_per_carve =
+                (layout_.slot_bytes >= pbytes)
+                    ? 1u
+                    : static_cast<uint32_t>((pbytes + layout_.slot_bytes - 1ull) / layout_.slot_bytes);
+            if (allow_pair_2in3 && slots_per_carve == 2u && 2ull * pbytes <= 3ull * layout_.slot_bytes) {
+                return (pages / 2u) * 3u + (pages % 2u) * 2u;
+            }
+            const uint32_t pages_per_slab =
+                static_cast<uint32_t>((static_cast<uint64_t>(slots_per_carve) * layout_.slot_bytes) / pbytes);
+            const uint32_t slabs = (pages + pages_per_slab - 1u) / pages_per_slab;
+            return slabs * slots_per_carve;
+        };
+        const uint64_t main_kv_pb =
+            kKvPageTokens * (cfg_.dsa.fp8_kv_cache ? Mistral5KvPager::kFp8RowBytes : Mistral5KvPager::kBf16RowBytes) *
+            cfg_.num_dsa_layers;
+        const uint64_t main_idx_pb = kKvPageTokens * Mistral5KvPager::kIdxRowBytes * cfg_.num_dsa_layers;
+        const bool mtp_paged =
+            plan_.mtp_enabled && !mtp_hot_quant_active_ && (plan_.ctx_tokens > MtpFp8KvRingPlan::kMaxRingTokens);
+        const uint64_t mtp_kv_pb =
+            kKvPageTokens * (cfg_.mtp.fp8_kv_cache ? Mistral5KvPager::kFp8RowBytes : Mistral5KvPager::kBf16RowBytes);
+        const uint64_t mtp_idx_pb = kKvPageTokens * Mistral5KvPager::kIdxRowBytes;
+        const uint32_t want_slots = pool_slots(plan_.hot_kv_pages, main_kv_pb, /*allow_pair_2in3=*/true) +
+                                    pool_slots(plan_.kv_pages, main_idx_pb, false) +
+                                    (mtp_paged ? (pool_slots(plan_.hot_kv_pages, mtp_kv_pb, false) +
+                                                  pool_slots(plan_.kv_pages, mtp_idx_pb, false))
+                                               : 0u);
+        const uint64_t extra_vram =
+            usable > plan_.expert_cache_vram_bytes ? (usable - plan_.expert_cache_vram_bytes) : 0ull;
+        const uint32_t extra_slots = static_cast<uint32_t>(extra_vram / layout_.slot_bytes);
+        if (extra_slots >= want_slots) {
+            kv_reserve_slots = want_slots;
+        } else {
+            const uint32_t borrow = want_slots - extra_slots;
+            if (active > borrow + std::max<uint32_t>(2u * k, 16u)) {
+                plan_.expert_cache_slots = active - borrow;
+                plan_.expert_cache_vram_bytes = plan_.expert_cache_slots * plan_.expert_slot_bytes;
+                kv_reserve_slots = want_slots;
+                active = active_expert_slots();
+                cold_count = num_slots > active ? uint64_t(num_slots - active) : 0ull;
+            } else {
+                kv_reserve_slots = extra_slots;
+            }
+        }
+    }
 
     // Build layer/slot pinning masks.
     // Pinned VRAM slots are placed at the PREFIX [0..pinned) so tail KV carving never touches pinned layers.
@@ -1743,41 +1798,12 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
     three_tier_compact_ = false;
     plan_.host_tier = HostExpertTier::TwoTierRamPinned;
 
-    // Reserve a small tail KV carve region outside active_expert_slots() when elastic KV runs
-    // in 2-tier / all-VRAM mode (keeps LRU/all-VRAM expert slots completely undisturbed!).
-    uint32_t kv_reserve_slots = 0u;
-    if (elastic_kv_ && cfg_.num_dsa_layers > 0u) {
-        const uint64_t main_kv_pb = kKvPageTokens *
-            (cfg_.dsa.fp8_kv_cache ? cfg_.dsa_fp8_kv_bytes_per_tok() : cfg_.dsa_bf16_kv_bytes_per_tok()) *
-            cfg_.num_dsa_layers;
-        const uint64_t main_idx_pb = kKvPageTokens * cfg_.dsa_idx_k_bytes_per_tok() * cfg_.num_dsa_layers;
-        const uint64_t kv_need_bytes = uint64_t(plan_.hot_kv_pages) * main_kv_pb +
-                                       uint64_t(plan_.kv_pages) * main_idx_pb;
-        const uint32_t want_slots =
-            static_cast<uint32_t>((kv_need_bytes + layout_.slot_bytes - 1ull) / layout_.slot_bytes) + 2u;
-        const uint64_t extra_vram = usable > plan_.expert_cache_vram_bytes ? (usable - plan_.expert_cache_vram_bytes) : 0ull;
-        const uint32_t extra_slots = static_cast<uint32_t>(extra_vram / layout_.slot_bytes);
-        if (extra_slots >= want_slots) {
-            kv_reserve_slots = want_slots;
-        } else if (active > want_slots + std::max<uint32_t>(2u * k, 16u)) {
-            // Rebalance active slots down slightly only when VRAM is tight in 2-tier mode.
-            const uint32_t borrow = want_slots - extra_slots;
-            plan_.expert_cache_slots = active - borrow;
-            plan_.expert_cache_vram_bytes = plan_.expert_cache_slots * plan_.expert_slot_bytes;
-            kv_reserve_slots = want_slots;
-        } else {
-            kv_reserve_slots = extra_slots;
-        }
-    }
-    const uint32_t final_active = active_expert_slots();
+    const uint32_t final_active = active;
     const uint64_t total_cache_bytes = uint64_t(final_active + kv_reserve_slots) * layout_.slot_bytes;
     if (total_cache_bytes > 0ull && !cache_.init(total_cache_bytes, err))
         return false;
     kv_tail_carved_slots_ = 0u;
     kv_tail_first_slot_ = final_active + kv_reserve_slots;
-
-    // Recompute hot set if final_active shrank due to kv_reserve_slots.
-    const auto final_hot = (final_active == active) ? hot : initial_hot_set(num_slots, layers, opts.warm_profile_in);
 
     // Place permanently pinned layers at prefix [0..pinned_slots) and unpinned LRU slots at [pinned_slots..final_active).
     for (uint32_t id = 0; id < num_slots; ++id) {
@@ -1785,11 +1811,11 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
             continue;
         slots_[id] = static_cast<uint8_t*>(cache_.alloc(layout_.slot_bytes, 1));
     }
-    for (auto id : final_hot) {
+    for (auto id : hot) {
         slots_[id] = static_cast<uint8_t*>(cache_.alloc(layout_.slot_bytes, 1));
     }
 
-    const uint64_t final_cold_count = num_slots > final_active ? uint64_t(num_slots - final_active) : 0ull;
+    const uint64_t final_cold_count = cold_count;
     if (final_cold_count == 0ull) {
         // All experts fit in VRAM: stream directly from safetensors -> VRAM with 0 host expert RAM & 0 disk write.
         std::vector<uint8_t> raw(layout_.slot_bytes);
@@ -1913,7 +1939,7 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         victims_.reserve(E);
         lru_policy_.reset(num_slots, final_active);
         lru_policy_.set_pinned_mask(pinned_slot_);
-        for (auto id : final_hot)
+        for (auto id : hot)
             lru_policy_.insert_mru(id);
         warm_profile_out_ = opts.warm_profile_out;
         const uint32_t tokens = std::min(kBulkTokens, max_ctx());
