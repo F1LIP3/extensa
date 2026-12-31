@@ -73,6 +73,8 @@ CORE_CXX = [
     "src/server/http_server_routes.cpp",
     "src/server/tool_calling.cpp",
     "src/server/anthropic_protocol.cpp",
+    "src/server/hw_info.cpp",
+    "src/server/perf_stats.cpp",
 ]
 
 CORE_CU = [

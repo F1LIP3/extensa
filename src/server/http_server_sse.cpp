@@ -5,9 +5,14 @@
 #include "extensa/core/win_compat.hpp"
 #include "http_server_internal.hpp"
 #include "extensa/server/stop_filter.hpp"
+#include "extensa/version.hpp"
+#include "dashboard_html.hpp"
+#include "hw_info.hpp"
+#include "perf_stats.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -124,8 +129,111 @@ std::string format_double_fixed(double v, int prec) {
     return std::string(b);
 }
 
+// Queue depth, perf aggregate, hardware snapshot, and recent-request ledger, appended to every
+// /metrics payload so the dashboard tabs share one poll. Additive keys per docs/STABILITY.md.
+std::string metrics_extra_json(size_t io_depth, size_t gpu_depth) {
+    PerfAgg pa;
+    std::deque<ReqRecord> ledger;
+    perf::snapshot(pa, ledger);
+    const HwSnapshot& hw = hw_snapshot();
+    std::string out;
+    out.reserve(1024);
+    out += ",\"queue\":{\"io\":";
+    out += std::to_string(io_depth);
+    out += ",\"gpu\":";
+    out += std::to_string(gpu_depth);
+    out += "},\"prefill\":{\"completed\":";
+    out += std::to_string(pa.completed);
+    out += ",\"cancelled\":";
+    out += std::to_string(pa.cancelled);
+    out += ",\"errored\":";
+    out += std::to_string(pa.errored);
+    out += ",\"rejected\":";
+    out += std::to_string(pa.rejected);
+    out += ",\"pf_sec_ewma\":";
+    out += format_double_fixed(pa.pf_sec_ewma, 3);
+    out += ",\"pf_sec_max\":";
+    out += format_double_fixed(pa.pf_sec_max, 3);
+    out += ",\"pf_tps_ewma\":";
+    out += format_double_fixed(pa.pf_tps_ewma, 1);
+    out += ",\"pf_tps_max\":";
+    out += format_double_fixed(pa.pf_tps_max, 1);
+    out += ",\"ttft_ewma\":";
+    out += format_double_fixed(pa.ttft_sec_ewma, 3);
+    out += ",\"ttft_max\":";
+    out += format_double_fixed(pa.ttft_sec_max, 3);
+    out += ",\"dec_sec_ewma\":";
+    out += format_double_fixed(pa.dec_sec_ewma, 3);
+    out += ",\"dec_sec_max\":";
+    out += format_double_fixed(pa.dec_sec_max, 3);
+    out += ",\"dec_tps_ewma\":";
+    out += format_double_fixed(pa.dec_tps_ewma, 1);
+    out += ",\"dec_tps_max\":";
+    out += format_double_fixed(pa.dec_tps_max, 1);
+    out += "},\"hw\":";
+    if (hw.ok) {
+        out += "{\"name\":\"";
+        out += detail::json_escape(hw.gpu_name);
+        out += "\",\"temp_c\":";
+        out += format_double_fixed(hw.temp_c, 1);
+        out += ",\"power_w\":";
+        out += format_double_fixed(hw.power_w, 1);
+        out += ",\"power_limit_w\":";
+        out += format_double_fixed(hw.power_limit_w, 1);
+        out += ",\"fan_pct\":";
+        out += std::to_string(hw.fan_pct);
+        out += ",\"util_gpu\":";
+        out += std::to_string(hw.util_gpu);
+        out += ",\"util_mem\":";
+        out += std::to_string(hw.util_mem);
+        out += ",\"vram_total\":";
+        out += std::to_string(hw.vram_total);
+        out += ",\"vram_used\":";
+        out += std::to_string(hw.vram_used);
+        out += ",\"vram_free\":";
+        out += std::to_string(hw.vram_free);
+        out += "}";
+    } else {
+        out += "null";
+    }
+    out += ",\"req_ledger\":[";
+    bool first = true;
+    for (const auto& r : ledger) {
+        if (!first) out += ",";
+        first = false;
+        out += "{\"id\":\"";
+        out += detail::json_escape(r.id);
+        out += "\",\"t\":";
+        out += format_double_fixed(r.started_epoch, 0);
+        out += ",\"p\":";
+        out += std::to_string(r.prompt_tokens);
+        out += ",\"c\":";
+        out += std::to_string(r.cached_tokens);
+        out += ",\"g\":";
+        out += std::to_string(r.completion_tokens);
+        out += ",\"pf\":";
+        out += format_double_fixed(r.prefill_sec, 3);
+        out += ",\"dc\":";
+        out += format_double_fixed(r.decode_sec, 3);
+        out += ",\"tt\":";
+        out += format_double_fixed(r.ttft_sec, 3);
+        out += ",\"pft\":";
+        out += format_double_fixed(r.pf_tps, 1);
+        out += ",\"dct\":";
+        out += format_double_fixed(r.dec_tps, 1);
+        out += ",\"f\":\"";
+        out += detail::json_escape(r.finish);
+        out += "\",\"o\":\"";
+        out += r.outcome;
+        out += "\"}";
+    }
+    out += "]";
+    return out;
+}
+
 std::string format_metrics_json(const ServeEngine* eng, const ServerConfig& cfg, double hit_ratio,
-                                const ServeEngineStats& st, bool sleep_failed, const std::string& capabilities) {
+                                const ServeEngineStats& st, bool sleep_failed, const std::string& capabilities,
+                                size_t io_depth, size_t gpu_depth) {
     const std::string esc_model = detail::json_escape(cfg.model_id);
     const unsigned long long reqs_total =
         static_cast<unsigned long long>(detail::total_requests_count());
@@ -138,7 +246,7 @@ std::string format_metrics_json(const ServeEngine* eng, const ServerConfig& cfg,
         out += std::to_string(cfg.max_ctx);
         out += ",\"requests_total\":";
         out += std::to_string(reqs_total);
-        out += capabilities + "}";
+        out += capabilities + metrics_extra_json(io_depth, gpu_depth) + "}";
         return out;
     }
     if (!eng) {
@@ -150,7 +258,7 @@ std::string format_metrics_json(const ServeEngine* eng, const ServerConfig& cfg,
         out += std::to_string(cfg.max_ctx);
         out += ",\"requests_total\":";
         out += std::to_string(reqs_total);
-        out += capabilities + "}";
+        out += capabilities + metrics_extra_json(io_depth, gpu_depth) + "}";
         return out;
     }
     const auto rc = st.radix;
@@ -253,7 +361,7 @@ std::string format_metrics_json(const ServeEngine* eng, const ServerConfig& cfg,
     out += std::to_string(rc.disk_corrupt_deleted);
     out += ",\"disk_skipped_low_space\":";
     out += std::to_string(rc.disk_skipped_low_space);
-    out += "}}";
+    out += "}" + metrics_extra_json(io_depth, gpu_depth) + "}";
     return out;
 }
 
@@ -284,7 +392,9 @@ void Metrics::publish(bool sleep_failed) {
     auto next = std::make_shared<MetricsSnapshot>(MetricsSnapshot{
         sleep_failed ? 503 : 200,
         sleep_failed ? "Service Unavailable" : "OK",
-        format_metrics_json(eng, cfg, hit_ratio, stats, sleep_failed, capabilities),
+        format_metrics_json(eng, cfg, hit_ratio, stats, sleep_failed, capabilities,
+                            io_queue_depth.load(std::memory_order_relaxed),
+                            gpu_queue_depth.load(std::memory_order_relaxed)),
         R"({"object":"list","data":[{"id":")" + json_escape(cfg.model_id) +
             R"(","object":"model","owned_by":"extensa","max_model_len":)" +
             std::to_string(cfg.max_ctx) + capabilities + "}]}",
@@ -449,6 +559,38 @@ void run_generation(socket_t fd,
                     GenerationResult& res,
                     Metrics& metrics) {
     res = GenerationResult{};
+    const auto t_enter = std::chrono::steady_clock::now();
+    const double started_epoch =
+        std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    std::optional<std::chrono::steady_clock::time_point> t_first_tok;
+    // Records every exit (including cancellation, shutdown and error) into the dashboard ledger.
+    struct PerfExitGuard {
+        const std::string& req_id;
+        double started_epoch;
+        std::chrono::steady_clock::time_point t_enter;
+        const std::optional<std::chrono::steady_clock::time_point>& t_first_tok;
+        const GenerationResult& res;
+        ~PerfExitGuard() {
+            ReqRecord rec;
+            rec.id = req_id;
+            rec.started_epoch = started_epoch;
+            rec.prompt_tokens = res.prompt_tokens;
+            rec.cached_tokens = res.cached_tokens;
+            rec.completion_tokens = res.completion_tokens;
+            rec.prefill_sec = res.prefill_sec;
+            rec.decode_sec = res.decode_sec;
+            rec.ttft_sec = t_first_tok ? std::chrono::duration<double>(*t_first_tok - t_enter).count() : -1.0;
+            const uint32_t new_pf = (res.prompt_tokens >= res.cached_tokens) ? res.prompt_tokens - res.cached_tokens : 0u;
+            rec.pf_tps = res.prefill_sec > 0 ? double(new_pf) / std::max(res.prefill_sec, 1e-6) : 0.0;
+            rec.dec_tps = res.decode_sec > 0 ? res.completion_tokens / res.decode_sec : 0.0;
+            rec.finish = stop_reason_log_label(res.stop_reason);
+            rec.outcome = (!res.client_alive || res.stop_reason == StopReasonKind::Cancelled || res.prefill_cancelled)
+                              ? 'c'
+                              : (res.stop_reason == StopReasonKind::Error || res.prefill_failed) ? 'e'
+                                                                                                 : 'o';
+            perf::record_request(rec);
+        }
+    } perf_guard{params.req_id, started_epoch, t_enter, t_first_tok, res};
 
     std::vector<uint32_t> turn_bounds;
     std::vector<uint32_t> priority_bounds;
@@ -640,6 +782,7 @@ void run_generation(socket_t fd,
                 tool_events.clear();
                 return false;
             }
+            if (!t_first_tok) t_first_tok = std::chrono::steady_clock::now();
         }
         tool_events.clear();
         return true;
@@ -654,6 +797,7 @@ void run_generation(socket_t fd,
             res.stop_reason = StopReasonKind::Cancelled;
             return false;
         }
+        if (!t_first_tok) t_first_tok = std::chrono::steady_clock::now();
         return true;
     };
 

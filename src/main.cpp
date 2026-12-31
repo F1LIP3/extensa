@@ -13,6 +13,7 @@
 #include "extensa/server/http_server.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
+#include "extensa/version.hpp"
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "core/cache_paths.hpp"
@@ -108,7 +109,7 @@ std::string compiled_models_list() {
     return s.empty() ? "(none)" : s;
 }
 
-constexpr const char* kExtensaVersion = "1.0.0";
+using extensa::kExtensaVersion;
 
 std::string doctor_json_quote(std::string_view value) {
     std::string out;
@@ -278,7 +279,7 @@ void print_usage() {
         "                      [--dump-lm-head FILE.bf16]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-allow-unapplied] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
-        "                      [--lazy-start] [--sse-keepalive-ms N]\n"
+        "                      [--lazy-start] [--dashboard] [--sse-keepalive-ms N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "  extensa up          [--harness pi|claude-code|codex|opencode|all] [--port 8087] [--dry-run]\n"
@@ -303,6 +304,7 @@ void print_usage() {
         "  serve --sse-keepalive-ms N: SSE keepalive comment period during cold load and streaming prefill (default 15000, 0 disables).\n"
         "  serve --lazy-start: listen (READY) with 0 MiB VRAM and load on the first inference POST; that request pays the\n"
         "  cold load. Load errors return HTTP 503 or an in-stream error after SSE opens. Combine with --idle-sleep.\n"
+        "  serve --dashboard: enable the embedded real-time web dashboard at http://HOST:PORT/dashboard (off by default).\n"
         "  --host takes an IPv4 address or 'localhost'; serve warns when it binds a non-loopback address without --api-key-file.\n",
         kExtensaVersion, mods.c_str());
 }
@@ -1735,6 +1737,7 @@ int cmd_serve_qwen4(const std::string& model_dir, bool require_drafter,
                     const std::string& cors_origin,
                     uint32_t idle_sleep_sec,
                     bool lazy_start,
+                    bool dashboard,
                     uint32_t sse_keepalive_ms,
                     float default_temp,
                     float default_top_p,
@@ -2049,6 +2052,7 @@ int cmd_serve_qwen4(const std::string& model_dir, bool require_drafter,
     scfg.default_top_k = default_top_k;
     scfg.api_keys = std::move(api_keys);
     scfg.cors_origin = cors_origin;
+    scfg.dashboard = dashboard;
 
     server::ServerHooks hooks;
     hooks.ensure_awake = wake_up;
@@ -2167,6 +2171,7 @@ int main(int argc, char** argv) {
     std::string cors_origin;
     uint32_t idle_sleep_sec = 0;
     bool lazy_start = false;
+    bool dashboard = false;
     uint32_t sse_keepalive_ms = 15000;  // ServerConfig default; 0 disables
     bool sse_keepalive_set = false;
     bool direct_ple = true;
@@ -2330,6 +2335,8 @@ int main(int argc, char** argv) {
             cors_origin = argv[++i];
         } else if (a == "--lazy-start") {
             lazy_start = true;
+        } else if (a == "--dashboard") {
+            dashboard = true;
         } else if (a == "--idle-sleep" && i + 1 < argc) {
             if (!parse_u32_cli(argv[++i], idle_sleep_sec, 0u, UINT32_MAX)) {
                 std::fprintf(stderr, "invalid --idle-sleep (expected unsigned integer seconds)\n");
@@ -2450,6 +2457,10 @@ int main(int argc, char** argv) {
     }
     if (lazy_start && cmd != "serve") {
         std::fprintf(stderr, "error: --lazy-start is only valid for serve\n");
+        return 2;
+    }
+    if (dashboard && cmd != "serve") {
+        std::fprintf(stderr, "error: --dashboard is only valid for serve\n");
         return 2;
     }
     if (sse_keepalive_set && cmd != "serve") {
@@ -2678,7 +2689,7 @@ int main(int argc, char** argv) {
             return cmd_serve_qwen4(model_dir, !serve_args.empty(), lora_dir, lora_scale, lora_allow_unapplied, dflash_dir, spec_window,
                                    spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
                                    expert_profile, host, port,
-                                   eff_name, api_key_file, cors_origin, idle_sleep_sec, lazy_start, sse_keepalive_ms, serve_temp, top_p, top_k, effort,
+                                   eff_name, api_key_file, cors_origin, idle_sleep_sec, lazy_start, dashboard, sse_keepalive_ms, serve_temp, top_p, top_k, effort,
                                    ctx_tokens, q4_kv, kv_mode_explicit, direct_ple, vram_headroom_mib, ple_cache_mb,
                                    expert_store, prefix_cache_opts, prefix_cache_explicit);
         }

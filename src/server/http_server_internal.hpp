@@ -56,6 +56,8 @@ struct InferenceSocket {
 bool send_str(socket_t fd, std::string_view s);
 void send_json_response(socket_t fd, int status, const char* status_text, const std::string& body,
                         std::string_view cors_origin = {});
+void send_html_response(socket_t fd, int status, const char* status_text, std::string_view body,
+                        std::string_view cors_origin = {});
 void send_error_response(socket_t fd,
                          bool anthropic_format,
                          int status,
@@ -146,6 +148,8 @@ struct Metrics {
     const ServerHooks& hooks;
     const ServerConfig& cfg;
     std::atomic<std::shared_ptr<const MetricsSnapshot>> snapshot{};
+    std::atomic<size_t> io_queue_depth{0};
+    std::atomic<size_t> gpu_queue_depth{0};
     double hit_ratio{-1};
     ServeEngineStats stats{};
     uint64_t previous_evictions{0};

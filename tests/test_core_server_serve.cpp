@@ -4,6 +4,7 @@
 #endif
 #include "../src/core/cache_paths.hpp"
 #include "../src/ops/cpu_nvfp4_internal.hpp"
+#include "extensa/version.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <memory>
@@ -1947,6 +1948,7 @@ void test_track_a_security_and_protocols() {
         cfg.max_ctx = mock.max_ctx = 16384;
         cfg.api_keys = {"key-one", "key-two"};
         cfg.cors_origin = "";  // default: CORS disabled
+        cfg.dashboard = true;
 
         ServerHooks hooks;
         bool awake = false;
@@ -1994,9 +1996,33 @@ void test_track_a_security_and_protocols() {
                 "\r\nConnection: close\r\n\r\n" + body));
         };
         {
+            // Dashboard: opt-in route, self-synced version tag, and all consumed /metrics keys present.
+            const auto dash = send_loopback_http(port,
+                "GET /dashboard HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: key-one\r\nConnection: close\r\n\r\n");
+            EXTENSA_ASSERT(http_headers_of(dash).find("200 OK") != std::string::npos);
+            EXTENSA_ASSERT(http_headers_of(dash).find("Content-Type: text/html; charset=utf-8") != std::string::npos);
+            const auto dash_body = http_body_of(dash);
+            EXTENSA_ASSERT(dash_body.size() > 30000);
+            EXTENSA_ASSERT(dash_body.find("@@VER@@") == std::string::npos);
+            EXTENSA_ASSERT(dash_body.find(std::string("EXTENSA<em>v") + extensa::kExtensaVersion + "</em>") !=
+                           std::string::npos);
+            const auto dashboard_extras = [&](const extensa::json::Value& j) {
+                for (const char* k : {"queue", "prefill", "hw", "req_ledger"}) {
+                    EXTENSA_ASSERT_MSG(j.get(k) != nullptr, k);
+                }
+                const auto* q = j.get("queue");
+                EXTENSA_ASSERT(q->get("io") && q->get("gpu"));
+                const auto* pf = j.get("prefill");
+                for (const char* k : {"completed", "cancelled", "errored", "rejected", "pf_sec_ewma",
+                                      "pf_sec_max", "pf_tps_ewma", "pf_tps_max", "ttft_ewma", "ttft_max",
+                                      "dec_sec_ewma", "dec_sec_max", "dec_tps_ewma", "dec_tps_max"}) {
+                    EXTENSA_ASSERT_MSG(pf->get(k) != nullptr, k);
+                }
+            };
             auto sleeping = extensa::json::parse(metrics());
             EXTENSA_ASSERT(sleeping.ok && sleeping.value.get("status")->as_string() == "sleeping");
             EXTENSA_ASSERT(!sleeping.value.get("kv_spill_pages"));
+            dashboard_extras(sleeping.value);
             check_cap(sleeping.value, -1);
             check_model(port, cfg, -1);
             EXTENSA_ASSERT(send_loopback_http(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -2048,6 +2074,19 @@ void test_track_a_security_and_protocols() {
                 const auto m = extensa::json::parse(metrics());
                 EXTENSA_ASSERT(std::abs(m.value.get("prefix_cache_hit_ratio")->as_f64() -
                                         4.0 / u.get("prompt_tokens")->as_i64()) < 1e-6);
+                for (const char* k : {"status", "model", "max_ctx", "requests_total", "tokens_processed",
+                                      "current_pos", "kv_spill_pages", "prefix_cache_hit_ratio",
+                                      "capabilities", "expert_cache", "speculative", "radix_prefix_cache"}) {
+                    EXTENSA_ASSERT_MSG(m.value.get(k) != nullptr, k);
+                }
+                dashboard_extras(m.value);
+                const auto* ledger = m.value.get("req_ledger");
+                EXTENSA_ASSERT(ledger->is_array() && !ledger->as_array().empty());
+                const auto& row = ledger->as_array()[0];
+                for (const char* k : {"id", "t", "p", "c", "g", "pf", "dc", "tt", "pft", "dct", "f", "o"}) {
+                    EXTENSA_ASSERT_MSG(row.get(k) != nullptr, k);
+                }
+                EXTENSA_ASSERT(m.value.get("prefill")->get("completed")->as_i64() >= 1);
             }
             std::vector<double> all;
             for (auto& th : readers) th.join();
@@ -2314,6 +2353,9 @@ void test_track_a_security_and_protocols() {
             const std::string r = send_loopback_http(
                 cors_port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
             EXTENSA_ASSERT(http_headers_of(r).find("Access-Control-Allow-Origin: http://localhost:3000") != std::string::npos);
+            const auto dash_off = send_loopback_http(
+                cors_port, "GET /dashboard HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            EXTENSA_ASSERT(http_headers_of(dash_off).find("404 Not Found") != std::string::npos);
             // Unauthenticated loopback bind: Host allowlist (missing, 127.0.0.1, case-insensitive
             // localhost with decimal port 1..65535). Anything else, or a duplicate Host, is 403.
             {

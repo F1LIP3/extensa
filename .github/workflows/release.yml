@@ -69,7 +69,7 @@ jobs:
           got=$(./build/extensa --version | awk 'NR == 1 { print $2 }')
           want=${GITHUB_REF_NAME#v}
           if [ "$got" != "$want" ]; then
-            echo "::error::tag $GITHUB_REF_NAME but ./build/extensa --version reports '$got': bump kExtensaVersion in src/main.cpp"
+            echo "::error::tag $GITHUB_REF_NAME but ./build/extensa --version reports '$got': bump kExtensaVersion in include/extensa/version.hpp"
             exit 1
           fi
 

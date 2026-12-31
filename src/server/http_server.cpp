@@ -7,7 +7,10 @@
 
 #define EXTENSA_WIN_COMPAT_NET
 #include "extensa/core/win_compat.hpp"
+#include "extensa/version.hpp"
+#include "dashboard_html.hpp"
 #include "http_server_internal.hpp"
+#include "perf_stats.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -110,6 +113,10 @@ public:
 
     bool empty_approx() const {
         return approx_size_.load(std::memory_order_acquire) == 0u;
+    }
+
+    size_t size_approx() const {
+        return approx_size_.load(std::memory_order_acquire);
     }
 
     void close() {
@@ -228,7 +235,12 @@ int run_openai_server(const ServerHooks& hooks,
     BoundedQueue<socket_t> io_queue(kMaxQueuedConnections);
     BoundedQueue<ParsedWorkItem> gpu_queue(kMaxQueuedConnections, kMaxQueuedBodyBytes);
     detail::Metrics metrics{hooks, cfg};
-    metrics.publish();
+    auto publish_metrics = [&](bool sleep_failed = false) {
+        metrics.io_queue_depth.store(io_queue.size_approx(), std::memory_order_relaxed);
+        metrics.gpu_queue_depth.store(gpu_queue.size_approx(), std::memory_order_relaxed);
+        metrics.publish(sleep_failed);
+    };
+    publish_metrics();
     std::atomic<bool> sleeping_flag{hooks.is_awake ? !hooks.is_awake() : false};
     std::atomic<bool> sleep_failed_flag{false};
 
@@ -265,6 +277,7 @@ int run_openai_server(const ServerHooks& hooks,
             compat::set_tcp_nodelay(cfd);
             const auto pst = io_queue.push(cfd);
             if (pst == BoundedQueue<socket_t>::PushStatus::Full) {
+                perf::record_reject();
                 compat::set_socket_timeout_ms(cfd, SO_SNDTIMEO, 200);
                 detail::send_error_response(cfd, /*anthropic_format=*/false, 503, "Service Unavailable",
                                             "overloaded_error", "server connection queue full", cfg.cors_origin);
@@ -386,6 +399,17 @@ int run_openai_server(const ServerHooks& hooks,
                     compat::close_socket(cfd);
                     continue;
                 }
+                if (req.method == "GET" && req.path == "/dashboard" && cfg.dashboard) {
+                    static const std::string dashboard_html = [] {
+                        std::string s(kDashboardHtml);
+                        const size_t p = s.find("@@VER@@");
+                        if (p != std::string::npos) s.replace(p, 7, std::string("v") + extensa::kExtensaVersion);
+                        return s;
+                    }();
+                    detail::send_html_response(cfd, 200, "OK", dashboard_html, cfg.cors_origin);
+                    compat::close_socket(cfd);
+                    continue;
+                }
                 const bool is_gpu_route =
                     (req.method == "POST" && (req.path == "/v1/chat/completions" ||
                                               req.path == "/v1/messages" ||
@@ -501,7 +525,7 @@ int run_openai_server(const ServerHooks& hooks,
                         if (compact_dirty) engine_dirty = true;
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
                         if (cst == CompactPrefixStatus::Compacted) {
-                            metrics.publish();
+                            publish_metrics();
                             std::fprintf(stderr,
                                          "[extensa-srv] idle-compact: base=%zu +suffix=%zu (dropped %u think tok) in %.1f ms\n",
                                          job.base_tokens.size(), suffix_ids.size(), job.think_tokens, ms);
@@ -541,7 +565,7 @@ int run_openai_server(const ServerHooks& hooks,
                         metrics.hit_ratio = -1;
                         metrics.stats = {};
                         metrics.previous_evictions = 0;
-                        metrics.publish(/*sleep_failed=*/false);
+                        publish_metrics(/*sleep_failed=*/false);
                         engine_dirty = false;
                         sleep_failed_flag.store(false, std::memory_order_release);
                         sleeping_flag.store(true, std::memory_order_release);
@@ -550,7 +574,7 @@ int run_openai_server(const ServerHooks& hooks,
                         metrics.hit_ratio = -1;
                         metrics.stats = {};
                         metrics.previous_evictions = 0;
-                        metrics.publish(/*sleep_failed=*/true);
+                        publish_metrics(/*sleep_failed=*/true);
                         engine_dirty = true;
                         sleep_failed_flag.store(true, std::memory_order_release);
                         sleeping_flag.store(false, std::memory_order_release);
@@ -609,7 +633,7 @@ int run_openai_server(const ServerHooks& hooks,
             }
             // A cold load can take longer than --idle-sleep; restart the idle interval once awake.
             if (eng) last_activity = Clock::now();
-            metrics.publish(teardown_failed);
+            publish_metrics(teardown_failed);
             sleep_failed_flag.store(teardown_failed, std::memory_order_release);
             sleeping_flag.store(!awake && !teardown_failed, std::memory_order_release);
             if (!connected) {
@@ -647,7 +671,7 @@ int run_openai_server(const ServerHooks& hooks,
                     } else {
                         detail::handle_chat_completions(cfd, req.body, *eng, tokenizer, cfg, engine_dirty, metrics, pending_compact);
                     }
-                    metrics.publish();
+                    publish_metrics();
                     last_activity = Clock::now();
                 }
             }

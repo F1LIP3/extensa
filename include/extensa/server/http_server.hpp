@@ -73,6 +73,7 @@ struct ServerConfig {
     std::vector<std::string> api_keys;  // optional multi-key list (rotation); combined with api_key if non-empty
     std::string cors_origin;          // empty = CORS disabled (no wildcard Access-Control-Allow-Origin)
     uint32_t sse_keepalive_ms{15000};  // SSE ": keepalive" comment period during cold load and streaming prefill; 0 = off
+    bool dashboard{false};             // serve --dashboard: expose the embedded /dashboard web UI (off by default)
 };
 
 struct ServerHooks {
