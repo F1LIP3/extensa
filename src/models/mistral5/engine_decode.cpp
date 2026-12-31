@@ -722,11 +722,19 @@ bool Mistral5Engine::run_tail_promotions(std::string& err) {
     // Idle-tail invariant (DEAD_ENDS #2): wait for all MoE work to finish before touching VRAM slots.
     if (!cuda_stream_sync(moe_aux_stream_, err))
         return false;
-    if (promo_expand_buf_.size() < layout_.slot_bytes)
-        promo_expand_buf_.resize(layout_.slot_bytes);
-    auto& sc = round_scratch();
+
+    struct ValidPromo {
+        extensa::kit::PromotionMove mv;
+        uint32_t live_handle;
+        uint8_t expanded{0u};
+    };
+    std::array<ValidPromo, 16u> batch{};
+    uint32_t batch_cnt = 0u;
+    const uint32_t active_slots = tier_mgr_.active_vram_slots();
     for (const auto& mv : promo_moves_) {
-        if (mv.promote_gid >= slots_.size() || mv.vram_slot >= tier_mgr_.active_vram_slots())
+        if (batch_cnt >= batch.size())
+            break;
+        if (mv.promote_gid >= slots_.size() || mv.vram_slot >= active_slots)
             continue;
         if (tier_mgr_.tier_of(mv.promote_gid) != extensa::kit::ExpertTier::Ram)
             continue;
@@ -738,13 +746,119 @@ bool Mistral5Engine::run_tail_promotions(std::string& err) {
                 (ev_u < pinned_slot_.size() && pinned_slot_[ev_u] != 0u))
                 continue;
         }
+        bool dup = false;
+        for (uint32_t k = 0u; k < batch_cnt; ++k) {
+            if (batch[k].mv.promote_gid == mv.promote_gid || batch[k].mv.vram_slot == mv.vram_slot) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup)
+            continue;
         const uint32_t live_handle = tier_mgr_.ram_handle_of(mv.promote_gid);
         if (live_handle == extensa::kit::CompactRamArena::kInvalidSlot)
             continue;
-        if (!tier_mgr_.ram_arena().expand_to_canonical(live_handle, promo_expand_buf_.data(),
-                                                       promo_expand_buf_.size()))
+        batch[batch_cnt++] = ValidPromo{mv, live_handle, 0u};
+    }
+    if (batch_cnt == 0u)
+        return true;
+
+    // Expand all validated promotion candidates in parallel into pinned staging (or fallback buffer).
+    uint8_t* expand_base = nullptr;
+    const size_t need_bytes = static_cast<size_t>(batch_cnt) * layout_.slot_bytes;
+    if (bulk_compact_stage_.host_base() && batch_cnt <= kBulkStage) {
+        if (!cuda_stream_sync(copy_stream_, err)) {
+            for (uint32_t j = 0u; j < batch_cnt; ++j) {
+                if (batch[j].expanded && batch[j].mv.evict_gid >= 0 &&
+                    static_cast<size_t>(batch[j].mv.evict_gid) < slots_.size())
+                    slots_[static_cast<size_t>(batch[j].mv.evict_gid)] = nullptr;
+            }
+            slots_dirty_ = true;
+            return false;
+        }
+        expand_base = bulk_compact_stage_.host_base();
+    } else {
+        if (promo_expand_buf_.size() < need_bytes)
+            promo_expand_buf_.resize(need_bytes);
+        expand_base = promo_expand_buf_.data();
+    }
+
+    cold_reader_.parallel_for(batch_cnt, [&](uint32_t i) {
+        uint8_t* dst = expand_base + static_cast<size_t>(i) * layout_.slot_bytes;
+        if (tier_mgr_.ram_arena().expand_to_canonical(batch[i].live_handle, dst, layout_.slot_bytes))
+            batch[i].expanded = 1u;
+    });
+
+    auto& sc = round_scratch();
+    // Fast path (demote_to_ssd == true, all 8/12/16 GB tiers): pipeline all H2D copies in one sync!
+    bool any_demote_to_ram = false;
+    for (uint32_t i = 0u; i < batch_cnt; ++i) {
+        if (batch[i].expanded && batch[i].mv.evict_gid >= 0 && batch[i].mv.demote_evicted_to_ram) {
+            any_demote_to_ram = true;
+            break;
+        }
+    }
+
+    if (!any_demote_to_ram) {
+        uint32_t queued = 0u;
+        for (uint32_t i = 0u; i < batch_cnt; ++i) {
+            if (!batch[i].expanded)
+                continue;
+            uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(batch[i].mv.vram_slot) * layout_.slot_bytes;
+            const uint8_t* host_src = expand_base + static_cast<size_t>(i) * layout_.slot_bytes;
+            if (!cuda_copy_h2d_async(vram_dst, host_src, layout_.slot_bytes, copy_stream_, err)) {
+                for (uint32_t j = 0u; j <= i; ++j) {
+                    if (batch[j].expanded && batch[j].mv.evict_gid >= 0 &&
+                        static_cast<size_t>(batch[j].mv.evict_gid) < slots_.size())
+                        slots_[static_cast<size_t>(batch[j].mv.evict_gid)] = nullptr;
+                }
+                slots_dirty_ = true;
+                return false;
+            }
+            ++queued;
+        }
+        if (queued == 0u)
+            return true;
+        if (!cuda_stream_sync(copy_stream_, err)) {
+            for (uint32_t j = 0u; j < batch_cnt; ++j) {
+                if (batch[j].expanded && batch[j].mv.evict_gid >= 0 &&
+                    static_cast<size_t>(batch[j].mv.evict_gid) < slots_.size())
+                    slots_[static_cast<size_t>(batch[j].mv.evict_gid)] = nullptr;
+            }
+            slots_dirty_ = true;
+            return false;
+        }
+        for (uint32_t i = 0u; i < batch_cnt; ++i) {
+            if (!batch[i].expanded)
+                continue;
+            auto live_mv = batch[i].mv;
+            live_mv.ram_handle = batch[i].live_handle;
+            uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(live_mv.vram_slot) * layout_.slot_bytes;
+            if (!tier_mgr_.commit_promotion(live_mv, nullptr, 0u)) {
+                for (uint32_t j = i; j < batch_cnt; ++j) {
+                    if (batch[j].expanded && batch[j].mv.evict_gid >= 0 &&
+                        static_cast<size_t>(batch[j].mv.evict_gid) < slots_.size())
+                        slots_[static_cast<size_t>(batch[j].mv.evict_gid)] = nullptr;
+                }
+                slots_dirty_ = true;
+                err = "run_tail_promotions: commit_promotion failed after VRAM slot overwrite";
+                return false;
+            }
+            if (live_mv.evict_gid >= 0 && static_cast<size_t>(live_mv.evict_gid) < slots_.size())
+                slots_[static_cast<size_t>(live_mv.evict_gid)] = nullptr;
+            slots_[live_mv.promote_gid] = vram_dst;
+            slots_dirty_ = true;
+        }
+        return true;
+    }
+
+    // Rare path (!demote_to_ssd, 32 GB+ host holding all experts): D2H + compact demote per move.
+    for (uint32_t i = 0u; i < batch_cnt; ++i) {
+        if (!batch[i].expanded)
             continue;
+        const auto& mv = batch[i].mv;
         uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(mv.vram_slot) * layout_.slot_bytes;
+        const uint8_t* host_src = expand_base + static_cast<size_t>(i) * layout_.slot_bytes;
         const uint8_t* evicted_compact_ptr = nullptr;
         size_t evicted_compact_bytes = 0u;
         if (mv.evict_gid >= 0 && mv.demote_evicted_to_ram) {
@@ -761,11 +875,11 @@ bool Mistral5Engine::run_tail_promotions(std::string& err) {
             if (evicted_compact_bytes > 0u)
                 evicted_compact_ptr = sc.evict_compact_buf.data();
         }
-        if (!cuda_copy_h2d_async(vram_dst, promo_expand_buf_.data(), layout_.slot_bytes, copy_stream_, err) ||
+        if (!cuda_copy_h2d_async(vram_dst, host_src, layout_.slot_bytes, copy_stream_, err) ||
             !cuda_stream_sync(copy_stream_, err))
             return false;
         auto live_mv = mv;
-        live_mv.ram_handle = live_handle;
+        live_mv.ram_handle = batch[i].live_handle;
         if (!tier_mgr_.commit_promotion(live_mv, evicted_compact_ptr, evicted_compact_bytes)) {
             if (mv.evict_gid >= 0 && static_cast<size_t>(mv.evict_gid) < slots_.size())
                 slots_[static_cast<size_t>(mv.evict_gid)] = nullptr;

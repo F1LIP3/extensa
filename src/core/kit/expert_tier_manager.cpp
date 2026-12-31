@@ -7,9 +7,13 @@
 #include "extensa/core/win_compat.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -73,7 +77,7 @@ bool CompactRamArena::init(uint32_t latent_dim,
     const size_t raw_nib = static_cast<size_t>(inter_dim) * latent_dim;  // W1 + W2 nibbles
     const size_t raw_sc = static_cast<size_t>(inter_dim) * (latent_dim / 32u) +
                           static_cast<size_t>(latent_dim) * (inter_dim / 32u);
-    const size_t lo = align_up_sz(std::max<size_t>(512u, (raw_nib * 78u) / 100u), 64u);
+    const size_t lo = align_up_sz(std::max<size_t>(512u, (raw_nib * 70u) / 100u), 64u);
     const size_t hi = align_up_sz(std::min<size_t>(max_rec, raw_nib + (raw_sc * 40u) / 100u + 2048u), 64u);
 
     for (uint32_t c = 0u; c + 1u < kNumClasses; ++c) {
@@ -369,18 +373,154 @@ bool CompactRamArena::expand_to_canonical(uint32_t handle, uint8_t* dst_canonica
 uint32_t CompactRamArena::estimate_slot_capacity(uint32_t latent_dim, uint32_t inter_dim,
                                                  uint64_t budget_bytes) noexcept {
     if (latent_dim == 0u || inter_dim == 0u || (latent_dim % 32u) != 0u || (inter_dim % 64u) != 0u) return 0u;
-    // Conservative empirical Mistral 5 Nano average compact size: ~94.1% of canonical raw slot (~3.000 MiB vs 3.1875 MiB).
+    // Empirical Mistral 5 Nano average compact size: ~87.0% of canonical raw slot (~2.77 MiB vs 3.1875 MiB,
+    // calibrated from real Nano experts averaging 2.764 MiB + ~1% size-class padding).
     const uint64_t raw = static_cast<uint64_t>(inter_dim) * (latent_dim / 2u)
                        + static_cast<uint64_t>(inter_dim) * (latent_dim / 32u)
                        + static_cast<uint64_t>(latent_dim) * (inter_dim / 2u)
                        + static_cast<uint64_t>(latent_dim) * (inter_dim / 32u);
-    const uint64_t avg_compact = std::max<uint64_t>(1024ull, (raw * 942ull) / 1000ull);
+    const uint64_t avg_compact = std::max<uint64_t>(1024ull, (raw * 870ull) / 1000ull);
     return static_cast<uint32_t>(budget_bytes / avg_compact);
 }
 
 // ============================================================================
-// 2. SafetensorsColdReader (4-SQE io_uring O_DIRECT / Win32 IOCP)
+// 2. SafetensorsColdReader (4-SQE io_uring O_DIRECT / Win32 IOCP + CodecPool)
 // ============================================================================
+
+struct SafetensorsColdReader::CodecPool {
+    using Fn = void (*)(uint32_t, void*);
+
+    std::vector<std::thread> workers;
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    Fn fn{nullptr};
+    void* ctx{nullptr};
+    uint32_t total{0u};
+    uint32_t pending_workers{0u};
+    uint64_t epoch{0ull};
+    bool stop{false};
+    bool async_running{false};
+    std::atomic<uint32_t> next_idx{0u};
+
+    explicit CodecPool(uint32_t num_workers) {
+        workers.reserve(num_workers);
+        for (uint32_t i = 0u; i < num_workers; ++i) {
+            workers.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~CodecPool() {
+        wait_async();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            ++epoch;
+        }
+        cv_work.notify_all();
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void worker_loop() {
+        uint64_t seen = 0ull;
+        while (true) {
+            Fn cur_fn = nullptr;
+            void* cur_ctx = nullptr;
+            uint32_t cur_total = 0u;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_work.wait(lk, [&]() { return stop || epoch != seen; });
+                if (stop) return;
+                seen = epoch;
+                cur_fn = fn;
+                cur_ctx = ctx;
+                cur_total = total;
+            }
+            while (true) {
+                const uint32_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= cur_total) break;
+                cur_fn(idx, cur_ctx);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (pending_workers > 0u) --pending_workers;
+                if (pending_workers == 0u) cv_done.notify_one();
+            }
+        }
+    }
+
+    void run_sync(uint32_t count, Fn work_fn, void* work_ctx) {
+        if (async_running) wait_async();
+        if (count == 0u) return;
+        if (count == 1u || workers.empty()) {
+            for (uint32_t i = 0u; i < count; ++i) work_fn(i, work_ctx);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = work_fn;
+            ctx = work_ctx;
+            total = count;
+            next_idx.store(0u, std::memory_order_relaxed);
+            pending_workers = static_cast<uint32_t>(workers.size());
+            ++epoch;
+        }
+        cv_work.notify_all();
+        while (true) {
+            const uint32_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= count) break;
+            work_fn(idx, work_ctx);
+        }
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&]() { return pending_workers == 0u; });
+    }
+
+    void start_async(uint32_t count, Fn work_fn, void* work_ctx) {
+        if (async_running) wait_async();
+        if (count == 0u) return;
+        if (workers.empty()) {
+            for (uint32_t i = 0u; i < count; ++i) work_fn(i, work_ctx);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = work_fn;
+            ctx = work_ctx;
+            total = count;
+            next_idx.store(0u, std::memory_order_relaxed);
+            pending_workers = static_cast<uint32_t>(workers.size());
+            async_running = true;
+            ++epoch;
+        }
+        cv_work.notify_all();
+    }
+
+    void wait_async() {
+        if (!async_running) return;
+        Fn cur_fn = nullptr;
+        void* cur_ctx = nullptr;
+        uint32_t cur_total = 0u;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!async_running) return;
+            cur_fn = fn;
+            cur_ctx = ctx;
+            cur_total = total;
+        }
+        while (true) {
+            const uint32_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= cur_total) break;
+            cur_fn(idx, cur_ctx);
+        }
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&]() { return pending_workers == 0u; });
+        async_running = false;
+    }
+};
+
+SafetensorsColdReader::SafetensorsColdReader() = default;
 
 SafetensorsColdReader::~SafetensorsColdReader() {
     close();
@@ -487,6 +627,11 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
     io_reqs_.reserve(static_cast<size_t>(eff_batch) * 4u);
     eof_reqs_.reserve(static_cast<size_t>(eff_batch) * 4u);
     part_ptrs_.reserve(static_cast<size_t>(eff_batch) * 4u);
+    raw_dst_ptrs_scratch_.reserve(eff_batch);
+    const uint32_t hw = std::thread::hardware_concurrency();
+    const uint32_t total_threads = std::clamp<uint32_t>(hw > 2u ? (hw - 2u) : hw, 1u, 12u);
+    const uint32_t n_workers = (total_threads > 1u && eff_batch > 1u) ? (total_threads - 1u) : 0u;
+    pool_ = std::make_unique<CodecPool>(n_workers);
     latent_dim_ = latent_dim;
     inter_dim_ = inter_dim;
     max_batch_ = eff_batch;
@@ -495,6 +640,7 @@ bool SafetensorsColdReader::init(const std::vector<std::string>& shard_paths,
 }
 
 void SafetensorsColdReader::close() {
+    pool_.reset();
     store_.close();
 #ifdef _WIN32
     for (void* h : buffered_handles_) {
@@ -514,7 +660,30 @@ void SafetensorsColdReader::close() {
     io_reqs_.clear();
     eof_reqs_.clear();
     part_ptrs_.clear();
+    raw_dst_ptrs_scratch_.clear();
     open_ = false;
+}
+
+void SafetensorsColdReader::run_parallel(uint32_t count, void (*fn)(uint32_t, void*), void* ctx) {
+    if (count == 0u || !fn) return;
+    if (pool_) {
+        pool_->run_sync(count, fn, ctx);
+    } else {
+        for (uint32_t i = 0u; i < count; ++i) fn(i, ctx);
+    }
+}
+
+void SafetensorsColdReader::start_parallel_async(uint32_t count, void (*fn)(uint32_t, void*), void* ctx) {
+    if (count == 0u || !fn) return;
+    if (pool_) {
+        pool_->start_async(count, fn, ctx);
+    } else {
+        for (uint32_t i = 0u; i < count; ++i) fn(i, ctx);
+    }
+}
+
+void SafetensorsColdReader::wait_parallel_async() {
+    if (pool_) pool_->wait_async();
 }
 
 bool SafetensorsColdReader::read_eof_span_buffered(uint32_t shard_idx, uint64_t offset, uint32_t nbytes,
@@ -617,6 +786,70 @@ uint32_t SafetensorsColdReader::index_mistral5_archive(const SafeTensorsArchive&
     return indexed;
 }
 
+bool SafetensorsColdReader::read_raw_chunk_to_scratch(const uint32_t* gids, uint32_t chunk, std::string& err) {
+    io_reqs_.clear();
+    eof_reqs_.clear();
+    part_ptrs_.resize(static_cast<size_t>(chunk) * 4u);
+
+    for (uint32_t i = 0u; i < chunk; ++i) {
+        const uint32_t gid = gids[i];
+        if (gid >= locs_.size() || !locs_[gid].valid()) {
+            err = "SafetensorsColdReader: unregistered expert gid " + std::to_string(gid);
+            return false;
+        }
+        const ExpertShardLoc& loc = locs_[gid];
+        const TensorSpan spans[4] = {loc.w1_nib, loc.w1_scale, loc.w2_nib, loc.w2_scale};
+        uint8_t* base = aligned_scratch_ + static_cast<size_t>(i) * scratch_per_expert_;
+        size_t part_off = 0u;
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t shard_idx = spans[p].shard_index;
+            const uint64_t raw_off = spans[p].file_offset;
+            const uint32_t nbytes = spans[p].nbytes;
+            if (nbytes != part_expected_bytes_[p]) {
+                err = "SafetensorsColdReader: unexpected tensor span byte size for gid " + std::to_string(gid);
+                return false;
+            }
+            if (shard_idx >= shard_sizes_.size() || nbytes > shard_sizes_[shard_idx] ||
+                raw_off > shard_sizes_[shard_idx] - nbytes) {
+                err = "SafetensorsColdReader: tensor span exceeds shard EOF for gid " + std::to_string(gid);
+                return false;
+            }
+            const uint64_t aligned_off = align_down_u64(raw_off, kAlign);
+            const size_t head_skip = static_cast<size_t>(raw_off - aligned_off);
+            const uint64_t aligned_end = align_up_u64(raw_off + nbytes, kAlign);
+            uint8_t* dst = base + part_off;
+            EXTENSA_ASSERT(head_skip + nbytes <= part_stride_[p]);
+            part_off += part_stride_[p];
+
+            if (aligned_end <= shard_sizes_[shard_idx]) {
+                const uint32_t read_len = static_cast<uint32_t>(aligned_end - aligned_off);
+                EXTENSA_ASSERT(read_len <= part_stride_[p]);
+                IoReadReq r{};
+                r.file_index = shard_idx;
+                r.file_offset = aligned_off;
+                r.nbytes = read_len;
+                r.dst = dst;
+                io_reqs_.push_back(r);
+                part_ptrs_[i * 4u + p] = dst + head_skip;
+                bytes_read_ += read_len;
+            } else {
+                // Span lies within final unpadded <4 KiB tail of shard: use buffered pread/ReadFile
+                // instead of O_DIRECT past EOF (avoids short io_uring read on real HF safetensors!).
+                eof_reqs_.push_back(EofReadReq{shard_idx, raw_off, nbytes, dst});
+                part_ptrs_[i * 4u + p] = dst;
+                bytes_read_ += nbytes;
+            }
+        }
+    }
+
+    // Submit all 4K-aligned SQEs in ONE batched io_uring / IOCP call, then finish any unpadded EOF tail spans.
+    if (!io_reqs_.empty() && !store_.read_batch(io_reqs_.data(), io_reqs_.size(), err)) return false;
+    for (const EofReadReq& er : eof_reqs_) {
+        if (!read_eof_span_buffered(er.shard_index, er.offset, er.nbytes, er.dst, err)) return false;
+    }
+    return true;
+}
+
 bool SafetensorsColdReader::fetch_and_compact_batch(const uint32_t* gids,
                                                     uint32_t count,
                                                     uint8_t* const* out_compact_ptrs,
@@ -634,86 +867,104 @@ bool SafetensorsColdReader::fetch_and_compact_batch(const uint32_t* gids,
     }
 
     uint32_t done = 0u;
-
     while (done < count) {
         const uint32_t chunk = std::min<uint32_t>(max_batch_, count - done);
-        io_reqs_.clear();
-        eof_reqs_.clear();
-        part_ptrs_.resize(static_cast<size_t>(chunk) * 4u);
+        if (!read_raw_chunk_to_scratch(gids + done, chunk, err)) return false;
 
-        for (uint32_t i = 0u; i < chunk; ++i) {
-            const uint32_t gid = gids[done + i];
-            if (gid >= locs_.size() || !locs_[gid].valid()) {
-                err = "SafetensorsColdReader: unregistered expert gid " + std::to_string(gid);
-                return false;
-            }
-            const ExpertShardLoc& loc = locs_[gid];
-            const TensorSpan spans[4] = {loc.w1_nib, loc.w1_scale, loc.w2_nib, loc.w2_scale};
-            uint8_t* base = aligned_scratch_ + static_cast<size_t>(i) * scratch_per_expert_;
-            size_t part_off = 0u;
-            for (int p = 0; p < 4; ++p) {
-                const uint32_t shard_idx = spans[p].shard_index;
-                const uint64_t raw_off = spans[p].file_offset;
-                const uint32_t nbytes = spans[p].nbytes;
-                if (nbytes != part_expected_bytes_[p]) {
-                    err = "SafetensorsColdReader: unexpected tensor span byte size for gid " + std::to_string(gid);
-                    return false;
-                }
-                if (shard_idx >= shard_sizes_.size() || nbytes > shard_sizes_[shard_idx] ||
-                    raw_off > shard_sizes_[shard_idx] - nbytes) {
-                    err = "SafetensorsColdReader: tensor span exceeds shard EOF for gid " + std::to_string(gid);
-                    return false;
-                }
-                const uint64_t aligned_off = align_down_u64(raw_off, kAlign);
-                const size_t head_skip = static_cast<size_t>(raw_off - aligned_off);
-                const uint64_t aligned_end = align_up_u64(raw_off + nbytes, kAlign);
-                uint8_t* dst = base + part_off;
-                EXTENSA_ASSERT(head_skip + nbytes <= part_stride_[p]);
-                part_off += part_stride_[p];
-
-                if (aligned_end <= shard_sizes_[shard_idx]) {
-                    const uint32_t read_len = static_cast<uint32_t>(aligned_end - aligned_off);
-                    EXTENSA_ASSERT(read_len <= part_stride_[p]);
-                    IoReadReq r{};
-                    r.file_index = shard_idx;
-                    r.file_offset = aligned_off;
-                    r.nbytes = read_len;
-                    r.dst = dst;
-                    io_reqs_.push_back(r);
-                    part_ptrs_[i * 4u + p] = dst + head_skip;
-                    bytes_read_ += read_len;
-                } else {
-                    // Span lies within final unpadded <4 KiB tail of shard: use buffered pread/ReadFile
-                    // instead of O_DIRECT past EOF (avoids short io_uring read on real HF safetensors!).
-                    eof_reqs_.push_back(EofReadReq{shard_idx, raw_off, nbytes, dst});
-                    part_ptrs_[i * 4u + p] = dst;
-                    bytes_read_ += nbytes;
-                }
-            }
-        }
-
-        // Submit all 4K-aligned SQEs in ONE batched io_uring / IOCP call, then finish any unpadded EOF tail spans.
-        if (!io_reqs_.empty() && !store_.read_batch(io_reqs_.data(), io_reqs_.size(), err)) return false;
-        for (const EofReadReq& er : eof_reqs_) {
-            if (!read_eof_span_buffered(er.shard_index, er.offset, er.nbytes, er.dst, err)) return false;
-        }
-
-        for (uint32_t i = 0u; i < chunk; ++i) {
+        std::atomic<bool> encode_failed{false};
+        auto encode_one = [&](uint32_t i) {
             const size_t enc = extensa::ops::compact_mxfp4_encode_parts(
                 part_ptrs_[i * 4u + 0u], part_ptrs_[i * 4u + 1u],
                 part_ptrs_[i * 4u + 2u], part_ptrs_[i * 4u + 3u],
                 latent_dim_, inter_dim_,
                 out_compact_ptrs[done + i], out_buf_capacity);
-            if (enc == 0u) {
-                err = "SafetensorsColdReader: compact_mxfp4_encode_parts failed";
-                return false;
-            }
+            if (enc == 0u) encode_failed.store(true, std::memory_order_relaxed);
             out_encoded_bytes[done + i] = enc;
+        };
+        if (chunk > 1u) {
+            parallel_for(chunk, encode_one);
+        } else {
+            encode_one(0u);
+        }
+        if (encode_failed.load(std::memory_order_relaxed)) {
+            err = "SafetensorsColdReader: compact_mxfp4_encode_parts failed";
+            return false;
         }
         experts_read_ += chunk;
         done += chunk;
     }
     return true;
+}
+
+bool SafetensorsColdReader::fetch_raw_canonical_ptrs(const uint32_t* gids,
+                                                     uint32_t count,
+                                                     uint8_t* const* dst_canon_ptrs,
+                                                     size_t slot_bytes,
+                                                     std::string& err,
+                                                     bool use_parallel_copy) {
+    if (!open_) {
+        err = "SafetensorsColdReader not initialized";
+        return false;
+    }
+    if (count == 0u) return true;
+    if (!gids || !dst_canon_ptrs) {
+        err = "SafetensorsColdReader: null batch pointer";
+        return false;
+    }
+    const size_t part_off[4] = {
+        0u,
+        part_expected_bytes_[0],
+        part_expected_bytes_[0] + part_expected_bytes_[1],
+        part_expected_bytes_[0] + part_expected_bytes_[1] + part_expected_bytes_[2],
+    };
+    const size_t total_expected = part_off[3] + part_expected_bytes_[3];
+    if (slot_bytes < total_expected) {
+        err = "SafetensorsColdReader::fetch_raw_canonical_ptrs: slot_bytes smaller than canonical expert size";
+        return false;
+    }
+
+    uint32_t done = 0u;
+    while (done < count) {
+        const uint32_t chunk = std::min<uint32_t>(max_batch_, count - done);
+        if (!read_raw_chunk_to_scratch(gids + done, chunk, err)) return false;
+
+        auto copy_one = [&](uint32_t i) {
+            uint8_t* dst = dst_canon_ptrs[done + i];
+            for (int p = 0; p < 4; ++p) {
+                std::memcpy(dst + part_off[p], part_ptrs_[i * 4u + static_cast<uint32_t>(p)],
+                            part_expected_bytes_[p]);
+            }
+            if (slot_bytes > total_expected) {
+                std::memset(dst + total_expected, 0, slot_bytes - total_expected);
+            }
+        };
+        if (use_parallel_copy && chunk > 1u) {
+            parallel_for(chunk, copy_one);
+        } else {
+            for (uint32_t i = 0u; i < chunk; ++i) copy_one(i);
+        }
+        experts_read_ += chunk;
+        done += chunk;
+    }
+    return true;
+}
+
+bool SafetensorsColdReader::fetch_raw_canonical_batch(const uint32_t* gids,
+                                                      uint32_t count,
+                                                      uint8_t* dst_canon_slab,
+                                                      size_t slot_bytes,
+                                                      std::string& err) {
+    if (count == 0u) return true;
+    if (!dst_canon_slab) {
+        err = "SafetensorsColdReader::fetch_raw_canonical_batch: null destination slab";
+        return false;
+    }
+    raw_dst_ptrs_scratch_.resize(count);
+    for (uint32_t i = 0u; i < count; ++i) {
+        raw_dst_ptrs_scratch_[i] = dst_canon_slab + static_cast<size_t>(i) * slot_bytes;
+    }
+    return fetch_raw_canonical_ptrs(gids, count, raw_dst_ptrs_scratch_.data(), slot_bytes, err,
+                                    /*use_parallel_copy=*/true);
 }
 
 // ============================================================================
@@ -1037,6 +1288,14 @@ void ExpertTierManager::reset() {
     stats_ = TierStats{};
 }
 
+void ExpertTierManager::seed_initial_lrfu(uint32_t gid, float score) noexcept {
+    if (gid >= total_experts_ || !(score >= 0.0f)) return;
+    vram_policy_.expert_lrfu[gid] = score;
+    if (tier_[gid] == ExpertTier::Vram && !vram_pinned_[gid] && vram_slot_[gid] >= 0) {
+        vram_policy_.update(static_cast<uint32_t>(vram_slot_[gid]), vram_slot_to_gid_, vram_policy_.expert_lrfu);
+    }
+}
+
 bool ExpertTierManager::bind_initial_vram(uint32_t gid, uint32_t vram_slot, bool pinned) {
     if (gid >= total_experts_ || vram_slot >= active_vram_slots()) return false;
     if (tier_[gid] != ExpertTier::Ssd) return false;  // Exclusive invariant!
@@ -1052,6 +1311,43 @@ bool ExpertTierManager::bind_initial_vram(uint32_t gid, uint32_t vram_slot, bool
         vram_policy_.push(vram_slot, vram_slot_to_gid_, vram_policy_.expert_lrfu);
     }
     return true;
+}
+
+bool ExpertTierManager::try_admit_initial_ram(uint32_t gid, const uint8_t* compact_rec, size_t compact_bytes) {
+    if (gid >= total_experts_ || !compact_rec || compact_bytes == 0u) return false;
+    if (tier_[gid] != ExpertTier::Ssd) return false;
+    const uint32_t handle = ram_arena_.allocate_and_copy(compact_rec, compact_bytes, gid);
+    if (handle == CompactRamArena::kInvalidSlot) return false;
+    tier_[gid] = ExpertTier::Ram;
+    ram_handle_[gid] = handle;
+    gid_to_ram_pos_[gid] = static_cast<int32_t>(ram_resident_gids_.size());
+    ram_resident_gids_.push_back(gid);
+    return true;
+}
+
+void ExpertTierManager::export_warm_ranking(std::vector<uint32_t>& out_asc_gids, bool include_pinned) const {
+    out_asc_gids.clear();
+    out_asc_gids.reserve(vram_resident_ + ram_resident_gids_.size());
+    for (uint32_t g = 0u; g < total_experts_; ++g) {
+        if (tier_[g] == ExpertTier::Vram) {
+            if (include_pinned || !vram_pinned_[g]) out_asc_gids.push_back(g);
+        } else if (tier_[g] == ExpertTier::Ram) {
+            out_asc_gids.push_back(g);
+        }
+    }
+    // Ascending order: coldest RAM first, hottest VRAM last (matches WarmProfileV2 / M5LW convention).
+    std::sort(out_asc_gids.begin(), out_asc_gids.end(), [&](uint32_t a, uint32_t b) {
+        const float sa = vram_policy_.expert_lrfu[a];
+        const float sb = vram_policy_.expert_lrfu[b];
+        if (sa != sb) return sa < sb;
+        const uint8_t ta = static_cast<uint8_t>(tier_[a]);
+        const uint8_t tb = static_cast<uint8_t>(tier_[b]);
+        if (ta != tb) return ta < tb;  // Ram (1) < Vram (2)
+        if (gid_last_hit_round_[a] != gid_last_hit_round_[b]) {
+            return gid_last_hit_round_[a] < gid_last_hit_round_[b];
+        }
+        return a < b;
+    });
 }
 
 bool ExpertTierManager::load_initial_ram_from_parts(uint32_t gid,

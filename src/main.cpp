@@ -1396,7 +1396,7 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
         std::fprintf(stderr, "[m5] init=%.3fs hot=%u/%llu mtp=%d dflash2=%d pinned_tier=%d three_tier=%d\n",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - init_start).count(),
                      engine.active_expert_slots(), (unsigned long long)engine.plan().total_expert_slots,
-                     int(engine.has_drafter()), int(engine.dflash2_active()),
+                     int(engine.plan().mtp_enabled), int(engine.dflash2_active()),
                      int(engine.plan().host_tier == m5::HostExpertTier::TwoTierRamPinned),
                      int(engine.three_tier_compact()));
     if (need_tok && tok.vocab_size() != engine.config().vocab_size) { err = "tokenizer vocabulary mismatch"; return 1; }

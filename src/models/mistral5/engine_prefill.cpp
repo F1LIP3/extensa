@@ -69,20 +69,32 @@ bool Mistral5Engine::grouped_experts(uint32_t base, uint32_t n, std::string& err
                 if (!tier_mgr_.fetch_and_admit_cold_misses(cold_reader_, cold_.data(), miss, miss_handles_scratch_,
                                                            err))
                     return false;
-                if (promo_expand_buf_.size() < layout_.slot_bytes)
-                    promo_expand_buf_.resize(layout_.slot_bytes);
-                for (uint32_t j = 0; j < miss; ++j) {
+                uint8_t* expand_base = nullptr;
+                const size_t need_bytes = static_cast<size_t>(miss) * layout_.slot_bytes;
+                if (bulk_compact_stage_.host_base() && miss <= kBulkStage) {
+                    if (!cuda_stream_sync(copy_stream_, err))
+                        return false;
+                    expand_base = bulk_compact_stage_.host_base();
+                } else {
+                    if (promo_expand_buf_.size() < need_bytes)
+                        promo_expand_buf_.resize(need_bytes);
+                    expand_base = promo_expand_buf_.data();
+                }
+                std::atomic<bool> expand_ok{true};
+                cold_reader_.parallel_for(miss, [&](uint32_t j) {
                     const uint32_t h = miss_handles_scratch_[j];
                     if (h == extensa::kit::CompactRamArena::kInvalidSlot ||
-                        !tier_mgr_.ram_arena().expand_to_canonical(h, promo_expand_buf_.data(), layout_.slot_bytes)) {
-                        err = "grouped_experts(3-tier): expand_to_canonical failed";
-                        return false;
+                        !tier_mgr_.ram_arena().expand_to_canonical(h, expand_base + j * layout_.slot_bytes,
+                                                                   layout_.slot_bytes)) {
+                        expand_ok.store(false, std::memory_order_relaxed);
                     }
-                    // Synchronous H2D onto stage_ keeps promo_expand_buf_ race-free across j.
-                    if (!cuda_copy_h2d(stage_ + j * layout_.slot_bytes, promo_expand_buf_.data(), layout_.slot_bytes,
-                                       err))
-                        return false;
+                });
+                if (!expand_ok.load(std::memory_order_relaxed)) {
+                    err = "grouped_experts(3-tier): expand_to_canonical failed";
+                    return false;
                 }
+                if (!cuda_copy_h2d(stage_, expand_base, need_bytes, err))
+                    return false;
             } else if (!(admit ? run_swaps(swapped, swapped + miss, stream_, err) : stage_slots(miss, stream_, err))) {
                 return false;
             }
@@ -204,18 +216,26 @@ bool Mistral5Engine::finish_3tier_bulk_refill(std::string& err) {
             ssd_items.push_back(item);
     }
 
-    // 1. Expand RAM refill items in batches and H2D into their target VRAM slots.
+    // 1. Expand RAM refill items in parallel batches and H2D into their target VRAM slots.
     for (size_t off = 0; off < ram_items.size(); off += stage_cap) {
         const size_t cnt = std::min<size_t>(stage_cap, ram_items.size() - off);
-        for (size_t i = 0; i < cnt; ++i) {
+        std::atomic<bool> ram_ok{true};
+        cold_reader_.parallel_for(static_cast<uint32_t>(cnt), [&](uint32_t i) {
             const auto& item = ram_items[off + i];
             uint8_t* host_dst = stage_base + i * layout_.slot_bytes;
             if (!tier_mgr_.ram_arena().expand_to_canonical(item.ram_handle, host_dst, layout_.slot_bytes)) {
-                err = "finish_3tier_bulk_refill: expand_to_canonical failed";
-                tier_mgr_.finish_post_ingest_refill();
-                pending_post_ingest_refill_ = false;
-                return false;
+                ram_ok.store(false, std::memory_order_relaxed);
             }
+        });
+        if (!ram_ok.load(std::memory_order_relaxed)) {
+            err = "finish_3tier_bulk_refill: expand_to_canonical failed";
+            tier_mgr_.finish_post_ingest_refill();
+            pending_post_ingest_refill_ = false;
+            return false;
+        }
+        for (size_t i = 0; i < cnt; ++i) {
+            const auto& item = ram_items[off + i];
+            uint8_t* host_dst = stage_base + i * layout_.slot_bytes;
             uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(item.vram_slot) * layout_.slot_bytes;
             if (!cuda_copy_h2d_async(vram_dst, host_dst, layout_.slot_bytes, copy_stream_, err)) {
                 tier_mgr_.finish_post_ingest_refill();
@@ -236,23 +256,17 @@ bool Mistral5Engine::finish_3tier_bulk_refill(std::string& err) {
         }
     }
 
-    // 2. Fetch capped SSD refill items in batched 4-SQE reads -> expand -> H2D.
+    // 2. Fetch capped SSD refill items directly into canonical staging (0 compact encode/decode round-trip!).
     if (!ssd_items.empty()) {
-        const size_t max_rec = gpu::compact_mxfp4_max_bytes(cfg_.moe.expert_latent_dim, cfg_.moe.expert_hidden_dim);
         const size_t batch_cap = std::min<size_t>(stage_cap, 16u);
-        std::vector<std::vector<uint8_t>> comp_bufs(batch_cap, std::vector<uint8_t>(max_rec));
-        std::vector<uint8_t*> comp_ptrs(batch_cap);
         std::vector<uint32_t> gids(batch_cap);
-        std::vector<size_t> enc_bytes(batch_cap);
-        for (size_t i = 0; i < batch_cap; ++i)
-            comp_ptrs[i] = comp_bufs[i].data();
 
         for (size_t off = 0; off < ssd_items.size(); off += batch_cap) {
             const size_t cnt = std::min<size_t>(batch_cap, ssd_items.size() - off);
             for (size_t i = 0; i < cnt; ++i)
                 gids[i] = ssd_items[off + i].gid;
-            if (!cold_reader_.fetch_and_compact_batch(gids.data(), static_cast<uint32_t>(cnt), comp_ptrs.data(),
-                                                      max_rec, enc_bytes.data(), err)) {
+            if (!cold_reader_.fetch_raw_canonical_batch(gids.data(), static_cast<uint32_t>(cnt), stage_base,
+                                                        layout_.slot_bytes, err)) {
                 tier_mgr_.finish_post_ingest_refill();
                 pending_post_ingest_refill_ = false;
                 return false;
@@ -260,12 +274,6 @@ bool Mistral5Engine::finish_3tier_bulk_refill(std::string& err) {
             for (size_t i = 0; i < cnt; ++i) {
                 const auto& item = ssd_items[off + i];
                 uint8_t* host_dst = stage_base + i * layout_.slot_bytes;
-                if (!gpu::compact_mxfp4_decode_canonical(comp_ptrs[i], host_dst, layout_.slot_bytes)) {
-                    err = "finish_3tier_bulk_refill: compact_mxfp4_decode_canonical failed";
-                    tier_mgr_.finish_post_ingest_refill();
-                    pending_post_ingest_refill_ = false;
-                    return false;
-                }
                 uint8_t* vram_dst = cache_.base() + static_cast<uint64_t>(item.vram_slot) * layout_.slot_bytes;
                 if (!cuda_copy_h2d_async(vram_dst, host_dst, layout_.slot_bytes, copy_stream_, err)) {
                     tier_mgr_.finish_post_ingest_refill();
@@ -376,18 +384,19 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
     if (routes_copied && !cuda_stream_wait_event(s, down_done_, err))
         return false;
 
-    // Reusable per-wave 3-tier SSD compact buffers (allocated once per layer only if needed).
-    std::vector<std::vector<uint8_t>> ssd_comp_bufs;
-    std::vector<uint8_t*> ssd_comp_ptrs;
-    std::vector<uint32_t> ssd_gids, ssd_slots;
-    std::vector<size_t> ssd_enc_bytes;
+    // Reusable per-wave 3-tier scratch (zero compact encode/decode round-trip for SSD experts!).
+    std::vector<uint32_t> ssd_gids;
+    std::vector<uint8_t*> ssd_dst_ptrs;
     struct RamExpandItem {
         uint32_t slot_c;
         uint32_t ram_handle;
     };
     std::vector<RamExpandItem> ram_items;
-    const size_t max_rec =
-        three_tier_compact_ ? gpu::compact_mxfp4_max_bytes(m.expert_latent_dim, m.expert_hidden_dim) : 0u;
+    if (three_tier_compact_) {
+        ssd_gids.reserve(kBulkStage);
+        ssd_dst_ptrs.reserve(kBulkStage);
+        ram_items.reserve(kBulkStage);
+    }
 
     for (size_t j = 0; j < waves.size(); ++j) {
         const auto& w = waves[j];
@@ -400,58 +409,41 @@ bool Mistral5Engine::bulk_experts(uint32_t base, uint32_t n, std::string& err, b
                 uint8_t* host_buf = bulk_compact_stage_.host_base() + buf * kBulkStage * layout_.slot_bytes;
                 ram_items.clear();
                 ssd_gids.clear();
-                ssd_slots.clear();
+                ssd_dst_ptrs.clear();
                 for (uint32_t c = 0; c < w.colds; ++c) {
                     const uint32_t gid = cold[w.cold + c];
                     if (tier_mgr_.tier_of(gid) == extensa::kit::ExpertTier::Ram) {
                         ram_items.push_back({c, tier_mgr_.ram_handle_of(gid)});
                     } else {
                         ssd_gids.push_back(gid);
-                        ssd_slots.push_back(c);
+                        ssd_dst_ptrs.push_back(host_buf + c * layout_.slot_bytes);
                     }
                 }
-                // Expand RAM experts into pinned host staging IN PARALLEL with SafetensorsColdReader SSD fetch!
+                // Expand RAM experts in parallel across persistent workers OVERLAPPED with direct
+                // zero-round-trip raw canonical SSD reads into pinned `host_buf`!
                 std::atomic<bool> ram_ok{true};
-                auto expand_ram = [&]() {
-                    for (const auto& ri : ram_items) {
-                        if (!tier_mgr_.ram_arena().expand_to_canonical(
-                                ri.ram_handle, host_buf + ri.slot_c * layout_.slot_bytes, layout_.slot_bytes)) {
-                            ram_ok.store(false, std::memory_order_relaxed);
-                            return;
-                        }
+                auto expand_ram_one = [&](uint32_t idx) {
+                    const auto& ri = ram_items[idx];
+                    if (!tier_mgr_.ram_arena().expand_to_canonical(
+                            ri.ram_handle, host_buf + ri.slot_c * layout_.slot_bytes, layout_.slot_bytes)) {
+                        ram_ok.store(false, std::memory_order_relaxed);
                     }
                 };
-                std::thread ram_thread;
-                if (!ram_items.empty() && !ssd_gids.empty()) {
-                    ram_thread = std::thread(expand_ram);
-                } else if (!ram_items.empty()) {
-                    expand_ram();
-                }
 
                 bool ssd_ok = true;
-                if (!ssd_gids.empty()) {
-                    const size_t n_ssd = ssd_gids.size();
-                    if (ssd_comp_bufs.size() < n_ssd) {
-                        ssd_comp_bufs.resize(n_ssd, std::vector<uint8_t>(max_rec));
-                        ssd_comp_ptrs.resize(n_ssd);
-                        for (size_t k_i = 0; k_i < n_ssd; ++k_i)
-                            ssd_comp_ptrs[k_i] = ssd_comp_bufs[k_i].data();
-                    }
-                    ssd_enc_bytes.assign(n_ssd, 0u);
-                    ssd_ok = cold_reader_.fetch_and_compact_batch(
-                        ssd_gids.data(), static_cast<uint32_t>(n_ssd), ssd_comp_ptrs.data(), max_rec,
-                        ssd_enc_bytes.data(), err);
-                    for (size_t k_i = 0; ssd_ok && k_i < n_ssd; ++k_i) {
-                        if (!gpu::compact_mxfp4_decode_canonical(
-                                ssd_comp_ptrs[k_i], host_buf + ssd_slots[k_i] * layout_.slot_bytes,
-                                layout_.slot_bytes)) {
-                            err = "bulk_experts(3-tier): compact_mxfp4_decode_canonical failed";
-                            ssd_ok = false;
-                        }
-                    }
+                if (!ram_items.empty() && !ssd_gids.empty()) {
+                    cold_reader_.launch_parallel_async(static_cast<uint32_t>(ram_items.size()), expand_ram_one);
+                    ssd_ok = cold_reader_.fetch_raw_canonical_ptrs(
+                        ssd_gids.data(), static_cast<uint32_t>(ssd_gids.size()), ssd_dst_ptrs.data(),
+                        layout_.slot_bytes, err, /*use_parallel_copy=*/false);
+                    cold_reader_.wait_parallel_async();
+                } else if (!ram_items.empty()) {
+                    cold_reader_.parallel_for(static_cast<uint32_t>(ram_items.size()), expand_ram_one);
+                } else if (!ssd_gids.empty()) {
+                    ssd_ok = cold_reader_.fetch_raw_canonical_ptrs(
+                        ssd_gids.data(), static_cast<uint32_t>(ssd_gids.size()), ssd_dst_ptrs.data(),
+                        layout_.slot_bytes, err, /*use_parallel_copy=*/true);
                 }
-                if (ram_thread.joinable())
-                    ram_thread.join();
                 if (!ssd_ok)
                     return false;
                 if (!ram_ok.load(std::memory_order_relaxed)) {

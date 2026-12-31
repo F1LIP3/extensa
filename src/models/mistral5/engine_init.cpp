@@ -1384,11 +1384,7 @@ void Mistral5Engine::save_warm_profile() const {
     if (lru_) {
         lru_policy_.dump_lru_order(order);
     } else if (three_tier_compact_) {
-        order.reserve(tier_mgr_.vram_resident_count());
-        for (uint32_t id = 0; id < slots_.size(); ++id) {
-            if (slots_[id] && (id >= pinned_slot_.size() || !pinned_slot_[id]))
-                order.push_back(id);
-        }
+        tier_mgr_.export_warm_ranking(order, /*include_pinned=*/false);
     } else {
         return;
     }
@@ -1626,13 +1622,37 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
             vram_slot_for_gid[id] = static_cast<int32_t>(cur_slot++);
         }
 
+        // Load optional warm profile to prioritize hot RAM experts (disjoint from VRAM) and seed
+        // tiny monotonic LRFU priors (< 1e-4, strictly below 1 live hit = 1.0) preserving rank order.
+        std::vector<uint32_t> warm_order;
+        if (!opts.warm_profile_in.empty()) {
+            extensa::kit::WarmProfileV2::Loaded loaded_wp;
+            if (extensa::kit::WarmProfileV2::load(opts.warm_profile_in, cfg_.total_routed_slots(true), loaded_wp)) {
+                warm_order = std::move(loaded_wp.lru_order);
+                const float denom = warm_order.empty() ? 1.0f : static_cast<float>(warm_order.size());
+                for (size_t rank = 0u; rank < warm_order.size(); ++rank) {
+                    const uint32_t wid = warm_order[rank];
+                    if (wid < num_slots) {
+                        tier_mgr_.seed_initial_lrfu(wid, 1e-4f * static_cast<float>(rank + 1u) / denom);
+                    }
+                }
+            }
+        }
+
         // Select initial Compact RAM experts (strictly disjoint from VRAM -> VRAM ∩ RAM ∩ SSD = ∅).
+        // Prioritize warm-profile experts first (hottest from back of warm_order), then round-robin.
         const uint32_t ram_cap = extensa::kit::CompactRamArena::estimate_slot_capacity(
             cfg_.moe.expert_latent_dim, cfg_.moe.expert_hidden_dim, tier_mgr_.ram_arena().budget_bytes());
-        const uint32_t ram_target =
-            std::min<uint32_t>(static_cast<uint32_t>(cold_count), (ram_cap * 95u) / 100u);
+        const uint32_t ram_target = std::min<uint32_t>(static_cast<uint32_t>(cold_count), ram_cap);
         std::vector<uint8_t> ram_preload(num_slots, 0u);
         uint32_t ram_selected = 0u;
+        for (size_t j = warm_order.size(); j-- && ram_selected < ram_target;) {
+            const uint32_t id = warm_order[j];
+            if (id < num_slots && vram_slot_for_gid[id] < 0 && !ram_preload[id]) {
+                ram_preload[id] = 1u;
+                ++ram_selected;
+            }
+        }
         for (uint32_t n = 0; n < num_slots && ram_selected < ram_target; ++n) {
             const uint32_t id = cfg_.expert_slot_id(n % layers, n / layers);
             if (id < num_slots && vram_slot_for_gid[id] < 0 && !ram_preload[id]) {
@@ -1648,15 +1668,16 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
             if (vram_slot_for_gid[id] >= 0 || ram_preload[id])
                 load_order.push_back(id);
         }
-        std::sort(load_order.begin(), load_order.end(), [&](uint32_t a, uint32_t b) {
+        auto by_shard_offset = [&](uint32_t a, uint32_t b) {
             const auto& la = cold_reader_.location(a);
             const auto& lb = cold_reader_.location(b);
             if (la.w1_nib.shard_index != lb.w1_nib.shard_index)
                 return la.w1_nib.shard_index < lb.w1_nib.shard_index;
             return la.w1_nib.file_offset < lb.w1_nib.file_offset;
-        });
+        };
+        std::sort(load_order.begin(), load_order.end(), by_shard_offset);
 
-        constexpr size_t kRamEncodeBatch = 16u;
+        constexpr size_t kRamEncodeBatch = 32u;
         const size_t max_rec = gpu::compact_mxfp4_max_bytes(cfg_.moe.expert_latent_dim, cfg_.moe.expert_hidden_dim);
         std::vector<uint8_t> vram_raw(layout_.slot_bytes);
         std::vector<std::vector<uint8_t>> ram_raw_bufs;
@@ -1676,31 +1697,17 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
             if (cnt == 0u)
                 return true;
             std::atomic<bool> enc_failed{false};
-            const size_t n_threads = std::min<size_t>(4u, cnt);
-            auto enc_worker = [&](size_t tid) {
-                for (size_t idx = tid; idx < cnt; idx += n_threads) {
-                    const uint8_t* raw = ram_raw_bufs[idx].data();
-                    const size_t enc = gpu::compact_mxfp4_encode_parts(
-                        raw + layout_.w1_data_off, raw + layout_.w1_scale_off,
-                        raw + layout_.w2_data_off, raw + layout_.w2_scale_off,
-                        cfg_.moe.expert_latent_dim, cfg_.moe.expert_hidden_dim,
-                        ram_comp_bufs[idx].data(), ram_comp_bufs[idx].size());
-                    if (enc == 0u)
-                        enc_failed.store(true, std::memory_order_relaxed);
-                    ram_batch_bytes[idx] = enc;
-                }
-            };
-            if (n_threads > 1u) {
-                std::vector<std::thread> threads;
-                threads.reserve(n_threads - 1u);
-                for (size_t t = 1u; t < n_threads; ++t)
-                    threads.emplace_back(enc_worker, t);
-                enc_worker(0u);
-                for (auto& th : threads)
-                    th.join();
-            } else {
-                enc_worker(0u);
-            }
+            cold_reader_.parallel_for(static_cast<uint32_t>(cnt), [&](uint32_t idx) {
+                const uint8_t* raw = ram_raw_bufs[idx].data();
+                const size_t enc = gpu::compact_mxfp4_encode_parts(
+                    raw + layout_.w1_data_off, raw + layout_.w1_scale_off,
+                    raw + layout_.w2_data_off, raw + layout_.w2_scale_off,
+                    cfg_.moe.expert_latent_dim, cfg_.moe.expert_hidden_dim,
+                    ram_comp_bufs[idx].data(), ram_comp_bufs[idx].size());
+                if (enc == 0u)
+                    enc_failed.store(true, std::memory_order_relaxed);
+                ram_batch_bytes[idx] = enc;
+            });
             if (enc_failed.load(std::memory_order_relaxed)) {
                 err = "init_store(3-tier): compact_mxfp4_encode_parts failed";
                 return false;
@@ -1708,9 +1715,8 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
             for (size_t idx = 0u; idx < cnt; ++idx) {
                 if (ram_arena_full)
                     break;
-                const uint32_t h = tier_mgr_.admit_compact_to_ram(ram_batch_gids[idx], ram_comp_bufs[idx].data(),
-                                                                  ram_batch_bytes[idx]);
-                if (h == extensa::kit::CompactRamArena::kInvalidSlot) {
+                if (!tier_mgr_.try_admit_initial_ram(ram_batch_gids[idx], ram_comp_bufs[idx].data(),
+                                                     ram_batch_bytes[idx])) {
                     ram_arena_full = true;
                     break;
                 }
@@ -1740,6 +1746,48 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         }
         if (!flush_ram_batch())
             return false;
+
+        // Top-up pass: if real experts compressed smaller than the 87% capacity estimate, fill remaining
+        // CompactRamArena budget cleanly (stopping as soon as try_admit_initial_ram reports full, 0 evictions).
+        const auto& ram_arena = tier_mgr_.ram_arena();
+        if (!ram_arena_full && ram_arena.live_count() > 0u &&
+            ram_arena.budget_bytes() > ram_arena.allocated_bytes() + ram_arena.chunk_bytes() &&
+            ram_selected < static_cast<uint32_t>(cold_count)) {
+            const uint64_t rem_bytes = ram_arena.budget_bytes() - ram_arena.allocated_bytes();
+            const uint64_t avg_live = std::max<uint64_t>(
+                1024ull, ram_arena.live_payload_bytes() / static_cast<uint64_t>(ram_arena.live_count()));
+            const uint32_t extra_want = static_cast<uint32_t>(
+                std::min<uint64_t>(cold_count - ram_selected, (rem_bytes / avg_live) + 64ull));
+            std::vector<uint32_t> extra_order;
+            extra_order.reserve(extra_want);
+            for (size_t j = warm_order.size(); j-- && extra_order.size() < extra_want;) {
+                const uint32_t id = warm_order[j];
+                if (id < num_slots && vram_slot_for_gid[id] < 0 && !ram_preload[id]) {
+                    ram_preload[id] = 1u;
+                    extra_order.push_back(id);
+                }
+            }
+            for (uint32_t n = 0; n < num_slots && extra_order.size() < extra_want; ++n) {
+                const uint32_t id = cfg_.expert_slot_id(n % layers, n / layers);
+                if (id < num_slots && vram_slot_for_gid[id] < 0 && !ram_preload[id]) {
+                    ram_preload[id] = 1u;
+                    extra_order.push_back(id);
+                }
+            }
+            std::sort(extra_order.begin(), extra_order.end(), by_shard_offset);
+            for (uint32_t id : extra_order) {
+                if (ram_arena_full)
+                    break;
+                const size_t slot = ram_batch_gids.size();
+                if (!read_expert_raw_slot(ar, cold_reader_.location(id), layout_, ram_raw_bufs[slot].data(), err))
+                    return false;
+                ram_batch_gids.push_back(id);
+                if (ram_batch_gids.size() == kRamEncodeBatch && !flush_ram_batch())
+                    return false;
+            }
+            if (!flush_ram_batch())
+                return false;
+        }
 
         plan_.host_experts_bytes = tier_mgr_.ram_arena().allocated_bytes();
         warm_profile_out_ = opts.warm_profile_out;

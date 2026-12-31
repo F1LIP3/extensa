@@ -22,6 +22,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace extensa::kit {
@@ -97,6 +98,7 @@ public:
     uint32_t latent_dim() const noexcept { return latent_dim_; }
     uint32_t inter_dim() const noexcept { return inter_dim_; }
     uint64_t budget_bytes() const noexcept { return budget_bytes_; }
+    uint64_t chunk_bytes() const noexcept { return chunk_bytes_; }
     uint64_t allocated_bytes() const noexcept { return allocated_bytes_; }
     uint64_t live_payload_bytes() const noexcept { return live_payload_bytes_; }
     uint32_t live_count() const noexcept { return live_count_; }
@@ -160,7 +162,7 @@ private:
 // ---------------------------------------------------------------------------
 class SafetensorsColdReader {
 public:
-    SafetensorsColdReader() = default;
+    SafetensorsColdReader();
     ~SafetensorsColdReader();
 
     SafetensorsColdReader(const SafetensorsColdReader&) = delete;
@@ -200,6 +202,47 @@ public:
                                  size_t* out_encoded_bytes,
                                  std::string& err);
 
+    // Fetch up to `count` cold experts in batched 4-SQE-per-expert I/O calls directly into
+    // contiguous canonical GPU slot buffers (`dst_canon_slab + i * slot_bytes`) with ZERO
+    // compact encode/decode round-trip (used by 3-tier bulk prefill and post-ingest refill).
+    bool fetch_raw_canonical_batch(const uint32_t* gids,
+                                   uint32_t count,
+                                   uint8_t* dst_canon_slab,
+                                   size_t slot_bytes,
+                                   std::string& err);
+
+    // Same zero-round-trip raw canonical fetch into caller-specified per-expert destination pointers.
+    bool fetch_raw_canonical_ptrs(const uint32_t* gids,
+                                  uint32_t count,
+                                  uint8_t* const* dst_canon_ptrs,
+                                  size_t slot_bytes,
+                                  std::string& err,
+                                  bool use_parallel_copy = true);
+
+    // Execute `fn(0..count-1)` across the persistent worker pool (0% idle CPU burn via CV sleep).
+    template <class Fn>
+    void parallel_for(uint32_t count, Fn&& fn) {
+        if (count == 0u) return;
+        if (count == 1u) {
+            fn(0u);
+            return;
+        }
+        using FnT = std::remove_reference_t<Fn>;
+        auto thunk = [](uint32_t idx, void* ctx) { (*static_cast<FnT*>(ctx))(idx); };
+        run_parallel(count, thunk, static_cast<void*>(&fn));
+    }
+
+    // Launch `fn(0..count-1)` asynchronously on background workers so caller can overlap NVMe I/O;
+    // MUST be paired with `wait_parallel_async()` before `fn` goes out of scope or another pool call runs.
+    template <class Fn>
+    void launch_parallel_async(uint32_t count, Fn& fn) {
+        if (count == 0u) return;
+        using FnT = std::remove_reference_t<Fn>;
+        auto thunk = [](uint32_t idx, void* ctx) { (*static_cast<FnT*>(ctx))(idx); };
+        start_parallel_async(count, thunk, static_cast<void*>(&fn));
+    }
+    void wait_parallel_async();
+
     bool is_open() const noexcept { return open_; }
     bool direct_io() const noexcept { return store_.direct_io(); }
     uint64_t total_bytes_read() const noexcept { return bytes_read_; }
@@ -207,6 +250,7 @@ public:
     const ExpertShardLoc& location(uint32_t gid) const noexcept { return locs_[gid]; }
 
 private:
+    struct CodecPool;
     static constexpr size_t kAlign = 4096u;
     struct EofReadReq {
         uint32_t shard_index;
@@ -216,6 +260,9 @@ private:
     };
     bool read_eof_span_buffered(uint32_t shard_idx, uint64_t offset, uint32_t nbytes,
                                 uint8_t* dst, std::string& err);
+    bool read_raw_chunk_to_scratch(const uint32_t* gids, uint32_t chunk, std::string& err);
+    void run_parallel(uint32_t count, void (*fn)(uint32_t, void*), void* ctx);
+    void start_parallel_async(uint32_t count, void (*fn)(uint32_t, void*), void* ctx);
 
     IoUringStore store_;
     std::vector<uint64_t> shard_sizes_;
@@ -235,6 +282,8 @@ private:
     std::vector<IoReadReq> io_reqs_;
     std::vector<EofReadReq> eof_reqs_;
     std::vector<const uint8_t*> part_ptrs_;
+    std::vector<uint8_t*> raw_dst_ptrs_scratch_;
+    std::unique_ptr<CodecPool> pool_;
     bool open_{false};
     uint64_t bytes_read_{0ull};
     uint64_t experts_read_{0ull};
@@ -373,8 +422,19 @@ public:
                                              uint64_t ram_headroom_bytes) noexcept;
 
     // Startup placement helpers:
+    // Seed a tiny initial LRFU prior score (e.g. from a warm profile) before/after binding.
+    void seed_initial_lrfu(uint32_t gid, float score) noexcept;
+
     // Mark `gid` as loaded directly into VRAM slot `vram_slot` (must not already be in RAM).
     bool bind_initial_vram(uint32_t gid, uint32_t vram_slot, bool pinned = false);
+
+    // Admit an already-encoded compact record during startup preload WITHOUT evicting existing
+    // RAM residents. Returns false once CompactRamArena has genuinely reached its byte budget.
+    bool try_admit_initial_ram(uint32_t gid, const uint8_t* compact_rec, size_t compact_bytes);
+
+    // Export all VRAM + RAM resident experts sorted ascending by LRFU score (coldest RAM first,
+    // hottest VRAM last — matching WarmProfileV2 / M5LW ordering for warm reload).
+    void export_warm_ranking(std::vector<uint32_t>& out_asc_gids, bool include_pinned = false) const;
 
     // Compact-encode `gid` directly from raw safetensors parts and place into CompactRamArena.
     bool load_initial_ram_from_parts(uint32_t gid,
