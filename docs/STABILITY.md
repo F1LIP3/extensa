@@ -52,6 +52,7 @@ v1.0.0 is single-client for inference. Concurrent requests queue and the server 
 | `GET /v1/models` | OpenAI model list |
 | `GET /health`, `GET /` | Liveness; unauthenticated |
 | `GET /metrics` | Runtime state as JSON |
+| `GET /dashboard` | Real-time web dashboard UI (opt-in: `serve --dashboard`; `404` when off) |
 
 Each protocol route accepts the subset of its upstream request schema that Extensa implements, and returns errors in that protocol's error shape. Auth (`Authorization: Bearer <key>` or `x-api-key: <key>`) applies to every route except `/health`, `/` and `OPTIONS` preflight once `--api-key-file` is given.
 

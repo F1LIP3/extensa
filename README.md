@@ -250,6 +250,7 @@ Reproduce on your own NVIDIA GPU (inference itself is zero-Python; Track 3 KLD s
 | `--lazy-start` | off | Listen immediately at `0 MiB` VRAM and load on the first inference request |
 | `--idle-sleep <SEC>` | `0` (off) | Release `100%` of VRAM after `SEC` idle seconds (retains host expert RAM by default for fast wake; `EXTENSA_FAST_LOAD=0` frees host RAM too); auto-wake on request |
 | `--sse-keepalive-ms <N>` | `15000` | SSE `: keepalive` comment period during cold load and streaming prefill (`0` disables, `serve`) |
+| `--dashboard` | off | Enable the embedded real-time web dashboard at `http://HOST:PORT/dashboard` (`serve` only; `404` when off). Single-file UI baked into the binary — no external assets or CDN |
 | `--prefix-cache-disk-mib <N>` / `--prefix-cache-dir <PATH>` | auto (`2048` in `serve` if `>= 16 GiB` free) | Lazy page-deduped NVMe Radix Prefix Cache (`0` to disable; `$XDG_CACHE_HOME/extensa/prefix-cache`) |
 | `--expert-store ram\|mmap` / `--expert-store-path <PATH>` | `ram` | Linux-only `mmap` fallback for `<30 GB` RAM hosts (`MADV_WILLNEED` prefetched) |
 | `--vram-headroom <MiB>` / `--ple-cache-mb <N>` | `64` / auto | VRAM desktop reserve and in-RAM PLE row cache (1–256 MiB) |
@@ -265,6 +266,7 @@ Qwen4 automatically uses buffered PLE reads with RAM-backed experts when the hos
 - `POST /v1/messages` & `POST /v1/messages/count_tokens` — Anthropic Messages API (SSE event stream with prefill `: keepalive` comments, `thinking`, `output_config.effort`, streaming `tool_use` / `tool_result`, multimodal inputs, `x-api-key` auth).
 - `GET /v1/models` — Non-blocking model metadata plus `capabilities` (`version: 1`, `kv_vram_cap_pages`, `kv_page_tokens`; the two KV fields are `null` while asleep/unhealthy).
 - `GET /metrics` — Live JSON telemetry (VRAM slots, hit rates, speculation stats, prefix-cache dedup, `capabilities`).
+- `GET /dashboard` — Embedded real-time web dashboard (opt-in via `serve --dashboard`; `404` when off). Throughput, queue saturation, memory pressure, MoE routing, GPU health, and a request ledger; ARIA-accessible, polls `/metrics`.
 - `GET /health` · `GET /` — Non-blocking liveness and sleep-state probe.
 
 ### Key Environment Overrides & Experimental Backends
