@@ -1,5 +1,6 @@
 #include "support/test_registry.hpp"
 #include "extensa/core/win_compat.hpp"
+#include "gpu/test_roofline_calibrate.hpp"
 
 void test_safetensors_fp8_dtypes();
 void test_safetensors_parallel_read_preserves_mapping();
@@ -323,5 +324,6 @@ void prepare_gpu() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--calibrate-roofs") return extensa::tests::test_roofline_calibrate();
     return extensa::tests::run_tests(argc, argv, cases, prepare_gpu, "real_qwen4_idle_think_compact");
 }
