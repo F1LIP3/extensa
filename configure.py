@@ -164,6 +164,7 @@ TEST_CXX = [
     "tests/cpu/test_guardrails_vision_ux.cpp",
     "tests/gpu/test_quantization.cpp",
     "tests/gpu/test_expert_store.cpp",
+    "tests/gpu/test_roofline_calibrate.cpp",
 ]
 
 TEST_CXX_BY_MODEL = {
