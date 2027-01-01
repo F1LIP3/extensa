@@ -1872,7 +1872,7 @@ IoReadReq plan_ple_run(const PleTableStore& ple, const uint64_t* rows, size_t co
 bool Qwen4Engine::submit_decode_ple(const uint64_t* rows, uint32_t tokens, uint8_t* dst, std::string& err) {
     using S = Qwen4A3BShape;
     auto& batch = *decode_ple_;
-    EXTENSA_ASSERT(tokens <= kMaxVerifyWindow);
+    EXTENSA_ASSERT(tokens <= verify_window_cap_ && tokens <= kMaxVerifyWindow);
     batch.misses = 0;
     batch.count = 0;
     if (shared_.w->ple.is_ram_resident()) {

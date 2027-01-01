@@ -3095,20 +3095,46 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
         EXTENSA_ASSERT(idx_heads >= 1u && idx_heads <= 4u && idx_dim == 128u && kv.pages != nullptr);
         const bool qmma_sf = use_qsa_qmma_sf();
         const uint32_t idx_target_splits = ops::large_blackwell_decode() ? 168u : 52u;
-        if (base_pos_dev != nullptr && batch <= 8u) {
+        if (base_pos_dev != nullptr) {
             // Replay uses the device position for both scoring and per-node compaction.
-            if (!launch_idx_score_fp8tc_window(true, "qsa_indexer_score_fp8tc_window",
-                                               dim3(idx_target_splits), cs, err, qmma_sf, true,
-                                               idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev,
-                                               block_scores_batch_dev, scores_stride, base_pos, 0u, batch, budget,
-                                               idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
-                                               rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev)) {
-                return false;
+            // When full-batch score rows are available (all-VRAM wide verify), score & compact all
+            // tokens in ONE 2D pass (eliminates 3x redundant FP8 indexer K-cache scans at V=32!).
+            if (scores_full_batch && batch > 8u) {
+                const uint32_t n_groups = (batch + 7u) >> 3;
+                const uint32_t n_splits = std::max<uint32_t>(1u, idx_target_splits / n_groups);
+                if (!launch_idx_score_fp8tc_window(true, "qsa_indexer_score_fp8tc_window_2d_dev",
+                                                   dim3(n_splits, n_groups), cs, err, qmma_sf, true,
+                                                   idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev,
+                                                   block_scores_batch_dev, scores_stride, base_pos, 0u, batch, budget,
+                                                   idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
+                                                   rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev)) {
+                    return false;
+                }
+                return pdl_launch("qsa_indexer_radix_compact_window", err, qsa_indexer_radix_compact_window_kernel,
+                                  dim3(batch), dim3(256u), 0, cs,
+                                  block_scores_batch_dev, scores_stride, out_cells_batch_dev,
+                                  base_pos, 0u, budget, branch_split, tree, base_pos_dev);
             }
-            return pdl_launch("qsa_indexer_radix_compact_window", err, qsa_indexer_radix_compact_window_kernel,
-                              dim3(batch), dim3(256u), 0, cs,
-                              block_scores_batch_dev, scores_stride, out_cells_batch_dev,
-                              base_pos, 0u, budget, branch_split, tree, base_pos_dev);
+            for (uint32_t off = 0u; off < batch; off += 8u) {
+                const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
+                if (!launch_idx_score_fp8tc_window(true, "qsa_indexer_score_fp8tc_window",
+                                                   dim3(idx_target_splits), cs, err, qmma_sf, true,
+                                                   idx_qk_batch_dev + static_cast<size_t>(off) * idx_qk_stride,
+                                                   idx_qk_stride, idx_q_ln_dev,
+                                                   block_scores_batch_dev, scores_stride, base_pos, off, b, budget,
+                                                   idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
+                                                   rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev)) {
+                    return false;
+                }
+                if (!pdl_launch("qsa_indexer_radix_compact_window", err, qsa_indexer_radix_compact_window_kernel,
+                                dim3(b), dim3(256u), 0, cs,
+                                block_scores_batch_dev, scores_stride,
+                                out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget),
+                                base_pos, off, budget, branch_split, tree, base_pos_dev)) {
+                    return false;
+                }
+            }
+            return true;
         }
         if (scores_full_batch && batch > 8u && branch_split == 0u && !tree.has_branch()) {
             if (!qsa_indexer_score_fp8_prefill(idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev,

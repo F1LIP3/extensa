@@ -909,9 +909,9 @@ __global__ void __launch_bounds__(128, 4) gdn_commit_all_layers_f16_dev_kernel(
     const float* gate_layer = verify_gate + static_cast<size_t>(g) * max_window * h_v;
     const float* beta_layer = verify_beta + static_cast<size_t>(g) * max_window * h_v;
 
-    __shared__ float s_g[16];
-    __shared__ float s_b[16];
-    if (tid < 16u && tid < accepted) {
+    __shared__ float s_g[32];
+    __shared__ float s_b[32];
+    if (tid < 32u && tid < accepted) {
         const uint32_t row = (path_packed != 0ull && tid < 8u)
                                  ? static_cast<uint32_t>((path_packed >> (8u * tid)) & 0xFFu)
                                  : ((tid == 0u || branch_b_start == 0u) ? tid : (branch_b_start + tid - 1u));
@@ -939,8 +939,8 @@ __global__ void __launch_bounds__(128, 4) gdn_commit_all_layers_f16_dev_kernel(
         const float4 k0 = *reinterpret_cast<const float4*>(kp);
         const float4 k1 = *reinterpret_cast<const float4*>(kp + 4u);
         const float v_mine = qt[2u * key_dim + static_cast<size_t>(head) * S + dv0 + (l16 >> 2)];
-        const float g_val = (t < 16u) ? s_g[t] : expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
-        const float b_val = (t < 16u) ? s_b[t] : beta_layer[static_cast<size_t>(row) * h_v + head];
+        const float g_val = (t < 32u) ? s_g[t] : expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
+        const float b_val = (t < 32u) ? s_b[t] : beta_layer[static_cast<size_t>(row) * h_v + head];
 
         float kv_p[4];
 #pragma unroll
@@ -1023,14 +1023,14 @@ __global__ void __launch_bounds__(128, 4) gdn_commit_all_layers_f16_inline_dev_k
     const float* gate_layer = verify_gate + static_cast<size_t>(g) * max_window * h_v;
     const float* beta_layer = verify_beta + static_cast<size_t>(g) * max_window * h_v;
 
-    __shared__ float s_g[16];
-    __shared__ float s_b[16];
+    __shared__ float s_g[32];
+    __shared__ float s_b[32];
     __shared__ alignas(16) float s_k[S];
     __shared__ float s_v[32];
     __shared__ float s_ksq[4];
 
-    if (tid < 16u && tid < accepted) {
-        const uint32_t row = (path_packed != 0ull)
+    if (tid < 32u && tid < accepted) {
+        const uint32_t row = (path_packed != 0ull && tid < 16u)
             ? static_cast<uint32_t>((path_packed >> (tid * 4u)) & 0xFu)
             : ((tid == 0u || branch_b_start == 0u) ? tid : (branch_b_start + tid - 1u));
         s_g[tid] = expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
@@ -1065,7 +1065,7 @@ __global__ void __launch_bounds__(128, 4) gdn_commit_all_layers_f16_inline_dev_k
     __syncthreads();
 
     for (uint32_t t = 0u; t < accepted; ++t) {
-        const uint32_t row = (path_packed != 0ull)
+        const uint32_t row = (path_packed != 0ull && t < 16u)
             ? static_cast<uint32_t>((path_packed >> (t * 4u)) & 0xFu)
             : ((t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u));
         const float* in_row = conv_in_layer + static_cast<size_t>(row) * qkv_stride;
@@ -1092,8 +1092,8 @@ __global__ void __launch_bounds__(128, 4) gdn_commit_all_layers_f16_inline_dev_k
         const float4 k0 = *reinterpret_cast<const float4*>(s_k + dk0);
         const float4 k1 = *reinterpret_cast<const float4*>(s_k + dk0 + 4u);
         const float v_mine = s_v[hwid * 4u + (l16 >> 2)];
-        const float g_val = (t < 16u) ? s_g[t] : expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
-        const float b_val = (t < 16u) ? s_b[t] : beta_layer[static_cast<size_t>(row) * h_v + head];
+        const float g_val = (t < 32u) ? s_g[t] : expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
+        const float b_val = (t < 32u) ? s_b[t] : beta_layer[static_cast<size_t>(row) * h_v + head];
 
         float kv_p[4];
 #pragma unroll
@@ -1152,6 +1152,13 @@ __global__ void gdn_commit_conv_hist_all_layers_dev_kernel(float* __restrict__ h
     if (c >= channels) return;
     float* h = hist_base + static_cast<size_t>(g) * hist_layer_stride_floats + static_cast<size_t>(c) * 3u;
     const float* in_layer = verify_conv_in + static_cast<size_t>(g) * max_window * channels;
+    if (path_packed == 0ull && branch_b_start == 0u && accepted >= 3u) {
+        h[0] = in_layer[static_cast<size_t>(accepted - 3u) * channels + c];
+        h[1] = in_layer[static_cast<size_t>(accepted - 2u) * channels + c];
+        h[2] = in_layer[static_cast<size_t>(accepted - 1u) * channels + c];
+        ::extensa::pdl_trigger();
+        return;
+    }
     float h0 = h[0], h1 = h[1], h2 = h[2];
     for (uint32_t t = 0u; t < accepted; ++t) {
         const uint32_t row = (path_packed != 0ull && t < 8u)

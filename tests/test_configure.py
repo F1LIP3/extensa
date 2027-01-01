@@ -261,8 +261,9 @@ class ArchitectureTest(unittest.TestCase):
         self.assertIn("src/ops/gemv_moe_nvfp4_decode.cu", q_cu)
         self.assertNotIn("src/ops/gemv_moe_mxfp4.cu", q_cu)
         self.assertNotIn("src/ops/gemv_q2_lmhead.cu", q_cu)
-        self.assertNotIn("src/ops/gemv_q6_batch32.cu", q_cu)
+        self.assertIn("src/ops/gemv_q6_batch32.cu", q_cu)
         self.assertIn("EXTENSA_OPS_NVFP4_MOE=1", q_defs)
+        self.assertIn("EXTENSA_OPS_Q6_B32=1", q_defs)
         self.assertNotIn("EXTENSA_OPS_MXFP4_MOE=1", q_defs)
 
         m_cxx, m_cu, m_defs = configure.resolve_model_sources(["mistral5"])

@@ -2965,7 +2965,7 @@ static uint32_t choose_qsa_tc_splits(uint32_t batch, uint32_t h_q, uint32_t max_
     const uint64_t per_split_floats = static_cast<uint64_t>(batch) * h_q * QsaKvView::kSplitStrideFloats;
     if (per_split_floats == 0ull || split_scratch_floats < per_split_floats) return 0u;
     const uint32_t max_fit = static_cast<uint32_t>(split_scratch_floats / per_split_floats);
-    if (batch <= 8u && ops::large_blackwell_decode()) {
+    if (batch <= 32u && ops::large_blackwell_decode()) {
         return large_decode_splits(256u, batch, max_cells, max_fit);
     }
     uint32_t want = 1u;
@@ -3159,7 +3159,8 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
     // 2-Token Packed m16n8k32 Dense QSA Verify (pos <= 2048, BOTH non-graph & CUDA Graph base_pos_dev!)
     // Graph replay also caps active splits dynamically at the actual context length.
     if (!is_sm61_qsa() && kv.q4_kv && head_dim == 256u && h_q == 16u && h_kv == 2u &&
-        branch_split == 0u && !tree.has_branch() && batch >= 2u && batch < 16u) {
+        branch_split == 0u && !tree.has_branch() && batch >= 2u &&
+        ((base_pos_dev != nullptr && batch <= 32u) || batch < 16u)) {
         const bool graph_dense = (base_pos_dev != nullptr && selected_cells_batch == nullptr && budget == 0);
         const bool host_dense = (base_pos_dev == nullptr) &&
                                 ((selected_cells_batch == nullptr) || (budget <= 0) ||
