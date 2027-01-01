@@ -1,5 +1,6 @@
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 
+#include "extensa/core/dispatch_counters.hpp"
 #include "extensa/core/json.hpp"
 #include "extensa/core/runtime_config.hpp"
 #include "extensa/core/safetensors.hpp"
@@ -1127,6 +1128,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         err = "dflash2: drafter not loaded";
         return false;
     }
+    ::extensa::dispatch::record_dispatch(::extensa::dispatch::KernelId::dflash2_draft);
     const uint32_t B = cfg_.block_size;
     const uint32_t D1 = B - 1u;
     const uint32_t H = cfg_.hidden_size;

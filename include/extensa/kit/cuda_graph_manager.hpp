@@ -1,6 +1,7 @@
 #pragma once
 
 #include "extensa/core/assert.hpp"
+#include "extensa/core/dispatch_counters.hpp"
 #include "extensa/core/memory.hpp"
 
 #include <algorithm>
@@ -196,6 +197,7 @@ public:
 
         if (!cuda_graph_launch(target_exec, stream, err)) return false;
         ++total_replays_;
+        extensa::dispatch::record_dispatch(extensa::dispatch::KernelId::cuda_graph_replay);
         return true;
     }
 
@@ -267,6 +269,7 @@ public:
 
         if (!cuda_graph_launch(target_exec, stream, err)) return false;
         ++total_replays_;
+        extensa::dispatch::record_dispatch(extensa::dispatch::KernelId::cuda_graph_replay);
         return true;
     }
 

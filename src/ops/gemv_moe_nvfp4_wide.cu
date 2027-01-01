@@ -4,6 +4,7 @@
 // Targets: sm_80+ native FP16-TC MMA (Blackwell sm_120a cvt.rn.f16x2.e2m1x2 + PDL v2);
 //   portable fallback to nvfp4_experts_batch_grouped on < sm_80 or unaligned dimensions.
 
+#include "extensa/core/dispatch_counters.hpp"
 #include "extensa/ops/gemv_moe_nvfp4_wide.hpp"
 #include "extensa/ops/gemv_nvfp4.hpp"
 #include "gemv_moe_nvfp4_internal.cuh"
@@ -783,6 +784,7 @@ bool nvfp4_experts_batch_grouped_wide(const uint8_t* const* unique_slots_dev,
                                       float gate_softcap,
                                       float up_softcap) {
     if (batch == 0u) return true;
+    ::extensa::dispatch::record_dispatch(::extensa::dispatch::KernelId::nvfp4_moe_decode);
     auto cs = static_cast<cudaStream_t>(stream);
     if (num_unique == 0u) {
         if (zero_out) {

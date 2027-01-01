@@ -16,6 +16,7 @@
 //     * Single-BF16 activation tile: BM = WARPS_M * 16 x BN = N_TILES * 8 tokens x BK = 64 BF16 elements.
 //     * Split-K across 64-element K-tiles for narrow-row matrices (block_inject 4x8192, gdn_in_a/b 32x2048).
 
+#include "extensa/core/dispatch_counters.hpp"
 #include "extensa/core/pdl.cuh"
 #include "extensa/ops/gemv_q6_batch32.hpp"
 #include "extensa/ops/l2.cuh"
@@ -1325,6 +1326,7 @@ bool gemv_q6_verify_tc_b32_f16in(const Q6Matrix& w,
 
     auto cs = static_cast<cudaStream_t>(stream);
     const bool use_f16 = (x_f16_dev != nullptr);
+    ::extensa::dispatch::record_dispatch(::extensa::dispatch::KernelId::q6_gemv_batch32);
     uint32_t off = 0u;
     while (off < batch) {
         const uint32_t chunk = (batch - off > 32u) ? 32u : (batch - off);
@@ -1450,6 +1452,7 @@ bool launch_q6_multi_wide(const Q6Matrix* const (&mats)[N_MATS],
     const dim3 grid(desc.tile_prefix[N_MATS]);
     auto cs = static_cast<cudaStream_t>(stream);
     const bool use_f16 = (x_f16_dev != nullptr);
+    ::extensa::dispatch::record_dispatch(::extensa::dispatch::KernelId::q6_gemv_batch32);
     if (use_f16) {
         if (batch <= 8u) return ::extensa::pdl_launch("gemv_q6_multi_wide", err, gemv_q6_multi_wide_kernel<N_MATS, 1, true>, grid, dim3(128u), 0, cs, desc, x_dev, x_f16_dev, batch, cols);
         if (batch <= 16u) return ::extensa::pdl_launch("gemv_q6_multi_wide", err, gemv_q6_multi_wide_kernel<N_MATS, 2, true>, grid, dim3(128u), 0, cs, desc, x_dev, x_f16_dev, batch, cols);
@@ -1522,6 +1525,7 @@ bool gemv_q6_lmhead_argmax_b32(const Q6Matrix& w,
     }
     const bool is_bp = q6_is_bitplane(w);
     const uint32_t total_rows = is_bp ? w.bitplane_total_rows : w.rows;
+    ::extensa::dispatch::record_dispatch(::extensa::dispatch::KernelId::q6_lm_head);
     const uint32_t max_tiles = (w.rows + 63u) / 64u;
     const uint32_t max_ctas = large_blackwell_decode() ? 680u : 256u;
     const uint32_t num_ctas = (max_tiles < max_ctas) ? max_tiles : max_ctas;

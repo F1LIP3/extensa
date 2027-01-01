@@ -3,6 +3,7 @@
 #include "extensa/version.hpp"
 #include "extensa/core/agent_setup.hpp"
 #include "extensa/core/auto_config.hpp"
+#include "extensa/core/dispatch_counters.hpp"
 #include "extensa/core/expert_store.hpp"
 #include "extensa/core/guardrails.hpp"
 #include "extensa/core/image_codec.hpp"
@@ -587,6 +588,10 @@ int cmd_generate_qwen4(const std::string& model_dir,
 
     eng.reset_stats();
     eng.set_profile(profile);
+    if (profile) {
+        extensa::dispatch::reset();
+        extensa::dispatch::set_dispatch_counting(true);
+    }
     SamplingParams sp;
     sp.temperature = temperature;
     sp.top_p = top_p;
@@ -722,6 +727,10 @@ int cmd_generate_qwen4(const std::string& model_dir,
                      ds.prof_router_shared_ms / nt, ds.prof_miss_dma_ms / nt,
                      ds.prof_moe_gpu_ms / nt, ds.prof_lm_head_ms / nt,
                      ds.prof_ple_gpu_ms / nt, ds.ple_io_ms / nt);
+    }
+    if (profile) {
+        std::fprintf(stderr, "%s\n", extensa::dispatch::format_profile_line().c_str());
+        extensa::dispatch::set_dispatch_counting(false);
     }
     if (profile && (eng.nvme_spilled_pages() > 0u || ds.nvme_kv_stage_calls > 0u || ds.nvme_kv_page_reads > 0u)) {
         const uint64_t total_lookups = ds.nvme_kv_stage_hits + ds.nvme_kv_page_reads;
@@ -1619,9 +1628,14 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
     std::vector<int32_t> generated;
     limit = std::min<uint32_t>(limit, static_cast<uint32_t>(engine.max_ctx() - ids.size() + 1));
     double tg = 0.0;
+    if (profile) {
+        extensa::dispatch::reset();
+        extensa::dispatch::set_dispatch_counting(true);
+    }
     if (!kit::run_generate_loop(engine, tok, limit, sampling,
                                 tok.eos_token_id(), tok.eot_token_id(), nullptr,
                                 generated, tg, err)) {
+        extensa::dispatch::set_dispatch_counting(false);
         return 1;
     }
     if (opt.prefix_cache_opts.enabled()) {
@@ -1640,7 +1654,8 @@ int run_mistral5(const std::string& cmd, const std::string& dir, const m5::Engin
         if (prefill_cached_toks > 0u) {
             std::fprintf(stderr, " prefix_cached=%u", prefill_cached_toks);
         }
-        std::fprintf(stderr, "\n");
+        std::fprintf(stderr, "\n%s\n", extensa::dispatch::format_profile_line().c_str());
+        extensa::dispatch::set_dispatch_counting(false);
     }
     double pp = std::chrono::duration<double>(ready - start).count();
     std::fprintf(stderr, "\nPP %.2f tok/s (%zu), TG %.2f tok/s (%zu)\n",
