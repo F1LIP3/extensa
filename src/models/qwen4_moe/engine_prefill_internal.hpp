@@ -289,8 +289,10 @@ struct Qwen4Engine::PrefillChunk {
         //   - small-K fusion wins (hc.up [N=8192,K=256] 2.60x, shared_down [N=2048,K=512] 1.45x)
         //   - large high-M/N BF16 projections (M>=4096, N>=4096: gdn_qkv/qsa_q/gdn_z 1.13-1.20x)
         // Keep M<=2048 gdn/qsa and small-N/large-K F32 (gdn_out, qsa_o, shared_gate/up) on cuBLASLt.
+        ops::Fp8Nvfp4Desc nvfp4_desc{};
+        const bool packed_non_fp8 = ops::fp8_nvfp4_has_any() && ops::fp8_nvfp4_lookup(w, nvfp4_desc);
         const bool qmma_wins = (k <= 512u && n >= 2048u) || (bf16 && m >= 4096u && n >= 4096u);
-        if (use_qmma && qmma_wins && m >= 256u && n >= 512u && (k & 63u) == 0u) {
+        if (use_qmma && !packed_non_fp8 && qmma_wins && m >= 256u && n >= 512u && (k & 63u) == 0u) {
             return ops::gemm_fp8_qmma_sf_dense(w, ws_scales, x, xs, y, bf16, m, n, k, alpha, stream, error);
         }
         if constexpr (bf16) {

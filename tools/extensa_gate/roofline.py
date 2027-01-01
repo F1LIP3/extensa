@@ -163,8 +163,11 @@ def load_roofs(path: Optional[str] = None, run: Callable = subprocess.run,
         raise FileNotFoundError(f"no roofs for CUDA_VISIBLE_DEVICES selection {device!r}; pass --roofs")
     if fp:
         candidates = [cache_dir() / f"{fp}.json"]
-    else:  # ambiguous ordinal: accept only a single cached file that matches a present GPU
-        present = {fingerprint(name, uuid) for _, name, uuid in list_gpus(run)}
+    else:  # ambiguous ordinal (multi-GPU without PCI_BUS_ID): fail closed if ordinal is out of range
+        gpus = list_gpus(run)
+        if device is not None and device.isdigit() and int(device) >= len(gpus):
+            raise FileNotFoundError(f"no roofs for CUDA_VISIBLE_DEVICES selection {device!r}; pass --roofs")
+        present = {fingerprint(name, uuid) for _, name, uuid in gpus}
         candidates = [cache_dir() / f"{f}.json" for f in sorted(present)]
         candidates = [c for c in candidates if c.is_file()]
         if len(candidates) > 1:

@@ -725,7 +725,7 @@ class ThirdReviewRegressionTests(Tmp):
         cache.mkdir(parents=True)
         (cache / "nvidia-rtx-abcdef12.json").write_text(json.dumps(ROOFS))
         with unittest.mock.patch.dict("os.environ", {"XDG_CACHE_HOME": str(self.tmp / "xdg")}):
-            for sel in ("-1", "", "GPU-99999999"):
+            for sel in ("-1", "", "1", "GPU-99999999"):
                 with self.assertRaises(FileNotFoundError, msg=sel):
                     roofline.load_roofs(run=one, env={"CUDA_VISIBLE_DEVICES": sel})
             self.assertTrue(roofline.load_roofs(run=one, env={"CUDA_VISIBLE_DEVICES": "GPU-abcdef12"}))
