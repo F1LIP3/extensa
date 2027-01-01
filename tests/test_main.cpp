@@ -90,6 +90,7 @@ void test_mistral5_dflash2_kit();
 void test_mistral5_dfly2();
 void test_mistral5_gdp_kernels();
 void test_mistral5_dsa_res_kernels();
+void test_mistral5_l1_dma_prefetch();
 void test_cuda_context_reset_scratch_registries();
 void test_mistral5_mxfp4_moe_kernels();
 void test_mistral5_nvme_kv_spill_gpu();
@@ -249,6 +250,7 @@ constexpr TestCase cases[] = {
     test_case<test_mistral5_dfly2>("mistral5_dfly2", TestDomain::Gpu),
     test_case<test_mistral5_gdp_kernels>("mistral5_gdp_kernels", TestDomain::Gpu),
     test_case<test_mistral5_dsa_res_kernels>("mistral5_dsa_res_kernels", TestDomain::Gpu),
+    test_case<test_mistral5_l1_dma_prefetch>("mistral5_l1_dma_prefetch", TestDomain::Gpu),
     test_case<test_mistral5_mxfp4_moe_kernels>("mistral5_mxfp4_moe_kernels", TestDomain::Gpu),
     test_case<test_mistral5_nvme_kv_spill_gpu>("mistral5_nvme_kv_spill_gpu", TestDomain::Gpu),
     test_case<test_mistral5_fp4_prefill>("mistral5_fp4_prefill", TestDomain::Gpu),

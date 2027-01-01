@@ -1718,8 +1718,11 @@ void Mistral5Engine::plan_swap(uint32_t id) {
     EXTENSA_ASSERT(vic >= 0);
     const uint32_t victim = static_cast<uint32_t>(vic);
     auto& spare = spare_vram_[spare_cursor_];
+    const bool staged = l1_.count && l1_.take(id, spare);
     auto* evicted = const_cast<uint8_t*>(slots_[victim]);
     Swap swap{host_.host_base() + (cold_index_.empty() ? id : cold_index_[id]) * stride, spare, nullptr, nullptr};
+    if (staged)
+        swap.src = nullptr; // Already queued on copy_stream_ before the slot publication.
     if (!cold_index_.empty()) {
         // The victim takes the spare host slot; the slot being read becomes the next spare.
         auto& host = spare_host_[spare_cursor_];
@@ -1746,9 +1749,14 @@ bool Mistral5Engine::run_swaps(uint32_t begin, uint32_t end, void* stream, std::
     if (writeback && (!cuda_stream_wait_event(stream, evicted_, err) ||
                       !cuda_stream_wait_event(evict_stream_, copied_, err)))
         return false;
-    for (uint32_t j = begin; j < end; ++j)
+    for (uint32_t j = begin; j < end; ++j) {
+        if (!swaps_[j].src) {
+            EXTENSA_ASSERT(stream == copy_stream_);
+            continue;
+        }
         if (!cuda_copy_h2d_async(swaps_[j].dst, swaps_[j].src, layout_.slot_bytes, stream, err))
             return false;
+    }
     if (!writeback)
         return true;
     if (!cuda_event_record(copied_, stream, err))
@@ -1809,9 +1817,27 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
         rq_ptr = &rq;
     }
     const float* rx_rht = (&b != &mtp_ && x == route_x_ && !bulk_n_) ? route_x_rht_ : nullptr;
-    if (!cuda_event_record(ready_, stream_, err) || !cuda_stream_wait_event(s, ready_, err) ||
-        !ops::router_gemv_topk_m5(b.gate, b.bias, x, router_, routes_, route_w_, n, m.num_experts, k, cfg_.dim, space,
-                                  m.routed_scale, s, err) ||
+    // Snapshot the incoming wide residual before this mixer writes it. The next
+    // shortcut uses its own read logits and gamma, without any learned predictor.
+    const uint32_t next = l1_.budget && layer < l1_.next_block.size() ? l1_.next_block[layer] : UINT32_MAX;
+    if (next != UINT32_MAX) {
+        EXTENSA_ASSERT(n <= window_rows());
+        if (!wide_res_read_rmsnorm(h_, blocks_[next].shortcut, blocks_[next].pre_norm, nullptr, l1_.input,
+                                   cfg_.dim, n, cfg_.norm_eps, stream_, err))
+            return false;
+    }
+    if (!cuda_event_record(ready_, stream_, err) || !cuda_stream_wait_event(s, ready_, err))
+        return false;
+    if (next != UINT32_MAX) {
+        // The resolve kernel publishes the mailbox after both routers. Reuse
+        // logits and weights on the same stream, retaining only predicted IDs.
+        auto* ids = reinterpret_cast<int32_t*>(mailbox_.dev_slot(layer) + ops::kRouteMailboxWords);
+        if (!ops::router_gemv_topk_m5(blocks_[next].gate, blocks_[next].bias, l1_.input, router_, ids, route_w_,
+                                      n, m.num_experts, k, cfg_.dim, space, m.routed_scale, s, err))
+            return false;
+    }
+    if (!ops::router_gemv_topk_m5(b.gate, b.bias, x, router_, routes_, route_w_, n, m.num_experts, k, cfg_.dim, space,
+                                 m.routed_scale, s, err) ||
         !linear(b.down, x, latent_, n, err, s, rq_ptr, rx_rht))
         return false;
     uint32_t* mailbox_ptr = resident_layer ? dev_dummy_mail_ : mailbox_.dev_slot(layer);
@@ -1855,6 +1881,44 @@ bool Mistral5Engine::queue_experts(const Block& b, const float* x, uint32_t laye
     return !serial_ || (serve_routes(0, true, err) && cuda_event_sync(done_, err));
 }
 
+// The CLI reads graph replay counts at the end of --profile generation.
+uint64_t Mistral5Engine::graph_replays() const {
+    if (l1_.budget)
+        std::fprintf(stderr, "[m5] L-1 DMA budget=%u prefetched=%llu hits=%llu hit_rate=%.2f%%\n",
+                     l1_.budget, static_cast<unsigned long long>(l1_.issued), static_cast<unsigned long long>(l1_.hits),
+                     100.0 * l1_.hits / std::max<uint64_t>(1, l1_.issued));
+    return graphs_.total_replays();
+}
+
+bool Mistral5Engine::prefetch_next(uint32_t layer, uint32_t rows, std::string& err) {
+    l1_.count = 0;
+    if (l1_.next_block[layer] == UINT32_MAX)
+        return true;
+    const auto* picks = mailbox_.host_slot(layer) + ops::kRouteMailboxWords;
+    const uint32_t base = cfg_.expert_slot_id(layer + 1, 0);
+    const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
+    // Rank first, row second for verify. Deduplicate before spending PCIe budget.
+    for (uint32_t i = 0; i < rows * cfg_.moe.top_k && l1_.count < l1_.budget; ++i) {
+        const auto e = picks[(i % rows) * cfg_.moe.top_k + i / rows];
+        if (e >= cfg_.moe.num_experts)
+            continue;
+        const uint32_t id = base + e;
+        if (slots_[id] || std::find(l1_.ids.begin(), l1_.ids.begin() + l1_.count, id) != l1_.ids.begin() + l1_.count)
+            continue;
+        const uint64_t offset = (cold_index_.empty() ? id : cold_index_[id]) * stride;
+        if (!host_.is_range_fully_pinned(offset, layout_.slot_bytes))
+            continue;
+        // A newly evicted prediction may still be writing back to its host slot.
+        if (!l1_.count && !cold_index_.empty() && !cuda_stream_wait_event(copy_stream_, evicted_, err))
+            return false;
+        if (!host_.copy_h2d_async(l1_.buffers[l1_.count], offset, layout_.slot_bytes, copy_stream_, err))
+            return false;
+        l1_.ids[l1_.count++] = id;
+        ++l1_.issued;
+    }
+    return true;
+}
+
 // Replay posted routes in launch order until at most `keep` remain. Without `block`, stop at the first layer
 // the GPU has not reached yet.
 bool Mistral5Engine::serve_routes(size_t keep, bool block, std::string& err) {
@@ -1885,8 +1949,11 @@ bool Mistral5Engine::serve_routes(size_t keep, bool block, std::string& err) {
         stats_.expert_cache_misses += miss;
         stats_.decode_expert_hits += k - miss;
         stats_.decode_expert_misses += miss;
-        if (!miss)
+        if (!miss) {
+            if (l1_.budget && !prefetch_next(r.layer, r.rows, err))
+                return false;
             continue;
+        }
         swaps_.clear();
         for (uint32_t j = 0; j < miss; ++j)
             plan_swap(cold_[j]);
@@ -1901,6 +1968,8 @@ bool Mistral5Engine::serve_routes(size_t keep, bool block, std::string& err) {
         for (uint32_t j = 0; j < miss; ++j)
             if (!cuda_copy_h2d_async(dev_slots_ + cold_[j], &slots_[cold_[j]], sizeof(none), copy_stream_, err))
                 return false;
+        if (l1_.budget && !prefetch_next(r.layer, r.rows, err))
+            return false;
     }
     mailbox_.maybe_compact_queue();
     return true;
@@ -1928,6 +1997,7 @@ bool Mistral5Engine::finish_sync(std::string& err) {
 
 // Release kernels still waiting for an expert after a failure, so that stream syncs cannot hang.
 void Mistral5Engine::abort_routes() {
+    l1_.count = 0;
     if (cpu_pending_) {
         cpu_.wait();
         cpu_pending_ = false;

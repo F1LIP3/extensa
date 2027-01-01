@@ -2999,8 +2999,43 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         }
     }
     gpu_route_ = (lru_ || final_active == num_slots) && route < ops::kRouteMailboxWords;
+    const char* cpu_miss_env = std::getenv("EXTENSA_M5_DMA_CPU_MISS");
+    dma_cpu_miss_ = dma_ && cpu_miss_env && std::atoi(cpu_miss_env) != 0;
+    if (gpu_route_ && lru_ && L1Dma::eligible(dma_, dma_cpu_miss_, three_tier_compact_) &&
+        env::parse_env_opt_bool("EXTENSA_M5_L1_DMA_PREFETCH").value_or(true)) {
+        // DFlash2 verifies several rows together, giving more misses and a longer overlap window.
+        const auto limit = static_cast<uint32_t>(
+            env::parse_env_i64("EXTENSA_M5_L1_DMA_BUDGET", dflash2_active_ ? 6 : 2, 2, L1Dma::capacity));
+        l1_.next_block.assign(layers, UINT32_MAX);
+        for (uint32_t j = 1; j < cfg_.blocks.size(); ++j) {
+            const auto& prev = cfg_.blocks[j - 1];
+            const auto& next = cfg_.blocks[j];
+            if (prev.ffn == FfnKind::Moe && next.ffn == FfnKind::Moe &&
+                prev.moe_index + 1 < cfg_.num_moe_layers && !fully_resident_[prev.moe_index] &&
+                !fully_resident_[next.moe_index]) {
+                l1_.next_block[prev.moe_index] = j;
+                l1_.budget = limit;
+            }
+        }
+        if (l1_.budget) {
+            const uint64_t bytes = uint64_t(window_rows()) * cfg_.dim * sizeof(float);
+            // Use runtime reserve after sizing the cache so the LRU has the
+            // same capacity and starting order on both sides of the toggle.
+            std::string alloc_err;
+            if (l1_.arena.init(l1_.budget * layout_.slot_bytes + bytes, alloc_err)) {
+                for (uint32_t i = 0; i < l1_.budget; ++i)
+                    l1_.buffers[i] = static_cast<uint8_t*>(l1_.arena.alloc(layout_.slot_bytes, 1));
+                l1_.input = static_cast<float*>(l1_.arena.alloc(bytes, alignof(float)));
+                plan_.workspace_vram_bytes += l1_.arena.capacity();
+            } else {
+                std::fprintf(stderr, "[m5] L-1 DMA disabled, staging allocation failed (%s)\n", alloc_err.c_str());
+                l1_.budget = 0;
+            }
+        }
+    }
     if (gpu_route_) {
-        if (!mailbox_.init(layers, ops::kRouteMailboxWords, kMaxQueuedRoutes + layers, err))
+        const uint32_t words = ops::kRouteMailboxWords + (l1_.budget ? route : 0u);
+        if (!mailbox_.init(layers, words, kMaxQueuedRoutes + layers, err))
             return false;
         const char* env = std::getenv("EXTENSA_DECODE_GRAPH");
         const bool wanted = env && *env ? std::atoi(env) != 0 : vram_total >= (23ull << 30);
@@ -3009,8 +3044,6 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
         if (graph_ && !graphs_.init(kMaxGraphBuckets, err))
             return false;
     }
-    const char* cpu_miss_env = std::getenv("EXTENSA_M5_DMA_CPU_MISS");
-    dma_cpu_miss_ = dma_ && cpu_miss_env && std::atoi(cpu_miss_env) != 0;
     if ((!dma_ || dma_cpu_miss_) && final_active < num_slots) {
         cpu_.init(0);
         // Guard dummy warmup on host_.host_base() != nullptr (never dereference null in 3-tier mode).
