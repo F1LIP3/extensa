@@ -147,7 +147,7 @@ std::string format_guardrail_and_gpu_fields(const GuardrailSnapshot& gs) {
 
 std::string format_recent_requests_json(const std::deque<RecentRequestRecord>& recent) {
     std::string out;
-    out.reserve(64 + recent.size() * 140);
+    out.reserve(64 + recent.size() * 160);
     out += ",\"recent_requests\":[";
     for (size_t i = 0; i < recent.size(); ++i) {
         if (i) out.push_back(',');
@@ -168,6 +168,8 @@ std::string format_recent_requests_json(const std::deque<RecentRequestRecord>& r
         out += format_double_fixed(r.ttft_ms, 1);
         out += ",\"decode_tps\":";
         out += format_double_fixed(r.decode_tps, 2);
+        out += ",\"prefill_tps\":";
+        out += format_double_fixed(r.prefill_tps, 2);
         out.push_back('}');
     }
     out.push_back(']');
