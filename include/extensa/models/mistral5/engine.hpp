@@ -316,7 +316,8 @@ class Mistral5Engine {
     std::vector<uint32_t> initial_hot_set(uint32_t num_slots, uint32_t layers, const std::string& profile) const;
     void save_warm_profile() const;
     void lru_touch(uint32_t);
-    void plan_swap(uint32_t);
+    void plan_swap(uint32_t id) { plan_swap(id, stream_); } // Prefill admission
+    void plan_swap(uint32_t id, void* stream);
     bool run_swaps(uint32_t, uint32_t, void*, std::string&);
     bool finish_moe(const Block&, uint32_t, std::string&, size_t block_idx = SIZE_MAX,
                     uint32_t moe_layer = UINT32_MAX);

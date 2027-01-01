@@ -30,6 +30,7 @@ struct L1DmaTest {
         EXTENSA_ASSERT_MSG(e.host_.init(10 * bytes, false, err) && e.host_.is_pinned() &&
                            e.cache_.init(12 * bytes + 16 * sizeof(uint8_t*), err) &&
                            e.mailbox_.init(2, ops::kRouteMailboxWords + 4, 2, err) &&
+                           cuda_stream_create(e.stream_, err) &&
                            cuda_stream_create(e.copy_stream_, err) && cuda_stream_create(e.evict_stream_, err) &&
                            cuda_event_create_disable_timing(e.copied_, err) &&
                            cuda_event_create_disable_timing(e.evicted_, err), err.c_str());
@@ -64,6 +65,16 @@ struct L1DmaTest {
         // Duplicate first choice in both rows, then a different second choice.
         const std::array<uint32_t, 4> picks{0, 1, 0, 7};
         std::copy(picks.begin(), picks.end(), e.mailbox_.host_slot(0) + ops::kRouteMailboxWords);
+        // A posted next route takes priority even when predictions are cold.
+        auto* next = e.mailbox_.host_slot(1);
+        next[0] = 1;
+        e.mailbox_.push_route(1, 2);
+        EXTENSA_ASSERT_MSG(e.prefetch_next(0, 2, err), err.c_str());
+        EXTENSA_ASSERT(p.count == 0 && p.issued == 0 && next[0] && e.mailbox_.has_pending());
+        kit::GpuRouteMailbox::QueuedRoute route{};
+        const uint32_t* payload = nullptr;
+        EXTENSA_ASSERT(e.mailbox_.poll_next(false, route, payload, err) == 1 && route.layer == 1);
+        e.mailbox_.maybe_compact_queue();
         post(0, {6, 7, 6, 7});
         EXTENSA_ASSERT(p.count == 2 && p.issued == 2 && p.ids[0] == 8 && p.ids[1] == 9);
         EXTENSA_ASSERT(!e.slots_[8] && !e.slots_[9] && e.lru_policy_.peek_lru() == 0);
@@ -108,6 +119,17 @@ struct L1DmaTest {
         EXTENSA_ASSERT(p.count == 0 && p.issued == 4);
         post(1, again);
         EXTENSA_ASSERT(p.hits == used + 2 && p.issued == 4);
+
+        // A stale matching prediction must not suppress a prefill upload.
+        e.swaps_.clear();
+        p.count = 1;
+        p.ids[0] = 0;
+        e.plan_swap(0);
+        EXTENSA_ASSERT(!p.count && p.hits == used + 2 && e.swaps_[0].src);
+        EXTENSA_ASSERT_MSG(e.run_swaps(0, 1, e.stream_, err) && cuda_stream_sync(e.stream_, err), err.c_str());
+        uint8_t restored = 255;
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(&restored, e.slots_[0], 1, err), err.c_str());
+        EXTENSA_ASSERT(restored == 0);
     }
 };
 

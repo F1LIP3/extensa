@@ -39,6 +39,21 @@ bool is_hybrid_keep_native_tensor(std::string_view name) {
            name.ends_with(".routed_expert_down_proj.weight");
 }
 
+// Called only after the hardware and mode guards, so auto is enabled here.
+bool l1_dma_requested() {
+    auto mode = env::parse_env_string("EXTENSA_M5_L1_DMA_PREFETCH");
+    std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    const auto first = mode.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos)
+        return true;
+    const auto value = std::string_view(mode).substr(first, mode.find_last_not_of(" \t\r\n") - first + 1);
+    if (value == "0" || value == "off" || value == "false")
+        return false;
+    if (value != "auto" && value != "1" && value != "on" && value != "true")
+        std::fprintf(stderr, "[m5] invalid EXTENSA_M5_L1_DMA_PREFETCH value, using auto\n");
+    return true;
+}
+
 uint64_t q2_lmhead_arena_bytes(uint32_t rows, uint32_t cols) {
     auto align256 = [](uint64_t n) { return (n + 255ull) & ~255ull; };
     return align256(uint64_t(rows) * (cols >> 2)) + align256(uint64_t(rows) * (cols >> 5)) +
@@ -3002,7 +3017,7 @@ bool Mistral5Engine::init_store(const SafeTensorsArchive& ar, const std::string&
     const char* cpu_miss_env = std::getenv("EXTENSA_M5_DMA_CPU_MISS");
     dma_cpu_miss_ = dma_ && cpu_miss_env && std::atoi(cpu_miss_env) != 0;
     if (gpu_route_ && lru_ && L1Dma::eligible(dma_, dma_cpu_miss_, three_tier_compact_) &&
-        env::parse_env_opt_bool("EXTENSA_M5_L1_DMA_PREFETCH").value_or(true)) {
+        l1_dma_requested()) {
         // DFlash2 verifies several rows together, giving more misses and a longer overlap window.
         const auto limit = static_cast<uint32_t>(
             env::parse_env_i64("EXTENSA_M5_L1_DMA_BUDGET", dflash2_active_ ? 6 : 2, 2, L1Dma::capacity));

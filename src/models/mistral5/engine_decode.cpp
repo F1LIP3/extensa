@@ -1712,7 +1712,10 @@ void Mistral5Engine::lru_touch(uint32_t id) {
 
 // Make a missing expert resident and queue its copies. Callers first touch every expert this layer uses, so
 // the victim is never read by the pending kernel; route() already waited for all earlier layers.
-void Mistral5Engine::plan_swap(uint32_t id) {
+void Mistral5Engine::plan_swap(uint32_t id, void* stream) {
+    // Only decode's copy stream orders the staged H2D before publication.
+    if (stream != copy_stream_)
+        l1_.count = 0;
     const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
     const int32_t vic = lru_policy_.evict_lru();
     EXTENSA_ASSERT(vic >= 0);
@@ -1894,6 +1897,11 @@ bool Mistral5Engine::prefetch_next(uint32_t layer, uint32_t rows, std::string& e
     l1_.count = 0;
     if (l1_.next_block[layer] == UINT32_MAX)
         return true;
+    // Adjacent unpinned MoE layers post in order. Leave an already posted
+    // exact route to poll_next(), without putting speculative DMA ahead of it.
+    if (mailbox_.has_pending() &&
+        std::atomic_ref<uint32_t>(*mailbox_.host_slot(layer + 1)).load(std::memory_order_acquire))
+        return true;
     const auto* picks = mailbox_.host_slot(layer) + ops::kRouteMailboxWords;
     const uint32_t base = cfg_.expert_slot_id(layer + 1, 0);
     const uint64_t stride = (layout_.slot_bytes + 4095) & ~4095ull;
@@ -1956,7 +1964,7 @@ bool Mistral5Engine::serve_routes(size_t keep, bool block, std::string& err) {
         }
         swaps_.clear();
         for (uint32_t j = 0; j < miss; ++j)
-            plan_swap(cold_[j]);
+            plan_swap(cold_[j], copy_stream_);
         // The kernel leaves its wait once every entry is set, so victims must be cleared before that.
         const uint8_t* none = nullptr;
         for (uint32_t j = 0; j < miss; j += cfg_.moe.top_k)
