@@ -3,6 +3,10 @@
 #include "extensa/graph/static_block.hpp"
 
 #include <array>
+#include <concepts>
+#include <cstdint>
+#include <string>
+#include <utility>
 
 namespace extensa::graph {
 

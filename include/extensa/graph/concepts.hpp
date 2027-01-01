@@ -3,6 +3,7 @@
 #include "extensa/graph/state_traits.hpp"
 
 #include <concepts>
+#include <cstdint>
 
 namespace extensa::graph {
 

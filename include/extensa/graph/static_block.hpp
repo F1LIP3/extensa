@@ -3,6 +3,7 @@
 #include "extensa/graph/concepts.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <tuple>
 #include <utility>
 

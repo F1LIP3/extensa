@@ -1,9 +1,11 @@
 #include "extensa/graph/static_engine.hpp"
 
+#include <array>
 #include <cmath>
 #include <complex>
 #include <numeric>
 #include <span>
+#include <string>
 #include <type_traits>
 
 namespace {
