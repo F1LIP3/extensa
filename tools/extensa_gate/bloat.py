@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .anticheat import clean_path, file_headers, mask_code
+from .anticheat import DOC_CONTINUATION, mask_code, walk_diff
 
 CODE_ROOTS = ("src/", "include/")
 ENV_LITERAL = re.compile(r'"(EXTENSA_[A-Z0-9_]+)"')
@@ -14,42 +15,28 @@ TIERS: Tuple[Tuple[float, Optional[int], int], ...] = (
     (0.5, 25, 0), (2.0, 150, 0), (5.0, 500, 0), (15.0, 1500, 1), (float("inf"), None, 2))
 
 
-def measure(diff_text: str) -> Dict[str, object]:
+def measure(diff_text: str, root: Optional[Path] = None) -> Dict[str, object]:
     """Non-blank, non-comment LOC delta and new EXTENSA_* env literals from a unified diff.
-    Deleted files (`+++ /dev/null`) count their removed lines against the old path."""
-    lines = diff_text.splitlines()
-    heads = file_headers(lines)
-    path = old = ""
+    Deleted files (`+++ /dev/null`) count their removed lines against the old path. Comment
+    state comes from anticheat.walk_diff (context-aware, exact with `root`)."""
     added = removed = 0
     env_add: set = set()
     env_del: set = set()
-    in_add = in_del = False
-    for i, line in enumerate(lines):
-        if i in heads:
-            if line.startswith("--- "):
-                old = clean_path(heads[i])
-            else:
-                new = clean_path(heads[i])
-                path = old if new == "/dev/null" else new
-                in_add = in_del = False
+    for path, kind, text, state, exact in walk_diff(diff_text, root):
+        if kind not in ("+", "-") or not path.startswith(CODE_ROOTS):
             continue
-        if not path.startswith(CODE_ROOTS) or line[:1] not in "+-" or not line:
-            continue
-        if line[0] == "+":
-            code, in_add = _strip_code(line[1:], in_add)
+        code = mask_code(text, state, keep_strings=True)[0]
+        # Without the file, a hunk may start inside a comment: treat ` * text` as doc comment.
+        if code.strip() == "#pragma once" or (not exact and not state and DOC_CONTINUATION.match(text)):
+            code = ""
+        if kind == "+":
             added += bool(code.strip())
             env_add.update(ENV_LITERAL.findall(code))
         else:
-            code, in_del = _strip_code(line[1:], in_del)
             removed += bool(code.strip())
             env_del.update(ENV_LITERAL.findall(code))
     new_env = sorted(env_add - env_del)
     return {"added": added, "removed": removed, "delta_loc": added - removed, "new_env": new_env}
-
-
-def _strip_code(text: str, in_block: bool) -> Tuple[str, bool]:
-    code, state = mask_code(text, in_block, keep_strings=True)
-    return ("" if code.strip() == "#pragma once" else code), state
 
 
 def tax(gain_pct: float, delta_loc: int, new_env: List[str]) -> Dict[str, object]:

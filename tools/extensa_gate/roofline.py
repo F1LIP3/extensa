@@ -8,7 +8,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Callable, Dict, Iterator, Optional
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 GPU_LOCK = "/tmp/extensa-gpu.lock"
 SATURATED_PCT = 88.0
@@ -40,17 +40,37 @@ def visible_gpu(env: Optional[Dict[str, str]] = None) -> Optional[str]:
     return first
 
 
-def query_fingerprint(run: Callable = subprocess.run, env: Optional[Dict[str, str]] = None) -> Optional[str]:
-    device = visible_gpu(env)
-    if device is None:
-        return None
+def list_gpus(run: Callable = subprocess.run) -> List[Tuple[int, str, str]]:
+    """(nvidia-smi index, name, uuid) for every GPU; [] when nvidia-smi is unavailable."""
     try:
-        out = run(["nvidia-smi", "--query-gpu=name,uuid", "--format=csv,noheader", "-i", device],
+        out = run(["nvidia-smi", "--query-gpu=index,name,uuid", "--format=csv,noheader"],
                   capture_output=True, text=True, timeout=10, check=True).stdout
     except (OSError, subprocess.SubprocessError):
+        return []
+    gpus = []
+    for line in out.strip().splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) == 3 and parts[0].isdigit():
+            gpus.append((int(parts[0]), parts[1], parts[2]))
+    return gpus
+
+
+def query_fingerprint(run: Callable = subprocess.run, env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """Fingerprint of CUDA device 0. A GPU-UUID selector is matched by UUID. A numeric ordinal
+    is trusted as an nvidia-smi index only with one GPU or CUDA_DEVICE_ORDER=PCI_BUS_ID (CUDA's
+    default FASTEST_FIRST order can differ); otherwise None, and the caller falls back."""
+    env = os.environ if env is None else env
+    device = visible_gpu(env)
+    gpus = list_gpus(run) if device is not None else []
+    if device is None or not gpus:
         return None
-    name, _, uuid = out.strip().splitlines()[0].partition(",") if out.strip() else ("", "", "")
-    return fingerprint(name.strip(), uuid.strip()) if uuid else None
+    if device.isdigit():
+        if len(gpus) > 1 and env.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID":
+            return None
+        match = [g for g in gpus if g[0] == int(device)]
+    else:
+        match = [g for g in gpus if g[2].lower().startswith(device.lower())]
+    return fingerprint(match[0][1], match[0][2]) if match else None
 
 
 def query_clocks(run: Callable = subprocess.run, env: Optional[Dict[str, str]] = None) -> Optional[Dict]:
@@ -121,14 +141,34 @@ def calibrate(build_dir: str, run: Callable = subprocess.run, out_dir: Optional[
     return roofs
 
 
-def load_roofs(path: Optional[str] = None, run: Callable = subprocess.run) -> Dict:
+def validate_roofs(data: Dict, source: str) -> Dict:
+    """Fail closed: only roofs whose probe proved exact read coverage are usable."""
+    if not isinstance(data, dict) or data.get("coverage_verified") is not True:
+        raise ValueError(f"{source}: roofs lack coverage_verified=true; re-run `extensa-gate calibrate`")
+    for key in ROOF_KEYS.values():
+        value = data.get(key)
+        if not isinstance(value, (int, float)) or not value > 0:
+            raise ValueError(f"{source}: roof {key} missing or not positive")
+    return data
+
+
+def load_roofs(path: Optional[str] = None, run: Callable = subprocess.run,
+               env: Optional[Dict[str, str]] = None) -> Dict:
     if path:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    fp = query_fingerprint(run)
-    candidate = cache_dir() / f"{fp}.json" if fp else None
-    if not candidate or not candidate.is_file():
+        return validate_roofs(json.loads(Path(path).read_text(encoding="utf-8")), path)
+    fp = query_fingerprint(run, env)
+    if fp:
+        candidates = [cache_dir() / f"{fp}.json"]
+    else:  # ambiguous ordinal: accept only a single cached file that matches a present GPU
+        present = {fingerprint(name, uuid) for _, name, uuid in list_gpus(run)}
+        candidates = [cache_dir() / f"{f}.json" for f in sorted(present)]
+        candidates = [c for c in candidates if c.is_file()]
+        if len(candidates) > 1:
+            raise FileNotFoundError("several GPUs have cached roofs; pass --roofs or a GPU-UUID "
+                                    "CUDA_VISIBLE_DEVICES")
+    if not candidates or not candidates[0].is_file():
         raise FileNotFoundError("no cached roofs for this GPU; run `extensa-gate calibrate` first")
-    return json.loads(candidate.read_text(encoding="utf-8"))
+    return validate_roofs(json.loads(candidates[0].read_text(encoding="utf-8")), str(candidates[0]))
 
 
 _UNITS = {"": 1, "b": 1, "k": 1e3, "kb": 1e3, "m": 1e6, "mb": 1e6, "g": 1e9, "gb": 1e9,

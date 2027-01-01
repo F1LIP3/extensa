@@ -19,6 +19,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 
 KLD_MAX = 1e-3
 TOKEN_PARITY_MIN = 99.5
+LOGPROB_MAX = 1e-6  # log p <= 0; allow float noise only
 
 
 class IdentityError(ValueError):
@@ -45,12 +46,23 @@ def kl_logits(p_logits: Sequence[float], q_logits: Sequence[float]) -> float:
                         for e, a, b in zip(ep, p_logits, q_logits)))
 
 
+def check_logprobs(step: Dict[str, float], what: str) -> None:
+    """Fail closed on impossible log-probabilities: non-finite, positive, or mass > 1."""
+    values = list(step.values())
+    _finite(values, what)
+    if any(v > LOGPROB_MAX for v in values):
+        raise IdentityError(f"{what}: positive logprob {max(values)}")
+    if sum(math.exp(v) for v in values) > 1.0 + 1e-4:
+        raise IdentityError(f"{what}: probabilities sum above 1")
+
+
 def kl_coarse(p: Dict[str, float], q: Dict[str, float]) -> float:
     """KL over {shared reported tokens} + {rest}, from logprobs only (a lower bound)."""
+    check_logprobs(p, "reference logprobs")
+    check_logprobs(q, "candidate logprobs")
     keys = sorted(set(p) & set(q))
     if not keys:
         raise IdentityError("no shared logprob support")
-    _finite([p[k] for k in keys] + [q[k] for k in keys], "logprobs")
     pp = [math.exp(p[k]) for k in keys]
     qq = [math.exp(q[k]) for k in keys]
     p_rest, q_rest = max(0.0, 1.0 - sum(pp)), max(0.0, 1.0 - sum(qq))
@@ -86,8 +98,10 @@ def compare_logit_rows(ref: List[List[float]], cand: List[List[float]]) -> Dict[
 def _steps(req: Dict, idx: int) -> List[Dict[str, float]]:
     """Per-step logprob dicts: top_logprobs when present, else {token: sampled logprob}."""
     tokens = req.get("tokens")
-    if not tokens:
+    if not isinstance(tokens, list) or not tokens:
         raise IdentityError(f"request {idx}: no tokens")
+    if any(t is None or t == "" for t in tokens):
+        raise IdentityError(f"request {idx}: missing token id")
     tops = req.get("top_logprobs") or []
     lps = req.get("logprobs") or []
     steps = []
@@ -97,6 +111,7 @@ def _steps(req: Dict, idx: int) -> List[Dict[str, float]]:
             step.setdefault(str(tok), float(lps[i]))
         if not step:
             raise IdentityError(f"request {idx}: step {i} has no logprobs")
+        check_logprobs(step, f"request {idx} step {i}")
         steps.append(step)
     return steps
 
@@ -135,10 +150,18 @@ def parse_chat_logprobs(payload: Dict) -> Dict:
         raise IdentityError("response has no logprobs.content") from err
     if not content:
         raise IdentityError("response has empty logprobs.content")
-    return {"tokens": [t.get("token_id", t.get("token")) for t in content],
-            "logprobs": [t.get("logprob") for t in content],
-            "top_logprobs": [{str(x.get("token_id", x["token"])): x["logprob"]
-                              for x in t.get("top_logprobs") or []} for t in content]}
+    for i, t in enumerate(content):
+        if not isinstance(t, dict) or t.get("token_id", t.get("token")) in (None, ""):
+            raise IdentityError(f"logprobs.content[{i}] has no token_id or token")
+        if t.get("logprob") is None:
+            raise IdentityError(f"logprobs.content[{i}] has no logprob")
+    try:
+        return {"tokens": [t.get("token_id", t.get("token")) for t in content],
+                "logprobs": [float(t["logprob"]) for t in content],
+                "top_logprobs": [{str(x.get("token_id", x["token"])): float(x["logprob"])
+                                  for x in t.get("top_logprobs") or []} for t in content]}
+    except (KeyError, TypeError, ValueError, AttributeError) as err:
+        raise IdentityError(f"malformed top_logprobs entry: {err}") from err
 
 
 def openai_fetch(base_url: str, model: str = "extensa", top_logprobs: int = 5) -> Callable:

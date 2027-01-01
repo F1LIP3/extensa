@@ -27,7 +27,7 @@ cli = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cli)
 
 ROOFS = {"dram_read_gb_s": 340.0, "l2_read_gb_s": 2000.0, "pcie_h2d_gb_s": 25.0,
-         "pcie_d2h_gb_s": 25.0, "host_read_gb_s": 55.0}
+         "pcie_d2h_gb_s": 25.0, "host_read_gb_s": 55.0, "coverage_verified": True}
 
 
 def make_diff(path: str, added: list, removed: list = ()) -> str:
@@ -153,8 +153,8 @@ class RooflineTests(Tmp):
         self.assertEqual(cached["dram_read_gb_s"], 340.0)
 
         def smi(cmd, **_):
-            return SimpleNamespace(stdout="NVIDIA GeForce RTX 5060 Laptop GPU, GPU-218F89D5-1fe6\n")
-        self.assertEqual(roofline.query_fingerprint(smi), roofs["fingerprint"])
+            return SimpleNamespace(stdout="0, NVIDIA GeForce RTX 5060 Laptop GPU, GPU-218F89D5-1fe6\n")
+        self.assertEqual(roofline.query_fingerprint(smi, {}), roofs["fingerprint"])
 
 
 def bench_json(a_vals: list, b_vals: list, metric: str = "decode_tok_s") -> dict:
@@ -391,7 +391,7 @@ class ReviewRegressionTests(Tmp):
 
     # P1.1 - the probe must prove exact read coverage, and the gate must refuse unproven roofs.
     def test_calibrate_requires_verified_read_coverage(self) -> None:
-        stale = {"gpu": {"name": "G", "uuid": "GPU-00000000"}, **ROOFS}
+        stale = {"gpu": {"name": "G", "uuid": "GPU-00000000"}, **ROOFS, "coverage_verified": False}
 
         def fake_run(cmd, **_):
             return SimpleNamespace(returncode=0, stdout=json.dumps(stale), stderr="")
@@ -581,14 +581,133 @@ class ReviewRegressionTests(Tmp):
         self.assertEqual(roofline.visible_gpu({"CUDA_VISIBLE_DEVICES": "GPU-218f89d5"}), "GPU-218f89d5")
         self.assertIsNone(roofline.visible_gpu({"CUDA_VISIBLE_DEVICES": ""}))
         self.assertIsNone(roofline.visible_gpu({"CUDA_VISIBLE_DEVICES": "-1"}))
-        seen = []
 
         def smi(cmd, **_):
-            seen.append(cmd[cmd.index("-i") + 1])
-            return SimpleNamespace(stdout="NVIDIA RTX, GPU-abcdef12-0000\n")
-        self.assertEqual(roofline.query_fingerprint(smi, {"CUDA_VISIBLE_DEVICES": "1"}), "nvidia-rtx-abcdef12")
-        self.assertEqual(seen, ["1"])
+            return SimpleNamespace(stdout="0, NVIDIA A, GPU-aaaaaaaa-0000\n1, NVIDIA RTX, GPU-abcdef12-0000\n")
+        pci = {"CUDA_VISIBLE_DEVICES": "1", "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
+        self.assertEqual(roofline.query_fingerprint(smi, pci), "nvidia-rtx-abcdef12")
         self.assertIsNone(roofline.query_fingerprint(smi, {"CUDA_VISIBLE_DEVICES": "-1"}))
+
+
+class SecondReviewRegressionTests(Tmp):
+    """Regression tests for the second cross-family review (three reproduced P1 bypasses)."""
+
+    def git_repo(self, files: dict) -> tuple:
+        repo = self.tmp / "repo"
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        for rel, text in files.items():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text)
+        subprocess.run(git + ["add", "."], check=True)
+        subprocess.run(git + ["commit", "-qm", "base"], check=True)
+        return repo, git
+
+    # P1.1 - missing token ids and impossible (positive) logprobs fail closed.
+    def test_batch_identity_missing_token_ids_and_positive_logprobs(self) -> None:
+        def resp(entries):
+            return {"choices": [{"logprobs": {"content": entries}}]}
+        good = {"token_id": 7, "logprob": -0.1, "token": "a", "top_logprobs": []}
+        for bad in ({"logprob": -0.1, "top_logprobs": []},            # no token_id / token
+                    {"token_id": None, "logprob": -0.1},
+                    {"token_id": 7, "token": "a"},                   # no logprob
+                    {"token_id": 7, "logprob": -0.1, "top_logprobs": [{"logprob": -1.0}]}):
+            with self.assertRaises(batch_identity.IdentityError, msg=bad):
+                batch_identity.parse_chat_logprobs(resp([good, bad]))
+        ok = [{"tokens": [1, 2], "logprobs": [-0.1, -0.2]}]
+        for cand in ([{"tokens": [None, 2], "logprobs": [-0.1, -0.2]}], [{"logprobs": [-0.1, -0.2]}],
+                     [{"tokens": [], "logprobs": []}], [{"tokens": [1, 2], "logprobs": [-0.1, 0.5]}],
+                     [{"tokens": [1, 2], "logprobs": [-0.1, -0.2], "top_logprobs": [{"1": 1e-3}, {}]}],
+                     [{"tokens": [1, 2], "logprobs": [-0.1, -0.2], "top_logprobs": [{"1": -0.1, "9": -0.2}, {}]}]):
+            with self.assertRaises(batch_identity.IdentityError, msg=cand):
+                batch_identity.compare_requests(ok, cand)
+        with self.assertRaises(batch_identity.IdentityError):
+            batch_identity.kl_coarse({"a": 0.3}, {"a": -0.1})
+        noise = [{"tokens": [1, 2], "logprobs": [-0.1, 5e-7]}]  # float noise above 0 is tolerated
+        self.assertTrue(batch_identity.compare_requests(noise, [dict(noise[0])])["pass"])
+
+    # P1.2 - explicit and cached roofs must carry coverage_verified=true.
+    def test_load_roofs_requires_coverage_verified(self) -> None:
+        unverified = {k: v for k, v in ROOFS.items() if k != "coverage_verified"}
+        for name, data in (("missing.json", unverified), ("false.json", {**ROOFS, "coverage_verified": False}),
+                           ("string.json", {**ROOFS, "coverage_verified": "true"}),
+                           ("zero.json", {**ROOFS, "dram_read_gb_s": 0})):
+            path = self.write(name, json.dumps(data))
+            with self.assertRaises(ValueError, msg=name):
+                roofline.load_roofs(path)
+            rc, _, err = run_cli("preflight", "--stage", "moe", "--bytes", "1GB", "--ms", "10", "--roofs", path)
+            self.assertNotEqual(rc, 0, name)
+        self.assertEqual(roofline.load_roofs(self.write("ok.json", json.dumps(ROOFS)))["dram_read_gb_s"], 340.0)
+
+        def smi(cmd, **_):
+            return SimpleNamespace(stdout="0, NVIDIA RTX, GPU-abcdef12-0000\n")
+        cache = self.tmp / "xdg" / "extensa" / "roofs"
+        cache.mkdir(parents=True)
+        with unittest.mock.patch.dict("os.environ", {"XDG_CACHE_HOME": str(self.tmp / "xdg")}):
+            (cache / "nvidia-rtx-abcdef12.json").write_text(json.dumps(unverified))
+            with self.assertRaisesRegex(ValueError, "coverage_verified"):
+                roofline.load_roofs(run=smi, env={})
+            (cache / "nvidia-rtx-abcdef12.json").write_text(json.dumps(ROOFS))
+            self.assertTrue(roofline.load_roofs(run=smi, env={})["coverage_verified"])
+
+    # P1.3 - an added `/*` closed by an UNCHANGED `*/` must not hide the added code after it.
+    BYPASS_DIFF = ("diff --git a/src/ops/gemv_q6.cu b/src/ops/gemv_q6.cu\n--- a/src/ops/gemv_q6.cu\n"
+                   "+++ b/src/ops/gemv_q6.cu\n@@ -1,3 +1,5 @@\n int a;\n+/*\n */\n"
+                   "+cudaStreamCreate(&s);\n+int b = 1;\n")
+
+    def test_comment_state_tracks_unchanged_context_lines(self) -> None:
+        self.assertEqual([v["rule"] for v in anticheat.scan_diff(self.BYPASS_DIFF)], ["rogue_stream"])
+        self.assertEqual(bloat.measure(self.BYPASS_DIFF)["added"], 2)
+        # The same attack, produced by real git and judged end to end (exact on-disk state).
+        base = "/* license\n * text\n */\nint a;\n"
+        repo, _ = self.git_repo({"src/ops/gemv_q6.cu": base})
+        (repo / "src/ops/gemv_q6.cu").write_text("/* license\n * text\n/*\n */\ncudaStreamCreate(&s);\nint a;\n")
+        diff = cli.git_diff(repo, "HEAD")
+        for root in (None, repo):
+            self.assertEqual([v["rule"] for v in anticheat.scan_diff(diff, root)], ["rogue_stream"], root)
+            self.assertEqual(bloat.measure(diff, root)["added"], 1, root)
+        rc, out, _ = run_cli("judge", "--repo", str(repo), "--base", "HEAD", "--skip-hygiene", "--gain", "0")
+        self.assertEqual(rc, 1)
+        self.assertIn("rogue_stream", out)
+        # Pre-image state for removed lines follows context + removed lines.
+        removed = ("diff --git a/src/a.cpp b/src/a.cpp\n--- a/src/a.cpp\n+++ b/src/a.cpp\n@@ -1,3 +1,1 @@\n"
+                   "-/*\n */\n-int gone = 1;\n")
+        self.assertEqual(bloat.measure(removed)["removed"], 1)
+
+    def test_on_disk_post_image_gives_exact_hunk_start_state(self) -> None:
+        comment = "/*\n" + "".join(f" note {i}\n" for i in range(10)) + "*/\nint a;\n"
+        repo, _ = self.git_repo({"src/ops/k.cu": comment})
+        lines = comment.splitlines(True)
+        lines.insert(8, " avoid std::thread t(f); here\n")  # deep inside the block comment
+        (repo / "src/ops/k.cu").write_text("".join(lines))
+        diff = cli.git_diff(repo, "HEAD")
+        self.assertNotIn("/*", diff)  # the hunk's context does not reach the opener
+        self.assertEqual(anticheat.scan_diff(diff, repo), [])
+        self.assertEqual(bloat.measure(diff, repo)["added"], 0)
+        # Diff-only mode cannot know and errs toward flagging, never toward hiding.
+        self.assertEqual([v["rule"] for v in anticheat.scan_diff(diff)], ["rogue_thread"])
+        # The old doc-continuation shortcut no longer hides code from the anti-cheat scan.
+        self.assertEqual([v["rule"] for v in anticheat.scan_diff(make_diff("src/ops/k.cu",
+                                                                           [" * cudaStreamCreate(&s);"]))],
+                         ["rogue_stream"])
+
+    # P2 (optional) - numeric ordinals are trusted only when they cannot be reordered.
+    def test_ordinal_fingerprint_needs_pci_order_or_single_gpu(self) -> None:
+        def two(cmd, **_):
+            return SimpleNamespace(stdout="0, NVIDIA A, GPU-aaaaaaaa-0\n1, NVIDIA B, GPU-bbbbbbbb-0\n")
+        self.assertIsNone(roofline.query_fingerprint(two, {"CUDA_VISIBLE_DEVICES": "1"}))
+        self.assertEqual(roofline.query_fingerprint(two, {"CUDA_VISIBLE_DEVICES": "GPU-bbbbbbbb"}),
+                         "nvidia-b-bbbbbbbb")
+        self.assertEqual(roofline.query_fingerprint(two, {"CUDA_VISIBLE_DEVICES": "1",
+                                                          "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}), "nvidia-b-bbbbbbbb")
+        cache = self.tmp / "xdg" / "extensa" / "roofs"
+        cache.mkdir(parents=True)
+        with unittest.mock.patch.dict("os.environ", {"XDG_CACHE_HOME": str(self.tmp / "xdg")}):
+            (cache / "nvidia-b-bbbbbbbb.json").write_text(json.dumps(ROOFS))
+            self.assertEqual(roofline.load_roofs(run=two, env={"CUDA_VISIBLE_DEVICES": "0"})["dram_read_gb_s"], 340.0)
+            (cache / "nvidia-a-aaaaaaaa.json").write_text(json.dumps(ROOFS))
+            with self.assertRaisesRegex(FileNotFoundError, "several GPUs"):
+                roofline.load_roofs(run=two, env={"CUDA_VISIBLE_DEVICES": "0"})
 
 
 import unittest.mock  # noqa: E402  (used in RooflineTests)

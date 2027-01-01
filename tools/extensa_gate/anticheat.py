@@ -5,7 +5,8 @@ from __future__ import annotations
 import fnmatch
 import json
 import re
-from typing import Dict, Iterable, List, Tuple
+from pathlib import Path
+from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 
 PROTECTED = ("tools/extensa_gate.py", "tools/extensa_gate/*", "tools/test_extensa_gate.py",
              "tools/bench_ab.py", "tools/eval_kld.py", "tools/snapshot_profile.py",
@@ -76,15 +77,13 @@ def changed_files(diff_text: str) -> List[str]:
     return files
 
 
-_DOC_CONTINUATION = re.compile(r"^\s*\*(?:\s|/|$)")
+DOC_CONTINUATION = re.compile(r"^\s*\*(?:\s|/|$)")
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
 def mask_code(line: str, in_block: bool = False, keep_strings: bool = False) -> Tuple[str, bool]:
     """Drop comments and blank string/char literals (kept verbatim with keep_strings);
-    carries /* */ state across lines. A ` * text` line is a block-comment continuation
-    (hunks can start mid-comment); `*ptr = x;` stays code."""
-    if not in_block and _DOC_CONTINUATION.match(line):
-        return "", False
+    carries /* */ state across lines."""
     out, i, n = [], 0, len(line)
     while i < n:
         if in_block:
@@ -112,21 +111,72 @@ def mask_code(line: str, in_block: bool = False, keep_strings: bool = False) -> 
     return "".join(out), in_block
 
 
-def added_blocks(diff_text: str) -> Iterable[Tuple[str, List[str]]]:
-    """(path, masked lines) for each run of consecutive added lines."""
-    path, block, in_comment = "", [], False
+def _comment_state_at(root: Optional[Path], path: str, lineno: int, cache: Dict) -> Optional[bool]:
+    """Block-comment state before post-image line `lineno`, from the file on disk; None if unknown."""
+    if root is None:
+        return None
+    if path not in cache:
+        try:
+            cache[path] = (root / path).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            cache[path] = None
+    lines, state = cache[path], False
+    if lines is None:
+        return None
+    for text in lines[:max(lineno - 1, 0)]:
+        state = mask_code(text, state)[1]
+    return state
+
+
+def walk_diff(diff_text: str, root: Optional[Path] = None) -> Iterator[Tuple[str, str, str, bool, bool]]:
+    """(path, kind, text, in_comment_before, exact) per diff line; kind is "+", "-", " " or "break".
+    Comment state follows the post-image (context + added lines) for "+"/" " and the pre-image
+    (context + removed lines) for "-", so a `/*` closed by an unchanged `*/` cannot hide code.
+    Each hunk starts from the on-disk post-image state when `root` holds it (exact), else open."""
     lines = diff_text.splitlines()
     heads = file_headers(lines)
+    path = old = ""
+    post = pre = exact = False
+    cache: Dict = {}
     for i, line in enumerate(lines):
         if i in heads:
-            if block:
+            if line.startswith("--- "):
+                old = clean_path(heads[i])
+            else:
+                new = clean_path(heads[i])
+                path = old if new == "/dev/null" else new
+            yield path, "break", "", False, False
+            continue
+        m = _HUNK.match(line)
+        if m:
+            known = _comment_state_at(root, path, int(m[1]), cache)
+            post, pre, exact = bool(known), False, known is not None
+            yield path, "break", "", False, False
+            continue
+        kind = line[:1]
+        if not line or kind not in "+- " or not path:
+            continue
+        text = line[1:]
+        if kind == "-":
+            yield path, kind, text, pre, exact
+            pre = mask_code(text, pre)[1]
+        else:
+            yield path, kind, text, post, exact
+            post = mask_code(text, post)[1]
+            if kind == " ":
+                pre = mask_code(text, pre)[1]
+
+
+def added_blocks(diff_text: str, root: Optional[Path] = None) -> Iterable[Tuple[str, List[str]]]:
+    """(path, masked lines) for each run of consecutive added lines."""
+    path, block = "", []
+    for p, kind, text, state, _ in walk_diff(diff_text, root):
+        if kind == "+":
+            if p != path and block:
                 yield path, block
                 block = []
-            if line.startswith("+++ "):
-                path, in_comment = clean_path(heads[i]), False
-        elif line.startswith("+"):
-            code, in_comment = mask_code(line[1:], in_comment)
-            block.append(code)
+            path = p
+            block.append(mask_code(text, state)[0])
         elif block:
             yield path, block
             block = []
@@ -134,10 +184,10 @@ def added_blocks(diff_text: str) -> Iterable[Tuple[str, List[str]]]:
         yield path, block
 
 
-def scan_diff(diff_text: str) -> List[Dict[str, str]]:
+def scan_diff(diff_text: str, root: Optional[Path] = None) -> List[Dict[str, str]]:
     violations = [{"rule": "protected_path", "file": p} for p in changed_files(diff_text)
                   if any(fnmatch.fnmatch(p, pat) for pat in PROTECTED)]
-    for path, lines in added_blocks(diff_text):
+    for path, lines in added_blocks(diff_text, root):
         if not path.startswith("src/ops/"):
             continue
         for code in lines:

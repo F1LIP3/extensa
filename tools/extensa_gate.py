@@ -112,7 +112,10 @@ def cmd_preflight(args: argparse.Namespace) -> int:
 def cmd_judge(args: argparse.Namespace) -> int:
     card: Dict = {"verdict": "PASS", "failed": []}
     diff_text = read_diff(args)
-    violations = anticheat.scan_diff(diff_text)
+    # git diffs compare against the working tree, so the post-image files on disk give exact
+    # comment state at every hunk; a --diff file may not match the tree, so it gets hunk-local state.
+    root = None if args.diff else Path(args.repo)
+    violations = anticheat.scan_diff(diff_text, root)
     if args.expect_dispatch:
         text = Path(args.dispatch_log).read_text(encoding="utf-8") if args.dispatch_log else ""
         violations += anticheat.check_dispatch(anticheat.parse_dispatch(text), args.expect_dispatch)
@@ -138,7 +141,7 @@ def cmd_judge(args: argparse.Namespace) -> int:
         if not ok:
             card["failed"].append("non_target_regression")
     if gain is not None:
-        m = bloat.measure(diff_text)
+        m = bloat.measure(diff_text, root)
         card["bloat"] = bloat.tax(gain, m["delta_loc"], m["new_env"])
         if not card["bloat"]["pass"]:
             card["failed"].append("bloat")
