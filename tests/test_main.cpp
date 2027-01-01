@@ -42,6 +42,7 @@ void test_disk_prefix_cache();
 void test_core_nvme_kv_spill();
 void test_json_schema_grammar();
 void test_server_security_and_protocols();
+void test_static_graph();
 void test_thinking_controls();
 void test_guardrails_vision_ux();
 namespace extensa::tests { bool test_fp16_scalar_rounding(); }
@@ -201,6 +202,7 @@ constexpr TestCase cases[] = {
     test_case<test_core_nvme_kv_spill>("core_nvme_kv_spill", TestDomain::Cpu),
     test_case<test_json_schema_grammar>("json_schema_grammar", TestDomain::Cpu),
     test_case<test_server_security_and_protocols>("server_security_and_protocols", TestDomain::Cpu),
+    test_case<test_static_graph>("static_graph", TestDomain::Cpu),
     test_case<test_thinking_controls>("thinking_controls", TestDomain::Cpu),
     test_case<test_guardrails_vision_ux>("guardrails_vision_ux", TestDomain::Cpu),
     test_case<extensa::tests::test_fp16_scalar_rounding>("fp16_scalar_rounding", TestDomain::Cpu),
