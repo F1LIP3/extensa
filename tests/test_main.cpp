@@ -122,6 +122,7 @@ void test_vk_igpu_nvfp4_parity();
 void test_branching_tree_verify();
 void test_stream_aux_overlapped_gdn_commit();
 void test_qwen4_tensor_kernels();
+void test_qwen4_wide_verify();
 void test_dflash2_kernels();
 void test_sm61_moe_tiled_parity();
 void test_dflash2_host_fallback_d2h_gpu();
@@ -280,6 +281,7 @@ constexpr TestCase cases[] = {
     test_case<test_branching_tree_verify>("branching_tree_verify", TestDomain::Gpu),
     test_case<test_stream_aux_overlapped_gdn_commit>("stream_aux_overlapped_gdn_commit", TestDomain::Gpu),
     test_case<test_qwen4_tensor_kernels>("qwen4_tensor_kernels", TestDomain::Gpu),
+    test_case<test_qwen4_wide_verify>("qwen4_wide_verify", TestDomain::Gpu),
     test_case<test_dflash2_kernels>("dflash2_kernels", TestDomain::Gpu),
     test_case<test_sm61_moe_tiled_parity>("sm61_moe_tiled_parity", TestDomain::Gpu),
     test_case<test_dflash2_host_fallback_d2h_gpu>("dflash2_host_fallback_d2h_gpu", TestDomain::Gpu),

@@ -112,6 +112,7 @@ OPS_GROUPS = {
         "cu": [
             "src/ops/gemv_moe_nvfp4_decode.cu",
             "src/ops/gemv_moe_nvfp4_prefill.cu",
+            "src/ops/gemv_moe_nvfp4_wide.cu",
         ],
         "define": "EXTENSA_OPS_NVFP4_MOE=1",
     },
@@ -220,6 +221,7 @@ TEST_CXX_BY_MODEL = {
         "tests/gpu/test_qwen4_spec_fold.cpp",
         "tests/gpu/test_qwen4_speculation.cpp",
         "tests/gpu/test_qwen4_vision_lora.cpp",
+        "tests/gpu/test_qwen4_wide_verify.cpp",
     ],
 }
 

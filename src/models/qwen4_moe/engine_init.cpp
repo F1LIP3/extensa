@@ -617,8 +617,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         const int64_t fmt = extensa::env::parse_env_i64("EXTENSA_KV_Q4_FMT", 2, 0, 2, /*clamp=*/true);
         shared_.q4_kv_fmt = static_cast<uint8_t>(fmt);
     }
-    // Read EXTENSA_UNIFIED_SPEC_GRAPH once here (before scratch allocation); never in the loop.
+    // Read EXTENSA_UNIFIED_SPEC_GRAPH and EXTENSA_WIDE_VERIFY_MAX once here; never in the token loop.
     unified_spec_graph_init();
+    wide_verify_max_ = static_cast<uint32_t>(
+        extensa::env::parse_env_i64("EXTENSA_WIDE_VERIFY_MAX", kMaxVerifyWindow, 8, kMaxVerifyWindow, /*clamp=*/true));
 
     // Prime the shared draft settings before either cost model runs.
     sam_skip_on_ = SamSkipController::env_enabled();
@@ -725,8 +727,6 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     const uint64_t static_idx_blocks =
         (static_cast<uint64_t>(static_idx_ctx) + S::kIdxCompressRatio - 1u) / S::kIdxCompressRatio + 2u;
     d_idx_scores_static_cap_blocks_ = static_idx_blocks + 1024u;
-    const uint64_t idx_scores_bytes =
-        align_up(static_cast<uint64_t>(kMaxLogitsRows) * d_idx_scores_static_cap_blocks_ * sizeof(float), 256);
     vram_reclaim_ = vram_reclaim_enabled();
     decode_pcie_min_cnt_ = 4u;
     bool will_all_vram = (shared_.w->expert_cache_slots >= S::kTotalExperts);
@@ -769,25 +769,29 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
                 : align_up(static_cast<uint64_t>(decode_pcie_stage_slots_) * slot_bytes, 256)) +
            6144u)
         : 0ull;
-    // Stage 4 R4 + Stage 6A: Immutable conv/PLE verify replay allows V=16 without 46.6 MiB snapshot blowup,
-    // and SAM V=9..16 uses fused argmax so d_logits_ stays capped at kMaxLogitsRows=8 rows!
-    // Note: d_verify_gdn_conv_in_ stays sized at kMaxVerifyWindow (16) until engine_decode.cpp adopts a
-    // dynamic conv stride + rare SAM V=9..16 tail-slot borrow (never risk OOB write!).
+    // Linear wide verify allocates 32-token scratch ONLY on all-VRAM GPUs with a drafter;
+    // hybrid / 8 GB GPUs stay at 16-token stride (0 bytes extra VRAM!).
+    verify_window_cap_ = (shared_.drafter != nullptr && will_all_vram) ? kMaxVerifyWindow : 16u;
+    const uint32_t idx_scores_rows = (shared_.drafter != nullptr && will_all_vram) ? verify_window_cap_ : kMaxLogitsRows;
+    const uint64_t idx_scores_bytes =
+        align_up(static_cast<uint64_t>(idx_scores_rows) * d_idx_scores_static_cap_blocks_ * sizeof(float), 256);
+    const uint32_t chunk_batch_cap = std::max<uint32_t>(kMaxPrefillBatch, verify_window_cap_);
     const uint64_t verify_gdn_qkv_bytes = vram_reclaim_
         ? 0ull
-        : align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim * sizeof(float), 256);
+        : align_up(static_cast<uint64_t>(S::kNumGdnLayers) * verify_window_cap_ * S::kGdnQkvDim * sizeof(float), 256);
     const uint64_t verify_misc_bytes = vram_reclaim_ ? (640ull << 10) : (512ull << 10);
     const uint64_t verify_extra_bytes = shared_.drafter ? (
-        (kMaxVerifyWindow - 1u) * align_up(idx_tail_total, 256) +
-        align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim * sizeof(float), 256) +
-        align_up(static_cast<uint64_t>(kMaxVerifyWindow) * S::kHcStreamDim * sizeof(float), 256) +
+        (verify_window_cap_ - 1u) * align_up(idx_tail_total, 256) +
+        align_up(static_cast<uint64_t>(S::kNumGdnLayers) * verify_window_cap_ * S::kGdnQkvDim * sizeof(float), 256) +
+        align_up(static_cast<uint64_t>(verify_window_cap_) * S::kHcStreamDim * sizeof(float), 256) +
         verify_gdn_qkv_bytes +
-        2u * align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnValHeads * sizeof(float), 256) +
+        2u * align_up(static_cast<uint64_t>(S::kNumGdnLayers) * verify_window_cap_ * S::kGdnValHeads * sizeof(float), 256) +
         logits_bytes +
         pcie_stage_bytes +
         verify_misc_bytes) : logits_bytes;
-    // Stage 4 R2+R3+R5 + Reclaim V2: Exact scratch sizing (~4.68 MiB non-verify scratch used -> 4.875 MiB cap with >=240 KiB margin).
-    const uint64_t base_scratch_bytes = vram_reclaim_ ? (4992ull << 10) : (6656ull << 10);
+    // Exact scratch sizing (~4.68 MiB non-verify scratch at B=16; +2.75 MiB when all-VRAM widens to B=32).
+    const uint64_t wide_b_extra = (chunk_batch_cap > 16u) ? (2816ull << 10) : 0ull;
+    const uint64_t base_scratch_bytes = (vram_reclaim_ ? (4992ull << 10) : (6656ull << 10)) + wide_b_extra;
     // The expert cache is sized after the runtime arena. Budget from the same
     // estimate as the flat path, then require actual capacity before allocating.
     const bool budget_w5c = unified_spec_graph_enabled() && shared_.drafter && will_all_vram &&
@@ -918,11 +922,11 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_qsa_q_ = alloc_f32(S::kQsaQDim);
     d_qsa_attn_ = alloc_f32(S::kQsaQDim);
     d_idx_qk_ = alloc_f32(S::kIdxProjOut);
-    d_idx_scores_static_ = alloc_f32(static_cast<uint64_t>(kMaxLogitsRows) * d_idx_scores_static_cap_blocks_);
+    d_idx_scores_static_ = alloc_f32(static_cast<uint64_t>(idx_scores_rows) * d_idx_scores_static_cap_blocks_);
     d_idx_scores_ = d_idx_scores_static_;
     d_idx_scores_cap_blocks_ = d_idx_scores_static_cap_blocks_;
     d_idx_scores_borrowed_slots_ = 0u;
-    d_idx_cells_ = static_cast<int32_t*>(dev_.runtime_vram.alloc(static_cast<uint64_t>(kMaxVerifyWindow) * (S::kIdxBudget + 16u) * sizeof(int32_t), 256));
+    d_idx_cells_ = static_cast<int32_t*>(dev_.runtime_vram.alloc(static_cast<uint64_t>(chunk_batch_cap) * (S::kIdxBudget + 16u) * sizeof(int32_t), 256));
 
     d_router_logits_ = alloc_f32(S::kNumExperts);
     d_router_ids_ = static_cast<int32_t*>(dev_.runtime_vram.alloc(S::kTopK * sizeof(int32_t), 256));
@@ -941,9 +945,9 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_logits_ = static_cast<float*>(dev_.runtime_vram.alloc(static_cast<uint64_t>(logits_alloc_bytes_), 256));
     d_argmax_id_ = static_cast<int32_t*>(dev_.runtime_vram.alloc(sizeof(int32_t), 256));
 
-    // Grouped GPU MoE scratch (B <= 16, topk=8 -> max 128 pairs).
-    // Pack all 5 metadata arrays contiguously (6,144 B) + Stage 5B device expert map (40 KB) & hit count!
-    d_b_moe_inter_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK * S::kMoeInter);
+    // Grouped GPU MoE scratch (B <= chunk_batch_cap, topk=8 -> max 256 pairs at B=32).
+    // Pack all 5 metadata arrays contiguously (6,144 B = 256 entries each!) + device expert map (40 KB) & hit count!
+    d_b_moe_inter_ = alloc_f32(static_cast<uint64_t>(chunk_batch_cap) * S::kTopK * S::kMoeInter);
     auto* d_g_meta = static_cast<uint8_t*>(dev_.runtime_vram.alloc(6144u, 256));
     d_g_unique_slots_ = reinterpret_cast<const uint8_t**>(d_g_meta);
     d_g_unique_off_ = reinterpret_cast<uint32_t*>(d_g_meta + 2048u);
@@ -954,19 +958,20 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_num_unique_hits_ = static_cast<uint32_t*>(dev_.runtime_vram.alloc(sizeof(uint32_t), 256));
     device_expert_map_dirty_ = true;
 
-    // DFlash2 verify rollback buffers (Stage 4 R4: immutable GDN state + immutable conv_hist + immutable ple_hist!)
+    // DFlash2 verify rollback buffers (immutable GDN state + immutable conv_hist + immutable ple_hist!)
     if (shared_.drafter) {
         seq_.idx_tail_snap_stride_bytes = (seq_.idx_tail_total_bytes + 255ull) & ~255ull;
         auto* idx_snap_base = static_cast<uint8_t*>(
-            dev_.runtime_vram.alloc(seq_.idx_tail_snap_stride_bytes * (kMaxVerifyWindow - 1u), 256));
-        for (uint32_t t = 0; t < kMaxVerifyWindow - 1u; ++t) {
+            dev_.runtime_vram.alloc(seq_.idx_tail_snap_stride_bytes * (verify_window_cap_ - 1u), 256));
+        d_verify_idx_tail_snaps_.fill(nullptr);
+        for (uint32_t t = 0; t < verify_window_cap_ - 1u; ++t) {
             d_verify_idx_tail_snaps_[t] = idx_snap_base + static_cast<size_t>(t) * seq_.idx_tail_snap_stride_bytes;
         }
-        d_verify_gdn_conv_in_ = alloc_f32(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim);
-        d_verify_ple_norm_ = alloc_f32(static_cast<uint64_t>(kMaxVerifyWindow) * S::kHcStreamDim);
+        d_verify_gdn_conv_in_ = alloc_f32(static_cast<uint64_t>(S::kNumGdnLayers) * verify_window_cap_ * S::kGdnQkvDim);
+        d_verify_ple_norm_ = alloc_f32(static_cast<uint64_t>(verify_window_cap_) * S::kHcStreamDim);
         d_verify_gdn_qkv_ = vram_reclaim_
             ? nullptr
-            : alloc_f32(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim);
+            : alloc_f32(static_cast<uint64_t>(S::kNumGdnLayers) * verify_window_cap_ * S::kGdnQkvDim);
         d_gdn_conv_w_ptrs_ = static_cast<const float**>(
             dev_.runtime_vram.alloc(static_cast<uint64_t>(S::kNumGdnLayers) * sizeof(const float*), 256));
         {
@@ -979,10 +984,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
                 return false;
             }
         }
-        d_verify_gdn_gate_ = alloc_f32(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnValHeads);
-        d_verify_gdn_beta_ = alloc_f32(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnValHeads);
-        d_verify_qsa_idx_k_ = alloc_f32(static_cast<uint64_t>(S::kNumQsaLayers) * kMaxVerifyWindow * S::kIdxHeadDim);
-        d_verify_argmax_ids_ = static_cast<int32_t*>(dev_.runtime_vram.alloc(kMaxVerifyWindow * sizeof(int32_t), 256));
+        d_verify_gdn_gate_ = alloc_f32(static_cast<uint64_t>(S::kNumGdnLayers) * verify_window_cap_ * S::kGdnValHeads);
+        d_verify_gdn_beta_ = alloc_f32(static_cast<uint64_t>(S::kNumGdnLayers) * verify_window_cap_ * S::kGdnValHeads);
+        d_verify_qsa_idx_k_ = alloc_f32(static_cast<uint64_t>(S::kNumQsaLayers) * verify_window_cap_ * S::kIdxHeadDim);
+        d_verify_argmax_ids_ = static_cast<int32_t*>(dev_.runtime_vram.alloc(verify_window_cap_ * sizeof(int32_t), 256));
         d_verify_res_ = static_cast<kernels::VerifyAcceptResult*>(dev_.runtime_vram.alloc(sizeof(kernels::VerifyAcceptResult), 256));
         d_verify_draft_ids_ = static_cast<int32_t*>(dev_.runtime_vram.alloc(kMaxDraftRows * sizeof(int32_t), 256));
         d_pen_ids_ = static_cast<int32_t*>(dev_.runtime_vram.alloc(static_cast<uint64_t>(kMaxGpuPenUnique) * sizeof(int32_t), 256));
@@ -1033,15 +1038,15 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         d_p_pair_w_ = nullptr;
     }
 
-    // Batched chunk/verify scratch (Stage 4 R2+R5: NO permanent 32 MiB d_w_bf16_scratch_; B=16 activations!)
-    d_x_bf16_scratch_ = static_cast<uint16_t*>(dev_.runtime_vram.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim * 2u, 256));
-    d_b_emb_bf16_ = static_cast<uint16_t*>(dev_.runtime_vram.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize * 2u, 256));
-    d_b_ple_fp8_ = static_cast<uint8_t*>(dev_.runtime_vram.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kPleEmbedDim, 256));
-    d_b_R_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim);
-    d_b_xn_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim);
-    d_b_hc_lo_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcLowRank);
-    d_b_hc_gate_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim);
-    d_b_hc_inject_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcCount);
+    // Batched chunk/verify scratch (B=chunk_batch_cap: 32 on all-VRAM with drafter, 16 on hybrid!)
+    d_x_bf16_scratch_ = static_cast<uint16_t*>(dev_.runtime_vram.alloc(static_cast<uint64_t>(chunk_batch_cap) * S::kHcStreamDim * 2u, 256));
+    d_b_emb_bf16_ = static_cast<uint16_t*>(dev_.runtime_vram.alloc(static_cast<uint64_t>(chunk_batch_cap) * S::kHiddenSize * 2u, 256));
+    d_b_ple_fp8_ = static_cast<uint8_t*>(dev_.runtime_vram.alloc(static_cast<uint64_t>(chunk_batch_cap) * S::kPleEmbedDim, 256));
+    d_b_R_ = alloc_f32(static_cast<uint64_t>(chunk_batch_cap) * S::kHcStreamDim);
+    d_b_xn_ = alloc_f32(static_cast<uint64_t>(chunk_batch_cap) * S::kHcStreamDim);
+    d_b_hc_lo_ = alloc_f32(static_cast<uint64_t>(chunk_batch_cap) * S::kHcLowRank);
+    d_b_hc_gate_ = alloc_f32(static_cast<uint64_t>(chunk_batch_cap) * S::kHcStreamDim);
+    d_b_hc_inject_ = alloc_f32(static_cast<uint64_t>(chunk_batch_cap) * S::kHcCount);
     {
         if (budget_w5c && active_expert_slots_ >= S::kTotalExperts) {
             // Wave 5C unified spec graph: persistent device params slot (ONE H2D per round) +
@@ -1068,7 +1073,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
                     desc.idx_k_ln = shared_.w->layers[l].idx_k_ln;
                     desc.idx_tail = reinterpret_cast<uint8_t*>(seq_.d_idx_tail[qsa_i]);
                     desc.saved_idx_k =
-                        d_verify_qsa_idx_k_ + static_cast<size_t>(qsa_i) * kMaxVerifyWindow * S::kIdxHeadDim;
+                        d_verify_qsa_idx_k_ + static_cast<size_t>(qsa_i) * verify_window_cap_ * S::kIdxHeadDim;
                     descs[qsa_i] = desc;
                     ++qsa_i;
                 }
@@ -1077,24 +1082,24 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             }
         }
     }
-    d_b_mixed_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
-    d_b_block_out_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
+    d_b_mixed_ = alloc_f32(static_cast<uint64_t>(chunk_batch_cap) * S::kHiddenSize);
+    d_b_block_out_ = alloc_f32(static_cast<uint64_t>(chunk_batch_cap) * S::kHiddenSize);
     // Keep >= 1 MiB for gemv_q6_lmhead_argmax_batch (970 KB) and topk_batch_f32 (256 KB)!
-    d_b_tmp8192_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim, 262144ull));
-    d_b_tmp4096_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kGdnValDim);
-    d_b_tmp2048_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
+    d_b_tmp8192_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(chunk_batch_cap) * S::kHcStreamDim, 262144ull));
+    d_b_tmp4096_ = alloc_f32(static_cast<uint64_t>(chunk_batch_cap) * S::kGdnValDim);
+    d_b_tmp2048_ = alloc_f32(static_cast<uint64_t>(chunk_batch_cap) * S::kHiddenSize);
     // Keep >= 16,384 floats (64 KB) each for GPU repetition penalty scratch!
-    d_b_tmp512_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kIdxProjOut, 16384ull));
-    d_b_tmp512_b_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kQsaKvDim, 16384ull));
-    d_b_tmp512_c_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kSharedInter, 16384ull));
-    d_b_small_a_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kNumExperts);
-    d_b_small_b_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kGdnValHeads);
-    d_b_router_ids_ = static_cast<int32_t*>(dev_.runtime_vram.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK * sizeof(int32_t), 256));
-    d_b_router_weights_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK);
-    d_b_slot_ptrs_ = static_cast<const uint8_t**>(dev_.runtime_vram.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK * sizeof(const uint8_t*), 256));
-    d_b_hit_weights_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK);
+    d_b_tmp512_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(chunk_batch_cap) * S::kIdxProjOut, 16384ull));
+    d_b_tmp512_b_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(chunk_batch_cap) * S::kQsaKvDim, 16384ull));
+    d_b_tmp512_c_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(chunk_batch_cap) * S::kSharedInter, 16384ull));
+    d_b_small_a_ = alloc_f32(static_cast<uint64_t>(chunk_batch_cap) * S::kNumExperts);
+    d_b_small_b_ = alloc_f32(static_cast<uint64_t>(chunk_batch_cap) * S::kGdnValHeads);
+    d_b_router_ids_ = static_cast<int32_t*>(dev_.runtime_vram.alloc(static_cast<uint64_t>(chunk_batch_cap) * S::kTopK * sizeof(int32_t), 256));
+    d_b_router_weights_ = alloc_f32(static_cast<uint64_t>(chunk_batch_cap) * S::kTopK);
+    d_b_slot_ptrs_ = static_cast<const uint8_t**>(dev_.runtime_vram.alloc(static_cast<uint64_t>(chunk_batch_cap) * S::kTopK * sizeof(const uint8_t*), 256));
+    d_b_hit_weights_ = alloc_f32(static_cast<uint64_t>(chunk_batch_cap) * S::kTopK);
     d_b_q8_pkt_ = static_cast<uint8_t*>(
-        dev_.runtime_vram.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * (S::kHiddenSize >> 4) * 24u, 256));
+        dev_.runtime_vram.alloc(static_cast<uint64_t>(kMaxDecodeChunk) * (S::kHiddenSize >> 4) * 24u, 256));
     if (!d_b_q8_pkt_) {
         err = "runtime_vram_ arena exhausted during init (used=" + std::to_string(dev_.runtime_vram.used()) +
               ", cap=" + std::to_string(dev_.runtime_vram.capacity()) + ")";
@@ -1116,10 +1121,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     h_mixed_ = pinned.alloc<float>(S::kHiddenSize, 256u);
     h_cpu_moe_out_ = pinned.alloc<float>(S::kHiddenSize, 256u);
 
-    h_b_ids_ = pinned.alloc<int32_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK, 256u);
-    h_b_weights_ = pinned.alloc<float>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK, 256u);
-    h_b_slot_ptrs_ = pinned.alloc<const uint8_t*>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK, 256u);
-    h_b_hit_weights_ = pinned.alloc<float>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK, 256u);
+    h_b_ids_ = pinned.alloc<int32_t>(static_cast<uint64_t>(chunk_batch_cap) * S::kTopK, 256u);
+    h_b_weights_ = pinned.alloc<float>(static_cast<uint64_t>(chunk_batch_cap) * S::kTopK, 256u);
+    h_b_slot_ptrs_ = pinned.alloc<const uint8_t*>(static_cast<uint64_t>(chunk_batch_cap) * S::kTopK, 256u);
+    h_b_hit_weights_ = pinned.alloc<float>(static_cast<uint64_t>(chunk_batch_cap) * S::kTopK, 256u);
     // Contiguous 6,144 B layout matching d_g_meta (1 single H2D copy per layer!)
     {
         constexpr uint64_t kMetaBytes = 6144u;
@@ -1132,7 +1137,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         EXTENSA_ASSERT(g_meta.used() == kMetaBytes);
     }
     h_verify_res_ = pinned.alloc<kernels::VerifyAcceptResult>(1u, 256u);
-    h_verify_argmax_ids_ = pinned.alloc<int32_t>(kMaxVerifyWindow, 64u);
+    h_verify_argmax_ids_ = pinned.alloc<int32_t>(verify_window_cap_, 64u);
     if (d_w5c_params_) {
         void* w5c_hp = nullptr;
         if (!cuda_alloc_pinned_small(w5c_hp, sizeof(kernels::VerifyAcceptParams), err)) return false;
@@ -1155,11 +1160,11 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         }
         w5c_unified_ready_ = true;
     }
-    h_verify_draft_ids_ = pinned.alloc<int32_t>(kMaxVerifyWindow, 64u);
-    h_b_ple_fp8_ = pinned.alloc_bytes(static_cast<uint64_t>(kMaxDecodeChunk) * S::kPleEmbedDim, 256u);
-    h_b_emb_ = pinned.alloc<uint16_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize, 256u);
-    h_b_mixed_ = pinned.alloc<float>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize, 256u);
-    h_b_cpu_out_ = pinned.alloc<float>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize, 256u);
+    h_verify_draft_ids_ = pinned.alloc<int32_t>(verify_window_cap_, 64u);
+    h_b_ple_fp8_ = pinned.alloc_bytes(static_cast<uint64_t>(chunk_batch_cap) * S::kPleEmbedDim, 256u);
+    h_b_emb_ = pinned.alloc<uint16_t>(static_cast<uint64_t>(chunk_batch_cap) * S::kHiddenSize, 256u);
+    h_b_mixed_ = pinned.alloc<float>(static_cast<uint64_t>(chunk_batch_cap) * S::kHiddenSize, 256u);
+    h_b_cpu_out_ = pinned.alloc<float>(static_cast<uint64_t>(chunk_batch_cap) * S::kHiddenSize, 256u);
     // Contiguous 6,144 B Phase 4 PCIe-split metadata block (1 single H2D copy per layer!)
     {
         constexpr uint64_t kMetaBytes = 6144u;

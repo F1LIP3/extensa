@@ -190,6 +190,12 @@ __global__ void gdn_commit_conv_hist_all_layers_kernel(float* __restrict__ hist_
     if (c >= channels) return;
     float* h = hist_base + static_cast<size_t>(g) * hist_layer_stride_floats + static_cast<size_t>(c) * 3u;
     const float* in_layer = verify_conv_in + static_cast<size_t>(g) * max_window * channels;
+    if (path_packed == 0ull && branch_b_start == 0u && accepted >= 3u) {
+        h[0] = in_layer[static_cast<size_t>(accepted - 3u) * channels + c];
+        h[1] = in_layer[static_cast<size_t>(accepted - 2u) * channels + c];
+        h[2] = in_layer[static_cast<size_t>(accepted - 1u) * channels + c];
+        return;
+    }
     float h0 = h[0], h1 = h[1], h2 = h[2];
     for (uint32_t t = 0u; t < accepted; ++t) {
         const uint32_t row = (path_packed != 0ull && t < 8u)
@@ -669,7 +675,7 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_inline_kernel(
     }
 
     for (uint32_t t = 0u; t < accepted; ++t) {
-        const uint32_t row = (path_packed != 0ull)
+        const uint32_t row = (path_packed != 0ull && t < 16u)
             ? static_cast<uint32_t>((path_packed >> (t * 4u)) & 0xFu)
             : ((t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u));
         const float* in_row = conv_in_layer + static_cast<size_t>(row) * qkv_stride;
@@ -784,8 +790,8 @@ __global__ __launch_bounds__(RowsPerCta * 4, HasBranch ? 4 : 5) void gdn_recurre
     const uint32_t dk0 = l16 * 8u;
     const uint32_t qh = head / ratio_v_per_k;
 
-    __shared__ float s_g[16];
-    __shared__ float s_b[16];
+    __shared__ float s_g[32];
+    __shared__ float s_b[32];
     // Two FP16 fork slots: 8 KiB for 16 rows, 16 KiB for 32 rows.
     __shared__ alignas(16) uint4 s_fork[HasBranch ? 2 : 1][HasBranch ? RowsPerCta : 1][HasBranch ? 16 : 1];
 
@@ -805,7 +811,7 @@ __global__ __launch_bounds__(RowsPerCta * 4, HasBranch ? 4 : 5) void gdn_recurre
     const float* qkv_coh = ::extensa::ops::detail::pdl_coherent(qkv);
     const float* gate_coh = ::extensa::ops::detail::pdl_coherent(gate);
     const float* beta_coh = ::extensa::ops::detail::pdl_coherent(beta);
-    if (tid < 16u && tid < batch) {
+    if (tid < 32u && tid < batch) {
         s_g[tid] = expf(::extensa::ops::detail::ld_coherent_f32(gate_coh + static_cast<size_t>(tid) * h_v + head));
         s_b[tid] = ::extensa::ops::detail::ld_coherent_f32(beta_coh + static_cast<size_t>(tid) * h_v + head);
     }
@@ -844,8 +850,8 @@ __global__ __launch_bounds__(RowsPerCta * 4, HasBranch ? 4 : 5) void gdn_recurre
             q1 = ::extensa::ops::detail::ld_coherent_f4(qp + 4u);
         }
 
-        const float g_val = (t < 16u) ? s_g[t] : expf(::extensa::ops::detail::ld_coherent_f32(gate_coh + static_cast<size_t>(t) * h_v + head));
-        const float b_val = (t < 16u) ? s_b[t] : ::extensa::ops::detail::ld_coherent_f32(beta_coh + static_cast<size_t>(t) * h_v + head);
+        const float g_val = (t < 32u) ? s_g[t] : expf(::extensa::ops::detail::ld_coherent_f32(gate_coh + static_cast<size_t>(t) * h_v + head));
+        const float b_val = (t < 32u) ? s_b[t] : ::extensa::ops::detail::ld_coherent_f32(beta_coh + static_cast<size_t>(t) * h_v + head);
 
         float kv_p[4];
 #pragma unroll
@@ -948,9 +954,9 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_kernel(
     const float* gate_layer = verify_gate + static_cast<size_t>(g) * max_window * h_v;
     const float* beta_layer = verify_beta + static_cast<size_t>(g) * max_window * h_v;
 
-    __shared__ float s_g[16];
-    __shared__ float s_b[16];
-    if (tid < 16u && tid < accepted) {
+    __shared__ float s_g[32];
+    __shared__ float s_b[32];
+    if (tid < 32u && tid < accepted) {
         const uint32_t row = (path_packed != 0ull && tid < 8u)
                                  ? static_cast<uint32_t>((path_packed >> (8u * tid)) & 0xFFu)
                                  : ((tid == 0u || branch_b_start == 0u) ? tid : (branch_b_start + tid - 1u));
@@ -978,8 +984,8 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_kernel(
         const float4 k0 = *reinterpret_cast<const float4*>(kp);
         const float4 k1 = *reinterpret_cast<const float4*>(kp + 4u);
         const float v_mine = qt[2u * key_dim + static_cast<size_t>(head) * S + dv0 + (l16 >> 2)];
-        const float g_val = (t < 16u) ? s_g[t] : expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
-        const float b_val = (t < 16u) ? s_b[t] : beta_layer[static_cast<size_t>(row) * h_v + head];
+        const float g_val = (t < 32u) ? s_g[t] : expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
+        const float b_val = (t < 32u) ? s_b[t] : beta_layer[static_cast<size_t>(row) * h_v + head];
 
         float kv_p[4];
 #pragma unroll
@@ -1056,14 +1062,14 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_inline_kerne
     const float* gate_layer = verify_gate + static_cast<size_t>(g) * max_window * h_v;
     const float* beta_layer = verify_beta + static_cast<size_t>(g) * max_window * h_v;
 
-    __shared__ float s_g[16];
-    __shared__ float s_b[16];
+    __shared__ float s_g[32];
+    __shared__ float s_b[32];
     __shared__ alignas(16) float s_k[S];
     __shared__ float s_v[32];
     __shared__ float s_ksq[4];
 
-    if (tid < 16u && tid < accepted) {
-        const uint32_t row = (path_packed != 0ull)
+    if (tid < 32u && tid < accepted) {
+        const uint32_t row = (path_packed != 0ull && tid < 16u)
             ? static_cast<uint32_t>((path_packed >> (tid * 4u)) & 0xFu)
             : ((tid == 0u || branch_b_start == 0u) ? tid : (branch_b_start + tid - 1u));
         s_g[tid] = expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
@@ -1099,7 +1105,7 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_inline_kerne
     __syncthreads();
 
     for (uint32_t t = 0u; t < accepted; ++t) {
-        const uint32_t row = (path_packed != 0ull)
+        const uint32_t row = (path_packed != 0ull && t < 16u)
             ? static_cast<uint32_t>((path_packed >> (t * 4u)) & 0xFu)
             : ((t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u));
         const float* in_row = conv_in_layer + static_cast<size_t>(row) * qkv_stride;
@@ -1126,8 +1132,8 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_inline_kerne
         const float4 k0 = *reinterpret_cast<const float4*>(s_k + dk0);
         const float4 k1 = *reinterpret_cast<const float4*>(s_k + dk0 + 4u);
         const float v_mine = s_v[hwid * 4u + (l16 >> 2)];
-        const float g_val = (t < 16u) ? s_g[t] : expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
-        const float b_val = (t < 16u) ? s_b[t] : beta_layer[static_cast<size_t>(row) * h_v + head];
+        const float g_val = (t < 32u) ? s_g[t] : expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
+        const float b_val = (t < 32u) ? s_b[t] : beta_layer[static_cast<size_t>(row) * h_v + head];
 
         float kv_p[4];
 #pragma unroll
@@ -2473,8 +2479,8 @@ __device__ __forceinline__ float df2_gdn_conv_tap(const float* qin, size_t idx, 
     return (j == -3) ? h0 : ((j == -2) ? h1 : h2);
 }
 
-template <bool WriteHist>
-__global__ void __launch_bounds__(256)
+template <bool WriteHist, int MaxThreads = 256>
+__global__ void __launch_bounds__(MaxThreads)
 gdn_conv_silu_preprocess_tpar_kernel(float* __restrict__ hist,
                                      const float* qkv_in,
                                      const float* __restrict__ conv_w,
@@ -3533,19 +3539,35 @@ bool gdn_conv_silu_preprocess_window(float* hist_dev,
     const uint32_t n_qk_heads = 2u * h_k;
     const bool has_branch = tree.has_branch() || (branch_split > 0u);
     const bool conv_w_aligned16 = (reinterpret_cast<uintptr_t>(conv_w_dev) & 15u) == 0u;
-    if (!has_branch && conv_w_aligned16 && batch >= 2u && batch <= 8u && ::extensa::ops::large_blackwell_decode()) {
+    if (!has_branch && conv_w_aligned16 && batch >= 2u && batch <= 32u && ::extensa::ops::large_blackwell_decode()) {
         // Large Blackwell: 65 CTAs x `batch` warps (one warp per token) instead of 65 single-warp CTAs.
         const dim3 block(32u * batch);
-        if (write_hist) {
-            return ::extensa::pdl_launch("gdn_conv_silu_preprocess_tpar_w", err,
-                                         gdn_conv_silu_preprocess_tpar_kernel<true>,
+        if (batch <= 8u) {
+            if (write_hist) {
+                return ::extensa::pdl_launch("gdn_conv_silu_preprocess_tpar_w", err,
+                                             gdn_conv_silu_preprocess_tpar_kernel<true, 256>,
+                                             dim3(n_total_heads + 1u), block, 0, static_cast<cudaStream_t>(stream),
+                                             hist_dev, qkv_in_dev, conv_w_dev, qkv_out_dev,
+                                             alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev, gate_out_dev, beta_out_dev,
+                                             batch, qkv_stride, n_qk_heads, n_total_heads, h_v, eps);
+            }
+            return ::extensa::pdl_launch("gdn_conv_silu_preprocess_tpar", err,
+                                         gdn_conv_silu_preprocess_tpar_kernel<false, 256>,
                                          dim3(n_total_heads + 1u), block, 0, static_cast<cudaStream_t>(stream),
                                          hist_dev, qkv_in_dev, conv_w_dev, qkv_out_dev,
                                          alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev, gate_out_dev, beta_out_dev,
                                          batch, qkv_stride, n_qk_heads, n_total_heads, h_v, eps);
         }
-        return ::extensa::pdl_launch("gdn_conv_silu_preprocess_tpar", err,
-                                     gdn_conv_silu_preprocess_tpar_kernel<false>,
+        if (write_hist) {
+            return ::extensa::pdl_launch("gdn_conv_silu_preprocess_tpar_w32", err,
+                                         gdn_conv_silu_preprocess_tpar_kernel<true, 1024>,
+                                         dim3(n_total_heads + 1u), block, 0, static_cast<cudaStream_t>(stream),
+                                         hist_dev, qkv_in_dev, conv_w_dev, qkv_out_dev,
+                                         alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev, gate_out_dev, beta_out_dev,
+                                         batch, qkv_stride, n_qk_heads, n_total_heads, h_v, eps);
+        }
+        return ::extensa::pdl_launch("gdn_conv_silu_preprocess_tpar32", err,
+                                     gdn_conv_silu_preprocess_tpar_kernel<false, 1024>,
                                      dim3(n_total_heads + 1u), block, 0, static_cast<cudaStream_t>(stream),
                                      hist_dev, qkv_in_dev, conv_w_dev, qkv_out_dev,
                                      alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev, gate_out_dev, beta_out_dev,

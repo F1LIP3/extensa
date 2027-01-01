@@ -9,6 +9,8 @@
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
 #include "extensa/ops/gemv.hpp"
+#include "extensa/ops/gemv_moe_nvfp4_wide.hpp"
+#include "extensa/ops/gemv_q6_batch32.hpp"
 
 #include <algorithm>
 #include <array>
@@ -528,7 +530,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     // Uses moe_router_top8_and_plan_batch directly on d_expert_to_slot_ (identity gid -> gid) with
     // 0 D2H copies, 0 ev_router_ syncs, 0 host grouping, and 0 LRFU/heap updates!
     if (all_vram && d_expert_to_slot_ != nullptr && cache_base != nullptr &&
-        batch <= kMaxVerifyWindow) {
+        batch <= verify_window_cap_) {
         if (device_expert_map_dirty_) {
             if (!cuda_copy_h2d_async(d_expert_to_slot_, expert_to_slot_.data(),
                                      S::kTotalExperts * sizeof(int32_t), dev_.stream, err)) {
@@ -538,7 +540,14 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         }
         const uint16_t* router_x_f16 = (mlp_x_f16_ready && !dev_.blas.is_sm61()) ? d_x_bf16_scratch_ : nullptr;
         if (lw.router_gate_q6.blocks != nullptr) {
-            if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, dev_.stream, err, router_x_f16)) return false;
+            if (batch <= 8u) {
+                if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, dev_.stream, err, router_x_f16)) return false;
+            } else if (!ops::gemv_q6_verify_tc_b32_f16in(lw.router_gate_q6, d_b_mixed_, router_x_f16, d_b_small_a_, batch, dev_.stream, err)) {
+                return false;
+            }
+        } else if (batch > 8u) {
+            if (!ops::gemv_bf16_verify_tc_b32(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, dev_.stream, err))
+                return false;
         } else {
             if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, dev_.stream, err))
                 return false;
@@ -553,13 +562,12 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 return false;
             }
         } else {
-            if (!kernels::moe_router_top8(d_b_small_a_, d_b_router_ids_, d_b_router_weights_, dev_.stream, err, batch))
-                return false;
-            if (!kernels::moe_plan_route_batch(d_b_router_ids_, d_b_router_weights_,
-                                               d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
-                                               cache_base, el.slot_bytes, batch,
-                                               d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
-                                               d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, dev_.stream, err)) {
+            if (!ops::moe_router_top8_and_plan_wide(
+                    d_b_small_a_, d_b_router_ids_, d_b_router_weights_,
+                    d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
+                    cache_base, el.slot_bytes, batch,
+                    d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                    d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, dev_.stream, err)) {
                 return false;
             }
         }
@@ -595,6 +603,19 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 el.down_data_off, el.down_scale_off,
                 el.meta_off, dev_.stream, err, /*zero_out=*/true,
                 /*x_q8_ready=*/false, /*num_unique_dev=*/d_num_unique_hits_);
+        } else if (batch > 8u) {
+            ok_hits = ops::nvfp4_experts_batch_grouped_wide(
+                d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                std::min<uint32_t>(batch * S::kTopK, S::kNumExperts), d_g_pair_tok_, d_g_pair_w_,
+                d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
+                batch, S::kHiddenSize, S::kMoeInter,
+                el.gate_data_off, el.gate_scale_off,
+                el.up_data_off, el.up_scale_off,
+                el.down_data_off, el.down_scale_off,
+                el.meta_off, dev_.stream, err, /*zero_out=*/true,
+                /*x_f16_dev=*/d_x_bf16_scratch_,
+                /*x_f16_ready=*/true,
+                /*num_unique_dev=*/d_num_unique_hits_);
         } else {
             ok_hits = ops::nvfp4_experts_batch_grouped(
                 d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
@@ -623,8 +644,9 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                                                nullptr, all_gpu_mask, 0u, S::kHiddenSize, batch, dev_.stream, err);
     }
 
+    EXTENSA_ASSERT(batch <= kMaxPrefillBatch);
     const bool use_device_plan = (verify_mode && !all_vram &&
-                                  batch <= kMaxVerifyWindow && d_expert_to_slot_ != nullptr && cache_base != nullptr &&
+                                  batch <= kMaxPrefillBatch && d_expert_to_slot_ != nullptr && cache_base != nullptr &&
                                   free_slot_cursor_ >= n_slots && !device_expert_map_dirty_);
     const bool fused_router_plan = (use_device_plan && batch <= 16u);
     const bool use_gpu_q8_f16 = (verify_mode && !all_vram &&

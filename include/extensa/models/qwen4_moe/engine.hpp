@@ -338,7 +338,8 @@ private:
     bool resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode = false,
                                    bool pre_moe_graphed = false, bool mlp_x_f16_ready = false,
                                    PendingMoeCombine* pending_combine = nullptr);
-    bool forward_chunk_q6_proj(const ops::Q6Matrix& m, const float* x, float* y, uint32_t batch, std::string& err);
+    bool forward_chunk_q6_proj(const ops::Q6Matrix& m, const float* x, float* y, uint32_t batch, std::string& err,
+                               const uint16_t* x_f16 = nullptr);
     bool forward_chunk_layer_ple(uint32_t batch, bool verify_mode, uint32_t branch_split,
                                  const TreeSpecDesc& tree, float eps, std::string& err);
     bool forward_chunk_layer_gdn(uint32_t layer_idx, uint32_t gdn_idx, uint32_t batch, bool verify_mode,
@@ -850,10 +851,12 @@ private:
     size_t logits_alloc_bytes_{0};
     int32_t* d_argmax_id_{nullptr};
 
-    // DFlash2 + SAM verify rollback buffers (immutable GDN state/conv/PLE -> V=16 fits cleanly)
-    static constexpr uint32_t kMaxVerifyWindow = 16;
-    static constexpr uint32_t kMaxLogitsRows = 8;  // SAM V=9..16 uses fused argmax (never touches d_logits_!)
+    // DFlash2 + SAM verify rollback buffers (immutable GDN state/conv/PLE -> linear V<=32 on all-VRAM, V<=16 on hybrid)
+    static constexpr uint32_t kMaxVerifyWindow = 32;
+    static constexpr uint32_t kMaxLogitsRows = 8;  // SAM V=9..32 uses fused argmax (never touches d_logits_!)
     static constexpr uint32_t kMaxDraftRows = 16;  // >= DFlash2 block_size-1 upper bound (dflash2.cpp:69)
+    uint32_t verify_window_cap_{16u};              // Allocated verify stride: 32 on all-VRAM, 16 on hybrid (0 B 8 GB tax)
+    uint32_t wide_verify_max_{kMaxVerifyWindow};   // EXTENSA_WIDE_VERIFY_MAX cap [8..32]
     uint64_t gdn_state_layer_stride_elems_{0};
     std::array<uint8_t*, kMaxVerifyWindow - 1> d_verify_idx_tail_snaps_{};
     float* d_verify_gdn_conv_in_{nullptr};  // [30, 8, 8192] raw pre-conv QKV inputs (7.5 MiB)

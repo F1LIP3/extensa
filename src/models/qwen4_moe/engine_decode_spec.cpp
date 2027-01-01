@@ -41,6 +41,17 @@ constexpr size_t gpu_pen_unique_cap() {
     }
 }
 
+// Snap wide lookup verify windows (V > 8) to clean bucket widths {8, 16, 24, 32} on all-VRAM GPUs
+// so captured 40L CUDA graphs stay within <= 3 wide buckets with zero graph eviction/thrash.
+inline uint32_t snap_wide_verify_window(uint32_t raw_v, bool snap_buckets) {
+    if (raw_v <= 8u) return raw_v;
+    if (!snap_buckets) return (raw_v == 9u) ? 8u : raw_v;
+    if (raw_v >= 32u) return 32u;
+    if (raw_v >= 24u) return 24u;
+    if (raw_v >= 16u) return 16u;
+    return 8u;
+}
+
 }  // namespace
 
 bool Qwen4Engine::rollback_verify_state(uint32_t accepted,
@@ -251,6 +262,10 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
             grammar_forced_tail_start = 0u;
         }
     }
+    const bool all_vram_now = (active_expert_slots_ >= S::kTotalExperts &&
+                               free_slot_cursor_ >= S::kTotalExperts && shared_.w->sc6_outlier_count == 0u);
+    const uint32_t max_wide_cap = std::min<uint32_t>(
+        all_vram_now ? verify_window_cap_ : std::min<uint32_t>(verify_window_cap_, 16u), wide_verify_max_);
     if (!ngram_hit && !constrained_active && !has_rep_pen && max_V >= 4u && seq_.history_tokens.size() >= 12u) {
         const size_t n = seq_.history_tokens.size();
         const bool is_stoch_req = (params.temperature > 0.0f);
@@ -262,17 +277,23 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
             const size_t i = static_cast<size_t>(match_pos);
             // Adaptive SAM-Skip DFlash2 (EXTENSA_SAM_SKIP_DRAFT=1/0, default 1;
             // EXTENSA_SAM_SKIP_MIN_MATCH, default 5). Skips the entire DFlash2 GPU draft launch on
-            // high-confidence verbatim matches (staying <= V=8 Blackwell TC sweet spot by default,
-            // escalating to V<=16 on proven full-window copy streaks) and backs off immediately to
-            // hybrid DFlash2+SAM Branch B if recent SAM-skip acceptance drops below 50%.
+            // high-confidence verbatim matches (escalating V<=8 -> V=16 -> V=32 on all-VRAM GPUs on
+            // proven full-window copy streaks) and backs off immediately to hybrid DFlash2+SAM Branch B
+            // if recent SAM-skip acceptance drops below 50%.
             const bool from_prompt = (i < sam_ctrl.prompt_len);
             if (sam_skip_on_ && sam_ctrl.should_skip(match_len, sam_min_match_, is_stoch_req, n, sam_min_explicit_, from_prompt)) {
                 const uint32_t min_take = 3u;
                 const uint32_t base_cap = is_stoch_req
                     ? std::min<uint32_t>(max_V, kMaxLogitsRows)
                     : max_V;
+                uint32_t wide_v = std::min<uint32_t>(max_wide_cap, 16u);
+                if (all_vram_now && max_wide_cap > 16u &&
+                    ((sam_ctrl.consecutive_full_hits >= 1u && match_len >= 10u) ||
+                     (from_prompt && match_len >= 16u))) {
+                    wide_v = max_wide_cap;
+                }
                 const uint32_t target_cap = sam_ctrl.max_skip_verify_window(
-                    match_len, sam_min_match_, is_stoch_req, base_cap, kMaxVerifyWindow, from_prompt);
+                    match_len, sam_min_match_, is_stoch_req, base_cap, wide_v, from_prompt);
                 const uint32_t sam_cap = std::min<uint32_t>({target_cap, max_new_tokens, rem_ctx});
                 if (sam_cap >= min_take + 1u && i + min_take < n) {
                     const uint32_t avail = static_cast<uint32_t>(std::min<size_t>(sam_cap - 1u, n - 1u - i));
@@ -283,11 +304,7 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
                         draft_ids[take++] = cand;
                     }
                     if (take >= min_take) {
-                        V = take + 1u;
-                        // Tile-stair snap: never cross the N=8 FP16 TC tile stair for a single 9th token!
-                        if (V == 9u) {
-                            V = 8u;
-                        }
+                        V = snap_wide_verify_window(take + 1u, all_vram_now && max_wide_cap > 8u);
                         ngram_hit = true;
                         sam_skip_used = true;
                     }
@@ -312,7 +329,7 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
             const auto* shadow_tok = shared_.drafter->ensure_shadow_tokenizer(shared_.w->model_dir);
             if (shadow_tok != nullptr) {
                 const uint32_t shadow_max = std::min<uint32_t>(
-                    {is_stoch_req ? std::min<uint32_t>(max_V, kMaxLogitsRows) : kMaxVerifyWindow,
+                    {is_stoch_req ? std::min<uint32_t>(max_V, kMaxLogitsRows) : max_wide_cap,
                      max_new_tokens, rem_ctx});
                 const uint32_t max_out = (shadow_max > 1u) ? (shadow_max - 1u) : 0u;
                 int32_t shadow_cand[kMaxVerifyWindow]{};
@@ -334,15 +351,20 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
                             sam_ctrl.should_skip(equiv_match_toks, sam_min_match_, is_stoch_req, n,
                                                  sam_min_explicit_, sh_prop.from_prompt)) {
                             const uint32_t base_cap = is_stoch_req ? std::min<uint32_t>(max_V, kMaxLogitsRows) : max_V;
+                            uint32_t wide_v = std::min<uint32_t>(max_wide_cap, 16u);
+                            if (all_vram_now && max_wide_cap > 16u &&
+                                ((sam_ctrl.consecutive_full_hits >= 1u && equiv_match_toks >= 10u) ||
+                                 (sh_prop.from_prompt && equiv_match_toks >= 16u))) {
+                                wide_v = max_wide_cap;
+                            }
                             const uint32_t target_cap = sam_ctrl.max_skip_verify_window(
-                                equiv_match_toks, sam_min_match_, is_stoch_req, base_cap, kMaxVerifyWindow,
+                                equiv_match_toks, sam_min_match_, is_stoch_req, base_cap, wide_v,
                                 sh_prop.from_prompt);
                             const uint32_t take = std::min<uint32_t>(
                                 sh_prop.count, std::min<uint32_t>({target_cap, max_new_tokens, rem_ctx}) - 1u);
                             if (take >= 3u) {
                                 for (uint32_t k = 0u; k < take; ++k) draft_ids[k] = shadow_cand[k];
-                                V = take + 1u;
-                                if (V == 9u) V = 8u;
+                                V = snap_wide_verify_window(take + 1u, all_vram_now && max_wide_cap > 8u);
                                 ngram_hit = true;
                                 sam_skip_used = true;
                             }
@@ -369,7 +391,7 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
             suffix_ctx[tail_hist] = anchor_tok;
             const bool is_stoch_req = (params.temperature > 0.0f);
             const uint32_t sc_cap = std::min<uint32_t>(
-                {is_stoch_req ? std::min<uint32_t>(max_V, kMaxLogitsRows) : kMaxVerifyWindow,
+                {is_stoch_req ? std::min<uint32_t>(max_V, kMaxLogitsRows) : max_wide_cap,
                  max_new_tokens, rem_ctx});
             const uint32_t max_out = (sc_cap > 1u) ? (sc_cap - 1u) : 0u;
             int32_t suffix_cand[kMaxVerifyWindow]{};
@@ -382,15 +404,20 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
                         ? (suffix_prop.expected_accepted > std::max(2.0f, df2_ema_acc))
                         : (suffix_prop.match_len >= 8u || suffix_prop.expected_accepted >= 1.5f);
                 if (!ngram_hit && suffix_prop.count >= 3u && suffix_beats_df2) {
+                    const uint32_t sc_wide_lim =
+                        (all_vram_now && max_wide_cap > 16u &&
+                         (suffix_prop.expected_accepted >= 12.0f ||
+                          shared_.drafter->sam_skip(false).consecutive_full_hits >= 2u))
+                            ? max_out
+                            : std::min<uint32_t>(max_out, 15u);
                     const uint32_t take_cap =
                         (!is_stoch_req && suffix_prop.match_len >= 8u && suffix_prop.expected_accepted >= 5.0f)
-                            ? max_out
+                            ? sc_wide_lim
                             : std::min<uint32_t>(max_out, max_V - 1u);
                     const uint32_t take = std::min<uint32_t>(suffix_prop.count, take_cap);
                     if (take >= 3u) {
                         for (uint32_t k = 0u; k < take; ++k) draft_ids[k] = suffix_cand[k];
-                        V = take + 1u;
-                        if (V == 9u) V = 8u;
+                        V = snap_wide_verify_window(take + 1u, all_vram_now && max_wide_cap > 8u);
                         ngram_hit = true;
                         suffix_cache_used = true;
                     }
@@ -759,7 +786,7 @@ bool Qwen4Engine::spec_phase_verify(SpecStepState& s, std::string& err) {
     // 3. Exact V-token target verification pass (linear, 2-branch, or V<=8 Sequoia tree!)
     const uint32_t greedy_rel_k = 20u;
     lmhead_topk_k = use_greedy_relaxed ? greedy_rel_k : eff_k_cfg;
-    use_fused_lmhead_argmax = !constrained_active && is_greedy && !use_greedy_relaxed && (V <= kMaxVerifyWindow);
+    use_fused_lmhead_argmax = !constrained_active && is_greedy && !use_greedy_relaxed && (V <= verify_window_cap_);
     // Fused sampled verify for every 1 <= V <= 8, 1 <= k <= 64: on large Blackwell gemv_q6_lmhead_topk_batch drops
     // to its 240-CTA grid when V * k > 256 (scratch <= 1 MiB of d_b_tmp8192_), so T > 0 chat (top_k 40/64) skips the
     // full 7.58 MiB d_logits_ write + 2-launch topk_batch_f32.
@@ -769,10 +796,10 @@ bool Qwen4Engine::spec_phase_verify(SpecStepState& s, std::string& err) {
         ops::screened_lmhead_enabled() && ops::q6_is_bitplane(shared_.w->lm_head) &&
         shared_.w->lm_head.bf16_ref == nullptr;
     d_fused_tk_ids = use_fused_lmhead_topk ? reinterpret_cast<int32_t*>(d_b_tmp4096_) : nullptr;
-    // Graph nodes retain pointer arguments. Leave space for the largest ID grid
+    // Graph nodes retain pointer arguments. Leave space for the largest w5c ID grid (V <= 16, k <= 64)
     // so both top-k producers write values at one address across V and k changes.
-    constexpr size_t w5c_values_offset = kMaxVerifyWindow * 64u;
-    static_assert(2u * w5c_values_offset <= kMaxPrefillBatch * S::kGdnValDim);
+    constexpr size_t w5c_values_offset = 16u * 64u;
+    static_assert(2u * w5c_values_offset <= kMaxDecodeChunk * S::kGdnValDim);
     const size_t values_offset = w5c_unified_ready_ && !use_greedy_relaxed
                                      ? w5c_values_offset : static_cast<size_t>(V) * lmhead_topk_k;
     d_fused_tk_vals = use_fused_lmhead_topk ? d_b_tmp4096_ + values_offset : nullptr;
@@ -867,7 +894,7 @@ bool Qwen4Engine::spec_phase_accept(SpecStepState& s, std::string& err) {
     const auto& verify_ids = s.verify_ids;
     auto& draft_dists = s.draft_dists;
     constexpr uint32_t greedy_rel_k = 20u;
-    constexpr size_t w5c_values_offset = kMaxVerifyWindow * 64u;
+    constexpr size_t w5c_values_offset = 16u * 64u;
     const bool use_fused_lmhead_argmax = s.use_fused_lmhead_argmax;
     const bool use_fused_lmhead_topk = s.use_fused_lmhead_topk;
     float* const d_fused_tk_vals = s.d_fused_tk_vals;
@@ -1164,7 +1191,7 @@ bool Qwen4Engine::spec_phase_accept(SpecStepState& s, std::string& err) {
         // the verify window must fit the 16-row params block.
         EXTENSA_ASSERT(d_w5c_params_ != nullptr && h_w5c_params_ != nullptr && d_w5c_qsa_descs_ != nullptr);
         EXTENSA_ASSERT(d_verify_res_ != nullptr && d_verify_draft_ids_ != nullptr);
-        EXTENSA_ASSERT(V >= 1u && V <= kMaxVerifyWindow);
+        EXTENSA_ASSERT(V >= 1u && V <= 16u);
         static_assert(sizeof(kernels::VerifyAcceptParams) == 224u, "VerifyAcceptParams layout drift");
         // 1. Target top-k / argmax source: the SAME launches the legacy branches run.
         int32_t* d_w5c_tk_ids = nullptr;
@@ -1234,7 +1261,7 @@ bool Qwen4Engine::spec_phase_accept(SpecStepState& s, std::string& err) {
                         reinterpret_cast<uint16_t*>(seq_.d_state_base), gdn_state_layer_stride_elems_,
                         d_verify_gdn_conv_in_, seq_.d_gdn_conv_hist[0], seq_.gdn_conv_layer_stride_floats,
                         d_gdn_conv_w_ptrs_, d_verify_gdn_gate_, d_verify_gdn_beta_,
-                        S::kNumGdnLayers, kMaxVerifyWindow, S::kGdnQkvDim, S::kGdnKeyDim,
+                        S::kNumGdnLayers, verify_window_cap_, S::kGdnQkvDim, S::kGdnKeyDim,
                         S::kGdnKeyHeads, S::kGdnValHeads, shared_.w->config.rms_norm_eps,
                         d_verify_res_, d_w5c_params_, dev_.stream, err)) {
                     return false;
@@ -1243,14 +1270,14 @@ bool Qwen4Engine::spec_phase_accept(SpecStepState& s, std::string& err) {
                 if (!kernels::spec_fold_gdn_commit_all_layers_f16_dev(
                         reinterpret_cast<uint16_t*>(seq_.d_state_base), gdn_state_layer_stride_elems_,
                         d_verify_gdn_qkv_, d_verify_gdn_gate_, d_verify_gdn_beta_,
-                        S::kNumGdnLayers, kMaxVerifyWindow, S::kGdnQkvDim, S::kGdnKeyDim,
+                        S::kNumGdnLayers, verify_window_cap_, S::kGdnQkvDim, S::kGdnKeyDim,
                         S::kGdnKeyHeads, S::kGdnValHeads, d_verify_res_, d_w5c_params_, dev_.stream, err)) {
                     return false;
                 }
             }
             if (!kernels::spec_fold_gdn_commit_conv_hist_all_layers_dev(
                     seq_.d_gdn_conv_hist[0], seq_.gdn_conv_layer_stride_floats, d_verify_gdn_conv_in_,
-                    S::kNumGdnLayers, kMaxVerifyWindow, S::kGdnQkvDim, d_verify_res_, d_w5c_params_,
+                    S::kNumGdnLayers, verify_window_cap_, S::kGdnQkvDim, d_verify_res_, d_w5c_params_,
                     dev_.stream, err)) {
                 return false;
             }
@@ -1698,7 +1725,7 @@ bool Qwen4Engine::spec_phase_commit(SpecStepState& s, std::vector<int32_t>& out_
                             gdn_state_layer_stride_elems_,
                             d_verify_gdn_conv_in_, seq_.d_gdn_conv_hist[0], seq_.gdn_conv_layer_stride_floats,
                             d_gdn_conv_w_ptrs_, d_verify_gdn_gate_, d_verify_gdn_beta_,
-                            S::kNumGdnLayers, kMaxVerifyWindow, accepted,
+                            S::kNumGdnLayers, verify_window_cap_, accepted,
                             S::kGdnQkvDim, S::kGdnKeyDim,
                             S::kGdnKeyHeads, S::kGdnValHeads, shared_.w->config.rms_norm_eps,
                             dev_.commit_stream, err, branch_b_commit, inline_gdn_path)) {
@@ -1708,7 +1735,7 @@ bool Qwen4Engine::spec_phase_commit(SpecStepState& s, std::vector<int32_t>& out_
                     if (!kernels::gdn_commit_all_layers_f16(reinterpret_cast<uint16_t*>(seq_.d_state_base),
                                                             gdn_state_layer_stride_elems_,
                                                             d_verify_gdn_qkv_, d_verify_gdn_gate_, d_verify_gdn_beta_,
-                                                            S::kNumGdnLayers, kMaxVerifyWindow, accepted,
+                                                            S::kNumGdnLayers, verify_window_cap_, accepted,
                                                             S::kGdnQkvDim, S::kGdnKeyDim,
                                                             S::kGdnKeyHeads, S::kGdnValHeads, dev_.commit_stream, err,
                                                             branch_b_commit, win_path_packed)) {
@@ -1722,7 +1749,7 @@ bool Qwen4Engine::spec_phase_commit(SpecStepState& s, std::vector<int32_t>& out_
                             gdn_state_layer_stride_elems_,
                             d_verify_gdn_conv_in_, seq_.d_gdn_conv_hist[0], seq_.gdn_conv_layer_stride_floats,
                             d_gdn_conv_w_ptrs_, d_verify_gdn_gate_, d_verify_gdn_beta_,
-                            S::kNumGdnLayers, kMaxVerifyWindow, accepted,
+                            S::kNumGdnLayers, verify_window_cap_, accepted,
                             S::kGdnQkvDim, S::kGdnKeyDim,
                             S::kGdnKeyHeads, S::kGdnValHeads, shared_.w->config.rms_norm_eps,
                             dev_.commit_stream, err, branch_b_commit, inline_gdn_path)) {
@@ -1732,7 +1759,7 @@ bool Qwen4Engine::spec_phase_commit(SpecStepState& s, std::vector<int32_t>& out_
                     if (!kernels::gdn_commit_all_layers(reinterpret_cast<float*>(seq_.d_state_base),
                                                         gdn_state_layer_stride_elems_,
                                                         d_verify_gdn_qkv_, d_verify_gdn_gate_, d_verify_gdn_beta_,
-                                                        S::kNumGdnLayers, kMaxVerifyWindow, accepted,
+                                                        S::kNumGdnLayers, verify_window_cap_, accepted,
                                                         S::kGdnQkvDim, S::kGdnKeyDim,
                                                         S::kGdnKeyHeads, S::kGdnValHeads, dev_.commit_stream, err,
                                                         branch_b_commit, win_path_packed)) {
@@ -1743,7 +1770,7 @@ bool Qwen4Engine::spec_phase_commit(SpecStepState& s, std::vector<int32_t>& out_
             if (!kernels::gdn_commit_conv_hist_all_layers(seq_.d_gdn_conv_hist[0],
                                                           seq_.gdn_conv_layer_stride_floats,
                                                           d_verify_gdn_conv_in_,
-                                                          S::kNumGdnLayers, kMaxVerifyWindow, accepted,
+                                                          S::kNumGdnLayers, verify_window_cap_, accepted,
                                                           S::kGdnQkvDim, dev_.commit_stream, err,
                                                           branch_b_commit, win_path_packed)) {
                 return false;
@@ -1774,7 +1801,7 @@ bool Qwen4Engine::spec_phase_commit(SpecStepState& s, std::vector<int32_t>& out_
                             }
                         }
                         const float* saved_idx_k =
-                            d_verify_qsa_idx_k_ + static_cast<size_t>(qsa_i) * kMaxVerifyWindow * S::kIdxHeadDim;
+                            d_verify_qsa_idx_k_ + static_cast<size_t>(qsa_i) * verify_window_cap_ * S::kIdxHeadDim;
                         if (!kernels::qsa_indexer_append_k_window(saved_idx_k, S::kIdxHeadDim, 0u, shared_.w->layers[l].idx_k_ln,
                                                                   seq_.d_idx_tail[qsa_i], nullptr,
                                                                   base_pos + 1, n_move, S::kIdxHeadDim, S::kQsaRopeDim,
@@ -1814,7 +1841,7 @@ bool Qwen4Engine::spec_phase_commit(SpecStepState& s, std::vector<int32_t>& out_
                         return false;
                     }
                     const float* b_idx_k = d_verify_qsa_idx_k_ +
-                                           (static_cast<size_t>(qsa_i) * kMaxVerifyWindow + V_A) * S::kIdxHeadDim;
+                                           (static_cast<size_t>(qsa_i) * verify_window_cap_ + V_A) * S::kIdxHeadDim;
                     if (!kernels::qsa_indexer_append_k_window(b_idx_k, S::kIdxHeadDim, 0u, shared_.w->layers[l].idx_k_ln,
                                                               seq_.d_idx_tail[qsa_i], nullptr,
                                                               base_pos + 1, n_move, S::kIdxHeadDim, S::kQsaRopeDim,
