@@ -662,13 +662,14 @@ bool Qwen4Engine::forward_chunk_layer_qsa(uint32_t layer_idx,
                              kernels::qsa_radix_par_scratch_bytes(8u))
                                 ? static_cast<void*>(qsa_split_buf)
                                 : nullptr;
-        const bool full_idx_scores = (verify_window_cap_ > kMaxLogitsRows && d_idx_scores_ == d_idx_scores_static_);
+        const bool full_idx_scores = (batch <= idx_scores_rows_ && d_idx_scores_ == d_idx_scores_static_ &&
+                                      scores_stride <= d_idx_scores_static_cap_blocks_);
         if (!kernels::qsa_indexer_select_window(d_b_tmp512_, S::kIdxProjOut, lw.idx_q_ln, nullptr,
                                                 d_idx_scores_, scores_stride, d_idx_cells_,
                                                 base_pos, batch, budget,
                                                 S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
                                                 eps, shared_.w->config.rope_theta, dev_.stream, err, kv, branch_split,
-                                                seq_.rope_delta, d_mrope_pos3d_all, false, full_idx_scores, par_scratch, tree)) {
+                                                seq_.rope_delta, d_mrope_pos3d_all, full_idx_scores, false, par_scratch, tree)) {
             return false;
         }
         if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_idx_cells_, batch * static_cast<uint32_t>(budget),
@@ -914,6 +915,15 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     // Normally leave unfinished round copies in flight until the next poll.
     if (!drain_round_promotions(/*blocking=*/deterministic_promotions_, err)) return false;
     if (!ensure_kv_pages(static_cast<uint32_t>(seq_.pos) + batch, err)) return false;
+    // Guard against mid-round all-VRAM -> hybrid drop (e.g. >128K ctx KV carve): hybrid scratch
+    // (h_b_q8_pkt_, resolve_and_run_moe_batch) is sized for kMaxPrefillBatch (16), never >16.
+    const bool all_vram_post_kv = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts &&
+                                   shared_.w->sc6_outlier_count == 0u);
+    if (batch > kMaxPrefillBatch && !all_vram_post_kv) {
+        err = "forward_chunk: wide batch=" + std::to_string(batch) +
+              " requires all-VRAM expert cache (hybrid cap is " + std::to_string(kMaxPrefillBatch) + ")";
+        return false;
+    }
     // Freeze the expert map only after publishing all outstanding ring copies.
     const bool freeze_map = (verify_mode || free_slot_cursor_ >= S::kTotalExperts) &&
                             (free_slot_cursor_ >= active_expert_slots_ || free_slot_cursor_ >= S::kTotalExperts) &&
@@ -1187,7 +1197,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                            d_base_pos_g);
         }
         // Sparse body (> 2,048 ctx): branching shapes are baked by value exactly like the eager sparse path.
-        const bool full_idx_scores_g = (verify_window_cap_ > kMaxLogitsRows && d_idx_scores_ == d_idx_scores_static_);
+        const bool full_idx_scores_g = (batch <= idx_scores_rows_ && d_idx_scores_ == d_idx_scores_static_);
         if (!kernels::qsa_indexer_select_window(d_b_tmp512_, S::kIdxProjOut, lw.idx_q_ln, nullptr,
                                                 d_idx_scores_, static_scores_stride_g, d_idx_cells_,
                                                 base_pos, batch, budget_g,

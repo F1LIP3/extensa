@@ -17,7 +17,6 @@
 //     * Split-K across 64-element K-tiles for narrow-row matrices (block_inject 4x8192, gdn_in_a/b 32x2048).
 
 #include "extensa/core/pdl.cuh"
-#include "extensa/ops/gemv_moe_nvfp4_wide.hpp"
 #include "extensa/ops/gemv_q6_batch32.hpp"
 #include "extensa/ops/l2.cuh"
 #include "gemv_common.cuh"
@@ -57,17 +56,6 @@ struct Q6MultiDesc {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
-__device__ __forceinline__ void mma_m16n8k16_f16_sm80(float (&d)[4],
-                                                      uint32_t a0, uint32_t a1,
-                                                      uint32_t a2, uint32_t a3,
-                                                      uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
 __device__ __forceinline__ void mma_m16n8k16_bf16_sm80(float (&d)[4],
                                                        uint32_t a0, uint32_t a1,
                                                        uint32_t a2, uint32_t a3,
@@ -98,18 +86,18 @@ __device__ __forceinline__ void mma_q6_chunk16_b32(float (&d)[4],
                                                    uint2 lo0, uint32_t hi0, __half2 sc0,
                                                    uint2 lo1, uint32_t hi1, __half2 sc1,
                                                    uint4 xv0, uint4 xv1) {
-    mma_m16n8k16_f16_sm80(d, q6_h2_unpack_sc(lo0.x, hi0 << 4, sc0), q6_h2_unpack_sc(lo1.x, hi1 << 4, sc1),
-                          q6_h2_unpack_sc(lo0.x >> 4, hi0 << 2, sc0), q6_h2_unpack_sc(lo1.x >> 4, hi1 << 2, sc1),
-                          xv0.x, xv0.y);
-    mma_m16n8k16_f16_sm80(d, q6_h2_unpack_sc(lo0.x >> 8, hi0, sc0), q6_h2_unpack_sc(lo1.x >> 8, hi1, sc1),
-                          q6_h2_unpack_sc(lo0.x >> 12, hi0 >> 2, sc0), q6_h2_unpack_sc(lo1.x >> 12, hi1 >> 2, sc1),
-                          xv0.z, xv0.w);
-    mma_m16n8k16_f16_sm80(d, q6_h2_unpack_sc(lo0.y, hi0 >> 4, sc0), q6_h2_unpack_sc(lo1.y, hi1 >> 4, sc1),
-                          q6_h2_unpack_sc(lo0.y >> 4, hi0 >> 6, sc0), q6_h2_unpack_sc(lo1.y >> 4, hi1 >> 6, sc1),
-                          xv1.x, xv1.y);
-    mma_m16n8k16_f16_sm80(d, q6_h2_unpack_sc(lo0.y >> 8, hi0 >> 8, sc0), q6_h2_unpack_sc(lo1.y >> 8, hi1 >> 8, sc1),
-                          q6_h2_unpack_sc(lo0.y >> 12, hi0 >> 10, sc0), q6_h2_unpack_sc(lo1.y >> 12, hi1 >> 10, sc1),
-                          xv1.z, xv1.w);
+    detail::mma_m16n8k16_f16(d, q6_h2_unpack_sc(lo0.x, hi0 << 4, sc0), q6_h2_unpack_sc(lo1.x, hi1 << 4, sc1),
+                             q6_h2_unpack_sc(lo0.x >> 4, hi0 << 2, sc0), q6_h2_unpack_sc(lo1.x >> 4, hi1 << 2, sc1),
+                             xv0.x, xv0.y);
+    detail::mma_m16n8k16_f16(d, q6_h2_unpack_sc(lo0.x >> 8, hi0, sc0), q6_h2_unpack_sc(lo1.x >> 8, hi1, sc1),
+                             q6_h2_unpack_sc(lo0.x >> 12, hi0 >> 2, sc0), q6_h2_unpack_sc(lo1.x >> 12, hi1 >> 2, sc1),
+                             xv0.z, xv0.w);
+    detail::mma_m16n8k16_f16(d, q6_h2_unpack_sc(lo0.y, hi0 >> 4, sc0), q6_h2_unpack_sc(lo1.y, hi1 >> 4, sc1),
+                             q6_h2_unpack_sc(lo0.y >> 4, hi0 >> 6, sc0), q6_h2_unpack_sc(lo1.y >> 4, hi1 >> 6, sc1),
+                             xv1.x, xv1.y);
+    detail::mma_m16n8k16_f16(d, q6_h2_unpack_sc(lo0.y >> 8, hi0 >> 8, sc0), q6_h2_unpack_sc(lo1.y >> 8, hi1 >> 8, sc1),
+                             q6_h2_unpack_sc(lo0.y >> 12, hi0 >> 10, sc0), q6_h2_unpack_sc(lo1.y >> 12, hi1 >> 10, sc1),
+                             xv1.z, xv1.w);
 }
 
 // Cooperative 128-thread SMEM staging of 64 FP16 columns x (N_TILES*8) tokens (4..8 KiB total).
@@ -166,37 +154,37 @@ __device__ __forceinline__ void apply_q6_subtile_smem(
     auto step_lo = [&](uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t u) {
         {
             const uint2 xv = *reinterpret_cast<const uint2*>(&s_x[g][u]);
-            mma_m16n8k16_f16_sm80(d0, w0, w1, w2, w3, xv.x, xv.y);
+            detail::mma_m16n8k16_f16(d0, w0, w1, w2, w3, xv.x, xv.y);
         }
         if constexpr (N_TILES >= 2) {
             const uint2 xv = *reinterpret_cast<const uint2*>(&s_x[8u + g][u]);
-            mma_m16n8k16_f16_sm80(d1, w0, w1, w2, w3, xv.x, xv.y);
+            detail::mma_m16n8k16_f16(d1, w0, w1, w2, w3, xv.x, xv.y);
         }
         if constexpr (N_TILES >= 3) {
             const uint2 xv = *reinterpret_cast<const uint2*>(&s_x[16u + g][u]);
-            mma_m16n8k16_f16_sm80(d2, w0, w1, w2, w3, xv.x, xv.y);
+            detail::mma_m16n8k16_f16(d2, w0, w1, w2, w3, xv.x, xv.y);
         }
         if constexpr (N_TILES >= 4) {
             const uint2 xv = *reinterpret_cast<const uint2*>(&s_x[24u + g][u]);
-            mma_m16n8k16_f16_sm80(d3, w0, w1, w2, w3, xv.x, xv.y);
+            detail::mma_m16n8k16_f16(d3, w0, w1, w2, w3, xv.x, xv.y);
         }
     };
     auto step_hi = [&](uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t u) {
         {
             const uint2 xv = *(reinterpret_cast<const uint2*>(&s_x[g][u]) + 1);
-            mma_m16n8k16_f16_sm80(d0, w0, w1, w2, w3, xv.x, xv.y);
+            detail::mma_m16n8k16_f16(d0, w0, w1, w2, w3, xv.x, xv.y);
         }
         if constexpr (N_TILES >= 2) {
             const uint2 xv = *(reinterpret_cast<const uint2*>(&s_x[8u + g][u]) + 1);
-            mma_m16n8k16_f16_sm80(d1, w0, w1, w2, w3, xv.x, xv.y);
+            detail::mma_m16n8k16_f16(d1, w0, w1, w2, w3, xv.x, xv.y);
         }
         if constexpr (N_TILES >= 3) {
             const uint2 xv = *(reinterpret_cast<const uint2*>(&s_x[16u + g][u]) + 1);
-            mma_m16n8k16_f16_sm80(d2, w0, w1, w2, w3, xv.x, xv.y);
+            detail::mma_m16n8k16_f16(d2, w0, w1, w2, w3, xv.x, xv.y);
         }
         if constexpr (N_TILES >= 4) {
             const uint2 xv = *(reinterpret_cast<const uint2*>(&s_x[24u + g][u]) + 1);
-            mma_m16n8k16_f16_sm80(d3, w0, w1, w2, w3, xv.x, xv.y);
+            detail::mma_m16n8k16_f16(d3, w0, w1, w2, w3, xv.x, xv.y);
         }
     };
 

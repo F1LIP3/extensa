@@ -859,6 +859,7 @@ bool nvfp4_experts_batch_grouped_wide(const uint8_t* const* unique_slots_dev,
 
 namespace {
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 struct WideQ6Block256Pod {
     uint8_t lo[128];
     uint8_t hi[64];
@@ -880,6 +881,7 @@ __device__ __forceinline__ uint32_t wide_fp8_pair_to_f16x2_u32(uint32_t b0, uint
                                       __half(fp8_e4m3_to_halfraw(static_cast<uint8_t>(b1))));
     return *reinterpret_cast<const uint32_t*>(&h2);
 }
+#endif
 
 template <int N_TILES, bool IsQ6256, uint32_t SplitK = 1u>
 __global__ void __launch_bounds__(128)
@@ -1200,10 +1202,3 @@ bool hc_up_silu_mix_wide(const Fp8Matrix& up,
 }
 
 }  // namespace extensa::ops
-
-// Single-model --models=qwen4_moe builds do not enable the mistral5-owned q6_b32 ops_group;
-// compile gemv_q6_verify_tc_b32 / gemv_bf16_verify_tc_b32 here so single-model builds also
-// get single-weight-read B=9..32 Q6/BF16 dense verify with zero duplicated kernel code.
-#if !defined(EXTENSA_OPS_Q6_B32)
-#include "gemv_q6_batch32.cu"
-#endif

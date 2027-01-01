@@ -856,6 +856,7 @@ private:
     static constexpr uint32_t kMaxLogitsRows = 8;  // SAM V=9..32 uses fused argmax (never touches d_logits_!)
     static constexpr uint32_t kMaxDraftRows = 16;  // >= DFlash2 block_size-1 upper bound (dflash2.cpp:69)
     uint32_t verify_window_cap_{16u};              // Allocated verify stride: 32 on all-VRAM, 16 on hybrid (0 B 8 GB tax)
+    uint32_t idx_scores_rows_{kMaxLogitsRows};     // Allocated rows in d_idx_scores_static_: 32 on all-VRAM+drafter, 8 on hybrid
     uint32_t wide_verify_max_{kMaxVerifyWindow};   // EXTENSA_WIDE_VERIFY_MAX cap [8..32]
     uint64_t gdn_state_layer_stride_elems_{0};
     std::array<uint8_t*, kMaxVerifyWindow - 1> d_verify_idx_tail_snaps_{};
@@ -893,19 +894,20 @@ private:
     uint32_t* d_num_unique_hits_{nullptr};
     bool device_expert_map_dirty_{true};
 
-    // Batched chunk/verify scratch (allocated inside runtime_vram_, up to kMaxPrefillBatch=16 tokens)
+    // Batched chunk/verify scratch (allocated inside runtime_vram_, sized by chunk_batch_cap:
+    // 16 on hybrid GPUs, 32 on all-VRAM GPUs with a drafter).
     static constexpr uint32_t kMaxPrefillBatch = 16;
     // Non-verify chunked prefill/decode width (forward_chunk callers in engine_prefill*.cpp only).
-    // Every forward_chunk buffer is sized by kMaxPrefillBatch (d_b_*, d_b_moe_inter_,
-    // h_b_* pinned slices, resolve_and_run_moe_batch hit/miss tables) or kMaxVerifyWindow (d_idx_cells_), both 16.
+    // On hybrid GPUs every forward_chunk buffer is sized by kMaxPrefillBatch (16); on all-VRAM GPUs
+    // with a drafter linear verify widens chunk_batch_cap = verify_window_cap_ = 32 (0 B delta on 8 GB).
     // Kernels with a hard B <= 8 limit (Q6 TC GEMV tiles, hc_read_fused_q6_fp8_batch, QSA radix/GVR selects,
-    // moe_router_top8_gate_q8_plan_batch, decode graphs) are either tiled in 8-row slices by forward_chunk or
-    // gated on batch <= 8 with a generic fallback; this is the same path the 16-token verify window already runs.
+    // moe_router_top8_gate_q8_plan_batch) are dispatched to wide B=9..32 kernels (gemv_q6_batch32 /
+    // gemv_moe_nvfp4_wide) or tiled in 8-row slices when batch > 8.
     // Non-verify forward_chunk only computes last-row logits, so kMaxLogitsRows (8) and the B <= 8
-    // gemv_q6_lmhead_topk_batch cap (verify-only) are untouched. kMaxVerifyWindow stays independent.
+    // gemv_q6_lmhead_topk_batch cap (verify-only) are untouched. kMaxVerifyWindow (32) stays independent.
     static constexpr uint32_t kMaxDecodeChunk = 16;
     static_assert(kMaxDecodeChunk <= kMaxPrefillBatch, "forward_chunk scratch is sized by kMaxPrefillBatch");
-    uint16_t* d_x_bf16_scratch_{nullptr};  // 16 x 8192 BF16 (also reused for NVFP4 x_f16)
+    uint16_t* d_x_bf16_scratch_{nullptr};  // chunk_batch_cap x 8192 BF16 (also reused for NVFP4 x_f16)
     uint16_t* d_b_emb_bf16_{nullptr};      // 32 x 2048 BF16
     uint8_t* d_b_ple_fp8_{nullptr};        // 32 x 2048 FP8
     float* d_b_R_{nullptr};                // 32 x 8192

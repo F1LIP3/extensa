@@ -772,14 +772,18 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     // Linear wide verify allocates 32-token scratch ONLY on all-VRAM GPUs with a drafter;
     // hybrid / 8 GB GPUs stay at 16-token stride (0 bytes extra VRAM!).
     verify_window_cap_ = (shared_.drafter != nullptr && will_all_vram) ? kMaxVerifyWindow : 16u;
-    const uint32_t idx_scores_rows = (shared_.drafter != nullptr && will_all_vram) ? verify_window_cap_ : kMaxLogitsRows;
+    idx_scores_rows_ = (shared_.drafter != nullptr && will_all_vram) ? verify_window_cap_ : kMaxLogitsRows;
     const uint64_t idx_scores_bytes =
-        align_up(static_cast<uint64_t>(idx_scores_rows) * d_idx_scores_static_cap_blocks_ * sizeof(float), 256);
+        align_up(static_cast<uint64_t>(idx_scores_rows_) * d_idx_scores_static_cap_blocks_ * sizeof(float), 256);
     const uint32_t chunk_batch_cap = std::max<uint32_t>(kMaxPrefillBatch, verify_window_cap_);
     const uint64_t verify_gdn_qkv_bytes = vram_reclaim_
         ? 0ull
         : align_up(static_cast<uint64_t>(S::kNumGdnLayers) * verify_window_cap_ * S::kGdnQkvDim * sizeof(float), 256);
-    const uint64_t verify_misc_bytes = vram_reclaim_ ? (640ull << 10) : (512ull << 10);
+    const uint64_t verify_qsa_idx_k_extra = (verify_window_cap_ > 16u)
+        ? (align_up(static_cast<uint64_t>(S::kNumQsaLayers) * (verify_window_cap_ - 16u) * S::kIdxHeadDim * sizeof(float), 256) +
+           align_up(static_cast<uint64_t>(verify_window_cap_ - 16u) * sizeof(int32_t), 256))
+        : 0ull;
+    const uint64_t verify_misc_bytes = (vram_reclaim_ ? (640ull << 10) : (512ull << 10)) + verify_qsa_idx_k_extra;
     const uint64_t verify_extra_bytes = shared_.drafter ? (
         (verify_window_cap_ - 1u) * align_up(idx_tail_total, 256) +
         align_up(static_cast<uint64_t>(S::kNumGdnLayers) * verify_window_cap_ * S::kGdnQkvDim * sizeof(float), 256) +
@@ -789,8 +793,32 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         logits_bytes +
         pcie_stage_bytes +
         verify_misc_bytes) : logits_bytes;
-    // Exact scratch sizing (~4.68 MiB non-verify scratch at B=16; +2.75 MiB when all-VRAM widens to B=32).
-    const uint64_t wide_b_extra = (chunk_batch_cap > 16u) ? (2816ull << 10) : 0ull;
+    // Exact B>16 chunk scratch delta (0 bytes on hybrid / 8 GB GPUs where chunk_batch_cap == 16):
+    // sums every allocation that scales with chunk_batch_cap plus 64 KiB alignment margin.
+    uint64_t wide_b_extra = 0ull;
+    if (chunk_batch_cap > 16u) {
+        const uint64_t d = chunk_batch_cap - 16u;
+        wide_b_extra += align_up(d * (S::kIdxBudget + 16u) * sizeof(int32_t), 256);   // d_idx_cells_
+        wide_b_extra += align_up(d * S::kTopK * S::kMoeInter * sizeof(float), 256);   // d_b_moe_inter_
+        wide_b_extra += align_up(d * S::kHcStreamDim * sizeof(uint16_t), 256);        // d_x_bf16_scratch_
+        wide_b_extra += align_up(d * S::kHiddenSize * sizeof(uint16_t), 256);         // d_b_emb_bf16_
+        wide_b_extra += align_up(d * S::kPleEmbedDim, 256);                           // d_b_ple_fp8_
+        wide_b_extra += 3u * align_up(d * S::kHcStreamDim * sizeof(float), 256);      // d_b_{R,xn,hc_gate}_
+        wide_b_extra += align_up(d * S::kHcLowRank * sizeof(float), 256);             // d_b_hc_lo_
+        wide_b_extra += align_up(d * S::kHcCount * sizeof(float), 256);               // d_b_hc_inject_
+        wide_b_extra += 3u * align_up(d * S::kHiddenSize * sizeof(float), 256);       // d_b_{mixed,block_out,tmp2048}_
+        wide_b_extra += align_up(d * S::kGdnValDim * sizeof(float), 256);             // d_b_tmp4096_
+        const uint64_t tmp8_new = std::max<uint64_t>(static_cast<uint64_t>(chunk_batch_cap) * S::kHcStreamDim, 262144ull);
+        const uint64_t tmp8_old = std::max<uint64_t>(16ull * S::kHcStreamDim, 262144ull);
+        wide_b_extra += align_up((tmp8_new - tmp8_old) * sizeof(float), 256);
+        const uint64_t tmp5_new = std::max<uint64_t>(static_cast<uint64_t>(chunk_batch_cap) * S::kIdxProjOut, 16384ull);
+        const uint64_t tmp5_old = std::max<uint64_t>(16ull * S::kIdxProjOut, 16384ull);
+        wide_b_extra += align_up((tmp5_new - tmp5_old) * sizeof(float), 256);
+        wide_b_extra += align_up(d * S::kNumExperts * sizeof(float), 256);            // d_b_small_a_
+        wide_b_extra += align_up(d * S::kGdnValHeads * sizeof(float), 256);           // d_b_small_b_
+        wide_b_extra += 4u * align_up(d * S::kTopK * sizeof(const uint8_t*), 256);    // router ids/weights/slots/hits
+        wide_b_extra += (64ull << 10);                                                // alignment headroom
+    }
     const uint64_t base_scratch_bytes = (vram_reclaim_ ? (4992ull << 10) : (6656ull << 10)) + wide_b_extra;
     // The expert cache is sized after the runtime arena. Budget from the same
     // estimate as the flat path, then require actual capacity before allocating.
@@ -922,7 +950,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_qsa_q_ = alloc_f32(S::kQsaQDim);
     d_qsa_attn_ = alloc_f32(S::kQsaQDim);
     d_idx_qk_ = alloc_f32(S::kIdxProjOut);
-    d_idx_scores_static_ = alloc_f32(static_cast<uint64_t>(idx_scores_rows) * d_idx_scores_static_cap_blocks_);
+    d_idx_scores_static_ = alloc_f32(static_cast<uint64_t>(idx_scores_rows_) * d_idx_scores_static_cap_blocks_);
     d_idx_scores_ = d_idx_scores_static_;
     d_idx_scores_cap_blocks_ = d_idx_scores_static_cap_blocks_;
     d_idx_scores_borrowed_slots_ = 0u;
@@ -1100,11 +1128,17 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_b_hit_weights_ = alloc_f32(static_cast<uint64_t>(chunk_batch_cap) * S::kTopK);
     d_b_q8_pkt_ = static_cast<uint8_t*>(
         dev_.runtime_vram.alloc(static_cast<uint64_t>(kMaxDecodeChunk) * (S::kHiddenSize >> 4) * 24u, 256));
-    if (!d_b_q8_pkt_) {
+    if (!d_b_q8_pkt_ || !d_b_hit_weights_ || !d_b_slot_ptrs_ || !d_b_router_weights_ || !d_b_router_ids_ ||
+        !d_b_small_b_ || !d_b_small_a_ || !d_b_tmp512_c_ || !d_b_tmp512_b_ || !d_b_tmp512_ ||
+        !d_b_tmp2048_ || !d_b_tmp4096_ || !d_b_tmp8192_ || !d_b_block_out_ || !d_b_mixed_ ||
+        !d_b_hc_inject_ || !d_b_hc_gate_ || !d_b_hc_lo_ || !d_b_xn_ || !d_b_R_ ||
+        !d_b_ple_fp8_ || !d_b_emb_bf16_ || !d_x_bf16_scratch_ || !d_idx_cells_ || !d_idx_scores_static_ ||
+        dev_.runtime_vram.used() > dev_.runtime_vram.capacity()) {
         err = "runtime_vram_ arena exhausted during init (used=" + std::to_string(dev_.runtime_vram.used()) +
               ", cap=" + std::to_string(dev_.runtime_vram.capacity()) + ")";
         return false;
     }
+    EXTENSA_ASSERT(dev_.runtime_vram.used() <= dev_.runtime_vram.capacity());
 
     // 4. Small pinned host block (decode + B=32 batch buffers + 4-slot async LRFU promo ring = ~7.8 MiB)
     constexpr uint64_t kPinnedScratchBytes = 1ull << 20;

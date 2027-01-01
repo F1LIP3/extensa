@@ -87,7 +87,7 @@ static_assert(sizeof(VerifyAcceptParams) == 224u, "VerifyAcceptParams layout dri
 // idx_k_ln      : indexer K RMSNorm gamma for this layer (w_->layers[l].idx_k_ln).
 // idx_tail      : this layer's 3x128 float indexer tail (d_idx_tail_[qsa_i]).
 // saved_idx_k   : this layer's saved raw indexer-K verify rows
-//                 (d_verify_qsa_idx_k_ + qsa_i * kMaxVerifyWindow * kIdxHeadDim).
+//                 (d_verify_qsa_idx_k_ + qsa_i * verify_window_cap_ * kIdxHeadDim).
 struct alignas(16) QsaLayerCommitDesc {
     QsaKvView kv{};
     const float* idx_k_ln{nullptr};

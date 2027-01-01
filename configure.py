@@ -260,7 +260,7 @@ MODEL_SOURCES = {
         "define": "EXTENSA_MODEL_MISTRAL5=1",
     },
     "qwen4_moe": {
-        "ops_groups": ["core_dense", "nvfp4_moe"],
+        "ops_groups": ["core_dense", "nvfp4_moe", "q6_b32"],
         "cxx": [
             "src/models/qwen4_moe/config.cpp",
             "src/models/qwen4_moe/weights.cpp",

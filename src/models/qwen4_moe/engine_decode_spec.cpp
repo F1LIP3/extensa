@@ -262,10 +262,17 @@ bool Qwen4Engine::spec_phase_draft(SpecStepState& s, std::string& err) {
             grammar_forced_tail_start = 0u;
         }
     }
+    // Pre-grow KV pages for the widest possible verify window BEFORE evaluating all_vram_now:
+    // if crossing >128K ctx or spilling KV carves expert slots out of all-VRAM mode, we observe
+    // the drop here and clamp max_wide_cap <= kMaxPrefillBatch (16) cleanly (zero hybrid abort!).
+    const uint32_t max_possible_wide = std::min<uint32_t>({verify_window_cap_, wide_verify_max_, max_new_tokens, rem_ctx});
+    if (max_possible_wide > kMaxPrefillBatch && active_expert_slots_ >= S::kTotalExperts) {
+        if (!ensure_kv_pages(static_cast<uint32_t>(seq_.pos) + max_possible_wide, err)) return false;
+    }
     const bool all_vram_now = (active_expert_slots_ >= S::kTotalExperts &&
                                free_slot_cursor_ >= S::kTotalExperts && shared_.w->sc6_outlier_count == 0u);
     const uint32_t max_wide_cap = std::min<uint32_t>(
-        all_vram_now ? verify_window_cap_ : std::min<uint32_t>(verify_window_cap_, 16u), wide_verify_max_);
+        all_vram_now ? verify_window_cap_ : std::min<uint32_t>(verify_window_cap_, kMaxPrefillBatch), wide_verify_max_);
     if (!ngram_hit && !constrained_active && !has_rep_pen && max_V >= 4u && seq_.history_tokens.size() >= 12u) {
         const size_t n = seq_.history_tokens.size();
         const bool is_stoch_req = (params.temperature > 0.0f);

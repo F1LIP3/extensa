@@ -29,14 +29,14 @@ struct UnifiedSpecGraphInputs {
     bool stoch_dists_ready;         // !has_stochastic_draft || the GPU stochastic selector produced dists
     bool gdn_fp16_state;            // FP16 GDN state (f16 / f16_inline fold variants only)
     bool dynamic_rope;             // nonzero multimodal RoPE delta is a captured scalar
-    uint32_t eff_k;                 // stochastic target top-k (kMaxVerifyWindow <= 16 window)
+    uint32_t eff_k;                 // stochastic target top-k (unified spec graph uses V <= 16 window)
     uint32_t V;                     // verify window size V_A + V_B
 };
 bool unified_spec_graph_eligible(const UnifiedSpecGraphInputs& in);
 
 // Pure-host fill of one host-pinned VerifyAcceptParams from the round state. Mirrors the scalars
 // the legacy greedy host loop / verify_accept_stochastic_batch_ex call receive, so the spec-fold
-// kernels reproduce them bit-exactly. verify_ids holds kMaxVerifyWindow (16) int32 entries.
+// kernels reproduce them bit-exactly. verify_ids holds 16 int32 entries (unified spec graph V <= 16).
 void unified_spec_fill_params(kernels::VerifyAcceptParams& p,
                               uint64_t seed,
                               int32_t base_pos,
