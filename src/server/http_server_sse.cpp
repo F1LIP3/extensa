@@ -120,7 +120,9 @@ std::string capability_fields(const ServeEngineStats& stats) {
     const auto cap = number(stats.kv_vram_cap_pages);
     return R"(,"kv_vram_cap_pages":)" + cap +
            R"(,"capabilities":{"version":1,"kv_vram_cap_pages":)" + cap +
-           R"(,"kv_page_tokens":)" + number(stats.kv_page_tokens) + "}";
+           R"(,"kv_page_tokens":)" + number(stats.kv_page_tokens) +
+           R"(,"io_cap":)" + std::to_string(kMaxQueuedConnections) +
+           R"(,"gpu_cap":)" + std::to_string(kMaxQueuedConnections) + "}";
 }
 
 std::string format_double_fixed(double v, int prec) {
@@ -154,34 +156,44 @@ std::string metrics_extra_json(size_t io_depth, size_t gpu_depth) {
     out += format_double_fixed(pa.pf_sec_ewma, 3);
     out += ",\"pf_sec_max\":";
     out += format_double_fixed(pa.pf_sec_max, 3);
+    out += ",\"pf_sec_max_t\":";
+    out += format_double_fixed(pa.pf_sec_max_t, 0);
     out += ",\"pf_tps_ewma\":";
     out += format_double_fixed(pa.pf_tps_ewma, 1);
     out += ",\"pf_tps_max\":";
     out += format_double_fixed(pa.pf_tps_max, 1);
+    out += ",\"pf_tps_max_t\":";
+    out += format_double_fixed(pa.pf_tps_max_t, 0);
     out += ",\"ttft_ewma\":";
     out += format_double_fixed(pa.ttft_sec_ewma, 3);
     out += ",\"ttft_max\":";
     out += format_double_fixed(pa.ttft_sec_max, 3);
+    out += ",\"ttft_max_t\":";
+    out += format_double_fixed(pa.ttft_sec_max_t, 0);
     out += ",\"dec_sec_ewma\":";
     out += format_double_fixed(pa.dec_sec_ewma, 3);
     out += ",\"dec_sec_max\":";
     out += format_double_fixed(pa.dec_sec_max, 3);
+    out += ",\"dec_sec_max_t\":";
+    out += format_double_fixed(pa.dec_sec_max_t, 0);
     out += ",\"dec_tps_ewma\":";
     out += format_double_fixed(pa.dec_tps_ewma, 1);
     out += ",\"dec_tps_max\":";
     out += format_double_fixed(pa.dec_tps_max, 1);
+    out += ",\"dec_tps_max_t\":";
+    out += format_double_fixed(pa.dec_tps_max_t, 0);
     out += "},\"hw\":";
     if (hw.ok) {
         out += "{\"name\":\"";
         out += detail::json_escape(hw.gpu_name);
         out += "\",\"temp_c\":";
-        out += format_double_fixed(hw.temp_c, 1);
+        out += hw.temp_valid ? format_double_fixed(hw.temp_c, 1) : std::string("null");
         out += ",\"power_w\":";
         out += format_double_fixed(hw.power_w, 1);
         out += ",\"power_limit_w\":";
         out += format_double_fixed(hw.power_limit_w, 1);
         out += ",\"fan_pct\":";
-        out += std::to_string(hw.fan_pct);
+        out += hw.fan_valid ? std::to_string(hw.fan_pct) : std::string("null");
         out += ",\"util_gpu\":";
         out += std::to_string(hw.util_gpu);
         out += ",\"util_mem\":";
@@ -192,6 +204,12 @@ std::string metrics_extra_json(size_t io_depth, size_t gpu_depth) {
         out += std::to_string(hw.vram_used);
         out += ",\"vram_free\":";
         out += std::to_string(hw.vram_free);
+        out += ",\"throttle\":\"";
+        out += detail::json_escape(hw.throttle);
+        out += "\",\"pstate\":";
+        out += hw.pstate >= 0 ? std::to_string(hw.pstate) : std::string("null");
+        out += ",\"age_s\":";
+        out += format_double_fixed(hw.age_s, 1);
         out += "}";
     } else {
         out += "null";
@@ -204,7 +222,7 @@ std::string metrics_extra_json(size_t io_depth, size_t gpu_depth) {
         out += "{\"id\":\"";
         out += detail::json_escape(r.id);
         out += "\",\"t\":";
-        out += format_double_fixed(r.started_epoch, 0);
+        out += format_double_fixed(r.started_epoch, 1);
         out += ",\"p\":";
         out += std::to_string(r.prompt_tokens);
         out += ",\"c\":";
@@ -225,9 +243,20 @@ std::string metrics_extra_json(size_t io_depth, size_t gpu_depth) {
         out += detail::json_escape(r.finish);
         out += "\",\"o\":\"";
         out += r.outcome;
-        out += "\"}";
+        out += "\"";
+        if (!r.err.empty()) {
+            out += ",\"e\":\"";
+            out += detail::json_escape(r.err);
+            out += "\"";
+        }
+        out += "}";
     }
     out += "]";
+    out += ",\"wake\":{\"failures\":";
+    out += std::to_string(detail::wake_failures_count());
+    out += ",\"last_error\":\"";
+    out += detail::json_escape(detail::last_wake_error());
+    out += "\"}";
     return out;
 }
 
@@ -279,6 +308,11 @@ std::string format_metrics_json(const ServeEngine* eng, const ServerConfig& cfg,
     out += esc_model;
     out += "\",\"cuda_healthy\":";
     out += eng->is_cuda_healthy() ? "true" : "false";
+    if (!eng->is_cuda_healthy()) {
+        out += ",\"cuda_error\":\"";
+        out += detail::json_escape(eng->cuda_error_message());
+        out += "\"";
+    }
     out += ",\"max_ctx\":";
     out += std::to_string(cfg.max_ctx);
     out += ",\"host_pin_ratio\":";
@@ -588,6 +622,9 @@ void run_generation(socket_t fd,
                               ? 'c'
                               : (res.stop_reason == StopReasonKind::Error || res.prefill_failed) ? 'e'
                                                                                                  : 'o';
+            if (rec.outcome == 'e' && !res.err.empty()) {
+                rec.err = res.err.substr(0, 160);
+            }
             perf::record_request(rec);
         }
     } perf_guard{params.req_id, started_epoch, t_enter, t_first_tok, res};

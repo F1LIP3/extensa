@@ -598,9 +598,10 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
 def check_dashboard_literal_sizes():
     """Fail fast if a dashboard HTML literal would breach the MSVC C2026 token limit.
 
-    dashboard_html.hpp splits the page into exactly 3 R"EXTDASH(...)" literals; MSVC
+    dashboard_html.hpp splits the page into several R"EXTDASH(...)" literals; MSVC
     rejects a single literal token at ~16,380 chars (C2026), which Linux CI cannot see.
     Measure chars AND UTF-8 bytes here so every configure (local + CI) catches a breach.
+    The literal count grows with the page; each must stay under the limit.
     """
     path = Path(__file__).resolve().parent / "src" / "server" / "dashboard_html.hpp"
     if not path.exists():
@@ -608,9 +609,9 @@ def check_dashboard_literal_sizes():
     limit = 16380
     text = path.read_text(encoding="utf-8")
     literals = re.findall(r'R"EXTDASH\((.*?)\)EXTDASH"', text, re.DOTALL)
-    if len(literals) != 3:
-        sys.exit(f'Error: dashboard_html.hpp contains {len(literals)} R"EXTDASH(...)" literals, '
-                 "expected exactly 3 (the page is split for the MSVC C2026 token limit).")
+    if not literals:
+        sys.exit('Error: dashboard_html.hpp contains no R"EXTDASH(...)" literals '
+                 "(the page must be split into raw-string literals).")
     for i, lit in enumerate(literals, 1):
         n_chars, n_bytes = len(lit), len(lit.encode("utf-8"))
         if n_chars >= limit or n_bytes >= limit:

@@ -30,12 +30,20 @@ using DecodeStepFn = bool (*)(void* ctx, int32_t token, const SamplingParams& pa
                               const JsonGrammarRunner* grammar, ToolChoiceRunner* tool_choice);
 void set_decode_step_hook(const void* ctx, DecodeStepFn fn);
 
+// Bounded queue capacities shared by the IO accept loop and GPU work queue (http_server.cpp) and
+// exposed via /metrics capabilities so the dashboard can render capacity-aware saturation.
+inline constexpr size_t kMaxQueuedConnections = 64;
+inline constexpr size_t kMaxQueuedBodyBytes = 128ull << 20;  // Aggregate queued body cap (prevents 64x32 MiB DoS)
+
 namespace detail {
 
 // Server lifecycle state and monotonic request counter (owned by http_server.cpp).
 std::atomic<bool>& server_stop_flag();
 uint64_t next_request_seq();
 uint64_t total_requests_count();
+void note_wake_failure(const std::string& err);
+uint64_t wake_failures_count();
+std::string last_wake_error();
 
 // UTF-8, JSON, and string utilities (http_server_parse.cpp).
 std::string sanitize_utf8_for_json(std::string_view s);

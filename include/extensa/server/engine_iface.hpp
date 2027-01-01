@@ -83,6 +83,7 @@ struct ServeEngine {
                                              std::string&){nullptr};
     bool (*reset_fn)(void*, std::string&){nullptr};
     bool (*is_cuda_healthy_fn)(const void*){nullptr};
+    std::string (*cuda_error_message_fn)(const void*){nullptr};
     bool (*validate_image_fn)(const void*, RawImagePayload&, std::string&){nullptr};
     bool (*prefill_multimodal_raw_fn)(void*,
                                       const std::vector<int32_t>&,
@@ -119,6 +120,9 @@ struct ServeEngine {
     bool supports_vision() const { return prefill_multimodal_raw_fn != nullptr; }
     bool supports_idle_compact() const { return compact_prefix_fn != nullptr; }
     bool is_cuda_healthy() const { return is_cuda_healthy_fn ? is_cuda_healthy_fn(ctx) : true; }
+    std::string cuda_error_message() const {
+        return cuda_error_message_fn ? cuda_error_message_fn(ctx) : std::string();
+    }
     bool reset(std::string& err) { return reset_fn ? reset_fn(ctx, err) : true; }
     ServeEngineStats stats() const { return get_stats_fn(ctx); }
 
@@ -227,6 +231,7 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
         };
     }
     se.is_cuda_healthy_fn = [](const void*) { return extensa::cuda_is_healthy(); };
+    se.cuda_error_message_fn = [](const void*) { return extensa::cuda_fatal_error_message(); };
     se.get_stats_fn = [](const void* p) -> ServeEngineStats {
         const auto* e = static_cast<const EngineT*>(p);
         const auto& s = e->stats();

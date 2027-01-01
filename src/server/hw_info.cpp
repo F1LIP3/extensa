@@ -26,6 +26,8 @@ typedef int (*FnGetPowerLimit)(void*, unsigned*);
 typedef int (*FnGetFan)(void*, unsigned*);
 typedef int (*FnGetUtil)(void*, NvmlUtilization*);
 typedef int (*FnGetMemInfo)(void*, NvmlMemory*);
+typedef int (*FnGetClocksEventReasons)(void*, unsigned long long*);
+typedef int (*FnGetPerformanceState)(void*, unsigned*);
 
 struct Nvml {
     bool initialized{false};
@@ -38,6 +40,8 @@ struct Nvml {
     FnGetFan get_fan{nullptr};
     FnGetUtil get_util{nullptr};
     FnGetMemInfo get_mem_info{nullptr};
+    FnGetClocksEventReasons get_clocks_event_reasons{nullptr};
+    FnGetPerformanceState get_performance_state{nullptr};
 };
 
 Nvml g_nvml;
@@ -46,6 +50,9 @@ std::mutex g_hw_mu;
 HwSnapshot g_hw;
 std::chrono::steady_clock::time_point g_hw_last_refresh{};
 bool g_hw_refresh_valid{false};
+int g_hw_fail_streak{0};
+std::chrono::steady_clock::time_point g_hw_last_success{};
+bool g_hw_has_success{false};
 
 #ifdef _WIN32
 void* load_nvml_lib() { return reinterpret_cast<void*>(::LoadLibraryA("nvml.dll")); }
@@ -79,6 +86,10 @@ void nvml_load() {
     g_nvml.get_fan = reinterpret_cast<FnGetFan>(nvml_sym(lib, "nvmlDeviceGetFanSpeed"));
     g_nvml.get_util = reinterpret_cast<FnGetUtil>(nvml_sym(lib, "nvmlDeviceGetUtilizationRates"));
     g_nvml.get_mem_info = reinterpret_cast<FnGetMemInfo>(nvml_sym(lib, "nvmlDeviceGetMemoryInfo"));
+    g_nvml.get_clocks_event_reasons =
+        reinterpret_cast<FnGetClocksEventReasons>(nvml_sym(lib, "nvmlDeviceGetCurrentClocksEventReasons"));
+    g_nvml.get_performance_state =
+        reinterpret_cast<FnGetPerformanceState>(nvml_sym(lib, "nvmlDeviceGetPerformanceState"));
 }
 
 // Caller holds g_hw_mu.
@@ -87,21 +98,42 @@ void hw_refresh_locked() {
         g_nvml_tried = true;
         nvml_load();
     }
-    if (!g_nvml.initialized || !g_nvml.get_count || !g_nvml.get_handle) return;
+    // Count consecutive device-query failures. After 3, mark the snapshot unhealthy so a GPU
+    // that dropped off the bus mid-life is not served as live telemetry forever (stale-as-live).
+    const auto note_fail = [] {
+        if (++g_hw_fail_streak >= 3) g_hw.ok = false;
+    };
+    if (!g_nvml.initialized || !g_nvml.get_count || !g_nvml.get_handle) {
+        note_fail();
+        return;
+    }
     unsigned count = 0;
-    if (g_nvml.get_count(&count) != 0 || count == 0) return;
+    if (g_nvml.get_count(&count) != 0 || count == 0) {
+        note_fail();
+        return;
+    }
     void* dev = nullptr;
-    if (g_nvml.get_handle(0, &dev) != 0) return;
+    if (g_nvml.get_handle(0, &dev) != 0) {
+        note_fail();
+        return;
+    }
+    g_hw_fail_streak = 0;
     HwSnapshot s;
     s.ok = true;
     char name[128] = {0};
     if (g_nvml.get_name && g_nvml.get_name(dev, name, sizeof(name)) == 0) s.gpu_name = name;
     unsigned temp = 0;
-    if (g_nvml.get_temp && g_nvml.get_temp(dev, 0 /* NVML_TEMPERATURE_GPU */, &temp) == 0) s.temp_c = temp;
+    if (g_nvml.get_temp && g_nvml.get_temp(dev, 0 /* NVML_TEMPERATURE_GPU */, &temp) == 0) {
+        s.temp_c = temp;
+        s.temp_valid = true;
+    }
     unsigned pw = 0, pl = 0, fan = 0;
     if (g_nvml.get_power && g_nvml.get_power(dev, &pw) == 0) s.power_w = pw / 1000.0;
     if (g_nvml.get_power_limit && g_nvml.get_power_limit(dev, &pl) == 0) s.power_limit_w = pl / 1000.0;
-    if (g_nvml.get_fan && g_nvml.get_fan(dev, &fan) == 0) s.fan_pct = fan;
+    if (g_nvml.get_fan && g_nvml.get_fan(dev, &fan) == 0) {
+        s.fan_pct = fan;
+        s.fan_valid = true;
+    }
     NvmlUtilization u{};
     if (g_nvml.get_util && g_nvml.get_util(dev, &u) == 0) {
         s.util_gpu = u.gpu;
@@ -113,7 +145,31 @@ void hw_refresh_locked() {
         s.vram_used = m.used;
         s.vram_free = m.free;
     }
+    // Decode clocks-throttle reasons. Only the concerning bits are surfaced; idle, app-clock,
+    // sync-boost and display-clock bits are normal and left out. Bit values per nvml.h:
+    // SW power cap 0x4, HW slowdown 0x8, SW thermal 0x20, HW thermal 0x40, HW power brake 0x80.
+    if (g_nvml.get_clocks_event_reasons) {
+        unsigned long long mask = 0;
+        if (g_nvml.get_clocks_event_reasons(dev, &mask) == 0 && mask != 0) {
+            std::string t;
+            const auto add = [&t](const char* label) {
+                if (!t.empty()) t += ", ";
+                t += label;
+            };
+            if (mask & 0x60ull) add("thermal");       // SW (0x20) or HW (0x40) thermal slowdown
+            if (mask & 0x04ull) add("sw power cap");  // driver holding clocks under the power limit
+            if (mask & 0x80ull) add("hw power brake");
+            if (mask & 0x08ull) add("hw slowdown");
+            s.throttle = t;
+        }
+    }
+    if (g_nvml.get_performance_state) {
+        unsigned ps = 0;
+        if (g_nvml.get_performance_state(dev, &ps) == 0 && ps <= 8) s.pstate = static_cast<int>(ps);
+    }
     g_hw = s;
+    g_hw_last_success = std::chrono::steady_clock::now();
+    g_hw_has_success = true;
 }
 
 }  // namespace
@@ -126,7 +182,11 @@ HwSnapshot hw_snapshot() {
         g_hw_last_refresh = std::chrono::steady_clock::now();
         g_hw_refresh_valid = true;
     }
-    return g_hw;
+    HwSnapshot out = g_hw;
+    if (out.ok && g_hw_has_success) {
+        out.age_s = std::chrono::duration<double>(now - g_hw_last_success).count();
+    }
+    return out;
 }
 
 }  // namespace extensa::server

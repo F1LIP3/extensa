@@ -18,6 +18,9 @@ struct PerfAgg {
     double ttft_sec_ewma{0}, ttft_sec_max{0};
     double dec_sec_ewma{0}, dec_sec_max{0};
     double dec_tps_ewma{0}, dec_tps_max{0};
+    // Epoch seconds when each running max was last observed (0 = never set). Lets the dashboard
+    // age stale maxima instead of presenting a 51-minute-old peak as if it were current.
+    double pf_sec_max_t{0}, pf_tps_max_t{0}, ttft_sec_max_t{0}, dec_sec_max_t{0}, dec_tps_max_t{0};
 };
 
 struct ReqRecord {
@@ -28,6 +31,7 @@ struct ReqRecord {
     double pf_tps{0};                                   // uncached prompt tokens / prefill_sec
     double dec_tps{0};
     std::string finish;
+    std::string err;  // truncated failure reason (outcome 'e'); empty otherwise
     char outcome{'o'};  // o=ok c=cancelled e=errored
 };
 

@@ -38,6 +38,9 @@ namespace {
 
 std::atomic<bool> g_stop{false};
 std::atomic<uint64_t> g_req_seq{0};
+std::atomic<uint64_t> g_wake_failures{0};
+std::mutex g_wake_err_mu;
+std::string g_last_wake_error;
 
 void on_stop_signal() {
     g_stop.store(true, std::memory_order_relaxed);
@@ -174,6 +177,21 @@ uint64_t total_requests_count() {
     return g_req_seq.load(std::memory_order_relaxed);
 }
 
+void note_wake_failure(const std::string& err) {
+    g_wake_failures.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_wake_err_mu);
+    g_last_wake_error = err;
+}
+
+uint64_t wake_failures_count() {
+    return g_wake_failures.load(std::memory_order_relaxed);
+}
+
+std::string last_wake_error() {
+    std::lock_guard<std::mutex> lk(g_wake_err_mu);
+    return g_last_wake_error;
+}
+
 }  // namespace detail
 
 void request_server_stop() {
@@ -229,8 +247,6 @@ int run_openai_server(const ServerHooks& hooks,
         }
     }
 
-    constexpr size_t kMaxQueuedConnections = 64u;
-    constexpr size_t kMaxQueuedBodyBytes = 128ull << 20;  // Aggregate queued body cap (prevents 64x32 MiB DoS)
     constexpr size_t kReaderThreads = 4u;
     BoundedQueue<socket_t> io_queue(kMaxQueuedConnections);
     BoundedQueue<ParsedWorkItem> gpu_queue(kMaxQueuedConnections, kMaxQueuedBodyBytes);
@@ -435,6 +451,7 @@ int run_openai_server(const ServerHooks& hooks,
                 const size_t body_bytes = req.body.size();
                 const auto gp = gpu_queue.push(ParsedWorkItem{cfd, std::move(req)}, body_bytes);
                 if (gp == BoundedQueue<ParsedWorkItem>::PushStatus::Full) {
+                    perf::record_reject();
                     detail::send_error_response(cfd, is_anthropic_path, 503, "Service Unavailable",
                                                 "overloaded_error", "server request queue full", cfg.cors_origin);
                     compat::close_socket(cfd);
@@ -641,6 +658,7 @@ int run_openai_server(const ServerHooks& hooks,
                 continue;
             }
             if (!eng) {
+                detail::note_wake_failure(wake_err.empty() ? "engine unavailable" : wake_err);
                 detail::send_error_response(cfd, is_anthropic_path, 503, "Service Unavailable",
                                             is_anthropic_path ? "overloaded_error" : "server_error",
                                             wake_err.empty() ? "engine unavailable" : wake_err, cfg.cors_origin);
