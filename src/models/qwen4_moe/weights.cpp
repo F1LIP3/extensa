@@ -955,12 +955,6 @@ struct DenseLoadTask {
     float** dst_f32{nullptr};
 };
 
-struct CopySpan {
-    uint64_t file_off;
-    uint8_t* dst;
-    uint64_t nbytes;
-};
-
 struct RawAlignedBuf {
     uint8_t* ptr{nullptr};
     uint64_t cap{0};
@@ -1002,193 +996,6 @@ struct RawAlignedBuf {
         }
     }
 };
-
-// High-throughput multi-threaded O_DIRECT shard reader (with automatic buffered pread / mmap fallback).
-// Saturates PCIe Gen4 NVMe (~5.3 GB/s) with 0 OS page-cache bloat and handles arbitrary unaligned tensor offsets.
-bool read_spans_parallel(SafeTensorsArchive& ar,
-                         uint32_t shard_index,
-                         bool allow_direct,
-                         std::vector<CopySpan>& spans,
-                         uint32_t num_threads,
-                         std::string& err) {
-    if (spans.empty()) return true;
-    std::sort(spans.begin(), spans.end(), [](const CopySpan& a, const CopySpan& b) {
-        return a.file_off < b.file_off;
-    });
-
-#ifdef _WIN32
-    (void) allow_direct;
-    if (!ar.map_shard(shard_index, err, /*willneed=*/true)) return false;
-    const uint8_t* const sbase = ar.shards()[shard_index].mapped;
-    constexpr size_t kChunkOps = 64;
-    std::atomic<size_t> next_i{0};
-    const uint32_t nt = std::min<uint32_t>(num_threads, static_cast<uint32_t>((spans.size() + kChunkOps - 1u) / kChunkOps));
-    if (nt <= 1u) {
-        for (const auto& sp : spans) std::memcpy(sp.dst, sbase + sp.file_off, static_cast<size_t>(sp.nbytes));
-    } else {
-        std::vector<std::thread> ws;
-        ws.reserve(nt);
-        for (uint32_t ti = 0; ti < nt; ++ti) {
-            ws.emplace_back([&]() {
-                while (true) {
-                    const size_t b = next_i.fetch_add(kChunkOps, std::memory_order_relaxed);
-                    if (b >= spans.size()) break;
-                    const size_t e = std::min(b + kChunkOps, spans.size());
-                    for (size_t i = b; i < e; ++i) {
-                        std::memcpy(spans[i].dst, sbase + spans[i].file_off, static_cast<size_t>(spans[i].nbytes));
-                    }
-                }
-            });
-        }
-        for (auto& w : ws) w.join();
-    }
-    ar.unmap_shard(shard_index, /*evict_page_cache=*/false);
-    return true;
-#else
-    const auto& shard = ar.shards()[shard_index];
-    const uint64_t file_size = shard.file_size;
-    int fd_direct = -1;
-    if (allow_direct) {
-        fd_direct = ::open(shard.path.c_str(), O_RDONLY | O_DIRECT);
-    }
-    const bool using_direct = (fd_direct >= 0);
-    const int fd_buf = shard.fd;
-
-    // Coalesce spans into segments (merging gaps <= 4 MiB) and slice into 4 MiB 4096-aligned I/O chunks.
-    constexpr uint64_t kAlign = 4096ull;
-    constexpr uint64_t kChunk = 4ull << 20;
-    constexpr uint64_t kMergeGap = 4ull << 20;
-
-    std::vector<std::pair<uint64_t, uint64_t>> segs;
-    {
-        uint64_t cs = spans[0].file_off;
-        uint64_t ce = spans[0].file_off + spans[0].nbytes;
-        for (size_t i = 1; i < spans.size(); ++i) {
-            const uint64_t ns = spans[i].file_off;
-            const uint64_t ne = ns + spans[i].nbytes;
-            if (ns <= ce + kMergeGap) {
-                if (ne > ce) ce = ne;
-            } else {
-                segs.emplace_back(cs, ce);
-                cs = ns;
-                ce = ne;
-            }
-        }
-        segs.emplace_back(cs, ce);
-    }
-
-    struct ChunkJob {
-        uint64_t off;
-        uint64_t len;
-        size_t first_span;
-    };
-    std::vector<ChunkJob> jobs;
-    size_t si = 0;
-    for (const auto& [ss, se] : segs) {
-        const uint64_t as = ss & ~(kAlign - 1ull);
-        const uint64_t ae = std::min(file_size, align_up(se, kAlign));
-        for (uint64_t off = as; off < ae; off += kChunk) {
-            const uint64_t len = std::min(kChunk, ae - off);
-            while (si < spans.size() && spans[si].file_off + spans[si].nbytes <= off) ++si;
-            jobs.push_back(ChunkJob{off, len, si});
-        }
-    }
-
-    const uint32_t nt = std::min<uint32_t>(std::min<uint32_t>(num_threads, 6u),
-                                           std::max<uint32_t>(1u, static_cast<uint32_t>(jobs.size())));
-    std::atomic<size_t> next_job{0};
-    std::atomic<bool> failed{false};
-    std::string first_err;
-    std::atomic<bool> err_taken{false};
-    auto set_err = [&](const std::string& msg) {
-        if (!err_taken.exchange(true, std::memory_order_acq_rel)) first_err = msg;
-        failed.store(true, std::memory_order_release);
-    };
-
-    auto worker = [&]() {
-        void* raw = nullptr;
-        if (::posix_memalign(&raw, kAlign, kChunk) != 0 || !raw) {
-            set_err("posix_memalign failed for shard reader");
-            return;
-        }
-        auto* buf = static_cast<uint8_t*>(raw);
-        while (!failed.load(std::memory_order_relaxed)) {
-            const size_t ji = next_job.fetch_add(1, std::memory_order_relaxed);
-            if (ji >= jobs.size()) break;
-            const auto& job = jobs[ji];
-            const uint64_t expect = std::min(job.len, file_size - job.off);
-            uint64_t got = 0;
-            bool ok = true;
-            if (using_direct) {
-                const uint64_t req = align_up(expect, kAlign);
-                while (got < expect) {
-                    const uint64_t rem_req = (req > got) ? (req - got) : kAlign;
-                    const ssize_t n = ::pread(fd_direct, buf + got, static_cast<size_t>(rem_req),
-                                              static_cast<off_t>(job.off + got));
-                    if (n > 0) {
-                        got += static_cast<uint64_t>(n);
-                        continue;
-                    }
-                    if (n < 0 && errno == EINTR) continue;
-                    ok = false;
-                    break;
-                }
-            } else {
-                ok = false;
-            }
-            if (!ok) {
-                // Fallback to buffered pread on fd_buf (e.g. non-O_DIRECT filesystem or EINVAL at EOF).
-                got = 0;
-                while (got < expect) {
-                    const ssize_t n = ::pread(fd_buf, buf + got, static_cast<size_t>(expect - got),
-                                              static_cast<off_t>(job.off + got));
-                    if (n > 0) {
-                        got += static_cast<uint64_t>(n);
-                        continue;
-                    }
-                    if (n < 0 && errno == EINTR) continue;
-                    set_err("pread failed on " + shard.path + ": " + std::strerror(errno));
-                    std::free(raw);
-                    return;
-                }
-            }
-            const uint64_t got_end = job.off + std::min(got, expect);
-            for (size_t i = job.first_span; i < spans.size(); ++i) {
-                const auto& sp = spans[i];
-                if (sp.file_off >= got_end) break;
-                const uint64_t sp_end = sp.file_off + sp.nbytes;
-                if (sp_end <= job.off) continue;
-                const uint64_t ov_s = std::max(job.off, sp.file_off);
-                const uint64_t ov_e = std::min(got_end, sp_end);
-                std::memcpy(sp.dst + (ov_s - sp.file_off), buf + (ov_s - job.off),
-                            static_cast<size_t>(ov_e - ov_s));
-            }
-        }
-        std::free(raw);
-    };
-
-    if (nt <= 1u) {
-        worker();
-    } else {
-        std::vector<std::thread> ws;
-        ws.reserve(nt);
-        for (uint32_t ti = 0; ti < nt; ++ti) ws.emplace_back(worker);
-        for (auto& w : ws) w.join();
-    }
-
-    if (fd_direct >= 0) ::close(fd_direct);
-    if (!using_direct && fd_buf >= 0) {
-        for (const auto& [ss, se] : segs) {
-            ar.evict_range_dontneed(shard_index, ss, se - ss);
-        }
-    }
-    if (failed.load(std::memory_order_acquire)) {
-        err = first_err;
-        return false;
-    }
-    return true;
-#endif
-}
 
 bool init_ple_store(const SafeTensorsArchive& ar, bool direct_io_ple, PleTableStore& ple, std::string& err) {
     using S = Qwen4A3BShape;
@@ -1432,11 +1239,12 @@ bool Qwen4Weights::preload_host(const std::string& dir,
         const TensorInfo* emb = ps->ar.find("model.language_model.embed_tokens.weight");
         if (emb && emb->dtype == DType::BF16 && emb->nbytes == embed_bytes) {
             host_embed_tokens.resize(static_cast<size_t>(S::kVocabSize) * S::kHiddenSize);
-            std::vector<CopySpan> emb_spans = {
-                CopySpan{emb->file_offset, reinterpret_cast<uint8_t*>(host_embed_tokens.data()), emb->nbytes}};
+            std::vector<SafeTensorsCopySpan> emb_spans = {
+                SafeTensorsCopySpan{emb->file_offset, emb->nbytes, reinterpret_cast<uint8_t*>(host_embed_tokens.data())}};
             // Shard loads are one-shot: try O_DIRECT even when the PLE table uses buffered reads
-            // (read_spans_parallel falls back to buffered pread when O_DIRECT is unsupported).
-            if (!read_spans_parallel(ps->ar, emb->shard_index, /*allow_direct=*/true, emb_spans, num_threads, err)) {
+            // (SafeTensorsArchive::read_spans_parallel falls back to buffered pread / Win32 ReadFile
+            // without touching shard mappings).
+            if (!ps->ar.read_spans_parallel(emb->shard_index, /*allow_direct=*/true, emb_spans, num_threads, err)) {
                 return false;
             }
             ps->embed_loaded = true;
@@ -1456,10 +1264,10 @@ bool Qwen4Weights::preload_host(const std::string& dir,
             const uint32_t su = static_cast<uint32_t>(s);
             std::vector<uint8_t> raw_scales;
             std::vector<uint64_t> raw_offs;
-            std::vector<CopySpan> exp_spans;
+            std::vector<SafeTensorsCopySpan> exp_spans;
             exp_spans.reserve(ops.size() + sops.size());
             for (const auto& op : ops) {
-                exp_spans.push_back(CopySpan{op.file_off, exp_base + op.dst_off, op.nbytes});
+                exp_spans.push_back(SafeTensorsCopySpan{op.file_off, op.nbytes, exp_base + op.dst_off});
             }
             if (use_sc6 && !sops.empty()) {
                 raw_offs.resize(sops.size());
@@ -1470,13 +1278,10 @@ bool Qwen4Weights::preload_host(const std::string& dir,
                 }
                 raw_scales.resize(static_cast<size_t>(total_sc));
                 for (size_t i = 0; i < sops.size(); ++i) {
-                    exp_spans.push_back(CopySpan{sops[i].file_off, raw_scales.data() + raw_offs[i], sops[i].nbytes});
+                    exp_spans.push_back(SafeTensorsCopySpan{sops[i].file_off, sops[i].nbytes, raw_scales.data() + raw_offs[i]});
                 }
-                std::sort(exp_spans.begin(), exp_spans.end(), [](const CopySpan& a, const CopySpan& b) {
-                    return a.file_off < b.file_off;
-                });
             }
-            if (!read_spans_parallel(ps->ar, su, /*allow_direct=*/true, exp_spans, num_threads, err)) return false;
+            if (!ps->ar.read_spans_parallel(su, /*allow_direct=*/true, exp_spans, num_threads, err)) return false;
             if (use_sc6 && !sops.empty()) {
                 pack_sc6_scale_ops_parallel(sops, raw_scales.data(), &raw_offs, exp_base, ps->sc6_accum, num_threads);
             }
@@ -1891,20 +1696,22 @@ bool Qwen4Weights::load(const std::string& dir,
                         total_db += align_up(dtasks[i].info->nbytes, 64);
                     }
                     if (total_db <= (2ull << 30) && dense_buf.ensure(total_db)) {
-                        std::vector<CopySpan> dense_spans;
+                        std::vector<SafeTensorsCopySpan> dense_spans;
                         dense_spans.reserve(dtasks.size());
                         for (size_t i = 0; i < dtasks.size(); ++i) {
-                            dense_spans.push_back(CopySpan{dtasks[i].info->file_offset,
-                                                           dense_buf.ptr + dense_buf_offs[i],
-                                                           dtasks[i].info->nbytes});
+                            dense_spans.push_back(SafeTensorsCopySpan{dtasks[i].info->file_offset,
+                                                                      dtasks[i].info->nbytes,
+                                                                      dense_buf.ptr + dense_buf_offs[i]});
                         }
-                        if (!read_spans_parallel(ar, s, /*allow_direct=*/true, dense_spans, num_threads, err)) return false;
+                        if (!ar.read_spans_parallel(s, /*allow_direct=*/true, dense_spans, num_threads, err)) return false;
                         have_dense_buf = true;
                     }
                 }
 
-                // 2. Stream shard s's embed_tokens + experts via 6-thread O_DIRECT pread CONCURRENTLY
-                //    with GPU uploading & quantizing dense_buf into dense_vram!
+                // 2. Stream shard s's embed_tokens + experts via multi-threaded direct/pread I/O CONCURRENTLY
+                //    with GPU uploading & quantizing dense_buf (or fallback tensor_ptr mappings) into dense_vram.
+                //    SafeTensorsArchive::read_spans_parallel() never touches shard mappings, so Windows fallback
+                //    dense reads cannot race with an unmap_shard() on the same shard.
                 std::thread io_pack_thread;
                 std::string pack_err;
                 bool pack_ok = true;
@@ -1912,18 +1719,18 @@ bool Qwen4Weights::load(const std::string& dir,
                     const bool has_sc6_scales = (need_experts && use_sc6 && !sc6_scale_ops_by_shard[s].empty());
                     std::vector<uint8_t> raw_scales;
                     std::vector<uint64_t> raw_offs;
-                    std::vector<CopySpan> bg_spans;
+                    std::vector<SafeTensorsCopySpan> bg_spans;
                     bg_spans.reserve((need_embed ? 1u : 0u) +
                                      (need_experts ? expert_ops_by_shard[s].size() : 0u) +
                                      (has_sc6_scales ? sc6_scale_ops_by_shard[s].size() : 0u));
                     if (need_embed) {
-                        bg_spans.push_back(CopySpan{emb_info->file_offset,
-                                                    reinterpret_cast<uint8_t*>(host_embed_tokens.data()),
-                                                    emb_info->nbytes});
+                        bg_spans.push_back(SafeTensorsCopySpan{emb_info->file_offset,
+                                                               emb_info->nbytes,
+                                                               reinterpret_cast<uint8_t*>(host_embed_tokens.data())});
                     }
                     if (need_experts) {
                         for (const auto& op : expert_ops_by_shard[s]) {
-                            bg_spans.push_back(CopySpan{op.file_off, exp_base + op.dst_off, op.nbytes});
+                            bg_spans.push_back(SafeTensorsCopySpan{op.file_off, op.nbytes, exp_base + op.dst_off});
                         }
                         if (has_sc6_scales) {
                             const auto& sops = sc6_scale_ops_by_shard[s];
@@ -1935,17 +1742,14 @@ bool Qwen4Weights::load(const std::string& dir,
                             }
                             raw_scales.resize(static_cast<size_t>(total_sc));
                             for (size_t i = 0; i < sops.size(); ++i) {
-                                bg_spans.push_back(CopySpan{sops[i].file_off, raw_scales.data() + raw_offs[i], sops[i].nbytes});
+                                bg_spans.push_back(SafeTensorsCopySpan{sops[i].file_off, sops[i].nbytes, raw_scales.data() + raw_offs[i]});
                             }
-                            std::sort(bg_spans.begin(), bg_spans.end(), [](const CopySpan& a, const CopySpan& b) {
-                                return a.file_off < b.file_off;
-                            });
                         }
                     }
                     io_pack_thread = std::thread(
                         [&, s, has_sc6_scales, spans = std::move(bg_spans),
                          rscales = std::move(raw_scales), roffs = std::move(raw_offs)]() mutable {
-                            pack_ok = read_spans_parallel(ar, s, /*allow_direct=*/true, spans, num_threads, pack_err);
+                            pack_ok = ar.read_spans_parallel(s, /*allow_direct=*/true, spans, num_threads, pack_err);
                             if (pack_ok && has_sc6_scales) {
                                 pack_sc6_scale_ops_parallel(sc6_scale_ops_by_shard[s], rscales.data(), &roffs,
                                                             exp_base, sc6_accum, num_threads);

@@ -2,6 +2,7 @@
 #include "extensa/core/win_compat.hpp"
 
 void test_safetensors_fp8_dtypes();
+void test_safetensors_parallel_read_preserves_mapping();
 void test_json();
 void test_warm_cache_paths();
 void test_reasoning_effort_table();
@@ -160,6 +161,7 @@ using extensa::tests::TestDomain;
 
 constexpr TestCase cases[] = {
     test_case<test_safetensors_fp8_dtypes>("safetensors_fp8_dtypes", TestDomain::Cpu),
+    test_case<test_safetensors_parallel_read_preserves_mapping>("safetensors_parallel_read_preserves_mapping", TestDomain::Cpu),
     test_case<test_json>("json", TestDomain::Cpu),
     test_case<test_warm_cache_paths>("warm_cache_paths", TestDomain::Cpu),
     test_case<test_reasoning_effort_table>("reasoning_effort_table", TestDomain::Cpu),

@@ -2929,3 +2929,75 @@ void test_safetensors_fp8_dtypes() {
         EXTENSA_ASSERT(std::string_view(extensa::dtype_name(dt)) == name);
     }
 }
+
+void test_safetensors_parallel_read_preserves_mapping() {
+    const TempDir temp("extensa-st-parallel-map");
+    const std::string shard_path = (temp.path() / "model.safetensors").string();
+
+    std::vector<uint8_t> t0(17777u), t1(65536u), t2(3333u);
+    for (size_t i = 0; i < t0.size(); ++i) t0[i] = static_cast<uint8_t>((i * 13u + 5u) & 0xFFu);
+    for (size_t i = 0; i < t1.size(); ++i) t1[i] = static_cast<uint8_t>((i * 29u + 11u) & 0xFFu);
+    for (size_t i = 0; i < t2.size(); ++i) t2[i] = static_cast<uint8_t>((i * 41u + 3u) & 0xFFu);
+
+    const uint64_t o0 = 0u, o1 = t0.size(), o2 = o1 + t1.size(), o3 = o2 + t2.size();
+    const std::string hdr =
+        "{\"t0\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(t0.size()) + "],\"data_offsets\":[" +
+        std::to_string(o0) + "," + std::to_string(o1) + "]},"
+        "\"t1\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(t1.size()) + "],\"data_offsets\":[" +
+        std::to_string(o1) + "," + std::to_string(o2) + "]},"
+        "\"t2\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(t2.size()) + "],\"data_offsets\":[" +
+        std::to_string(o2) + "," + std::to_string(o3) + "]}}";
+    {
+        std::ofstream ofs(shard_path, std::ios::binary);
+        const uint64_t hlen = hdr.size();
+        ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+        ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        ofs.write(reinterpret_cast<const char*>(t0.data()), static_cast<std::streamsize>(t0.size()));
+        ofs.write(reinterpret_cast<const char*>(t1.data()), static_cast<std::streamsize>(t1.size()));
+        ofs.write(reinterpret_cast<const char*>(t2.data()), static_cast<std::streamsize>(t2.size()));
+    }
+
+    extensa::SafeTensorsArchive ar;
+    std::string err;
+    EXTENSA_ASSERT_MSG(ar.open(temp.path().string(), err), err.c_str());
+    const auto* i0 = ar.find("t0");
+    const auto* i1 = ar.find("t1");
+    const auto* i2 = ar.find("t2");
+    EXTENSA_ASSERT(i0 && i1 && i2);
+
+    // Map shard 0 on the main thread (mirrors dense fallback tensor_ptr()), then run
+    // read_spans_parallel() concurrently on a worker thread (both single-span and multi-span).
+    // Regression guard for #62: read_spans_parallel() must never map/unmap shards_[0].mapped.
+    const uint8_t* const mapped_t0 = ar.tensor_ptr(*i0, err);
+    EXTENSA_ASSERT_MSG(mapped_t0 != nullptr, err.c_str());
+    const uint8_t* const mapped_base = ar.shards()[0].mapped;
+    EXTENSA_ASSERT(mapped_base != nullptr);
+
+    std::vector<uint8_t> r1(t1.size()), r2(t2.size()), r1_single(t1.size());
+    std::string bg_err;
+    bool bg_ok = false;
+    std::thread bg([&]() {
+        std::vector<extensa::SafeTensorsCopySpan> multi = {
+            {i2->file_offset, i2->nbytes, r2.data()},
+            {i1->file_offset, i1->nbytes, r1.data()},
+        };
+        if (!ar.read_spans_parallel(0u, /*allow_direct=*/true, multi, 4u, bg_err)) return;
+        std::vector<extensa::SafeTensorsCopySpan> single = {
+            {i1->file_offset, i1->nbytes, r1_single.data()},
+        };
+        bg_ok = ar.read_spans_parallel(0u, /*allow_direct=*/true, single, 1u, bg_err);
+    });
+
+    // Concurrently read through the mapped pointer on the main thread while bg reads spans.
+    for (int iter = 0; iter < 64; ++iter) {
+        EXTENSA_ASSERT(std::memcmp(mapped_t0, t0.data(), t0.size()) == 0);
+    }
+    bg.join();
+
+    EXTENSA_ASSERT_MSG(bg_ok, bg_err.c_str());
+    EXTENSA_ASSERT(ar.shards()[0].mapped == mapped_base);
+    EXTENSA_ASSERT(std::memcmp(mapped_t0, t0.data(), t0.size()) == 0);
+    EXTENSA_ASSERT(r1 == t1 && r2 == t2 && r1_single == t1);
+    ar.close();
+    std::printf("[PASS] safetensors_parallel_read_preserves_mapping\n");
+}
