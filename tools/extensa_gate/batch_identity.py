@@ -108,7 +108,9 @@ def _steps(req: Dict, idx: int) -> List[Dict[str, float]]:
     for i, tok in enumerate(tokens):
         step = dict(tops[i]) if i < len(tops) and tops[i] else {}
         if i < len(lps) and lps[i] is not None:
-            step.setdefault(str(tok), float(lps[i]))
+            sampled = float(lps[i])  # validated on its own: setdefault must not hide a bad value
+            check_logprobs({str(tok): sampled}, f"request {idx} step {i} sampled logprob")
+            step.setdefault(str(tok), sampled)
         if not step:
             raise IdentityError(f"request {idx}: step {i} has no logprobs")
         check_logprobs(step, f"request {idx} step {i}")

@@ -150,7 +150,10 @@ def walk_diff(diff_text: str, root: Optional[Path] = None) -> Iterator[Tuple[str
         m = _HUNK.match(line)
         if m:
             known = _comment_state_at(root, path, int(m[1]), cache)
-            post, pre, exact = bool(known), False, known is not None
+            # Lines just before a hunk are shared by both images, so the pre-image starts from the
+            # same state; otherwise an edit inside an existing comment would earn -1 LOC credit.
+            post = pre = bool(known)
+            exact = known is not None
             yield path, "break", "", False, False
             continue
         kind = line[:1]

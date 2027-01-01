@@ -157,6 +157,10 @@ def load_roofs(path: Optional[str] = None, run: Callable = subprocess.run,
     if path:
         return validate_roofs(json.loads(Path(path).read_text(encoding="utf-8")), path)
     fp = query_fingerprint(run, env)
+    device = visible_gpu(os.environ if env is None else env)
+    if not fp and (device is None or not device.isdigit()):
+        # No GPU visible (-1 / empty) or an unmatched UUID: never fall back to another GPU's roofs.
+        raise FileNotFoundError(f"no roofs for CUDA_VISIBLE_DEVICES selection {device!r}; pass --roofs")
     if fp:
         candidates = [cache_dir() / f"{fp}.json"]
     else:  # ambiguous ordinal: accept only a single cached file that matches a present GPU

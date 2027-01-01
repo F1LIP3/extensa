@@ -710,6 +710,38 @@ class SecondReviewRegressionTests(Tmp):
                 roofline.load_roofs(run=two, env={"CUDA_VISIBLE_DEVICES": "0"})
 
 
+class ThirdReviewRegressionTests(Tmp):
+    def test_invalid_sampled_logprob_not_masked_by_top_logprobs(self) -> None:
+        ok = [{"tokens": [1], "logprobs": [-0.1], "top_logprobs": [{"1": -0.1}]}]
+        for bad in (0.5, float("nan"), float("inf")):
+            cand = [{"tokens": [1], "logprobs": [bad], "top_logprobs": [{"1": -0.1}]}]
+            with self.assertRaises(batch_identity.IdentityError, msg=bad):
+                batch_identity.compare_requests(ok, cand)
+
+    def test_explicit_cuda_visible_devices_never_falls_back(self) -> None:
+        def one(cmd, **_):
+            return SimpleNamespace(stdout="0, NVIDIA RTX, GPU-abcdef12-0000\n")
+        cache = self.tmp / "xdg" / "extensa" / "roofs"
+        cache.mkdir(parents=True)
+        (cache / "nvidia-rtx-abcdef12.json").write_text(json.dumps(ROOFS))
+        with unittest.mock.patch.dict("os.environ", {"XDG_CACHE_HOME": str(self.tmp / "xdg")}):
+            for sel in ("-1", "", "GPU-99999999"):
+                with self.assertRaises(FileNotFoundError, msg=sel):
+                    roofline.load_roofs(run=one, env={"CUDA_VISIBLE_DEVICES": sel})
+            self.assertTrue(roofline.load_roofs(run=one, env={"CUDA_VISIBLE_DEVICES": "GPU-abcdef12"}))
+
+    def test_editing_inside_existing_comment_earns_no_loc_credit(self) -> None:
+        text = "/*\n" + "".join(f" note {i}\n" for i in range(10)) + "*/\nint a;\n"
+        repo, git = SecondReviewRegressionTests.git_repo(self, {"src/ops/k.cu": text})
+        (repo / "src/ops/k.cu").write_text(text.replace(" note 6\n", ""))  # delete a comment line
+        diff = cli.git_diff(repo, "HEAD")
+        self.assertNotIn("/*", diff)
+        m = bloat.measure(diff, repo)
+        self.assertEqual((m["removed"], m["delta_loc"]), (0, 0))
+        (repo / "src/ops/k.cu").write_text(text.replace(" note 6\n", " edited note\n"))
+        self.assertEqual(bloat.measure(cli.git_diff(repo, "HEAD"), repo)["delta_loc"], 0)
+
+
 import unittest.mock  # noqa: E402  (used in RooflineTests)
 
 if __name__ == "__main__":
