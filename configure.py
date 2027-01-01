@@ -189,6 +189,7 @@ TEST_CXX_BY_MODEL = {
         "tests/gpu/test_mistral5_engine.cpp",
         "tests/gpu/test_mistral5_fp4_prefill.cpp",
         "tests/gpu/test_mistral5_gdp.cpp",
+        "tests/gpu/test_mistral5_l1_dma_prefetch.cpp",
         "tests/gpu/test_mistral5_mxfp4_moe.cpp",
         "tests/gpu/test_mistral5_nvme_kv_spill.cpp",
         "tests/gpu/test_mistral5_rht_nvfp4.cpp",

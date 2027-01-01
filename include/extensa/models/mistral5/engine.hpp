@@ -155,7 +155,7 @@ class Mistral5Engine {
                                   std::string& err,
                                   const server::JsonGrammarRunner* grammar = nullptr,
                                   server::ToolChoiceRunner* tc = nullptr);
-    uint64_t graph_replays() const { return graphs_.total_replays(); }
+    uint64_t graph_replays() const;
     bool doorbell_graph_active() const noexcept { return doorbell_graph_; }
     uint32_t verify_graph_max_batch() const noexcept { return verify_graph_max_batch_; }
     uint64_t graph_pool_used_bytes() const noexcept { return doorbell_.pool_budget.used_bytes(); }
@@ -196,6 +196,7 @@ class Mistral5Engine {
 
   private:
     friend struct MtpEngineTest;
+    friend struct L1DmaTest;
     struct Matrix {
         uint32_t rows{}, cols{};
         uint16_t* bf{};
@@ -315,7 +316,8 @@ class Mistral5Engine {
     std::vector<uint32_t> initial_hot_set(uint32_t num_slots, uint32_t layers, const std::string& profile) const;
     void save_warm_profile() const;
     void lru_touch(uint32_t);
-    void plan_swap(uint32_t);
+    void plan_swap(uint32_t id) { plan_swap(id, stream_); } // Prefill admission
+    void plan_swap(uint32_t id, void* stream);
     bool run_swaps(uint32_t, uint32_t, void*, std::string&);
     bool finish_moe(const Block&, uint32_t, std::string&, size_t block_idx = SIZE_MAX,
                     uint32_t moe_layer = UINT32_MAX);
@@ -395,6 +397,34 @@ class Mistral5Engine {
     // Opt-in hybrid cold-miss execution (EXTENSA_M5_DMA_CPU_MISS): DMA mode keeps its pinned host
     // store and VRAM expert cache, but cold misses are computed on the CPU pool next to GPU hits.
     bool dma_cpu_miss_{};
+    // Uncommitted L-1 predictions live outside the cache. Only a true miss can
+    // exchange a staged buffer for a FIFO spare, in the original LRU order.
+    struct L1Dma {
+        static constexpr uint32_t capacity = 6;
+        static constexpr bool eligible(bool dma, bool cpu, bool compact) {
+            return dma && !cpu && !compact;
+        }
+        VramArena arena;
+        float* input{};
+        uint32_t budget{}, count{};
+        std::array<uint32_t, capacity> ids{};
+        std::array<uint8_t*, capacity> buffers{};
+        std::vector<uint32_t> next_block;
+        uint64_t issued{}, hits{};
+
+        bool take(uint32_t id, uint8_t*& spare) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (ids[i] == id) {
+                    std::swap(buffers[i], spare);
+                    ids[i] = UINT32_MAX;
+                    ++hits;
+                    return true;
+                }
+            }
+            return false;
+        }
+    } l1_;
+    bool prefetch_next(uint32_t layer, uint32_t rows, std::string& err);
     float min_p_{};
     uint32_t chunk_{};
     std::vector<Block> blocks_;
