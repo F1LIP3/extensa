@@ -159,6 +159,7 @@ TEST_CXX = [
     "tests/cpu/test_spec_rej_log.cpp",
     "tests/cpu/test_server_protocol.cpp",
     "tests/cpu/test_server_serve.cpp",
+    "tests/cpu/test_static_graph.cpp",
     "tests/cpu/test_thinking_controls.cpp",
     "tests/cpu/test_guardrails_vision_ux.cpp",
     "tests/gpu/test_quantization.cpp",
