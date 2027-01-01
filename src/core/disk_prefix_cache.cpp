@@ -153,6 +153,10 @@ void DiskPrefixCache::push_recent_prompt(const std::vector<int32_t>& tokens) {
     recent_prompts_.push_front(tokens);
     // Hard cap at 8 recent prompts.
     if (recent_prompts_.size() > 8) recent_prompts_.pop_back();
+    trim_ring_to_budget();
+}
+
+void DiskPrefixCache::trim_ring_to_budget() {
     // Budget-aware trim: ring members are protected from LRU eviction, so their persisted bytes count
     // toward the non-evictable floor in retained_floor_bytes(). Bound the ring's own floor to half the
     // disk budget so protecting recent prompts can never starve new saves under a tight budget. Members
@@ -1216,17 +1220,26 @@ bool DiskPrefixCache::save(const PrefixCheckpoint& cp, std::string& err, bool* o
 
     // never evict unrelated entries for a save that cannot fit beside the protected prompt anyway.
     uint64_t floor_total = 0;
-    if (!checked_add_u64(retained_floor_bytes(pinned_existing_keys, target_path), bytes_to_write_now, floor_total) ||
-        floor_total > opts_.disk_budget_bytes) {
-        ++skipped_floor_blocked_;
-        if (skipped_floor_blocked_ == 1) {
-            std::fprintf(stderr,
-                         "[extensa] prefix-cache: save skipped - protected floor %llu B + incoming %llu B exceeds "
-                         "%llu B disk budget (recent-prompt ring may be pinning space); see disk_skipped_floor_blocked\n",
-                         (unsigned long long) floor_total, (unsigned long long) bytes_to_write_now,
-                         (unsigned long long) opts_.disk_budget_bytes);
+    auto floor_blocked = [&]() {
+        return !checked_add_u64(retained_floor_bytes(pinned_existing_keys, target_path), bytes_to_write_now, floor_total) ||
+               floor_total > opts_.disk_budget_bytes;
+    };
+    if (floor_blocked()) {
+        // Lazy-mode gap: ring members persisted after the last rotation (lazy prompts flush later) can
+        // push the ring floor above the cap and keep saves floor-blocked until the next rotation.
+        // Re-trim the oldest ring entries and re-check once before skipping.
+        trim_ring_to_budget();
+        if (floor_blocked()) {
+            ++skipped_floor_blocked_;
+            if (skipped_floor_blocked_ == 1) {
+                std::fprintf(stderr,
+                             "[extensa] prefix-cache: save skipped - protected floor %llu B + incoming %llu B exceeds "
+                             "%llu B disk budget (recent-prompt ring may be pinning space); see disk_skipped_floor_blocked\n",
+                             (unsigned long long) floor_total, (unsigned long long) bytes_to_write_now,
+                             (unsigned long long) opts_.disk_budget_bytes);
+            }
+            return true;
         }
-        return true;
     }
 
     // 2. Enforce total disk budget (manifests + pages) via LRU eviction.
@@ -1510,12 +1523,15 @@ bool DiskPrefixCache::save_streaming(const DiskCheckpointMeta& meta,
             e.tokens.begin());
         shared_hint = std::max(shared_hint, std::min<uint32_t>(external_pages, static_cast<uint32_t>(common / kKvPageTokens)));
     }
-    uint64_t est_total = 0;  // logical_bytes <= budget above, so the page product cannot overflow
-    const bool may_evict =
-        checked_add_u64(retained_floor_bytes({}, target_path),
-                        needed_manifest_bytes + static_cast<uint64_t>(external_pages - shared_hint) * meta.kv_page_bytes,
-                        est_total) &&
-        est_total <= opts_.disk_budget_bytes;
+    // logical_bytes <= budget above, so the page product cannot overflow.
+    auto whole_checkpoint_fits = [&]() {
+        uint64_t est = 0;
+        return checked_add_u64(retained_floor_bytes({}, target_path),
+                               needed_manifest_bytes + static_cast<uint64_t>(external_pages - shared_hint) * meta.kv_page_bytes,
+                               est) &&
+               est <= opts_.disk_budget_bytes;
+    };
+    bool may_evict = whole_checkpoint_fits();
 
     auto ensure_budget_and_space = [&](uint64_t extra_bytes, bool& out_low_space) -> bool {
         out_low_space = false;
@@ -1528,10 +1544,27 @@ bool DiskPrefixCache::save_streaming(const DiskCheckpointMeta& meta,
             // Evicting is pointless if what must stay (protected prompt + pages pinned so far) plus this
             // step already exceeds the budget, or if the estimate says the whole checkpoint cannot fit.
             uint64_t floor_total = 0;
-            if (!may_evict ||
-                !checked_add_u64(retained_floor_bytes(guard.pinned, target_path), extra_bytes, floor_total) ||
-                floor_total > opts_.disk_budget_bytes) {
-                return false;
+            auto floor_blocked = [&]() {
+                return !checked_add_u64(retained_floor_bytes(guard.pinned, target_path), extra_bytes, floor_total) ||
+                       floor_total > opts_.disk_budget_bytes;
+            };
+            if (!may_evict || floor_blocked()) {
+                // Lazy-mode gap: ring members persisted after the last rotation can push the ring floor
+                // above the cap and keep streaming saves floor-blocked until the next rotation. Re-trim
+                // the oldest ring entries and re-check once before skipping.
+                trim_ring_to_budget();
+                may_evict = whole_checkpoint_fits();
+                if (!may_evict || floor_blocked()) {
+                    ++skipped_floor_blocked_;
+                    if (skipped_floor_blocked_ == 1) {
+                        std::fprintf(stderr,
+                                     "[extensa] prefix-cache: streaming save skipped - protected floor %llu B + step %llu B exceeds "
+                                     "%llu B disk budget (recent-prompt ring may be pinning space); see disk_skipped_floor_blocked\n",
+                                     (unsigned long long) floor_total, (unsigned long long) extra_bytes,
+                                     (unsigned long long) opts_.disk_budget_bytes);
+                    }
+                    return false;
+                }
             }
         }
         while (projected() > opts_.disk_budget_bytes) {

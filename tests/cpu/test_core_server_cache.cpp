@@ -1466,6 +1466,91 @@ void test_disk_prefix_cache() {
             EXTENSA_ASSERT(dc.is_protected_prompt(p1->tokens));   // newest ring member kept
             EXTENSA_ASSERT(dc.is_protected_prompt(p2->tokens));   // committed
         }
+
+        // Lazy-flush gap: ring members persisted only after the rotation (lazy prompts) push the ring
+        // floor above the cap with no rotation to trim it. The next floor-blocked save re-trims the
+        // oldest ring entries and proceeds instead of staying blocked until another rotation.
+        {
+            const fs::path lazy_dir = root / "cache-ring-lazy";
+            DiskPrefixCacheOptions opts;
+            opts.dir = lazy_dir.string();
+            opts.disk_budget_bytes = 96ull << 10;  // ring_cap = 48 KiB; 3 checkpoints (89,472 B) fit
+            opts.min_free_disk_bytes = 4ull << 30;
+            opts.min_persist_tokens = 2048u;
+            auto ctx = ring_ctx();
+            std::string err;
+            DiskPrefixCache dc;
+            EXTENSA_ASSERT_MSG(dc.open(opts, ctx, err, abundant_space), err.c_str());
+
+            auto p0 = mk(100000, 0x41), p1 = mk(110000, 0x42), p2 = mk(120000, 0x43);
+            bool saved = false;
+            // Rotate first while nothing is persisted: the rotation-time trim sees ring_floor == 0.
+            dc.track_prompt(p0->tokens);
+            dc.track_prompt(p1->tokens);
+            dc.track_prompt(p2->tokens);  // committed = P2; ring = [P1, P0], floor still 0
+            // Lazy flush: the ring members land on disk only now, pushing the ring floor to 59,648 B —
+            // above the 48 KiB cap — with no rotation left to trim it.
+            EXTENSA_ASSERT_MSG(dc.save(*p0, err, &saved), err.c_str()); EXTENSA_ASSERT(saved);
+            EXTENSA_ASSERT_MSG(dc.save(*p1, err, &saved), err.c_str()); EXTENSA_ASSERT(saved);
+            EXTENSA_ASSERT_MSG(dc.save(*p2, err, &saved), err.c_str()); EXTENSA_ASSERT(saved);
+
+            // A fresh save is floor-blocked (floor 89,472 + incoming 29,824 > 96 KiB) until the re-trim
+            // drops the oldest ring member; it must proceed instead of being skipped.
+            auto p3 = mk(130000, 0x44);
+            EXTENSA_ASSERT_MSG(dc.save(*p3, err, &saved), err.c_str());
+            EXTENSA_ASSERT(saved);
+            EXTENSA_ASSERT(dc.skipped_floor_blocked_count() == 0u);  // rescued by the re-trim, never skipped
+            EXTENSA_ASSERT(!dc.is_protected_prompt(p0->tokens));     // oldest ring member trimmed
+            EXTENSA_ASSERT(dc.find_longest_prefix_len(probe(p3)) == 2048u);
+            EXTENSA_ASSERT(dc.total_disk_bytes() <= opts.disk_budget_bytes);
+        }
+
+        // Streaming floor blocks are accounted: when even a re-trim cannot make room, the streaming
+        // path must skip and count the floor block (previously only save() counted it).
+        {
+            const fs::path stream_dir = root / "cache-ring-stream";
+            DiskPrefixCacheOptions opts;
+            opts.dir = stream_dir.string();
+            opts.disk_budget_bytes = 40000;  // committed checkpoint (29,824 B) + incoming cannot fit
+            opts.min_free_disk_bytes = 4ull << 30;
+            opts.min_persist_tokens = 2048u;
+            auto ctx = ring_ctx();
+            std::string err;
+            DiskPrefixCache dc;
+            EXTENSA_ASSERT_MSG(dc.open(opts, ctx, err, abundant_space), err.c_str());
+
+            auto p2 = mk(140000, 0x51);
+            bool saved = false;
+            dc.track_prompt(p2->tokens);
+            EXTENSA_ASSERT_MSG(dc.save(*p2, err, &saved), err.c_str()); EXTENSA_ASSERT(saved);
+
+            // Streaming save of a fresh prompt: the committed checkpoint alone plus the incoming
+            // checkpoint cannot fit in 40,000 B even with an empty ring, so the streaming path must
+            // skip and count the floor block.
+            std::vector<int32_t> st_tokens(2048);
+            std::iota(st_tokens.begin(), st_tokens.end(), 150000);
+            std::vector<uint8_t> st_state(4096, 0x5A);
+            std::vector<uint8_t> st_dflash(1024, 0x33);
+            std::vector<uint8_t> page(8192, 0x77);
+            DiskCheckpointMeta meta;
+            meta.tokens = &st_tokens;
+            meta.pos = 2048;
+            meta.prev_tok1 = st_tokens.back();
+            meta.prev_tok2 = st_tokens[2046];
+            meta.state_bytes = &st_state;
+            meta.dflash_ring_bytes = &st_dflash;
+            meta.kv_pages = 2;
+            meta.kv_page_bytes = 8192;
+            EXTENSA_ASSERT_MSG(dc.save_streaming(
+                meta,
+                [&](uint32_t, uint8_t* dst, uint64_t n, std::string&) {
+                    std::memcpy(dst, page.data(), static_cast<size_t>(n));
+                    return true;
+                },
+                err, &saved), err.c_str());
+            EXTENSA_ASSERT(!saved);
+            EXTENSA_ASSERT(dc.skipped_floor_blocked_count() == 1u);
+        }
     }
 
     // 7. v3 Content-addressed page deduplication (10-page -> 12-page writes ONLY 2 new .kvpg, existing 10 untouched!),

@@ -221,6 +221,7 @@ public:
     uint64_t corrupt_deleted_count() const { return corrupt_deleted_; }
     uint64_t legacy_deleted_count() const { return legacy_deleted_; }
     uint64_t skipped_low_space_count() const { return skipped_low_space_; }
+    uint64_t skipped_floor_blocked_count() const { return skipped_floor_blocked_; }
     uint64_t pages_written_count() const { return pages_written_; }
     uint64_t bytes_written_total() const { return bytes_written_; }
     uint64_t pages_gc_deleted_count() const { return pages_gc_deleted_; }
@@ -252,10 +253,14 @@ private:
 
     bool query_free_space(uint64_t& out_avail_bytes) const;
     bool evict_one_lru(const std::string& exclude_path);
-    // A9+ ring buffer of recently committed prompts. Protects the previous turns' prompt-length
+    // Ring buffer of recently committed prompts. Protects the previous turns' prompt-length
     // checkpoints from LRU eviction so a client history-rewrite that diverges at an earlier LCP can
     // still restore the nearest checkpoint <= LCP instead of re-prefilling ~the whole context.
     void push_recent_prompt(const std::vector<int32_t>& tokens);
+    // Trim the oldest ring members while the ring's persisted floor exceeds half the disk budget.
+    // Called at prompt rotation and when a save is floor-blocked: lazy prompts persisted after the
+    // last rotation can push the ring floor above the cap and starve new saves until the next rotation.
+    void trim_ring_to_budget();
     // Bytes LRU eviction can never free: protected prompt manifests plus the unique pages they or
     // `pinned` reference. Eviction is pointless when this plus the incoming delta exceeds the budget.
     uint64_t retained_floor_bytes(const std::vector<PageKey>& pinned, const std::string& exclude_path) const;
