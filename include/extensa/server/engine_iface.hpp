@@ -1,6 +1,7 @@
 #pragma once
 
 #include "extensa/core/memory.hpp"
+#include "extensa/core/prefill_progress.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/core/sampling.hpp"
 
@@ -141,7 +142,8 @@ struct ServeEngine {
                               uint32_t,
                               const std::vector<uint32_t>&,
                               CancelCheck,
-                              bool*){nullptr};
+                              bool*,
+                              PrefillProgress*){nullptr};
     bool (*salvage_fn)(void*, const std::vector<int32_t>&, const std::vector<int32_t>&, std::string&){nullptr};
     CompactPrefixStatus (*compact_prefix_fn)(void*,
                                              const std::vector<int32_t>&,
@@ -249,9 +251,10 @@ struct ServeEngine {
                         uint32_t sys_prefix_hint = 0,
                         const std::vector<uint32_t>& extra_ckpt_hints = {},
                         CancelCheck cancel = {},
-                        bool* out_cancelled = nullptr) {
+                        bool* out_cancelled = nullptr,
+                        PrefillProgress* prog = nullptr) {
         return prefill_cached_fn(ctx, prompt_ids, out_cached_tokens, err,
-                                 sys_prefix_hint, extra_ckpt_hints, cancel, out_cancelled);
+                                 sys_prefix_hint, extra_ckpt_hints, cancel, out_cancelled, prog);
     }
 
     bool forward_token(int32_t token_id, bool compute_logits, std::string& err) {
@@ -384,8 +387,18 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
                               uint32_t sys_hint,
                               const std::vector<uint32_t>& extra_hints,
                               CancelCheck cancel,
-                              bool* out_cancelled) {
-        return static_cast<EngineT*>(p)->prefill_cached(ids, cached, err, sys_hint, extra_hints, cancel, out_cancelled);
+                              bool* out_cancelled,
+                              PrefillProgress* prog) {
+        auto* e = static_cast<EngineT*>(p);
+        if constexpr (requires(EngineT& eng, const std::vector<int32_t>& i, uint32_t& c, std::string& er,
+                               uint32_t sh, const std::vector<uint32_t>& eh, CancelCheck ca, bool* oc,
+                               PrefillProgress* pr) {
+            eng.prefill_cached(i, c, er, sh, eh, ca, oc, pr);
+        }) {
+            return e->prefill_cached(ids, cached, err, sys_hint, extra_hints, cancel, out_cancelled, prog);
+        } else {
+            return e->prefill_cached(ids, cached, err, sys_hint, extra_hints, cancel, out_cancelled);
+        }
     };
     se.forward_token_fn = [](void* p, int32_t tok, bool logits, std::string& err) {
         return static_cast<EngineT*>(p)->forward_token(tok, logits, err);

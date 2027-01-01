@@ -3,6 +3,7 @@
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/core/nvme_kv_spill.hpp"
+#include "extensa/core/prefill_progress.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/core/runtime_config.hpp"
 #include "extensa/core/sampling.hpp"
@@ -107,7 +108,8 @@ public:
                        bool compute_last_logits,
                        std::string& err,
                        CancelCheck cancel = {},
-                       bool* out_cancelled = nullptr);
+                       bool* out_cancelled = nullptr,
+                       PrefillProgress* prog = nullptr);
 
     // Smart prefix-cached prefill for multi-turn chat servers:
     // Reuses live engine state on exact continuation or restores system-prompt / turn RAM checkpoints,
@@ -119,7 +121,8 @@ public:
                         uint32_t sys_prefix_hint = 0,
                         const std::vector<uint32_t>& extra_ckpt_hints = {},
                         CancelCheck cancel = {},
-                        bool* out_cancelled = nullptr);
+                        bool* out_cancelled = nullptr,
+                        PrefillProgress* prog = nullptr);
 
     // Multimodal vision support (on-demand host RAM weights + borrowed-VRAM GPU ViT, 0 VRAM cost for text-only).
     bool has_vision() const { return vision_.is_available(); }

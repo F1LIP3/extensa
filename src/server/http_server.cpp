@@ -149,12 +149,14 @@ std::string format_guardrail_and_gpu_fields(const GuardrailSnapshot& gs) {
 
 std::string format_recent_requests_json(const std::deque<RecentRequestRecord>& recent) {
     std::string out;
-    out.reserve(64 + recent.size() * 160);
+    out.reserve(64 + recent.size() * 220);
     out += ",\"recent_requests\":[";
     for (size_t i = 0; i < recent.size(); ++i) {
         if (i) out.push_back(',');
         const auto& r = recent[i];
-        out += "{\"ts_ms\":";
+        out += "{\"req_id\":\"";
+        out += json_escape(r.req_id);
+        out += "\",\"ts_ms\":";
         out += std::to_string(r.ts_ms);
         out += ",\"protocol\":\"";
         out += json_escape(r.protocol);
@@ -178,9 +180,48 @@ std::string format_recent_requests_json(const std::deque<RecentRequestRecord>& r
     return out;
 }
 
+// Tier 1 in-flight prefill telemetry: serialize live prefill progress for /metrics. Returns the
+// leading-comma + key so it can be appended directly inside the metrics object.
+std::string format_inflight_prefill_json(const PrefillProgress& p) {
+    if (!p.active) return ",\"inflight_prefill\":{\"active\":false}";
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    const uint64_t elapsed_ms = now_ms > p.start_ms ? now_ms - p.start_ms : 0;
+    const double tps_avg =
+        elapsed_ms > 0 ? static_cast<double>(p.tokens_done) * 1000.0 / static_cast<double>(elapsed_ms) : 0.0;
+    const double tps_inst = p.inst_tps > 0.0 ? p.inst_tps : tps_avg;
+    const double pct =
+        p.tokens_total > 0 ? 100.0 * static_cast<double>(p.tokens_done) / static_cast<double>(p.tokens_total) : 0.0;
+    const uint32_t remaining = p.tokens_total > p.tokens_done ? p.tokens_total - p.tokens_done : 0;
+    const double eta_ms = tps_inst > 0.0 ? static_cast<double>(remaining) * 1000.0 / tps_inst : 0.0;
+    std::string out;
+    out.reserve(256);
+    out += ",\"inflight_prefill\":{\"active\":true,\"req_id\":\"";
+    out += json_escape(p.req_id);
+    out += "\",\"tokens_done\":";
+    out += std::to_string(p.tokens_done);
+    out += ",\"tokens_total\":";
+    out += std::to_string(p.tokens_total);
+    out += ",\"pct\":";
+    out += format_double_fixed(pct, 1);
+    out += ",\"elapsed_ms\":";
+    out += std::to_string(elapsed_ms);
+    out += ",\"tps_avg\":";
+    out += format_double_fixed(tps_avg, 1);
+    out += ",\"tps_inst\":";
+    out += format_double_fixed(tps_inst, 1);
+    out += ",\"eta_ms\":";
+    out += std::to_string(static_cast<uint64_t>(eta_ms));
+    out += ",\"chunks_done\":";
+    out += std::to_string(p.chunks_done);
+    out += "}";
+    return out;
+}
+
 std::string format_metrics_json(const ServeEngine* eng, const ServerConfig& cfg, double hit_ratio,
                                 const ServeEngineStats& st, bool sleep_failed, const std::string& capabilities,
-                                const std::deque<RecentRequestRecord>& recent) {
+                                const std::deque<RecentRequestRecord>& recent, const PrefillProgress& prog) {
     const std::string esc_model = json_escape(cfg.model_id);
     const unsigned long long reqs_total =
         static_cast<unsigned long long>(total_requests_count());
@@ -344,6 +385,7 @@ std::string format_metrics_json(const ServeEngine* eng, const ServerConfig& cfg,
     out += std::to_string(st.vision.lru_bytes);
     out += "}";
     out += format_recent_requests_json(recent);
+    out += format_inflight_prefill_json(prog);
     out += "}";
     return out;
 }
@@ -390,11 +432,16 @@ void Metrics::publish(bool sleep_failed) {
     auto next = std::make_shared<MetricsSnapshot>(MetricsSnapshot{
         sleep_failed ? 503 : 200,
         sleep_failed ? "Service Unavailable" : "OK",
-        format_metrics_json(eng, cfg, hit_ratio, stats, sleep_failed, capabilities, recent_requests),
+        format_metrics_json(eng, cfg, hit_ratio, stats, sleep_failed, capabilities, recent_requests, inflight_prefill),
         format_openai_models_json(cfg, capabilities),
     });
     snapshot.store(std::move(next), std::memory_order_release);
     next_update = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+}
+
+void Metrics::publish_if_due() {
+    if (std::chrono::steady_clock::now() < next_update) return;
+    publish();
 }
 
 int run_openai_server(const ServerHooks& hooks,

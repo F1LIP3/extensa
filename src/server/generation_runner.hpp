@@ -2,6 +2,7 @@
 
 // Internal GPU queue worker, generation/speculation/stream dispatch, and sleep/wake lifecycle.
 
+#include "extensa/core/prefill_progress.hpp"
 #include "extensa/server/http_server.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/mistral_protocol.hpp"
@@ -152,6 +153,7 @@ struct MetricsSnapshot {
 };
 
 struct RecentRequestRecord {
+    std::string req_id;
     int64_t ts_ms{0};
     std::string protocol;
     uint32_t prompt_toks{0};
@@ -179,6 +181,8 @@ struct Metrics {
     uint64_t previous_evictions{0};
     std::deque<RecentRequestRecord> recent_requests{};
     std::chrono::steady_clock::time_point next_update{};
+    // Tier 1 in-flight prefill telemetry, written by the engine on the GPU-owner thread.
+    PrefillProgress inflight_prefill{};
 
     void record_request(RecentRequestRecord rec) {
         if (recent_requests.size() >= kMaxRecentRequests) {
@@ -188,6 +192,8 @@ struct Metrics {
     }
 
     void publish(bool sleep_failed = false);
+    // Publish only when the 250 ms gate has elapsed; used as the in-flight prefill tick.
+    void publish_if_due();
 };
 
 struct SampleTrace {

@@ -1,7 +1,8 @@
 #pragma once
 
 // Embedded single-file dashboard served at GET /dashboard when `serve --dashboard` is enabled.
-// No external assets: polls the existing /metrics JSON endpoint once per second and renders
+// No external assets: polls the existing /metrics JSON endpoint at a configurable interval
+// (default 250 ms, the server's snapshot-refresh floor) and renders
 // performance, cache, and hardware statistics plus derived warnings/errors.
 //
 // Data contract: reads ONLY the fields /metrics already exposes (gpu, guardrails,
@@ -49,6 +50,12 @@ inline constexpr const char* kDashboardHtml = R"EXTDASH(<!doctype html>
   .live{display:flex;align-items:center;gap:7px;color:var(--muted);font-family:var(--mono);font-size:11px;letter-spacing:.1em;text-transform:uppercase}
   .live .dot{width:6px;height:6px;border-radius:50%;background:var(--ok);animation:pulse 1.6s ease-in-out infinite}
   .live.dead .dot{background:var(--error);animation:none}
+  .live.idle{color:var(--dim)}
+  .live.idle .dot{background:var(--muted);animation:none}
+  .live.gen{color:var(--accent)}
+  .live.gen .dot{background:var(--accent);box-shadow:0 0 8px var(--accent)}
+  .live.proc{color:var(--warn)}
+  .live.proc .dot{background:var(--warn);box-shadow:0 0 8px var(--warn)}
   @keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
   .model{color:var(--dim);font-family:var(--mono);font-size:12px;margin-left:auto;letter-spacing:.02em}
 
@@ -56,9 +63,10 @@ inline constexpr const char* kDashboardHtml = R"EXTDASH(<!doctype html>
   .tabs button{appearance:none;background:none;border:none;border-bottom:2px solid transparent;color:var(--muted);font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.14em;padding:11px 16px;cursor:pointer;transition:color .15s}
   .tabs button:hover{color:var(--text)}
   .tabs button.active{color:var(--accent);border-bottom-color:var(--accent)}
+  .tabpage{display:flex;flex-direction:column;gap:10px}
   .tabpage[hidden]{display:none}
 
-  main{flex:1;padding:20px 24px;display:flex;flex-direction:column;gap:16px;max-width:1280px;width:100%;margin:0 auto}
+  main{flex:1;padding:12px 24px;display:flex;flex-direction:column;gap:16px;max-width:1280px;width:100%;margin:0 auto}
 
   #alerts{display:flex;flex-direction:column;gap:8px}
   .alert{display:flex;align-items:center;gap:12px;padding:9px 14px;border-radius:var(--radius);border:1px solid var(--border);background:var(--panel);font-size:13px}
@@ -69,24 +77,34 @@ inline constexpr const char* kDashboardHtml = R"EXTDASH(<!doctype html>
   .alert.warn .tag{background:rgba(232,179,75,.13);color:var(--warn)}
   .alert.ok{color:var(--muted);border-color:var(--hair)}
   .alert.ok .tag{background:rgba(92,184,122,.13);color:var(--ok)}
+  .alerts-bar{display:flex;align-items:center;gap:14px;width:100%;padding:7px 14px;border:1px solid var(--border);border-radius:var(--radius);background:var(--panel);color:var(--muted);font-family:var(--mono);font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;cursor:pointer;text-align:left;transition:border-color .15s,color .15s}
+  .alerts-bar:hover{border-color:#3a3a3a;color:var(--text)}
+  .alerts-bar .cnt{font-weight:700}
+  .alerts-bar .cnt.err{color:var(--error)}
+  .alerts-bar .cnt.warn{color:var(--warn)}
+  .alerts-bar .cnt.ok{color:var(--ok)}
+  #alerts-counts .cnt + .cnt{margin-left:12px}
+  .alerts-bar .alerts-hint{margin-left:auto;color:var(--dim);font-size:10px;letter-spacing:.06em}
+  .alerts-body{display:flex;flex-direction:column;gap:8px}
 
   .kpis{display:grid;gap:12px}
   .kpis-3{grid-template-columns:repeat(3,1fr)}
   .kpis-4{grid-template-columns:repeat(4,1fr)}
-  .card{position:relative;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:16px 18px;display:flex;flex-direction:column;gap:7px;transition:border-color .15s}
+  .card{position:relative;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:11px 18px;display:flex;flex-direction:column;gap:7px;transition:border-color .15s}
   .card:hover{border-color:#3a3a3a}
+  .card.glow{border-color:var(--accent);animation:glowpulse 1.6s ease-in-out infinite}
+  @keyframes glowpulse{0%,100%{box-shadow:0 0 0 1px var(--accent-dim),0 0 12px rgba(200,80,90,.18)}50%{box-shadow:0 0 0 1px var(--accent),0 0 26px rgba(200,80,90,.45)}}
   .card .label{font-family:var(--mono);color:var(--muted);font-size:10.5px;text-transform:uppercase;letter-spacing:.12em}
   .card .value{font-family:var(--mono);font-size:25px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:-.02em;line-height:1.1}
   .card .value small{font-size:12px;color:var(--muted);font-weight:400;letter-spacing:0}
   .card .sub{color:var(--dim);font-size:11px;font-family:var(--mono);margin-top:auto;letter-spacing:.01em}
   .card.hero .value{color:var(--accent);font-size:40px;letter-spacing:-.03em}
-  .card.hero .spark{margin-top:6px}
   .card.hero .sub{margin-top:2px}
   .value.sm{font-size:15px;line-height:1.35}
 
   .framed::before,.framed::after{content:"";position:absolute;width:11px;height:11px;border-style:solid;border-color:var(--muted);opacity:.45;pointer-events:none}
-  .framed::before{top:-1px;left:-1px;border-width:1px 0 0 1px}
-  .framed::after{bottom:-1px;right:-1px;border-width:0 1px 1px 0}
+  .framed::before{top:0;left:0;border-width:1px 0 0 1px}
+  .framed::after{bottom:0;right:0;border-width:0 1px 1px 0}
 
   .bar{height:6px;border-radius:999px;background:var(--panel-2);border:1px solid var(--hair);overflow:hidden}
   .bar>i{display:block;height:100%;background:var(--accent);border-radius:999px;transition:width .4s ease}
@@ -94,7 +112,15 @@ inline constexpr const char* kDashboardHtml = R"EXTDASH(<!doctype html>
   .bar>i.error{background:var(--error)}
 
   .panels{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
-  .panel{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:18px 20px}
+  details.panels-disc{border:1px solid var(--border);border-radius:var(--radius);background:var(--panel)}
+  details.panels-disc>summary{padding:6px 14px;cursor:pointer;list-style:none;font-family:var(--mono);font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);display:flex;align-items:center;gap:14px}
+  details.panels-disc>summary::-webkit-details-marker{display:none}
+  details.panels-disc>summary:hover{color:var(--text)}
+  details.panels-disc>summary::after{content:"expand ▾";margin-left:auto;color:var(--dim);font-size:10px;letter-spacing:.06em}
+  details.panels-disc[open]>summary::after{content:"collapse ▴"}
+  details.panels-disc[open]>summary{border-bottom:1px solid var(--hair)}
+  details.panels-disc .panels{padding:14px}
+  .panel{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:13px 20px}
   .panel h2{font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:var(--muted);margin-bottom:14px;font-weight:600;display:flex;align-items:baseline;gap:8px}
   .row{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:8px 0;border-bottom:1px solid var(--hair);font-size:13px}
   .row:last-child{border-bottom:none;padding-bottom:0}
@@ -111,13 +137,23 @@ inline constexpr const char* kDashboardHtml = R"EXTDASH(<!doctype html>
   .ring-label{font-family:var(--mono);font-size:24px;font-weight:600;font-variant-numeric:tabular-nums}
   .ring-sub{color:var(--muted);font-size:11px;font-family:var(--mono);text-transform:uppercase;letter-spacing:.1em}
 
-  svg.spark{width:100%;height:44px;display:block}
-  svg.spark .base{stroke:var(--hair);stroke-width:1}
+  .spark-wrap{display:flex;gap:8px;margin-top:6px;align-items:stretch}
+  .spark-plot{position:relative;flex:1;min-width:0}
+  svg.spark{width:100%;height:120px;display:block}
+  svg.spark .grid{stroke:var(--border);stroke-width:1;stroke-dasharray:2 3}
+  .spark-axis{position:relative;width:44px;flex:none;font-family:var(--mono);font-size:9.5px;color:var(--dim);font-variant-numeric:tabular-nums}
+  .spark-axis span{position:absolute;right:0;transform:translateY(-50%);line-height:1;white-space:nowrap}
+  .spark-axis .ax-max{top:3px}
+  .spark-axis .ax-mid{top:50%}
+  .spark-axis .ax-min{top:calc(100% - 3px)}
   svg.spark .line{fill:none;stroke:var(--accent);stroke-width:1.75;stroke-linejoin:round;stroke-linecap:round}
-  svg.spark .line.alt{stroke:var(--muted)}
+  svg.spark .line.alt{stroke:var(--accent)}
   svg.spark .area{fill:rgba(200,80,90,.10);stroke:none}
+  svg.spark .avg{stroke:var(--muted);stroke-width:1;stroke-dasharray:4 4;opacity:.7;vector-effect:non-scaling-stroke}
+  .spark-avg{position:absolute;right:4px;transform:translateY(-50%);font-family:var(--mono);font-size:9.5px;color:var(--text);background:var(--panel);padding:0 3px;border-radius:3px;line-height:1.5;pointer-events:none;font-variant-numeric:tabular-nums}
+  .spark-avg[hidden]{display:none}
 
-  .ledger-wrap{max-height:440px;overflow:auto;border-top:1px solid var(--hair)}
+  .ledger-wrap{max-height:clamp(220px,calc(100vh - 440px),440px);overflow:auto;border-top:1px solid var(--hair)}
   table.ledger{width:100%;border-collapse:collapse;font-family:var(--mono);font-size:12px}
   table.ledger th{text-align:left;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.1em;font-size:10px;padding:8px;border-bottom:1px solid var(--border);position:sticky;top:0;background:var(--panel);z-index:1}
   table.ledger td{padding:7px 8px;border-bottom:1px solid var(--hair);font-variant-numeric:tabular-nums;color:var(--text)}
@@ -129,6 +165,13 @@ inline constexpr const char* kDashboardHtml = R"EXTDASH(<!doctype html>
   .ledger-controls button.active{color:var(--accent);border-color:var(--accent-dim)}
   .ledger-controls .spacer{margin-left:auto}
   .ledger-controls .count{color:var(--dim);font-family:var(--mono);font-size:11px}
+  table.ledger td.rid{white-space:nowrap}
+  button.rid{appearance:none;background:none;border:none;padding:0;font:inherit;font-variant-numeric:tabular-nums;color:var(--info);font-size:11.5px;cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px}
+  button.rid:hover{color:var(--text)}
+  #req-overlay{position:fixed;inset:0;background:rgba(10,10,10,.85);display:flex;align-items:center;justify-content:center;z-index:100}
+  .req-box{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:22px 26px;max-width:560px;width:calc(100% - 40px);max-height:calc(100vh - 80px);overflow:auto;display:flex;flex-direction:column}
+  .req-box .auth-title{margin-bottom:10px}
+  .req-box .auth-actions{margin-top:14px}
   .mp{display:grid;grid-template-columns:max-content 1fr max-content;gap:9px 14px;align-items:center}
   .mp .k{color:var(--muted);font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.08em;white-space:nowrap}
   .mp .v{font-family:var(--mono);font-variant-numeric:tabular-nums;color:var(--text);font-size:12px;text-align:right;min-width:78px}
@@ -148,10 +191,11 @@ inline constexpr const char* kDashboardHtml = R"EXTDASH(<!doctype html>
   .auth-actions button{appearance:none;background:var(--accent-dim);border:1px solid var(--accent);color:var(--text);font-family:var(--mono);font-size:12px;letter-spacing:.08em;text-transform:uppercase;padding:7px 16px;border-radius:var(--radius);cursor:pointer}
   .auth-note{color:var(--dim);font-size:11px}
 
-  footer{padding:11px 24px;border-top:1px solid var(--border);color:var(--muted);font-size:11.5px;display:flex;gap:22px;align-items:center;background:var(--panel);font-family:var(--mono);flex-wrap:wrap}
+  footer{padding:8px 24px;border-top:1px solid var(--border);color:var(--muted);font-size:11.5px;display:flex;gap:22px;align-items:center;background:var(--panel);font-family:var(--mono);flex-wrap:wrap}
   footer .mono{font-family:var(--mono)}
   footer .poll{display:inline-flex;align-items:center;gap:7px}
   footer .poll::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--accent);animation:pulse 1.6s ease-in-out infinite}
+  footer select{background:none;border:1px solid var(--border);border-radius:4px;color:inherit;font:inherit;padding:1px 4px}
   footer .right{margin-left:auto;color:var(--dim)}
   body::after{content:"";position:fixed;inset:8px;pointer-events:none;z-index:50;
     background:
@@ -186,43 +230,87 @@ inline constexpr const char* kDashboardHtml = R"EXTDASH(<!doctype html>
 
 <nav class="tabs" role="tablist" aria-label="Dashboard sections">
   <button data-tab="overview" class="active" role="tab" id="tabbtn-overview" aria-controls="tab-overview" aria-selected="true">Overview</button>
-  <button data-tab="prefill" role="tab" id="tabbtn-prefill" aria-controls="tab-prefill" aria-selected="false" tabindex="-1">Prefill</button>
   <button data-tab="requests" role="tab" id="tabbtn-requests" aria-controls="tab-requests" aria-selected="false" tabindex="-1">Requests</button>
   <button data-tab="hw" role="tab" id="tabbtn-hw" aria-controls="tab-hw" aria-selected="false" tabindex="-1">Hardware</button>
 </nav>
 
 <main>
   <section id="tab-overview" class="tabpage" role="tabpanel" aria-labelledby="tabbtn-overview" tabindex="0">
-  <section id="alerts" role="status" aria-live="polite"></section>
+  <section id="alerts" role="status" aria-live="polite">
+    <button type="button" class="alerts-bar" id="alerts-toggle" aria-expanded="false" aria-controls="alerts-body">
+      <span class="alerts-counts" id="alerts-counts">—</span>
+      <span class="alerts-hint" id="alerts-hint">expand ▾</span>
+    </button>
+    <div class="alerts-body" id="alerts-body" hidden></div>
+  </section>
 
   <section class="kpis kpis-3">
-    <div class="card hero framed">
+    <div class="card hero" id="card-tps">
       <div class="label">Decode throughput</div>
       <div class="value"><span id="tps">—</span> <small>tok/s</small></div>
       <div class="sub" id="tps-range">—</div>
-      <svg class="spark" id="spark" viewBox="0 0 240 44" preserveAspectRatio="none" aria-hidden="true">
-        <line class="base" x1="0" y1="40" x2="240" y2="40"></line>
-        <polygon class="area" id="spark-area" points=""></polygon>
-        <polyline class="line" id="spark-line" points=""></polyline>
-      </svg>
+      <div class="spark-wrap">
+        <div class="spark-plot">
+          <svg class="spark" id="spark" viewBox="0 0 240 120" preserveAspectRatio="none" aria-hidden="true">
+            <line class="grid" x1="0" y1="3" x2="240" y2="3"></line>
+            <line class="grid" x1="0" y1="60" x2="240" y2="60"></line>
+            <line class="grid" x1="0" y1="117" x2="240" y2="117"></line>
+            <line class="avg" id="spark-avg-line" x1="0" y1="60" x2="240" y2="60" visibility="hidden"></line>
+            <polygon class="area" id="spark-area" points=""></polygon>
+            <polyline class="line" id="spark-line" points=""></polyline>
+          </svg>
+          <span class="spark-avg" id="spark-avg" hidden>—</span>
+        </div>
+        <div class="spark-axis" aria-hidden="true">
+          <span class="ax-max" id="spark-ax-max">—</span>
+          <span class="ax-mid" id="spark-ax-mid">—</span>
+          <span class="ax-min" id="spark-ax-min">—</span>
+        </div>
+      </div>
     </div>
-    <div class="card">
+    <div class="card" id="card-pf">
       <div class="label">Prefill throughput</div>
       <div class="value"><span id="pf-tps2">—</span> <small>tok/s</small></div>
       <div class="sub" id="pf-tps2-sub">no request yet</div>
-      <svg class="spark" id="spark-pf" viewBox="0 0 240 44" preserveAspectRatio="none" aria-hidden="true">
-        <line class="base" x1="0" y1="40" x2="240" y2="40"></line>
-        <polyline class="line alt" id="spark-pf-line" points=""></polyline>
-      </svg>
+      <div class="spark-wrap">
+        <div class="spark-plot">
+          <svg class="spark" id="spark-pf" viewBox="0 0 240 120" preserveAspectRatio="none" aria-hidden="true">
+            <line class="grid" x1="0" y1="3" x2="240" y2="3"></line>
+            <line class="grid" x1="0" y1="60" x2="240" y2="60"></line>
+            <line class="grid" x1="0" y1="117" x2="240" y2="117"></line>
+            <line class="avg" id="spark-pf-avg-line" x1="0" y1="60" x2="240" y2="60" visibility="hidden"></line>
+            <polyline class="line alt" id="spark-pf-line" points=""></polyline>
+          </svg>
+          <span class="spark-avg" id="spark-pf-avg" hidden>—</span>
+        </div>
+        <div class="spark-axis" aria-hidden="true">
+          <span class="ax-max" id="spark-pf-ax-max">—</span>
+          <span class="ax-mid" id="spark-pf-ax-mid">—</span>
+          <span class="ax-min" id="spark-pf-ax-min">—</span>
+        </div>
+      </div>
     </div>
-    <div class="card">
+    <div class="card" id="card-ttft">
       <div class="label">Time to first token</div>
       <div class="value"><span id="ttft2">—</span> <small>s</small></div>
       <div class="sub" id="ttft2-sub">no request yet</div>
-      <svg class="spark" id="spark-ttft" viewBox="0 0 240 44" preserveAspectRatio="none" aria-hidden="true">
-        <line class="base" x1="0" y1="40" x2="240" y2="40"></line>
-        <polyline class="line alt" id="spark-ttft-line" points=""></polyline>
-      </svg>
+      <div class="spark-wrap">
+        <div class="spark-plot">
+          <svg class="spark" id="spark-ttft" viewBox="0 0 240 120" preserveAspectRatio="none" aria-hidden="true">
+            <line class="grid" x1="0" y1="3" x2="240" y2="3"></line>
+            <line class="grid" x1="0" y1="60" x2="240" y2="60"></line>
+            <line class="grid" x1="0" y1="117" x2="240" y2="117"></line>
+            <line class="avg" id="spark-ttft-avg-line" x1="0" y1="60" x2="240" y2="60" visibility="hidden"></line>
+            <polyline class="line alt" id="spark-ttft-line" points=""></polyline>
+          </svg>
+          <span class="spark-avg" id="spark-ttft-avg" hidden>—</span>
+        </div>
+        <div class="spark-axis" aria-hidden="true">
+          <span class="ax-max" id="spark-ttft-ax-max">—</span>
+          <span class="ax-mid" id="spark-ttft-ax-mid">—</span>
+          <span class="ax-min" id="spark-ttft-ax-min">—</span>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -266,6 +354,8 @@ inline constexpr const char* kDashboardHtml = R"EXTDASH(<!doctype html>
     </div>
   </section>
 
+  <details class="panels-disc" id="detail-panels">
+  <summary>detail panels · prefix cache · expert cache · speculation</summary>
   <section class="panels">
     <div class="panel framed">
       <h2>Prefix cache</h2>
@@ -324,49 +414,9 @@ inline constexpr const char* kDashboardHtml = R"EXTDASH(<!doctype html>
       <div class="row"><span class="k">Grammar-forced tokens</span><span class="v" id="spec-grammar">—</span></div>
     </div>
   </section>
+  </details>
   </section>
 )EXTDASH" R"EXTDASH(
-
-  <section id="tab-prefill" class="tabpage" role="tabpanel" aria-labelledby="tabbtn-prefill" tabindex="0" hidden>
-    <section class="kpis kpis-4">
-      <div class="card">
-        <div class="label">Prefill throughput</div>
-        <div class="value"><span id="pf-tps">—</span> <small>tok/s</small></div>
-        <div class="sub" id="pf-tps-sub">EWMA · uncached prompt tokens / s</div>
-      </div>
-      <div class="card">
-        <div class="label">Time to first token</div>
-        <div class="value"><span id="ttft">—</span> <small>s</small></div>
-        <div class="sub" id="ttft-sub">EWMA from request dispatch</div>
-      </div>
-      <div class="card">
-        <div class="label">Prefill latency</div>
-        <div class="value"><span id="pf-sec">—</span> <small>s</small></div>
-        <div class="sub" id="pf-sec-sub">EWMA · derived from prefill_tps</div>
-      </div>
-      <div class="card">
-        <div class="label">Decode throughput</div>
-        <div class="value"><span id="dec-tps">—</span> <small>tok/s</small></div>
-        <div class="sub" id="dec-tps-sub">EWMA</div>
-      </div>
-    </section>
-    <section class="panels">
-      <div class="panel framed">
-        <h2>Latency ledger · EWMA / max</h2>
-        <div class="row"><span class="k">Prefill</span><span class="v" id="pf-ledger">—</span></div>
-        <div class="row"><span class="k">Time to first token</span><span class="v" id="ttft-ledger">—</span></div>
-        <div class="row"><span class="k">Decode</span><span class="v" id="dec-ledger">—</span></div>
-      </div>
-      <div class="panel framed">
-        <h2>How these are measured</h2>
-        <div class="row"><span class="k">Prefill tok/s</span><span class="v note">uncached prompt / prefill_sec (server)</span></div>
-        <div class="row"><span class="k">TTFT</span><span class="v note">dispatch → first streamed token (server)</span></div>
-        <div class="row"><span class="k">Prefill / decode sec</span><span class="v note">derived: tokens ÷ tok/s</span></div>
-        <div class="row"><span class="k">EWMA</span><span class="v note">alpha 0.2 over the recent_requests window</span></div>
-        <div class="row"><span class="k">Cache effect</span><span class="v note">prefix hits shrink prefill</span></div>
-      </div>
-    </section>
-  </section>
 
   <section id="tab-requests" class="tabpage" role="tabpanel" aria-labelledby="tabbtn-requests" tabindex="0" hidden>
     <section class="kpis kpis-4">
@@ -411,7 +461,7 @@ inline constexpr const char* kDashboardHtml = R"EXTDASH(<!doctype html>
           <table class="ledger">
             <thead>
               <tr>
-                <th>time</th><th>protocol</th><th class="num">prompt</th><th class="num">cached</th>
+                <th>id</th><th>time</th><th>protocol</th><th class="num">prompt</th><th class="num">cached</th>
                 <th class="num">gen</th><th>cache</th><th class="num">pf tok/s</th><th class="num">dec tok/s</th>
                 <th class="num">ttft s</th>
               </tr>
@@ -476,7 +526,15 @@ inline constexpr const char* kDashboardHtml = R"EXTDASH(<!doctype html>
 
 <footer>
   <span>updated <span class="mono" id="updated">—</span></span>
-  <span class="poll">polling <span class="mono">/metrics</span> every 1 s</span>
+  <span class="poll">polling <span class="mono">/metrics</span> every
+    <select id="poll-ms" aria-label="Metrics poll interval">
+      <option value="250">0.25 s</option>
+      <option value="500">0.5 s</option>
+      <option value="1000">1 s</option>
+      <option value="2000">2 s</option>
+      <option value="5000">5 s</option>
+    </select>
+  </span>
   <span class="right" id="cuda-state"></span>
 </footer>
 
@@ -487,6 +545,14 @@ inline constexpr const char* kDashboardHtml = R"EXTDASH(<!doctype html>
     <input id="auth-input" type="password" autocomplete="off" placeholder="API key" aria-label="API key">
     <div class="auth-actions"><button id="auth-go" type="button">connect</button></div>
     <div class="auth-note">Stored in this browser tab only (sessionStorage) and sent only to this server's /metrics as X-Api-Key.</div>
+  </div>
+</div>
+
+<div id="req-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="req-dlg-title">
+  <div class="req-box">
+    <div class="auth-title" id="req-dlg-title">Request details</div>
+    <div id="req-dlg-body"></div>
+    <div class="auth-actions"><button id="req-dlg-close" type="button">close</button></div>
   </div>
 </div>
 
@@ -501,6 +567,11 @@ const RING_C = 188.5;
 let prevTok = null, prevT = 0, lastTps = null;
 const tpsHist = [];
 const pfHist = [];
+// Per-poll in-flight prefill rate (tok/s), computed client-side as the delta of
+// inflight_prefill.tokens_done between polls; continuous across requests
+// (same as the decode card's tpsHist), rebased per req_id for the delta baseline.
+const pfLive = [];
+let pfLivePrev = null;
 const ttftHist = [];
 let lastOk = 0;
 let prevSnap = null;
@@ -508,11 +579,12 @@ let evictDelta = 0, decodeMissRate = null;
 let lastMetrics = null;
 let ledgerPaused = false, ledgerFilter = "all", ledgerSortDesc = true, lastLedgerSig = "";
 let lastAlertSig = "";
+let alertsExpanded = false, lastAggN = 0, ledgerRowsView = [];
 
 // Client-side EWMA (alpha 0.2) + window max over the recent_requests ledger.
 // Updated only for records the page has not seen before (ts_ms > agg.lastTs).
-const agg = { pf: null, ttft: null, dec: null, pfSec: null, decSec: null,
-              pfMax: 0, ttftMax: 0, decMax: 0, pfSecMax: 0, decSecMax: 0, n: 0, lastTs: 0 };
+const agg = { pf: null, ttft: null, dec: null,
+              pfMax: 0, ttftMax: 0, decMax: 0, n: 0, lastTs: 0 };
 function updateAgg(rr) {
   const fresh = rr.filter((r) => (r.ts_ms || 0) > agg.lastTs).sort((a, b) => (a.ts_ms || 0) - (b.ts_ms || 0));
   const ew = (cur, v) => cur === null ? v : cur + 0.2 * (v - cur);
@@ -520,19 +592,11 @@ function updateAgg(rr) {
     if (r.prefill_tps > 0) { agg.pf = ew(agg.pf, r.prefill_tps); if (r.prefill_tps > agg.pfMax) agg.pfMax = r.prefill_tps; }
     if (r.ttft_ms > 0) { agg.ttft = ew(agg.ttft, r.ttft_ms); if (r.ttft_ms > agg.ttftMax) agg.ttftMax = r.ttft_ms; }
     if (r.decode_tps > 0) { agg.dec = ew(agg.dec, r.decode_tps); if (r.decode_tps > agg.decMax) agg.decMax = r.decode_tps; }
-    const uncached = (r.prompt_toks || 0) - (r.cached_toks || 0);
-    if (r.prefill_tps > 0 && uncached > 0) { const s = uncached / r.prefill_tps; agg.pfSec = ew(agg.pfSec, s); if (s > agg.pfSecMax) agg.pfSecMax = s; }
-    if (r.decode_tps > 0 && r.gen_toks > 0) { const s = r.gen_toks / r.decode_tps; agg.decSec = ew(agg.decSec, s); if (s > agg.decSecMax) agg.decSecMax = s; }
     agg.n++;
     agg.lastTs = Math.max(agg.lastTs, r.ts_ms || 0);
   }
 }
 
-function fSec(v) {
-  if (typeof v !== "number" || !(v > 0)) return "—";
-  if (v >= 120) return (v / 60).toFixed(1) + " min";
-  return v.toFixed(v < 10 ? 2 : 1) + " s";
-}
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
@@ -543,6 +607,10 @@ function escapeHtml(s) {
 let apiKey = "";
 try { apiKey = sessionStorage.getItem("extensa_api_key") || ""; } catch (e) { apiKey = ""; }
 let pollTimer = null, stopPoll = false;
+// Server regenerates the /metrics snapshot at most every 250 ms (publish_if_due throttle),
+// so faster polling only re-fetches identical bytes: 250 ms is the waste-free floor.
+const POLL_MS_KEY = "dash_poll_ms";
+let pollMs = parseInt(localStorage.getItem(POLL_MS_KEY), 10) || 250;
 function metricsHeaders() { return apiKey ? { "X-Api-Key": apiKey } : {}; }
 function showAuth(msg) {
   $("auth-msg").textContent = msg;
@@ -561,9 +629,15 @@ function submitKey() {
 }
 $("auth-go").addEventListener("click", submitKey);
 $("auth-input").addEventListener("keydown", (e) => { if (e.key === "Enter") submitKey(); });
+$("alerts-toggle").addEventListener("click", () => {
+  alertsExpanded = !alertsExpanded;
+  $("alerts-body").hidden = !alertsExpanded;
+  $("alerts-toggle").setAttribute("aria-expanded", alertsExpanded ? "true" : "false");
+  $("alerts-hint").textContent = alertsExpanded ? "collapse ▴" : "expand ▾";
+});
 
-const TAB_RENDER = { prefill: renderPrefill, requests: renderRequests, hw: renderHw };
-const TAB_IDS = ["overview", "prefill", "requests", "hw"];
+const TAB_RENDER = { requests: renderRequests, hw: renderHw };
+const TAB_IDS = ["overview", "requests", "hw"];
 function selectTab(id) {
   document.querySelectorAll(".tabs button").forEach((x) => {
     const on = x.dataset.tab === id;
@@ -605,6 +679,11 @@ document.querySelectorAll(".tabs button").forEach((b) => {
     lastLedgerSig = "";
     if (lastMetrics) renderRequests(lastMetrics);
   });
+  const ledgerBody = $("ledger-body");
+  if (ledgerBody) ledgerBody.addEventListener("click", (e) => {
+    const btn = e.target.closest("button.rid");
+    if (btn) openReqDialog(Number(btn.dataset.ridx));
+  });
 })();
 
 function setRing(id, ratio) {
@@ -615,26 +694,50 @@ function setRing(id, ratio) {
   el.style.stroke = r >= 0.5 ? "var(--accent)" : (r >= 0.2 ? "var(--warn)" : "var(--error)");
 }
 
-function drawLineSpark(id, hist) {
-  const el = $(id);
-  if (hist.length < 2) { el.setAttribute("points", ""); return; }
+const SPARK_W = 240, SPARK_H = 120, SPARK_TOP = 3, SPARK_BOT = SPARK_H - 3;
+function sparkScale(hist) {
   let lo = Math.min(...hist), hi = Math.max(...hist);
-  if (hi - lo < 1e-9) { lo -= 1; hi += 1; } else { const pad = (hi - lo) * 0.3; lo -= pad; hi += pad; }
-  const W = 240, H = 44;
-  const step = W / (hist.length - 1);
-  el.setAttribute("points", hist.map((v, i) =>
-    (i * step).toFixed(1) + "," + (H - 4 - ((v - lo) / (hi - lo)) * (H - 8)).toFixed(1)).join(" "));
+  if (hi - lo < 1e-9) { lo -= 1; hi += 1; }
+  return { lo, hi };
 }
-
+const fmtAx = (v) => !isFinite(v) ? "—" : Math.abs(v) >= 1000 ? v.toFixed(0) : Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(2);
+function setSparkAxis(prefix, lo, hi) {
+  $(prefix + "-ax-max").textContent = fmtAx(hi);
+  $(prefix + "-ax-mid").textContent = fmtAx((lo + hi) / 2);
+  $(prefix + "-ax-min").textContent = fmtAx(lo);
+}
+function sparkY(v, lo, hi) {
+  return (SPARK_BOT - ((v - lo) / (hi - lo)) * (SPARK_BOT - SPARK_TOP)).toFixed(1);
+}
+function setSparkAvg(axPrefix, hist, lo, hi) {
+  const line = $(axPrefix + "-avg-line"), lbl = $(axPrefix + "-avg");
+  if (hist.length < 2) { line.setAttribute("visibility", "hidden"); lbl.hidden = true; return; }
+  const avg = hist.reduce((a, b) => a + b, 0) / hist.length;
+  const ay = sparkY(avg, lo, hi);
+  line.setAttribute("y1", ay); line.setAttribute("y2", ay);
+  line.setAttribute("visibility", "visible");
+  lbl.hidden = false;
+  lbl.textContent = fmtAx(avg);
+  lbl.style.top = (ay / SPARK_H * 100).toFixed(2) + "%";
+}
+function drawLineSpark(id, hist, axPrefix) {
+  const el = $(id);
+  if (hist.length < 2) { el.setAttribute("points", ""); setSparkAvg(axPrefix, hist, 0, 0); return; }
+  const { lo, hi } = sparkScale(hist);
+  const step = SPARK_W / (hist.length - 1);
+  el.setAttribute("points", hist.map((v, i) => (i * step).toFixed(1) + "," + sparkY(v, lo, hi)).join(" "));
+  setSparkAvg(axPrefix, hist, lo, hi);
+  setSparkAxis(axPrefix, lo, hi);
+}
 function drawSpark() {
-  const W = 240, H = 44;
-  if (tpsHist.length < 2) { $("spark-line").setAttribute("points", ""); $("spark-area").setAttribute("points", ""); return; }
-  let lo = Math.min(...tpsHist), hi = Math.max(...tpsHist);
-  if (hi - lo < 1e-9) { lo -= 1; hi += 1; } else { const pad = (hi - lo) * 0.3; lo -= pad; hi += pad; }
-  const step = W / (tpsHist.length - 1);
-  const pts = tpsHist.map((v, i) => (i * step).toFixed(1) + "," + (H - 4 - ((v - lo) / (hi - lo)) * (H - 8)).toFixed(1));
+  if (tpsHist.length < 2) { $("spark-line").setAttribute("points", ""); $("spark-area").setAttribute("points", ""); setSparkAvg("spark", tpsHist, 0, 0); return; }
+  const { lo, hi } = sparkScale(tpsHist);
+  const step = SPARK_W / (tpsHist.length - 1);
+  const pts = tpsHist.map((v, i) => (i * step).toFixed(1) + "," + sparkY(v, lo, hi));
   $("spark-line").setAttribute("points", pts.join(" "));
-  $("spark-area").setAttribute("points", "0," + H + " " + pts.join(" ") + " " + W + "," + H);
+  $("spark-area").setAttribute("points", "0," + SPARK_H + " " + pts.join(" ") + " " + SPARK_W + "," + SPARK_H);
+  setSparkAvg("spark", tpsHist, lo, hi);
+  setSparkAxis("spark", lo, hi);
 }
 )EXTDASH" R"EXTDASH(
 function renderAlerts(m) {
@@ -662,12 +765,12 @@ function renderAlerts(m) {
   }
 
   if (gr.enabled) {
-    const stateAlert = (name, st) => {
-      if (st === "hard") alerts.push(["error", name.toUpperCase(), "Host " + name + " pressure hard — server is shedding work — check host resources"]);
+    const stateAlert = (name, st, sev) => {
+      if (st === "hard") alerts.push([sev || "error", name.toUpperCase(), "Host " + name + " pressure hard — server is shedding work — check host resources"]);
       else if (st === "soft") alerts.push(["warn", name.toUpperCase(), "Host " + name + " pressure soft — headroom shrinking"]);
     };
     stateAlert("vram", gr.vram_state);
-    stateAlert("ram", gr.ram_state);
+    stateAlert("ram", gr.ram_state, "warn");
     stateAlert("cpu", gr.cpu_state);
     if (gr.cpu_throttled) alerts.push(["warn", "CPU", "CPU throttled by guardrails (" + (gr.cpu_threads_active || 0) + " threads active)"]);
   }
@@ -687,28 +790,19 @@ function renderAlerts(m) {
   }
   if (evictDelta > 5) alerts.push(["warn", "CACHE", "Eviction storm: " + evictDelta + " prefix-cache evictions in the last poll — prefix cache may be too small"]);
 
-  if (alerts.length === 0) alerts.push(["ok", "OK", status === "awake" ? "No active warnings — engine awake, no pressure detected" : "No active warnings"]);
-
-  const sig = alerts.map(a => a[0] + a[1] + a[2]).join("|");
+  const nErr = alerts.filter((a) => a[0] === "error").length;
+  const nWarn = alerts.filter((a) => a[0] === "warn").length;
+  const bodyHtml = alerts.length
+    ? alerts.map((a) => '<div class="alert ' + a[0] + '"><span class="tag">' + escapeHtml(a[1]) + "</span><span>" + escapeHtml(a[2]) + "</span></div>").join("")
+    : '<div class="alert ok"><span class="tag">OK</span><span>No active warnings — engine ' + escapeHtml(status) + ", no pressure detected</span></div>";
+  const countsHtml = (nErr ? '<span class="cnt err">' + nErr + " error" + (nErr === 1 ? "" : "s") + "</span>" : "") +
+    (nWarn ? '<span class="cnt warn">' + nWarn + " warning" + (nWarn === 1 ? "" : "s") + "</span>" : "");
+  const sig = status + ":" + alerts.map(a => a[0] + a[1] + a[2]).join("|");
   if (sig !== lastAlertSig) {
     lastAlertSig = sig;
-    $("alerts").innerHTML = alerts.map(a =>
-      '<div class="alert ' + a[0] + '"><span class="tag">' + escapeHtml(a[1]) + "</span><span>" + escapeHtml(a[2]) + "</span></div>").join("");
+    $("alerts-counts").innerHTML = countsHtml || '<span class="cnt ok">all clear</span>';
+    $("alerts-body").innerHTML = bodyHtml;
   }
-}
-
-function renderPrefill(m) {
-  $("pf-tps").textContent = fNum(agg.pf, 1);
-  $("pf-tps-sub").textContent = "max " + fNum(agg.pfMax, 1) + " tok/s · window " + agg.n;
-  $("ttft").textContent = agg.ttft !== null ? (agg.ttft / 1000).toFixed(2) : "—";
-  $("ttft-sub").textContent = "max " + (agg.ttftMax > 0 ? (agg.ttftMax / 1000).toFixed(2) : "—") + " s · window " + agg.n;
-  $("pf-sec").textContent = fNum(agg.pfSec, 2);
-  $("pf-sec-sub").textContent = "max " + fSec(agg.pfSecMax) + " · derived";
-  $("dec-tps").textContent = fNum(agg.dec, 1);
-  $("dec-tps-sub").textContent = "max " + fNum(agg.decMax, 1) + " tok/s · window " + agg.n;
-  $("pf-ledger").textContent = fNum(agg.pfSec, 2) + " / " + fNum(agg.pfSecMax, 2) + " s";
-  $("ttft-ledger").textContent = (agg.ttft !== null ? (agg.ttft / 1000).toFixed(2) : "—") + " / " + (agg.ttftMax > 0 ? (agg.ttftMax / 1000).toFixed(2) : "—") + " s";
-  $("dec-ledger").textContent = fNum(agg.decSec, 2) + " / " + fNum(agg.decSecMax, 2) + " s";
 }
 
 function renderRequests(m) {
@@ -723,14 +817,17 @@ function renderRequests(m) {
   if (ledgerPaused) return;
   let rows = rr;
   if (ledgerFilter !== "all") rows = rr.filter((r) => r.cache_mode === ledgerFilter);
-  if (!ledgerSortDesc) rows = rows.slice().reverse();
+  if (ledgerSortDesc) rows = rows.slice().reverse();
+  ledgerRowsView = rows;
   const sig = rr.length + ":" + ledgerFilter + ":" + ledgerSortDesc + ":" + (rr[0] ? rr[0].ts_ms : 0);
   $("ledger-count").textContent = rows.length + " shown";
   if (sig === lastLedgerSig) return;
   lastLedgerSig = sig;
-  $("ledger-body").innerHTML = rows.map((r) => {
+  $("ledger-body").innerHTML = rows.map((r, i) => {
     const t = new Date(r.ts_ms || 0).toLocaleTimeString("en-US", { hour12: false });
-    return "<tr><td>" + t + "</td>" +
+    const rid = r.req_id === undefined || r.req_id === null ? "" : String(r.req_id);
+    return "<tr>" + (rid ? '<td class="rid"><button type="button" class="rid" data-ridx="' + i + '">' + escapeHtml(rid) + "</button></td>" : '<td class="rid">—</td>') +
+      "<td>" + t + "</td>" +
       "<td>" + escapeHtml(String(r.protocol === undefined ? "" : r.protocol)) + "</td>" +
       '<td class="num">' + fmt(r.prompt_toks) + '</td><td class="num">' + fmt(r.cached_toks) + '</td><td class="num">' + fmt(r.gen_toks) + "</td>" +
       "<td>" + escapeHtml(String(r.cache_mode === undefined ? "" : r.cache_mode)) + "</td>" +
@@ -738,6 +835,38 @@ function renderRequests(m) {
       '<td class="num">' + (typeof r.ttft_ms === "number" && isFinite(r.ttft_ms) ? (r.ttft_ms / 1000).toFixed(2) : "—") + "</td></tr>";
   }).join("");
 }
+
+function openReqDialog(i) {
+  const r = ledgerRowsView[i];
+  if (!r) return;
+  const promptToks = r.prompt_toks || 0, cachedToks = r.cached_toks || 0;
+  const uncached = Math.max(0, promptToks - cachedToks);
+  const pfSec = (r.prefill_tps > 0 && uncached > 0) ? uncached / r.prefill_tps : null;
+  const decSec = (r.decode_tps > 0 && r.gen_toks > 0) ? r.gen_toks / r.decode_tps : null;
+  const tps = (v) => (typeof v === "number" && isFinite(v) && v > 0) ? v.toFixed(1) + " tok/s" : "—";
+  const rows = [
+    ["Request ID", r.req_id ? escapeHtml(String(r.req_id)) : "—"],
+    ["Finished", r.ts_ms ? new Date(r.ts_ms).toLocaleString() : "—"],
+    ["Protocol", r.protocol ? escapeHtml(String(r.protocol)) : "—"],
+    ["Prompt tokens", fmt(promptToks)],
+    ["Cached tokens", fmt(cachedToks)],
+    ["Uncached tokens", fmt(uncached)],
+    ["Cache mode", r.cache_mode ? escapeHtml(String(r.cache_mode)) : "—"],
+    ["Generated tokens", fmt(r.gen_toks)],
+    ["Time to first token", (typeof r.ttft_ms === "number" && isFinite(r.ttft_ms)) ? (r.ttft_ms / 1000).toFixed(2) + " s" : "—"],
+    ["Prefill throughput", tps(r.prefill_tps)],
+    ["Prefill time (derived)", pfSec !== null ? pfSec.toFixed(2) + " s" : "—"],
+    ["Decode throughput", tps(r.decode_tps)],
+    ["Decode time (derived)", decSec !== null ? decSec.toFixed(2) + " s" : "—"],
+  ];
+  $("req-dlg-body").innerHTML = rows.map((x) => '<div class="row"><span class="k">' + x[0] + '</span><span class="v">' + x[1] + "</span></div>").join("");
+  $("req-overlay").hidden = false;
+  $("req-dlg-close").focus();
+}
+function closeReqDialog() { $("req-overlay").hidden = true; }
+$("req-dlg-close").addEventListener("click", closeReqDialog);
+$("req-overlay").addEventListener("click", (e) => { if (e.target === $("req-overlay")) closeReqDialog(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("req-overlay").hidden) closeReqDialog(); });
 
 function renderHw(m) {
   const gpu = m.gpu || {};
@@ -817,6 +946,26 @@ function render(m) {
   $("cuda-state").style.color = cudaBad ? "var(--error)" : "var(--dim)";
 
   updateAgg(m.recent_requests || []);
+  const newReqs = agg.n - lastAggN;
+  lastAggN = agg.n;
+
+  const tokDelta = (prevTok !== null && typeof m.tokens_processed === "number" && m.tokens_processed >= prevTok) ? m.tokens_processed - prevTok : 0;
+  const prefilling = !!(m.inflight_prefill && m.inflight_prefill.active);
+  const decoding = tokDelta > 0;
+  $("card-tps").classList.toggle("glow", decoding);
+  $("card-pf").classList.toggle("glow", prefilling);
+  $("card-ttft").classList.toggle("glow", prefilling);
+  let liveTxt = "idle", liveCls = "idle";
+  if (cudaBad || status === "error") { liveTxt = "error"; liveCls = "dead"; }
+  else if (status === "sleeping") { liveTxt = "asleep"; liveCls = "idle"; }
+  else if (prefilling) {
+    const p = m.inflight_prefill && m.inflight_prefill.pct;
+    liveTxt = "processing" + (typeof p === "number" ? " " + Math.round(p) + "%" : "");
+    liveCls = "proc";
+  }
+  else if (decoding) { liveTxt = "generating"; liveCls = "gen"; }
+  $("live").className = "live " + liveCls;
+  $("live-text").textContent = liveTxt;
 
   const now = performance.now();
   if (prevTok !== null && typeof m.tokens_processed === "number" && m.tokens_processed >= prevTok && now > prevT) {
@@ -831,15 +980,43 @@ function render(m) {
   else if (tpsHist.length) $("tps-range").textContent = "range " + Math.min(...tpsHist).toFixed(0) + "–" + Math.max(...tpsHist).toFixed(0) + " tok/s";
   drawSpark();
 
-  $("pf-tps2").textContent = fNum(agg.pf, 1);
-  $("pf-tps2-sub").textContent = agg.pf === null ? "no request yet" : "max " + fNum(agg.pfMax, 1) + " tok/s · window " + agg.n;
-  if (agg.pf !== null) { pfHist.push(agg.pf); if (pfHist.length > 90) pfHist.shift(); }
-  drawLineSpark("spark-pf-line", pfHist);
+  const ip = m.inflight_prefill;
+  if (ip && ip.active && typeof ip.tokens_done === "number") {
+    const nowMs = Date.now();
+    if (!pfLivePrev || pfLivePrev.req !== ip.req_id) {
+      // New request: rebase the delta baseline only; the chart keeps the
+      // previous series instead of discarding it.
+      pfLivePrev = { req: ip.req_id, tok: ip.tokens_done, ts: nowMs };
+    } else {
+      const dt = (nowMs - pfLivePrev.ts) / 1000;
+      if (dt >= 0.05) {
+        // Engine's instantaneous rate when available; tokens_done deltas are
+        // chunk-granular (~1-3 s commits) and read as zero between commits.
+        const v = (typeof ip.tps_inst === "number" && ip.tps_inst > 0)
+          ? ip.tps_inst
+          : (ip.tokens_done - pfLivePrev.tok) / dt;
+        pfLive.push(v);
+        if (pfLive.length > 240) pfLive.shift();
+        pfLivePrev = { req: ip.req_id, tok: ip.tokens_done, ts: nowMs };
+      }
+    }
+  } else if (!ip || !ip.active) {
+    pfLivePrev = null;
+  }
+  // Mirror the decode card: live instantaneous rate + range while a prefill runs,
+  // EWMA of completed requests when idle.
+  const pfLiveActive = !!(ip && ip.active && pfLive.length > 0);
+  $("pf-tps2").textContent = pfLiveActive ? fNum(pfLive[pfLive.length - 1], 1) : fNum(agg.pf, 1);
+  $("pf-tps2-sub").textContent = pfLiveActive
+    ? "range " + Math.min(...pfLive).toFixed(0) + "–" + Math.max(...pfLive).toFixed(0) + " tok/s · live"
+    : (agg.pf === null ? "no request yet" : "max " + fNum(agg.pfMax, 1) + " tok/s · window " + agg.n);
+  if (newReqs > 0 && agg.pf !== null) { pfHist.push(agg.pf); if (pfHist.length > 90) pfHist.shift(); }
+  drawLineSpark("spark-pf-line", pfLive.length >= 2 ? pfLive : pfHist, "spark-pf");
   const ttftS = agg.ttft !== null ? agg.ttft / 1000 : null;
   $("ttft2").textContent = ttftS === null ? "—" : ttftS.toFixed(2);
   $("ttft2-sub").textContent = ttftS === null ? "no request yet" : "max " + (agg.ttftMax > 0 ? (agg.ttftMax / 1000).toFixed(2) : "—") + " s";
-  if (ttftS !== null) { ttftHist.push(ttftS); if (ttftHist.length > 90) ttftHist.shift(); }
-  drawLineSpark("spark-ttft-line", ttftHist);
+  if (newReqs > 0 && ttftS !== null) { ttftHist.push(ttftS); if (ttftHist.length > 90) ttftHist.shift(); }
+  drawLineSpark("spark-ttft-line", ttftHist, "spark-ttft");
 
   $("requests").textContent = fmt(m.requests_total);
   $("tokens").textContent = fmt(m.tokens_processed);
@@ -926,15 +1103,12 @@ function render(m) {
                sd: sp.drafted || 0, sa: sp.accepted || 0, ev: rc.evictions || 0, spill: m.kv_spill_pages || 0,
                ddh: ec.decode_hits || 0, ddm: ec.decode_misses || 0 };
 
-  if (!$("tab-prefill").hidden) renderPrefill(m);
   if (!$("tab-requests").hidden) renderRequests(m);
   if (!$("tab-hw").hidden) renderHw(m);
 
   renderAlerts(m);
   lastOk = Date.now();
   $("updated").textContent = new Date().toLocaleTimeString();
-  $("live").className = "live";
-  $("live-text").textContent = "live";
 }
 
 function renderUnreachable(err) {
@@ -944,8 +1118,14 @@ function renderUnreachable(err) {
   $("live").className = "live dead";
   $("live-text").textContent = "no data";
   const reason = aborted ? "no response within 4 s" : String(err && err.message ? err.message : err);
-  $("alerts").innerHTML = '<div class="alert error"><span class="tag">ERR</span><span>Cannot reach /metrics: ' +
+  $("alerts-counts").innerHTML = '<span class="cnt err">server unreachable</span>';
+  $("alerts-body").innerHTML = '<div class="alert error"><span class="tag">ERR</span><span>Cannot reach /metrics: ' +
     escapeHtml(reason) + " — is the server still starting, or did it exit?</span></div>";
+  alertsExpanded = true;
+  $("alerts-body").hidden = false;
+  $("alerts-toggle").setAttribute("aria-expanded", "true");
+  $("alerts-hint").textContent = "collapse ▴";
+  lastAlertSig = "";
   $("updated").textContent = lastOk ? "last good " + new Date(lastOk).toLocaleTimeString() + " · failed " + new Date().toLocaleTimeString() : new Date().toLocaleTimeString();
 }
 
@@ -968,10 +1148,17 @@ async function tick() {
     renderUnreachable(err);
   } finally {
     clearTimeout(timer);
-    if (!stopPoll) pollTimer = setTimeout(tick, 1000);
+    if (!stopPoll) pollTimer = setTimeout(tick, pollMs);
     stopPoll = false;
   }
 }
+$("poll-ms").value = String(pollMs);
+$("poll-ms").addEventListener("change", () => {
+  pollMs = parseInt($("poll-ms").value, 10) || 250;
+  localStorage.setItem(POLL_MS_KEY, String(pollMs));
+  if (pollTimer) clearTimeout(pollTimer);
+  pollTimer = setTimeout(tick, pollMs);
+});
 tick();
 </script>
 </body>

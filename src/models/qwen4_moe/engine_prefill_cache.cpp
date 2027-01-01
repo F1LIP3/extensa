@@ -38,7 +38,8 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
                                 bool compute_last_logits,
                                 std::string& err,
                                 CancelCheck cancel,
-                                bool* out_cancelled) {
+                                bool* out_cancelled,
+                                PrefillProgress* prog) {
     assert_gpu_owner_thread();
     if (out_cancelled) *out_cancelled = false;
     auto check_cancelled = [&]() -> bool {
@@ -48,6 +49,22 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
             return true;
         }
         return false;
+    };
+    // Tier 1 in-flight prefill telemetry: accumulate tokens/chunks and publish via the tick.
+    auto note_progress = [&](uint32_t n) {
+        if (!prog) return;
+        const uint32_t prev_tokens = prog->tokens_done;
+        prog->tokens_done += n;
+        prog->chunks_done += 1;
+        const uint64_t now_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        if (prog->last_ms != 0 && now_ms > prog->last_ms && prog->tokens_done > prev_tokens) {
+            prog->inst_tps = static_cast<double>(prog->tokens_done - prev_tokens) * 1000.0 /
+                             static_cast<double>(now_ms - prog->last_ms);
+        }
+        prog->last_ms = now_ms;
+        if (prog->tick) prog->tick(prog->tick_ctx);
     };
     if (check_cancelled()) return false;
     if (static_cast<uint64_t>(seq_.pos) + count > static_cast<uint64_t>(shared_.max_ctx)) {
@@ -124,6 +141,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
                 }
             }
             off += chunk;
+            note_progress(chunk);
         }
         mut_guard.commit();
         EXTENSA_ASSERT(static_cast<size_t>(seq_.pos) == seq_.history_tokens.size());
@@ -141,6 +159,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         const bool is_last = (off + chunk == count);
         if (!forward_chunk(token_ids + off, chunk, is_last && compute_last_logits, err)) return false;
         off += chunk;
+        note_progress(chunk);
     }
     mut_guard.commit();
     EXTENSA_ASSERT(static_cast<size_t>(seq_.pos) == seq_.history_tokens.size());
@@ -166,7 +185,8 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                                  uint32_t sys_prefix_hint,
                                  const std::vector<uint32_t>& extra_ckpt_hints,
                                  CancelCheck cancel,
-                                 bool* out_cancelled) {
+                                 bool* out_cancelled,
+                                 PrefillProgress* prog) {
     out_cached_tokens = 0;
     if (out_cancelled) *out_cancelled = false;
     if (prompt_ids.empty()) {
@@ -226,6 +246,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
     };
 
     auto prefill_tail_with_checkpoints = [&](size_t start_off) -> bool {
+        if (prog) prog->tokens_total = static_cast<uint32_t>(prompt_ids.size() - start_off);
         // Compact multi-turn boundaries to <= 1 intermediate split
         // (<= 2 contiguous forward_batch calls total!) so cold multi-turn prompts never re-stream 13 GB per turn.
         auto planned_bounds = compact_prefill_ckpt_bounds(
@@ -244,7 +265,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
             }
             if (!forward_batch(prompt_ids.data() + start_off,
                                static_cast<uint32_t>(bound - start_off),
-                               /*compute_last_logits=*/false, err, cancel, out_cancelled)) {
+                               /*compute_last_logits=*/false, err, cancel, out_cancelled, prog)) {
                 return false;
             }
             if (!save_checkpoint_entry(err, false, nullptr, bound == sys_prefix_hint ? Role::System : Role::Optional))
@@ -258,7 +279,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
         }
         const uint32_t rem = static_cast<uint32_t>(prompt_ids.size() - start_off);
         if (!forward_batch(prompt_ids.data() + start_off, rem, /*compute_last_logits=*/true, err,
-                           cancel, out_cancelled)) {
+                           cancel, out_cancelled, prog)) {
             return false;
         }
         // Snapshot the completed prompt + compact 992 KB raw FP32 logits BEFORE generation tokens diverge!

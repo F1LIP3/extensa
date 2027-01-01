@@ -31,6 +31,12 @@
 
 namespace extensa::server {
 
+// Tier 1 in-flight prefill tick: the engine calls this after each prefill chunk; publish only
+// when the 250 ms gate has elapsed so a long prefill updates /metrics at a bounded rate.
+static void prefill_tick_trampoline(void* ctx) {
+    if (auto* m = static_cast<Metrics*>(ctx)) m->publish_if_due();
+}
+
 // Sample and score from the very same distribution, including any truncation.
 // Unfiltered rollout requests avoid sorting the vocabulary.
 std::pair<int32_t, double> sample_with_logprob(std::vector<float>& logits, const SamplingParams& sp,
@@ -465,9 +471,25 @@ void run_generation(socket_t fd,
         res.prompt_tokens = static_cast<uint32_t>(expanded_ids.empty() ? prompt_ids.size() : expanded_ids.size());
     } else {
         res.prompt_tokens = static_cast<uint32_t>(prompt_ids.size());
+        // Tier 1 in-flight prefill telemetry: arm the progress struct, hand it to the engine, and
+        // let the engine's per-chunk tick publish /metrics while the prefill runs.
+        auto& prog = metrics.inflight_prefill;
+        prog.active = true;
+        prog.tokens_total = 0;
+        prog.tokens_done = 0;
+        prog.chunks_done = 0;
+        prog.inst_tps = 0.0;
+        const auto t_prog = std::chrono::steady_clock::now();
+        prog.start_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(t_prog.time_since_epoch()).count());
+        prog.last_ms = prog.start_ms;
+        std::snprintf(prog.req_id, sizeof(prog.req_id), "%s", params.req_id.c_str());
+        prog.tick = &prefill_tick_trampoline;
+        prog.tick_ctx = &metrics;
         pf_ok = engine.prefill_cached(prompt_ids, res.cached_tokens, res.err,
                                       sys_prefix_hint, extra_ckpt_hints,
-                                      cancel_check, &res.prefill_cancelled);
+                                      cancel_check, &res.prefill_cancelled, &prog);
+        prog.active = false;
     }
     // A partial heartbeat can fail after the final poll, even on prefill error.
     if (keepalive) {
@@ -1186,6 +1208,7 @@ void run_generation(socket_t fd,
                         std::chrono::system_clock::now().time_since_epoch())
                         .count();
         rec.protocol = params.protocol;
+        rec.req_id = params.req_id;
         rec.prompt_toks = res.prompt_tokens;
         rec.cached_toks = res.cached_tokens;
         switch (res.continuation_kind) {
