@@ -123,11 +123,15 @@ def cmd_judge(args: argparse.Namespace) -> int:
     gain = args.gain
     if args.ab:
         pairs = load_pairs(args.ab, args.metric)
-        res = stats.judge_pairs(pairs, stats.higher_is_better(args.metric), args.kill_line, args.resamples)
-        card["stats"] = {"metric": args.metric, **res}
-        gain = res["gain_pct"]
-        if not res["pass"]:
+        if len(pairs) < 2:  # missing or misspelled target metric fails closed
+            card["stats"] = {"metric": args.metric, "n_pairs": len(pairs), "pass": False, "reason": "missing"}
             card["failed"].append("stats")
+        else:
+            res = stats.judge_pairs(pairs, stats.higher_is_better(args.metric), args.kill_line, args.resamples)
+            card["stats"] = {"metric": args.metric, **res}
+            gain = res["gain_pct"]
+            if not res["pass"]:
+                card["failed"].append("stats")
         others = {m: (load_pairs(args.ab, m), stats.higher_is_better(m)) for m in args.non_target}
         ok, gains = stats.regression_check(others, args.max_regress)
         card["non_target"] = gains
@@ -152,6 +156,15 @@ def cmd_judge(args: argparse.Namespace) -> int:
 
 
 def cmd_batch_identity(args: argparse.Namespace) -> int:
+    try:
+        res = _batch_identity(args)
+    except batch_identity.IdentityError as err:  # fail closed, never pass
+        res = {"pass": False, "reason": str(err)}
+    print(json.dumps(res))
+    return 0 if res["pass"] else 1
+
+
+def _batch_identity(args: argparse.Namespace) -> Dict:
     if args.server:
         prompts = [p for p in Path(args.prompts).read_text(encoding="utf-8").splitlines() if p.strip()]
         res = batch_identity.run_server_identity(prompts, batch_identity.openai_fetch(args.server, args.model),
@@ -159,8 +172,26 @@ def cmd_batch_identity(args: argparse.Namespace) -> int:
     else:
         res = batch_identity.compare_logit_rows(batch_identity.read_f32_rows(args.ref_logits, args.vocab),
                                                 batch_identity.read_f32_rows(args.cand_logits, args.vocab))
-    print(json.dumps(res))
-    return 0 if res["pass"] else 1
+    return res
+
+
+def make_runner(repo: Path):
+    """Execute a candidate plan; the last command is the judge (its last arg the scorecard)."""
+    def runner(cmds: List[List[str]]) -> Dict:
+        for c in cmds:
+            if subprocess.run(c, cwd=repo).returncode != 0:
+                return {"pass": False, "reason": f"step failed: {' '.join(c[:4])}"}
+        judge_path = Path(cmds[-1][-1])
+        card = json.loads(judge_path.read_text(encoding="utf-8"))
+        # KLD and VRAM come only from a measured evolve_metrics.json ({"kld", "vram_mib"});
+        # otherwise they stay None (unverified) and lose every Pareto comparison on that axis.
+        metrics_path = judge_path.with_name("evolve_metrics.json")
+        measured = json.loads(metrics_path.read_text(encoding="utf-8")) if metrics_path.is_file() else {}
+        return {"pass": card["verdict"] == "PASS", "reason": ",".join(card["failed"]) or "ok",
+                "speed_gain_pct": card.get("stats", {}).get("gain_pct"), "kld": measured.get("kld"),
+                "vram_mib": measured.get("vram_mib"), "delta_loc": card.get("bloat", {}).get("delta_loc", 0)}
+
+    return runner
 
 
 def cmd_evolve(args: argparse.Namespace) -> int:
@@ -175,18 +206,11 @@ def cmd_evolve(args: argparse.Namespace) -> int:
         print("refusing --execute: T3 worktrees are active (pass --allow-with-t3 to override)", file=sys.stderr)
         return 2
 
-    def runner(cmds: List[List[str]]) -> Dict:
-        for c in cmds:
-            if subprocess.run(c, cwd=REPO).returncode != 0:
-                return {"pass": False, "reason": f"step failed: {' '.join(c[:4])}"}
-        card = json.loads(Path(cmds[-1][-1]).read_text(encoding="utf-8"))
-        s = card.get("stats", {})
-        return {"pass": card["verdict"] == "PASS", "reason": ",".join(card["failed"]) or "ok",
-                "speed_gain_pct": s.get("gain_pct", 0.0), "kld": 0.0, "vram_mib": 0.0,
-                "delta_loc": card.get("bloat", {}).get("delta_loc", 0)}
+    runner = make_runner(REPO)
 
+    bench_args = ["--prompt-file", args.bench_prompt_file] if args.bench_prompt_file else None
     report.update(evolve.run(candidates, Path(args.archive), Path(args.dead_ends), args.base,
-                             Path(args.worktree_root), dry_run=dry, runner=runner))
+                             Path(args.worktree_root), dry_run=dry, runner=runner, bench_args=bench_args))
     print(json.dumps(report, indent=1))
     return 0
 
@@ -246,6 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--base", default="main")
     p.add_argument("--worktree-root", default="../extensa-evolve")
     p.add_argument("--stages", help="JSON {stage: {ms, sol_bw_pct}} for bottleneck ranking")
+    p.add_argument("--bench-prompt-file", help="prompt file passed to bench_ab.py for every candidate")
     p.add_argument("--fetch-ideas", action="store_true")
     p.add_argument("--ideas-url", default=evolve.IDEAS_URL)
     p.add_argument("--execute", action="store_true", help="create worktrees and run (default dry-run)")

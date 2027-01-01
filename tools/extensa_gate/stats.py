@@ -48,12 +48,20 @@ def sign_test_p(diffs: Sequence[float]) -> float:
     return min(1.0, 2.0 * tail)
 
 
+EXACT_MAX_N = 40
+
+
 def wilcoxon_p(diffs: Sequence[float]) -> float:
-    """Exact two-sided Wilcoxon signed-rank p (average ranks for ties, zeros dropped)."""
+    return wilcoxon(diffs)[0]
+
+
+def wilcoxon(diffs: Sequence[float]) -> Tuple[float, str]:
+    """Two-sided Wilcoxon signed-rank p and its method: "exact" (n <= 40) or "normal_approx".
+    Average ranks for ties, zeros dropped."""
     d = [x for x in diffs if x != 0]
     n = len(d)
     if n == 0:
-        return 1.0
+        return 1.0, "exact"
     order = sorted(range(n), key=lambda i: abs(d[i]))
     ranks2 = [0] * n  # doubled ranks keep tied averages integral
     i = 0
@@ -66,11 +74,12 @@ def wilcoxon_p(diffs: Sequence[float]) -> float:
         i = j + 1
     total = sum(ranks2)
     w_plus = sum(r for r, x in zip(ranks2, d) if x > 0)
-    if n > 40:  # normal approximation keeps the DP bounded
+    if n > EXACT_MAX_N:  # normal approximation keeps the DP bounded
+        # All in doubled-rank units: mean and variance of 2W, continuity correction 2 * 0.5.
         mean = total / 2.0
         var = sum(r * r for r in ranks2) / 4.0
-        z = (abs(w_plus - mean) - 0.5) / math.sqrt(var)
-        return min(1.0, math.erfc(max(z, 0.0) / math.sqrt(2.0)))
+        z = (abs(w_plus - mean) - 1.0) / math.sqrt(var)
+        return min(1.0, math.erfc(max(z, 0.0) / math.sqrt(2.0))), "normal_approx"
     counts = {0: 1}
     for r in ranks2:
         nxt = dict(counts)
@@ -79,7 +88,7 @@ def wilcoxon_p(diffs: Sequence[float]) -> float:
         counts = nxt
     lo = min(w_plus, total - w_plus)
     tail = sum(c for s, c in counts.items() if s <= lo) / 2.0 ** n
-    return min(1.0, 2.0 * tail)
+    return min(1.0, 2.0 * tail), "exact"
 
 
 def judge_pairs(pairs: Sequence[Pair], higher_is_better: bool, kill_line_pct: float = 0.0,
@@ -89,11 +98,13 @@ def judge_pairs(pairs: Sequence[Pair], higher_is_better: bool, kill_line_pct: fl
     lo, hi = bootstrap_ci(pairs, higher_is_better, resamples, seed)
     sign = 1.0 if higher_is_better else -1.0
     diffs = [sign * (b - a) for a, b in pairs]
+    w_p, w_method = wilcoxon(diffs)
     return {
         "n_pairs": len(pairs),
         "gain_pct": round(gain_pct(pairs, higher_is_better), 3),
         "ci95": [round(lo, 3), round(hi, 3)],
-        "wilcoxon_p": round(wilcoxon_p(diffs), 5),
+        "wilcoxon_p": round(w_p, 5),
+        "wilcoxon_method": w_method,
         "sign_p": round(sign_test_p(diffs), 5),
         "kill_line_pct": kill_line_pct,
         "pass": lo > kill_line_pct,
@@ -101,10 +112,14 @@ def judge_pairs(pairs: Sequence[Pair], higher_is_better: bool, kill_line_pct: fl
 
 
 def regression_check(metrics: Dict[str, Tuple[Sequence[Pair], bool]], max_regress_pct: float = 0.5
-                     ) -> Tuple[bool, Dict[str, float]]:
-    """Non-target metrics: fail when any ratio-of-sums gain falls below -max_regress_pct."""
-    gains = {name: round(gain_pct(p, hib), 3) for name, (p, hib) in metrics.items() if p}
-    return all(g >= -max_regress_pct for g in gains.values()), gains
+                     ) -> Tuple[bool, Dict[str, object]]:
+    """Non-target metrics: fail when any ratio-of-sums gain falls below -max_regress_pct.
+    A requested metric with no pairs (missing or misspelled) fails closed as "missing"."""
+    gains: Dict[str, object] = {}
+    for name, (p, hib) in metrics.items():
+        gains[name] = round(gain_pct(p, hib), 3) if p else "missing"
+    ok = all(isinstance(g, float) and g >= -max_regress_pct for g in gains.values())
+    return ok, gains
 
 
 LOWER_IS_BETTER_SUFFIXES = ("_ms", "_us", "_gib", "_mib", "_bytes")

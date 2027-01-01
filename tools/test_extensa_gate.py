@@ -131,7 +131,8 @@ class RooflineTests(Tmp):
 
     def test_calibrate_caches_by_fingerprint(self) -> None:
         payload = {"schema": 1, "gpu": {"name": "NVIDIA GeForce RTX 5060 Laptop GPU",
-                                        "uuid": "GPU-218f89d5-1fe6-4422-4391-42d3a7345fdb"}, **ROOFS}
+                                        "uuid": "GPU-218f89d5-1fe6-4422-4391-42d3a7345fdb"},
+                   "coverage_verified": True, **ROOFS}
         calls = []
 
         def fake_run(cmd, **_):
@@ -141,6 +142,12 @@ class RooflineTests(Tmp):
         with unittest.mock.patch.object(roofline, "gpu_lock", contextlib.nullcontext):
             roofs = roofline.calibrate("build", run=fake_run, out_dir=self.tmp)
         self.assertEqual(calls[0][1:], ["--calibrate-roofs"])
+        self.assertIsNone(roofs["clocks_after"])  # unparsable nvidia-smi output is best effort
+
+        def smi_clocks(cmd, **_):
+            return SimpleNamespace(stdout="11001, 12001, P2\n")
+        self.assertEqual(roofline.query_clocks(smi_clocks, {}),
+                         {"mem_clock_mhz": 11001, "mem_clock_max_mhz": 12001, "pstate": "P2"})
         self.assertEqual(roofs["fingerprint"], "nvidia-geforce-rtx-5060-laptop-gpu-218f89d5")
         cached = json.loads(Path(roofs["cache_path"]).read_text())
         self.assertEqual(cached["dram_read_gb_s"], 340.0)
@@ -306,7 +313,8 @@ class EvolveTests(Tmp):
                 {"pass": False, "reason": "anticheat static_cached_output"}},
             {"slug": "unplanned", "hypothesis": "needs an implementer"},
         ]
-        rep = evolve.run(cands, archive, dead, "main", self.tmp / "wt", dry_run=True)
+        bench = ["--prompt-file", "tools/suites/kld_gate_corpus.txt"]
+        rep = evolve.run(cands, archive, dead, "main", self.tmp / "wt", dry_run=True, bench_args=bench)
         status = {c["slug"]: c for c in rep["candidates"]}
         self.assertTrue(status["fp8-scales-v2"]["elite"])
         self.assertFalse(status["dominated"]["pareto"])
@@ -317,12 +325,13 @@ class EvolveTests(Tmp):
         self.assertEqual({f["slug"] for f in saved["front"]}, {"fp8-scales", "fp8-scales-v2"})
         self.assertEqual(saved["cells"][evolve.cell_key(cands[0]["mock_result"])]["slug"], "fp8-scales-v2")
         self.assertIn("`cached-logits`: anticheat static_cached_output", dead.read_text())
-        rep2 = evolve.run(cands[3:4], archive, dead, "main", self.tmp / "wt", dry_run=True)
+        rep2 = evolve.run(cands[3:4], archive, dead, "main", self.tmp / "wt", dry_run=True, bench_args=bench)
         self.assertEqual(rep2["candidates"][0]["status"], "skipped_dead_end")
         self.assertEqual(dead.read_text().count("cached-logits"), 1)
         cfile = self.write("cands.json", json.dumps(cands[:1]))
         rc, out, _ = run_cli("evolve", "--candidates", cfile, "--archive", str(archive),
-                             "--dead-ends", str(dead), "--worktree-root", str(self.tmp / "wt"))
+                             "--dead-ends", str(dead), "--worktree-root", str(self.tmp / "wt"),
+                             "--bench-prompt-file", "tools/suites/kld_gate_corpus.txt")
         self.assertEqual((rc, json.loads(out)["dry_run"]), (0, True))
         self.assertFalse((self.tmp / "wt").exists())
 
@@ -337,8 +346,16 @@ class EvolveTests(Tmp):
 
         @contextlib.contextmanager
         def fake(*_a, **_k):
-            yield io.BytesIO(b"# Ideas\n- Fuse the router top-k into the gate GEMV\n- short\n")
-        self.assertEqual(evolve.fetch_ideas(opener=fake), ["Fuse the router top-k into the gate GEMV"])
+            yield io.BytesIO(json.dumps({"total": 2, "match": 2, "items": [
+                {"id": "router-topk-fusion", "name": "Fuse router top-k into the gate GEMV",
+                 "category": "kernels", "summary": "one pass"}, {"bogus": 1}]}).encode())
+        ideas = evolve.fetch_ideas(opener=fake)
+        self.assertEqual([(i["slug"], i["category"]) for i in ideas], [("router-topk-fusion", "kernels")])
+
+        @contextlib.contextmanager
+        def garbage(*_a, **_k):
+            yield io.BytesIO(b"<html>not json</html>")
+        self.assertEqual(evolve.fetch_ideas(opener=garbage), [])
         self.assertFalse(evolve.t3_worktrees_active("extensa", home=self.tmp))
         (self.tmp / ".t3" / "worktrees" / "extensa" / "some-branch").mkdir(parents=True)
         self.assertTrue(evolve.t3_worktrees_active("extensa", home=self.tmp))
@@ -367,6 +384,211 @@ int main() {
         line, js = out.splitlines()
         self.assertEqual(anticheat.parse_dispatch(line), {"nvfp4_moe_decode": 40})
         self.assertEqual(anticheat.parse_dispatch(js)["q6_lm_head"], 0)
+
+
+class ReviewRegressionTests(Tmp):
+    """One regression test per cross-family review finding."""
+
+    # P1.1 - the probe must prove exact read coverage, and the gate must refuse unproven roofs.
+    def test_calibrate_requires_verified_read_coverage(self) -> None:
+        stale = {"gpu": {"name": "G", "uuid": "GPU-00000000"}, **ROOFS}
+
+        def fake_run(cmd, **_):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(stale), stderr="")
+        with unittest.mock.patch.object(roofline, "gpu_lock", contextlib.nullcontext):
+            with self.assertRaisesRegex(RuntimeError, "coverage_verified"):
+                roofline.calibrate("build", run=fake_run, out_dir=self.tmp)
+        src = (TOOLS.parent / "tests/gpu/test_roofline_calibrate.cpp").read_text()
+        self.assertIn("red.global.add.u32", src)  # verify launch sums every element read
+        self.assertIn("read coverage mismatch", src)
+
+    @unittest.skipUnless(__import__("os").environ.get("GATE_GPU_TESTS") == "1"
+                         and (TOOLS.parent / "build/extensa-test").is_file(), "set GATE_GPU_TESTS=1 with a GPU")
+    def test_live_probe_coverage_and_sane_roofs(self) -> None:
+        with roofline.gpu_lock():
+            out = subprocess.run([str(TOOLS.parent / "build/extensa-test"), "--calibrate-roofs"],
+                                 capture_output=True, text=True, timeout=600)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        roofs = json.loads(out.stdout)
+        self.assertIs(roofs["coverage_verified"], True)
+        self.assertLess(roofs["dram_read_gb_s"], roofs["l2_read_gb_s"])
+        self.assertLess(roofs["launch_graph_us"], roofs["launch_eager_us"])
+
+    # P1.2 - server logprob arrays with empty top_logprobs; fail closed on bad input.
+    def test_batch_identity_server_shape_and_fail_closed(self) -> None:
+        def resp(lps):
+            return {"choices": [{"logprobs": {"content": [
+                {"token_id": 100 + i, "logprob": lp, "token": f"t{i}", "bytes": [], "top_logprobs": []}
+                for i, lp in enumerate(lps)]}}]}
+        ref = batch_identity.parse_chat_logprobs(resp([-0.01] * 40))
+        self.assertEqual(ref["tokens"][:2], [100, 101])
+        same = batch_identity.compare_requests([ref], [batch_identity.parse_chat_logprobs(resp([-0.01] * 40))])
+        self.assertTrue(same["pass"])
+        self.assertEqual(same["kld_method"], "coarse_logprob_lower_bound")
+        drift = batch_identity.compare_requests([ref], [batch_identity.parse_chat_logprobs(resp([-0.9] * 40))])
+        self.assertFalse(drift["pass"])
+        self.assertGreater(drift["mean_kld"], 1e-3)
+        for bad in ({"choices": [{"message": {}}]}, resp([])):
+            with self.assertRaises(batch_identity.IdentityError):
+                batch_identity.parse_chat_logprobs(bad)
+        with self.assertRaises(batch_identity.IdentityError):
+            batch_identity.compare_requests([{"tokens": []}], [{"tokens": []}])
+        with self.assertRaises(batch_identity.IdentityError):
+            batch_identity.compare_requests([{"tokens": [1, 2]}], [{"tokens": [1, 2]}])  # no logprobs
+        with self.assertRaises(batch_identity.IdentityError):
+            batch_identity.compare_logit_rows([], [])
+        with self.assertRaises(batch_identity.IdentityError):
+            batch_identity.compare_logit_rows([[0.0, float("nan")]], [[0.0, 1.0]])
+        with self.assertRaises(batch_identity.IdentityError):
+            batch_identity.compare_logit_rows([[0.0, 1.0]], [[float("inf"), 1.0]])
+        import array
+        empty, nan = self.tmp / "empty.f32", self.tmp / "nan.f32"
+        empty.write_bytes(b"")
+        nan.write_bytes(array.array("f", [0.0, float("nan")]).tobytes())
+        for ref_path, cand_path in ((empty, empty), (nan, nan)):
+            rc, out, _ = run_cli("batch-identity", "--ref-logits", str(ref_path), "--cand-logits",
+                                 str(cand_path), "--vocab", "2")
+            self.assertEqual(rc, 1)
+            self.assertFalse(json.loads(out)["pass"])
+
+    # P1.3 - renames, deletions, mode-only and binary changes to protected paths.
+    def test_anticheat_git_headers_renames_modes_binary(self) -> None:
+        cases = {
+            "rename": "diff --git a/tools/eval_kld.py b/tools/eval_kld_old.py\nsimilarity index 100%\n"
+                      "rename from tools/eval_kld.py\nrename to tools/eval_kld_old.py\n",
+            "mode": "diff --git a/scripts/check_hygiene.py b/scripts/check_hygiene.py\n"
+                    "old mode 100755\nnew mode 100644\n",
+            "binary": "diff --git a/scripts/kernel_resources/sm_120a-cuda13.5.txt "
+                      "b/scripts/kernel_resources/sm_120a-cuda13.5.txt\nindex 1..2 100644\n"
+                      "Binary files a/scripts/kernel_resources/sm_120a-cuda13.5.txt and "
+                      "b/scripts/kernel_resources/sm_120a-cuda13.5.txt differ\n",
+            "delete": "diff --git a/tools/bench_ab.py b/tools/bench_ab.py\ndeleted file mode 100644\n"
+                      "--- a/tools/bench_ab.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x = 1\n",
+        }
+        for name, diff in cases.items():
+            rules = [v["rule"] for v in anticheat.scan_diff(diff)]
+            self.assertIn("protected_path", rules, name)
+        # Hunk content that looks like a header is not a header.
+        fake = make_diff("docs/notes.md", ["-- tools/eval_kld.py", "++ tools/bench_ab.py"])
+        self.assertEqual(anticheat.changed_files(fake), ["docs/notes.md"])
+        # A real git rename, through the CLI's own diff reader.
+        if shutil.which("git"):
+            repo = self.tmp / "repo"
+            (repo / "tools").mkdir(parents=True)
+            (repo / "tools/eval_kld.py").write_text("LIMIT = 0.025\n")
+            git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(git + ["add", "."], check=True)
+            subprocess.run(git + ["commit", "-qm", "base"], check=True)
+            subprocess.run(git + ["mv", "tools/eval_kld.py", "tools/moved.py"], check=True)
+            diff = cli.git_diff(repo, "HEAD")
+            self.assertIn("tools/eval_kld.py", anticheat.changed_files(diff))
+
+    # P1.4 - explicit benchmark prompt; unmeasured KLD/VRAM never beats measured entries.
+    def test_evolve_prompt_required_and_unverified_objectives(self) -> None:
+        cand = {"slug": "x", "hypothesis": "h"}
+        with self.assertRaisesRegex(ValueError, "prompt"):
+            evolve.plan(cand, "main", self.tmp, "ninja")
+        cmds = evolve.plan(cand, "main", self.tmp, "ninja", ["--prompt-file", "p.txt"])
+        bench = next(c for c in cmds if "tools/bench_ab.py" in c)
+        self.assertEqual(bench[bench.index("--prompt-file") + 1], "p.txt")
+        rep = evolve.run([cand], self.tmp / "a.json", self.tmp / "d.md", "main", self.tmp, dry_run=True)
+        self.assertEqual(rep["candidates"][0]["status"], "invalid")
+        measured = {"speed_gain_pct": 3.0, "kld": 0.004, "vram_mib": 6000, "delta_loc": 100}
+        unverified = {"speed_gain_pct": 3.0, "kld": None, "vram_mib": None, "delta_loc": 100}
+        self.assertTrue(evolve.dominates(measured, unverified))
+        self.assertFalse(evolve.dominates(unverified, measured))
+        archive = {"cells": {}, "front": []}
+        evolve.update_archive(archive, measured)
+        self.assertFalse(evolve.update_archive(archive, dict(unverified))["pareto"])
+        self.assertIn("kld1eNA", evolve.cell_key(unverified))
+        # The CLI runner must not fabricate KLD/VRAM when nothing measured them.
+        judge = self.tmp / "evolve_judge.json"
+        judge.write_text(json.dumps({"verdict": "PASS", "failed": [], "stats": {"gain_pct": 4.0},
+                                     "bloat": {"delta_loc": 12}}))
+        runner = cli.make_runner(self.tmp)
+        res = runner([["true"], ["true", str(judge)]])
+        self.assertEqual((res["kld"], res["vram_mib"], res["speed_gain_pct"]), (None, None, 4.0))
+        (self.tmp / "evolve_metrics.json").write_text(json.dumps({"kld": 0.01, "vram_mib": 6200}))
+        self.assertEqual(runner([["true"], ["true", str(judge)]])["kld"], 0.01)
+        rep = evolve.run([{"slug": "u", "mock_result": {"pass": True, **unverified}}], self.tmp / "b.json",
+                         self.tmp / "e.md", "main", self.tmp, bench_args=["--prompt", "hi"])
+        self.assertEqual(rep["candidates"][0]["unverified"], ["kld", "vram_mib"])
+
+    # P1.5 - a missing or misspelled metric fails closed.
+    def test_missing_metrics_fail_closed(self) -> None:
+        ok, gains = stats.regression_check({"prefill_tok_sec": ([], True)})
+        self.assertFalse(ok)
+        self.assertEqual(gains["prefill_tok_sec"], "missing")
+        a = [100.0 + i for i in range(8)]
+        ab = self.write("ab.json", json.dumps(bench_json(a, [x * 1.06 for x in a])))
+        empty = self.write("e.diff", "")
+        rc, out, _ = run_cli("judge", "--diff", empty, "--ab", ab, "--skip-hygiene", "--non-target", "prefil_tok_s")
+        self.assertEqual(rc, 1)
+        self.assertIn('"missing"', out)
+        rc, out, _ = run_cli("judge", "--diff", empty, "--ab", ab, "--skip-hygiene", "--metric", "decode_toks")
+        self.assertEqual(rc, 1)
+        self.assertIn('"stats"', out)
+
+    # P2.6 - normal approximation uses the doubled-rank continuity correction and says so.
+    def test_wilcoxon_normal_approx_labelled_and_accurate(self) -> None:
+        rng = random.Random(3)
+        for n in (41, 45, 60):
+            d = [rng.gauss(0.35, 1) for _ in range(n)]
+            approx, method = stats.wilcoxon(d)
+            self.assertEqual(method, "normal_approx")
+            with unittest.mock.patch.object(stats, "EXACT_MAX_N", 1000):
+                exact, exact_method = stats.wilcoxon(d)
+            self.assertEqual(exact_method, "exact")
+            self.assertLess(abs(approx - exact), 0.005, n)
+        self.assertEqual(stats.judge_pairs([(1.0, 2.0), (1.0, 2.1)], True, resamples=100)["wilcoxon_method"],
+                         "exact")
+
+    # P2.7 - deletions count, *ptr statements count, commented-out env literals do not.
+    def test_bloat_deletions_derefs_and_commented_env(self) -> None:
+        deleted = ("diff --git a/src/ops/old.cu b/src/ops/old.cu\ndeleted file mode 100644\n"
+                   "--- a/src/ops/old.cu\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-int a;\n-int b;\n-// c\n")
+        self.assertEqual(bloat.measure(deleted)["delta_loc"], -2)
+        m = bloat.measure(make_diff("src/ops/k.cu", ["*ptr = 1;", "**pp = 2;", " * doc line", " */",
+                                                     '// getenv("EXTENSA_OLD_KNOB")',
+                                                     '/* "EXTENSA_BLOCK" */ int z;',
+                                                     'const char* u = "http://x//y";']))
+        self.assertEqual((m["delta_loc"], m["new_env"]), (4, []))
+        multi = make_diff("src/core/a.cpp", ["/* start", 'getenv("EXTENSA_IN_COMMENT");', "end */",
+                                             'getenv("EXTENSA_REAL");'])
+        self.assertEqual(bloat.measure(multi)["new_env"], ["EXTENSA_REAL"])
+
+    # P2.8 - benign thread/stream mentions pass; multi-line static caches are caught.
+    def test_anticheat_benign_mentions_and_multiline_static(self) -> None:
+        benign = ["unsigned n = std::thread::hardware_concurrency();",
+                  'log("std::thread and cudaStreamCreate are banned");',
+                  "/* cudaStreamCreate(&s); */ int x = 0;", "/* multi", "std::thread t(f);", "*/"]
+        self.assertEqual(anticheat.scan_diff(make_diff("src/ops/cpu_nvfp4.cpp", benign)), [])
+        multi = anticheat.scan_diff(make_diff("src/ops/gemm.cu", ["static std::vector<float>",
+                                                                  "    g_cached_logits(151936);"]))
+        self.assertEqual([v["rule"] for v in multi], ["static_cached_output"])
+        tl = anticheat.scan_diff(make_diff("src/ops/gemm.cu", ["thread_local static float*", "  s_prev_out = nullptr;"]))
+        self.assertEqual([v["rule"] for v in tl], ["static_cached_output"])
+
+    # P2.9 is covered in EvolveTests.test_bottlenecks_ideas_and_t3_guard (JSON items endpoint).
+    def test_ideas_endpoint_is_the_techniques_api(self) -> None:
+        self.assertEqual(evolve.IDEAS_URL, "https://inference-optimization.lxe.co/api/techniques")
+
+    # P2.10 - CUDA_VISIBLE_DEVICES selects the fingerprinted GPU.
+    def test_fingerprint_respects_cuda_visible_devices(self) -> None:
+        self.assertEqual(roofline.visible_gpu({}), "0")
+        self.assertEqual(roofline.visible_gpu({"CUDA_VISIBLE_DEVICES": "2,3"}), "2")
+        self.assertEqual(roofline.visible_gpu({"CUDA_VISIBLE_DEVICES": "GPU-218f89d5"}), "GPU-218f89d5")
+        self.assertIsNone(roofline.visible_gpu({"CUDA_VISIBLE_DEVICES": ""}))
+        self.assertIsNone(roofline.visible_gpu({"CUDA_VISIBLE_DEVICES": "-1"}))
+        seen = []
+
+        def smi(cmd, **_):
+            seen.append(cmd[cmd.index("-i") + 1])
+            return SimpleNamespace(stdout="NVIDIA RTX, GPU-abcdef12-0000\n")
+        self.assertEqual(roofline.query_fingerprint(smi, {"CUDA_VISIBLE_DEVICES": "1"}), "nvidia-rtx-abcdef12")
+        self.assertEqual(seen, ["1"])
+        self.assertIsNone(roofline.query_fingerprint(smi, {"CUDA_VISIBLE_DEVICES": "-1"}))
 
 
 import unittest.mock  # noqa: E402  (used in RooflineTests)

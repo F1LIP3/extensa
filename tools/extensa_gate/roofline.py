@@ -26,14 +26,46 @@ def fingerprint(name: str, uuid: str) -> str:
     return f"{slug}-{uuid.lower().replace('gpu-', '')[:8]}"
 
 
-def query_fingerprint(run: Callable = subprocess.run) -> Optional[str]:
+def visible_gpu(env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """nvidia-smi `-i` selector for CUDA device 0 under CUDA_VISIBLE_DEVICES: a UUID/MIG id
+    as given, or a physical index (which matches CUDA order only with CUDA_DEVICE_ORDER=PCI_BUS_ID).
+    None when no GPU is visible."""
+    env = os.environ if env is None else env
+    raw = env.get("CUDA_VISIBLE_DEVICES")
+    if raw is None:
+        return "0"
+    first = raw.split(",")[0].strip()
+    if not first or first.startswith("-"):
+        return None
+    return first
+
+
+def query_fingerprint(run: Callable = subprocess.run, env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    device = visible_gpu(env)
+    if device is None:
+        return None
     try:
-        out = run(["nvidia-smi", "--query-gpu=name,uuid", "--format=csv,noheader", "-i", "0"],
+        out = run(["nvidia-smi", "--query-gpu=name,uuid", "--format=csv,noheader", "-i", device],
                   capture_output=True, text=True, timeout=10, check=True).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-    name, _, uuid = out.strip().partition(",")
+    name, _, uuid = out.strip().splitlines()[0].partition(",") if out.strip() else ("", "", "")
     return fingerprint(name.strip(), uuid.strip()) if uuid else None
+
+
+def query_clocks(run: Callable = subprocess.run, env: Optional[Dict[str, str]] = None) -> Optional[Dict]:
+    """Memory clock and P-state right after calibration (best effort): DRAM GB/s tracks them,
+    e.g. a laptop GPU idling in P2 reads ~6% below its P0 roof."""
+    device = visible_gpu(env)
+    if device is None:
+        return None
+    try:
+        out = run(["nvidia-smi", "--query-gpu=clocks.mem,clocks.max.mem,pstate", "--format=csv,noheader,nounits",
+                   "-i", device], capture_output=True, text=True, timeout=10, check=True).stdout
+        mem, mem_max, pstate = (x.strip() for x in out.strip().splitlines()[0].split(","))
+        return {"mem_clock_mhz": int(mem), "mem_clock_max_mhz": int(mem_max), "pstate": pstate}
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
 
 
 def _lock_held_by_ancestor(path: str) -> bool:
@@ -74,9 +106,13 @@ def calibrate(build_dir: str, run: Callable = subprocess.run, out_dir: Optional[
     binary = str(Path(build_dir) / "extensa-test")
     with gpu_lock():
         proc = run([binary, "--calibrate-roofs"], capture_output=True, text=True, timeout=600)
+        clocks = query_clocks(run)
     if proc.returncode != 0:
         raise RuntimeError(f"calibration failed ({proc.returncode}): {proc.stderr.strip()[-400:]}")
     roofs = json.loads(proc.stdout[proc.stdout.index("{"):])
+    if roofs.get("coverage_verified") is not True:
+        raise RuntimeError("calibration output lacks coverage_verified=true; rebuild extensa-test")
+    roofs["clocks_after"] = clocks
     roofs["fingerprint"] = fingerprint(roofs["gpu"]["name"], roofs["gpu"]["uuid"])
     target = (out_dir or cache_dir()) / f"{roofs['fingerprint']}.json"
     target.parent.mkdir(parents=True, exist_ok=True)

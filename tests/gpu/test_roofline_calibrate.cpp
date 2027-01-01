@@ -27,11 +27,12 @@ constexpr const char* kProbePtx = R"PTX(
     ret;
 }
 
-.visible .entry ex_read(.param .u64 p_src, .param .u64 p_n, .param .u64 p_out)
+.visible .entry ex_read(.param .u64 p_src, .param .u64 p_n, .param .u64 p_out, .param .u32 p_verify)
 {
     .reg .pred %p<3>;
     .reg .b32 %r<24>;
     .reg .b64 %rd<16>;
+    ld.param.u32 %r22, [p_verify];
     ld.param.u64 %rd1, [p_src];
     ld.param.u64 %rd2, [p_n];
     ld.param.u64 %rd3, [p_out];
@@ -48,8 +49,9 @@ constexpr const char* kProbePtx = R"PTX(
     shl.b64 %rd7, %rd6, 4;
     shl.b64 %rd8, %rd6, 2;
     mov.u32 %r20, 0;
-    add.u64 %rd9, %rd4, %rd8;
-    setp.gt.u64 %p1, %rd9, %rd2;
+    sub.u64 %rd13, %rd8, %rd6;
+    add.u64 %rd9, %rd4, %rd13;
+    setp.ge.u64 %p1, %rd9, %rd2;
     @%p1 bra DONE;
     shl.b64 %rd10, %rd4, 4;
     add.u64 %rd10, %rd1, %rd10;
@@ -62,27 +64,32 @@ LOOP:
     ld.global.v4.u32 {%r13, %r14, %r15, %r16}, [%rd12];
     add.u64 %rd12, %rd12, %rd7;
     ld.global.v4.u32 {%r17, %r18, %r19, %r21}, [%rd12];
-    xor.b32 %r20, %r20, %r5;
-    xor.b32 %r20, %r20, %r6;
-    xor.b32 %r20, %r20, %r7;
-    xor.b32 %r20, %r20, %r8;
-    xor.b32 %r20, %r20, %r9;
-    xor.b32 %r20, %r20, %r10;
-    xor.b32 %r20, %r20, %r11;
-    xor.b32 %r20, %r20, %r12;
-    xor.b32 %r20, %r20, %r13;
-    xor.b32 %r20, %r20, %r14;
-    xor.b32 %r20, %r20, %r15;
-    xor.b32 %r20, %r20, %r16;
-    xor.b32 %r20, %r20, %r17;
-    xor.b32 %r20, %r20, %r18;
-    xor.b32 %r20, %r20, %r19;
-    xor.b32 %r20, %r20, %r21;
+    add.u32 %r20, %r20, %r5;
+    add.u32 %r20, %r20, %r6;
+    add.u32 %r20, %r20, %r7;
+    add.u32 %r20, %r20, %r8;
+    add.u32 %r20, %r20, %r9;
+    add.u32 %r20, %r20, %r10;
+    add.u32 %r20, %r20, %r11;
+    add.u32 %r20, %r20, %r12;
+    add.u32 %r20, %r20, %r13;
+    add.u32 %r20, %r20, %r14;
+    add.u32 %r20, %r20, %r15;
+    add.u32 %r20, %r20, %r16;
+    add.u32 %r20, %r20, %r17;
+    add.u32 %r20, %r20, %r18;
+    add.u32 %r20, %r20, %r19;
+    add.u32 %r20, %r20, %r21;
     add.u64 %rd10, %rd10, %rd11;
     add.u64 %rd9, %rd9, %rd8;
-    setp.le.u64 %p2, %rd9, %rd2;
+    setp.lt.u64 %p2, %rd9, %rd2;
     @%p2 bra LOOP;
 DONE:
+    setp.eq.u32 %p1, %r22, 0;
+    @%p1 bra NOVERIFY;
+    red.global.add.u32 [%rd3], %r20;
+    bra.uni END;
+NOVERIFY:
     setp.ne.u32 %p1, %r20, 2134567891;
     @%p1 bra END;
     st.global.u32 [%rd3], %r20;
@@ -126,13 +133,31 @@ double median(std::vector<double> v) {
 }
 
 // Times `reps` back-to-back read sweeps over `count` uint4 elements; returns GB/s per trial.
-bool time_read(Probe& p, const void* buf, size_t count, int reps, int trials, std::vector<double>& out) {
+// `words` is a host copy of the buffer (pseudo-random, so no DRAM compression can help). One
+// verify launch first sums every word the kernel reads, so an index bug that skips or
+// double-reads elements fails the calibration instead of inflating GB/s.
+bool time_read(Probe& p, const void* buf, size_t count, const std::vector<uint32_t>& words, int reps,
+               int trials, std::vector<double>& out) {
     const size_t total_threads = size_t(p.blocks) * p.threads;
     unsigned blocks = p.blocks;
     if (count < 4 * total_threads) blocks = unsigned(std::max<size_t>(1, count / (4 * p.threads)));
     const size_t quad = size_t(4) * blocks * p.threads;
     unsigned long long used = (count / quad) * quad;
-    void* args[] = {&buf, &used, &p.sink};
+    unsigned verify = 1;
+    void* args[] = {&buf, &used, &p.sink, &verify};
+    ROOF_CHECK(cudaMemsetAsync(p.sink, 0, sizeof(uint32_t), p.stream));
+    ROOF_CHECK(cudaLaunchKernel(p.read, dim3(blocks), dim3(p.threads), args, 0, p.stream));
+    uint32_t got = 0;
+    ROOF_CHECK(cudaMemcpyAsync(&got, p.sink, sizeof(got), cudaMemcpyDeviceToHost, p.stream));
+    ROOF_CHECK(cudaStreamSynchronize(p.stream));
+    uint32_t want = 0;
+    for (size_t i = 0; i < size_t(used) * 4; ++i) want += words[i];
+    if (got != want) {
+        std::fprintf(stderr, "[roofs] read coverage mismatch: %u elements, sum %u != %u\n",
+                     unsigned(used), got, want);
+        return false;
+    }
+    verify = 0;
     for (int t = -1; t < trials; ++t) {  // t == -1 is warm-up
         ROOF_CHECK(cudaEventRecord(p.start, p.stream));
         for (int r = 0; r < reps; ++r)
@@ -249,16 +274,22 @@ bool measure(int dev, Probe& p, Roofs& r) {
     constexpr size_t kDram = size_t(256) << 20;
     void* dram = nullptr;
     ROOF_CHECK(cudaMalloc(&dram, kDram));
-    ROOF_CHECK(cudaMemset(dram, 0x5a, kDram));
+    std::vector<uint32_t> words(kDram / sizeof(uint32_t));
+    uint32_t x = 0x9E3779B9u;
+    for (auto& w : words) {  // xorshift32
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        w = x;
+    }
+    ROOF_CHECK(cudaMemcpy(dram, words.data(), kDram, cudaMemcpyHostToDevice));
     std::vector<double> gbs;
-    if (!time_read(p, dram, kDram / 16, 1, 12, gbs)) return false;
+    if (!time_read(p, dram, kDram / 16, words, 1, 12, gbs)) return false;
     r.dram_read_gb_s = *std::max_element(gbs.begin(), gbs.end());
     r.dram_read_median_gb_s = median(gbs);
 
     // (b) L2-hot read: half the L2, re-read many times.
     const size_t l2_bytes = std::max<size_t>(size_t(l2) / 2, size_t(1) << 20);
     gbs.clear();
-    if (!time_read(p, dram, l2_bytes / 16, 64, 8, gbs)) return false;
+    if (!time_read(p, dram, l2_bytes / 16, words, 64, 8, gbs)) return false;
     r.l2_read_gb_s = *std::max_element(gbs.begin(), gbs.end());
 
     // (c) pinned PCIe H2D / D2H.
@@ -331,7 +362,8 @@ int test_roofline_calibrate() {
         "  \"host_read_gb_s\": %.1f,\n"
         "  \"host_threads\": %d,\n"
         "  \"launch_eager_us\": %.2f,\n"
-        "  \"launch_graph_us\": %.2f\n"
+        "  \"launch_graph_us\": %.2f,\n"
+        "  \"coverage_verified\": true\n"
         "}\n",
         json_escape(prop.name).c_str(), format_uuid(prop.uuid).c_str(), prop.major, prop.minor,
         prop.multiProcessorCount, prop.l2CacheSize, size_t(prop.totalGlobalMem), driver, runtime,
